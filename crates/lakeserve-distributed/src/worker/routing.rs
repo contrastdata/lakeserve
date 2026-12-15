@@ -1,11 +1,13 @@
 //! Publish cache, load and memory hints without making a coordinator wait for a worker to place a
 //! query: the builds a worker keeps, the work other coordinators run on it, its query memory and
 //! how busy its host is ([`CpuWatch`](super::cpu::CpuWatch)), at least once a second.
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use lakeserve_execution::reuse::ArtifactCache;
-use lakeserve_mesh::proto::{CachedBuild, Heartbeat, WorkerMemory, WorkerRouting};
+use lakeserve_mesh::proto::{CachedBuild, Heartbeat, ScanTimings, WorkerMemory, WorkerRouting};
 use lakeserve_mesh::{Frame, FrameKind, Mux};
+use lakeserve_storage::{BlockCache, PeerReadStats};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -19,8 +21,62 @@ const REPORT_EVERY: Duration = Duration::from_secs(1);
 /// carries the cached builds too, which the protocol sends whole.
 const MEMORY_GAP: Duration = Duration::from_millis(100);
 
+#[derive(Default)]
+struct ScanWindow {
+    samples: VecDeque<(Instant, PeerReadStats)>,
+    timings: Option<ScanTimings>,
+}
+
+impl ScanWindow {
+    fn report(&mut self, cache: &BlockCache) -> Option<ScanTimings> {
+        let now = Instant::now();
+        if self
+            .samples
+            .back()
+            .is_none_or(|(at, _)| now - *at >= REPORT_EVERY)
+        {
+            self.update(
+                now,
+                cache.peer_read_stats(),
+                cache.store_first_byte_median(),
+            );
+        }
+        self.timings
+    }
+
+    fn update(&mut self, now: Instant, stats: PeerReadStats, first_byte: Option<Duration>) {
+        while self
+            .samples
+            .front()
+            .is_some_and(|(at, _)| now - *at > Duration::from_secs(10))
+        {
+            self.samples.pop_front();
+        }
+        let mut timings = ScanTimings::default();
+        if let Some(first) = first_byte {
+            timings.store_first_byte_us = first.as_micros() as u64;
+        }
+        if let Some((_, before)) = self.samples.front() {
+            let count = stats.held_reads.saturating_sub(before.held_reads);
+            let bytes = stats.held_read_bytes.saturating_sub(before.held_read_bytes);
+            let micros = stats
+                .held_read_micros
+                .saturating_sub(before.held_read_micros);
+            if count >= 8 && micros >= count && bytes > 0 {
+                timings.held_read_us = micros / count;
+                timings.held_bytes_per_second = bytes.saturating_mul(1_000_000) / micros;
+            }
+        }
+        self.samples.push_back((now, stats));
+        self.timings = (timings != ScanTimings::default()).then_some(timings);
+        log::debug!("recent scan timings: {:?}", self.timings);
+    }
+}
+
 pub(super) async fn report(worker: &Worker, coordinator: &str, mux: &Mux) {
     let cache = worker.state.config().get_extension::<ArtifactCache>();
+    let blocks = worker.state.config().get_extension::<BlockCache>();
+    let mut scans = ScanWindow::default();
     let mut builds = cache.as_ref().map(|cache| cache.watch_builds());
     let mut tasks = worker.shared.then(|| worker.active.watch());
     loop {
@@ -58,6 +114,7 @@ pub(super) async fn report(worker: &Worker, coordinator: &str, mux: &Mux) {
                 cpu_busy_permille: busy.map(|b| b.busy_permille),
                 process_busy_permille: busy.map(|b| b.process_permille),
                 cpu_demand_permille: busy.and_then(|b| b.demand_permille),
+                scan_timings: blocks.as_ref().and_then(|cache| scans.report(cache)),
             }),
         };
         if mux
@@ -115,5 +172,40 @@ async fn memory_moved(
             return;
         }
         tokio::time::sleep(REPORT_GAP).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_times_exclude_old_reads_and_expire_after_idle_periods() {
+        let now = Instant::now();
+        let mut window = ScanWindow::default();
+        let stats = |reads| PeerReadStats {
+            held_reads: reads,
+            held_read_bytes: reads * 1_000_000,
+            held_read_micros: reads * 4_000,
+            ..Default::default()
+        };
+        window.update(now, stats(100), None);
+        window.update(now + REPORT_EVERY, stats(101), None);
+        assert_eq!(window.timings, None);
+        window.update(
+            now + REPORT_EVERY * 2,
+            stats(110),
+            Some(Duration::from_millis(15)),
+        );
+        assert_eq!(
+            window.timings,
+            Some(ScanTimings {
+                store_first_byte_us: 15_000,
+                held_read_us: 4_000,
+                held_bytes_per_second: 250_000_000,
+            })
+        );
+        window.update(now + REPORT_EVERY * 13, stats(110), None);
+        assert_eq!(window.timings, None);
     }
 }

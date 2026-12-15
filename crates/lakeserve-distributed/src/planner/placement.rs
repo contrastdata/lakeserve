@@ -4,6 +4,8 @@
 //! group `i` of every scan on the same worker, which reads all the groups' files and none of the
 //! others'.
 
+mod timing;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -14,7 +16,9 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::ExecutionPlan;
-use lakeserve_common_datafusion::scan::{MAX_PLANNED_FILES, PlannedReads, Steered};
+use lakeserve_common_datafusion::scan::{
+    MAX_PLANNED_FILES, PlannedReads, Steered, is_scoped_store_url,
+};
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::{PlannedFile, PlannedRead};
@@ -194,13 +198,25 @@ impl StagePlanner<'_> {
             true => None,
             false => self.shares.as_deref(),
         };
-        let (mut assignments, placed) = assign(
-            self.workers,
-            units,
-            ranking,
-            shares,
-            super::split::load_bound(self.options.fanout_load_bound, peer_reads),
-        );
+        let (mut assignments, placed) = if let Some(capacity) = shares
+            && peer_reads
+            && self.options.fanout_load_bound == 0.0
+            && units.first().is_some_and(|unit| unit.group.is_none())
+            && partitioned
+                .iter()
+                .all(|scan| !is_scoped_store_url(&scan.config.object_store_url))
+            && let Some(schedule) = timing::Schedule::for_load(self, capacity)
+        {
+            schedule.assign(self.workers, units)
+        } else {
+            assign(
+                self.workers,
+                units,
+                ranking,
+                shares,
+                super::split::load_bound(self.options.fanout_load_bound, peer_reads),
+            )
+        };
         for assignment in &mut assignments {
             assignment.expected = idle
                 .get(assignment.worker)
@@ -323,6 +339,71 @@ impl Unit {
 /// The fewest units per worker a stage must have for loaded workers to shed some of them.
 const MIN_UNITS_PER_WORKER: usize = 4;
 
+fn sort_units(units: &mut [Unit]) {
+    units.sort_by(|a, b| {
+        b.bytes()
+            .cmp(&a.bytes())
+            .then_with(|| match (a.largest(), b.largest()) {
+                (Some(a), Some(b)) => largest_first(a, b),
+                _ => Ordering::Equal,
+            })
+    });
+}
+
+struct Placement {
+    assignments: Vec<Assignment>,
+    placed: PlacedBytes,
+}
+
+impl Placement {
+    fn new(workers: &[WorkerInfo]) -> Self {
+        let assignments = (0..workers.len())
+            .map(|worker| Assignment {
+                worker,
+                splits: BTreeMap::new(),
+                groups: None,
+                fallbacks: vec![],
+                expected: None,
+            })
+            .collect();
+        Self {
+            assignments,
+            placed: PlacedBytes::default(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        unit: Unit,
+        worker: usize,
+        home: usize,
+        ranking: impl FnOnce(&Unit) -> Vec<usize>,
+    ) {
+        let bytes = unit.bytes();
+        if home == worker {
+            self.placed.owner += bytes;
+        } else {
+            self.placed.other += bytes;
+        }
+        let assignment = &mut self.assignments[worker];
+        if assignment.fallbacks.is_empty() {
+            assignment.fallbacks = ranking(&unit);
+        }
+        if let Some(group) = unit.group {
+            assignment.groups.get_or_insert_default().push(group);
+        }
+        for (scan, split) in unit.splits {
+            assignment.splits.entry(scan).or_default().push(split);
+        }
+    }
+
+    fn finish(mut self) -> (Vec<Assignment>, PlacedBytes) {
+        self.assignments
+            .retain(|assignment| !assignment.splits.is_empty());
+        (self.assignments, self.placed)
+    }
+}
+
 /// Assigns units to workers by rendezvous hashing of their largest splits with bounded loads,
 /// largest first.
 ///
@@ -367,43 +448,12 @@ fn assign(
         total,
         largest.map_or(0, Unit::bytes),
     );
-    units.sort_by(|a, b| {
-        b.bytes()
-            .cmp(&a.bytes())
-            .then_with(|| match (a.largest(), b.largest()) {
-                (Some(a), Some(b)) => largest_first(a, b),
-                _ => Ordering::Equal,
-            })
-    });
+    sort_units(&mut units);
     let mut load = vec![0u64; workers.len()];
-    let mut placed = PlacedBytes::default();
-    let mut assignments: Vec<Assignment> = (0..workers.len())
-        .map(|worker| Assignment {
-            worker,
-            splits: BTreeMap::new(),
-            groups: None,
-            fallbacks: vec![],
-            expected: None,
-        })
-        .collect();
-    let mut place = |unit: Unit, owner: usize, fallbacks: Vec<usize>, load: &mut [u64]| {
-        let bytes = unit.bytes();
-        match fallbacks.first() == Some(&owner) {
-            true => placed.owner += bytes,
-            false => placed.other += bytes,
-        }
-        load[owner] += bytes;
-        let assignment = &mut assignments[owner];
-        if assignment.fallbacks.is_empty() {
-            // Reruns follow the ranking of no load, which a lost worker's loss changes anyway.
-            assignment.fallbacks = fallbacks;
-        }
-        if let Some(group) = unit.group {
-            assignment.groups.get_or_insert_default().push(group);
-        }
-        for (scan, split) in unit.splits {
-            assignment.splits.entry(scan).or_default().push(split);
-        }
+    let mut placement = Placement::new(workers);
+    let mut place = |unit: Unit, worker: usize, ranking: Vec<usize>, load: &mut [u64]| {
+        load[worker] += unit.bytes();
+        placement.push(unit, worker, ranking[0], |_| ranking);
     };
     match (&single, shares) {
         (Some(ranking), _) => {
@@ -451,8 +501,7 @@ fn assign(
             }
         }
     }
-    assignments.retain(|a| !a.splits.is_empty());
-    (assignments, placed)
+    placement.finish()
 }
 
 /// The worker that each of `splits` goes to when a stage spreads them, each a unit of its own, as
@@ -598,7 +647,7 @@ mod tests {
         }
     }
 
-    fn ranges(count: usize, bytes: u64) -> Vec<Unit> {
+    pub(super) fn ranges(count: usize, bytes: u64) -> Vec<Unit> {
         (0..count)
             .map(|i| split(&format!("s3://b/t/f{i}"), bytes))
             .collect()

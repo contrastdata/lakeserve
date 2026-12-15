@@ -58,6 +58,13 @@ message WorkerRouting {
   // at most 2000: the CPU's demand, which goes on beyond a busy CPU. Other processes' tasks count
   // as far as the worker's own wait alike. Absent where the kernel does not count waits.
   optional uint32 cpu_demand_permille = 6;
+  ScanTimings scan_timings = 7;
+}
+
+message ScanTimings {
+  uint64 store_first_byte_us = 1;
+  uint64 held_read_us = 2;
+  uint64 held_bytes_per_second = 3;
 }
 
 // A worker's query memory. `free` and `room` count what the worker holds beyond what its
@@ -688,6 +695,7 @@ message WorkRelease {
   optional bool peer_default = 11;
   repeated fixed64 local_pieces = 12;
   repeated fixed64 other_remote_pieces = 13;
+  optional uint64 store_cost_us = 14;
 }
 
 // The files a worker gave up, as ranges of the pieces its task was given.

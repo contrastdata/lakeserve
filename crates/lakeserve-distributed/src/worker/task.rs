@@ -275,6 +275,7 @@ async fn run_plan(
     )
     .await?;
     let (plan, ranges) = crate::repeated_reads::share(&ctx, plan)?;
+    let (plan, limit) = crate::progressive_limit::install(&ctx, plan)?;
     // Last: a scan rebuilt after it would not read the queue it installs.
     let mut steering = Steering::default();
     let plan = install(
@@ -293,6 +294,7 @@ async fn run_plan(
     )?;
     let _ = stage.set(Arc::clone(&plan));
     let outcome = send_output(Arc::clone(&plan), Arc::clone(&ctx), &worker.encoder, sender).await;
+    drop(limit);
     drop(steering);
     drop(ranges);
     if outcome.is_ok() {

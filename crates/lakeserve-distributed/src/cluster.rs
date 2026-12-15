@@ -282,22 +282,8 @@ impl Cluster {
         choices.insert(key, memory);
     }
 
-    /// `worker`'s CPU demand as it last reported: how busy its CPU was plus the tasks that
-    /// waited for one, per core, in thousandths (1000 is a CPU just saturated); `None` if it has
-    /// not reported lately, or its kernel does not count waits.
-    pub(crate) fn cpu_demand_permille(&self, worker: &str) -> Option<u32> {
-        let reports = self.0.coordinator.routing();
-        reports.get(worker)?.routing.cpu_demand_permille
-    }
-
-    /// The share of `worker`'s CPU that is taken, from 0 to 1, as it last reported: its CPU
-    /// demand up to a saturated CPU, or how busy it was where its kernel does not count waits;
-    /// `None` if it has not reported lately.
-    pub(crate) fn cpu_load(&self, worker: &str) -> Option<f64> {
-        let reports = self.0.coordinator.routing();
-        let routing = &reports.get(worker)?.routing;
-        let permille = routing.cpu_demand_permille.or(routing.cpu_busy_permille)?;
-        Some((f64::from(permille) / 1000.0).clamp(0.0, 1.0))
+    pub(crate) fn routing(&self) -> HashMap<String, lakeserve_mesh::RoutingReport> {
+        self.0.coordinator.routing()
     }
 
     /// The share each worker takes of work placed on the workers now, from how busy their CPUs

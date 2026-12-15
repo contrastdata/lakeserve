@@ -57,13 +57,17 @@ impl IoRate {
     /// The `q` quantile of the latencies to a first byte measured lately: of the latest
     /// [`SAMPLES`] within the window, if any.
     pub fn first_byte_quantile(&self, q: f64) -> Option<Duration> {
+        self.quantile_after(q, 1)
+    }
+
+    pub(super) fn quantile_after(&self, q: f64, samples: usize) -> Option<Duration> {
         let state = self.state.lock().ok()?;
         let now = Instant::now();
         let mut recent: Vec<Duration> = (state.samples.iter())
             .filter(|&&(_, at)| now.saturating_duration_since(at) <= WINDOW)
             .map(|&(latency, _)| latency)
             .collect();
-        if recent.is_empty() {
+        if recent.len() < samples.max(1) {
             return None;
         }
         let rank = ((recent.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
@@ -139,11 +143,13 @@ mod tests {
     fn quantiles_of_first_byte_latency_come_from_the_latest_samples() {
         let io = IoRate::default();
         assert_eq!(io.first_byte_quantile(0.5), None);
+        assert_eq!(io.quantile_after(0.5, 8), None);
         let now = Instant::now();
         for ms in 1..=100 {
             io.latency(Duration::from_millis(ms), now);
         }
         assert_eq!(io.first_byte_quantile(0.5), Some(Duration::from_millis(51)));
+        assert_eq!(io.quantile_after(0.5, 8), Some(Duration::from_millis(51)));
         assert_eq!(
             io.first_byte_quantile(0.95),
             Some(Duration::from_millis(95))

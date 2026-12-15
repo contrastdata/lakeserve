@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- On a cluster, the coordinator can skip probe files before worker placement using join
+  keys it already computed for build sharing or adaptive join distribution. Set
+  `lakeserve.distributed.prune_evaluated_builds=false` to disable this. Evaluating builds
+  solely for pruning still requires `lakeserve.distributed.join_pruning=true`.
 - `glue` catalogs hold table state as `iceberg_rest` and `iceberg_local` catalogs do, with the same
   code: state past `table_revalidate_secs` is used at once while one background request revalidates
   it, instead of every query waiting for Glue, and `table_max_staleness_secs`, `table_max_entries`
@@ -216,6 +220,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reattach a path that has since been garbage-collected.
 
 ### Faster
+
+- Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
+  Scans with at least eight streams can start with two files or row groups when statistics
+  suggest each could fill the limit. The scan opens more as readers fall short. If the
+  first reads stall, two more can start after 6 ms and all can read after 12 ms.
+  Ordered scans, single-file scans and scans without usable estimates keep their
+  usual parallelism.
 
 - For Iceberg lookups on local files, planning reads a Parquet file's Bloom filter headers
   and blocks in one batch. It weighs the ranges read to rule files out against those read

@@ -7,6 +7,7 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::common::key_summary::{KeyKind, KeySummary};
 use datafusion::common::{Result, ScalarValue};
+use datafusion_spark::function::hash::murmur3::spark_compatible_murmur3_hash;
 use lakeserve_iceberg::utils::transform::{bucket_bytes, bucket_decimal, bucket_int, bucket_long};
 
 /// The pruning set of one join key: the summary of the build side's non-null values, which the
@@ -23,6 +24,9 @@ pub struct KeySet {
 }
 
 impl KeySet {
+    /// Maximum size of a bucket lookup, regardless of the partition specification.
+    const MAX_BUCKETS: u32 = 1 << 16;
+
     /// The most intervals of the summary: the exact set of a build of the most rows the pass
     /// evaluates.
     pub const MAX_INTERVALS: usize = 1 << 20;
@@ -82,7 +86,7 @@ impl KeySet {
             .strip_prefix("iceberg.bucket(")?
             .strip_suffix(')')?;
         // Bound the lookup table even when a table declares billions of buckets.
-        if count == 0 || count > 1 << 16 {
+        if count == 0 || count > Self::MAX_BUCKETS {
             return None;
         }
         let arrays = self.arrays.as_ref()?;
@@ -116,11 +120,13 @@ impl KeySet {
                     .iter()
                     .flatten()
                     .for_each(|key| set(bucket_int(key, count))),
-                (decimal, DataType::Decimal128(_, _)) if decimal.starts_with("decimal") => array
-                    .as_primitive::<Decimal128Type>()
-                    .iter()
-                    .flatten()
-                    .for_each(|key| set(bucket_decimal(key, count))),
+                (decimal, DataType::Decimal128(_, scale)) if decimal_matches(decimal, *scale) => {
+                    array
+                        .as_primitive::<Decimal128Type>()
+                        .iter()
+                        .flatten()
+                        .for_each(|key| set(bucket_decimal(key, count)))
+                }
                 ("string", DataType::Utf8) => array
                     .as_string::<i32>()
                     .iter()
@@ -156,6 +162,73 @@ impl KeySet {
         }
         Some(bits)
     }
+
+    /// Hash at most `count` distinct values from the complete build. A key seen
+    /// only in the last row is included. Colliding keys set the same bit.
+    pub fn buckets_from_summary(&self, function: &str, count: u32) -> Option<Vec<bool>> {
+        if count == 0 || count > Self::MAX_BUCKETS {
+            return None;
+        }
+        let keys = self.summary.exact_integer_keys(count as usize)?;
+        let argument = function
+            .strip_prefix("iceberg.bucket(")?
+            .strip_suffix(')')?;
+        // Match the transform once per layout, including the decimal scale.
+        match (argument, &self.data_type) {
+            ("long", DataType::Int64)
+            | ("timestamp" | "timestamptz", DataType::Timestamp(TimeUnit::Microsecond, _)) => {
+                hash_keys(keys, count, |key| {
+                    Some(integer_bucket(i64::try_from(key).ok()?, count))
+                })
+            }
+            ("int", DataType::Int32) | ("date", DataType::Date32) => {
+                hash_keys(keys, count, |key| {
+                    Some(integer_bucket(i32::try_from(key).ok()?.into(), count))
+                })
+            }
+            (decimal, DataType::Decimal128(_, scale)) if decimal_matches(decimal, *scale) => {
+                hash_keys(keys, count, |key| Some(bucket_decimal(key, count)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Iceberg hashes integers as eight little-endian bytes, sign extending
+/// 32-bit values. With seed zero and two full words the inlined Spark hash
+/// matches Murmur3 exactly. Its handling of partial words differs, so this
+/// shortcut must never be used for decimals or variable-length keys.
+fn integer_bucket(key: i64, count: u32) -> i32 {
+    let hash = spark_compatible_murmur3_hash(key.to_le_bytes(), 0);
+    ((hash & i32::MAX as u32) % count) as i32
+}
+
+fn hash_keys(
+    keys: impl Iterator<Item = i128>,
+    count: u32,
+    bucket: impl Fn(i128) -> Option<i32>,
+) -> Option<Vec<bool>> {
+    let mut bits = vec![false; count as usize];
+    for key in keys {
+        bits[bucket(key)? as usize] = true;
+    }
+    Some(bits)
+}
+
+/// Decimal partition values are hashed unscaled. A change of precision
+/// preserves their representation, but a change of scale does not.
+fn decimal_matches(argument: &str, scale: i8) -> bool {
+    let Some((precision, stored)) = argument
+        .strip_prefix("decimal(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.split_once(','))
+    else {
+        return false;
+    };
+    precision
+        .parse::<u8>()
+        .is_ok_and(|p| (1..=38).contains(&p) && (0..=p as i8).contains(&scale))
+        && stored.parse::<i8>() == Ok(scale)
 }
 
 /// A complete build's pruning keys and, when retained, the compact batches the
@@ -190,5 +263,37 @@ impl PruningBuild {
             self.batch_bytes + b.capacity() * size_of::<RecordBatch>()
         });
         size_of::<Self>() + self.sets.capacity() * size_of::<Option<Arc<KeySet>>>() + keys + batches
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integer_buckets_match_iceberg() {
+        let mut state = 17_u64;
+        let signed = [
+            i64::MIN,
+            i64::MAX,
+            i32::MIN as i64,
+            i32::MAX as i64,
+            -1,
+            0,
+            1,
+        ];
+        for key in signed.into_iter().chain((0..10_000).map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            state as i64
+        })) {
+            for count in [1, 3, 32, 127, 4096, 65_535, KeySet::MAX_BUCKETS] {
+                assert_eq!(integer_bucket(key, count), bucket_long(key, count));
+                let short = key as i32;
+                assert_eq!(
+                    integer_bucket(short.into(), count),
+                    bucket_int(short, count)
+                );
+            }
+        }
     }
 }
