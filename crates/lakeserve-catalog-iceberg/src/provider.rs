@@ -1619,6 +1619,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
     ) -> CatalogResult<TableStatus> {
         self.get_table_status(database, table, TableLoad::Commit)
             .await
+            .map(crate::table_state::commit_status)
     }
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {

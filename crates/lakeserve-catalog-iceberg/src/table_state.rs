@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use lakeserve_catalog::table_state::{self, TableVersion};
 pub(crate) use lakeserve_catalog::table_state::{FetchError, TableKey, TableStateOptions};
+use lakeserve_common_datafusion::catalog::{TableKind, TableStatus};
 
 use crate::TableMetadataFiles;
 use crate::r#gen::{LoadTableResult, TableMetadata};
@@ -64,6 +65,22 @@ pub(crate) fn table_states(
     }
 }
 
+/// Keep the catalog's display of the statistics files out of write options.
+/// These two synthetic properties grow with the snapshot history and would be
+/// copied into every insert plan. Writes read statistics from the versioned
+/// metadata. Leave the cached status intact for DESCRIBE EXTENDED.
+pub(crate) fn commit_status(mut status: TableStatus) -> TableStatus {
+    if let TableKind::Table { properties, .. } = &mut status.kind {
+        properties.retain(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "metadata.statistics" | "metadata.partition-statistics"
+            )
+        });
+    }
+    status
+}
+
 /// Holds the metadata a successful commit returned as fresh state, with what else the held
 /// load result carries (its configuration and credentials), so that later queries see the
 /// commit without a request. Without held state, nothing is held: the commit's answer lacks
@@ -76,10 +93,14 @@ pub(crate) fn hold_commit(
     etag: Option<String>,
 ) {
     states.committed(key, etag, |previous| {
-        let mut result = previous?.clone();
-        result.metadata_location = Some(metadata_location.to_string());
-        result.metadata = Box::new(metadata.clone());
-        Some(result)
+        // Carry over the access state without cloning the previous snapshot history.
+        let previous = previous?;
+        Some(LoadTableResult {
+            config: previous.config.clone(),
+            storage_credentials: previous.storage_credentials.clone(),
+            metadata_location: Some(metadata_location.to_string()),
+            metadata: Box::new(metadata.clone()),
+        })
     });
 }
 

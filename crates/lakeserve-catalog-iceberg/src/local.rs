@@ -998,7 +998,9 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         database: &Namespace,
         table: &str,
     ) -> CatalogResult<TableStatus> {
-        self.get_table_status(database, table, true).await
+        self.get_table_status(database, table, true)
+            .await
+            .map(crate::table_state::commit_status)
     }
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {

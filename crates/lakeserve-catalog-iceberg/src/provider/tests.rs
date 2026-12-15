@@ -2043,6 +2043,53 @@ fn metadata_with_snapshots(location: &str, snapshot_ids: &[i64]) -> serde_json::
     })
 }
 
+#[test]
+fn commit_options_omit_statistics_history_but_describe_keeps_it() {
+    let mut metadata = metadata_with_snapshots("s3://bucket/table/", &[1, 2]);
+    metadata["partition-statistics"] = serde_json::json!([{
+        "snapshot-id": 2,
+        "statistics-path": "s3://bucket/table/metadata/partitions-2.parquet",
+        "file-size-in-bytes": 100,
+    }]);
+    metadata["properties"] = serde_json::json!({"lakeserve.ingest.batch-statements": "16"});
+    let location = "s3://bucket/table/metadata/v2.metadata.json";
+    let result: crate::r#gen::LoadTableResult = serde_json::from_value(serde_json::json!({
+        "metadata-location": location,
+        "metadata": metadata,
+    }))
+    .unwrap();
+    let status = IcebergRestCatalogProvider::load_table_result_to_status(
+        "catalog",
+        &Namespace::try_from(vec!["db".to_string()]).unwrap(),
+        "events",
+        &result,
+    )
+    .unwrap();
+    let display = status.kind.properties();
+    assert!(
+        display
+            .iter()
+            .any(|(k, v)| k == "metadata.statistics" && v.contains("stats-2.puffin"))
+    );
+    assert!(
+        display.iter().any(
+            |(k, v)| k == "metadata.partition-statistics" && v.contains("partitions-2.parquet")
+        )
+    );
+    let status = crate::table_state::commit_status(status);
+    let properties: HashMap<_, _> = status
+        .kind
+        .properties()
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(properties[METADATA_LOCATION_KEY], location);
+    assert_eq!(properties["metadata.current-snapshot-id"], "2");
+    assert_eq!(properties["lakeserve.ingest.batch-statements"], "16");
+    assert!(!properties.contains_key("metadata.statistics"));
+    assert!(!properties.contains_key("metadata.partition-statistics"));
+}
+
 #[tokio::test]
 async fn prepare_loads_the_configuration_once() {
     let server = MockServer::start().await;
