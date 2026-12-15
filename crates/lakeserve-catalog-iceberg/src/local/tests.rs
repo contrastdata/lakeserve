@@ -141,6 +141,7 @@ fn commit_request(
             .map(|u| serde_json::to_value(u).unwrap())
             .collect(),
         expected_local_metadata_location: None,
+        metadata_location_only: false,
         payload: None,
     }
 }
@@ -469,6 +470,45 @@ async fn commits_keep_previous_metadata_files_as_the_table_properties_say() {
             .collect::<Vec<_>>(),
         ["v3.metadata.json", "v4.metadata.json"]
     );
+}
+
+#[tokio::test]
+async fn location_only_is_opt_in_and_still_publishes_the_full_table() {
+    let dir = TempDir::new().unwrap();
+    let catalog = catalog(&dir);
+    let db = namespace(&["db"]);
+    create_namespace(&catalog, &["db"]).await;
+    catalog
+        .create_table(&db, "t", create_options(vec![]))
+        .await
+        .unwrap();
+    for (value, compact) in [("one", true), ("two", false)] {
+        let mut request = commit_request(vec![], set_property("k", value));
+        request.metadata_location_only = compact;
+        let LakehouseCommitOutcome::Committed {
+            payload: Some(reply),
+            ..
+        } = catalog
+            .commit_lakehouse_table(&db, "t", request)
+            .await
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let status = catalog.get_table(&db, "t").await.unwrap();
+        assert_eq!(reply["metadata-location"], metadata_location(&status));
+        assert_eq!(property(&status, "k").as_deref(), Some(value));
+        assert_eq!(reply.get("metadata").is_none(), compact);
+        if !compact {
+            assert_eq!(reply["metadata"]["properties"]["k"], value);
+        }
+        let path = url::Url::parse(&metadata_location(&status))
+            .unwrap()
+            .to_file_path()
+            .unwrap();
+        let disk = TableMetadata::from_json(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(disk.properties["k"], value);
+    }
 }
 
 #[tokio::test]

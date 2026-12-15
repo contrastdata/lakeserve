@@ -72,8 +72,9 @@ use crate::physical_plan::commit::validation::{CommitValidation, PendingCommit};
 use crate::spec::catalog::TableUpdate;
 use crate::spec::partition::UnboundPartitionSpec;
 use crate::spec::{
-    DataContentType, DataFile, DataFileFormat, Literal, MAIN_BRANCH, PartitionKey, PartitionSpec,
-    Schema as IcebergSchema, Snapshot, StructType, TableMetadata, TableRequirement, Type,
+    DataContentType, DataFile, DataFileFormat, FormatVersion, Literal, MAIN_BRANCH, PartitionKey,
+    PartitionSpec, Schema as IcebergSchema, Snapshot, StructType, TableMetadata, TableRequirement,
+    Type,
 };
 use crate::table::metadata_file_gone;
 use crate::table::metadata_loader::{
@@ -527,6 +528,7 @@ impl IcebergCommitExec {
         statement: &mut CommitStatement,
     ) -> Result<CatalogCommitOutcome> {
         let result = IcebergCatalogCommitCoordinator::new(context.as_ref(), catalog_table)
+            .with_location_only()
             .commit(
                 lakehouse_table,
                 requirements,
@@ -1424,13 +1426,14 @@ impl ExecutionPlan for IcebergCommitExec {
                             return Ok::<_, DataFusionError>(Some((
                                 catalog_metadata_location,
                                 latest_meta,
-                                table_meta.as_ref().clone(),
+                                table_meta,
                             )));
                         }
                         match load_metadata_file_bytes(&object_store, &latest_meta).await {
                             Ok(bytes) => {
-                                let table_meta =
-                                    TableMetadata::from_json(&bytes).map_err(external_error)?;
+                                let table_meta = Arc::new(
+                                    TableMetadata::from_json(&bytes).map_err(external_error)?
+                                );
                                 return Ok(Some((
                                     catalog_metadata_location,
                                     latest_meta,
@@ -1579,7 +1582,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         .iter()
                         .any(|schema| schema.schema_id() == schema_id);
                     let should_set_current_schema = table_meta.current_schema_id != schema_id;
-                    Self::apply_schema_update(&mut table_meta, new_schema.clone())?;
+                    Self::apply_schema_update(Arc::make_mut(&mut table_meta), new_schema.clone())?;
                     if should_add_schema {
                         metadata_updates.push(TableUpdate::AddSchema {
                             schema: Box::new(new_schema),
@@ -1601,7 +1604,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         .iter()
                         .any(|partition_spec| partition_spec.spec_id() == spec_id);
                     let should_set_default_spec = table_meta.default_spec_id != spec_id;
-                    Self::apply_partition_spec_update(&mut table_meta, spec.clone())?;
+                    Self::apply_partition_spec_update(Arc::make_mut(&mut table_meta), spec.clone())?;
                     partition_spec_for_commit = spec;
                     if should_add_spec {
                         metadata_updates.push(TableUpdate::AddSpec {
@@ -1622,7 +1625,13 @@ impl ExecutionPlan for IcebergCommitExec {
                     table_meta.format_version,
                     SchemaFor::ExistingTable,
                 )?;
-                let row_lineage_start_row_id = table_meta.row_lineage_start_row_id();
+                // A catalog append sends updates against the base. Share that base with
+                // readers until an update actually needs to change its metadata.
+                if !table_meta.has_required_format_fields() {
+                    Arc::make_mut(&mut table_meta).ensure_required_format_fields();
+                }
+                let row_lineage_start_row_id = (table_meta.format_version >= FormatVersion::V3)
+                    .then(|| table_meta.next_row_id.unwrap_or(0));
 
                 // If metadata exists but there is no current snapshot (e.g. from a CREATE TABLE),
                 // bootstrap the first snapshot as a normal metadata version.
@@ -1766,7 +1775,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         &table_url,
                         &store_ctx,
                         &commit_info,
-                        table_meta,
+                        Arc::unwrap_or_clone(table_meta),
                         &latest_meta,
                         previous_metadata_file,
                         persist_strategy,
@@ -2080,7 +2089,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 };
                 let prepared_metadata = apply_snapshot_updates(
                     &table_url,
-                    &mut table_meta,
+                    Arc::make_mut(&mut table_meta),
                     &action_updates,
                     catalog_metadata_location.as_deref().map_or(
                         PreviousMetadataFile::ObjectPath(&latest_meta),

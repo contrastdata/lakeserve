@@ -120,14 +120,6 @@ pub struct MetadataLog {
     pub metadata_file: String,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum TableMetadataEnum {
-    V1(TableMetadata),
-    V2(TableMetadata),
-    V3(TableMetadata),
-}
-
 fn invalid_metadata(message: impl Into<String>) -> serde_json::Error {
     <serde_json::Error as serde::de::Error>::custom(message.into())
 }
@@ -257,6 +249,7 @@ impl TableMetadata {
         if let Some(sid) = snapshot_id {
             self.snapshots
                 .iter()
+                .rev()
                 .find(|snapshot| snapshot.snapshot_id() == sid)
         } else {
             None
@@ -271,53 +264,46 @@ impl TableMetadata {
     }
 
     pub fn from_json(data: &[u8]) -> Result<Self, serde_json::Error> {
-        log::trace!("Attempting to parse table metadata JSON");
-
-        match serde_json::from_slice::<serde_json::Value>(data) {
-            Ok(mut json_value) => {
-                normalize_v1_compatibility_fields(&mut json_value)?;
-                if let Some(obj) = json_value.as_object() {
-                    log::trace!("JSON fields present: {:?}", obj.keys().collect::<Vec<_>>());
-
-                    if let Some(refs) = obj.get("refs") {
-                        log::trace!("refs field: {:?}", refs);
-                    }
-                    if let Some(sort_orders) = obj.get("sort-orders") {
-                        log::trace!("sort-orders field: {:?}", sort_orders);
-                    }
-                    if let Some(stats) = obj.get("statistics") {
-                        log::trace!("statistics field: {:?}", stats);
-                    }
-                    if let Some(partition_stats) = obj.get("partition-statistics") {
-                        log::trace!("partition-statistics field: {:?}", partition_stats);
-                    }
+        // V2 and V3 already match the typed representation. Materializing a JSON
+        // tree and then buffering it again for an untagged enum costs a full copy
+        // of every historical snapshot and statistics file on each read.
+        let mut metadata = match serde_json::from_slice::<Self>(data) {
+            Ok(metadata) if metadata.format_version != FormatVersion::V1 => metadata,
+            parsed => {
+                // Even a V1 document which decodes directly needs the legacy
+                // schema and partition-spec validation. Preserve parse errors
+                // for newer formats rather than relaxing their validation.
+                let mut value: serde_json::Value = serde_json::from_slice(data)?;
+                if value
+                    .get("format-version")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(1)
+                {
+                    normalize_v1_compatibility_fields(&mut value)?;
+                    serde_json::from_value(value)?
+                } else {
+                    parsed?
                 }
-
-                log::trace!("Deserializing to TableMetadata struct");
-                let mut metadata = serde_json::from_value::<TableMetadataEnum>(json_value)
-                    .map_err(|e| {
-                        log::trace!("Failed to deserialize TableMetadata: {:?}", e);
-                        e
-                    })
-                    .map(|tm| match tm {
-                        TableMetadataEnum::V1(t)
-                        | TableMetadataEnum::V2(t)
-                        | TableMetadataEnum::V3(t) => t,
-                    })?;
-                if metadata.current_schema().is_none() {
-                    return Err(invalid_metadata(format!(
-                        "Cannot find schema with current-schema-id={} from schemas",
-                        metadata.current_schema_id
-                    )));
-                }
-                metadata.normalize_versioned_sequence_numbers();
-                Ok(metadata)
             }
-            Err(e) => {
-                log::trace!("Failed to parse as JSON: {:?}", e);
-                Err(e)
-            }
+        };
+        if metadata.current_schema().is_none() {
+            return Err(invalid_metadata(format!(
+                "Cannot find schema with current-schema-id={} from schemas",
+                metadata.current_schema_id
+            )));
         }
+        metadata.normalize_versioned_sequence_numbers();
+        Ok(metadata)
+    }
+
+    // The common catalog append can borrow a normalized base throughout the
+    // attempt. Only legacy or incomplete metadata needs a mutable copy.
+    pub(crate) fn has_required_format_fields(&self) -> bool {
+        self.format_version >= FormatVersion::V2
+            && self.table_uuid.is_some()
+            && !self.sort_orders.is_empty()
+            && self.default_sort_order_id.is_some()
+            && (self.format_version < FormatVersion::V3 || self.next_row_id.is_some())
     }
 
     pub fn ensure_required_format_fields(&mut self) {
@@ -365,12 +351,16 @@ impl TableMetadata {
 
     /// Serialize table metadata to JSON bytes
     pub fn to_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        if self.has_required_format_fields() {
+            return serde_json::to_vec(self);
+        }
         let mut metadata = self.clone();
         metadata.ensure_required_format_fields();
+        if metadata.format_version != FormatVersion::V1 {
+            return serde_json::to_vec(&metadata);
+        }
         let mut value = serde_json::to_value(&metadata)?;
-        if metadata.format_version == FormatVersion::V1
-            && let Some(object) = value.as_object_mut()
-        {
+        if let Some(object) = value.as_object_mut() {
             object.remove("last-sequence-number");
             if let Some(schema) = metadata.current_schema() {
                 object.insert("schema".to_string(), serde_json::to_value(schema)?);
@@ -449,6 +439,53 @@ mod tests {
                 .expect("serialized metadata JSON");
         assert_eq!(output["last-sequence-number"], 0);
         assert_eq!(output["snapshots"][0]["sequence-number"], 0);
+    }
+
+    #[test]
+    fn current_metadata_round_trips_snapshot_history_and_statistics() {
+        for version in [2, 3] {
+            let mut value = metadata_json(version, 9);
+            value["snapshots"][0]["summary"]["total-records"] = json!("123");
+            value["snapshot-log"] = json!([{"snapshot-id": 1, "timestamp-ms": 42}]);
+            value["statistics"] = json!([{
+                "snapshot-id": 1, "statistics-path": "stats.puffin",
+                "file-size-in-bytes": 42, "file-footer-size-in-bytes": 12,
+                "blob-metadata": [{"type": "custom", "snapshot-id": 1, "sequence-number": 9,
+                    "fields": [1], "properties": {"ndv": "123"}}]
+            }]);
+            let input = serde_json::to_vec(&value).expect("input");
+            let incomplete = TableMetadata::from_json(&input).expect("incomplete metadata");
+            assert!(!incomplete.has_required_format_fields());
+            let normalized = incomplete.to_json().expect("completed metadata");
+            assert!(incomplete.table_uuid.is_none());
+            let ready = TableMetadata::from_json(&normalized).expect("normalized metadata");
+            assert!(ready.has_required_format_fields());
+            let roundtrip: serde_json::Value =
+                serde_json::from_slice(&ready.to_json().expect("write")).expect("round trip");
+            assert_eq!(
+                roundtrip,
+                serde_json::from_slice::<serde_json::Value>(&normalized).expect("normalized JSON")
+            );
+            assert_eq!(roundtrip["statistics"], value["statistics"]);
+            assert_eq!(roundtrip["snapshot-log"], value["snapshot-log"]);
+            assert_eq!(roundtrip["snapshots"][0]["summary"]["total-records"], "123");
+            assert_eq!(roundtrip.get("next-row-id").is_some(), version == 3);
+        }
+    }
+
+    #[test]
+    fn modern_metadata_still_checks_schema_and_format() {
+        for version in [2, 3] {
+            let mut value = metadata_json(version, 9);
+            value["current-schema-id"] = json!(123);
+            let error = TableMetadata::from_json(&serde_json::to_vec(&value).expect("input"))
+                .expect_err("unknown schema");
+            assert!(error.to_string().contains("current-schema-id=123"));
+        }
+        assert!(
+            TableMetadata::from_json(&serde_json::to_vec(&metadata_json(4, 1)).expect("input"))
+                .is_err()
+        );
     }
 
     #[test]

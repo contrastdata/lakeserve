@@ -55,7 +55,7 @@ use lakeserve_iceberg::operations::purge::{is_not_found, reachable_files};
 use lakeserve_iceberg::operations::staged::StagedTable;
 use lakeserve_iceberg::spec::{TableMetadata, TableRequirement, TableUpdate};
 use lakeserve_iceberg::table::metadata_loader::{
-    load_metadata_file_bytes, metadata_file_version_from_path,
+    hadoop_metadata_file_names, load_metadata_file_bytes, metadata_file_version_from_path,
     metadata_location_to_object_path_string, table_metadata_location,
 };
 use lakeserve_iceberg::table::{load_present_table_metadata, metadata_file_gone};
@@ -261,11 +261,8 @@ impl IcebergLocalCatalogProvider {
         for_commit: bool,
     ) -> CatalogResult<TableStatus> {
         let result = self.load_table_result(database, table, for_commit).await?;
-        self.table_statuses.get(database, table, &result, |result| {
-            IcebergRestCatalogProvider::load_table_result_to_status(
-                &self.name, database, table, result,
-            )
-        })
+        self.table_statuses
+            .get(&self.name, database, table, &result, for_commit)
     }
 
     /// The table's current metadata and the location of its file, or `None` without a table.
@@ -374,7 +371,10 @@ impl IcebergLocalCatalogProvider {
             CatalogError::CommitRejected(format!("metadata versions of {display} are exhausted"))
         })?;
         let file =
-            MetadataFileCommit::prepare(&table_url, &metadata, next, MetadataFileStyle::Versioned)?;
+            MetadataFileCommit::prepare(&table_url, &metadata, next, MetadataFileStyle::Hadoop)?;
+        // Validate the held catalog representation before publication. A
+        // conversion failure must not turn a published commit into a rejection.
+        let result = load_table_result(file.location(), file.metadata_json())?;
         let store_context = StoreContext::new(Arc::clone(&store), &table_url)?;
         let key = Self::table_key(database, table);
         let catalog = self.clone();
@@ -424,11 +424,10 @@ impl IcebergLocalCatalogProvider {
                     None
                 }
             };
-            let result = load_table_result(&location, &metadata)?;
             catalog.files.cache.insert_table_metadata(
                 location.clone(),
                 Arc::new(metadata),
-                file.json_bytes(),
+                file.metadata_json().len(),
             );
             hold_commit(&catalog.table_states, &key, &location, &result.metadata, tag);
             Ok(result)
@@ -998,9 +997,7 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
         database: &Namespace,
         table: &str,
     ) -> CatalogResult<TableStatus> {
-        self.get_table_status(database, table, true)
-            .await
-            .map(crate::table_state::commit_status)
+        self.get_table_status(database, table, true).await
     }
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
@@ -1141,6 +1138,7 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
             context,
             format,
             expected_local_metadata_location,
+            metadata_location_only,
             requirements,
             updates,
             payload,
@@ -1185,6 +1183,9 @@ impl CatalogProvider for IcebergLocalCatalogProvider {
             .await?;
         let payload = match payload {
             Some(payload) => payload,
+            None if metadata_location_only => {
+                serde_json::json!({"metadata-location": result.metadata_location})
+            }
             None => serde_json::to_value(r#gen::CommitTableResponse {
                 metadata_location: result.metadata_location.unwrap_or_default(),
                 metadata: result.metadata,
@@ -1386,23 +1387,13 @@ fn object_tag(object: &ObjectMeta) -> String {
     }
 }
 
-/// The names the metadata file of a version may have, as Iceberg's Hadoop catalog looks for
-/// them: uncompressed, then compressed with gzip in the current and the earlier naming.
-fn metadata_file_names(version: i32) -> [String; 3] {
-    [
-        format!("v{version}.metadata.json"),
-        format!("v{version}.gz.metadata.json"),
-        format!("v{version}.metadata.json.gz"),
-    ]
-}
-
 /// The metadata file of `version` in `metadata`, the metadata directory of a table.
 async fn metadata_file(
     store: &dyn ObjectStore,
     metadata: &Path,
     version: i32,
 ) -> object_store::Result<Option<ObjectMeta>> {
-    let paths = metadata_file_names(version).map(|name| metadata.clone().join(name));
+    let paths = hadoop_metadata_file_names(version).map(|name| metadata.clone().join(name));
     for head in futures::future::join_all(paths.iter().map(|path| store.head(path))).await {
         match head {
             Ok(object) => return Ok(Some(object)),
@@ -1474,14 +1465,8 @@ async fn current_metadata_file(
 }
 
 /// The load result of the metadata file at `location`, as a REST catalog would return it.
-fn load_table_result(
-    location: &str,
-    metadata: &TableMetadata,
-) -> CatalogResult<r#gen::LoadTableResult> {
-    let json = metadata
-        .to_json()
-        .map_err(|e| CatalogError::External(format!("Invalid Iceberg table metadata: {e}")))?;
-    let metadata = serde_json::from_slice(&json)
+fn load_table_result(location: &str, json: &[u8]) -> CatalogResult<r#gen::LoadTableResult> {
+    let metadata = serde_json::from_slice(json)
         .map_err(|e| CatalogError::External(format!("Invalid Iceberg table metadata: {e}")))?;
     Ok(r#gen::LoadTableResult {
         config: None,
@@ -1538,7 +1523,11 @@ async fn fetch_table(
         .cache
         .decode_table_metadata(&location, &bytes)
         .map_err(|e| FetchError::Unavailable(failed(e.to_string())))?;
-    let result = load_table_result(&location, &metadata).map_err(FetchError::Failed)?;
+    // External metadata can require normalization before the REST projection.
+    let json = metadata
+        .to_json()
+        .map_err(|e| FetchError::Failed(failed(e.to_string())))?;
+    let result = load_table_result(&location, &json).map_err(FetchError::Failed)?;
     Ok(Fetched::Loaded {
         result,
         etag: Some(tag),

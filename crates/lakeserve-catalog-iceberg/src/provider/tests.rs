@@ -149,6 +149,7 @@ impl TestContext {
                     requirements: vec![],
                     updates: vec![],
                     expected_local_metadata_location: None,
+                    metadata_location_only: false,
                     payload: None,
                 },
             )
@@ -2058,13 +2059,15 @@ fn commit_options_omit_statistics_history_but_describe_keeps_it() {
         "metadata": metadata,
     }))
     .unwrap();
-    let status = IcebergRestCatalogProvider::load_table_result_to_status(
-        "catalog",
-        &Namespace::try_from(vec!["db".to_string()]).unwrap(),
-        "events",
-        &result,
-    )
-    .unwrap();
+    let result = Arc::new(result);
+    let statuses = TableStatuses::new(4);
+    let namespace = Namespace::try_from(vec!["db".to_string()]).unwrap();
+    let get = |commit| {
+        statuses
+            .get("catalog", &namespace, "events", &result, commit)
+            .unwrap()
+    };
+    let status = get(false);
     let display = status.kind.properties();
     assert!(
         display
@@ -2076,7 +2079,9 @@ fn commit_options_omit_statistics_history_but_describe_keeps_it() {
             |(k, v)| k == "metadata.partition-statistics" && v.contains("partitions-2.parquet")
         )
     );
-    let status = crate::table_state::commit_status(status);
+    let status = get(true);
+    assert_eq!(get(false).kind.properties(), display);
+    assert_eq!(get(true).kind.properties(), status.kind.properties());
     let properties: HashMap<_, _> = status
         .kind
         .properties()
@@ -2375,6 +2380,7 @@ async fn commit(catalog: &IcebergRestCatalogProvider) -> CatalogResult<Lakehouse
                 requirements: vec![],
                 updates: vec![],
                 expected_local_metadata_location: None,
+                metadata_location_only: false,
                 payload: None,
             },
         )
@@ -2788,6 +2794,7 @@ impl TestContext {
                     requirements: vec![serde_json::json!({"type": "assert-create"})],
                     updates: create_transaction_updates(),
                     expected_local_metadata_location: None,
+                    metadata_location_only: false,
                     payload: None,
                 },
             )

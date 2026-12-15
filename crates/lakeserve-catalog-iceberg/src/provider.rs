@@ -553,9 +553,9 @@ impl IcebergRestCatalogProvider {
                 self.load_table_result(database, table, None, load).await?
             }
         };
-        self.table_statuses.get(database, table, &result, |result| {
-            Self::load_table_result_to_status(&self.name, database, table, result)
-        })
+        let for_commit = matches!(load, TableLoad::Commit);
+        self.table_statuses
+            .get(&self.name, database, table, &result, for_commit)
     }
 
     /// The keys of a table's held state, with and without vended credentials.
@@ -765,6 +765,16 @@ impl IcebergRestCatalogProvider {
         database: &Namespace,
         table: &str,
         result: &crate::r#gen::LoadTableResult,
+    ) -> CatalogResult<TableStatus> {
+        Self::table_status(catalog, database, table, result, false)
+    }
+
+    pub(crate) fn table_status(
+        catalog: &str,
+        database: &Namespace,
+        table: &str,
+        result: &crate::r#gen::LoadTableResult,
+        for_commit: bool,
     ) -> CatalogResult<TableStatus> {
         log::trace!(
             "Iceberg REST table load result: catalog={}, database={:?}, table={}, metadata.location={:?}, metadata-location={:?}",
@@ -988,13 +998,15 @@ impl IcebergRestCatalogProvider {
         if let Some(v) = last_sequence_number {
             properties.insert("metadata.last-sequence-number".to_string(), v.to_string());
         }
-        if let Some(v) = statistics {
+        // Statistics are display properties. Writes read them from the versioned
+        // metadata and must not carry every historical file through the plan.
+        if !for_commit && let Some(v) = statistics {
             properties.insert(
                 "metadata.statistics".to_string(),
                 serde_json::to_string(&v).unwrap_or_default(),
             );
         }
-        if let Some(v) = partition_statistics {
+        if !for_commit && let Some(v) = partition_statistics {
             properties.insert(
                 "metadata.partition-statistics".to_string(),
                 serde_json::to_string(&v).unwrap_or_default(),
@@ -1619,7 +1631,6 @@ impl CatalogProvider for IcebergRestCatalogProvider {
     ) -> CatalogResult<TableStatus> {
         self.get_table_status(database, table, TableLoad::Commit)
             .await
-            .map(crate::table_state::commit_status)
     }
 
     async fn list_tables(&self, database: &Namespace) -> CatalogResult<Vec<TableStatus>> {
@@ -1822,6 +1833,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                             .collect::<Result<_, _>>()
                             .map_err(|error| CatalogError::External(error.to_string()))?,
                         expected_local_metadata_location: None,
+                        metadata_location_only: false,
                         payload: None,
                     },
                 )
@@ -1864,6 +1876,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         let LakehouseCommitRequest {
             context,
             format,
+            metadata_location_only,
             requirements,
             updates,
             payload,
@@ -2023,6 +2036,9 @@ impl CatalogProvider for IcebergRestCatalogProvider {
         }
         let payload = match payload {
             Some(payload) => Some(payload),
+            None if metadata_location_only => {
+                Some(serde_json::json!({"metadata-location": response.metadata_location}))
+            }
             None => Some(serde_json::to_value(response).map_err(|e| {
                 CatalogError::External(format!("Failed to serialize commit response: {e}"))
             })?),

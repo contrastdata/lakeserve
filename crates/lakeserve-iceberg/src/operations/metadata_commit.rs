@@ -17,7 +17,7 @@ use crate::spec::{
     FormatVersion, MetadataLog, Schema, SnapshotLog, TableMetadata, TableRequirement, TableUpdate,
 };
 use crate::table::metadata_loader::{
-    encode_metadata_file, metadata_file_extension_from_properties,
+    hadoop_metadata_file_names, metadata_file_extension_from_properties, metadata_file_payload,
     metadata_location_to_object_path, table_metadata_location, write_version_hint,
 };
 use crate::utils::external_error;
@@ -32,7 +32,10 @@ const LAST_ADDED: i32 = -1;
 
 #[derive(Clone, Copy)]
 pub enum MetadataFileStyle {
+    /// Path tables can have both numbered and UUID-suffixed names.
     Versioned,
+    /// A locked Hadoop catalog discovers versions by their three exact names.
+    Hadoop,
     Unique,
 }
 
@@ -54,7 +57,7 @@ pub struct MetadataFileCommit {
     path: Path,
     location: String,
     /// The metadata as JSON, before the file's codec.
-    json: Vec<u8>,
+    json: Bytes,
     bytes: Bytes,
     version: i32,
     style: MetadataFileStyle,
@@ -68,10 +71,10 @@ impl MetadataFileCommit {
         version: i32,
         style: MetadataFileStyle,
     ) -> Result<Self> {
-        let json = metadata.to_json().map_err(external_error)?;
+        let json = Bytes::from(metadata.to_json().map_err(external_error)?);
         let extension = metadata_file_extension_from_properties(&metadata.properties)?;
         let (file, version_hint) = match style {
-            MetadataFileStyle::Versioned => (
+            MetadataFileStyle::Versioned | MetadataFileStyle::Hadoop => (
                 format!("metadata/v{version}{extension}"),
                 version.to_string(),
             ),
@@ -81,12 +84,12 @@ impl MetadataFileCommit {
             }
         };
         let location = table_metadata_location(table_url, &file)?;
-        let bytes = encode_metadata_file(&file, &json).map_err(external_error)?;
+        let bytes = metadata_file_payload(&file, &json).map_err(external_error)?;
         Ok(Self {
             path: Path::from(file),
             location,
             json,
-            bytes: Bytes::from(bytes),
+            bytes,
             version,
             style,
             version_hint,
@@ -97,8 +100,9 @@ impl MetadataFileCommit {
         &self.location
     }
 
-    pub fn json_bytes(&self) -> usize {
-        self.json.len()
+    /// The exact document to be published, before file compression.
+    pub fn metadata_json(&self) -> &[u8] {
+        &self.json
     }
 
     /// Holds the written metadata in `cache` under its location.
@@ -165,24 +169,49 @@ impl MetadataFileCommit {
                 Ok(Found::Absent) | Err(_) => return Err(self.failed(error.to_string())),
             },
         }
-        if matches!(self.style, MetadataFileStyle::Versioned) {
-            let version_files = metadata_files_for_version(store, self.version)
-                .await
-                .map_err(|e| self.failed(format!("cannot list the files of its version: {e}")))?;
-            if version_files.iter().any(|file| file != self.path.as_ref()) {
-                match store.prefixed.delete(&self.path).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                    Err(error) => {
-                        return Err(self.failed(format!(
-                            "another file has its version, and removing it failed: {error}"
-                        )));
-                    }
+        if self.has_competing_version(store).await.map_err(|e| {
+            self.failed(format!("cannot check for another file of its version: {e}"))
+        })? {
+            match store.prefixed.delete(&self.path).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => {
+                    return Err(self.failed(format!(
+                        "another file has its version, and removing it failed: {error}"
+                    )));
                 }
-                return Ok(MetadataWriteOutcome::Conflict);
             }
+            return Ok(MetadataWriteOutcome::Conflict);
         }
         upload.hand_on();
         Ok(MetadataWriteOutcome::Written)
+    }
+
+    /// A Hadoop catalog publishes only vN files, under the table lock. Check
+    /// exactly the other encodings its readers recognize, even after a successful
+    /// conditional create. Listing the metadata directory here would stat every
+    /// old version, manifest, manifest list and statistics file on every append.
+    async fn has_competing_version(&self, store: &StoreContext) -> Result<bool> {
+        match self.style {
+            MetadataFileStyle::Unique => Ok(false),
+            MetadataFileStyle::Versioned => Ok(metadata_files_for_version(store, self.version)
+                .await?
+                .iter()
+                .any(|file| file != self.path.as_ref())),
+            MetadataFileStyle::Hadoop => {
+                for name in hadoop_metadata_file_names(self.version) {
+                    let path = Path::from("metadata").join(name);
+                    if path == self.path {
+                        continue;
+                    }
+                    match store.prefixed.head(&path).await {
+                        Ok(_) => return Ok(true),
+                        Err(object_store::Error::NotFound { .. }) => {}
+                        Err(error) => return Err(external_error(error)),
+                    }
+                }
+                Ok(false)
+            }
+        }
     }
 
     /// Whose file is at this file's path, if any.
@@ -205,7 +234,7 @@ impl MetadataFileCommit {
             self.path
         );
         match self.style {
-            MetadataFileStyle::Versioned => {
+            MetadataFileStyle::Versioned | MetadataFileStyle::Hadoop => {
                 DataFusionError::External(Box::new(CommitStateUnknownError(format!(
                     "{message}. A request still on its way may write it: check the table before \
                      retrying"

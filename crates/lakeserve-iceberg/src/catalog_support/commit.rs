@@ -124,6 +124,7 @@ impl IcebergCatalogCommitMode {
 pub(crate) struct IcebergCatalogCommitCoordinator<'a, C: SessionExtensionAccessor + ?Sized> {
     context: &'a C,
     catalog_table: &'a [String],
+    metadata_location_only: bool,
 }
 
 impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'a, C> {
@@ -131,7 +132,13 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
         Self {
             context,
             catalog_table,
+            metadata_location_only: false,
         }
+    }
+
+    pub(crate) fn with_location_only(mut self) -> Self {
+        self.metadata_location_only = true;
+        self
     }
 
     pub(crate) async fn load_table_info(
@@ -217,6 +224,7 @@ impl<'a, C: SessionExtensionAccessor + ?Sized> IcebergCatalogCommitCoordinator<'
                     context,
                     format: "iceberg".to_string(),
                     expected_local_metadata_location,
+                    metadata_location_only: self.metadata_location_only,
                     requirements,
                     updates,
                     payload: None,
