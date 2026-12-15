@@ -221,7 +221,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Scans with at least eight streams can start with two files or row groups when statistics
   suggest each could fill the limit. The scan opens more as readers fall short. If the
   first reads stall, two more can start after 6 ms and all can read after 12 ms.
-  Ordered scans and scans without usable estimates keep their usual parallelism.
+  Ordered scans, single-file scans and scans without usable estimates keep their
+  usual parallelism.
 
 - Join estimates count a join's conditions besides its equalities, such as `a.x < b.y`,
   `a.d > b.d + 5` or an `OR` of terms over both sides, where they used to estimate the join as its

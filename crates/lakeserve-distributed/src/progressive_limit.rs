@@ -217,6 +217,14 @@ fn queue(
             }
         }
     }
+    // Equal byte ranges of one file need not contain equal work. Some
+    // contain no row group, while a short tail group can win the race
+    // against the largest groups. Keep those reads parallel.
+    let mut units = scan.file_groups.iter().flat_map(|group| group.iter());
+    let first = units.next()?;
+    if units.all(|file| file.object_meta.location == first.object_meta.location) {
+        return None;
+    }
     let columns = predicate.as_ref().map(collect_columns).unwrap_or_default();
     let estimate = |stats: &Statistics| {
         let Some(predicate) = &predicate else {
@@ -574,6 +582,25 @@ mod tests {
         assert!(task.is_none());
         let rows = collect(plan, ctx).await.unwrap();
         assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+    }
+
+    #[tokio::test]
+    async fn byte_ranges_of_one_file_keep_full_concurrency() {
+        let (ctx, plan) = scan(&[128; 16], 10, 16).await;
+        let (config, _) = parquet_scan(plan.children()[0]).unwrap();
+        let mut config = config.clone();
+        let file = config.file_groups[0][0].clone();
+        let size = file.object_meta.size as i64;
+        for (i, group) in config.file_groups.iter_mut().enumerate() {
+            let i = i as i64;
+            group[0] = file.clone().with_range(i * size / 16, (i + 1) * size / 16);
+        }
+        let scan = DataSourceExec::from_data_source(config);
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(scan).with_fetch(Some(10)));
+        let (installed, task) = install(&ctx, Arc::clone(&plan)).unwrap();
+        assert!(task.is_none());
+        assert!(Arc::ptr_eq(&installed, &plan));
     }
 
     #[tokio::test]
