@@ -496,35 +496,62 @@ async fn share_repeated_groups_once_and_still_encode_independent_work() -> Resul
     Ok(())
 }
 
-#[test]
-fn history_keys_follow_the_same_columns_through_encoding_and_decoding() -> Result<()> {
+#[tokio::test]
+async fn history_keys_and_observations_survive_encoding_and_decoding() -> Result<()> {
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::object_store::ObjectStoreUrl;
-    use lakeserve_common_datafusion::history::describe;
+    use datafusion::object_store::ObjectStoreExt;
+    use datafusion::object_store::memory::InMemory;
+    use datafusion::object_store::path::Path;
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::physical_plan::limit::LocalLimitExec;
+    use datafusion::prelude::SessionContext;
+    use lakeserve_common_datafusion::history::{describe, observe};
     use lakeserve_common_datafusion::scan::ScanTable;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("label", DataType::Utf8View, true),
         Field::new("value", DataType::Int64, false),
     ]));
-    let mut file = PartitionedFile::new("labels.parquet", 1000);
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringViewArray::from(vec!["blue", "blue", "green"])),
+            Arc::new(Int64Array::from(vec![2, 3, 5])),
+        ],
+    )?;
+    let mut writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None)?;
+    writer.write(&batch)?;
+    let bytes = writer.into_inner()?;
+    let ctx = SessionContext::new_with_config(config());
+    let store = Arc::new(InMemory::new());
+    let url = ObjectStoreUrl::parse("memory://")?;
+    let mut file = PartitionedFile::new("labels.parquet", bytes.len() as u64);
+    store
+        .put(&Path::from("labels.parquet"), bytes.into())
+        .await?;
+    ctx.register_object_store(url.as_ref(), store);
     file.extensions.insert(ScanTable {
         table: Arc::from("labels"),
         snapshot: 1,
-        rows: Some(100),
+        rows: Some(3),
     });
-    let source: Plan = DataSourceExec::from_data_source(
-        FileScanConfigBuilder::new(
-            ObjectStoreUrl::local_filesystem(),
-            Arc::new(ParquetSource::new(Arc::clone(&schema))),
+    // Independent scans keep their output counters independent too.
+    let scan = || -> Plan {
+        DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                url.clone(),
+                Arc::new(ParquetSource::new(Arc::clone(&schema))),
+            )
+            .with_file_group(FileGroup::new(vec![file.clone()]))
+            .build(),
         )
-        .with_file_group(FileGroup::new(vec![file]))
-        .build(),
-    );
+    };
+    let source = scan();
     let columns = vec![(0, Dictionary::new(&schema.fields()[0])?)];
-    let encoded = DictionaryExec::encode(Arc::clone(&source), columns.clone());
+    let encoded = DictionaryExec::encode(scan(), columns.clone());
     let identity = |plan: &Plan| describe(plan.as_ref()).map(|d| (d.key(), d.columns().to_vec()));
     assert!(identity(&source).is_some());
     assert_eq!(identity(&source), identity(&encoded));
@@ -533,5 +560,24 @@ fn history_keys_follow_the_same_columns_through_encoding_and_decoding() -> Resul
     let decoded = DictionaryExec::decode(grouped_ids, columns, plain.schema())?;
     assert!(identity(&plain).is_some());
     assert_eq!(identity(&plain), identity(&decoded));
+
+    // A matching key is not enough. Downgrading an exact row count to a lower
+    // bound changes how much parallelism the next execution can use.
+    collect(Arc::clone(&plain), ctx.task_ctx()).await?;
+    collect(Arc::clone(&decoded), ctx.task_ctx()).await?;
+    let expected = observe(&plain);
+    assert_eq!(expected.len(), 2);
+    assert!(expected.iter().all(|o| o.exact));
+    assert_eq!(observe(&decoded), expected);
+
+    // A limit above the endpoints can still stop a streaming scan early.
+    let columns = vec![(0, Dictionary::new(&schema.fields()[0])?)];
+    let encoded = DictionaryExec::encode(scan(), columns.clone());
+    let decoded = DictionaryExec::decode(encoded, columns, Arc::clone(&schema))?;
+    let limited: Plan = Arc::new(LocalLimitExec::new(decoded, 1));
+    collect(Arc::clone(&limited), ctx.task_ctx()).await?;
+    let observations = observe(&limited);
+    assert_eq!(observations.len(), 1);
+    assert!(!observations[0].exact);
     Ok(())
 }
