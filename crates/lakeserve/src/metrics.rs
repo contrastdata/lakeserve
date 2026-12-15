@@ -460,6 +460,26 @@ impl Metrics {
                 load(&pruning.build_micros),
             ),
             (
+                "lakeserve_join_pruning_scans_considered_total",
+                "Probe scans checked for pruning in accepted plans.",
+                load(&pruning.scans_considered),
+            ),
+            (
+                "lakeserve_join_pruning_scan_micros_total",
+                "Microseconds spent checking and regrouping those probe scans.",
+                load(&pruning.scan_micros),
+            ),
+            (
+                "lakeserve_join_pruning_scans_cost_limited_total",
+                "Probe scans left intact at the automatic pruning cost cutoff.",
+                load(&pruning.scans_cost_limited),
+            ),
+            (
+                "lakeserve_join_pruning_units_retained_by_cost_total",
+                "Units ruled out before the cost cutoff but left in the plan.",
+                load(&pruning.units_retained_by_cost),
+            ),
+            (
                 "lakeserve_join_pruning_units_considered_total",
                 "Units (files or row groups) of the scans that pruning joins reached.",
                 load(&pruning.units_considered),
