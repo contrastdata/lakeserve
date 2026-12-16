@@ -243,6 +243,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
   used to miss the cache on every run. Different time zones still get separate results.
 
+- Grouped aggregates with a small `LIMIT` and no `ORDER BY` can read less Parquet data
+  on a single server. On scans with at least 32 partitions, some readers can wait up
+  to 10 ms for the first readers to identify the groups. This lets them skip unrelated
+  rows before decoding other columns. Each aggregate still includes every row of its group.
+
 - Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
   Scans with at least eight streams can start with two files or row groups when statistics
   suggest each could fill the limit. The scan opens more as readers fall short. If the
