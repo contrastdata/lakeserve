@@ -17,6 +17,7 @@ use lakeserve_function::scalar::collection::spark_concat::SparkConcat;
 use lakeserve_function::scalar::spark_cast_string_to_int32::SparkCastStringToInt32;
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_function::scalar::string::format_number::FormatNumber;
+use lakeserve_function::scalar::string::has_token::HasToken;
 use lakeserve_function::scalar::string::levenshtein::Levenshtein;
 use lakeserve_function::scalar::string::make_valid_utf8::MakeValidUtf8;
 use lakeserve_function::scalar::string::randstr::Randstr;
@@ -592,6 +593,9 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("find_in_set", F::binary(expr_fn::find_in_set)),
         ("format_number", F::udf(FormatNumber::new())),
         ("format_string", F::udf(FormatStringFunc::new())),
+        ("has_token", F::udf(HasToken::new())),
+        ("has_token_prefix", F::udf(HasToken::prefix())),
+        ("has_phrase", F::udf(HasToken::phrase())),
         (
             "initcap",
             F::custom(|input| {

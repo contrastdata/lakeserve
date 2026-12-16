@@ -65,9 +65,11 @@ pub(crate) async fn plan_rewrite_data_files(
         split_iceberg_write_options_and_table_properties(write.options.clone())?;
     let variant_presence =
         IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
-    let mut options =
-        IcebergWriterExecOptions::from(IcebergWriteOptions::resolve(session, clean_options)?);
-    options.apply_variant_shredding_option_presence(variant_presence);
+    let mut options = IcebergWriterExecOptions::for_session(
+        session,
+        IcebergWriteOptions::resolve(session, clean_options)?,
+        variant_presence,
+    );
     options.table_properties = table_properties;
     options.lakehouse_table = write.lakehouse_table.clone();
     options.target_file_size_bytes = Some(write.target_file_size);

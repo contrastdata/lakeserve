@@ -42,6 +42,9 @@ pub type ObjectStoreLayer =
 /// The layers that wrap the object stores a [`DynamicObjectStoreRegistry`] creates.
 #[derive(Clone, Default)]
 pub struct ObjectStoreLayers {
+    /// The server's default local store when its sessions share one. Registrations
+    /// made by a session still take precedence in that session alone.
+    pub local: Option<Arc<dyn ObjectStore>>,
     /// Wraps the store that sends requests, below the runtime layer.
     pub remote: Option<ObjectStoreLayer>,
     /// Wraps the store that callers get, above the runtime layer, so that what it serves without
@@ -69,6 +72,10 @@ impl fmt::Debug for DynamicObjectStoreRegistry {
 }
 
 impl DynamicObjectStoreRegistry {
+    pub fn local_store() -> Arc<dyn ObjectStore> {
+        Arc::new(LoggingObjectStore::new(Arc::new(LocalFiles::new())))
+    }
+
     pub fn new(runtime: RuntimeHandle, layers: ObjectStoreLayers) -> Self {
         let stores: DashMap<ObjectStoreKey, Arc<dyn ObjectStore>> = DashMap::new();
         stores.insert(
@@ -76,7 +83,7 @@ impl DynamicObjectStoreRegistry {
                 scheme: "file".to_string(),
                 authority: "".to_string(),
             },
-            Arc::new(LoggingObjectStore::new(Arc::new(LocalFiles::new()))),
+            layers.local.clone().unwrap_or_else(Self::local_store),
         );
         Self {
             stores,
@@ -194,4 +201,36 @@ fn http_store(url: &Url) -> object_store::Result<HttpStore> {
         .with_url(host)
         .with_client_options(ClientOptions::new().with_allow_http(url.scheme() == "http"))
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use tokio::runtime::Handle;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn local_store_overrides_are_private() -> std::result::Result<(), Box<dyn Error>> {
+        let runtime = RuntimeHandle::new(Handle::current(), Handle::current());
+        let layers = ObjectStoreLayers {
+            local: Some(DynamicObjectStoreRegistry::local_store()),
+            ..Default::default()
+        };
+        let first = DynamicObjectStoreRegistry::new(runtime.clone(), layers.clone());
+        let second = DynamicObjectStoreRegistry::new(runtime, layers);
+        let url = Url::parse("file:///")?;
+        let local = first.get_store(&url)?;
+        assert!(Arc::ptr_eq(&local, &second.get_store(&url)?));
+
+        let custom: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let replaced = first.register_store(&url, Arc::clone(&custom));
+        assert!(replaced.is_some_and(|store| Arc::ptr_eq(&store, &local)));
+        assert!(Arc::ptr_eq(&custom, &first.get_store(&url)?));
+        assert!(Arc::ptr_eq(&local, &second.get_store(&url)?));
+        first.deregister_store(&url)?;
+        assert!(Arc::ptr_eq(&local, &second.get_store(&url)?));
+        Ok(())
+    }
 }

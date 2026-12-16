@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::{
-    DeferredParquetRowSelection, ParquetAccessPlan,
+    DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection,
 };
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
 use datafusion::datasource::source::DataSourceExec;
@@ -29,7 +29,7 @@ use crate::scan::{
 };
 
 /// The version of the rules that fingerprints are made by.
-const RULES: u64 = 2;
+const RULES: u64 = 3;
 
 /// The options that change how a plan is laid out and run, and no row it returns.
 const LAYOUT_OPTIONS: [&str; 2] = [
@@ -220,6 +220,7 @@ fn file_extensions(
     ];
     let known = planning.into_iter().filter(|present| *present).count();
     let selection = extensions.get::<DeferredParquetRowSelection>();
+    let candidates = extensions.get::<ParquetRowSelection>();
     // A plan of the rows to read is that of a part of a range, or it chooses rows of the file
     // as nothing here can tell.
     let part = extensions.get::<ScanPart>();
@@ -233,10 +234,26 @@ fn file_extensions(
         }
     };
     // The extensions cannot be listed: one that no rule knows may choose the rows of the file.
-    if extensions.len() != known + in_part + usize::from(selection.is_some()) {
+    if extensions.len()
+        != known + in_part + usize::from(selection.is_some()) + usize::from(candidates.is_some())
+    {
         return Err(NoFingerprint::new(
             "no rule for something the scan carries with a file",
         ));
+    }
+    // A point lookup reads a subset of a file, independently of position
+    // deletes. Reuse it only when the actual selected runs also agree.
+    state.write_bool(candidates.is_some());
+    if let Some(candidates) = candidates {
+        let rows = candidates.selection();
+        if rows.as_mask().is_some() {
+            return Err(NoFingerprint::new("a dense Parquet row mask"));
+        }
+        state.write_usize(rows.iter().count());
+        for run in rows.iter() {
+            state.write_bool(run.skip);
+            state.write_usize(run.row_count);
+        }
     }
     state.write_bool(selection.is_some());
     if let Some(selection) = selection {
@@ -540,6 +557,26 @@ mod tests {
         assert!(files(vec![vec![planned], b()]).is_err());
         let placed = file("a").with_extension(ScanPart { index: 0, of: 1 });
         assert!(files(vec![vec![placed], b()]).is_err());
+    }
+
+    #[test]
+    fn equality_candidates_and_deletes_both_change_the_fingerprint() {
+        use datafusion::parquet::arrow::arrow_reader::RowSelection;
+
+        let selected = |row: usize, version: u64| {
+            let selection =
+                RowSelection::from_consecutive_ranges(std::iter::once(row..row + 1), 10);
+            let deletes = DeferredParquetRowSelection::new(Arc::new(Deletes(Some(version))));
+            files(vec![vec![
+                file("a")
+                    .with_extension(ParquetRowSelection::new(selection))
+                    .with_extension(deletes),
+            ]])
+        };
+        let first = selected(3, 1).unwrap();
+        assert_eq!(selected(3, 1), Ok(first));
+        assert_ne!(selected(4, 1), Ok(first));
+        assert_ne!(selected(3, 2), Ok(first));
     }
 
     #[test]

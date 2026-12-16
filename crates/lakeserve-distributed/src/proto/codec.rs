@@ -248,6 +248,7 @@ use lakeserve_function::scalar::spark_string_to_decimal::SparkStringToDecimal;
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 use lakeserve_function::scalar::spark_to_string::{SparkToLargeUtf8, SparkToUtf8, SparkToUtf8View};
 use lakeserve_function::scalar::string::format_number::FormatNumber;
+use lakeserve_function::scalar::string::has_token::HasToken;
 use lakeserve_function::scalar::string::levenshtein::Levenshtein;
 use lakeserve_function::scalar::string::make_valid_utf8::MakeValidUtf8;
 use lakeserve_function::scalar::string::randstr::Randstr;

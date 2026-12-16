@@ -47,6 +47,7 @@ use lakeserve_common_datafusion::scan::{
 use object_store::ObjectStore;
 use tokio::sync::watch;
 
+use super::equality::{ProbeBudget, probe_deadline};
 use super::list_files::{FILE_PATH, FILE_SIZE, FileColumn, RECORD_COUNT};
 use crate::io::StoreContext;
 
@@ -187,6 +188,7 @@ impl Joining {
 
 /// How the rows of a listing become the files of the read.
 pub(crate) struct FileRows {
+    pub(super) lookup: Option<super::equality::EqualityLookup>,
     /// The URL of the table whose files these are.
     pub table_url: String,
     pub store_ctx: StoreContext,
@@ -484,6 +486,10 @@ impl IcebergReadFilesExec {
         };
         let file_source = Arc::clone(&self.config.file_source);
         let selection = Arc::new(FileSelection {
+            lookup_budget: rows
+                .lookup
+                .as_ref()
+                .map(|_| ProbeBudget::new(probe_deadline())),
             rows,
             source: file_source,
             planner,
@@ -513,6 +519,7 @@ impl IcebergReadFilesExec {
 /// process, the read selects them alike.
 struct FileSelection {
     rows: Arc<FileRows>,
+    lookup_budget: Option<ProbeBudget>,
     /// The scan's Parquet source, whose predicate, with the dynamic filters that joins and top-Ns
     /// above the scan fill in, rules files out.
     source: Arc<dyn FileSource>,
@@ -543,7 +550,15 @@ impl FileSelection {
     /// `file` planned from its footer, `None` if planning rules it out. A file whose footer is
     /// cached goes to the streams as it is; the others are planned on a task of their own each,
     /// as decoding footers is CPU work for every worker.
-    async fn plan(&self, file: PartitionedFile) -> Result<Option<PartitionedFile>> {
+    async fn plan(&self, mut file: PartitionedFile) -> Result<Option<PartitionedFile>> {
+        if let (Some(lookup), Some(budget)) = (&self.rows.lookup, &self.lookup_budget)
+            && !lookup
+                .select(&self.rows.store_ctx.base, &mut file, budget)
+                .await
+        {
+            self.ruled_out.add(1);
+            return Ok(None);
+        }
         if self.planner.footer_cached(&file) {
             return Ok(Some(file));
         }

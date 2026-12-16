@@ -36,7 +36,7 @@ pub const FREQUENT_ITEMS_BLOB: &str = "lakeserve-frequent-items-v1";
 /// columns, nulls counted as values (`iceberg_theta_sketch` of several columns), with its estimate
 /// (`ndv`) as a property; `fields` are the group's field IDs, ascending.
 pub(crate) const COLUMN_GROUP_BLOB: &str = "lakeserve-column-group-theta-v1";
-const PUFFIN_MAGIC: &[u8; 4] = b"PFA1";
+pub(crate) const PUFFIN_MAGIC: &[u8; 4] = b"PFA1";
 /// The property of a theta sketch blob that tells the stride of its column's frequent items
 /// sketch, which only the file's footer lists.
 pub const FREQUENT_ITEMS_STRIDE: &str = "lakeserve.frequent-items-stride";
@@ -377,19 +377,36 @@ pub(crate) fn listed_column_groups(file: &StatisticsFile) -> Vec<(Vec<i32>, u64)
 /// The Puffin file of `blobs`, uncompressed, and the size of its footer.
 pub fn encode_puffin(blobs: &[(BlobMetadata, Vec<u8>)]) -> Result<(Vec<u8>, i64)> {
     let mut bytes = PUFFIN_MAGIC.to_vec();
-    let mut entries = Vec::with_capacity(blobs.len());
-    for (blob, payload) in blobs {
+    for (_, payload) in blobs {
+        bytes.extend_from_slice(payload);
+    }
+    finish_puffin(
+        bytes,
+        blobs.iter().map(|(blob, payload)| (blob, payload.len())),
+    )
+}
+
+/// Append the standard footer to blobs already laid out after the magic. Large
+/// per-file indexes can encode directly into the output buffer without a second copy.
+pub(crate) fn finish_puffin<'a>(
+    mut bytes: Vec<u8>,
+    blobs: impl IntoIterator<Item = (&'a BlobMetadata, usize)>,
+) -> Result<(Vec<u8>, i64)> {
+    let mut offset = PUFFIN_MAGIC.len();
+    let mut entries = Vec::new();
+    for (blob, length) in blobs {
         entries.push(serde_json::json!({
             "type": blob.r#type,
             "fields": blob.fields,
             "snapshot-id": blob.snapshot_id,
             "sequence-number": blob.sequence_number,
-            "offset": bytes.len(),
-            "length": payload.len(),
+            "offset": offset,
+            "length": length,
             "properties": blob.properties,
         }));
-        bytes.extend_from_slice(payload);
+        offset += length;
     }
+    debug_assert_eq!(bytes.len(), offset);
     let footer = serde_json::to_vec(&serde_json::json!({
         "blobs": entries,
         "properties": {"created-by": "Lakeserve"},

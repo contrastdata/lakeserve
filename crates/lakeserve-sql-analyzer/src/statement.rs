@@ -381,18 +381,59 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             on: _,
             table: _,
             table_name,
-            using: _,
+            using,
             left: _,
             columns,
             right: _,
-            options: _,
+            options,
         } => {
+            let hint = || {
+                let sql_name = |name: &ObjectName| {
+                    name.0
+                        .items()
+                        .map(|id| id.raw.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".")
+                };
+                format!(
+                    "Only text is supported. Try CREATE INDEX {}{} ON {} USING text ({})",
+                    if if_not_exists.is_some() {
+                        "IF NOT EXISTS "
+                    } else {
+                        ""
+                    },
+                    name.raw,
+                    sql_name(&table_name),
+                    sql_name(&columns.head.name),
+                )
+            };
+            let Some(method) = using.and_then(|(_, method)| method) else {
+                return Err(SqlError::invalid(format!(
+                    "[PARSE_SYNTAX_ERROR] CREATE INDEX requires an index type. {}",
+                    hint()
+                )));
+            };
+            if !method.value.eq_ignore_ascii_case("text") {
+                return Err(SqlError::unsupported(format!(
+                    "Unknown index type '{}'. {}",
+                    method.value,
+                    hint()
+                )));
+            }
+            if options.is_some() {
+                return Err(SqlError::unsupported("CREATE INDEX options"));
+            }
             let node = spec::CommandNode::CreateIndex {
                 table: from_ast_object_name(table_name)?,
                 index: name.value.into(),
                 columns: columns
                     .into_items()
-                    .map(|column| from_ast_object_name(column.name))
+                    .map(|column| {
+                        if column.options.is_some() {
+                            return Err(SqlError::unsupported("Index column options"));
+                        }
+                        from_ast_object_name(column.name)
+                    })
                     .collect::<SqlResult<_>>()?,
                 if_not_exists: if_not_exists.is_some(),
             };
@@ -421,6 +462,12 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
         } => {
             let node = spec::CommandNode::TruncateTable {
                 table: from_ast_object_name(name)?,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::ShowIndexes { table_name, .. } => {
+            let node = spec::CommandNode::ShowIndexes {
+                table: from_ast_object_name(table_name)?,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }

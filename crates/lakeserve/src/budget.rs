@@ -241,6 +241,7 @@ impl MemoryBudget {
             position_delete_size_limit: self.iceberg_position_deletes as u64,
             written_size_limit: self.iceberg_written(),
             statistics_size_limit: self.iceberg_written(),
+            text_indexes: iceberg.text_indexes,
             statistics_on_write: iceberg.statistics_on_write,
             statistics_max_column_groups: iceberg.statistics_max_column_groups,
         }

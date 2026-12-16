@@ -22,6 +22,7 @@ use lakeserve_object_store::cleanup::{self, Cleanups};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutOptions, PutPayload, PutResult};
 
+use crate::equality_index::sidecar_path;
 use crate::io::StoreContext;
 use crate::spec::DataFile;
 
@@ -165,7 +166,7 @@ impl UncommittedFiles {
         .await
     }
 
-    async fn upload<T: Send + 'static>(
+    pub(crate) async fn upload<T: Send + 'static>(
         store: &Arc<dyn ObjectStore>,
         path: &Path,
         conditional: bool,
@@ -193,6 +194,12 @@ impl UncommittedFiles {
     }
 
     pub(crate) fn push(&mut self, store: &Arc<dyn ObjectStore>, path: Path) {
+        // Only the data file travels between the writer, coordinator and commit.
+        // Each owner must protect and, on abort, remove the companion as well.
+        if let Some(companion) = sidecar_path(&path) {
+            let guard = InFlightGuard::new(companion.clone());
+            self.files.push((Arc::clone(store), companion, guard));
+        }
         let guard = InFlightGuard::new(path.clone());
         self.files.push((Arc::clone(store), path, guard));
     }
@@ -326,6 +333,48 @@ mod tests {
 
     async fn exists(store: &Arc<dyn ObjectStore>, path: &Path) -> bool {
         store.head(path).await.is_ok()
+    }
+
+    #[tokio::test]
+    #[expect(clippy::unwrap_used)]
+    async fn companion_follows_the_owner_across_handoff_and_abort() {
+        use crate::equality_index::{Analyzer, IndexConfig, matches_index};
+        use crate::operations::write::file_writer::location_generator::DefaultLocationGenerator;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let locations = DefaultLocationGenerator::new(Path::from("table/data"));
+        let (_, plain) = locations.next_data_path(Some("hour=10")).unwrap();
+        assert!(sidecar_path(&plain).is_none());
+        for kind in [Analyzer::String, Analyzer::Integer, Analyzer::Text] {
+            let index = IndexConfig::single(17, kind);
+            let (_, data) = locations
+                .next_data_path_with_index(Some("hour=10"), Some(&index))
+                .unwrap();
+            assert!(data.as_ref().ends_with(".ls-iv-17.parquet"));
+            assert!(matches_index(&data, 17));
+            let companion = sidecar_path(&data).unwrap();
+            let mut writer = UncommittedFiles::default();
+            writer.push(&store, data.clone());
+            for path in [&data, &companion] {
+                assert!(is_in_flight(path));
+                store
+                    .put(path, PutPayload::from_static(b"x"))
+                    .await
+                    .unwrap();
+            }
+            writer.hand_on();
+            let mut commit = UncommittedFiles::default();
+            commit.push(&store, data.clone());
+            for path in [&data, &companion] {
+                assert!(is_in_flight(path));
+                assert!(exists(&store, path).await);
+            }
+            commit.delete().await;
+            for path in [&data, &companion] {
+                assert!(!is_in_flight(path));
+                assert!(!exists(&store, path).await);
+            }
+        }
     }
 
     #[tokio::test]

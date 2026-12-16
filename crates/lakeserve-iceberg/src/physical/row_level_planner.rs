@@ -409,8 +409,8 @@ fn resolve_row_level_writer_options(
     let variant_presence =
         IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
     let iceberg_options = IcebergWriteOptions::resolve(session, clean_options)?;
-    let mut writer_options = IcebergWriterExecOptions::from(iceberg_options);
-    writer_options.apply_variant_shredding_option_presence(variant_presence);
+    let mut writer_options =
+        IcebergWriterExecOptions::for_session(session, iceberg_options, variant_presence);
     writer_options.table_properties = table_properties;
     writer_options.lakehouse_table = node.target_lakehouse_table().cloned();
     writer_options.evolve_schema = node.with_schema_evolution();

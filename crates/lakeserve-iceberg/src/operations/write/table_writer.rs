@@ -19,6 +19,7 @@ use datafusion::arrow::compute::{partition, take_record_batch};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::row::{RowConverter, SortField};
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion_common::{DataFusionError, Result};
 use lakeserve_common_datafusion::schema_evolution::{
     StructFieldMatching, cast_array_with_schema_evolution_relaxed_tz,
@@ -27,6 +28,7 @@ use object_store::path::Path as ObjectPath;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use url::Url;
 
+use crate::equality_index::{IndexConfig, IndexWriter};
 use crate::operations::write::arrow_parquet::{ArrowParquetWriter, ParquetObjectSink};
 use crate::operations::write::base_writer::DataFileWriter;
 use crate::operations::write::config::WriterConfig;
@@ -110,7 +112,7 @@ struct PartitionWriter {
     last_used: u64,
 }
 
-/// What a table writer did to stay within its memory.
+/// File indexing and memory use of a table writer.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WriterStats {
     /// Files closed before they filled, as a writer kept the most files open it may or the pool
@@ -122,6 +124,11 @@ pub struct WriterStats {
     pub memory_wait: Duration,
     /// Times a file's pages moved to disk.
     pub page_spills: usize,
+    /// Companions successfully published, and their total bytes.
+    pub equality_indexes_written: usize,
+    pub equality_index_bytes: usize,
+    /// Marked files whose companion could not be built or published.
+    pub equality_indexes_skipped: usize,
 }
 
 /// Writes a stream of rows into data files that roll at the target size, one file at a time
@@ -138,6 +145,8 @@ pub struct IcebergTableWriter {
     /// Partition writers by the row-encoded partition values.
     writers: HashMap<Box<[u8]>, PartitionWriter>,
     memory: WriterMemory,
+    equality_index: Option<Arc<IndexWriter>>,
+    lookup_dictionary: Vec<String>,
     writes: u64,
     stats: WriterStats,
     /// The spec's non-void fields with the input columns of their values, once seen.
@@ -165,6 +174,8 @@ impl IcebergTableWriter {
             data_url,
             writers: HashMap::new(),
             memory,
+            equality_index: None,
+            lookup_dictionary: Vec::new(),
             writes: 0,
             stats: WriterStats::default(),
             partition_columns: None,
@@ -173,6 +184,20 @@ impl IcebergTableWriter {
             uncommitted: UncommittedFiles::default(),
             partition_spec_id,
         }
+    }
+
+    pub(crate) fn with_equality_index(
+        mut self,
+        config: Option<IndexConfig>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Self {
+        self.equality_index = config.map(|config| Arc::new(IndexWriter::new(config, pool)));
+        self
+    }
+
+    pub(crate) fn with_lookup_dictionary(mut self, column: Vec<String>) -> Self {
+        self.lookup_dictionary = column;
+        self
     }
 
     pub async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
@@ -222,6 +247,13 @@ impl IcebergTableWriter {
             let Err(error) = self.memory.reserve_writer_floor(held + extra, flush) else {
                 return Ok(());
             };
+            if self
+                .equality_index
+                .as_ref()
+                .is_some_and(|index| index.discard())
+            {
+                continue;
+            }
             if let Some(pages) = self
                 .writers
                 .values()
@@ -318,6 +350,13 @@ impl IcebergTableWriter {
                 .sum::<usize>()
         };
         memory.resize_pages(resident(writers), || {
+            if self
+                .equality_index
+                .as_ref()
+                .is_some_and(|index| index.discard())
+            {
+                return Ok(Some(resident(writers)));
+            }
             let Some(largest) = writers
                 .values()
                 .filter_map(|writer| writer.state.pages())
@@ -680,7 +719,10 @@ impl IcebergTableWriter {
                 f.metadata().get(PARQUET_FIELD_ID_META_KEY)
             );
         }
-        let (relative, path) = self.generator.next_data_path(Some(partition_dir))?;
+        let index = self.equality_index.as_ref().filter(|index| index.enabled());
+        let (relative, path) = self
+            .generator
+            .next_data_path_with_index(Some(partition_dir), index.map(|index| index.config()))?;
         self.uncommitted.push(&self.store, path.clone());
         let file_path = self
             .data_url
@@ -689,16 +731,24 @@ impl IcebergTableWriter {
             .to_string();
         let output = ParquetObjectSink::new(Arc::clone(&self.store), path, self.memory.output());
         let pages = self.memory.new_pages();
+        let mut properties = self.config.writer_properties.clone();
+        for key in &self.lookup_dictionary {
+            properties = super::encoding::lookup_dictionary(properties, key, sample);
+        }
         let writer = ArrowParquetWriter::try_new_with_pages(
             schema.as_ref(),
-            self.config.writer_properties.clone(),
+            properties,
             output,
             Some(Arc::new(pages.clone())),
             sample,
             self.config.adaptive_compression,
             self.config.max_rows,
         )?
-        .with_default_bloom_filter_columns(&self.config.default_bloom_filter_columns)
+        .with_default_bloom_filter_columns(&self.config.default_bloom_filter_columns);
+        let writer = match index {
+            Some(index) => writer.with_equality_index(index),
+            None => writer,
+        }
         .with_encoders(self.config.encoders);
         Box::pin(self.reserve_with_extra(headroom + writer.row_group_fixed_bytes()))
             .await
@@ -737,7 +787,7 @@ impl IcebergTableWriter {
             ..
         } = writer;
         let (writer, file_path) = self.finish_partition_state(state, &partition_dir).await?;
-        let (_, meta) = writer.close().await?;
+        let (file, meta, index) = writer.prepare_close().await?;
         let mut df = DataFileWriter::new(self.partition_spec_id, file_path, partition_values)
             .finish_with_schema(
                 meta,
@@ -746,6 +796,20 @@ impl IcebergTableWriter {
             )?
             .data_file;
         df.sort_order_id = self.config.sort_order_id;
+        if let Some(index) = index {
+            // Both objects stay in the same abort guard through the last upload.
+            let (data, published) = tokio::join!(file.complete(), index.publish(&self.store, &df));
+            data?;
+            match published {
+                Some(bytes) => {
+                    self.stats.equality_indexes_written += 1;
+                    self.stats.equality_index_bytes += bytes;
+                }
+                None => self.stats.equality_indexes_skipped += 1,
+            }
+        } else {
+            file.complete().await?;
+        }
         self.written.push(df);
         Ok(())
     }

@@ -474,6 +474,7 @@ async fn test_round_trip_iceberg_writer_preserves_write_context() -> Result<()> 
         .map_err(|error| plan_datafusion_err!("{error}"))?;
     let options = IcebergWriterExecOptions {
         write_data_path: Some("pinned-data".to_string()),
+        text_indexes: true,
         ..Default::default()
     };
     let write_context = lakeserve_iceberg::physical_plan::prepare_iceberg_write_context(
@@ -528,6 +529,7 @@ async fn test_round_trip_iceberg_writer_preserves_write_context() -> Result<()> 
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not an IcebergWriterExec"))?;
 
     assert!(writer.write_context().base_table.is_none());
+    assert!(writer.options().text_indexes);
     assert_eq!(writer.write_context().data_location, expected_data_location);
     assert!(writer.write_context().commit_writer_schema);
     assert!(writer.write_context().commit_writer_partition_spec);
@@ -1226,7 +1228,9 @@ fn test_round_trip_schema_evolution_default_preserves_nested_fields() -> Result<
 #[test]
 fn test_round_trip_parquet_position_deletes() -> Result<()> {
     use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
     use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::parquet::arrow::arrow_reader::RowSelection;
     use datafusion::prelude::SessionConfig;
     use lakeserve_iceberg::cache::IcebergMetadataCache;
 
@@ -1257,7 +1261,9 @@ fn test_round_trip_parquet_position_deletes() -> Result<()> {
     .with_file_groups(vec![
         FileGroup::new(vec![
             PartitionedFile::new("a.parquet", 0),
-            deleted("b.parquet", "b.puffin")?,
+            deleted("b.parquet", "b.puffin")?.with_extension(ParquetRowSelection::new(
+                RowSelection::from_consecutive_ranges([0..1, 3..6].into_iter(), 8),
+            )),
         ]),
         FileGroup::new(vec![deleted("c.parquet", "c.puffin")?]),
     ])
@@ -1294,6 +1300,29 @@ fn test_round_trip_parquet_position_deletes() -> Result<()> {
         2
     );
     assert_eq!(position_deletes(&decoded)?, expected);
+    let (scan, _) = lakeserve_common_datafusion::scan::parquet_scan(&decoded)
+        .ok_or_else(|| plan_datafusion_err!("expected Parquet scan"))?;
+    let selections = scan
+        .file_groups
+        .iter()
+        .flat_map(FileGroup::iter)
+        .map(|f| {
+            f.extensions
+                .get::<ParquetRowSelection>()
+                .map(|s| s.selection().clone())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        selections,
+        vec![
+            None,
+            Some(RowSelection::from_consecutive_ranges(
+                [0..1, 3..6].into_iter(),
+                8,
+            )),
+            None
+        ]
+    );
     Ok(())
 }
 
@@ -3346,6 +3375,18 @@ fn spark_abs_round_trip_preserves_decimal_mode() -> Result<()> {
             let abs = downcast_udf::<SparkAbs>(&decoded, "SparkAbs")?;
             assert_eq!(abs, &SparkAbs::new(ansi, compat));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_round_trip_has_token() -> Result<()> {
+    for token in [HasToken::new(), HasToken::prefix(), HasToken::phrase()] {
+        let expected = token.mode();
+        let name = token.name().to_owned();
+        let decoded = round_trip_udf(ScalarUDF::from(token))?;
+        assert_eq!(decoded.name(), name);
+        assert_eq!(downcast_udf::<HasToken>(&decoded, &name)?.mode(), expected);
     }
     Ok(())
 }

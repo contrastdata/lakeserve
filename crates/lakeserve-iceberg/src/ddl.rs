@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
@@ -47,7 +48,7 @@ pub(crate) async fn alter_catalog_table(
     let mut attempts: Option<CommitAttempts> = None;
     let mut deadline = context.publish_deadline;
     loop {
-        let (previous, properties, metadata) =
+        let (previous, properties, mut metadata) =
             committed_metadata(ctx, context.catalog_table(), &store).await?;
         let attempts = attempts.get_or_insert_with(|| {
             CommitRetryPolicy::from_properties(&metadata.properties)
@@ -56,19 +57,35 @@ pub(crate) async fn alter_catalog_table(
         });
         let deadline = *deadline.get_or_insert_with(PublishDeadline::start);
         let mut uploads = UncommittedFiles::default();
-        let (next, written, removed_metadata_log) = write_altered_metadata(
-            &table_url,
-            &store,
-            &previous,
-            metadata,
+        let before = index_properties(&metadata);
+        apply_operation(&mut metadata, operation)?;
+        let mut changes = catalog_alter_options(operation)?;
+        if !matches!(
             operation,
-            &mut uploads,
-        )
-        .await?;
+            LakeSourceAlterTableOperation::SetTableProperties { .. }
+        ) {
+            let (properties, keys) = index_property_changes(&before, &metadata);
+            if properties.is_empty()
+                && keys.is_empty()
+                && matches!(operation, LakeSourceAlterTableOperation::Index(_))
+            {
+                return Ok(());
+            }
+            if !properties.is_empty() {
+                changes.push(AlterTableOptions::SetTableProperties { properties });
+            }
+            if !keys.is_empty() {
+                changes.push(AlterTableOptions::UnsetTableProperties {
+                    keys,
+                    if_exists: true,
+                });
+            }
+        }
+        let (next, written, removed_metadata_log) =
+            write_altered_metadata(&table_url, &store, &previous, metadata, &mut uploads).await?;
         if let Ok(cache) = crate::cache::IcebergMetadataCache::of(ctx.session_config()) {
             cache.insert_written_metadata(&next, &written.json);
         }
-        let changes = catalog_alter_options(operation)?;
         let outcome = IcebergCatalogCommitCoordinator::new(ctx, context.catalog_table())
             .update_metadata_location_with_alter(
                 &properties,
@@ -129,7 +146,29 @@ async fn committed_metadata(
     Ok((previous, properties, metadata))
 }
 
-/// Writes the metadata that `operation` makes of `metadata`, the table's metadata at
+/// Mirror only changes to the index definitions when a catalog also
+/// maintains a copy of table properties.
+pub(crate) fn index_properties(metadata: &TableMetadata) -> HashMap<String, String> {
+    crate::equality_index::configured_columns(&metadata.properties)
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+}
+
+pub(crate) fn index_property_changes(
+    before: &HashMap<String, String>,
+    after: &TableMetadata,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut current = index_properties(after);
+    let removed = before
+        .keys()
+        .filter(|key| !current.contains_key(*key))
+        .cloned()
+        .collect();
+    current.retain(|key, name| before.get(key) != Some(name));
+    (current.into_iter().collect(), removed)
+}
+
+/// Writes the altered metadata of the table at
 /// `previous`, as the next metadata file; returns its location, the metadata, and the metadata
 /// log entries it dropped, whose files go once the commit succeeds.
 async fn write_altered_metadata(
@@ -137,7 +176,6 @@ async fn write_altered_metadata(
     store: &Arc<dyn object_store::ObjectStore>,
     previous: &str,
     mut metadata: TableMetadata,
-    operation: &LakeSourceAlterTableOperation,
     uploads: &mut UncommittedFiles,
 ) -> Result<(String, WrittenMetadata, Vec<MetadataLog>)> {
     let previous_entry = previous_metadata_log_entry(
@@ -145,7 +183,6 @@ async fn write_altered_metadata(
         PreviousMetadataFile::CatalogLocation(previous),
         metadata.last_updated_ms,
     )?;
-    apply_operation(&mut metadata, operation)?;
     let removed_metadata_log = push_metadata_log(&mut metadata, previous_entry);
     metadata.last_updated_ms = crate::utils::timestamp::monotonic_timestamp_ms();
     let version = metadata_file_version_from_path(previous).unwrap_or(0) + 1;
@@ -190,6 +227,8 @@ fn catalog_alter_options(
     operation: &LakeSourceAlterTableOperation,
 ) -> Result<Vec<AlterTableOptions>> {
     Ok(match operation {
+        // The property diff is published alongside the new metadata pointer.
+        LakeSourceAlterTableOperation::Index(_) => vec![],
         LakeSourceAlterTableOperation::AlterSnapshotReference { operation } => {
             vec![AlterTableOptions::AlterSnapshotReference {
                 operation: operation.clone(),
@@ -290,6 +329,9 @@ pub(crate) fn apply_operation(
     operation: &LakeSourceAlterTableOperation,
 ) -> Result<()> {
     match operation {
+        LakeSourceAlterTableOperation::Index(index) => {
+            crate::properties::alter_index(metadata, index)
+        }
         LakeSourceAlterTableOperation::AlterSnapshotReference { .. } => {
             datafusion_common::internal_err!("Snapshot references require the snapshot commit path")
         }
@@ -418,6 +460,11 @@ pub fn catalog_alter_updates(
     if updated.format_version != metadata.format_version {
         updates.push(TableUpdate::UpgradeFormatVersion {
             format_version: updated.format_version,
+        });
+    }
+    if matches!(operation, LakeSourceAlterTableOperation::Index(_)) {
+        requirements.push(TableRequirement::CurrentSchemaIdMatch {
+            current_schema_id: metadata.current_schema_id,
         });
     }
     if updated.current_schema_id != metadata.current_schema_id {
@@ -952,6 +999,7 @@ fn commit_schema(
             Some((key.clone(), value.clone()))
         })
         .collect();
+    let _ = crate::properties::evolve_column_index(metadata, &schema);
     if let Some(mapping) = metadata
         .properties
         .get(crate::spec::DEFAULT_SCHEMA_NAME_MAPPING)
@@ -1160,6 +1208,164 @@ mod tests {
                 case_sensitive: false,
             },
         )
+    }
+
+    #[test]
+    fn index_properties_validate_the_final_set_atomically() -> Result<()> {
+        use crate::equality_index::{Analyzer, COLUMN, INVERTED_COLUMN, IndexConfig, TEXT_COLUMN};
+
+        let mut table = metadata(2, None);
+        let set = |key: &str, name: &str| LakeSourceAlterTableOperation::SetTableProperties {
+            changes: vec![(key.into(), Some(name.into()))],
+            if_exists: false,
+        };
+        for (key, name) in [
+            (COLUMN, "missing"),
+            (COLUMN, "id"),
+            (TEXT_COLUMN, "i"),
+            (INVERTED_COLUMN, "d"),
+            (INVERTED_COLUMN, "s.nested"),
+        ] {
+            assert!(apply_operation(&mut table, &set(key, name)).is_err());
+            assert!(table.properties.is_empty());
+        }
+        apply_operation(&mut table, &set(COLUMN, "s"))?;
+        for key in [TEXT_COLUMN, INVERTED_COLUMN] {
+            assert!(apply_operation(&mut table, &set(key, "s")).is_err());
+            assert!(!table.properties.contains_key(key));
+            assert_eq!(table.properties[COLUMN], "s");
+        }
+        let switch = LakeSourceAlterTableOperation::SetTableProperties {
+            changes: vec![
+                (INVERTED_COLUMN.into(), Some("i".into())),
+                (COLUMN.into(), Some(String::new())),
+            ],
+            if_exists: false,
+        };
+        apply_operation(&mut table, &switch)?;
+        alter_type(&mut table, "i", DataType::Int64)?;
+        let config = IndexConfig::resolve(
+            &table.properties,
+            table.current_schema().expect("promoted schema"),
+        )?
+        .expect("inverted index survives integer promotion");
+        assert_eq!(config.fields[0].field_id, 4);
+        assert_eq!(config.fields[0].kind, Analyzer::Integer);
+        Ok(())
+    }
+
+    #[test]
+    fn column_indexes_follow_the_field_id_through_rename_and_drop() -> Result<()> {
+        use lakeserve_common::spec::ColumnChange;
+
+        use crate::equality_index::{Analyzer, COLUMN, INVERTED_COLUMN, IndexConfig, TEXT_COLUMN};
+        use crate::spec::catalog::TableUpdate;
+
+        for (key, name, kind) in [
+            (COLUMN, "s", Analyzer::String),
+            (INVERTED_COLUMN, "s", Analyzer::String),
+            (INVERTED_COLUMN, "i", Analyzer::Integer),
+            (INVERTED_COLUMN, "id", Analyzer::Integer),
+            (TEXT_COLUMN, "s", Analyzer::Text),
+            ("lakeserve.indexes.search", "s", Analyzer::Text),
+        ] {
+            let mut table = metadata(2, None);
+            let set = LakeSourceAlterTableOperation::SetTableProperties {
+                changes: vec![(key.into(), Some(name.into()))],
+                if_exists: false,
+            };
+            apply_operation(&mut table, &set)?;
+            let schema = table.current_schema().expect("current schema");
+            let config = IndexConfig::resolve(&table.properties, schema)?.expect("indexed column");
+            assert_eq!(config.fields[0].kind, kind);
+            assert_eq!(
+                Some(config.fields[0].field_id),
+                schema.field_id_by_name(name)
+            );
+            let rename = LakeSourceAlterTableOperation::AlterColumns {
+                changes: vec![ColumnChange::Rename {
+                    path: vec![name.into()],
+                    name: "renamed".into(),
+                }],
+                case_sensitive: true,
+            };
+            let (_, updates) = catalog_alter_updates(&table, &rename)?;
+            assert!(updates.iter().any(|update| matches!(update,
+                TableUpdate::SetProperties { updates } if updates.get(key).is_some_and(|v| v == "renamed"))));
+            apply_operation(&mut table, &rename)?;
+            assert_eq!(table.properties[key], "renamed");
+            let drop_column = LakeSourceAlterTableOperation::AlterColumns {
+                changes: vec![ColumnChange::Drop {
+                    path: vec!["renamed".into()],
+                    if_exists: false,
+                }],
+                case_sensitive: true,
+            };
+            let (_, updates) = catalog_alter_updates(&table, &drop_column)?;
+            assert!(updates.iter().any(|update| matches!(update,
+                TableUpdate::RemoveProperties { removals } if removals.iter().any(|k| k == key))));
+            apply_operation(&mut table, &drop_column)?;
+            assert!(!table.properties.contains_key(key));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn named_indexes_validate_the_current_schema_and_commit_independently() -> Result<()> {
+        use lakeserve_source::lakesource::IndexOperation;
+
+        use crate::spec::catalog::{TableRequirement, TableUpdate};
+        let mut table = metadata(2, None);
+        let create = |name: &str, column: &str, if_not_exists| {
+            LakeSourceAlterTableOperation::Index(IndexOperation::Create {
+                name: name.into(),
+                column: column.into(),
+                if_not_exists,
+                case_sensitive: false,
+            })
+        };
+        let drop = |name: &str, if_exists| {
+            LakeSourceAlterTableOperation::Index(IndexOperation::Drop {
+                name: name.into(),
+                if_exists,
+                case_sensitive: false,
+            })
+        };
+        let first = create("search", "S", false);
+        let (requirements, updates) = catalog_alter_updates(&table, &first)?;
+        assert!(
+            requirements
+                .iter()
+                .any(|r| matches!(r, TableRequirement::CurrentSchemaIdMatch { .. }))
+        );
+        assert!(
+            matches!(&updates[..], [TableUpdate::SetProperties { updates }]
+            if updates.get("lakeserve.indexes.search").is_some_and(|s| s == "s"))
+        );
+        apply_operation(&mut table, &first)?;
+        for op in [
+            create("search", "i", false),
+            create("same", "s", false),
+            create("other", "d", false),
+            create("bad", "unknown", false),
+            drop("other", false),
+        ] {
+            assert!(apply_operation(&mut table, &op).is_err());
+        }
+        for op in [create("SEARCH", "i", true), drop("absent", true)] {
+            assert!(catalog_alter_updates(&table, &op)?.1.is_empty());
+        }
+        apply_operation(&mut table, &create("by_id", "id", false))?;
+        assert_eq!(table.properties.len(), 2);
+        let other = drop("SEARCH", false);
+        assert!(matches!(&catalog_alter_updates(&table, &other)?.1[..],
+            [TableUpdate::RemoveProperties { removals }] if removals == &["lakeserve.indexes.search"]));
+        apply_operation(&mut table, &other)?;
+        assert_eq!(
+            index_properties(&table),
+            std::collections::HashMap::from([("lakeserve.indexes.by_id".into(), "id".into())])
+        );
+        Ok(())
     }
 
     #[test]

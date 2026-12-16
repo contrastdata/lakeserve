@@ -32,6 +32,21 @@ impl Tables {
         Self::sharing(memory_catalog()?, Arc::default())
     }
 
+    /// Attach a fresh server cache with the given experimental setting.
+    pub(super) fn set_text_indexes(&self, enabled: bool) {
+        use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
+        self.session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(Arc::new(IcebergMetadataCache::new(
+                &IcebergMetadataCacheOptions {
+                    text_indexes: enabled,
+                    ..Default::default()
+                },
+            )));
+    }
+
     /// A session of the server whose sessions share `catalog` and the table states `pins`.
     pub(super) fn sharing(catalog: Arc<dyn CatalogProvider>, pins: Arc<TablePins>) -> Result<Self> {
         Self::in_dir(tempfile::tempdir()?, catalog, pins)

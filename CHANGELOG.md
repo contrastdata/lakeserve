@@ -185,6 +185,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes), off by default.
+  Set `iceberg.text_indexes = true` and use `CREATE INDEX name ON table USING text (column)`
+  to index new and rewritten files. `has_token`, `has_token_prefix` and `has_phrase`
+  also work on unindexed data.
 - The server warns when other files on the block cache's disks leave it less than half its size,
   and logs when it has its space again. The cache keeps a fifth of each disk free, so on a disk
   that other files fill it shrinks to 1 GiB, and queries found little of what they read cached

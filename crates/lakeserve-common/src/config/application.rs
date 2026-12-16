@@ -830,6 +830,7 @@ pub struct IcebergConfig {
     pub manifest_prefetch: bool,
     pub stream_files: bool,
     pub manifest_prefetch_on_refresh: bool,
+    pub text_indexes: bool,
     pub statistics_on_write: bool,
     pub statistics_max_column_groups: usize,
     pub metadata_cache: IcebergMetadataCacheConfig,
@@ -1159,6 +1160,20 @@ mod tests {
             jail.set_env("LAKESERVE_CATALOG__DEFAULT_CATALOG", "glue");
             let config = AppConfig::load(None).unwrap();
             assert_eq!(config.catalog.default_catalog.as_deref(), Some("glue"));
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the closure type of figment's jail"
+    )]
+    fn iceberg_text_indexes_require_server_opt_in() {
+        figment::Jail::expect_with(|jail| {
+            assert!(!AppConfig::load(None).unwrap().iceberg.text_indexes);
+            jail.set_env("LAKESERVE_ICEBERG__TEXT_INDEXES", "true");
+            assert!(AppConfig::load(None).unwrap().iceberg.text_indexes);
             Ok(())
         });
     }

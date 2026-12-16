@@ -1579,6 +1579,10 @@ impl ExecutionPlan for IcebergCommitExec {
                         .iter()
                         .any(|schema| schema.schema_id() == schema_id);
                     let should_set_current_schema = table_meta.current_schema_id != schema_id;
+                    metadata_updates.extend(crate::properties::evolve_column_index(
+                        &mut table_meta,
+                        &new_schema,
+                    ));
                     Self::apply_schema_update(&mut table_meta, new_schema.clone())?;
                     if should_add_schema {
                         metadata_updates.push(TableUpdate::AddSchema {

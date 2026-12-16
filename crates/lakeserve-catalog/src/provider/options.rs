@@ -237,6 +237,7 @@ pub enum AlterTableOptions {
         name: Vec<String>,
         default: Option<String>,
     },
+    Index(lakeserve_source::lakesource::IndexOperation),
 }
 
 impl AlterTableOptions {
@@ -254,6 +255,9 @@ impl From<&AlterTableOptions> for lakeserve_source::lakesource::LakeSourceAlterT
     fn from(options: &AlterTableOptions) -> Self {
         use lakeserve_source::lakesource::LakeSourceAlterTableOperation;
         match options {
+            AlterTableOptions::Index(operation) => {
+                LakeSourceAlterTableOperation::Index(operation.clone())
+            }
             AlterTableOptions::AlterSnapshotReference { operation } => {
                 LakeSourceAlterTableOperation::AlterSnapshotReference {
                     operation: operation.clone(),

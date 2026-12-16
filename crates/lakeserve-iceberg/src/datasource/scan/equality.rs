@@ -1,0 +1,796 @@
+//! File-local equality pruning. Both ways of listing files probe only after manifest
+//! pruning, and before reading any Parquet metadata. Only an exact, fully covered local
+//! scan can discharge the probed conjunct before projecting Parquet columns.
+
+mod limit;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use datafusion::catalog::Session;
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::parquet::{
+    DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection,
+};
+use datafusion::datasource::physical_plan::{FileSource, ParquetSource};
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::physical_plan::metrics::{Count, MetricBuilder};
+use futures::{StreamExt, stream};
+use lakeserve_common_datafusion::session::job::JobService;
+pub(super) use limit::SMALL_LIMIT;
+use object_store::ObjectStore;
+use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout_at};
+
+use super::IcebergScan;
+use crate::datasource::predicate::{Operation, Predicate};
+use crate::equality_index::{
+    Analyzer, IndexCache, IndexConfig, IndexedField, inverted, matches_index,
+};
+use crate::spec::{DataFile, PrimitiveLiteral};
+
+// Bound the requests and temporary selections of one file. A larger SQL
+// expression can still supply a useful independent conjunct.
+const MAX_TERMS: usize = 16;
+
+/// Bit i proves every physical row passes conjunct i of the planned
+/// pushdown filters. These are immutable manifest facts, independent of
+/// which clauses the current reader can answer from a companion.
+struct ManifestMatches(u64);
+
+impl ManifestMatches {
+    const LIMIT: usize = u64::BITS as usize;
+
+    fn required(filters: &[Expr], residual: &[Expr]) -> Option<u64> {
+        if residual.is_empty() {
+            return Some(0);
+        }
+        if residual.len() > Self::LIMIT {
+            return None;
+        }
+        let conjuncts = filters
+            .iter()
+            .flat_map(split_conjunction)
+            .take(Self::LIMIT)
+            .collect::<Vec<_>>();
+        residual.iter().try_fold(0, |bits, expr| {
+            let i = conjuncts.iter().position(|item| *item == expr)?;
+            Some(bits | (1 << i))
+        })
+    }
+}
+
+#[derive(PartialEq)]
+struct Needle {
+    field_id: i32,
+    lookup: inverted::Lookup,
+}
+
+fn positive_leaf(predicate: &Predicate, field: IndexedField) -> Option<Needle> {
+    let IndexedField { field_id, kind } = field;
+    let lookup = match predicate {
+        Predicate::IsTrue(inner) => return positive_leaf(inner, field),
+        Predicate::Leaf {
+            id,
+            operation: Operation::HasToken(value),
+            ..
+        } if *id == field_id && kind == Analyzer::Text => inverted::Lookup::string(kind, value)?,
+        Predicate::Leaf {
+            id,
+            operation: Operation::HasTokenPrefix(value),
+            ..
+        } if *id == field_id && kind == Analyzer::Text => inverted::Lookup::prefix(value, false)?,
+        Predicate::Leaf {
+            id,
+            operation: Operation::HasPhrase(value),
+            ..
+        } if *id == field_id && kind == Analyzer::Text => {
+            inverted::Lookup::phrase(value, MAX_TERMS)?
+        }
+        Predicate::Leaf {
+            id,
+            operation: Operation::StartsWith(value),
+            ..
+        } if *id == field_id && kind == Analyzer::Text => inverted::Lookup::prefix(value, true)?,
+        _ => match (kind, predicate.equality(field_id)?) {
+            (Analyzer::String | Analyzer::Text, PrimitiveLiteral::String(v)) => {
+                inverted::Lookup::equality(kind, v)?
+            }
+            (Analyzer::Integer, PrimitiveLiteral::Int(v)) => {
+                inverted::Lookup::integer(i64::from(*v))
+            }
+            (Analyzer::Integer, PrimitiveLiteral::Long(v)) => inverted::Lookup::integer(*v),
+            _ => return None,
+        },
+    };
+    Some(Needle { field_id, lookup })
+}
+
+/// Distinct exact values of the same scalar column are disjoint. Tokens
+/// and different columns can overlap, even in the same disjunction.
+fn scalar_field(terms: &[Needle]) -> Option<i32> {
+    let field = terms.first()?.field_id;
+    terms
+        .iter()
+        .all(|t| t.field_id == field && t.lookup.is_value())
+        .then_some(field)
+}
+
+/// Keep ANDs inside an OR in their original shape. Expanding into pairs of
+/// clauses can be exponential. Each leaf refers to one distinct posting list.
+enum Formula {
+    Term(usize),
+    All(Vec<Self>),
+    Any(Vec<Self>),
+}
+
+impl Formula {
+    fn compile(
+        predicate: &Predicate,
+        config: &IndexConfig,
+        terms: &mut Vec<Needle>,
+        leaves: &mut usize,
+    ) -> Option<Self> {
+        match predicate {
+            Predicate::And(children) | Predicate::Or(children) if !children.is_empty() => {
+                let nodes = children
+                    .iter()
+                    .map(|child| Self::compile(child, config, terms, leaves))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(if matches!(predicate, Predicate::And(_)) {
+                    Self::All(nodes)
+                } else {
+                    Self::Any(nodes)
+                })
+            }
+            _ => {
+                *leaves = leaves.checked_sub(1)?;
+                let term = config
+                    .fields
+                    .iter()
+                    .find_map(|&field| positive_leaf(predicate, field))?;
+                let i = terms.iter().position(|t| *t == term).unwrap_or_else(|| {
+                    terms.push(term);
+                    terms.len() - 1
+                });
+                Some(Self::Term(i))
+            }
+        }
+    }
+
+    fn disjunction(&self) -> bool {
+        match self {
+            Self::Term(_) => true,
+            Self::Any(nodes) => nodes.iter().all(Self::disjunction),
+            Self::All(_) => false,
+        }
+    }
+
+    fn evaluate(&self, lists: &[RowSelection]) -> RowSelection {
+        match self {
+            Self::Term(i) => lists[*i].clone(),
+            Self::All(nodes) | Self::Any(nodes) => {
+                let first = nodes[0].evaluate(lists);
+                nodes[1..].iter().fold(first, |left, right| {
+                    let right = right.evaluate(lists);
+                    match self {
+                        Self::All(_) => left.intersection(&right),
+                        _ => left.union(&right),
+                    }
+                })
+            }
+        }
+    }
+}
+
+/// A top-level conjunct must be covered in full. For ordinary disjunctions
+/// (including IN) we can union one term at a time and sum disjoint frequencies.
+struct Clause {
+    terms: Vec<Needle>,
+    nested: Option<Formula>,
+    exclude: bool,
+}
+
+impl Clause {
+    fn new(predicate: &Predicate, config: &IndexConfig) -> Option<Self> {
+        let (predicate, exclude) = match predicate {
+            Predicate::Not(inner) => (inner.as_ref(), true),
+            other => (other, false),
+        };
+        let mut terms = Vec::new();
+        let mut leaves = MAX_TERMS;
+        let formula = Formula::compile(predicate, config, &mut terms, &mut leaves)?;
+        Some(Self {
+            terms,
+            nested: (!formula.disjunction()).then_some(formula),
+            exclude,
+        })
+    }
+
+    fn scalar_field(&self) -> Option<i32> {
+        if self.nested.is_some() || self.exclude {
+            return None;
+        }
+        scalar_field(&self.terms)
+    }
+
+    fn token_field(&self) -> Option<i32> {
+        let id = self.terms.first()?.field_id;
+        self.terms
+            .iter()
+            .all(|term| term.field_id == id && term.lookup.is_token())
+            .then_some(id)
+    }
+
+    fn prefixes(&self) -> usize {
+        self.terms.iter().filter(|t| t.lookup.is_prefix()).count()
+    }
+
+    fn probes(&self) -> usize {
+        self.terms.iter().map(|t| t.lookup.required_terms()).sum()
+    }
+}
+
+fn complement(selection: RowSelection) -> RowSelection {
+    if let Some(mask) = selection.as_mask() {
+        return RowSelection::from_boolean_buffer(!mask);
+    }
+    RowSelection::from(
+        selection
+            .iter()
+            .map(|s| RowSelector {
+                skip: !s.skip,
+                ..*s
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Bound optional I/O for the entire lookup, even if a failing store stalls
+/// every wave. Start at execution time when manifests are streamed.
+pub(super) fn probe_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(2)
+}
+
+/// One budget shared by all the files of one execution. A streamed plan
+/// can run again, or be cloned with a new input while its first read runs.
+pub(super) struct ProbeBudget {
+    deadline: Instant,
+    remaining_bytes: AtomicUsize,
+    // A file can hold a mask while it waits for subsequent terms.
+    // Limit large in-flight decodes separately from retained selections.
+    large_decodes: Semaphore,
+}
+
+impl ProbeBudget {
+    pub(super) fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            remaining_bytes: AtomicUsize::new(2 << 20),
+            large_decodes: Semaphore::new(4),
+        }
+    }
+
+    // A single permit covers all temporary selections of one file. Sparse
+    // probes need at most two runs per hit, regardless of the file size.
+    async fn decode_permit(
+        &self,
+        hits: Option<usize>,
+    ) -> Option<Option<tokio::sync::SemaphorePermit<'_>>> {
+        if hits != Some(0)
+            && self.remaining_bytes.load(Ordering::Relaxed) < size_of::<RowSelector>()
+        {
+            return None;
+        }
+        if hits.is_none_or(|n| n > 1024) {
+            return Some(Some(self.large_decodes.acquire().await.ok()?));
+        }
+        Some(None)
+    }
+}
+
+/// Frequencies alone suffice for some counts. All other probes supply
+/// physical positions, which may still require a SQL check on this file.
+enum Probe {
+    Count(usize),
+    Rows {
+        selection: RowSelection,
+        recheck: bool,
+    },
+}
+
+pub(super) struct EqualityLookup {
+    // A text equality can produce candidates until the directory proves
+    // that every string is a single token. Any recheck keeps the SQL filter.
+    needs_recheck: AtomicBool,
+    clauses: Vec<Clause>,
+    /// Every other conjunct, for a planned scan where the probe alone can
+    /// answer the chosen expression. None means SQL must check it too.
+    direct_residual: Option<Vec<Expr>>,
+    url: ObjectStoreUrl,
+    cache: IndexCache,
+    pruned: Count,
+    matched: Count,
+    fallback: Count,
+    counted: Count,
+    candidate_rows: Count,
+    direct_files: Count,
+}
+
+impl IcebergScan {
+    /// A time range may be true for every row of some files but still
+    /// require checking a boundary file. Use the same three-valued proof
+    /// as manifest pruning, before the scan loses the original metrics.
+    pub(super) fn mark_index_count_matches(
+        &self,
+        filters: &[Expr],
+        files: &mut [PartitionedFile],
+        data: &[Arc<DataFile>],
+    ) {
+        if filters.is_empty() || self.index_config.is_none() {
+            return;
+        }
+        let predicates = filters
+            .iter()
+            .flat_map(split_conjunction)
+            .take(ManifestMatches::LIMIT)
+            .map(|expr| Predicate::new(&self.schema, expr))
+            .collect::<Vec<_>>();
+        if predicates.len() < 2 {
+            return;
+        }
+        for (file, data) in files.iter_mut().zip(data) {
+            let spec = self
+                .partition_specs
+                .iter()
+                .find(|s| s.spec_id() == data.partition_spec_id);
+            let mut bits = 0;
+            for (i, predicate) in predicates.iter().enumerate() {
+                if predicate.file(data, spec).all_match() {
+                    bits |= 1 << i;
+                }
+            }
+            if bits != 0 {
+                file.extensions.insert(ManifestMatches(bits));
+            }
+        }
+    }
+
+    /// A cold scan may benefit from proving a whole conjunct before
+    /// opening any data files. This is a planning hint only. The actual
+    /// probe still verifies coverage, type, and the physical pushdowns.
+    pub(super) fn has_exact_lookup(&self, filters: &[Expr]) -> bool {
+        let Some(index) = &self.index_config else {
+            return false;
+        };
+        filters.iter().flat_map(split_conjunction).any(|expr| {
+            Clause::new(&Predicate::new(&self.schema, expr), index).is_some_and(|c| !c.exclude)
+        })
+    }
+
+    /// Only predicates that the scan itself will evaluate may narrow the read. A rewrite's
+    /// candidate-file predicate, for instance, must never restrict the rows of a kept file.
+    pub(super) fn equality_lookup(
+        &self,
+        session: &dyn Session,
+        filters: &[Expr],
+        url: &ObjectStoreUrl,
+        source: &ParquetSource,
+    ) -> Option<EqualityLookup> {
+        let config = self.index_config.as_ref()?;
+        if filters.is_empty() || self.copy_on_write_predicate.is_some() || self.is_scoped() {
+            return None;
+        }
+        // Accept a whole disjunction or retain it for SQL. A later
+        // independent clause may still be usable within the same budget.
+        let mut clauses: Vec<Clause> = vec![];
+        let mut exclusions = vec![];
+        let mut remaining = MAX_TERMS;
+        // A prefix can read a whole dictionary interval and posting span.
+        // Allow only one such expansion per file, including exclusions.
+        let mut prefixes = 1;
+        let mut residual = vec![];
+        for expr in filters.iter().flat_map(split_conjunction) {
+            let Some(clause) = Clause::new(&Predicate::new(&self.schema, expr), config)
+                .filter(|c| c.probes() <= remaining && c.prefixes() <= prefixes)
+            else {
+                residual.push(expr.clone());
+                continue;
+            };
+            if clause.exclude {
+                exclusions.push((expr, clause));
+                continue;
+            }
+            remaining -= clause.probes();
+            prefixes -= clause.prefixes();
+            if let Some(id) = clause.scalar_field()
+                && let Some(previous) = clauses
+                    .iter_mut()
+                    .find(|clause| clause.scalar_field() == Some(id))
+            {
+                previous.terms.retain(|key| clause.terms.contains(key));
+            } else {
+                clauses.push(clause);
+            }
+        }
+        if clauses.is_empty() {
+            return None;
+        }
+        clauses.sort_unstable_by_key(|c| c.terms.len());
+        // Missing tokens include NULL rows. Only subtract from a positive
+        // token match on the very same field, which proves it is non-null.
+        // Never subtract approximate whole-value matches or prefixes.
+        for (expr, clause) in exclusions {
+            if clause.probes() <= remaining
+                && clause.prefixes() <= prefixes
+                && let Some(id) = clause.token_field()
+                && clauses
+                    .iter()
+                    .any(|c| !c.exclude && c.token_field() == Some(id))
+            {
+                remaining -= clause.probes();
+                prefixes -= clause.prefixes();
+                clauses.push(clause);
+            } else {
+                residual.push(expr.clone());
+            }
+        }
+        // Reserve a probe for every alternative before using spare
+        // dictionary reads to find a more selective word for equality.
+        for needle in clauses.iter_mut().flat_map(|c| &mut c.terms) {
+            needle.lookup.limit_extra(&mut remaining);
+        }
+        // A mesh may omit large selections to bound the wire payload.
+        let direct = !self.input_file_metadata_required
+            && session
+                .config()
+                .get_extension::<JobService>()
+                .is_none_or(|s| !s.runner().topology().has_mesh);
+        Some(EqualityLookup {
+            needs_recheck: AtomicBool::new(false),
+            clauses,
+            direct_residual: direct.then_some(residual),
+            url: url.clone(),
+            cache: self.metadata_cache(session).ok()?.text_indexes.clone()?,
+            pruned: MetricBuilder::new(source.metrics())
+                .global_counter("equality_index_files_pruned"),
+            matched: MetricBuilder::new(source.metrics())
+                .global_counter("equality_index_files_matched"),
+            fallback: MetricBuilder::new(source.metrics())
+                .global_counter("equality_index_files_fallback"),
+            counted: MetricBuilder::new(source.metrics())
+                .global_counter("equality_index_files_counted"),
+            direct_files: MetricBuilder::new(source.metrics())
+                .global_counter("equality_index_files_direct"),
+            candidate_rows: MetricBuilder::new(source.metrics())
+                .global_counter("equality_index_candidate_rows"),
+        })
+    }
+}
+
+impl EqualityLookup {
+    /// Called only by the planned scan after it has verified complete coverage.
+    pub(super) fn direct_residual(&self, files: usize) -> Option<&[Expr]> {
+        if self.needs_recheck.load(Ordering::Relaxed) {
+            return None;
+        }
+        let residual = self.direct_residual.as_deref()?;
+        self.direct_files.add(files);
+        Some(residual)
+    }
+
+    /// Split a projection of constants into exact index answers and a
+    /// normal filtered scan. An unindexed or unreadable file must neither
+    /// invalidate other files' counts nor contribute to both branches.
+    /// Probes needing SQL verification keep their mask for the scan.
+    pub(super) async fn count(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        files: &mut Vec<PartitionedFile>,
+        filters: &[Expr],
+        concurrency: usize,
+        deadline: Instant,
+    ) -> Option<usize> {
+        let required = ManifestMatches::required(filters, self.direct_residual.as_ref()?)?;
+        let budget = &ProbeBudget::new(deadline);
+        let mut counts = vec![None; files.len()];
+        stream::iter(files.iter_mut().zip(&mut counts))
+            .for_each_concurrent(concurrency.max(1), |(file, count)| async move {
+                // A posting count is physical. A file with position deletes
+                // still needs its mask intersected with live rows by Parquet.
+                let proven = required == 0
+                    || file
+                        .extensions
+                        .get::<ManifestMatches>()
+                        .is_some_and(|bits| bits.0 & required == required);
+                let physical = proven && !file.extensions.contains::<DeferredParquetRowSelection>();
+                *count = self.probe_file(store, file, budget, physical).await;
+            })
+            .await;
+        let total = counts
+            .iter()
+            .flatten()
+            .try_fold(0usize, |sum, &n| sum.checked_add(n))?;
+        self.counted
+            .add(counts.iter().flatten().filter(|&&n| n != 0).count());
+        let mut counts = counts.into_iter();
+        files.retain(|_| counts.next().flatten().is_none());
+        Some(total)
+    }
+
+    fn eligible(&self, file: &PartitionedFile) -> bool {
+        file.range.is_none()
+            && !file.extensions.contains::<ParquetAccessPlan>()
+            && !file.extensions.contains::<ParquetRowSelection>()
+            && self.clauses.iter().any(|clause| {
+                !clause.exclude
+                    && clause
+                        .terms
+                        .iter()
+                        .all(|term| matches_index(&file.object_meta.location, term.field_id))
+            })
+    }
+
+    /// Old, unindexed and unreadable indexes leave the entire file to normal pruning.
+    /// Position deletes are deferred selections, intersected by Parquet in file coordinates.
+    pub(super) async fn select(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        file: &mut PartitionedFile,
+        budget: &ProbeBudget,
+    ) -> bool {
+        self.probe_file(store, file, budget, false).await.is_none()
+    }
+
+    /// Some(n) resolves this file, including a proven miss. None leaves it
+    /// in the Parquet scan, possibly with a candidate selection attached.
+    async fn probe_file(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        file: &mut PartitionedFile,
+        budget: &ProbeBudget,
+        count_only: bool,
+    ) -> Option<usize> {
+        if Instant::now() >= budget.deadline || !self.eligible(file) {
+            self.fallback.add(1);
+            return None;
+        }
+        let Some(&rows) = file
+            .statistics
+            .as_ref()
+            .and_then(|s| s.num_rows.get_value())
+        else {
+            self.fallback.add(1);
+            return None;
+        };
+        let probe = timeout_at(
+            budget.deadline,
+            self.read(store, file, rows, budget, count_only),
+        )
+        .await
+        .ok()
+        .flatten();
+        let (selection, recheck) = match probe {
+            Some(Probe::Count(n)) if count_only && n <= rows => {
+                if n == 0 {
+                    self.pruned.add(1);
+                }
+                return Some(n);
+            }
+            Some(Probe::Rows { selection, recheck }) if selection.total_row_count() == rows => {
+                (selection, recheck)
+            }
+            _ => {
+                self.fallback.add(1);
+                return None;
+            }
+        };
+        let selected = selection.row_count();
+        if selected == 0 {
+            self.pruned.add(1);
+            return Some(0);
+        }
+        if recheck {
+            self.needs_recheck.store(true, Ordering::Relaxed);
+        } else if count_only {
+            return Some(selected);
+        }
+        // Even a union of complementary packed masks fits in one run.
+        let selection = if selected == rows {
+            RowSelection::from(vec![RowSelector::select(rows)])
+        } else {
+            selection
+        };
+        // Calling iter() on a bitmap materializes all its runs. Account
+        // for the packed buffer directly, even for alternating hits.
+        let bytes = match selection.as_mask() {
+            Some(mask) => mask.len().div_ceil(8).next_multiple_of(64),
+            None => selection.iter().count() * size_of::<RowSelector>(),
+        };
+        if budget
+            .remaining_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_err()
+        {
+            self.fallback.add(1);
+            return None;
+        }
+        self.matched.add(1);
+        self.candidate_rows.add(selected);
+        file.extensions.insert(ParquetRowSelection::new(selection));
+        if selected < rows
+            && let Some(stats) = file.statistics.take()
+        {
+            file.statistics = Some(Arc::new(Arc::unwrap_or_clone(stats).to_inexact()));
+        }
+        None
+    }
+
+    async fn open(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        file: &PartitionedFile,
+        rows: usize,
+    ) -> Option<inverted::Reader<'_>> {
+        inverted::Reader::open(
+            store,
+            &self.url,
+            &file.object_meta,
+            rows as u64,
+            &self.cache,
+        )
+        .await
+    }
+
+    async fn read(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        file: &PartitionedFile,
+        rows: usize,
+        budget: &ProbeBudget,
+        count_only: bool,
+    ) -> Option<Probe> {
+        let skip = || Probe::Rows {
+            selection: RowSelection::from(vec![RowSelector::skip(rows)]),
+            recheck: false,
+        };
+        let first = self.clauses.first()?;
+        if first.terms.is_empty() {
+            return Some(skip());
+        }
+        let reader = self.open(store, file, rows).await?;
+        // The common point probe needs no temporary lists.
+        if self.clauses.len() == 1
+            && let [needle] = first.terms.as_slice()
+        {
+            let hits = reader.probe(needle.field_id, &needle.lookup).await?;
+            let recheck = hits.needs_recheck;
+            if count_only
+                && !recheck
+                && let Some(n) = hits.count()
+            {
+                return Some(Probe::Count(n));
+            }
+            let _permit = budget.decode_permit(hits.decode_bound()).await?;
+            return Some(Probe::Rows {
+                selection: hits.selection().await?,
+                recheck,
+            });
+        }
+
+        // Probe dictionaries before fetching any posting lists. A missing
+        // required clause rules out the entire file, regardless of SQL order.
+        // Within a file, start with the smallest upper bound on matches.
+        let mut groups = Vec::with_capacity(self.clauses.len());
+        let mut covered = false;
+        let mut recheck = false;
+        for clause in &self.clauses {
+            // Adding an index must not discard existing pruning on older
+            // files. A complete AND conjunct is useful on its own. Never
+            // take a subset of an OR group, and keep the full SQL filter.
+            if !clause
+                .terms
+                .iter()
+                .all(|term| reader.covers(term.field_id, &term.lookup))
+            {
+                recheck = true;
+                continue;
+            }
+            covered = true;
+            let mut group = Vec::with_capacity(clause.terms.len());
+            let mut bound = 0;
+            for needle in &clause.terms {
+                let hits = reader.probe(needle.field_id, &needle.lookup).await?;
+                recheck |= hits.needs_recheck;
+                match hits.count() {
+                    Some(0) if clause.nested.is_none() => continue,
+                    Some(n) if n == rows && clause.nested.is_none() => {
+                        group.clear();
+                        bound = rows;
+                        break;
+                    }
+                    n => {
+                        bound += n.unwrap_or(rows);
+                        group.push(hits);
+                    }
+                }
+            }
+            // Distinct equality values of one scalar field cannot overlap.
+            // Token ORs and nested expressions still need the row positions.
+            if count_only && !recheck && self.clauses.len() == 1 && clause.scalar_field().is_some()
+            {
+                return Some(Probe::Count(bound));
+            }
+            if bound == 0 {
+                if clause.exclude {
+                    continue;
+                }
+                return Some(skip());
+            }
+            if group.is_empty() {
+                if clause.exclude {
+                    return Some(skip());
+                }
+            } else {
+                groups.push((bound, clause, group));
+            }
+        }
+        if !covered {
+            return None;
+        }
+        if groups.is_empty() {
+            return Some(Probe::Rows {
+                selection: RowSelection::from(vec![RowSelector::select(rows)]),
+                recheck,
+            });
+        }
+        groups.sort_unstable_by_key(|(bound, clause, _)| (clause.exclude, *bound));
+        let hits = groups
+            .iter()
+            .flat_map(|(_, _, group)| group)
+            .map(inverted::Matches::decode_bound)
+            .sum();
+        let _permit = budget.decode_permit(hits).await?;
+        let mut result: Option<RowSelection> = None;
+        for (_, clause, group) in groups {
+            let mut selection = if let Some(formula) = &clause.nested {
+                let mut lists = Vec::with_capacity(group.len());
+                for term in group {
+                    lists.push(term.selection().await?);
+                }
+                formula.evaluate(&lists)
+            } else {
+                let mut terms = group.into_iter();
+                let mut union = terms.next()?.selection().await?;
+                for term in terms {
+                    union = union.union(&term.selection().await?);
+                    if union.row_count() == rows {
+                        break;
+                    }
+                }
+                union
+            };
+            if clause.exclude {
+                selection = complement(selection);
+            }
+            let combined = match result {
+                Some(left) => left.intersection(&selection),
+                None => selection,
+            };
+            if !combined.selects_any() {
+                return Some(skip());
+            }
+            result = Some(combined);
+        }
+        Some(Probe::Rows {
+            selection: result?,
+            recheck,
+        })
+    }
+}

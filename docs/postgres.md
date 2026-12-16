@@ -47,7 +47,7 @@ The endpoint speaks protocol 3.0. A client that asks for 3.2 (libpq 18 with
 
 | Client | Notes |
 |---|---|
-| `psql` | `\dt`, `\d table`, `\dn`, `\l`, `\dv`, `\x` and `\timing` work. Commands about indexes, functions, roles and other objects PostgreSQL has and Lakeserve does not list nothing. |
+| `psql` | `\dt`, `\d table`, `\dn`, `\l`, `\dv`, `\x` and `\timing` work. Use `SHOW INDEXES FROM table` for Lakeserve text indexes. Commands about unsupported objects such as roles list nothing. |
 | JDBC, `tokio-postgres`, `pg` (Node), `psycopg`, `asyncpg`, `pgx` | Simple and extended queries, text and binary formats, server-side portals with a row limit. |
 | SQLAlchemy, Drizzle, Prisma, Grafana, Metabase | They read `pg_catalog` and `information_schema` to find tables and columns. See [affected rows](#affected-rows) for ORMs. |
 
@@ -155,8 +155,27 @@ is `text`. A statement can name parameters `$1` to `$65535` (`42P02` otherwise),
 parentheses and brackets 256 deep; deeper statements fail with `54001`. A statement of more than
 4,000,000 tokens fails with `54000`; split such a bulk `INSERT`.
 
+Experimental [text indexes](iceberg.md#text-indexes) are off by default.
+Set `iceberg.text_indexes = true` on the server to allow
+`CREATE INDEX name ON table USING text (column)` on Iceberg tables.
+With the setting off, that statement returns `0A000` and explains how to
+enable the feature. The index type is required.
+Omitting it returns `42601`. An unsupported type such as `btree` returns `0A000`.
+Both errors suggest a corrected statement. `SHOW INDEXES FROM table` returns
+`index_name`, `index_type` and `column_name` for each declaration. It reads
+only table metadata, so an entry can appear before a data file has been
+indexed. Use `DROP INDEX name ON table` to remove the declaration. The table
+name is required because the index name is local to its table.
+`SHOW TBLPROPERTIES table` also lists these definitions. PostgreSQL's index
+views do not list them.
+
+The same `has_token`, `has_token_prefix` and `has_phrase` predicates work
+with and without an index. The endpoint binds a text parameter as a
+literal, so a driver can use `WHERE has_phrase(message, $1)`.
+
 Statements fail with `0A000` (feature not supported) for what Lakeserve has no equivalent of:
-the `RETURNING` clause, `INSERT ... ON CONFLICT` (use `MERGE INTO`), `SELECT ... FOR UPDATE`, `CREATE INDEX`,
+the `RETURNING` clause, `INSERT ... ON CONFLICT` (use `MERGE INTO`), `SELECT ... FOR UPDATE`,
+`CREATE UNIQUE INDEX`, `CREATE INDEX CONCURRENTLY`,
 sequences, triggers, user-defined types, roles, `GRANT`, PL/pgSQL (`DO`, `CREATE FUNCTION ...
 LANGUAGE`), temporary tables, `LOCAL` and `GLOBAL` ones included (use `CREATE TEMPORARY VIEW`), cursors (`DECLARE`), `LISTEN` and
 `NOTIFY`, `COPY`, `PREPARE` and `EXECUTE` in SQL (drivers' prepared statements work),

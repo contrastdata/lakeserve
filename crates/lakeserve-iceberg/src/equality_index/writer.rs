@@ -1,0 +1,431 @@
+//! Collect index inputs from the slices actually accepted by each Parquet encoder.
+//! Never publish a prefix: a failed allocation, missing field or count mismatch
+//! discards the whole index for this file. Indexing cannot reject a data write.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use datafusion::arrow::array::{
+    Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
+};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReclaimer, MemoryReservation,
+};
+use object_store::{ObjectStore, PutMode, PutOptions};
+
+use super::codec::{Layout, MAX_ROWS};
+use super::tantivy_writer::{self, MAX_BUILD_BYTES, Run, Values};
+use super::{IndexConfig, sidecar_path};
+use crate::iceberg_field_id;
+use crate::operations::write::uncommitted::UncommittedFiles;
+use crate::spec::DataFile;
+use crate::utils::{parse_absolute_url, url_to_object_path};
+
+type Buffer = Mutex<Option<Collected>>;
+
+// Leave room for the term table, the compressed runs and the next row
+// group. The actual reservations and the hard per-file limits still apply.
+const RUN_BYTES: usize = 96 << 20;
+const RUN_ROWS: usize = 2 << 20;
+const MAX_RUNS: usize = 64;
+
+/// All live row groups and files of this table writer, including groups waiting
+/// on the append queue. The writer and query pool can both free optional work
+/// before spilling Parquet pages. Never wait for an encoder holding a lock.
+#[derive(Default, Debug)]
+struct Buffers(Mutex<Vec<Weak<Buffer>>>);
+
+impl MemoryReclaimer for Buffers {
+    fn reclaimable(&self) -> usize {
+        self.visit(false)
+    }
+
+    fn reclaim(&self, _bytes: usize) -> usize {
+        self.visit(true)
+    }
+}
+
+impl Buffers {
+    fn visit(&self, release: bool) -> usize {
+        let Ok(active) = self.0.try_lock() else {
+            return 0;
+        };
+        let mut bytes = 0;
+        for slot in active.iter().filter_map(Weak::upgrade) {
+            if let Ok(mut runs) = slot.try_lock() {
+                bytes += runs.as_ref().map_or(0, Collected::reserved);
+                if release {
+                    *runs = None;
+                }
+            }
+        }
+        bytes
+    }
+}
+
+/// One registration per table writer, shared by the parallel encoders.
+pub(crate) struct IndexWriter {
+    config: IndexConfig,
+    buffers: Arc<Buffers>,
+    memory: MemoryReservation,
+    limit: usize,
+    disabled: AtomicBool,
+}
+
+impl IndexWriter {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "limit optional allocations at runtime against the writer's query pool"
+    )]
+    pub(crate) fn new(config: IndexConfig, pool: &Arc<dyn MemoryPool>) -> Self {
+        let buffers = Arc::new(Buffers::default());
+        let memory = MemoryConsumer::new("IcebergTextIndex")
+            .with_reclaimer(buffers.clone())
+            .register(pool);
+        let limit = match pool.memory_limit() {
+            MemoryLimit::Finite(bytes) => bytes / 8,
+            _ => usize::MAX,
+        };
+        Self {
+            config,
+            buffers,
+            memory,
+            limit,
+            disabled: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn config(&self) -> &IndexConfig {
+        &self.config
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !self.disabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn discard(&self) -> bool {
+        self.buffers.reclaim(usize::MAX) > 0
+    }
+
+    fn buffer(&self) -> Arc<Buffer> {
+        let buffer = Arc::new(Mutex::new(self.enabled().then(|| {
+            Collected {
+                sealed: Vec::new(),
+                columns: self
+                    .config
+                    .fields
+                    .iter()
+                    .map(|f| (f.field_id, Values::new(f.kind)))
+                    .collect(),
+                rows: 0,
+                memory: self.memory.new_empty(),
+                limit: self.limit,
+            }
+        })));
+        let mut active = self
+            .buffers
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if active.len() == active.capacity() {
+            active.retain(|slot| slot.strong_count() != 0);
+        }
+        active.push(Arc::downgrade(&buffer));
+        buffer
+    }
+
+    pub(crate) fn file(self: &Arc<Self>) -> Arc<FileBuilder> {
+        Arc::new(FileBuilder {
+            owner: Arc::clone(self),
+            runs: self.buffer(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Collected {
+    // Only a file can have sealed runs. The other fields describe the
+    // uncompressed suffix that is still accepting row groups.
+    sealed: Vec<Run>,
+    columns: Vec<(i32, Values)>,
+    rows: usize,
+    memory: MemoryReservation,
+    limit: usize,
+}
+
+/// Grow only after the pool has granted room. Failure invalidates this file's
+/// index and drops the reservation with its buffers.
+pub(super) fn reserve<T>(
+    entries: &mut Vec<T>,
+    additional: usize,
+    memory: &MemoryReservation,
+    limit: usize,
+) -> Option<()> {
+    let len = entries.len().checked_add(additional)?;
+    if len > entries.capacity() {
+        let target = len.max(entries.capacity() * 2).min(MAX_ROWS);
+        if len > target {
+            return None;
+        }
+        let growth = (target - entries.capacity()) * size_of::<T>();
+        if memory.size() + growth > limit {
+            return None;
+        }
+        memory.try_grow_optional(growth).ok()?;
+        entries.try_reserve_exact(target - entries.len()).ok()?;
+    }
+    Some(())
+}
+
+impl Collected {
+    fn total_rows(&self) -> usize {
+        self.rows + self.sealed.iter().map(|r| r.rows).sum::<usize>()
+    }
+
+    fn reserved(&self) -> usize {
+        self.memory.size() + self.sealed.iter().map(|r| r.memory.size()).sum::<usize>()
+    }
+
+    fn input_bytes(&self) -> usize {
+        self.columns.iter().map(|(_, c)| c.input_bytes()).sum()
+    }
+
+    fn needs_run(&self, next: &Self) -> bool {
+        self.rows > 0
+            && (self.rows + next.rows > RUN_ROWS
+                || self.input_bytes() + next.input_bytes() > RUN_BYTES)
+    }
+
+    fn add(&mut self, batch: &RecordBatch) -> Option<()> {
+        if batch.num_rows() > MAX_ROWS - self.rows {
+            return None;
+        }
+        let schema = batch.schema();
+        for (field, entries) in &mut self.columns {
+            let index = schema
+                .fields()
+                .iter()
+                .position(|f| iceberg_field_id(f).ok().flatten() == Some(*field))?;
+            let array = batch.column(index).as_any();
+            if let Values::Numbers(values) = entries {
+                reserve(values, batch.num_rows(), &self.memory, self.limit)?;
+                if let Some(numbers) = array.downcast_ref::<Int64Array>() {
+                    values.extend(numbers.iter());
+                } else {
+                    let numbers = array.downcast_ref::<Int32Array>()?;
+                    values.extend(numbers.iter().map(|v| v.map(i64::from)));
+                }
+            } else if let Some(values) = array.downcast_ref::<StringViewArray>() {
+                entries.strings(values.iter(), &self.memory, self.limit)?;
+            } else if let Some(values) = array.downcast_ref::<StringArray>() {
+                entries.strings(values.iter(), &self.memory, self.limit)?;
+            } else {
+                entries.strings(
+                    array.downcast_ref::<LargeStringArray>()?.iter(),
+                    &self.memory,
+                    self.limit,
+                )?;
+            }
+        }
+        self.rows += batch.num_rows();
+        Some(())
+    }
+
+    fn append(mut self, other: Self) -> Option<Self> {
+        if self.rows == 0 {
+            return Some(other);
+        }
+        if other.rows > MAX_ROWS - self.total_rows() || !other.sealed.is_empty() {
+            return None;
+        }
+        let available = self
+            .limit
+            .min(MAX_BUILD_BYTES)
+            .checked_sub(self.sealed.iter().map(|r| r.memory.size()).sum::<usize>())?;
+        if self.needs_run(&other) {
+            if self.sealed.len() + 1 >= MAX_RUNS {
+                return None;
+            }
+            let run = Run::build(
+                self.columns,
+                self.rows,
+                self.memory,
+                available.checked_sub(other.memory.size())?,
+                self.sealed.first(),
+            )?;
+            self.sealed.push(run);
+            return Some(Self {
+                sealed: self.sealed,
+                ..other
+            });
+        }
+        if self.columns.len() != other.columns.len() {
+            return None;
+        }
+        for ((id, column), (field, incoming)) in self.columns.iter_mut().zip(other.columns) {
+            if *id != field {
+                return None;
+            }
+            column.append(incoming, &self.memory, available)?;
+        }
+        self.rows += other.rows;
+        Some(self)
+    }
+
+    fn encode(mut self, layout: Layout) -> Option<(Vec<u8>, MemoryReservation)> {
+        let limit = self.limit.min(MAX_BUILD_BYTES);
+        if self.sealed.is_empty() {
+            return tantivy_writer::encode(self.columns, layout, self.memory, limit);
+        }
+        let available = limit.checked_sub(self.sealed.iter().map(|r| r.memory.size()).sum())?;
+        self.sealed.push(Run::build(
+            self.columns,
+            self.rows,
+            self.memory,
+            available,
+            self.sealed.first(),
+        )?);
+        tantivy_writer::merge(self.sealed, layout, self.limit)
+    }
+}
+
+pub(crate) struct GroupBuilder {
+    runs: Arc<Buffer>,
+}
+
+impl GroupBuilder {
+    /// A very wide input can fill an index run before its Parquet row group
+    /// fills. Finish the group at this batch boundary to release its values.
+    pub(crate) fn push(&mut self, batch: &RecordBatch) -> bool {
+        let mut buffer = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(runs) = &mut *buffer
+            && runs.add(batch).is_none()
+        {
+            *buffer = None;
+        }
+        buffer
+            .as_ref()
+            .is_some_and(|r| r.rows >= RUN_ROWS || r.input_bytes() >= RUN_BYTES)
+    }
+}
+
+pub(crate) struct FileBuilder {
+    owner: Arc<IndexWriter>,
+    runs: Arc<Buffer>,
+}
+
+impl FileBuilder {
+    pub(crate) fn group(&self) -> Option<GroupBuilder> {
+        // Once coverage has been lost we cannot publish this file. Avoid any
+        // more collection, without waiting on an append running in another task.
+        if !self.owner.enabled() || self.runs.try_lock().is_ok_and(|runs| runs.is_none()) {
+            return None;
+        }
+        Some(GroupBuilder {
+            runs: self.owner.buffer(),
+        })
+    }
+
+    pub(crate) async fn append(&self, group: GroupBuilder) {
+        let group = group
+            .runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        {
+            let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some((file, next)) = runs.as_ref().zip(group.as_ref()) else {
+                *runs = None;
+                return;
+            };
+            if !file.needs_run(next) {
+                *runs = runs
+                    .take()
+                    .zip(group)
+                    .and_then(|(file, next)| file.append(next));
+                return;
+            }
+        }
+        // The single appender awaits the merge before taking more groups.
+        // Keep collection available to parallel encoders (group uses
+        // try_lock) and never block an async worker on a segment build.
+        let buffer = Arc::clone(&self.runs);
+        if tokio::task::spawn_blocking(move || {
+            let mut runs = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            *runs = runs
+                .take()
+                .zip(group)
+                .and_then(|(file, next)| file.append(next));
+        })
+        .await
+        .is_err()
+        {
+            *self.runs.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
+    pub(crate) async fn publish(
+        self: Arc<Self>,
+        store: &Arc<dyn ObjectStore>,
+        file: &DataFile,
+    ) -> Option<usize> {
+        let path = url_to_object_path(&parse_absolute_url(file.file_path())?).ok()?;
+        if !self.owner.enabled() {
+            return None;
+        }
+        let runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        if runs.total_rows() as u64 != file.record_count() {
+            return None;
+        }
+        let field = match runs.columns.as_slice() {
+            [(id, _)] => *id,
+            _ => 0,
+        };
+        let layout = Layout::new(&path, file.file_size_in_bytes(), file.record_count())?;
+        if field != layout.field {
+            return None;
+        }
+        let index = sidecar_path(&path)?;
+        let (bytes, memory) = tokio::task::spawn_blocking(move || runs.encode(layout))
+            .await
+            .ok()??;
+        let length = bytes.len();
+        // The same uncommitted-file guard owns the data file and its companion.
+        // A slow or unsupported optional PUT must not stall ingestion indefinitely.
+        // Hold the reservation inside the upload task. It may still own the
+        // payload after cancellation, until the store finishes the request.
+        let target = Arc::clone(store);
+        let key = index.clone();
+        let put = UncommittedFiles::upload(store, &index, true, async move {
+            let _memory = memory;
+            let write = target.put_opts(
+                &key,
+                bytes.into(),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            );
+            // Bound the PUT itself, including when its caller is cancelled.
+            tokio::time::timeout(Duration::from_secs(10), write)
+                .await
+                .map_err(|error| object_store::Error::Generic {
+                    store: "Iceberg text index",
+                    source: Box::new(error),
+                })?
+        });
+        if put.await.is_err() {
+            // Avoid multiplying a store failure by the number of partitions.
+            self.owner.disabled.store(true, Ordering::Relaxed);
+            self.owner.discard();
+            return None;
+        }
+        Some(length)
+    }
+}

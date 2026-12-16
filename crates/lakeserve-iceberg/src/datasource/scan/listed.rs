@@ -35,6 +35,32 @@ use crate::io::StoreContext;
 use crate::spec::transform::Transform;
 use crate::utils::{get_object_store_from_session, parse_table_uri};
 
+/// Bound both manifest and probe fan-out. A small live file count
+/// alone can hide many deleted entries in a long manifest history.
+pub(super) fn files_fit_one_wave(files: &SnapshotFiles, concurrency: usize) -> bool {
+    let manifests = files.data_manifests();
+    if manifests.len() > super::files_relation::MANIFEST_FETCH_CONCURRENCY {
+        return false;
+    }
+    let mut bytes_left = 8u64 << 20;
+    let mut probes_left = concurrency as u64;
+    manifests.iter().all(|manifest| {
+        let entry = &manifest.entry;
+        let (Ok(bytes), Some(probes)) = (
+            u64::try_from(entry.manifest_length),
+            super::planning::manifest_files(entry),
+        ) else {
+            return false;
+        };
+        if bytes > bytes_left || probes > probes_left {
+            return false;
+        }
+        bytes_left -= bytes;
+        probes_left -= probes;
+        true
+    })
+}
+
 impl IcebergScan {
     /// The field IDs of the identity partitions of every spec of the table, if every spec has
     /// the same ones: the read takes their values from the listing. `None` if specs differ, as a
@@ -85,9 +111,29 @@ impl IcebergScan {
         if !self.can_stream_files(session, &files) {
             return Ok(false);
         }
-        Ok(self.streamed == Some(true)
-            || (table_url.scheme() != "file"
-                && !self.manifests_at_hand(&files, &cache, filters, limit).await))
+        if self.streamed == Some(true) {
+            return Ok(true);
+        }
+        if table_url.scheme() == "file"
+            || self.manifests_at_hand(&files, &cache, filters, limit).await
+        {
+            return Ok(false);
+        }
+        // Streaming cannot know coverage until the last file arrives.
+        // For a bounded exact lookup, one round of manifest fetches lets
+        // planning discard the predicate column or answer a count outright.
+        // Bounded unordered limits can stop after the first exact posting
+        // list. Larger limits and snapshots still stream progressively.
+        let concurrency = session
+            .config()
+            .options()
+            .execution
+            .meta_fetch_concurrency
+            .get();
+        Ok(!(limit.is_none_or(|n| {
+            (1..=super::equality::SMALL_LIMIT).contains(&n) && !files.has_delete_manifests()
+        }) && self.has_exact_lookup(filters)
+            && files_fit_one_wave(&files, concurrency)))
     }
 
     /// Whether the manifests that the scan with `filters` and `limit` reads are decoded, which
@@ -431,7 +477,7 @@ impl IcebergScan {
         let object_store_url = self.object_store_url()?;
         let reader_factory = self.reader_factory(session, &object_store_url)?;
         let options = session.config().options().execution.parquet.clone();
-        let parquet_options =
+        let mut parquet_options =
             crate::datasource::parquet::parquet_options(&self.arrow_schema, false, options);
         let table_schema = TableSchema::builder(file_schema)
             .with_table_partition_cols(
@@ -441,12 +487,9 @@ impl IcebergScan {
                     .collect::<Vec<_>>(),
             )
             .build();
-        let source = Arc::new(
-            ParquetSource::new(table_schema)
-                .with_table_parquet_options(parquet_options)
-                .with_parquet_file_reader_factory(reader_factory)
-                .with_statistics_bounds(statistics_bounds(session)),
-        );
+        let source = ParquetSource::new(table_schema)
+            .with_parquet_file_reader_factory(reader_factory)
+            .with_statistics_bounds(statistics_bounds(session));
         let partitions = session.config().target_partitions().max(1);
         let projection_indices = read
             .iter()
@@ -456,6 +499,13 @@ impl IcebergScan {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let lookup = self.equality_lookup(session, &pushdown_filters, &object_store_url, &source);
+        // The files arrive after the source is built. If a lookup can supply
+        // a packed mask, keep the condition recorder from expanding its runs.
+        if lookup.is_some() {
+            parquet_options.global.condition_cache = false;
+        }
+        let source = Arc::new(source.with_table_parquet_options(parquet_options));
         let config = FileScanConfigBuilder::new(object_store_url, source)
             .with_file_groups(vec![FileGroup::new(vec![]); partitions])
             .with_projection_indices(Some(projection_indices))?
@@ -467,6 +517,7 @@ impl IcebergScan {
             .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
             .build();
         let rows = FileRows {
+            lookup,
             table_url: self.table_uri.clone(),
             store_ctx,
             statistics,

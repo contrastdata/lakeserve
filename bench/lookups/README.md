@@ -5,6 +5,10 @@ see [docs/iceberg.md](../../docs/iceberg.md)). `lookups.py` measures what they s
 cost in size, on two copies of TPC-H tables written by the server under test: one with the default
 filters, one with `'write.parquet.bloom-filter-enabled.default' = 'false'`.
 
+For experimental Iceberg text indexes, see [indexed lookups](equality.md).
+The separate scripts there measure point lookups, token searches, index
+construction and compaction on generated rows.
+
 ## Method
 
 The script copies `lineitem`, `orders`, `customer`, `partsupp` and `part` from a TPC-H namespace

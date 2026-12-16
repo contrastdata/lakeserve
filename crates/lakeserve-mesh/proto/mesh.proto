@@ -664,6 +664,8 @@ message WorkGrant {
   // The bytes of the files that other workers own, with their owners, whose caches the worker
   // reads them from (as StartTask's owned_ranges); none unless the workers read peers' caches.
   repeated OwnedRange owned_ranges = 6;
+  // Optional sparse ParquetRowSelections in the same file order as files.
+  bytes row_selections = 7;
 }
 
 // Asks a worker to give up files of a steered scan that no stream took, for another worker

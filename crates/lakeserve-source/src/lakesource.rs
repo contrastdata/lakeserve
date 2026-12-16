@@ -229,8 +229,42 @@ pub enum RowLevelOperation {
     Merge(Box<MergeInfo>),
 }
 
+/// Named text index declarations map their name to one source column.
+/// Keep this namespace specific to text when adding other index types.
+pub const TEXT_INDEX_PREFIX: &str = "lakeserve.indexes.";
+
+// The property names used by tables written before named indexes.
+pub const EQUALITY_INDEX_COLUMN: &str = "lakeserve.index.equality.column";
+pub const INVERTED_INDEX_COLUMN: &str = "lakeserve.index.inverted.column";
+pub const TEXT_INDEX_COLUMN: &str = "lakeserve.index.text.column";
+
+pub fn is_text_index_property(key: &str) -> bool {
+    matches!(
+        key,
+        EQUALITY_INDEX_COLUMN | INVERTED_INDEX_COLUMN | TEXT_INDEX_COLUMN
+    ) || key.starts_with(TEXT_INDEX_PREFIX)
+}
+
+/// Table-local index names are resolved against the committed table metadata.
+/// Retry the operation after a conflict so IF [NOT] EXISTS stays meaningful.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub enum IndexOperation {
+    Create {
+        name: String,
+        column: String,
+        if_not_exists: bool,
+        case_sensitive: bool,
+    },
+    Drop {
+        name: String,
+        if_exists: bool,
+        case_sensitive: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LakeSourceAlterTableOperation {
+    Index(IndexOperation),
     AlterSnapshotReference {
         operation: lakeserve_common::spec::SnapshotReferenceOperation,
     },
@@ -288,6 +322,11 @@ pub enum LakeSourceAlterTableOperation {
 /// A lakehouse data source with table metadata, DML, and DDL semantics.
 #[async_trait]
 pub trait LakeSource: DataSource {
+    /// Check the server setting before either a catalog or the source commits a declaration.
+    fn validate_text_index(&self, _config: &SessionConfig) -> Result<()> {
+        not_impl_err!("Text indexes require an Iceberg table")
+    }
+
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         None
     }
@@ -385,6 +424,7 @@ pub trait LakeSource: DataSource {
         let runtime_env = ctx.runtime_env();
         match operation {
             LakeSourceAlterTableOperation::AlterSnapshotReference { .. }
+            | LakeSourceAlterTableOperation::Index(_)
             | LakeSourceAlterTableOperation::AlterIdentifierFields { .. }
             | LakeSourceAlterTableOperation::AlterPartitionSpec { .. }
             | LakeSourceAlterTableOperation::SetPartitioning { .. }

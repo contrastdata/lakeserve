@@ -130,7 +130,13 @@ pub async fn reachable_files(
     let content_files = manifests
         .iter()
         .flat_map(|(_, manifest)| manifest.entries().iter())
-        .map(|entry| entry.data_file.file_path().to_string())
+        .flat_map(|entry| {
+            let path = entry.data_file.file_path();
+            let companion = (entry.data_file.content == crate::spec::DataContentType::Data)
+                .then(|| crate::equality_index::sidecar_location(path))
+                .flatten();
+            std::iter::once(path.to_string()).chain(companion)
+        })
         .collect::<BTreeSet<_>>();
 
     Ok(content_files
@@ -238,7 +244,9 @@ mod tests {
     const TABLE: &str = "s3://bucket/t";
 
     fn data_file(snapshot: i64) -> String {
-        format!("{TABLE}/data/data-{snapshot}.parquet")
+        format!(
+            "{TABLE}/data/part-446df321-fefb-4aa1-8058-c62923d23b73-{snapshot:020}.ls-eq-3.parquet"
+        )
     }
 
     fn manifest(snapshot: i64) -> String {
@@ -396,6 +404,7 @@ mod tests {
         for snapshot in [1, 2] {
             for file in [
                 data_file(snapshot),
+                data_file(snapshot).replace(".parquet", ".puffin"),
                 manifest(snapshot),
                 manifest_list(snapshot),
             ] {
