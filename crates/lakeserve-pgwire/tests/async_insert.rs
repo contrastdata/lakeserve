@@ -1263,7 +1263,7 @@ fn a_full_buffer_answers_retry_and_a_large_insert_commits_alone() {
     let config = config(dir.path(), Duration::from_secs(60), 256 << 10);
     let path = dir.path().to_path_buf();
     run(&config, || {
-        with_server(Arc::clone(&config), |at| async move {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
             let client = connect(at.pg).await;
             client
                 .batch_execute("CREATE TABLE t (id BIGINT, padding TEXT)")
@@ -1275,7 +1275,13 @@ fn a_full_buffer_answers_retry_and_a_large_insert_commits_alone() {
             let waiting = connect(at.pg).await;
             let held = format!("INSERT INTO t VALUES {}", values(1, 2500));
             let held = tokio::spawn(async move { affected(&waiting, &held).await });
-            tokio::time::sleep(Duration::from_millis(1000)).await;
+            // Either large statement can finish planning first. Wait until the
+            // intended holder has joined the queue after the initial insert.
+            while inserts.stats().statements < 2 {
+                assert!(!held.is_finished());
+                tokio::task::yield_now().await;
+            }
+            assert!(inserts.stats().buffered_bytes > 0);
 
             let refused = affected(
                 &client,
