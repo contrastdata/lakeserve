@@ -42,7 +42,11 @@ fn ties_keep_cost_order_and_overlapping_ranges_keep_the_ordinary_queue() {
 
 // A file with row-group statistics and no page statistics. Project the second
 // column as the first and filter the other column, as with a pushed projection.
-async fn scan(descending: bool, minimum: i64) -> (Arc<TaskContext>, Arc<dyn ExecutionPlan>) {
+async fn scan(
+    descending: bool,
+    minimum: i64,
+    bounded: bool,
+) -> (Arc<TaskContext>, Arc<dyn ExecutionPlan>) {
     let config = SessionConfig::new()
         .with_extension(Arc::new(Parallelism::default()))
         .with_extension(Arc::new(JobService::new(Box::new(LocalJobRunner::new(
@@ -94,7 +98,15 @@ async fn scan(descending: bool, minimum: i64) -> (Arc<TaskContext>, Arc<dyn Exec
                 .row_groups
                 .get(i + 1)
                 .map_or(file.object_meta.size as i64, |next| next.offset);
-            FileGroup::new(vec![file.clone().with_range(g.offset, end)])
+            let mut range = file.clone().with_range(g.offset, end);
+            if bounded {
+                use datafusion::common::Statistics;
+                use datafusion::common::stats::Precision;
+                let mut stats = Statistics::new_unknown(&batch.schema());
+                stats.column_statistics[1].min_value = Precision::Exact(((128 * i) as i64).into());
+                range.statistics = Some(Arc::new(stats));
+            }
+            FileGroup::new(vec![range])
         })
         .rev()
         .collect();
@@ -136,7 +148,7 @@ async fn every_range_still_reaches_the_filter_even_when_the_first_readers_find_n
         (false, 2046, vec![2046, 2047]),
         (false, 2048, vec![]),
     ] {
-        let (ctx, plan) = scan(descending, minimum).await;
+        let (ctx, plan) = scan(descending, minimum, false).await;
         let (files, streams) = ordered_files(&ctx, &plan).unwrap();
         assert_eq!((files.len(), streams), (16, 16));
         let offsets: Vec<_> = files
@@ -168,7 +180,7 @@ async fn every_range_still_reaches_the_filter_even_when_the_first_readers_find_n
 
 #[tokio::test]
 async fn an_explicit_partition_count_or_a_missing_footer_keeps_the_normal_schedule() {
-    let (ctx, plan) = scan(false, 0).await;
+    let (ctx, plan) = scan(false, 0, false).await;
     let (source, producer) = queue(&ctx, &plan).unwrap();
     assert_eq!(source.queued(), MIN_READERS);
     drop(producer);
@@ -182,4 +194,12 @@ async fn an_explicit_partition_count_or_a_missing_footer_keeps_the_normal_schedu
         .get_file_metadata_cache()
         .clear();
     assert!(ordered_files(&ctx, &plan).is_none());
+}
+
+#[tokio::test]
+async fn a_scan_already_ordered_by_part_bounds_keeps_its_queue() {
+    let (ctx, plan) = scan(false, 0, true).await;
+    let (unchanged, producer) = crate::progressive_limit::install(&ctx, Arc::clone(&plan)).unwrap();
+    assert!(producer.is_none());
+    assert!(Arc::ptr_eq(&plan, &unchanged));
 }

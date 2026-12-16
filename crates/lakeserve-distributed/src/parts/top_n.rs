@@ -109,6 +109,22 @@ pub(crate) fn filtered_top_n(
                 return None;
             }
             let scan = TopNScan::of(node, sort, limit)?;
+            // Parts with bounds are already scheduled by the sort key. Leave
+            // their queue alone before cloning files or decoding footer statistics.
+            if config
+                .file_groups
+                .iter()
+                .flat_map(FileGroup::iter)
+                .any(|file| {
+                    scan.bound(file).is_some()
+                        || file
+                            .extensions
+                            .get::<ScanPart>()
+                            .is_some_and(|part| part.of > 1)
+                })
+            {
+                return None;
+            }
             return Some((config, scan.ordered_by[0], scan.descending));
         }
         let children = node.children();

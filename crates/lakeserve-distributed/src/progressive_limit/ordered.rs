@@ -10,9 +10,7 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_datasource::file_stream::SharedWorkSource;
-use lakeserve_common_datafusion::scan::{
-    ParquetScanMetadata, ScanPart, file_metadata_cache_for, steered,
-};
+use lakeserve_common_datafusion::scan::{ParquetScanMetadata, file_metadata_cache_for, steered};
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, session_topology};
 use lakeserve_common_datafusion::session::topology::Deployment;
 
@@ -78,13 +76,6 @@ fn ordered_files(
     let mut keyed = Vec::with_capacity(files.len());
     for file in files {
         let meta = file.extensions.get::<ParquetScanMetadata>()?;
-        if file
-            .extensions
-            .get::<ScanPart>()
-            .is_some_and(|part| part.of > 1)
-        {
-            return None;
-        }
         // Row-group planning sets a positive scan cost. This also ensures
         // that a range pruned whole reports its completion to the queue.
         if file.scan_cost() == 0 {
