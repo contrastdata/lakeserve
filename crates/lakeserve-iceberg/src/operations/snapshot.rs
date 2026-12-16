@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{ActionCommit, Transaction};
+use crate::datasource::date_promotions::DatePromotions;
 use crate::datasource::scan::snapshot_files::{
     cached_manifest_list, load_snapshot_files_in_background,
 };
@@ -312,6 +313,7 @@ pub(crate) struct PreparedSnapshotCommit {
     table_uri: String,
     store_ctx: StoreContext,
     format_version: FormatVersion,
+    promotions: DatePromotions,
 }
 
 impl PreparedSnapshotCommit {
@@ -345,6 +347,7 @@ impl PreparedSnapshotCommit {
                 self.store_ctx.clone(),
                 self.manifest_list.clone(),
                 self.format_version,
+                self.promotions,
                 cache.manifest_prefetch,
             );
         }
@@ -670,6 +673,7 @@ impl<'a> SnapshotProducer<'a> {
             }
         };
         let format_version = metadata.format_version;
+        let promotions = DatePromotions::for_scan(format_version, &metadata.schema, &[]);
         validate_delete_files_for_format(format_version, &added_delete_files)?;
 
         let snapshot_id = statement.snapshot_id();
@@ -679,7 +683,13 @@ impl<'a> SnapshotProducer<'a> {
         if !self.is_bootstrap && !parent_snapshot.manifest_list().is_empty() {
             let cached = match (statement.metadata_cache(), Url::parse(self.tx.table_uri())) {
                 (Some(cache), Ok(table_url)) => {
-                    cached_manifest_list(cache, &table_url, parent_snapshot.manifest_list()).await
+                    cached_manifest_list(
+                        cache,
+                        &table_url,
+                        parent_snapshot.manifest_list(),
+                        promotions.clone(),
+                    )
+                    .await
                 }
                 _ => None,
             };
@@ -946,6 +956,7 @@ impl<'a> SnapshotProducer<'a> {
                 .collect(),
             table_uri: self.tx.table_uri().to_string(),
             store_ctx,
+            promotions,
             format_version,
         })
     }

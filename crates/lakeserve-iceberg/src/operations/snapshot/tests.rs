@@ -473,7 +473,13 @@ async fn check_commit_cache(
 
     let mut cached = None;
     for _ in 0..1000 {
-        cached = cached_manifest_list(&cache, &table_url, first.manifest_list()).await;
+        cached = cached_manifest_list(
+            &cache,
+            &table_url,
+            first.manifest_list(),
+            Default::default(),
+        )
+        .await;
         cache.manifests.run_pending_tasks().await;
         if cached.is_some() && cache.manifests.entry_count() == expected_manifests {
             break;

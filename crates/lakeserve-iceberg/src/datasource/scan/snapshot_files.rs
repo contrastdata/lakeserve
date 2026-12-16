@@ -1,6 +1,7 @@
 //! A snapshot's data and delete files, decoded once and cached across queries by manifest-list
-//! and manifest path. By default, planning loads only data manifests whose partition summaries
-//! may match, and only delete manifests that may hold deletes for the data files it selects.
+//! and manifest path and the date promotions a scan reads with. By default, planning
+//! loads only data manifests whose partition summaries may match, and only delete manifests
+//! that may hold deletes for the data files it selects.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,6 +22,7 @@ use super::listing::SnapshotListing;
 use super::planning::TopNFiles;
 use super::value_index::BoundsIndex;
 use crate::cache::IcebergMetadataCache;
+use crate::datasource::date_promotions::DatePromotions;
 use crate::io::{
     StoreContext, absolute_location, load_manifest_list_with_version, read_scan_manifest,
 };
@@ -41,6 +43,7 @@ pub(crate) struct ResolvedDataFile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ManifestKey {
+    promotions: DatePromotions,
     /// The absolute location of the manifest.
     location: String,
     partition_spec_id: i32,
@@ -68,6 +71,7 @@ impl ManifestKey {
         first_row_id: Option<i64>,
     ) -> Self {
         Self {
+            promotions: DatePromotions::default(),
             location: absolute_location(table_url, path),
             partition_spec_id,
             sequence_number,
@@ -78,10 +82,10 @@ impl ManifestKey {
 
 pub(crate) type ResolvedManifest = Arc<[ResolvedDataFile]>;
 
-/// Snapshots' files, by the absolute location of their manifest lists.
-pub(crate) type SnapshotCache = SharedLoadCache<String, Arc<SnapshotFiles>>;
+/// Snapshots' files, by manifest list and date promotions.
+pub(crate) type SnapshotCache = SharedLoadCache<(String, DatePromotions), Arc<SnapshotFiles>>;
 
-/// Resolved manifests, by their absolute locations and the values their manifest lists assign.
+/// Resolved manifests, by location, inherited values and date promotions.
 pub(crate) type ManifestCache = SharedLoadCache<ManifestKey, ResolvedManifest>;
 
 /// A cache of resolved manifests of about `size_limit` bytes in all.
@@ -101,6 +105,7 @@ fn estimated_bytes(key: &ManifestKey, files: &[ResolvedDataFile]) -> usize {
     const PER_FILE: usize = 512;
     const PER_COLUMN_STAT: usize = 48;
     key.location.len()
+        + key.promotions.bytes()
         + files
             .iter()
             .map(|f| {
@@ -252,21 +257,32 @@ async fn resolve_manifest(
     } = key;
     read_scan_manifest(&store_ctx, &path, inline_small, move |bytes, schemas| {
         let mut files = Vec::new();
-        crate::spec::Manifest::visit_avro_with_schemas(bytes, schemas, |manifest_entry| {
-            if !matches!(
-                manifest_entry.status,
-                ManifestStatus::Added | ManifestStatus::Existing
-            ) {
-                return;
+        let metadata =
+            crate::spec::Manifest::visit_avro_with_schemas(bytes, schemas, |manifest_entry| {
+                if !matches!(
+                    manifest_entry.status,
+                    ManifestStatus::Added | ManifestStatus::Existing
+                ) {
+                    return;
+                }
+                let mut data_file = manifest_entry.data_file;
+                data_file.partition_spec_id = partition_spec_id;
+                files.push(ResolvedDataFile {
+                    data_file: Arc::new(data_file),
+                    sequence_number: manifest_entry.sequence_number.unwrap_or(sequence_number),
+                });
+            })
+            .map_err(DataFusionError::Execution)?;
+        for (id, ty) in key.promotions.dates_in(&metadata.schema) {
+            for file in &mut files {
+                DatePromotions::apply(
+                    Arc::make_mut(&mut file.data_file),
+                    &metadata.partition_spec,
+                    id,
+                    ty,
+                )?;
             }
-            let mut data_file = manifest_entry.data_file;
-            data_file.partition_spec_id = partition_spec_id;
-            files.push(ResolvedDataFile {
-                data_file: Arc::new(data_file),
-                sequence_number: manifest_entry.sequence_number.unwrap_or(sequence_number),
-            });
-        })
-        .map_err(DataFusionError::Execution)?;
+        }
         if let Some(mut next) = first_row_id {
             for file in &mut files {
                 let data_file = Arc::make_mut(&mut file.data_file);
@@ -294,15 +310,17 @@ pub(crate) fn load_snapshot_files_in_background(
     store_ctx: StoreContext,
     manifest_list_path: String,
     format_version: FormatVersion,
+    promotions: DatePromotions,
     prefetch_manifests: bool,
 ) {
     tokio::spawn(async move {
-        match SnapshotFiles::load(
+        match SnapshotFiles::load_with_promotions(
             &cache,
             &table_url,
             &store_ctx,
             &manifest_list_path,
             format_version,
+            promotions,
         )
         .await
         {
@@ -328,14 +346,16 @@ pub(crate) fn load_scan_snapshot_in_background(
     store_ctx: StoreContext,
     manifest_list_path: String,
     format_version: FormatVersion,
+    promotions: DatePromotions,
 ) {
     tokio::spawn(async move {
-        match SnapshotFiles::load(
+        match SnapshotFiles::load_with_promotions(
             &cache,
             &table_url,
             &store_ctx,
             &manifest_list_path,
             format_version,
+            promotions,
         )
         .await
         {
@@ -351,16 +371,18 @@ pub(crate) async fn cached_manifest_list(
     cache: &IcebergMetadataCache,
     table_url: &Url,
     manifest_list_path: &str,
+    promotions: DatePromotions,
 ) -> Option<Arc<ManifestList>> {
     cache
         .snapshots
-        .get(&absolute_location(table_url, manifest_list_path))
+        .get(&(absolute_location(table_url, manifest_list_path), promotions))
         .await
         .map(|files| Arc::clone(&files.manifest_list))
 }
 
 /// The files of one snapshot.
 pub(crate) struct SnapshotFiles {
+    promotions: DatePromotions,
     manifest_list: Arc<ManifestList>,
     table_url: Url,
     data: OnceLock<Arc<[CachedManifest]>>,
@@ -409,8 +431,30 @@ impl SnapshotFiles {
         manifest_list_path: &str,
         format_version: FormatVersion,
     ) -> Result<Arc<Self>> {
+        Self::load_with_promotions(
+            cache,
+            table_url,
+            store_ctx,
+            manifest_list_path,
+            format_version,
+            DatePromotions::default(),
+        )
+        .await
+    }
+
+    pub(super) async fn load_with_promotions(
+        cache: &IcebergMetadataCache,
+        table_url: &Url,
+        store_ctx: &StoreContext,
+        manifest_list_path: &str,
+        format_version: FormatVersion,
+        promotions: DatePromotions,
+    ) -> Result<Arc<Self>> {
         cache.check_serves(table_url.as_str())?;
-        let location = absolute_location(table_url, manifest_list_path);
+        let key = (
+            absolute_location(table_url, manifest_list_path),
+            promotions.clone(),
+        );
         let load = || {
             let (table_url, store_ctx) = (table_url.clone(), store_ctx.clone());
             let manifest_list_path = manifest_list_path.to_owned();
@@ -422,6 +466,7 @@ impl SnapshotFiles {
                 )
                 .await?;
                 Ok::<_, DataFusionError>(Arc::new(Self {
+                    promotions,
                     manifest_list: Arc::new(manifest_list),
                     table_url,
                     data: OnceLock::new(),
@@ -436,7 +481,7 @@ impl SnapshotFiles {
                 }))
             }
         };
-        (cache.snapshots.get_or_load(&location, load).await).map_err(DataFusionError::Shared)
+        (cache.snapshots.get_or_load(&key, load).await).map_err(DataFusionError::Shared)
     }
 
     /// The rows the snapshot's files hold of the value `value` of the column with field ID
@@ -562,7 +607,8 @@ impl SnapshotFiles {
                 if content == ManifestContentType::Deletes {
                     entry.first_row_id = None;
                 }
-                let key = ManifestKey::new(&self.table_url, &entry);
+                let mut key = ManifestKey::new(&self.table_url, &entry);
+                key.promotions = self.promotions.clone();
                 CachedManifest::new(entry, key)
             })
             .collect()

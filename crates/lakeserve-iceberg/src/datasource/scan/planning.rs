@@ -13,6 +13,7 @@ use super::files_relation::data_files;
 pub(super) use super::snapshot_files::SnapshotFiles;
 use super::snapshot_files::{CachedManifest, ScanDeletes, load_scan_snapshot_in_background};
 use crate::cache::IcebergMetadataCache;
+use crate::datasource::date_promotions::DatePromotions;
 use crate::datasource::predicate::{Predicate, compare};
 use crate::io::StoreContext;
 use crate::spec::delete_index::{MatchedDeletes, referenced_path};
@@ -73,6 +74,14 @@ impl IcebergScanPlan {
 }
 
 impl IcebergScan {
+    fn date_promotions(&self) -> DatePromotions {
+        self.date_promotions
+            .get_or_init(|| {
+                DatePromotions::for_scan(self.format_version, &self.schema, &self.schema_history)
+            })
+            .clone()
+    }
+
     /// Starts reading the manifest list of the snapshot this scan reads, and its manifests if it
     /// has few, into the server's cache, while the rest of the query resolves and is optimized.
     /// Planning the scan then finds them read or joins the reads. Best effort: planning reads
@@ -105,6 +114,7 @@ impl IcebergScan {
             store_ctx,
             snapshot.manifest_list().to_owned(),
             self.format_version,
+            self.date_promotions(),
         );
     }
 
@@ -142,12 +152,13 @@ impl IcebergScan {
         let store_ctx = StoreContext::new(store, &table_url)?
             .with_metadata_cache(Some(Arc::clone(&cache)))
             .with_manifest_schemas(Arc::clone(&self.schema_history));
-        let snapshot_files = SnapshotFiles::load(
+        let snapshot_files = SnapshotFiles::load_with_promotions(
             &cache,
             &table_url,
             &store_ctx,
             snapshot.manifest_list(),
             self.format_version,
+            self.date_promotions(),
         )
         .await?;
         // The top-N of the files of an unfiltered scan of a snapshot without deletes is a query
@@ -338,12 +349,13 @@ impl IcebergScan {
             )
         })?;
         let table_url = parse_table_uri(&self.table_uri)?;
-        SnapshotFiles::load(
+        SnapshotFiles::load_with_promotions(
             cache,
             &table_url,
             store_ctx,
             snapshot.manifest_list(),
             self.format_version,
+            self.date_promotions(),
         )
         .await
     }

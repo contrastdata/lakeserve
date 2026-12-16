@@ -36,6 +36,7 @@ use super::listing::{FilePruning, SnapshotListing, column_bounds};
 use super::planning::TopNFiles;
 use super::snapshot_files::{CachedManifest, SnapshotFiles};
 use crate::cache::IcebergMetadataCache;
+use crate::datasource::date_promotions::DatePromotions;
 use crate::datasource::predicate::Predicate;
 use crate::io::StoreContext;
 use crate::spec::types::{PrimitiveType, Type};
@@ -612,12 +613,13 @@ impl ExecutionPlan for IcebergListFilesExec {
             let store_ctx = StoreContext::new(store, &table_url)?
                 .with_metadata_cache(Some(Arc::clone(&cache)))
                 .with_manifest_schemas(Arc::clone(&list.schemas));
-            let files = SnapshotFiles::load(
+            let files = SnapshotFiles::load_with_promotions(
                 &cache,
                 &table_url,
                 &store_ctx,
                 list.snapshot.manifest_list(),
                 list.format_version,
+                DatePromotions::for_scan(list.format_version, &list.schema, &list.schemas),
             )
             .await?;
             // The pruning of files by the bounds of the columns the filters test, which the

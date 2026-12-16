@@ -13,7 +13,7 @@
 use std::borrow::Borrow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
@@ -144,6 +144,7 @@ pub struct IcebergScan {
     /// The current schema of the table
     schema: Schema,
     schema_history: Arc<[Schema]>,
+    date_promotions: OnceLock<super::date_promotions::DatePromotions>,
     name_mapping: Option<crate::spec::name_mapping::NameMapping>,
     format_version: crate::spec::FormatVersion,
     /// The current snapshot of the table
@@ -353,6 +354,7 @@ impl IcebergScan {
             row_level_options: Default::default(),
             table_uri: table_uri_str,
             schema_history: Arc::from([schema.clone()]),
+            date_promotions: OnceLock::new(),
             name_mapping: None,
             format_version: crate::spec::FormatVersion::V2,
             schema,
@@ -412,6 +414,7 @@ impl IcebergScan {
             row_level_options: Default::default(),
             table_uri: table_uri_str,
             schema_history: Arc::from([schema.clone()]),
+            date_promotions: OnceLock::new(),
             name_mapping: None,
             format_version: crate::spec::FormatVersion::V2,
             schema,
@@ -454,6 +457,7 @@ impl IcebergScan {
             None
         };
         self.schema_history = metadata.schemas.clone().into();
+        self.date_promotions.take();
         self.format_version = metadata.format_version;
         if let Some(uuid) = metadata.table_uuid
             && !self.is_scoped()

@@ -22,7 +22,7 @@ use crate::io::StoreContext;
 use crate::spec::manifest::{
     DataContentType, ManifestEntry, ManifestMetadata, ManifestStatus, ManifestWriterBuilder,
 };
-use crate::spec::manifest_list::{ManifestFile, ManifestListWriter};
+use crate::spec::manifest_list::{ManifestFile, ManifestListWriteContext, ManifestListWriter};
 use crate::spec::snapshots::{Operation, SnapshotBuilder, Summary};
 use crate::spec::types::{Literal, NestedField, PrimitiveLiteral, PrimitiveType, Type};
 use crate::spec::{DataFile, FormatVersion, ManifestContentType, PartitionSpec, Schema, Transform};
@@ -249,6 +249,7 @@ fn file_of(
 /// One manifest of a table: its content, spec, sequence number and entries, each live with an
 /// explicit data sequence number or inheriting the manifest's, or removed.
 struct Manifest {
+    schema: Option<Schema>,
     content: ManifestContentType,
     spec_id: i32,
     sequence_number: i64,
@@ -270,6 +271,7 @@ impl Manifest {
             content,
             spec_id,
             sequence_number,
+            schema: None,
             entries: vec![],
             without_summaries: false,
         }
@@ -290,18 +292,39 @@ async fn commit(
     let table_url = Url::parse(scan.table_uri()).expect("table URL");
     let objects = StoreContext::new(Arc::clone(store) as _, &table_url)?.prefixed;
     let mut list = ManifestListWriter::new();
-    let mut sequence = 1;
+    // Use each commit's sequence number as its snapshot ID.
+    let sequence = manifests
+        .iter()
+        .map(|m| m.sequence_number)
+        .max()
+        .unwrap_or(1);
+    let location = |path: &str| match scan.format_version {
+        FormatVersion::V3 => crate::io::absolute_location(&table_url, path),
+        _ => path.to_string(),
+    };
+    let operation = if manifests
+        .iter()
+        .any(|m| m.sequence_number == sequence && m.content == ManifestContentType::Data)
+    {
+        Operation::Overwrite
+    } else {
+        Operation::Delete
+    };
+    let parent = (sequence > 1).then_some(sequence - 1);
+    let mut next_row_id = 0;
+    let mut added_rows = 0;
     for (index, manifest) in manifests.into_iter().enumerate() {
         let path = format!("m{index}.avro");
-        sequence = sequence.max(manifest.sequence_number);
+        let snapshot_id = manifest.sequence_number;
+        let schema = manifest.schema.as_ref().unwrap_or(&scan.schema);
         let mut writer = ManifestWriterBuilder::new(
-            Some(1),
+            Some(snapshot_id),
             None,
             ManifestMetadata::new(
-                Arc::new(scan.schema.clone()),
-                0,
+                Arc::new(schema.clone()),
+                schema.schema_id(),
                 spec(scan, manifest.spec_id),
-                FormatVersion::V2,
+                scan.format_version,
                 manifest.content,
             ),
         )
@@ -312,7 +335,7 @@ async fn commit(
                 Entry::Existing(seq) => writer
                     .add_existing_entry(ManifestEntry::new(
                         ManifestStatus::Existing,
-                        Some(1),
+                        Some(seq),
                         Some(seq),
                         Some(seq),
                         file,
@@ -321,7 +344,7 @@ async fn commit(
                 Entry::Deleted(seq) => writer
                     .add_deleted_entry(ManifestEntry::new(
                         ManifestStatus::Deleted,
-                        Some(1),
+                        Some(snapshot_id),
                         Some(seq),
                         Some(seq),
                         file,
@@ -330,28 +353,52 @@ async fn commit(
             }
         }
         let bytes = writer.to_avro_bytes_v2().expect("manifest bytes");
+        let length = bytes.len() as i64;
         objects
             .put(&Path::from(path.as_str()), bytes.into())
             .await?;
         let mut entry = writer
-            .into_manifest_file(path, manifest.sequence_number, 1)
+            .into_manifest_file(location(&path), manifest.sequence_number, snapshot_id)
             .expect("manifest file");
+        entry.manifest_length = length;
+        if scan.format_version == FormatVersion::V3 && entry.content == ManifestContentType::Data {
+            entry.first_row_id = Some(next_row_id);
+            let rows = entry.added_rows_count.unwrap_or(0) + entry.existing_rows_count.unwrap_or(0);
+            next_row_id += rows;
+            if entry.sequence_number == sequence {
+                added_rows += rows;
+            }
+        }
         if manifest.without_summaries {
             entry.partitions = None;
         }
         list.append(entry);
     }
-    let bytes = list.to_bytes(FormatVersion::V2).expect("manifest list");
+    let first_row_id =
+        (scan.format_version == FormatVersion::V3).then_some(next_row_id - added_rows);
+    let bytes = list
+        .to_bytes_with_context(ManifestListWriteContext {
+            version: scan.format_version,
+            snapshot_id: sequence,
+            parent_snapshot_id: parent,
+            sequence_number: sequence,
+            first_row_id,
+        })
+        .expect("manifest list");
     objects.put(&Path::from("list.avro"), bytes.into()).await?;
-    scan.snapshot = Some(
-        SnapshotBuilder::new()
-            .with_snapshot_id(1)
-            .with_sequence_number(sequence)
-            .with_manifest_list("list.avro")
-            .with_summary(Summary::new(Operation::Overwrite))
-            .build()
-            .expect("snapshot"),
-    );
+    let mut snapshot = SnapshotBuilder::new()
+        .with_snapshot_id(sequence)
+        .with_sequence_number(sequence)
+        .with_schema_id(scan.schema.schema_id())
+        .with_manifest_list(location("list.avro"))
+        .with_summary(Summary::new(operation));
+    if let Some(parent) = parent {
+        snapshot = snapshot.with_parent_snapshot_id(parent);
+    }
+    if let Some(id) = first_row_id {
+        snapshot = snapshot.with_first_row_id(id).with_added_rows(added_rows);
+    }
+    scan.snapshot = Some(snapshot.build().expect("snapshot"));
     Ok(())
 }
 
@@ -422,6 +469,88 @@ async fn planned_and_expected(
         expected.push(describe(path, &matched.positional, &matched.equality));
     }
     Ok((got, expected))
+}
+
+#[tokio::test]
+async fn a_promoted_date_keeps_deletes_written_before_and_after_promotion() -> Result<()> {
+    use crate::spec::Datum;
+
+    let schema = |id, primitive| {
+        Schema::builder()
+            .with_schema_id(id)
+            .with_fields([NestedField::optional(1, "d", Type::Primitive(primitive)).into()])
+            .build()
+            .expect("schema")
+    };
+    let date = schema(0, PrimitiveType::Date);
+    let timestamp = schema(1, PrimitiveType::Timestamp);
+    let spec = PartitionSpec::builder()
+        .with_spec_id(1)
+        .add_field_with_id(1, 1000, "d", Transform::Identity)
+        .build();
+    let mut scan = IcebergScan::new_empty(
+        "memory:///dates/",
+        timestamp.clone(),
+        vec![PartitionSpec::unpartitioned_spec(), spec],
+        1,
+    )?;
+    scan.format_version = FormatVersion::V3;
+    scan.schema_history = vec![date.clone(), timestamp].into();
+    let midnight = 1_704_067_200_000_000;
+    let manifest = |path, spec_id, seq, old, midnight| {
+        let (content, kind) = if seq == 1 {
+            (ManifestContentType::Data, DataContentType::Data)
+        } else {
+            (
+                ManifestContentType::Deletes,
+                DataContentType::EqualityDeletes,
+            )
+        };
+        let bound = if old {
+            Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(19723))
+        } else {
+            Datum::new(PrimitiveType::Timestamp, PrimitiveLiteral::Long(midnight))
+        };
+        let mut file = file_of(kind, &format!("memory:///dates/{path}"), spec_id, vec![]);
+        if spec_id == 1 {
+            file.partition
+                .push(Some(Literal::Primitive(bound.literal.clone())));
+        }
+        file.null_value_counts.insert(1, 0);
+        file.lower_bounds.insert(1, bound.clone());
+        file.upper_bounds.insert(1, bound);
+        let mut manifest = Manifest::new(content, spec_id, seq).with(file);
+        manifest.schema = old.then(|| date.clone());
+        manifest
+    };
+    let store = Arc::new(CountingStore::new(Duration::ZERO));
+    commit(
+        &mut scan,
+        &store,
+        vec![
+            manifest("data", 1, 1, true, midnight),
+            manifest("old", 1, 2, true, midnight),
+            manifest("new", 1, 3, false, midnight),
+            manifest("global", 0, 4, false, midnight),
+            manifest("other", 1, 5, false, 19723),
+        ],
+    )
+    .await?;
+    let (context, cache) = session(&store, &scan);
+    let filter = col("d").eq(lit(ScalarValue::TimestampMicrosecond(Some(midnight), None)));
+    for _ in 0..2 {
+        let (planned, all) =
+            planned_and_expected(&scan, &context, &cache, std::slice::from_ref(&filter)).await?;
+        assert_eq!(
+            planned,
+            [concat!(
+                "memory:///dates/data: pos [] eq [memory:///dates/old@2,",
+                "memory:///dates/new@3,memory:///dates/global@4]"
+            )]
+        );
+        assert_eq!(planned, all);
+    }
+    Ok(())
 }
 
 /// A table of `partitions` partitions of spec 1, each with a data file at sequence number 1, a

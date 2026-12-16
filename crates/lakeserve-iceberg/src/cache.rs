@@ -14,6 +14,7 @@ use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use url::Url;
 
+use crate::datasource::date_promotions::DatePromotions;
 use crate::datasource::position_deletes::{PositionDeleteCache, position_delete_cache};
 use crate::datasource::scan::FrequentItems;
 use crate::datasource::scan::snapshot_files::{ManifestCache, SnapshotCache, manifest_cache};
@@ -137,6 +138,10 @@ impl IcebergMetadataCache {
         format_version: crate::spec::FormatVersion,
         schemas: Arc<[crate::spec::Schema]>,
     ) -> Result<()> {
+        let promotions = schemas
+            .last()
+            .map(|schema| DatePromotions::for_scan(format_version, schema, &schemas))
+            .unwrap_or_default();
         let context = crate::io::StoreContext::new(store, &table_url)?
             .with_metadata_cache(Some(Arc::clone(self)))
             .with_manifest_schemas(schemas);
@@ -146,6 +151,7 @@ impl IcebergMetadataCache {
             context,
             manifest_list.to_owned(),
             format_version,
+            promotions,
             true,
         );
         Ok(())

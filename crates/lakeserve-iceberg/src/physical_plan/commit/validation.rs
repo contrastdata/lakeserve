@@ -11,6 +11,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lakeserve_common_datafusion::error::CommitValidationError;
 use serde::{Deserialize, Serialize};
 
+use crate::datasource::date_promotions::DatePromotions;
 use crate::datasource::predicate::Predicate;
 use crate::io::{StoreContext, load_manifest_list_with_version};
 use crate::operations::SnapshotUpdateKind;
@@ -311,7 +312,7 @@ impl CommitValidation {
             return Ok(());
         }
         let snapshots = History::snapshots(metadata, self.starting_snapshot_id, current)?;
-        let history = History::load(store, metadata, &snapshots).await?;
+        let mut history = History::load(store, metadata, &snapshots).await?;
         let removed_data_files = if checks.removed_files
             && history
                 .added_delete_files
@@ -326,10 +327,24 @@ impl CommitValidation {
                 .removed_data_file_paths
                 .iter()
                 .collect::<HashSet<_>>();
-            crate::table::files::collect_live_files(store, metadata, 8, |file| {
+            let mut removed = crate::table::files::collect_live_files(store, metadata, 8, |file| {
                 Ok(paths.contains(&file.file_path).then_some(file))
             })
-            .await?
+            .await?;
+            // A concurrent delete and a file selected for rewrite can straddle a promotion.
+            // Compare their identity keys in the same units as the scan that selected it.
+            if let Some(schema) = metadata.current_schema() {
+                let promotions =
+                    DatePromotions::for_scan(metadata.format_version, schema, &metadata.schemas);
+                if !promotions.is_empty() {
+                    for file in removed.iter_mut().chain(&mut history.added_delete_files) {
+                        if let Some(spec) = spec(&metadata.partition_specs, file) {
+                            promotions.partition(file, spec)?;
+                        }
+                    }
+                }
+            }
+            removed
         } else {
             vec![]
         };
