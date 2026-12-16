@@ -124,7 +124,9 @@ def main():
     memory['worker'] //= 2
     out = args.out
     config = out/'latency.toml'
-    config.write_text(run.config_text(args.warehouse, 'tpcds_sf10'))
+    # A request without a session opens one, held for a minute: past ~17 queries/s the default
+    # 1024 fill up. Both arms get the same limit.
+    config.write_text(run.config_text(args.warehouse, 'tpcds_sf10') + '\n[spark]\nmax_sessions = 65536\n')
     # Check the same page with ties resolved. Leave the scoreboard queries unchanged.
     click = dict(run.queries_of('clickbench',run.HERE.parent,None)[0])['q41']
     ordered = click.replace('PageViews DESC LIMIT', 'PageViews DESC, WindowClientWidth, WindowClientHeight LIMIT')
