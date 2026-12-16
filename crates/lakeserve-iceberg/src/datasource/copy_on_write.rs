@@ -374,6 +374,29 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_dates_do_not_decide_a_timestamp_comparison() {
+        let schema = Schema::builder()
+            .with_fields([NestedField::optional(
+                1,
+                "d",
+                Type::Primitive(PrimitiveType::TimestampNs),
+            )
+            .into()])
+            .build()
+            .expect("schema");
+        let mut file = data_file("dates", 106752, 106752);
+        let bound = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(106752));
+        file.lower_bounds.insert(1, bound.clone());
+        file.upper_bounds.insert(1, bound);
+        let epoch = lit(ScalarValue::TimestampNanosecond(Some(0), None));
+        let second = lit(ScalarValue::TimestampNanosecond(Some(1_000_000_000), None));
+        for expr in [col("d").gt(epoch), col("d").lt(second)] {
+            let truth = Predicate::new(&schema, &expr).file(&file, None);
+            assert!(truth.may_match() && !truth.all_match());
+        }
+    }
+
+    #[test]
     fn identity_partitions_supply_exact_statistics_for_each_files_spec() -> Result<()> {
         let specs = [PartitionSpec::builder()
             .with_spec_id(7)

@@ -389,13 +389,15 @@ fn nullable_manifest_list_bytes(manifest_path: &str, manifest_length: i64) -> Ve
 async fn a_committed_snapshot_is_cached_for_the_scans_and_the_commit_after_it() {
     use crate::cache::IcebergMetadataCacheOptions;
 
-    check_commit_cache(IcebergMetadataCacheOptions::default(), 0).await;
+    check_commit_cache(IcebergMetadataCacheOptions::default(), 0, FormatVersion::V2).await;
+    check_commit_cache(IcebergMetadataCacheOptions::default(), 0, FormatVersion::V3).await;
     check_commit_cache(
         IcebergMetadataCacheOptions {
             manifest_prefetch: true,
             ..Default::default()
         },
         1,
+        FormatVersion::V2,
     )
     .await;
 }
@@ -403,18 +405,25 @@ async fn a_committed_snapshot_is_cached_for_the_scans_and_the_commit_after_it() 
 async fn check_commit_cache(
     options: crate::cache::IcebergMetadataCacheOptions,
     expected_manifests: u64,
+    version: FormatVersion,
 ) {
     let table_url = url::Url::parse("file:///tmp/iceberg-commit-cache/").expect("table URL");
     let memory_store = Arc::new(object_store::memory::InMemory::new());
     let store: Arc<dyn ObjectStore> = memory_store.clone();
     let store_ctx = StoreContext::new(store, &table_url).expect("store context");
-    let schema = Schema::builder().build().expect("schema");
+    let schema = Schema::builder()
+        .with_fields([
+            NestedField::optional(1, "ts", Type::Primitive(PrimitiveType::Timestamp)).into(),
+        ])
+        .build()
+        .expect("schema");
+    let promotions = DatePromotions::for_scan(version, &schema, &[]);
     let partition_spec = PartitionSpec::builder().with_spec_id(0).build();
     let metadata = ManifestMetadata::new(
         Arc::new(schema),
         0,
         partition_spec.clone(),
-        FormatVersion::V2,
+        version,
         ManifestContentType::Data,
     );
     let cache = Arc::new(crate::cache::IcebergMetadataCache::new(&options));
@@ -438,6 +447,9 @@ async fn check_commit_cache(
                 vec![data_file(path)],
                 Some(store_ctx),
                 Some(metadata),
+            )
+            .with_row_lineage_start_row_id(
+                (version == FormatVersion::V3).then_some(i64::from(!bootstrap)),
             )
             .with_bootstrap(bootstrap)
             .with_partition_specs(vec![partition_spec])
@@ -471,29 +483,22 @@ async fn check_commit_cache(
     )
     .await;
 
-    let mut cached = None;
     for _ in 0..1000 {
-        cached = cached_manifest_list(
-            &cache,
-            &table_url,
-            first.manifest_list(),
-            Default::default(),
-        )
-        .await;
+        cache.snapshots.run_pending_tasks().await;
         cache.manifests.run_pending_tasks().await;
-        if cached.is_some() && cache.manifests.entry_count() == expected_manifests {
+        if cache.snapshot_entries() != 0 && cache.manifests.entry_count() == expected_manifests {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    let cached = cached.expect("the committed manifest list is cached");
-    let stored = crate::io::load_manifest_list_with_version(
-        &store_ctx,
-        first.manifest_list(),
-        FormatVersion::V2,
-    )
-    .await
-    .expect("stored manifest list");
+    assert_eq!(cache.snapshot_entries(), 1);
+    let cached = cached_manifest_list(&cache, &table_url, first.manifest_list(), promotions)
+        .await
+        .expect("the committed manifest list is cached");
+    let stored =
+        crate::io::load_manifest_list_with_version(&store_ctx, first.manifest_list(), version)
+            .await
+            .expect("stored manifest list");
     assert_eq!(cached.entries(), stored.entries());
     assert_eq!(cache.manifests.entry_count(), expected_manifests);
 
@@ -509,13 +514,10 @@ async fn check_commit_cache(
         false,
     )
     .await;
-    let second_list = crate::io::load_manifest_list_with_version(
-        &store_ctx,
-        second.manifest_list(),
-        FormatVersion::V2,
-    )
-    .await
-    .expect("second manifest list");
+    let second_list =
+        crate::io::load_manifest_list_with_version(&store_ctx, second.manifest_list(), version)
+            .await
+            .expect("second manifest list");
     assert_eq!(second_list.entries().len(), 2);
 }
 

@@ -25,7 +25,9 @@ use crate::spec::manifest::{
 use crate::spec::manifest_list::{ManifestFile, ManifestListWriteContext, ManifestListWriter};
 use crate::spec::snapshots::{Operation, SnapshotBuilder, Summary};
 use crate::spec::types::{Literal, NestedField, PrimitiveLiteral, PrimitiveType, Type};
-use crate::spec::{DataFile, FormatVersion, ManifestContentType, PartitionSpec, Schema, Transform};
+use crate::spec::{
+    DataFile, Datum, FormatVersion, ManifestContentType, PartitionSpec, Schema, Transform,
+};
 
 /// A store that counts GETs by path and the most of them in flight at once, each taking
 /// `latency`, as a remote object store's do.
@@ -471,73 +473,142 @@ async fn planned_and_expected(
     Ok((got, expected))
 }
 
-#[tokio::test]
-async fn a_promoted_date_keeps_deletes_written_before_and_after_promotion() -> Result<()> {
-    use crate::spec::Datum;
+fn date_schema(id: i32, primitive: PrimitiveType) -> Schema {
+    Schema::builder()
+        .with_schema_id(id)
+        .with_fields([NestedField::optional(1, "d", Type::Primitive(primitive)).into()])
+        .build()
+        .expect("schema")
+}
 
-    let schema = |id, primitive| {
-        Schema::builder()
-            .with_schema_id(id)
-            .with_fields([NestedField::optional(1, "d", Type::Primitive(primitive)).into()])
+#[test]
+fn dropped_date_columns_use_the_last_known_type_unless_the_scan_reads_them() {
+    use crate::datasource::date_promotions::DatePromotions;
+
+    let date = date_schema(0, PrimitiveType::Date);
+    let history = [date.clone(), date_schema(1, PrimitiveType::TimestampNs)];
+    let dropped = Schema::builder().with_schema_id(2).build().expect("schema");
+    let promotions = DatePromotions::for_scan(FormatVersion::V3, &dropped, &history);
+    assert_eq!(
+        promotions.dates_in(&date).collect::<Vec<_>>(),
+        [(1, &PrimitiveType::TimestampNs)]
+    );
+    assert!(DatePromotions::for_scan(FormatVersion::V3, &date, &history).is_empty());
+}
+
+#[test]
+fn an_out_of_range_date_loses_its_bounds_but_cannot_lose_its_partition_key() -> Result<()> {
+    use crate::datasource::date_promotions::DatePromotions;
+
+    let day = 106_752; // Midnight is beyond i64::MAX nanoseconds.
+    let mut data = file(DataContentType::Data, "data", 1, vec![Some(day)]);
+    let bound = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(day));
+    data.lower_bounds.insert(1, bound.clone());
+    data.upper_bounds.insert(1, bound);
+    let spec = |transform| {
+        PartitionSpec::builder()
+            .with_spec_id(1)
+            .add_field_with_id(1, 1000, "part", transform)
             .build()
-            .expect("schema")
     };
-    let date = schema(0, PrimitiveType::Date);
-    let timestamp = schema(1, PrimitiveType::Timestamp);
+    let ty = PrimitiveType::TimestampNs;
+    DatePromotions::apply(&mut data, &spec(Transform::Day), 1, &ty)?;
+    assert!(data.lower_bounds.is_empty() && data.upper_bounds.is_empty());
+    assert_eq!(
+        data.partition,
+        [Some(Literal::Primitive(PrimitiveLiteral::Int(day)))]
+    );
+    let error = DatePromotions::apply(&mut data, &spec(Transform::Identity), 1, &ty)
+        .expect_err("an overflowing identity is not a usable delete key");
+    assert!(error.to_string().contains("Cannot promote date partition"));
+    Ok(())
+}
+
+const MIDNIGHT: i64 = 1_704_067_200_000_000;
+
+fn dated_manifest(
+    path: &str,
+    spec_id: i32,
+    seq: i64,
+    kind: DataContentType,
+    timestamp: Option<i64>,
+) -> Manifest {
+    let content = if kind == DataContentType::Data {
+        ManifestContentType::Data
+    } else {
+        ManifestContentType::Deletes
+    };
+    let bound = match timestamp {
+        Some(value) => Datum::new(PrimitiveType::Timestamp, PrimitiveLiteral::Long(value)),
+        None => Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(19723)),
+    };
+    let mut file = file_of(kind, &format!("memory:///dates/{path}"), spec_id, vec![]);
+    if spec_id == 1 {
+        file.partition
+            .push(Some(Literal::Primitive(bound.literal.clone())));
+    }
+    file.null_value_counts.insert(1, 0);
+    file.lower_bounds.insert(1, bound.clone());
+    file.upper_bounds.insert(1, bound);
+    let mut manifest = Manifest::new(content, spec_id, seq).with(file);
+    manifest.schema = timestamp
+        .is_none()
+        .then(|| date_schema(0, PrimitiveType::Date));
+    manifest
+}
+
+async fn promoted_scan(
+    store: &Arc<CountingStore>,
+    manifests: Vec<Manifest>,
+) -> Result<(IcebergScan, crate::spec::TableMetadata)> {
     let spec = PartitionSpec::builder()
         .with_spec_id(1)
         .add_field_with_id(1, 1000, "d", Transform::Identity)
         .build();
     let mut scan = IcebergScan::new_empty(
         "memory:///dates/",
-        timestamp.clone(),
+        date_schema(1, PrimitiveType::Timestamp),
         vec![PartitionSpec::unpartitioned_spec(), spec],
         1,
     )?;
-    scan.format_version = FormatVersion::V3;
-    scan.schema_history = vec![date.clone(), timestamp].into();
-    let midnight = 1_704_067_200_000_000;
-    let manifest = |path, spec_id, seq, old, midnight| {
-        let (content, kind) = if seq == 1 {
-            (ManifestContentType::Data, DataContentType::Data)
-        } else {
-            (
-                ManifestContentType::Deletes,
-                DataContentType::EqualityDeletes,
-            )
-        };
-        let bound = if old {
-            Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(19723))
-        } else {
-            Datum::new(PrimitiveType::Timestamp, PrimitiveLiteral::Long(midnight))
-        };
-        let mut file = file_of(kind, &format!("memory:///dates/{path}"), spec_id, vec![]);
-        if spec_id == 1 {
-            file.partition
-                .push(Some(Literal::Primitive(bound.literal.clone())));
-        }
-        file.null_value_counts.insert(1, 0);
-        file.lower_bounds.insert(1, bound.clone());
-        file.upper_bounds.insert(1, bound);
-        let mut manifest = Manifest::new(content, spec_id, seq).with(file);
-        manifest.schema = old.then(|| date.clone());
-        manifest
-    };
+    // A scan starts with v2 defaults until the table metadata supplies its version.
+    assert!(scan.date_promotions().is_empty());
+    let mut metadata: crate::spec::TableMetadata = serde_json::from_value(serde_json::json!({
+        "format-version": 3, "location": scan.table_uri(),
+        "table-uuid": "12345678-1234-1234-1234-123456789012",
+        "last-updated-ms": 1, "last-column-id": 1, "current-schema-id": 1,
+        "schemas": [date_schema(0, PrimitiveType::Date), scan.schema],
+        "partition-specs": scan.partition_specs, "default-spec-id": 1, "last-partition-id": 1000,
+        "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}]
+    }))
+    .expect("metadata");
+    scan.set_table_metadata(&metadata, false)?;
+    commit(&mut scan, store, manifests).await?;
+    let snapshot = scan.snapshot.clone().expect("snapshot");
+    metadata.current_snapshot_id = Some(snapshot.snapshot_id());
+    metadata.last_sequence_number = snapshot.sequence_number();
+    metadata.next_row_id = Some(snapshot.first_row_id.unwrap() + snapshot.added_rows.unwrap());
+    metadata.snapshots.push(snapshot);
+    Ok((scan, metadata))
+}
+
+#[tokio::test]
+async fn a_promoted_date_keeps_deletes_written_before_and_after_promotion() -> Result<()> {
+    use DataContentType::{Data, EqualityDeletes};
     let store = Arc::new(CountingStore::new(Duration::ZERO));
-    commit(
-        &mut scan,
+    let (scan, _) = promoted_scan(
         &store,
         vec![
-            manifest("data", 1, 1, true, midnight),
-            manifest("old", 1, 2, true, midnight),
-            manifest("new", 1, 3, false, midnight),
-            manifest("global", 0, 4, false, midnight),
-            manifest("other", 1, 5, false, 19723),
+            dated_manifest("data", 1, 1, Data, None),
+            dated_manifest("old", 1, 2, EqualityDeletes, None),
+            dated_manifest("new", 1, 3, EqualityDeletes, Some(MIDNIGHT)),
+            dated_manifest("global", 0, 4, EqualityDeletes, Some(MIDNIGHT)),
+            dated_manifest("other", 1, 5, EqualityDeletes, Some(19723)),
         ],
     )
     .await?;
     let (context, cache) = session(&store, &scan);
-    let filter = col("d").eq(lit(ScalarValue::TimestampMicrosecond(Some(midnight), None)));
+    let filter = col("d").eq(lit(ScalarValue::TimestampMicrosecond(Some(MIDNIGHT), None)));
     for _ in 0..2 {
         let (planned, all) =
             planned_and_expected(&scan, &context, &cache, std::slice::from_ref(&filter)).await?;
@@ -549,6 +620,184 @@ async fn a_promoted_date_keeps_deletes_written_before_and_after_promotion() -> R
             )]
         );
         assert_eq!(planned, all);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_concurrent_delete_at_midnight_conflicts_with_rewriting_the_day() -> Result<()> {
+    use crate::operations::SnapshotUpdateKind;
+    use crate::physical_plan::commit::validation::{
+        CommitValidation, ConflictFilter, IsolationLevel, PendingCommit,
+    };
+    let pending = PendingCommit {
+        kind: SnapshotUpdateKind::RowLevelRewrite,
+        dynamic_partition_overwrite: false,
+        added_data_files: &[],
+        added_delete_files: &[],
+        removed_data_file_paths: &["memory:///dates/data".to_string()],
+    };
+    let validation = CommitValidation {
+        starting_snapshot_id: Some(1),
+        isolation_level: Some(IsolationLevel::Snapshot),
+        filter: ConflictFilter::always_true(),
+        removes_matching_files: false,
+    };
+    for value in [MIDNIGHT, 19723] {
+        let store = Arc::new(CountingStore::new(Duration::ZERO));
+        let (scan, metadata) = promoted_scan(
+            &store,
+            vec![
+                dated_manifest("data", 1, 1, DataContentType::Data, None),
+                dated_manifest(
+                    "delete",
+                    1,
+                    2,
+                    DataContentType::EqualityDeletes,
+                    Some(value),
+                ),
+            ],
+        )
+        .await?;
+        let ctx = StoreContext::new(store, &Url::parse(scan.table_uri()).unwrap())?;
+        let result = validation.validate(&ctx, &metadata, &pending).await;
+        if value == MIDNIGHT {
+            assert!(
+                result
+                    .expect_err("same partition")
+                    .to_string()
+                    .contains("found new delete for replaced data file")
+            );
+        } else {
+            result?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn top_n_orders_dates_as_timestamps_without_changing_the_metadata_view() -> Result<()> {
+    use DataContentType::Data;
+
+    use super::planning::TopNFiles;
+    use super::snapshot_files::SnapshotFiles;
+    let store = Arc::new(CountingStore::new(Duration::ZERO));
+    let (mut scan, _) = promoted_scan(
+        &store,
+        vec![
+            dated_manifest("old", 0, 1, Data, None),
+            dated_manifest("new", 0, 2, Data, Some(MIDNIGHT - 1)),
+        ],
+    )
+    .await?;
+    let (context, cache) = session(&store, &scan);
+    let url = Url::parse(scan.table_uri()).unwrap();
+    let ctx = StoreContext::new(store, &url)?;
+    let raw = SnapshotFiles::load(
+        &cache,
+        &url,
+        &ctx,
+        scan.snapshot.as_ref().unwrap().manifest_list(),
+        FormatVersion::V3,
+    )
+    .await?;
+    let files = raw.data_manifests()[0]
+        .files(&cache.manifests, &ctx, true)
+        .await?;
+    assert_eq!(
+        files[0].data_file.lower_bounds[&1].literal,
+        PrimitiveLiteral::Int(19723)
+    );
+    let filter = col("d").gt_eq(lit(ScalarValue::TimestampMicrosecond(
+        Some(MIDNIGHT - 1),
+        None,
+    )));
+    for (descending, first) in [(false, "new"), (true, "old")] {
+        scan.top_n = Some(TopNFiles {
+            field_id: 1,
+            descending,
+            nulls_first: false,
+            fetch: 1,
+        });
+        let plan = scan
+            .plan_files(&context.state(), std::slice::from_ref(&filter), None)
+            .await?;
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(
+            plan.tasks[0].data_file.file_path,
+            format!("memory:///dates/{first}")
+        );
+
+        // An unfiltered streamed scan chooses its top-N during listing instead.
+        let list =
+            super::list_files::IcebergListFilesExec::try_new(super::list_files::ListFiles {
+                table_url: scan.table_uri.clone(),
+                snapshot: scan.snapshot.clone().unwrap(),
+                format_version: scan.format_version,
+                schema: scan.schema.clone(),
+                schemas: scan.schema_history.clone(),
+                specs: scan.partition_specs.clone(),
+                predicate: None,
+                filter: None,
+                read_schema: scan.arrow_schema.clone(),
+                limit: None,
+                top_n: scan.top_n.clone(),
+                statistics: vec![],
+                identities: vec![],
+                answers: None,
+            })?;
+        let listed = datafusion::physical_plan::collect(Arc::new(list), context.task_ctx()).await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].num_rows(), 1);
+        assert_eq!(
+            ScalarValue::try_from_array(listed[0].column(0), 0)?,
+            ScalarValue::Utf8(Some(format!("memory:///dates/{first}")))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn early_and_catalog_reads_warm_the_promoted_snapshot() -> Result<()> {
+    use super::snapshot_files::cached_manifest_list;
+    let store = Arc::new(CountingStore::new(Duration::ZERO));
+    let (scan, _) = promoted_scan(
+        &store,
+        vec![
+            dated_manifest("data", 1, 1, DataContentType::Data, None),
+            dated_manifest("new", 1, 2, DataContentType::Data, Some(MIDNIGHT)),
+        ],
+    )
+    .await?;
+    let url = Url::parse(scan.table_uri()).unwrap();
+    let path = scan.snapshot.as_ref().unwrap().manifest_list();
+    for catalog in [false, true] {
+        let (context, cache) = session(&store, &scan);
+        if catalog {
+            cache.prefetch_refreshed_snapshot(
+                url.clone(),
+                store.clone(),
+                path,
+                scan.format_version,
+                scan.schema_history.clone(),
+            )?;
+        } else {
+            scan.load_snapshot_early(&context.state());
+        }
+        for _ in 0..1000 {
+            cache.snapshots.run_pending_tasks().await;
+            if cache.snapshot_entries() != 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(cache.snapshot_entries(), 1);
+        assert!(
+            cached_manifest_list(&cache, &url, path, scan.date_promotions())
+                .await
+                .is_some(),
+            "catalog: {catalog}"
+        );
     }
     Ok(())
 }

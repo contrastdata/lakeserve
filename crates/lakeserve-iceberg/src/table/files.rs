@@ -62,7 +62,7 @@ impl EntrySelection {
 }
 
 /// Manifest-list descriptors from one immutable table version. With `cache`, the current
-/// snapshot's list is the one that data planning of the table at the given URL shares.
+/// snapshot shares its list with scans at the given URL that need no date promotions.
 pub(crate) async fn scan_manifests(
     store: &StoreContext,
     metadata: &TableMetadata,

@@ -1,6 +1,7 @@
 //! Iceberg metadata decoded once and shared by the sessions of a server: metadata files,
 //! snapshots' file lists, resolved manifests and position deletes, each keyed by its absolute
-//! location. Sessions reach it as an extension of their configuration.
+//! location. Snapshots and manifests also distinguish the timestamp units of promoted dates.
+//! Sessions reach it as an extension of their configuration.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

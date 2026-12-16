@@ -347,7 +347,7 @@ impl PreparedSnapshotCommit {
                 self.store_ctx.clone(),
                 self.manifest_list.clone(),
                 self.format_version,
-                self.promotions,
+                self.promotions.clone(),
                 cache.manifest_prefetch,
             );
         }

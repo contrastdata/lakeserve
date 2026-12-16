@@ -57,6 +57,7 @@ use lakeserve_common_datafusion::schema_evolution::{
 };
 use lakeserve_source::datasource::FileSample;
 
+use super::date_promotions::DatePromotions;
 use crate::cache::IcebergMetadataCache;
 use crate::datasource::expressions::simplify_expr;
 use crate::datasource::partition_defaults::{
@@ -144,7 +145,7 @@ pub struct IcebergScan {
     /// The current schema of the table
     schema: Schema,
     schema_history: Arc<[Schema]>,
-    date_promotions: OnceLock<super::date_promotions::DatePromotions>,
+    date_promotions: OnceLock<DatePromotions>,
     name_mapping: Option<crate::spec::name_mapping::NameMapping>,
     format_version: crate::spec::FormatVersion,
     /// The current snapshot of the table
@@ -440,6 +441,14 @@ impl IcebergScan {
             row_index_column_name: None,
             copy_on_write_predicate: None,
         })
+    }
+
+    fn date_promotions(&self) -> DatePromotions {
+        self.date_promotions
+            .get_or_init(|| {
+                DatePromotions::for_scan(self.format_version, &self.schema, &self.schema_history)
+            })
+            .clone()
     }
 
     pub(crate) fn set_table_metadata(
