@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, RecordBatch, UInt32Array, new_null_array,
 };
-use datafusion::arrow::compute::{TakeOptions, max, take};
+use datafusion::arrow::compute::{TakeOptions, concat, max, take};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, UInt32Type};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
@@ -50,6 +50,62 @@ struct State {
 struct Snapshot {
     values: ArrayRef,
     _reservation: MemoryReservation,
+}
+
+impl State {
+    /// A take of a view retains the snapshot's text buffers. Share those
+    /// buffers across extensions so batches from earlier partitions don't
+    /// each pin a separate copy of all the strings seen so far.
+    fn refresh(&mut self) -> Result<Arc<Snapshot>> {
+        let prefix = self
+            .snapshot
+            .take()
+            .filter(|s| s.values.data_type() == &DataType::Utf8View);
+        let reservation = self
+            .reservation
+            .as_ref()
+            .ok_or_else(|| internal_datafusion_err!("missing dictionary for non-null IDs"))?
+            .new_empty();
+        // The prefix still holds its reservation while we build the new views.
+        let shared = prefix.as_ref().map_or(0, |s| {
+            s.values
+                .as_string_view()
+                .data_buffers()
+                .iter()
+                .map(|b| b.len())
+                .sum()
+        });
+        let estimate = self.groups.size().saturating_sub(shared);
+        reservation.try_grow_ahead(estimate)?;
+        let len = self.groups.len();
+        let indices;
+        let selection = if let Some(prefix) = &prefix {
+            indices = (prefix.values.len()..len).collect::<Vec<_>>();
+            GroupSelection::try_from_indices(&indices, len)?
+        } else {
+            GroupSelection::all(len)
+        };
+        let mut values = self
+            .groups
+            .values_preserving(selection)?
+            .pop()
+            .ok_or_else(|| internal_datafusion_err!("missing dictionary values"))?;
+        if let Some(prefix) = prefix {
+            // Avoid retaining a fresh builder's capacity for each small extension.
+            if let Some(suffix) = Arc::get_mut(&mut values) {
+                suffix.shrink_to_fit();
+            }
+            values = concat(&[prefix.values.as_ref(), values.as_ref()])?;
+        }
+        reservation.backed(estimate);
+        reservation.try_resize(values.get_array_memory_size())?;
+        let snapshot = Arc::new(Snapshot {
+            values,
+            _reservation: reservation,
+        });
+        self.snapshot = Some(Arc::clone(&snapshot));
+        Ok(snapshot)
+    }
 }
 
 impl Dictionary {
@@ -156,30 +212,7 @@ impl Dictionary {
             {
                 Arc::clone(snapshot)
             } else {
-                // Release our old charge before reserving the new one.
-                state.snapshot = None;
-                let reservation = state
-                    .reservation
-                    .as_ref()
-                    .ok_or_else(|| internal_datafusion_err!("missing dictionary for non-null IDs"))?
-                    .new_empty();
-                // values_preserving copies every key into new Arrow buffers.
-                let estimate = state.groups.size();
-                reservation.try_grow_ahead(estimate)?;
-                let selection = GroupSelection::all(state.groups.len());
-                let values = state
-                    .groups
-                    .values_preserving(selection)?
-                    .pop()
-                    .ok_or_else(|| internal_datafusion_err!("missing dictionary values"))?;
-                reservation.backed(estimate);
-                reservation.try_resize(values.get_array_memory_size())?;
-                let snapshot = Arc::new(Snapshot {
-                    values,
-                    _reservation: reservation,
-                });
-                state.snapshot = Some(Arc::clone(&snapshot));
-                snapshot
+                state.refresh()?
             }
         };
         Ok(take(
@@ -416,6 +449,29 @@ mod tests {
         );
         drop(d);
         assert_eq!(ctx.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn extending_a_view_dictionary_shares_text_with_outstanding_batches() -> Result<()> {
+        let ctx = context(4 << 20)?;
+        let d = dictionary(DataType::Utf8View)?;
+        let initial: ArrayRef = Arc::new(StringViewArray::from(vec!["first long label"]));
+        let first = d.encode(&initial, &ctx)?;
+        let held = d.decode(&first, initial.data_type())?;
+        let buffer = &held.as_string_view().data_buffers()[0];
+        for i in 0..8 {
+            let more: ArrayRef = Arc::new(StringViewArray::from(vec![
+                Some(format!("a new long label {i}")),
+                None,
+                Some("first long label".to_owned()),
+            ]));
+            let ids = d.encode(&more, &ctx)?;
+            let next = d.decode(&ids, more.data_type())?;
+            assert_eq!(next.as_ref(), more.as_ref());
+            assert!(next.as_string_view().data_buffers()[0].ptr_eq(buffer));
+        }
+        assert_eq!(held.as_ref(), initial.as_ref());
         Ok(())
     }
 
