@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{RecordBatch, StringArray};
+use datafusion::arrow::array::{
+    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt64Array,
+};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion_expr::LogicalPlan;
 use fancy_regex::Regex;
@@ -13,7 +15,7 @@ use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_source::datasource::{
     DataSourceRegistry, OptionLayer, SourceInfo, is_lakehouse_format,
 };
-use lakeserve_source::lakesource::TEXT_INDEX_PREFIX;
+use lakeserve_source::lakesource::{IndexCoverage, TEXT_INDEX_PREFIX};
 use url::Url;
 
 use crate::error::{PlanError, PlanResult};
@@ -21,7 +23,7 @@ use crate::resolver::PlanResolver;
 
 pub(super) enum View {
     Properties(Option<String>),
-    Indexes,
+    Indexes { extended: bool, verify: bool },
 }
 
 impl PlanResolver<'_> {
@@ -31,6 +33,33 @@ impl PlanResolver<'_> {
         view: View,
     ) -> PlanResult<LogicalPlan> {
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        let mut coverage = BTreeMap::new();
+        // For EXTENDED, resolve definitions and files from the very same metadata version.
+        // Both forms still apply the session's property redaction below.
+        let mut read =
+            async |format: &str, info: SourceInfo| -> PlanResult<Vec<(String, String)>> {
+                let source = registry.get_lake_source(format)?;
+                if let View::Indexes {
+                    extended: true,
+                    verify,
+                } = view
+                {
+                    let indexes = source
+                        .index_coverage(&self.ctx.state(), info, verify)
+                        .await?;
+                    let mut properties = vec![];
+                    for index in indexes {
+                        properties.push((
+                            format!("{TEXT_INDEX_PREFIX}{}", index.name),
+                            index.column.clone(),
+                        ));
+                        coverage.insert(index.name.clone(), index);
+                    }
+                    Ok(properties)
+                } else {
+                    Ok(source.table_properties(&self.ctx.state(), info).await?)
+                }
+            };
         let path_table = match table.parts() {
             [format, path]
                 if is_lakehouse_format(format.as_ref())
@@ -45,23 +74,21 @@ impl PlanResolver<'_> {
             _ => None,
         };
         let (properties, temporary) = if let Some((format, path)) = path_table {
-            let properties = registry
-                .get_lake_source(&format)?
-                .table_properties(
-                    &self.ctx.state(),
-                    SourceInfo {
-                        paths: vec![path],
-                        lakehouse_table: None,
-                        schema: None,
-                        constraints: Default::default(),
-                        partition_by: vec![],
-                        bucket_by: None,
-                        sort_order: vec![],
-                        options: vec![],
-                        read_case_sensitive: self.config.case_sensitive,
-                    },
-                )
-                .await?;
+            let properties = read(
+                &format,
+                SourceInfo {
+                    paths: vec![path],
+                    lakehouse_table: None,
+                    schema: None,
+                    constraints: Default::default(),
+                    partition_by: vec![],
+                    bucket_by: None,
+                    sort_order: vec![],
+                    options: vec![],
+                    read_case_sensitive: self.config.case_sensitive,
+                },
+            )
+            .await?;
             (properties, false)
         } else {
             let status = self
@@ -89,27 +116,25 @@ impl PlanResolver<'_> {
                             vec![],
                         )
                         .await?;
-                    registry
-                        .get_lake_source(format)?
-                        .table_properties(
-                            &self.ctx.state(),
-                            SourceInfo {
-                                paths: vec![location],
-                                lakehouse_table: Some(context),
-                                schema: None,
-                                constraints: Default::default(),
-                                partition_by: vec![],
-                                bucket_by: None,
-                                sort_order: vec![],
-                                options: vec![OptionLayer::TablePropertyList {
-                                    items: properties.clone(),
-                                }],
-                                read_case_sensitive: self.config.case_sensitive,
-                            },
-                        )
-                        .await?
+                    read(
+                        format,
+                        SourceInfo {
+                            paths: vec![location],
+                            lakehouse_table: Some(context),
+                            schema: None,
+                            constraints: Default::default(),
+                            partition_by: vec![],
+                            bucket_by: None,
+                            sort_order: vec![],
+                            options: vec![OptionLayer::TablePropertyList {
+                                items: properties.clone(),
+                            }],
+                            read_case_sensitive: self.config.case_sensitive,
+                        },
+                    )
+                    .await?
                 }
-                _ if matches!(view, View::Indexes) => vec![],
+                _ if matches!(view, View::Indexes { .. }) => vec![],
                 kind => kind.properties().to_vec(),
             };
             (properties, temporary)
@@ -151,9 +176,7 @@ impl PlanResolver<'_> {
         }
         let property = match view {
             View::Properties(property) => property,
-            View::Indexes => {
-                // Named definitions come from the same redacted, committed
-                // properties. Inspecting them never probes a data file.
+            View::Indexes { extended, verify } => {
                 let rows = properties
                     .iter()
                     .filter_map(|(key, column)| {
@@ -162,26 +185,27 @@ impl PlanResolver<'_> {
                             .then_some((name, column))
                     })
                     .collect::<Vec<_>>();
-                let schema = Arc::new(Schema::new(vec![
-                    Field::new("index_name", DataType::Utf8, false),
-                    Field::new("index_type", DataType::Utf8, false),
-                    Field::new("column_name", DataType::Utf8, false),
-                ]));
-                let batch = RecordBatch::try_new(
-                    schema,
-                    vec![
-                        Arc::new(StringArray::from_iter_values(
-                            rows.iter().map(|(name, _)| *name),
-                        )),
-                        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
-                            "text",
-                            rows.len(),
-                        ))),
-                        Arc::new(StringArray::from_iter_values(
-                            rows.iter().map(|(_, col)| col.as_str()),
-                        )),
-                    ],
-                )?;
+                let schema = lakeserve_common_datafusion::command::show_indexes_schema(extended);
+                let mut columns: Vec<ArrayRef> = vec![
+                    Arc::new(StringArray::from_iter_values(
+                        rows.iter().map(|(name, _)| *name),
+                    )),
+                    Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                        "text",
+                        rows.len(),
+                    ))),
+                    Arc::new(StringArray::from_iter_values(
+                        rows.iter().map(|(_, col)| col.as_str()),
+                    )),
+                ];
+                if extended {
+                    let values = rows
+                        .iter()
+                        .map(|(name, _)| &coverage[*name])
+                        .collect::<Vec<_>>();
+                    columns.extend(coverage_columns(&values, verify));
+                }
+                let batch = RecordBatch::try_new(schema, columns)?;
                 return Ok(self.ctx.read_batch(batch)?.into_unoptimized_plan());
             }
         };
@@ -213,4 +237,31 @@ impl PlanResolver<'_> {
         )?;
         Ok(self.ctx.read_batch(batch)?.into_unoptimized_plan())
     }
+}
+
+fn coverage_columns(rows: &[&IndexCoverage], verify: bool) -> Vec<ArrayRef> {
+    let counts = |get: fn(&IndexCoverage) -> u64| -> ArrayRef {
+        Arc::new(UInt64Array::from_iter_values(rows.iter().map(|r| get(r))))
+    };
+    vec![
+        Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.snapshot_id))),
+        Arc::new(BooleanArray::from_iter(
+            rows.iter().map(|r| Some(r.enabled)),
+        )),
+        counts(|r| r.files),
+        counts(|r| r.indexed_files),
+        counts(|r| r.files - r.indexed_files - r.unknown_files),
+        counts(|r| r.unknown_files),
+        counts(|r| r.rows),
+        counts(|r| r.indexed_rows),
+        counts(|r| r.data_bytes),
+        counts(|r| r.indexed_data_bytes),
+        counts(|r| r.index_bytes),
+        Arc::new(Float64Array::from_iter(rows.iter().map(|r| {
+            (r.data_bytes > 0).then(|| 100.0 * r.indexed_data_bytes as f64 / r.data_bytes as f64)
+        }))),
+        Arc::new(UInt64Array::from_iter(
+            rows.iter().map(|r| verify.then_some(r.unreadable_files)),
+        )),
+    ]
 }

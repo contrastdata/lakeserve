@@ -91,7 +91,7 @@ pub(super) struct FieldInfo {
 }
 
 impl FieldInfo {
-    fn tag(&self) -> [u8; 4] {
+    pub(super) fn tag(&self) -> [u8; 4] {
         match self.field.kind {
             Analyzer::String => [1, 0, 0, 0],
             Analyzer::Integer => [2, 0, 0, 0],
@@ -285,10 +285,19 @@ fn header_bounds(tail: &[u8]) -> Option<(usize, usize, u32)> {
     Some((len, footer + 8, trailing_size(tail, footer)? as u32))
 }
 
+pub(super) fn directory_size(payload: &[u8]) -> Option<usize> {
+    let (length, after, _) = header_bounds(payload)?;
+    Some(length + after)
+}
+
 /// Moka coalesces the I/O and the synchronous open. Failed opens never enter
 /// the cache. Retain only the reader and its owned, size-bounded trailer.
-async fn open_reader(cache: &IndexCache, key: &Key, layout: Layout) -> Result<Page, ()> {
-    let initial = initial_read(layout);
+async fn open_reader(
+    cache: &IndexCache,
+    key: &Key,
+    layout: Layout,
+    initial: usize,
+) -> Result<Page, ()> {
     let res = key.get(GetRange::Suffix(initial as u64)).await?;
     let size = usize::try_from(res.meta.size).map_err(|_| ())?;
     if size > MAX_PAYLOAD + MAX_DIRECTORY + 2048 || res.range.end != res.meta.size {
@@ -347,6 +356,8 @@ async fn open_reader(cache: &IndexCache, key: &Key, layout: Layout) -> Result<Pa
         .ok_or(())?
         .into();
     Ok(Page::Directory {
+        size,
+        directory_bytes: len + after,
         fields,
         tail_bytes,
         crc,
@@ -507,10 +518,13 @@ pub(crate) struct Reader<'a> {
     key: Key,
     fields: Arc<[Arc<FieldReader>]>,
     layout: Layout,
+    size: usize,
+    directory_bytes: usize,
     crc: u32,
 }
 
 impl<'a> Reader<'a> {
+    #[cfg(test)]
     pub(crate) async fn open(
         store: &Arc<dyn ObjectStore>,
         url: &ObjectStoreUrl,
@@ -518,17 +532,48 @@ impl<'a> Reader<'a> {
         rows: u64,
         cache: &'a IndexCache,
     ) -> Option<Self> {
-        let layout = Layout::new(&object.location, object.size, rows)?;
-        let key = Key::new(
-            store,
-            url,
-            &object.location,
-            layout.identity,
-            Block::Directory,
-        );
+        Self::open_index(store, url, object, rows, cache, None, false).await
+    }
+
+    pub(crate) async fn open_index(
+        store: &Arc<dyn ObjectStore>,
+        url: &ObjectStoreUrl,
+        object: &ObjectMeta,
+        rows: u64,
+        cache: &'a IndexCache,
+        attachment: Option<&super::receipt::Attachment>,
+        directory_only: bool,
+    ) -> Option<Self> {
+        let (layout, path) = match attachment {
+            Some(index) if let Some(path) = &index.path => (
+                Layout::for_field(&object.location, object.size, rows, index.receipt.marker())?,
+                path.clone(),
+            ),
+            _ => (
+                Layout::new(&object.location, object.size, rows)?,
+                super::sidecar_path(&object.location)?,
+            ),
+        };
+        let key = Key::new(store, url, &path, layout.identity, Block::Directory);
         // A library decoder must never turn optional acceleration into a failed SQL query.
-        let open = cache.try_get_with_by_ref(&key, open_reader(cache, &key, layout));
-        let Page::Directory { fields, crc, .. } = std::panic::AssertUnwindSafe(open)
+        let initial = match attachment.map(|a| a.receipt.directory_bytes as usize) {
+            Some(len) if (1..=MAX_DIRECTORY + 1032).contains(&len) => {
+                if directory_only {
+                    len
+                } else {
+                    len.max(initial_read(layout))
+                }
+            }
+            _ => initial_read(layout),
+        };
+        let open = cache.try_get_with_by_ref(&key, open_reader(cache, &key, layout, initial));
+        let Page::Directory {
+            size,
+            directory_bytes,
+            fields,
+            crc,
+            ..
+        } = std::panic::AssertUnwindSafe(open)
             .catch_unwind()
             .await
             .ok()?
@@ -541,8 +586,19 @@ impl<'a> Reader<'a> {
             key,
             fields,
             layout,
+            size,
+            directory_bytes,
             crc,
         })
+    }
+
+    pub(crate) fn receipt(&self, generation: Option<uuid::Uuid>) -> super::TextIndex {
+        let fields = self
+            .fields
+            .iter()
+            .map(|column| column.field)
+            .collect::<Vec<_>>();
+        super::TextIndex::new(&fields, self.size, self.directory_bytes, generation)
     }
 
     fn column(&self, field: i32, lookup: &Lookup) -> Option<&Arc<FieldReader>> {

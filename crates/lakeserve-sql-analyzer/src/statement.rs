@@ -439,6 +439,21 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
+        Statement::MaterializeIndex {
+            table_name,
+            name,
+            r#where,
+            limit,
+            ..
+        } => {
+            let node = spec::CommandNode::MaterializeIndex {
+                table: from_ast_object_name(table_name)?,
+                index: name.value.into(),
+                predicate: r#where.map(|clause| clause.condition.text()),
+                max_files: limit.map(|(_, count)| count.value),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::DropIndex {
             drop: _,
             index: _,
@@ -465,9 +480,15 @@ pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
-        Statement::ShowIndexes { table_name, .. } => {
+        Statement::ShowIndexes {
+            table_name,
+            extended,
+            ..
+        } => {
             let node = spec::CommandNode::ShowIndexes {
                 table: from_ast_object_name(table_name)?,
+                extended: extended.is_some(),
+                verify: extended.is_some_and(|(_, verify)| verify.is_some()),
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }

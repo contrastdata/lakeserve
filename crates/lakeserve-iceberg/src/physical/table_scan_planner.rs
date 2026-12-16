@@ -34,14 +34,18 @@ impl ExtensionPlanner for IcebergPhysicalPlanner {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         if let Some(node) = node.as_any().downcast_ref::<IcebergProcedureNode>() {
             let procedure = if let Some(input_plan) = node.input_plan() {
-                let [input] = physical_inputs else {
-                    return datafusion_common::internal_err!(
-                        "an Iceberg procedure with an input requires exactly one physical input"
-                    );
+                let input = match physical_inputs {
+                    [] => None,
+                    [input] => Some(Arc::clone(input)),
+                    _ => {
+                        return datafusion_common::internal_err!(
+                            "Iceberg procedure has extra inputs"
+                        );
+                    }
                 };
-                IcebergProcedureExec::try_new_with_input(
+                IcebergProcedureExec::try_new_with_plan(
                     node.call().clone(),
-                    Arc::clone(input),
+                    input,
                     input_plan.clone(),
                 )?
             } else {

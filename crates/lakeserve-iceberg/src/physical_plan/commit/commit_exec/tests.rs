@@ -216,6 +216,7 @@ fn partitioned_data_file_with_literal(
         referenced_data_file: None,
         content_offset: None,
         content_size_in_bytes: None,
+        text_index: None,
     }
 }
 
@@ -1081,6 +1082,7 @@ async fn metadata_conflict_refreshes_listing_and_commits_the_next_version() {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            text_index: None,
         };
         let action_schema = iceberg_action_schema().expect("action schema");
         let action_batch = datafusion::arrow::compute::concat_batches(

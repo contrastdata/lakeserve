@@ -232,6 +232,7 @@ mod tests {
                     limit: None,
                     top_n: None,
                     statistics: vec![],
+                    text_indexes: false,
                     identities: vec![],
                     answers: None,
                 })

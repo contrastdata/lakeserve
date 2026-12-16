@@ -20,13 +20,14 @@ use crate::ast::keywords::{
     Default, Defined, Delete, Delimited, Desc, Describe, Directory, Distributed, Drop, Escaped,
     Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First, For, Format,
     Formatted, From, Function, Functions, Generated, Global, Identity, If, In, Increment, Index,
-    Indexes, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like, Lines, Load,
-    Local, Location, Map, Matched, Merge, Name, Namespace, Namespaces, Noscan, Not, Null, On,
-    Options, Or, Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge,
-    Recover, Refresh, Rename, Replace, Reset, Restrict, Row, Schema, Schemas, Serde,
-    Serdeproperties, Set, Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables,
-    Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache,
-    Unset, Update, Use, User, Using, Values, Verbose, View, Views, When, With, Zone,
+    Indexes, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like, Limit,
+    Lines, Load, Local, Location, Map, Matched, Materialize, Merge, Name, Namespace, Namespaces,
+    Noscan, Not, Null, On, Options, Or, Outputformat, Overwrite, Partition, Partitioned,
+    Partitions, Properties, Purge, Recover, Refresh, Rename, Replace, Reset, Restrict, Row, Schema,
+    Schemas, Serde, Serdeproperties, Set, Show, Sorted, Source, Start, Statistics, Stored, System,
+    Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate,
+    Type, Uncache, Unset, Update, Use, User, Using, Values, Verbose, Verify, View, Views, When,
+    With, Zone,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -148,6 +149,17 @@ pub enum Statement {
         table: Table,
         name: ObjectName,
     },
+    MaterializeIndex {
+        alter: Alter,
+        table: Table,
+        table_name: ObjectName,
+        materialize: Materialize,
+        index: Index,
+        name: Ident,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))]
+        r#where: Option<WhereClause>,
+        limit: Option<(Limit, IntegerLiteral)>,
+    },
     AlterTable {
         alter: Alter,
         table: Table,
@@ -189,6 +201,7 @@ pub enum Statement {
     ShowIndexes {
         show: Show,
         indexes: Indexes,
+        extended: Option<(Extended, Option<Verify>)>,
         from: Either<From, On>,
         table_name: ObjectName,
     },

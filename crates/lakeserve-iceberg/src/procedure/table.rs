@@ -111,6 +111,29 @@ pub(super) async fn load_current_metadata(
         .map(|(_, metadata)| metadata)
 }
 
+/// Resolve the current catalog pointer again at execution. An immutable metadata
+/// file at that location can be served by the same cache as a scan.
+pub(super) async fn current_metadata_location(
+    ctx: &TaskContext,
+    table_properties: &[(String, String)],
+    lakehouse_table: Option<&LakehouseExecutionContext>,
+) -> Result<Option<String>> {
+    let catalog_table = lakehouse_table.map(|context| context.catalog_table());
+    let catalog_info = match catalog_table {
+        Some(table) => IcebergCatalogCommitCoordinator::load_table_info(ctx, table).await?,
+        None => CatalogTableInfo::default(),
+    };
+    let recorded_metadata_location = catalog_info
+        .metadata_location
+        .or_else(|| metadata_location_from_properties(table_properties));
+    resolve_iceberg_metadata_location(
+        lakehouse_table,
+        recorded_metadata_location,
+        catalog_info.is_catalog_managed_iceberg_table
+            || catalog_managed_iceberg_from_properties(table_properties),
+    )
+}
+
 /// The table's current metadata and the object path of the file it was read from.
 pub(super) async fn load_current_metadata_file(
     ctx: &TaskContext,
@@ -123,22 +146,10 @@ pub(super) async fn load_current_metadata_file(
         .object_store_registry
         .get_store(table_url)
         .map_err(external_error)?;
-    let catalog_table = lakehouse_table.map(|context| context.catalog_table());
     let mut attempt = 1;
     loop {
-        let catalog_info = match catalog_table {
-            Some(table) => IcebergCatalogCommitCoordinator::load_table_info(ctx, table).await?,
-            None => CatalogTableInfo::default(),
-        };
-        let recorded_metadata_location = catalog_info
-            .metadata_location
-            .or_else(|| metadata_location_from_properties(table_properties));
-        let metadata_location = resolve_iceberg_metadata_location(
-            lakehouse_table,
-            recorded_metadata_location,
-            catalog_info.is_catalog_managed_iceberg_table
-                || catalog_managed_iceberg_from_properties(table_properties),
-        )?;
+        let metadata_location =
+            current_metadata_location(ctx, table_properties, lakehouse_table).await?;
         let metadata_file = match &metadata_location {
             Some(location) => metadata_location_to_object_path_string(location)?,
             None => crate::table::find_latest_metadata_file(&object_store, table_url).await?,

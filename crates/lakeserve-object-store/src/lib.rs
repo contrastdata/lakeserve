@@ -22,8 +22,9 @@ pub use path::{
 pub use registry::{DynamicObjectStoreRegistry, ObjectStoreLayer, ObjectStoreLayers};
 pub use s3::AwsCredentials;
 
-/// A per-request override in `object_store::GetOptions::extensions` for
-/// stores that cache object ranges. Other stores ignore the hint.
+/// A per-request override in `GetOptions::extensions` for stores that cache
+/// object ranges. On a single PUT, `Bypass` also opts out of staging and
+/// writing the uploaded bytes through to the block cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheFill {
     /// Populate the block cache as usual.

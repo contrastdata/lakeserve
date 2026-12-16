@@ -47,6 +47,8 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `COMMENT ON CATALOG`, `COMMENT ON DATABASE` | Not implemented | |
 | `CREATE INDEX [IF NOT EXISTS] name ON table USING text (column)`, `DROP INDEX [IF EXISTS] name ON table` | Experimental | [Text indexes](iceberg.md#text-indexes) on Iceberg tables. Creation, construction and reads require `iceberg.text_indexes = true` (off by default). There is no default index type. New writes and rewrites build the index. |
 | `SHOW INDEXES FROM table`, `SHOW INDEXES ON table` | Experimental | Lists declared indexes by name with `index_name`, `index_type` and `column_name`. This reads table metadata without opening the individual [index files](iceberg.md#text-indexes). |
+| `SHOW INDEXES EXTENDED [VERIFY] FROM table` | Experimental | [Coverage by column](iceberg.md#checking-coverage) from the current data manifests. `VERIFY` also reads index directories and requires opt-in. |
+| `ALTER TABLE table MATERIALIZE INDEX name [WHERE expression] [LIMIT files]` | Experimental | [Build missing text indexes](iceberg.md#materializing-an-index) in a bounded batch. Requires opt-in. |
 
 ## Data manipulation statements
 
@@ -114,7 +116,7 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `USE database`, `USE DATABASE` | Stable | |
 | `USE CATALOG`, `SET CATALOG` | Experimental | |
 | `CACHE TABLE`, `UNCACHE TABLE`, `CLEAR CACHE` | Not implemented | |
-| `CALL [catalog.]system.procedure(...)` | Stable | Iceberg procedures `ancestors_of`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `fast_forward`, `compute_table_stats`, `rewrite_data_files` and `expire_snapshots`, with positional or named arguments. Other Iceberg procedures are rejected. See [Procedures](iceberg.md#procedures). |
+| `CALL [catalog.]system.procedure(...)` | Stable | Iceberg procedures `ancestors_of`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `fast_forward`, `compute_table_stats`, `rewrite_data_files`, `expire_snapshots`, `remove_orphan_files` and the experimental `materialize_index`, with positional or named arguments. Other Iceberg procedures are rejected. See [Procedures](iceberg.md#procedures). |
 
 ### EXPLAIN modes
 

@@ -230,7 +230,8 @@ sends its write setting to workers with the plan.
 Enabling the setting alone indexes no columns. Use `CREATE INDEX ... USING text`
 on each Iceberg column you search often. You must specify the index type.
 Currently only `text` is supported, with a fixed tokenizer. The definition
-applies to new files. Existing files gain coverage when rewritten.
+applies to new files. You can [index older files](#materializing-an-index)
+in batches or let normal compaction cover them over time.
 
 With the setting off, `CREATE INDEX` explains how to opt in. Scans skip
 index files and writes use the ordinary Parquet defaults. Existing
@@ -277,6 +278,32 @@ inspect the data or index files. Ask about the table itself. A temporary
 view over an indexed table has no declarations of its own.
 `SHOW TBLPROPERTIES` still includes the underlying properties.
 
+#### Checking coverage
+
+```sql
+SHOW INDEXES EXTENDED FROM tickets;
+SHOW INDEXES EXTENDED VERIFY FROM tickets;
+```
+
+`EXTENDED` reads the current snapshot's data manifests. It opens no
+Parquet, delete or index files. Each declaration gets these extra columns.
+
+| Columns | Meaning |
+|---|---|
+| `snapshot_id`, `enabled` | Snapshot inspected (null before the first write) and whether this session can use text indexes. |
+| `total_files`, `indexed_files`, `missing_files`, `unknown_files` | Live data files, files with recorded coverage of this field and analyzer, files without coverage and older marked files whose coverage is uncertain. The last three counts sum to the first. |
+| `total_rows`, `indexed_rows` | Physical rows in all files and covered files, including rows hidden by deletes. |
+| `data_bytes`, `indexed_data_bytes`, `coverage_pct` | Physical bytes of all files and covered files, and the covered share as a percentage. The share is null for zero bytes. |
+| `index_bytes` | Bytes of companions covering this field. A companion shared by two columns counts toward both. |
+| `unreadable_files` | Null without `VERIFY`. With verification, the number of missing files whose expected companion could not be opened, included in `missing_files`. |
+
+Use `VERIFY` to check storage after a suspected failure. This requires
+`iceberg.text_indexes = true` and can issue a range request or more per
+companion. It checks the directory, checksum, data file identity and
+analyzer without using previously cached successes. It reports the
+coverage it found and leaves the table unchanged. A later read still
+checks the postings it needs. A timeout can look like a missing object.
+
 To check whether a search used the index, run the query with
 `EXPLAIN ANALYZE`. Compare a count with a query that returns a column
 from the matching rows.
@@ -317,21 +344,74 @@ is the corresponding Parquet row number, including rows with nulls.
 Compaction rebuilds from the output rows, so sorting and deletes get
 the new positions automatically.
 
-To cover old files, wait for normal rewrites or explicitly rewrite the
-table. The following [procedure](#rewrite_data_files) rewrites every
-eligible file, which can be expensive on a large table.
-
-```sql
-CALL system.rewrite_data_files(
-    table => 'tickets', options => map('rewrite-all', 'true'));
-```
-
 A column rename follows its Iceberg field ID. Dropping the column clears
 its definition. `DROP INDEX IF EXISTS routing ON tickets` stops building
 and probing that column and preserves the other definitions. Existing
 companions stay with the files that own them, including files retained
 by old snapshots. Keep the same access controls and retention as the
 data files. An index can expose words and values from those files.
+
+#### Materializing an index
+
+Use `MATERIALIZE INDEX` to cover existing Parquet files without rewriting
+them. This requires the experimental setting and an existing declaration.
+No job starts automatically. Preview a batch, run it and check the result.
+
+```sql
+CALL system.materialize_index(
+    table => 'tickets', index_name => 'words',
+    where => 'id >= 1000', max_files => 8, dry_run => true);
+
+ALTER TABLE tickets MATERIALIZE INDEX words WHERE id >= 1000 LIMIT 8;
+SHOW INDEXES EXTENDED FROM tickets;
+```
+
+The `WHERE` clause and `LIMIT` are optional. The filter selects whole
+files using partitions and bounds. A file can qualify when it has no
+matching rows. Each selected file is indexed in full, in physical order,
+for the declared columns together. Older valid companions can be reused
+after a directory read. A file with recorded coverage is skipped by
+default, even if its companion has since disappeared.
+
+```sql
+CALL system.materialize_index(
+    table => 'tickets', index_name => 'words',
+    max_files => 4, max_bytes => 536870912, verify => true);
+```
+
+- `max_files` defaults to 32, from 1 to 1,024. `LIMIT` sets this value.
+  `max_bytes` is a positive budget on the sum of selected Parquet file
+  sizes, default 1 GiB. The builder projects indexed columns. These
+  limits do not bound metadata reads or the optional checks of existing
+  companions in the filter's scope. Narrow `where` to a date or partition
+  when repairing a large table.
+- `dry_run` and `verify` default to false. A dry run reports the selection
+  without building or committing. With `verify`, the procedure rechecks
+  recorded coverage and selects files with unreadable companions for
+  repair. Check transient storage errors before repairing many files.
+- The result reports `selected_files`, `selected_bytes`, `built_files`,
+  `reused_files`, `written_index_bytes`, `deferred_files`, `skipped_files`
+  and the new `snapshot_id` (null for a preview or no work). Repeat while
+  files are deferred. Skipped files exceed the individual budget or
+  cannot be indexed, for example because of file format, encryption,
+  location or row count.
+- The coordinator publishes one Iceberg v2 or v3 `replace` snapshot.
+  It changes only affected data manifests, preserving data files, row
+  IDs, sequence numbers and deletes. A new companion has a unique name
+  under `metadata/`. Readers of older snapshots keep their old references.
+  If a build fails, for example on missing field IDs or a memory limit,
+  the batch fails without publishing partial coverage. Retry a smaller
+  batch, or use [a rewrite](#rewrite_data_files) to update the file layout.
+- Successful uploads are recorded in an optional, versioned Avro
+  manifest header, `lakeserve.text-index.v1`. Other Iceberg readers can
+  ignore it. If another writer replaces a manifest without preserving
+  the header, readers can still discover original filename-marked
+  companions. Run the coverage check again after external maintenance.
+  Lakeserve keeps companions reachable from retained snapshots during
+  expiry and orphan cleanup, even with indexing disabled. Older versions
+  and other engines may treat materialized companions as orphans. Run
+  cleanup with a version that understands them. If an index goes missing,
+  queries can still scan Parquet and `verify => true` can repair it.
 
 #### Queries
 
@@ -628,6 +708,7 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `fast_forward` | `table`, `branch`, `to` | Moves `branch` to the head of `to`, which must descend from it. Returns `branch_updated`, `previous_ref`, `updated_ref`. | Stable |
 | `ancestors_of` | `table`, `snapshot_id` (optional) | Lists the snapshot (default current) and its ancestors. Returns `snapshot_id`, `timestamp` (milliseconds). | Stable |
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
+| `materialize_index` | `table`, `index_name`, `where`, `max_files`, `max_bytes`, `dry_run`, `verify` (first two required) | [Builds missing text indexes](#materializing-an-index) for a bounded batch of Parquet files. | Experimental |
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
 | `expire_snapshots` | `table`, `older_than`, `retain_last`, `max_concurrent_deletes`, `stream_results`, `snapshot_ids`, `clean_expired_metadata` (all but `table` optional) | Removes snapshots by Iceberg's retention rules, then deletes the files that only they reached. See [Snapshot expiry](#snapshot-expiry). Returns `deleted_data_files_count`, `deleted_position_delete_files_count`, `deleted_equality_delete_files_count`, `deleted_manifest_files_count`, `deleted_manifest_lists_count`, `deleted_statistics_files_count`. | Experimental |
 | `remove_orphan_files` | `table`, `older_than`, `location`, `dry_run`, `equal_schemes`, `equal_authorities`, `prefix_mismatch_mode` (all but `table` optional) | Lists or deletes old files that no snapshot names. See [orphan file safety](#remove_orphan_files). | Experimental |

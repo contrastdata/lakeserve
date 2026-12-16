@@ -1667,11 +1667,16 @@ impl ObjectStore for BlockCacheObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
-        let staged = self.cache.staging.as_ref().map(|staging| {
-            let mut staged = StagedUpload::start(staging);
-            staged.append(&payload);
-            staged
-        });
+        let staged = self
+            .cache
+            .staging
+            .as_ref()
+            .filter(|_| !matches!(opts.extensions.get::<CacheFill>(), Some(CacheFill::Bypass)))
+            .map(|staging| {
+                let mut staged = StagedUpload::start(staging);
+                staged.append(&payload);
+                staged
+            });
         let put = self.inner.put_opts(location, payload, opts).await;
         self.written(location);
         if let (Ok(put), Some(staged)) = (&put, staged) {

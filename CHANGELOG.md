@@ -206,6 +206,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Set `iceberg.text_indexes = true` and use `CREATE INDEX name ON table USING text (column)`
   to index new and rewritten files. `has_token`, `has_token_prefix` and `has_phrase`
   also work on unindexed data.
+  `SHOW INDEXES EXTENDED FROM table` reports [coverage](docs/iceberg.md#checking-coverage)
+  from manifests. Add `VERIFY` after `EXTENDED` to check the index directories.
+  [`ALTER TABLE table MATERIALIZE INDEX name`](docs/iceberg.md#materializing-an-index)
+  covers existing files in batches without rewriting Parquet. Use
+  `system.materialize_index` for previews, byte limits and repair.
 - Iceberg tables can set their own [insert batching](docs/ingest.md#batching-by-table)
   window, byte and statement triggers and share of a coordinator's buffer. Writing
   and publishing stay in one job by default. Set `insert.adaptive = true` to let

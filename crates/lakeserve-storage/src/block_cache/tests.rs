@@ -3683,6 +3683,29 @@ fn a_put_is_read_back_without_requests() {
 }
 
 #[test]
+fn a_bypassed_put_invalidates_old_blocks_without_staging_or_a_head() {
+    run(async {
+        let (store, _) = store(0).await;
+        let path = Path::from("put");
+        let data = other_bytes(BLOCK_SIZE as usize);
+        store.put(&path, data.clone().into()).await.unwrap();
+        assert!(written_through(&store, &path, data.len() as u64).await);
+        let before = store.requests();
+        let mut options = object_store::PutOptions::default();
+        options.extensions.insert(CacheFill::Bypass);
+        store
+            .put_opts(&path, Bytes::from_static(b"replacement").into(), options)
+            .await
+            .unwrap();
+        assert!(!written_through(&store, &path, 11).await);
+        assert_eq!(staged(&store), 0);
+        assert_eq!(store.requests(), before);
+        let read = store.get_range(&path, 0..11).await.unwrap();
+        assert_eq!(&read[..], b"replacement");
+    })
+}
+
+#[test]
 fn an_aborted_upload_is_not_kept() {
     run(async {
         let (store, _) = store(0).await;

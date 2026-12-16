@@ -28,6 +28,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::IcebergScan;
 use crate::datasource::predicate::{Operation, Predicate};
+use crate::equality_index::receipt::Attachment;
 use crate::equality_index::{
     Analyzer, IndexCache, IndexConfig, IndexedField, inverted, matches_index,
 };
@@ -531,7 +532,10 @@ impl EqualityLookup {
                     && clause
                         .terms
                         .iter()
-                        .all(|term| matches_index(&file.object_meta.location, term.field_id))
+                        .all(|term| match file.extensions.get::<Attachment>() {
+                            Some(index) => index.receipt.has_id(term.field_id),
+                            None => matches_index(&file.object_meta.location, term.field_id),
+                        })
             })
     }
 
@@ -638,12 +642,14 @@ impl EqualityLookup {
         file: &PartitionedFile,
         rows: usize,
     ) -> Option<inverted::Reader<'_>> {
-        inverted::Reader::open(
+        inverted::Reader::open_index(
             store,
             &self.url,
             &file.object_meta,
             rows as u64,
             &self.cache,
+            file.extensions.get::<Attachment>(),
+            false,
         )
         .await
     }

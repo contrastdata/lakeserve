@@ -22,6 +22,7 @@ use crate::spec::{FormatVersion, Manifest, ManifestList};
 use crate::utils::external_error;
 
 pub(crate) mod deletion_vector;
+pub(crate) mod parquet_reader;
 
 #[derive(Clone)]
 pub struct StoreContext {

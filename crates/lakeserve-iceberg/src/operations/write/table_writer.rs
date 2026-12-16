@@ -801,11 +801,22 @@ impl IcebergTableWriter {
             let (data, published) = tokio::join!(file.complete(), index.publish(&self.store, &df));
             data?;
             match published {
-                Some(bytes) => {
+                Some(index) => {
                     self.stats.equality_indexes_written += 1;
-                    self.stats.equality_index_bytes += bytes;
+                    self.stats.equality_index_bytes += index.bytes as usize;
+                    df.text_index = Some(Box::new(index));
                 }
-                None => self.stats.equality_indexes_skipped += 1,
+                None => {
+                    self.stats.equality_indexes_skipped += 1;
+                    if let Some(writer) = &self.equality_index {
+                        df.text_index = Some(Box::new(crate::equality_index::TextIndex::new(
+                            &writer.config().fields,
+                            0,
+                            0,
+                            None,
+                        )));
+                    }
+                }
             }
         } else {
             file.complete().await?;

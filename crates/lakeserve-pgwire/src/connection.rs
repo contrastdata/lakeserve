@@ -20,6 +20,7 @@ use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::provider::DropTemporaryViewOptions;
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::command::{materialize_index_schema, show_indexes_schema};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::activity::SessionLease;
 use lakeserve_session::error::SessionError;
@@ -1190,6 +1191,8 @@ enum Shape {
     /// A command that lists something and changes nothing, such as `SHOW TABLES`, whose rows
     /// are told only by running it.
     Listing,
+    /// Index listings have a fixed schema even when checking remote objects.
+    Indexes { extended: bool },
     /// `EXPLAIN`, whose one column of text is told without running it; `writes` if it is
     /// `EXPLAIN ANALYZE` of a write, which runs the write it explains.
     Explain { writes: bool },
@@ -1205,6 +1208,7 @@ enum WriteKind {
     Update,
     Delete,
     Merge,
+    MaterializeIndex,
     Other,
 }
 
@@ -1237,7 +1241,6 @@ impl Shape {
             | C::ListDatabases { .. }
             | C::ListCatalogs { .. }
             | C::ShowTableProperties { .. }
-            | C::ShowIndexes { .. }
             | C::ShowTables { .. }
             | C::ShowTableExtended { .. }
             | C::ShowFunctions { .. }
@@ -1268,6 +1271,15 @@ impl Shape {
             | C::DropTemporaryView { .. }
             | C::RegisterFunction { .. }
             | C::RegisterTableFunction { .. } => Shape::Command,
+            C::ShowIndexes { extended, .. } => Shape::Indexes { extended },
+            C::MaterializeIndex { .. } => Shape::Write(WriteKind::MaterializeIndex),
+            C::CallProcedure { procedure, .. }
+                if matches!(procedure.parts(), [.., namespace, name]
+                    if namespace.as_ref().eq_ignore_ascii_case("system") &&
+                    name.as_ref().eq_ignore_ascii_case("materialize_index")) =>
+            {
+                Shape::Write(WriteKind::MaterializeIndex)
+            }
             C::InsertInto { .. } => Shape::Write(WriteKind::Insert),
             C::Update { .. } => Shape::Write(WriteKind::Update),
             C::Delete { .. } => Shape::Write(WriteKind::Delete),
@@ -1298,7 +1310,14 @@ impl Shape {
     }
 
     fn returns_rows(self) -> bool {
-        matches!(self, Shape::Query | Shape::Listing | Shape::Explain { .. })
+        matches!(
+            self,
+            Shape::Query
+                | Shape::Listing
+                | Shape::Explain { .. }
+                | Shape::Indexes { .. }
+                | Shape::Write(WriteKind::MaterializeIndex)
+        )
     }
 
     fn is_write(self) -> bool {
@@ -3001,6 +3020,10 @@ impl Connection {
                             .map_err(|status| from_status(&status))?;
                         Rows::spark(stream).schema(guard).await
                     }
+                    Shape::Indexes { extended } => Ok(Some(show_indexes_schema(extended))),
+                    Shape::Write(WriteKind::MaterializeIndex) => {
+                        Ok(Some(materialize_index_schema()))
+                    }
                     Shape::Write(_) | Shape::Command => Ok(None),
                 }
             }
@@ -3866,6 +3889,17 @@ mod tests {
         assert!(!shape("EXPLAIN ANALYZE SELECT 1").is_write());
         assert!(!shape("EXPLAIN INSERT INTO t VALUES (1)").is_write());
         assert_eq!(shape("SHOW TABLES"), Shape::Listing);
+        assert_eq!(
+            shape("SHOW INDEXES EXTENDED VERIFY FROM t"),
+            Shape::Indexes { extended: true }
+        );
+        for sql in [
+            "ALTER TABLE t MATERIALIZE INDEX words",
+            "CALL spark_catalog.system.materialize_index('t', 'words')",
+        ] {
+            assert!(shape(sql).is_write());
+            assert!(shape(sql).returns_rows());
+        }
         assert_eq!(
             shape("CREATE TABLE t (a INT)"),
             Shape::Write(WriteKind::Other)

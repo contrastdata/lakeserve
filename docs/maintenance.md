@@ -16,6 +16,11 @@ ordinary Iceberg tables that other engines read and write as before, and a compa
 written as an insert writes one: with the table's write properties, sort order, column bounds and
 Bloom filters.
 
+With [text indexes](iceberg.md#text-indexes) enabled, compaction builds
+companions for its output files. The service never starts a historical
+backfill. Use [`MATERIALIZE INDEX`](iceberg.md#materializing-an-index)
+to cover existing files in batches.
+
 ## Which tables
 
 A table is maintained when its table property `lakeserve.maintenance.enabled` is `true` and it

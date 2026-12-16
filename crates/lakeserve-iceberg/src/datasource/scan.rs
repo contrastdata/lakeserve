@@ -842,6 +842,14 @@ impl IcebergScan {
             // Iceberg's bounds hold for every row of the file, though the statistics above are
             // inexact: a join's keys may rule the file out by them.
             partitioned_file.extensions.insert(FileBounds(statistics));
+            if self.index_config.is_some()
+                && let Some(index) = data_file.text_index.as_deref()
+                && index.needs_attachment()
+            {
+                partitioned_file
+                    .extensions
+                    .insert(index.clone().attach(store_ctx));
+            }
             partitioned_file.extensions.insert(defaults.of(
                 data_file,
                 &self.partition_specs,

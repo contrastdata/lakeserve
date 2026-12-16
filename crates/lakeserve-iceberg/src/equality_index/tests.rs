@@ -767,7 +767,7 @@ async fn inverted_reader_is_reused_and_bound_to_the_current_store() {
     let key = Key::new(
         &first,
         &ObjectStoreUrl::local_filesystem(),
-        &meta.location,
+        &path,
         layout.identity,
         Block::Directory,
     );

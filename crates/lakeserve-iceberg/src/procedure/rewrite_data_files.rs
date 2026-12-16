@@ -166,6 +166,27 @@ impl UserDefinedLogicalNodeCore for RewriteDataFilesNode {
     }
 }
 
+pub(super) fn selection_filters(predicates: &[LakeProcedurePredicate]) -> Result<Vec<Expr>> {
+    // The filter arrives analyzed, its literals under casts to the types of their columns,
+    // which the selection of files reads once they are folded.
+    let mut filters = vec![];
+    for predicate in predicates
+        .iter()
+        .filter(|predicate| predicate.name.eq_ignore_ascii_case("where"))
+    {
+        let schema = DFSchema::try_from(predicate.schema.as_ref().clone())?;
+        let context = SimplifyContextBuilder::default()
+            .with_schema(Arc::new(schema))
+            .build();
+        filters.push(
+            ExprSimplifier::new(context)
+                .with_max_cycles(10)
+                .simplify(predicate.expr.clone())?,
+        );
+    }
+    Ok(unnormalize_cols(filters))
+}
+
 /// The input that rewrites the files the call selects, and what the procedure reports of it.
 pub(super) async fn plan_rewrite_data_files(
     session: &dyn Session,
@@ -212,24 +233,7 @@ pub(super) async fn plan_rewrite_data_files(
     let scan = table
         .new_scan(&read_options)?
         .with_string_views(string_views);
-    // The filter arrives analyzed, its literals under casts to the types of their columns,
-    // which the selection of files reads once they are folded.
-    let mut filters = vec![];
-    for predicate in predicates
-        .iter()
-        .filter(|predicate| predicate.name.eq_ignore_ascii_case("where"))
-    {
-        let schema = DFSchema::try_from(predicate.schema.as_ref().clone())?;
-        let context = SimplifyContextBuilder::default()
-            .with_schema(Arc::new(schema))
-            .build();
-        filters.push(
-            ExprSimplifier::new(context)
-                .with_max_cycles(10)
-                .simplify(predicate.expr.clone())?,
-        );
-    }
-    let filters = unnormalize_cols(filters);
+    let filters = selection_filters(predicates)?;
     let tasks = scan.rewrite_candidates(session, &filters).await?;
     let Some(snapshot) = metadata.current_snapshot() else {
         return nothing();

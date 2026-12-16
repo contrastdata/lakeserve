@@ -366,12 +366,7 @@ impl FileBuilder {
         }
     }
 
-    pub(crate) async fn publish(
-        self: Arc<Self>,
-        store: &Arc<dyn ObjectStore>,
-        file: &DataFile,
-    ) -> Option<usize> {
-        let path = url_to_object_path(&parse_absolute_url(file.file_path())?).ok()?;
+    async fn finish(&self, layout: Layout) -> Option<(Vec<u8>, MemoryReservation)> {
         if !self.owner.enabled() {
             return None;
         }
@@ -380,52 +375,150 @@ impl FileBuilder {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()?;
-        if runs.total_rows() as u64 != file.record_count() {
+        if runs.total_rows() != layout.rows {
             return None;
         }
         let field = match runs.columns.as_slice() {
             [(id, _)] => *id,
             _ => 0,
         };
-        let layout = Layout::new(&path, file.file_size_in_bytes(), file.record_count())?;
         if field != layout.field {
             return None;
         }
-        let index = sidecar_path(&path)?;
-        let (bytes, memory) = tokio::task::spawn_blocking(move || runs.encode(layout))
+        tokio::task::spawn_blocking(move || runs.encode(layout))
             .await
-            .ok()??;
-        let length = bytes.len();
-        // The same uncommitted-file guard owns the data file and its companion.
-        // A slow or unsupported optional PUT must not stall ingestion indefinitely.
-        // Hold the reservation inside the upload task. It may still own the
-        // payload after cancellation, until the store finishes the request.
+            .ok()?
+    }
+
+    pub(crate) async fn publish(
+        self: Arc<Self>,
+        store: &Arc<dyn ObjectStore>,
+        file: &DataFile,
+    ) -> Option<super::TextIndex> {
+        let path = url_to_object_path(&parse_absolute_url(file.file_path())?).ok()?;
+        let layout = Layout::new(&path, file.file_size_in_bytes(), file.record_count())?;
+        let index = sidecar_path(&path)?;
+        let (bytes, memory) = self.finish(layout).await?;
+        let receipt = super::TextIndex::for_payload(&self.owner.config.fields, &bytes, None)?;
+        if IndexWriter::upload(store, &index, bytes, memory, true)
+            .await
+            .is_err()
+        {
+            // Avoid multiplying a store failure by the number of partitions.
+            self.owner.disabled.store(true, Ordering::Relaxed);
+            self.owner.discard();
+            return None;
+        }
+        Some(receipt)
+    }
+}
+
+impl IndexWriter {
+    /// Hold the reservation in the upload task even if the caller is cancelled.
+    /// Index reads use their own range cache. Staging the same bytes on disk would
+    /// pay for a HEAD on every PUT and populate blocks no lookup will ever use.
+    pub(crate) async fn upload(
+        store: &Arc<dyn ObjectStore>,
+        path: &object_store::path::Path,
+        bytes: Vec<u8>,
+        memory: MemoryReservation,
+        optional: bool,
+    ) -> object_store::Result<()> {
         let target = Arc::clone(store);
-        let key = index.clone();
-        let put = UncommittedFiles::upload(store, &index, true, async move {
+        let key = path.clone();
+        UncommittedFiles::upload(store, path, true, async move {
             let _memory = memory;
-            let write = target.put_opts(
-                &key,
-                bytes.into(),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            );
-            // Bound the PUT itself, including when its caller is cancelled.
+            let mut options = PutOptions::from(PutMode::Create);
+            options
+                .extensions
+                .insert(lakeserve_object_store::CacheFill::Bypass);
+            let write = target.put_opts(&key, bytes.into(), options);
+            if !optional {
+                return write.await;
+            }
+            // A stalled optional upload must not block ingestion indefinitely.
             tokio::time::timeout(Duration::from_secs(10), write)
                 .await
                 .map_err(|error| object_store::Error::Generic {
                     store: "Iceberg text index",
                     source: Box::new(error),
                 })?
-        });
-        if put.await.is_err() {
-            // Avoid multiplying a store failure by the number of partitions.
-            self.owner.disabled.store(true, Ordering::Relaxed);
-            self.owner.discard();
-            return None;
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Build from all physical rows, including rows hidden by deletes. Never use a logical
+    /// query scan here: its row order, filtering and delete application would change doc IDs.
+    pub(crate) async fn materialize(
+        self: &Arc<Self>,
+        store: &crate::io::StoreContext,
+        file: &DataFile,
+    ) -> datafusion_common::Result<(Vec<u8>, MemoryReservation)> {
+        use datafusion_common::{exec_datafusion_err, exec_err};
+        use futures::TryStreamExt;
+        use parquet::arrow::ProjectionMask;
+        use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+
+        use crate::io::parquet_reader::ObjectStoreParquetReader;
+
+        let path = store.resolve_to_absolute_path(file.file_path())?;
+        let marker = match self.config.fields.as_slice() {
+            [field] => field.field_id,
+            _ => 0,
+        };
+        let layout =
+            Layout::for_field(&path, file.file_size_in_bytes, file.record_count, marker)
+                .ok_or_else(|| exec_datafusion_err!("Invalid physical row count for {path}"))?;
+        let reader = ObjectStoreParquetReader::new(
+            Arc::clone(&store.base),
+            path.clone(),
+            file.file_size_in_bytes,
+        )
+        .for_projection()
+        .await?;
+        let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
+        if builder.metadata().file_metadata().num_rows() != file.record_count as i64 {
+            return exec_err!("Parquet row count differs from the Iceberg manifest for {path}");
         }
-        Some(length)
+        // Do not guess by name. A dropped column's name can be reused by another field.
+        let mut roots = vec![];
+        for field in &self.config.fields {
+            let ids = builder
+                .schema()
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| iceberg_field_id(f).ok().flatten() == Some(field.field_id))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            let [root] = ids.as_slice() else {
+                return exec_err!(
+                    "Cannot materialize field ID {} in {path}. Rewrite the file to give it the current Iceberg fields",
+                    field.field_id
+                );
+            };
+            roots.push(*root);
+        }
+        let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+        let mut batches = builder
+            .with_projection(mask)
+            .with_batch_size(8192)
+            .build()?;
+        let failed = || {
+            exec_datafusion_err!(
+                "Cannot build a complete text index for {path}. Check index size, token and memory limits"
+            )
+        };
+        let builder = self.file();
+        let mut group = builder.group().ok_or_else(failed)?;
+        while let Some(batch) = batches.try_next().await? {
+            if group.push(&batch) {
+                builder.append(group).await;
+                group = builder.group().ok_or_else(failed)?;
+            }
+        }
+        builder.append(group).await;
+        builder.finish(layout).await.ok_or_else(failed)
     }
 }
