@@ -7,7 +7,10 @@ python bench/writes/buffered.py /path/to/lakeserve --format arrow --clients 16 -
     --rows 100000 --wait-ms 500 --batch-statements 16 --no-reader --verify-iceberg
 Compare --adaptive and --no-adaptive on the same binary without table triggers. Omit both for
 older binaries. For an independent read of the final snapshot, install pyiceberg[pyarrow] and
-pass --verify-iceberg. No external services.
+pass --verify-iceberg. Compare automatic writer layout with --fanout and --no-fanout.
+python bench/writes/buffered.py /path/to/lakeserve --format arrow --partitions 64 --clients 1 \
+    --requests 1 --rows 65536 --body-bytes 240 --ipc-batch-rows 8192 --no-reader --verify-iceberg
+No external services.
 """
 import argparse
 from collections import Counter
@@ -190,6 +193,8 @@ def measure(server, warehouse, args):
              'lakeserve.ingest.batch-statements': args.batch_statements,
              'lakeserve.ingest.buffer-bytes': args.buffer_bytes,
              'write.parquet.bytes-per-encoder': args.bytes_per_encoder}
+    if args.fanout is not None:
+        props['write.spark.fanout.enabled'] = str(args.fanout).lower()
     if args.maintained:
         props['lakeserve.maintenance.enabled'] = 'true'
     settings = ','.join(f"'{k}'='{v}'" for k, v in props.items() if v is not None)
@@ -403,6 +408,8 @@ def main():
     paced.add_argument('--schedule', type=read_schedule, metavar='FILE',
                        help='replay a JSON array of request times in seconds from start, replacing --requests')
     ap.add_argument('--partitions', type=int, default=1)
+    ap.add_argument('--fanout', action=argparse.BooleanOptionalAction,
+                    help='force fanout or clustered writers (default automatic)')
     ap.add_argument('--maintained', action='store_true', help='apply file pressure without a compactor')
     ap.add_argument('--adaptive', action=argparse.BooleanOptionalAction,
                     help='set insert.adaptive on the server (default off). Explicit table triggers take precedence.')

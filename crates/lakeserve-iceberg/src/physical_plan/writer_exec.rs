@@ -52,6 +52,7 @@ use url::Url;
 
 use crate::equality_index::IndexConfig;
 use crate::io::StoreContext;
+use crate::operations::write::compression::leave_uncompressed;
 use crate::operations::write::config::WriterConfig;
 use crate::operations::write::memory::WriterMemory;
 use crate::operations::write::metrics::MetricsConfig;
@@ -195,22 +196,15 @@ impl IcebergWriterExec {
         };
         let output_partitions = input.output_partitioning().partition_count().max(1);
         let cache = Self::compute_properties(schema.clone(), output_partitions);
-        let mut properties = write_context
-            .base_table
-            .as_ref()
-            .map(|base| base.properties.clone())
-            .unwrap_or_else(|| options.table_properties.iter().cloned().collect());
-        if !options.text_indexes {
-            // Ignore definitions for this writer's layout, including its Bloom filters.
-            // The committed table properties still carry them for enabled servers.
-            properties.retain(|key, _| !crate::equality_index::index_property(key));
-        }
+        let mut properties = options.properties(&write_context);
         let equality_index = match IndexConfig::resolve(&properties, &write_context.writer_schema) {
             // Another Iceberg writer may have changed the schema without updating
             // our optional property. Explicit CREATE and SET validate it at DDL time.
             Err(error) if table_exists => {
                 log::warn!("Skipping stale Iceberg column index: {error}");
-                properties.retain(|key, _| !crate::equality_index::index_property(key));
+                properties
+                    .to_mut()
+                    .retain(|key, _| !crate::equality_index::index_property(key));
                 None
             }
             other => other?,
@@ -222,9 +216,13 @@ impl IcebergWriterExec {
             write_context.writer_partition_spec.as_ref(),
             &write_context.bloom_probe_fields,
         )?;
-        let parquet_properties =
+        let mut parquet_properties =
             options.parquet_properties(&properties, &default_bloom_filter_columns)?;
-        let adaptive_compression = adaptive_compression(&properties)?;
+        let mut adaptive_compression = adaptive_compression(&properties)?;
+        if adaptive_compression && let Some(columns) = &options.uncompressed_columns {
+            parquet_properties = leave_uncompressed(parquet_properties, columns);
+            adaptive_compression = false;
+        }
         let bytes_per_encoder = bytes_per_encoder(&properties)?;
         let target_file_size_bytes = options.target_file_size(&properties)?;
         let delete_target_file_size_bytes = options.delete_target_file_size(&properties)?;
