@@ -83,4 +83,10 @@ for label, arm in json.load(open('/data/input/meta.json'))['arms'].items():
 python3 "$board/run.py" $arms --plan "$plan" --bench /data/input/bench --tpcds-queries /data/input/tpc-ds \
   --warehouse /data/warehouse --out /data/out > /data/out/run.log 2>&1
 aws s3 cp --quiet --recursive /data/out "$out" --exclude 'scratch/*' --exclude 'logs/*'
+if [ "$plan" = nightly ] && [ -d /data/input/arms/baseline ]; then
+  # Follow up on a separate series of server starts. Never include these in the suite totals.
+  # shellcheck disable=SC2086
+  python3 "$board/diagnose.py" --completed "$out" $arms --warehouse /data/warehouse --out /data/out > /data/out/probes.log 2>&1
+  aws s3 cp --quiet --recursive /data/out "$out" --exclude 'scratch/*' --exclude 'logs/*'
+fi
 finish DONE

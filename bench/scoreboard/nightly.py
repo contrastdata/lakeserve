@@ -106,29 +106,54 @@ def prepare(a):
                          'Run the trusted nightly plan first to write them.')
     inputs = WORK / 'input'
     arms = inputs / 'arms'
-    latest = latest_release()
-    release_archive(latest, arms / 'release')
-    meta_arms = {}
-    if a.main:
-        (arms / 'main').mkdir(parents=True, exist_ok=True)
-        (arms / 'main' / ARCHIVE).write_bytes(pathlib.Path(a.main).read_bytes())
-        name = a.name or f'main {a.sha[:9]}'
+    if a.plan == 'nightly' and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch' and a.main:
+        # Direct comparison for this temporary branch. Use two fresh starts per
+        # binary per round. Both reference slots are the exact same unmodified parent.
+        # All nightly suites and the scoring rules are unchanged.
+        if a.untrusted or not a.main or a.anchors:
+            raise SystemExit('This comparison requires the two local build artifacts')
+        candidate = pathlib.Path(a.main)
+        baseline = candidate.with_name('baseline-' + ARCHIVE)
+        for label, source in [('candidate', candidate), ('baseline', baseline)]:
+            data = source.read_bytes()
+            checksum = source.with_name(source.name + '.sha256').read_text().strip()
+            if hashlib.sha256(data).hexdigest() != checksum:
+                raise SystemExit(f'bad {label} checksum')
+            (arms / label).mkdir(parents=True, exist_ok=True)
+            (arms / label / ARCHIVE).write_bytes(data)
+            print(label, checksum)
+        treatment = 'PR 84e84abc7 on 07e116c00'
+        control = 'main 07e116c00'
+        meta_arms = {
+            'candidate': dict(role='main', name=treatment, binary='candidate'),
+            'baseline': dict(role='prev', name=control, binary='baseline'),
+            'candidate_b': dict(role='main_b', name=treatment, binary='candidate'),
+            'baseline_b': dict(role='release', name=control, binary='baseline'),
+        }
     else:
-        release_archive(latest, arms / 'main')
-        name = f'{latest} standing in for main'
-    meta_arms['main'] = dict(role='main', name=name, binary='main')
-    meta_arms['main_b'] = dict(role='main_b', name=name, binary='main')
-    meta_arms['release'] = dict(role='release', name=latest, binary='release')
-    green = s3_json('state/last-green.json') if a.main else None
-    if green and green['sha'] != a.sha:
-        (arms / 'prev').mkdir(parents=True, exist_ok=True)
-        aws('s3', 'cp', '--only-show-errors', f's3://{BUCKET}/{green["key"]}', str(arms / 'prev' / ARCHIVE))
-        meta_arms['prev'] = dict(role='prev', name=f'main {green["sha"][:9]}, passed {green["date"]}',
-                                 binary='prev')
-    for tag in filter(None, a.anchors.split(',')):
-        if tag != latest:
-            release_archive(tag, arms / tag)
-            meta_arms[tag] = dict(role='anchor', name=tag, binary=tag)
+        latest = latest_release()
+        release_archive(latest, arms / 'release')
+        meta_arms = {}
+        if a.main:
+            (arms / 'main').mkdir(parents=True, exist_ok=True)
+            (arms / 'main' / ARCHIVE).write_bytes(pathlib.Path(a.main).read_bytes())
+            name = a.name or f'main {a.sha[:9]}'
+        else:
+            release_archive(latest, arms / 'main')
+            name = f'{latest} standing in for main'
+        meta_arms['main'] = dict(role='main', name=name, binary='main')
+        meta_arms['main_b'] = dict(role='main_b', name=name, binary='main')
+        meta_arms['release'] = dict(role='release', name=latest, binary='release')
+        green = s3_json('state/last-green.json') if a.main else None
+        if green and green['sha'] != a.sha:
+            (arms / 'prev').mkdir(parents=True, exist_ok=True)
+            aws('s3', 'cp', '--only-show-errors', f's3://{BUCKET}/{green["key"]}', str(arms / 'prev' / ARCHIVE))
+            meta_arms['prev'] = dict(role='prev', name=f'main {green["sha"][:9]}, passed {green["date"]}',
+                                     binary='prev')
+        for tag in filter(None, a.anchors.split(',')):
+            if tag != latest:
+                release_archive(tag, arms / tag)
+                meta_arms[tag] = dict(role='anchor', name=tag, binary=tag)
     if any(step['suite'] == 'tpcds' for step in CONFIG['plans'][a.plan]):
         tpcds_queries(forks['datafusion'], inputs)
     with tarfile.open(inputs / 'bundle.tar.gz', 'w:gz') as bundle:
@@ -240,6 +265,17 @@ def wait(a):
                 retried = True
                 launch(a, retry=True)
                 continue
+            # Diagnostic branch only. The full suite uploads before the extra
+            # controls. Keep completed measurements even if Spot reclaims
+            # the host during those controls. This still fails the job.
+            if not a.untrusted and (WORK / 'input/arms/baseline').is_dir() and exists(f'{output}/runs.jsonl'):
+                saved = WORK / 'output'
+                saved.mkdir(exist_ok=True)
+                shutil.copyfile(WORK / 'input/meta.json', saved / 'meta.json')
+                for name in ('runs.jsonl', 'versions.json', 'probes.jsonl', 'ranked.jsonl'):
+                    if exists(f'{output}/{name}'):
+                        aws('s3', 'cp', '--only-show-errors', f's3://{BUCKET}/{output}/{name}', str(saved / name))
+                print('retained timing records from the interrupted comparison', flush=True)
             raise SystemExit('the host stopped without a result')
         time.sleep(60)
     raise SystemExit('the host did not finish in time')
