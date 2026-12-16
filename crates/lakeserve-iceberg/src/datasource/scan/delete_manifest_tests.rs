@@ -313,6 +313,12 @@ async fn commit(
         Operation::Delete
     };
     let parent = (sequence > 1).then_some(sequence - 1);
+    let snapshot_schema = manifests
+        .iter()
+        .find(|m| m.sequence_number == sequence)
+        .and_then(|m| m.schema.as_ref())
+        .unwrap_or(&scan.schema)
+        .schema_id();
     let mut next_row_id = 0;
     let mut added_rows = 0;
     for (index, manifest) in manifests.into_iter().enumerate() {
@@ -391,7 +397,7 @@ async fn commit(
     let mut snapshot = SnapshotBuilder::new()
         .with_snapshot_id(sequence)
         .with_sequence_number(sequence)
-        .with_schema_id(scan.schema.schema_id())
+        .with_schema_id(snapshot_schema)
         .with_manifest_list(location("list.avro"))
         .with_summary(Summary::new(operation));
     if let Some(parent) = parent {
@@ -494,6 +500,8 @@ fn dropped_date_columns_use_the_last_known_type_unless_the_scan_reads_them() {
         [(1, &PrimitiveType::TimestampNs)]
     );
     assert!(DatePromotions::for_scan(FormatVersion::V3, &date, &history).is_empty());
+    assert!(promotions.dates_in(&history[1]).next().is_none());
+    assert!(DatePromotions::for_scan(FormatVersion::V2, &history[1], &history).is_empty());
 }
 
 #[test]
@@ -501,7 +509,8 @@ fn an_out_of_range_date_loses_its_bounds_but_cannot_lose_its_partition_key() -> 
     use crate::datasource::date_promotions::DatePromotions;
 
     let day = 106_752; // Midnight is beyond i64::MAX nanoseconds.
-    let mut data = file(DataContentType::Data, "data", 1, vec![Some(day)]);
+    let mut data = file(DataContentType::Data, "data", 1, vec![Some(day), Some(42)]);
+    let original = data.partition.clone();
     let bound = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(day));
     data.lower_bounds.insert(1, bound.clone());
     data.upper_bounds.insert(1, bound);
@@ -509,15 +518,13 @@ fn an_out_of_range_date_loses_its_bounds_but_cannot_lose_its_partition_key() -> 
         PartitionSpec::builder()
             .with_spec_id(1)
             .add_field_with_id(1, 1000, "part", transform)
+            .add_field_with_id(2, 1001, "other", Transform::Identity)
             .build()
     };
     let ty = PrimitiveType::TimestampNs;
     DatePromotions::apply(&mut data, &spec(Transform::Day), 1, &ty)?;
     assert!(data.lower_bounds.is_empty() && data.upper_bounds.is_empty());
-    assert_eq!(
-        data.partition,
-        [Some(Literal::Primitive(PrimitiveLiteral::Int(day)))]
-    );
+    assert_eq!(data.partition, original);
     let error = DatePromotions::apply(&mut data, &spec(Transform::Identity), 1, &ty)
         .expect_err("an overflowing identity is not a usable delete key");
     assert!(error.to_string().contains("Cannot promote date partition"));
@@ -643,25 +650,27 @@ async fn a_concurrent_delete_at_midnight_conflicts_with_rewriting_the_day() -> R
         filter: ConflictFilter::always_true(),
         removes_matching_files: false,
     };
-    for value in [MIDNIGHT, 19723] {
+    // A fast-forward can expose a date-era delete after the table has been promoted.
+    // The same numerical value in microseconds is a different partition.
+    for (data, delete, conflicts) in [
+        (None, None, true),
+        (None, Some(MIDNIGHT), true),
+        (None, Some(19723), false),
+        (Some(MIDNIGHT), Some(MIDNIGHT), true),
+        (Some(MIDNIGHT), Some(19723), false),
+    ] {
         let store = Arc::new(CountingStore::new(Duration::ZERO));
         let (scan, metadata) = promoted_scan(
             &store,
             vec![
-                dated_manifest("data", 1, 1, DataContentType::Data, None),
-                dated_manifest(
-                    "delete",
-                    1,
-                    2,
-                    DataContentType::EqualityDeletes,
-                    Some(value),
-                ),
+                dated_manifest("data", 1, 1, DataContentType::Data, data),
+                dated_manifest("delete", 1, 2, DataContentType::EqualityDeletes, delete),
             ],
         )
         .await?;
         let ctx = StoreContext::new(store, &Url::parse(scan.table_uri()).unwrap())?;
         let result = validation.validate(&ctx, &metadata, &pending).await;
-        if value == MIDNIGHT {
+        if conflicts {
             assert!(
                 result
                     .expect_err("same partition")
@@ -701,6 +710,21 @@ async fn top_n_orders_dates_as_timestamps_without_changing_the_metadata_view() -
         FormatVersion::V3,
     )
     .await?;
+    // Load the already timestamped manifest both ways. Only the key grows for a scan.
+    raw.data_manifests()[1]
+        .files(&cache.manifests, &ctx, true)
+        .await?;
+    cache.manifests.run_pending_tasks().await;
+    let raw_bytes = cache.manifests_memory_used();
+    assert!(raw_bytes > 0);
+    let resolved = scan.load_snapshot_files(&cache, &ctx).await?;
+    resolved.data_manifests()[1]
+        .files(&cache.manifests, &ctx, true)
+        .await?;
+    cache.manifests.run_pending_tasks().await;
+    assert_eq!(cache.manifests.entry_count(), 2);
+    assert!(cache.manifests_memory_used() > 2 * raw_bytes);
+
     let files = raw.data_manifests()[0]
         .files(&cache.manifests, &ctx, true)
         .await?;
@@ -754,50 +778,6 @@ async fn top_n_orders_dates_as_timestamps_without_changing_the_metadata_view() -
             ScalarValue::Utf8(Some(format!("memory:///dates/{first}")))
         );
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_manifest_cache_counts_the_timestamp_units_in_its_keys() -> Result<()> {
-    use super::snapshot_files::SnapshotFiles;
-
-    let store = Arc::new(CountingStore::new(Duration::ZERO));
-    let (scan, _) = promoted_scan(
-        &store,
-        vec![dated_manifest(
-            "new",
-            1,
-            1,
-            DataContentType::Data,
-            Some(MIDNIGHT),
-        )],
-    )
-    .await?;
-    let (_, cache) = session(&store, &scan);
-    let url = Url::parse(scan.table_uri()).unwrap();
-    let ctx = StoreContext::new(store, &url)?;
-    let raw = SnapshotFiles::load(
-        &cache,
-        &url,
-        &ctx,
-        scan.snapshot.as_ref().unwrap().manifest_list(),
-        FormatVersion::V3,
-    )
-    .await?;
-    // The file already stores timestamps. Only the key grows for a scan.
-    raw.data_manifests()[0]
-        .files(&cache.manifests, &ctx, true)
-        .await?;
-    cache.manifests.run_pending_tasks().await;
-    let raw_bytes = cache.manifests_memory_used();
-    assert!(raw_bytes > 0);
-    let resolved = scan.load_snapshot_files(&cache, &ctx).await?;
-    resolved.data_manifests()[0]
-        .files(&cache.manifests, &ctx, true)
-        .await?;
-    cache.manifests.run_pending_tasks().await;
-    assert_eq!(cache.manifests.entry_count(), 2);
-    assert!(cache.manifests_memory_used() > 2 * raw_bytes);
     Ok(())
 }
 
