@@ -71,10 +71,19 @@ def generate(inputs, parts, rows):
         ids = []
         for i in range(half // SPANS):
             ids.extend([trace_id(part * (half // SPANS) + i)] * SPANS)
-        ids.extend(trace_id(per_kind + (part * half + i) % per_kind) for i in range(half))
+        ids.extend(
+            trace_id(per_kind + (part * half + i) % per_kind) for i in range(half)
+        )
         events = range(part * rows, (part + 1) * rows)
-        table = pa.table({"event_id": events, "trace_id": ids, "body": [body(i) for i in events]})
-        pq.write_table(table, inputs / f"part{part}.parquet", row_group_size=8192, compression="zstd")
+        table = pa.table(
+            {"event_id": events, "trace_id": ids, "body": [body(i) for i in events]}
+        )
+        pq.write_table(
+            table,
+            inputs / f"part{part}.parquet",
+            row_group_size=8192,
+            compression="zstd",
+        )
 
 
 def workload(args):
@@ -82,7 +91,9 @@ def workload(args):
     per_kind = args.parts * half // SPANS
     rng = random.Random(2026)
     # Each phase uses new keys. The expected rows come from the layout, independent of SQL.
-    keys = iter(rng.sample(range(per_kind), 1 + args.warmup + args.samples * len(args.clients)))
+    keys = iter(
+        rng.sample(range(per_kind), 1 + args.warmup + args.samples * len(args.clients))
+    )
 
     def probe(kind, i):
         if kind == "adjacent":
@@ -120,7 +131,9 @@ class Client:
         if self.ch:
             self.conn.request("POST", "/?wait_end_of_query=1", sql)
         else:
-            self.conn.request("POST", "/v1/query", json.dumps({"sql": sql, "session": self.session}))
+            self.conn.request(
+                "POST", "/v1/query", json.dumps({"sql": sql, "session": self.session})
+            )
         resp = self.conn.getresponse()
         data = resp.read().decode()
         if resp.status != 200:
@@ -163,8 +176,18 @@ def server(root, binary, ch, inputs):
         cmd = [binary, "server", "--config-file=config.xml"]
         env["CLICKHOUSE_WATCHDOG_ENABLE"] = "0"
     else:
-        cmd = [binary, "start", "--data-dir", str(root), "--address", f"127.0.0.1:{spark}",
-               "--http-address", f"127.0.0.1:{http}", "--pg-address", f"127.0.0.1:{pg}"]
+        cmd = [
+            binary,
+            "start",
+            "--data-dir",
+            str(root),
+            "--address",
+            f"127.0.0.1:{spark}",
+            "--http-address",
+            f"127.0.0.1:{http}",
+            "--pg-address",
+            f"127.0.0.1:{pg}",
+        ]
         if queue_ms := os.getenv("LAKESERVE_ADMISSION__QUEUE_TIMEOUT_MS"):
             env["LAKESERVE_ADMISSION__QUEUE_TIMEOUT_MS"] = queue_ms
         env["LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED"] = "false"
@@ -172,7 +195,9 @@ def server(root, binary, ch, inputs):
         env["LAKESERVE_PARQUET__CONDITION_CACHE_SIZE_LIMIT"] = "0"
     log = root / "server.log"
     with log.open("wb") as out:
-        process = subprocess.Popen(cmd, cwd=root, env=env, stdout=out, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(
+            cmd, cwd=root, env=env, stdout=out, stderr=subprocess.STDOUT
+        )
     try:
         deadline = time.monotonic() + 45
         while process.poll() is None and time.monotonic() < deadline:
@@ -234,10 +259,18 @@ def verify_companions(paths, fields):
                 raise RuntimeError(f"Unexpected Puffin trailer for {path.name}")
             f.seek(-12 - length, os.SEEK_END)
             blobs = json.loads(f.read(length))["blobs"]
-        if len(blobs) != 1 or blobs[0]["fields"] != fields or blobs[0]["type"] != expected:
+        if (
+            len(blobs) != 1
+            or blobs[0]["fields"] != fields
+            or blobs[0]["type"] != expected
+        ):
             raise RuntimeError(f"Wrong index fields for {path.name}: {blobs}")
         size += companion.stat().st_size
-    return {"sidecars": len(paths) if fields else 0, "sidecar_bytes": size, "index_fields": fields}
+    return {
+        "sidecars": len(paths) if fields else 0,
+        "sidecar_bytes": size,
+        "index_fields": fields,
+    }
 
 
 def load(client, variant, inputs, root, args, pid):
@@ -251,7 +284,9 @@ def load(client, variant, inputs, root, args, pid):
         if variant != "ls_index":
             options["write.parquet.bloom-filter-enabled.default"] = "false"
         props = ", ".join(f"'{k}'='{v}'" for k, v in options.items())
-        run(f"CREATE TABLE spans (event_id BIGINT, trace_id STRING, body STRING) USING iceberg TBLPROPERTIES ({props})")
+        run(
+            f"CREATE TABLE spans (event_id BIGINT, trace_id STRING, body STRING) USING iceberg TBLPROPERTIES ({props})"
+        )
         if variant in INDEXED:
             run("CREATE INDEX by_trace ON spans USING text (trace_id)")
         run("SET datafusion.execution.target_partitions=1")
@@ -264,10 +299,13 @@ def load(client, variant, inputs, root, args, pid):
             run(f"INSERT INTO spans SELECT * FROM {src}")
             inserts.append(time.perf_counter() - start)
     if client.ch:
-        files, rows, size, index = map(int, run("""
+        files, rows, size, index = map(
+            int,
+            run("""
             SELECT count(), sum(rows), sum(bytes_on_disk),
                    sum(secondary_indices_compressed_bytes + secondary_indices_marks_bytes)
-            FROM system.parts WHERE active AND table='spans'""")[0])
+            FROM system.parts WHERE active AND table='spans'""")[0],
+        )
         if variant == "ch_projection":
             query = "SELECT sum(bytes_on_disk) FROM system.projection_parts WHERE active AND table='spans'"
             index = int(run(query)[0][0])
@@ -280,8 +318,15 @@ def load(client, variant, inputs, root, args, pid):
         size = sum(path.stat().st_size for path in paths) + extra["sidecar_bytes"]
     if files != args.parts or rows != args.parts * args.rows:
         raise RuntimeError(f"Unexpected layout: {files} files and {rows} rows")
-    return dict(insert_seconds=inserts, insert_cpu=cpu, rows_per_second=rows / sum(inserts),
-                bytes=size, rows=rows, files=files, **extra)
+    return dict(
+        insert_seconds=inserts,
+        insert_cpu=cpu,
+        rows_per_second=rows / sum(inserts),
+        bytes=size,
+        rows=rows,
+        files=files,
+        **extra,
+    )
 
 
 def lookup(client, probe):
@@ -320,7 +365,10 @@ def measure(port, ch, clients, probes, pid):
         seconds = time.perf_counter() - start
     times = {kind: sorted(ms for k, ms in results if k == kind) for kind in KINDS}
     qps = len(results) / seconds
-    detail = "  ".join(f"{k} {median(t):.2f}/{t[ceil(len(t)*.95)-1]:.2f}" for k, t in times.items())
+    detail = "  ".join(
+        f"{k} {median(t):.2f}/{t[ceil(len(t) * 0.95) - 1]:.2f}"
+        for k, t in times.items()
+    )
     print(f"  {clients} clients  {qps:.0f} qps  p50/p95 ms  {detail}", flush=True)
     return {"clients": clients, "qps": qps, "cpu": cpu, "ms": times}
 
@@ -349,13 +397,18 @@ def benchmark(variant, binary, inputs, root, probes, args):
         examples, warmup, mixes = probes
         first = next(p for p in examples if p[0] == "adjacent")
         result["first_ms"] = lookup(client, first)[1]
-        print(f"{variant}  {result['rows_per_second']:,.0f} rows/s  "
-              f"{result['bytes']/result['rows']:.1f} B/row  first {result['first_ms']:.2f} ms", flush=True)
+        print(
+            f"{variant}  {result['rows_per_second']:,.0f} rows/s  "
+            f"{result['bytes'] / result['rows']:.1f} B/row  first {result['first_ms']:.2f} ms",
+            flush=True,
+        )
         for probe in warmup:
             lookup(client, probe)
         explain = "EXPLAIN indexes=1, projections=1 " if ch else "EXPLAIN ANALYZE "
-        result["plans"] = {kind: "\n".join(row[0] for row in client.query(explain + sql))
-                           for kind, sql, _ in examples}
+        result["plans"] = {
+            kind: "\n".join(row[0] for row in client.query(explain + sql))
+            for kind, sql, _ in examples
+        }
         client.conn.close()
         plan = result["plans"]["adjacent"]
         if ch and CH_INDEXES[variant] and "by_trace" not in plan:
@@ -366,10 +419,18 @@ def benchmark(variant, binary, inputs, root, probes, args):
             for kind in ("adjacent", "scattered"):
                 hit = result["plans"][kind]
                 candidates = re.search(rf"equality_index_candidate_rows={SPANS}\b", hit)
-                if ("equality_index_files_fallback=0" not in hit or not candidates
-                        or not re.search("equality_index_files_direct=[1-9]", hit)):
-                    raise RuntimeError(f"Expected {SPANS} direct matches without fallback for {kind}:\n{hit}")
-        result["reads"] = [measure(http, ch, n, mix, pid) for n, mix in zip(args.clients, mixes, strict=True)]
+                if (
+                    "equality_index_files_fallback=0" not in hit
+                    or not candidates
+                    or not re.search("equality_index_files_direct=[1-9]", hit)
+                ):
+                    raise RuntimeError(
+                        f"Expected {SPANS} direct matches without fallback for {kind}:\n{hit}"
+                    )
+        result["reads"] = [
+            measure(http, ch, n, mix, pid)
+            for n, mix in zip(args.clients, mixes, strict=True)
+        ]
         client = Client(http, ch)
         result["scan"] = full_scans(client, result["rows"], pid)
         client.conn.close()
@@ -380,41 +441,68 @@ def verify_iceberg(inputs, root, args, table="spans", *, rewritten=False):
     """Read the committed table with an independent Iceberg reader after server shutdown."""
     import duckdb
 
-    config = {"threads": 2, "memory_limit": "1GB", "temp_directory": str(root / "duckdb-spill")}
+    config = {
+        "threads": 2,
+        "memory_limit": "1GB",
+        "temp_directory": str(root / "duckdb-spill"),
+    }
     if directory := os.getenv("DUCKDB_EXTENSION_DIRECTORY"):
         config["extension_directory"] = str(Path(directory).absolute())
     metadata = root / "warehouse/default" / table / "metadata"
-    latest = max(metadata.glob("v*.metadata.json"), key=lambda path: int(path.name.split(".")[0][1:]))
-    snapshots = sorted(json.loads(latest.read_text())["snapshots"], key=lambda s: s["sequence-number"])
+    latest = max(
+        metadata.glob("v*.metadata.json"),
+        key=lambda path: int(path.name.split(".")[0][1:]),
+    )
+    snapshots = sorted(
+        json.loads(latest.read_text())["snapshots"], key=lambda s: s["sequence-number"]
+    )
     with duckdb.connect(config=config) as db:
         db.execute("LOAD avro")
         db.execute("LOAD iceberg")
         query = "SELECT count(*) FROM iceberg_scan(?, snapshot_from_id=?)"
-        counts = [db.execute(query, [str(latest), s["snapshot-id"]]).fetchone()[0] for s in snapshots]
+        counts = [
+            db.execute(query, [str(latest), s["snapshot-id"]]).fetchone()[0]
+            for s in snapshots
+        ]
         expected = [args.rows * (i + 1) for i in range(args.parts)]
         if rewritten:
             expected.append(expected[-1])
         if counts != expected:
             raise RuntimeError(f"Unexpected Iceberg snapshot row counts: {counts}")
         # Each source event_id is unique. Equal counts plus a full join also catch duplicate rows.
-        left, right = {"spans": ("body", "trace_id"), "tickets": ("message", "team")}[table]
-        mismatches = db.execute(f"""
+        left, right = {"spans": ("body", "trace_id"), "tickets": ("message", "team")}[
+            table
+        ]
+        mismatches = db.execute(
+            f"""
             SELECT count(*) FROM read_parquet(?) s FULL OUTER JOIN iceberg_scan(?) i USING (event_id)
             WHERE s.event_id IS NULL OR i.event_id IS NULL OR s.{left} IS DISTINCT FROM i.{left}
                OR s.{right} IS DISTINCT FROM i.{right}
-        """, [str(inputs / "*.parquet"), str(latest)]).fetchone()[0]
+        """,
+            [str(inputs / "*.parquet"), str(latest)],
+        ).fetchone()[0]
         if mismatches:
             raise RuntimeError(f"DuckDB iceberg_scan returned {mismatches} mismatches")
         # This includes retained snapshots for the separate rewrite benchmark.
         files = [str(path) for path in metadata.parent.rglob("*.parquet")]
-        blooms = db.execute("""
+        blooms = db.execute(
+            """
             SELECT path_in_schema, count(bloom_filter_offset), coalesce(sum(bloom_filter_length), 0)
             FROM parquet_metadata(?) GROUP BY path_in_schema ORDER BY path_in_schema
-        """, [files]).fetchall()
-    print(f"  DuckDB {duckdb.__version__} checked {len(counts)} snapshots and all {counts[-1]:,} rows", flush=True)
+        """,
+            [files],
+        ).fetchall()
+    print(
+        f"  DuckDB {duckdb.__version__} checked {len(counts)} snapshots and all {counts[-1]:,} rows",
+        flush=True,
+    )
     return {
-        "version": duckdb.__version__, "snapshot_counts": counts, "mismatches": mismatches,
-        "bloom_filters": {name: {"chunks": n, "bytes": size} for name, n, size in blooms},
+        "version": duckdb.__version__,
+        "snapshot_counts": counts,
+        "mismatches": mismatches,
+        "bloom_filters": {
+            name: {"chunks": n, "bytes": size} for name, n, size in blooms
+        },
     }
 
 
@@ -425,22 +513,43 @@ def main():
     parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=VARIANTS)
     parser.add_argument("--parts", type=int, default=8)
     parser.add_argument("--rows", type=int, default=131072, help="Rows per input file")
-    parser.add_argument("--warmup", type=int, default=4, help="Untimed probes per shape")
-    parser.add_argument("--samples", type=int, default=100, help="Timed probes per shape and concurrency")
+    parser.add_argument(
+        "--warmup", type=int, default=4, help="Untimed probes per shape"
+    )
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=100,
+        help="Timed probes per shape and concurrency",
+    )
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 8])
-    parser.add_argument("--verify-iceberg", action="store_true", help="Check each Lakeserve table with DuckDB")
+    parser.add_argument(
+        "--verify-iceberg",
+        action="store_true",
+        help="Check each Lakeserve table with DuckDB",
+    )
     parser.add_argument("--out", type=Path, default=Path("equality.json"))
     args = parser.parse_args()
-    if args.rows % (2 * SPANS) or min(args.rows, args.parts, args.samples, args.warmup, *args.clients) < 1:
+    if (
+        args.rows % (2 * SPANS)
+        or min(args.rows, args.parts, args.samples, args.warmup, *args.clients) < 1
+    ):
         parser.error("Rows per part must be a multiple of 16 and all counts positive")
     if max(args.clients) > args.samples * len(KINDS):
         parser.error("Too few queries to give each client at least one")
     if len(set(args.variants)) < len(args.variants):
         parser.error("Each variant must be listed once")
-    if args.parts * args.rows // (2 * SPANS) < 1 + args.warmup + args.samples * len(args.clients):
+    if args.parts * args.rows // (2 * SPANS) < 1 + args.warmup + args.samples * len(
+        args.clients
+    ):
         parser.error("Too few keys for distinct probes, increase the data size")
-    report = {"options": vars(args), "platform": platform.platform(), "cpus": os.cpu_count(),
-              "pyarrow": pa.__version__, "variants": {}}
+    report = {
+        "options": vars(args),
+        "platform": platform.platform(),
+        "cpus": os.cpu_count(),
+        "pyarrow": pa.__version__,
+        "variants": {},
+    }
     binaries = {}
     for variant in args.variants:
         name = args.clickhouse if variant in CH_INDEXES else args.lakeserve
@@ -457,10 +566,16 @@ def main():
         for variant in args.variants:
             binary = binaries[variant]
             with tempfile.TemporaryDirectory(dir=tmp) as work:
-                version = subprocess.check_output([binary, "--version"], text=True).strip()
+                version = subprocess.check_output(
+                    [binary, "--version"], text=True
+                ).strip()
                 before = os.getloadavg()
                 result = benchmark(variant, binary, inputs, Path(work), probes, args)
-                result.update(version=version, loadavg_before=before, loadavg_after=os.getloadavg())
+                result.update(
+                    version=version,
+                    loadavg_before=before,
+                    loadavg_after=os.getloadavg(),
+                )
                 if args.verify_iceberg and variant in LS_PROPERTIES:
                     result["duckdb"] = verify_iceberg(inputs, Path(work), args)
                 report["variants"][variant] = result
