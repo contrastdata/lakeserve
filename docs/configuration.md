@@ -153,22 +153,27 @@ Read once at startup.
 | `parquet.file_metadata_cache.type` | `global` | Cache of decoded footers and page indexes: `none`, `global` (one per server) or `session`. | Stable |
 | `parquet.file_metadata_cache.size_limit` | `0` | Most bytes the cache holds; `0` for 1/64 of the server's memory. Not set aside from queries. | Stable |
 | `parquet.file_metadata_cache.ttl` | `0` | Seconds an entry is kept after it was cached; `0` for no expiry. | Stable |
-| `parquet.decompressed_pages.enabled` | `true` | Keep decompressed pages from the second recent read for scans through the block cache and any enabled local scans. The cache adapts to reuse and gives memory back to queries. | Stable |
-| `parquet.decompressed_pages.local` | `false` | Also cache pages of immutable local files on a single-process server. Requires `parquet.decompressed_pages.enabled` and works without a disk block cache. | Experimental |
+| `parquet.decompressed_pages.enabled` | `true` | Keep decompressed pages in memory. Scans through the block cache keep a page from its second recent read; local scans can keep some from the first. The cache adapts to reuse and gives memory back to queries. | Stable |
+| `parquet.decompressed_pages.local` | `true` | Also cache pages of immutable local files on a single-process server. Requires `parquet.decompressed_pages.enabled` and works without a disk block cache. | Experimental |
 | `parquet.decompressed_pages.size_limit` | `0` | Most bytes of decompressed pages; `0` for a quarter of the server's memory. | Stable |
 | `parquet.condition_cache_size_limit` | `104857600` (100 MiB) | Most bytes of the query condition cache. It records which 8192-row granules of a file version matched no rows of a fully evaluated filter, so later scans skip them. `0` disables it. | Stable |
 | `parquet.file_statistics_cache.type` | `global` | Cache of the file statistics of path-based tables: `none`, `global` or `session`. | Experimental |
 | `parquet.file_statistics_cache.ttl` | `1800` | Seconds a statistics entry is kept; `0` for no expiry. | Experimental |
 | `parquet.file_statistics_cache.max_entries` | `10000` | Files whose statistics are kept, least recently used evicted first; `0` for no limit. | Experimental |
 
-For repeated scans of immutable local Parquet files, set
-`parquet.decompressed_pages.local = true` at startup. The reader still reads compressed
-bytes from the file or OS cache. A hit saves decompression. Keeping a copy on the second
-read takes time and memory, so workloads that rarely revisit pages a third time can slow down.
+A single-process server keeps decompressed pages of immutable local Parquet files by default.
+The reader still reads compressed bytes from the file or OS cache. A hit saves decompression.
+The cache takes ownership of the buffer the decoder decompressed into, so keeping a page costs
+no copy, only memory that stays allocated. Fresh memory is slower to write than a reused
+buffer, so a scan that fills the cache runs a little slower than one that does not.
 
-Local and remote pages share one size limit. The cache starts at 64 MiB or the limit if smaller.
-A burst of second reads of local pages can grow the target before the next one-second adjustment.
-The memory governor and the cost of rereading files evicted from the OS cache still bound growth.
+Between one-second adjustments, pages read for the first time may fill an eighth of the memory
+the governor allows the cache, and pages read again up to half. That lets the next scan of the
+same columns hit without waiting for the tuner while bounding what a scan that never returns
+can turn over. Local and remote pages share one size limit. The cache starts at 64 MiB or the
+limit if smaller, and grows as those fills arrive. The memory governor and the cost of
+rereading files evicted from the OS cache still bound growth. Set
+`parquet.decompressed_pages.local = false` at startup to keep local scans out of the cache.
 See [page cache metrics](monitoring.md#decompressed-parquet-pages) for occupancy and hits.
 
 Only files listed with an entity tag qualify. The key includes the path, size, modification time,

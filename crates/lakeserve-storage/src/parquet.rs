@@ -923,8 +923,7 @@ mod tests {
         let first = scan(meta.clone()).await.unwrap();
         let reads = pages.stats().misses;
         assert!(reads > 0);
-        assert_eq!(pages.memory_used(), 0);
-        assert_eq!(first, scan(meta.clone()).await.unwrap());
+        assert!(pages.memory_used() > 0);
         assert_eq!(pages.stats().admitted, reads);
         assert_eq!(first, scan(meta.clone()).await.unwrap());
         assert_eq!(pages.stats().hits, reads);
@@ -935,7 +934,7 @@ mod tests {
         assert_ne!(meta.e_tag, replacement.e_tag);
         assert_eq!(first, scan(replacement).await.unwrap());
         assert_eq!(pages.stats().hits, reads);
-        assert_eq!(pages.stats().misses, 3 * reads);
+        assert_eq!(pages.stats().misses, 2 * reads);
     }
 
     #[tokio::test]

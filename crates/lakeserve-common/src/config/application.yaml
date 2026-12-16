@@ -600,8 +600,8 @@
   type: boolean
   default: "true"
   description: |
-    (Reading) Keep decompressed pages of Parquet files in memory from their second recent
-    read. Applies to scans through the block cache and, if enabled separately, local files.
+    (Reading) Keep decompressed Parquet pages in memory. Scans through the block cache
+    admit pages on their second recent read. Local scans can keep pages earlier.
     Entries are keyed by file identity, version and page offset. The cache starts at 64 MiB
     or the configured limit if lower. It adapts to the decompression time saved, shrinks
     when the OS has to reread files and gives memory back to queries.
@@ -610,12 +610,12 @@
 
 - key: parquet.decompressed_pages.local
   type: boolean
-  default: "false"
+  default: "true"
   description: |
     Allow a single-process server to share decompressed pages of immutable local Parquet
-    files with an entity tag. Requires parquet.decompressed_pages.enabled. Local reads
-    can grow the cache between adjustments as pages are read twice. They share its size
-    limit with remote reads and work with the disk block cache disabled.
+    files with an entity tag. Requires parquet.decompressed_pages.enabled. Local scans can
+    retain a bounded amount of data on first read so the next scan can save decompression.
+    They share the remote page budget and work with the disk block cache disabled.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
 
