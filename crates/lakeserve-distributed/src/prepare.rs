@@ -21,11 +21,15 @@ use datafusion::common::Result;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionConfig;
+use lakeserve_common_datafusion::scan::parquet_scan;
+use lakeserve_common_datafusion::session::parallelism::Parallelism;
 use lakeserve_common_datafusion::session::topology::{Role, Site};
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::reuse_rows::reuse_stage;
+use lakeserve_execution::row_fetch::RowFetchExec;
 use lakeserve_mesh::proto::FileTable;
 use lakeserve_physical_optimizer::parallelism::local_scan_cores;
 
@@ -199,6 +203,30 @@ pub(crate) fn steps_for(role: Role) -> Vec<&'static str> {
         .collect()
 }
 
+/// The local optimizer sizes a top-N before late materialization adds a fetch and
+/// row-id expressions. The prepared plan no longer matches the original reduction,
+/// so keep its planned scan width when splitting the scan into parts. Follow only
+/// a single input down to a partition-local top-N directly over Parquet.
+fn fetched_scan_width(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    let mut node = plan;
+    let mut fetched = false;
+    loop {
+        fetched |= node.is::<RowFetchExec>();
+        if let Some(sort) = node.downcast_ref::<SortExec>() {
+            return (fetched
+                && sort.preserve_partitioning()
+                && sort.fetch().is_some()
+                && parquet_scan(sort.input()).is_some())
+            .then(|| sort.input().output_partitioning().partition_count());
+        }
+        let children = node.children();
+        let [child] = children.as_slice() else {
+            return None;
+        };
+        node = child;
+    }
+}
+
 /// `plan` prepared to run where `env` says.
 pub(crate) async fn prepare(
     mut plan: Arc<dyn ExecutionPlan>,
@@ -261,6 +289,14 @@ async fn run(
             let mut cores = env.site.cores_for_query();
             if env.site.role == Role::Local {
                 cores = local_scan_cores(&plan, env.config, cores);
+                if env
+                    .config
+                    .get_extension::<Parallelism>()
+                    .is_some_and(|p| !p.is_set())
+                    && let Some(width) = fetched_scan_width(&plan)
+                {
+                    cores = cores.min(width);
+                }
             }
             scans_in_parts(env.runtime, plan, cores, top_n_parts, largest_part).await
         }
@@ -345,6 +381,39 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[expect(clippy::unwrap_used)]
+    fn a_fetch_preserves_the_partition_count_of_its_top_n_scan() {
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+
+        use crate::test::{fetched_schema, scan_with_row_id};
+
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))])
+                .unwrap();
+        let sort = SortExec::new(ordering.clone(), scan_with_row_id("a"))
+            .with_fetch(Some(10))
+            .with_preserve_partitioning(true);
+        let merge: Arc<dyn ExecutionPlan> = Arc::new(
+            SortPreservingMergeExec::new(ordering.clone(), Arc::new(sort)).with_fetch(Some(10)),
+        );
+        assert_eq!(fetched_scan_width(&merge), None);
+        let fetch = RowFetchExec::try_new(
+            merge,
+            scan_with_row_id("b"),
+            1,
+            24,
+            vec![(1, 0)],
+            fetched_schema(),
+        )
+        .unwrap();
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(SortPreservingMergeExec::new(ordering, Arc::new(fetch)).with_fetch(Some(10)));
+        assert_eq!(fetched_scan_width(&plan), Some(1));
+    }
 
     #[test]
     fn each_role_runs_its_steps_in_order() {
