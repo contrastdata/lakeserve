@@ -24,7 +24,7 @@ use datafusion_pruning::PruningPredicate;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 
-use super::{CachedProbe, MAX_PLANNED_FILES};
+use super::{MAX_PLANNED_FILES, ProbeCache};
 
 // DataFusion's bloom_filters_rule_out_file leaves filters up to this size to the scan
 // (PROBE_ABOVE_BYTES in datasource-parquet). It also needs both offset and length.
@@ -175,7 +175,7 @@ impl BloomPruning {
         let mut reader = RecordingReader {
             store: Arc::clone(store),
             meta: &file.object_meta,
-            cached: probing.cached_probe.as_deref(),
+            cache: probing.probe_cache.as_deref(),
             local: probing.local_files,
             filters: large,
             metadata: Arc::clone(metadata),
@@ -217,12 +217,12 @@ impl BloomPruning {
         small: &[SmallFilter<'_>],
     ) -> bool {
         // Other probes may have finished while the large filters were in flight.
-        let Some(cached) = probing.small_probe() else {
+        let Some(cache) = probing.small_probe() else {
             return false;
         };
         let schema = metadata.file_metadata().schema_descr();
         let absent = small.iter().all(|f| {
-            let Some(bytes) = cached(&file.object_meta, &f.range) else {
+            let Some(bytes) = cache.cached_probe(&file.object_meta, &f.range) else {
                 return false;
             };
             if bytes.len() as u64 != f.range.end - f.range.start {
@@ -272,7 +272,7 @@ impl BloomPruning {
         let mut filters = Filters::default();
         // Checking a subset of the groups requires a copy of their metadata.
         // Bound the space held by each file while many reads are in flight.
-        let subset = probing.cached_probe.is_some()
+        let subset = probing.probe_cache.is_some()
             && metadata.num_row_groups() > 1
             && metadata.memory_size() <= MAX_METADATA_COPY;
         let mut room =
@@ -358,7 +358,7 @@ fn probe(range: Range<u64>, within: Range<u64>) -> GetOptions {
 struct RecordingReader<'a> {
     store: Arc<dyn ObjectStore>,
     meta: &'a ObjectMeta,
-    cached: Option<&'a CachedProbe>,
+    cache: Option<&'a dyn ProbeCache>,
     local: bool,
     metadata: Arc<ParquetMetaData>,
     /// The file's Bloom filters, in the order of the file.
@@ -389,11 +389,37 @@ impl RecordingReader<'_> {
         read.await.map_err(|e| ParquetError::External(Box::new(e)))
     }
 
-    /// `range` of the file, read as a probe of the Bloom filter it is a piece of, if any.
-    async fn read(&self, range: Range<u64>) -> ParquetResult<Bytes> {
-        if let Some(bytes) = self.cached.and_then(|cached| cached(self.meta, &range)) {
-            return Ok(bytes);
+    /// Serve hits in place. On a miss, neighboring filters whose headers we
+    /// need can share a fetch. The scan still gets just its original ranges.
+    async fn read_remote(&mut self, ranges: &[Range<u64>]) -> ParquetResult<Vec<Bytes>> {
+        let Some(cache) = self.cache else {
+            return futures::future::try_join_all(ranges.iter().cloned().map(|r| self.fetch(r)))
+                .await;
+        };
+        let mut read = Vec::with_capacity(ranges.len());
+        let mut missing = Vec::new();
+        for (index, range) in ranges.iter().enumerate() {
+            read.push(cache.cached_probe(self.meta, range).unwrap_or_else(|| {
+                missing.push((range.start, index));
+                Bytes::new()
+            }));
         }
+        if missing.is_empty() {
+            return Ok(read);
+        }
+        if missing.len() > 1 && self.filters.windows(2).any(|f| f[0].end == f[1].start) {
+            combine_prefetch(&mut self.filters, &mut missing, cache.prefetch_limit());
+        }
+        let reads = missing.iter().map(|&(_, i)| self.fetch(ranges[i].clone()));
+        let fetched = futures::future::try_join_all(reads).await?;
+        for ((_, i), bytes) in missing.into_iter().zip(fetched) {
+            read[i] = bytes;
+        }
+        Ok(read)
+    }
+
+    /// `range` of the file, read as a probe of the Bloom filter it is a piece of, if any.
+    async fn fetch(&self, range: Range<u64>) -> ParquetResult<Bytes> {
         let at = self
             .filters
             .partition_point(|filter| filter.start <= range.start);
@@ -411,11 +437,38 @@ impl RecordingReader<'_> {
     }
 }
 
+/// Filters are in file order. A missing range at a filter's start is its
+/// header. Never extend a prefetch across a gap or into a filter that the
+/// reader skipped or whose header we served from cache.
+fn combine_prefetch(filters: &mut Vec<Range<u64>>, missing: &mut [(u64, usize)], limit: u64) {
+    if limit == 0 {
+        return;
+    }
+    missing.sort_unstable();
+    let needs_header = |start| {
+        missing
+            .binary_search_by_key(&start, |&(offset, _)| offset)
+            .is_ok()
+    };
+    filters.dedup_by(|next, previous| {
+        if previous.end == next.start
+            && next.end - previous.start <= limit
+            && needs_header(previous.start)
+            && needs_header(next.start)
+        {
+            previous.end = next.end;
+            true
+        } else {
+            false
+        }
+    });
+}
+
 impl AsyncFileReader for RecordingReader<'_> {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
         async move {
             self.requested += 1;
-            let bytes = self.read(range.clone()).await?;
+            let bytes = self.fetch(range.clone()).await?;
             // A copy: the range may be a slice of a cached block, which would stay with it.
             self.read.push((range, Bytes::copy_from_slice(&bytes)));
             Ok(bytes)
@@ -435,8 +488,7 @@ impl AsyncFileReader for RecordingReader<'_> {
             let read = if self.local {
                 self.read_local(&ranges).await?
             } else {
-                let reads = ranges.iter().map(|range| self.read(range.clone()));
-                futures::future::try_join_all(reads).await?
+                self.read_remote(&ranges).await?
             };
             self.read.extend(
                 ranges
@@ -468,7 +520,7 @@ const MAX_PROBED_FILES: usize = 16_384;
 #[derive(Default)]
 pub(super) struct Probing {
     local_files: bool,
-    cached_probe: Option<Arc<CachedProbe>>,
+    probe_cache: Option<Arc<dyn ProbeCache>>,
     /// Kept files checked with whole cached filters, less those dropped.
     small_kept: AtomicIsize,
     taken: AtomicUsize,
@@ -481,16 +533,16 @@ pub(super) struct Probing {
 }
 
 impl Probing {
-    pub(super) fn new(local_files: bool, cached_probe: Option<Arc<CachedProbe>>) -> Self {
+    pub(super) fn new(local_files: bool, probe_cache: Option<Arc<dyn ProbeCache>>) -> Self {
         Self {
             local_files,
-            cached_probe: if local_files { None } else { cached_probe },
+            probe_cache: if local_files { None } else { probe_cache },
             ..Self::default()
         }
     }
 
-    fn small_probe(&self) -> Option<&CachedProbe> {
-        self.cached_probe
+    fn small_probe(&self) -> Option<&dyn ProbeCache> {
+        self.probe_cache
             .as_deref()
             .filter(|_| self.small_kept.load(Ordering::Relaxed) < SMALL_FILTER_TRIAL)
     }
@@ -559,6 +611,69 @@ impl Probing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_adjacent_missing_filter_headers_share_a_bounded_prefetch() {
+        let filters = vec![10..20, 20..30, 30..40, 50..60, 60..70];
+        // The order of requested headers and blocks can differ from file order.
+        let mut missing = [(50, 0), (22, 1), (30, 2), (20, 3), (10, 4), (65, 5)];
+        let mut actual = filters.clone();
+        combine_prefetch(&mut actual, &mut missing, 0);
+        assert_eq!(actual, filters);
+        combine_prefetch(&mut actual, &mut missing, 20);
+        assert_eq!(actual, [10..30, 30..40, 50..60, 60..70]);
+        // The last filter's block is missing but its header was a hit.
+        let mut actual = filters.clone();
+        combine_prefetch(&mut actual, &mut missing, 100);
+        assert_eq!(actual, [10..40, 50..60, 60..70]);
+        // The middle filter was never requested.
+        let mut actual = filters.clone();
+        combine_prefetch(&mut actual, &mut [(10, 0), (30, 1)], 100);
+        assert_eq!(actual, filters);
+    }
+
+    #[tokio::test]
+    async fn a_combined_prefetch_returns_mixed_hits_and_misses_in_request_order()
+    -> datafusion_common::Result<()> {
+        use datafusion::object_store::ObjectStoreExt;
+        use datafusion::object_store::memory::InMemory;
+        use datafusion::object_store::path::Path;
+        use datafusion::parquet::file::metadata::ParquetMetaDataReader;
+
+        use super::super::tests::{file_with_bloom_filter, probe_cache};
+
+        let data = file_with_bloom_filter(0..100)?;
+        let path = Path::from("file");
+        let store = Arc::new(InMemory::new());
+        store.put(&path, data.clone().into()).await?;
+        let meta = store.head(&path).await?;
+        let cache = probe_cache(|_, range| (range.start == 36).then(|| Bytes::from_static(b"hit")));
+        let mut reader = RecordingReader {
+            store,
+            meta: &meta,
+            cache: Some(cache.as_ref()),
+            local: false,
+            metadata: Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?),
+            filters: vec![10..20, 20..30, 30..40],
+            requested: 0,
+            read: vec![],
+        };
+        let ranges = vec![30..33, 36..39, 10..13, 20..23];
+        let read = reader.get_byte_ranges(ranges.clone()).await?;
+        assert_eq!(reader.filters.len(), 1);
+        assert_eq!(reader.filters[0], 10..40);
+        assert_eq!(
+            read,
+            [
+                data.slice(30..33),
+                Bytes::from_static(b"hit"),
+                data.slice(10..13),
+                data.slice(20..23)
+            ]
+        );
+        assert!(reader.read.into_iter().eq(ranges.into_iter().zip(read)));
+        Ok(())
+    }
 
     #[test]
     fn whole_filters_require_a_supported_header_and_complete_blocks() -> ParquetResult<()> {

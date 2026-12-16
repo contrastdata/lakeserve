@@ -59,16 +59,23 @@ pub struct ParquetReaderFactoryProvider {
     /// The bytes of ranges of an object of a store that the cache serving these factories holds,
     /// if one does: what a scan reads from local disk rather than from the store.
     pub cached_bytes: Option<Arc<CachedBytes>>,
-    /// For a store served by this cache, how planning can read a probe without waiting.
-    pub cached_probe: Option<Arc<CreateCachedProbe>>,
+    /// The cache that can serve a planning probe for a particular store.
+    pub probe_cache: Option<Arc<ProbeCacheForStore>>,
 }
 
-/// A read served entirely by memory or the page cache. A miss never starts a fetch.
-pub type CachedProbe = dyn Fn(&ObjectMeta, &Range<u64>) -> Option<Bytes> + Send + Sync;
+/// What a remote Parquet planner can ask the block cache about this store.
+pub trait ProbeCache: Send + Sync {
+    /// A read served entirely by memory or the page cache. A miss never fetches from the store.
+    fn cached_probe(&self, meta: &ObjectMeta, range: &Range<u64>) -> Option<Bytes>;
+
+    /// The largest span worth prefetching together on a miss, or zero to leave
+    /// the filters separate when the cost of another request is unknown.
+    fn prefetch_limit(&self) -> u64;
+}
 
 /// The probes a cache can serve for a particular store.
-pub type CreateCachedProbe =
-    dyn Fn(&Arc<dyn ObjectStore>) -> Option<Arc<CachedProbe>> + Send + Sync;
+pub type ProbeCacheForStore =
+    dyn Fn(&Arc<dyn ObjectStore>) -> Option<Arc<dyn ProbeCache>> + Send + Sync;
 
 /// The bytes of `ranges` of the object at a path of a store that a cache holds.
 pub type CachedBytes = dyn Fn(&Arc<dyn ObjectStore>, &Path, &[Range<u64>]) -> u64 + Send + Sync;

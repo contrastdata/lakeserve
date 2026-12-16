@@ -9,7 +9,7 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::future::{Either, try_join_all};
 use futures::stream::{self, BoxStream};
-use lakeserve_common_datafusion::scan::ProbeRead;
+use lakeserve_common_datafusion::scan::{ProbeCache, ProbeRead};
 use lakeserve_memory::{Charged, Tracked};
 use object_store::path::Path;
 use object_store::{
@@ -298,37 +298,6 @@ impl BlockCacheObjectStore {
     /// Block `id` as a read finds it, counting as a use of it if reads fill the cache.
     fn find(&self, files: &BlockFiles, id: u128) -> Option<Block> {
         files.get(id, self.fill)
-    }
-
-    /// A probe that can be answered now. Use the usual checked pieces, but leave a
-    /// missing slice or a page that would need disk I/O to the scan. In particular,
-    /// eviction cannot turn this read into a request to the store.
-    pub fn cached_probe(&self, meta: &ObjectMeta, range: &Range<u64>) -> Option<Bytes> {
-        let files = self.cache.files.as_ref()?;
-        let key = self.location_key(&meta.location);
-        let object = self.cache.known(&key)?;
-        if !object.is_version_of(meta)
-            || (meta.version.is_some() && meta.version != object.meta.version)
-            || range.is_empty()
-            || range.end > meta.size
-            || range.end - range.start > SLICE_SIZE
-        {
-            return None;
-        }
-        let pieces = self.cached_pieces(files, &object, range, Unit::Slice, None)?;
-        // A probe covers at most one slice's worth of bytes, possibly across a
-        // boundary. A failed attempt leaves accounting to the ordinary read.
-        let mut tiers = [None; 2];
-        for (index, piece) in pieces.iter().enumerate() {
-            *tiers.get_mut(index)? = Some(piece.block.tier());
-        }
-        let Reading::Read(bytes) = files.start_read(PiecesRead::new(pieces)).ok()? else {
-            return None;
-        };
-        for tier in tiers.into_iter().flatten() {
-            self.record(tier, 1);
-        }
-        Some(bytes)
     }
 
     /// The bytes of `ranges` of the object at `location` that the cache holds, as reads know
@@ -1593,6 +1562,48 @@ pub(super) fn cache_error(
     object_store::Error::Generic {
         store: "BlockCache",
         source: Box::new(error),
+    }
+}
+
+impl ProbeCache for BlockCacheObjectStore {
+    /// A probe that can be answered now. Use the usual checked pieces, but leave a
+    /// missing slice or a page that would need disk I/O to the scan. In particular,
+    /// eviction cannot turn this read into a request to the store.
+    fn cached_probe(&self, meta: &ObjectMeta, range: &Range<u64>) -> Option<Bytes> {
+        let files = self.cache.files.as_ref()?;
+        let key = self.location_key(&meta.location);
+        let object = self.cache.known(&key)?;
+        if !object.is_version_of(meta)
+            || (meta.version.is_some() && meta.version != object.meta.version)
+            || range.is_empty()
+            || range.end > meta.size
+            || range.end - range.start > SLICE_SIZE
+        {
+            return None;
+        }
+        let pieces = self.cached_pieces(files, &object, range, Unit::Slice, None)?;
+        // A probe covers at most one slice's worth of bytes, possibly across a
+        // boundary. A failed attempt leaves accounting to the ordinary read.
+        let mut tiers = [None; 2];
+        for (index, piece) in pieces.iter().enumerate() {
+            *tiers.get_mut(index)? = Some(piece.block.tier());
+        }
+        let Reading::Read(bytes) = files.start_read(PiecesRead::new(pieces)).ok()? else {
+            return None;
+        };
+        for tier in tiers.into_iter().flatten() {
+            self.record(tier, 1);
+        }
+        Some(bytes)
+    }
+
+    fn prefetch_limit(&self) -> u64 {
+        // Spend at most one measured first-byte wait on transferring the
+        // combined filters. The cache only prefetches up to a block at once.
+        self.cache.store_first_byte_median().map_or(0, |latency| {
+            let bytes = latency.as_secs_f64() * super::peers::STORE_REQUEST_BYTES_PER_SECOND;
+            (bytes as u64).min(BLOCK_SIZE)
+        })
     }
 }
 

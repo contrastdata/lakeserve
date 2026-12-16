@@ -158,7 +158,7 @@ const STORE_FIRST_BYTE: Duration = Duration::from_millis(30);
 
 /// The bytes per second that one request to a store delivers: AWS measures 85 to 90 MB/s of an
 /// S3 connection ("Performance guidelines for Amazon S3").
-const STORE_REQUEST_BYTES_PER_SECOND: f64 = 90e6;
+pub(super) const STORE_REQUEST_BYTES_PER_SECOND: f64 = 90e6;
 
 /// The time to a store request's first byte, as the cache measured it.
 pub(super) fn store_first_byte(first_byte: Option<Duration>) -> Duration {

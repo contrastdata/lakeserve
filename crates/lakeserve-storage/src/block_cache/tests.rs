@@ -8,6 +8,7 @@ use std::sync::{Arc, mpsc};
 use bytes::Bytes;
 use chrono::DateTime;
 use futures::future::try_join_all;
+use lakeserve_common_datafusion::scan::ProbeCache;
 use lakeserve_memory::{QueryMemory, Tracked};
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -1322,6 +1323,29 @@ fn probe_within(range: std::ops::Range<u64>, within: std::ops::Range<u64>) -> Ge
         .extensions
         .insert(lakeserve_common_datafusion::scan::ProbeRead { within });
     options
+}
+
+#[test]
+fn probe_prefetch_needs_recent_store_measurements_and_stops_at_one_block() {
+    run(async {
+        let (store, _) = store(1).await;
+        let observe = |millis| {
+            store.cache.io.latency(
+                std::time::Duration::from_millis(millis),
+                std::time::Instant::now(),
+            );
+        };
+        for _ in 0..7 {
+            observe(1);
+        }
+        assert_eq!(store.prefetch_limit(), 0);
+        observe(1);
+        assert_eq!(store.prefetch_limit(), 90_000);
+        for _ in 0..9 {
+            observe(100);
+        }
+        assert_eq!(store.prefetch_limit(), BLOCK_SIZE);
+    })
 }
 
 #[cfg(target_os = "linux")]

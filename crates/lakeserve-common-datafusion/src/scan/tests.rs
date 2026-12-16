@@ -318,6 +318,23 @@ async fn small_filters_do_not_dilute_selective_local_probes() -> Result<()> {
     Ok(())
 }
 
+pub(super) fn probe_cache(
+    read: impl Fn(&ObjectMeta, &Range<u64>) -> Option<Bytes> + Send + Sync + 'static,
+) -> Arc<dyn ProbeCache> {
+    struct Cache<F>(F);
+
+    impl<F: Fn(&ObjectMeta, &Range<u64>) -> Option<Bytes> + Send + Sync> ProbeCache for Cache<F> {
+        fn cached_probe(&self, meta: &ObjectMeta, range: &Range<u64>) -> Option<Bytes> {
+            self.0(meta, range)
+        }
+
+        fn prefetch_limit(&self) -> u64 {
+            1024 * 1024
+        }
+    }
+    Arc::new(Cache(read))
+}
+
 #[tokio::test]
 async fn a_remote_probe_must_rule_out_every_group_including_the_cached_tail() -> Result<()> {
     for rows in [1_000, 201_000] {
@@ -340,7 +357,7 @@ async fn a_remote_probe_must_rule_out_every_group_including_the_cached_tail() ->
         let range = offset..offset + tail.bloom_filter_length().expect("length") as u64;
         assert!(range.end - range.start <= 64 * 1024);
         let tail_range = range.clone();
-        let cached: Arc<CachedProbe> = Arc::new(move |_, wanted| {
+        let cached = probe_cache(move |_, wanted| {
             (wanted == &tail_range).then(|| data.slice(wanted.start as usize..wanted.end as usize))
         });
         let probing = Probing::new(false, Some(cached));
@@ -376,7 +393,7 @@ async fn a_remote_probe_must_rule_out_every_group_including_the_cached_tail() ->
             let tail_range = range.clone();
             let probing = Probing::new(
                 false,
-                Some(Arc::new(move |_, wanted| {
+                Some(probe_cache(move |_, wanted| {
                     if wanted == &tail_range {
                         bytes.clone()
                     } else {
@@ -403,7 +420,7 @@ async fn group_bounds_only_supplement_remote_bloom_probes() -> Result<()> {
         let store = Arc::new(InMemory::new());
         let file = same_files(&store, &data, 1).await?.remove(0);
         let store = store as Arc<dyn ObjectStore>;
-        let cached: Arc<CachedProbe> = Arc::new(|_, _| None);
+        let cached = probe_cache(|_, _| None);
         // Both groups exclude -1. Without the bounds check the small last
         // filter leaves the file to the scan, even on a large-filter miss.
         for (local, cache, pruned) in [
@@ -470,7 +487,7 @@ async fn remote_probes_skip_only_groups_outside_every_required_value() -> Result
             .find(|n| !filter.check(n))
             .expect("miss"),
     );
-    let probing = Probing::new(false, Some(Arc::new(|_, _| None)));
+    let probing = Probing::new(false, Some(probe_cache(|_, _| None)));
     for (keys, ranges) in [
         (vec![0], Some(2)),             // the first group includes its minimum
         (vec![199_998], Some(2)),       // and its maximum
@@ -504,7 +521,7 @@ async fn unproductive_cached_filters_stop_early() -> Result<()> {
     let pruning = id_equals(42)?;
     let calls = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&calls);
-    let cached: Arc<CachedProbe> = Arc::new(move |_, range| {
+    let cached = probe_cache(move |_, range| {
         count.fetch_add(1, Ordering::Relaxed);
         Some(data.slice(range.start as usize..range.end as usize))
     });
@@ -532,7 +549,7 @@ async fn cached_remote_blocks_still_reach_workers_without_a_store_read() -> Resu
     let held = data.clone();
     let probing = Probing::new(
         false,
-        Some(Arc::new(move |_, range| {
+        Some(probe_cache(move |_, range| {
             Some(held.slice(range.start as usize..range.end as usize))
         })),
     );

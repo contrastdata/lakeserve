@@ -167,14 +167,14 @@ pub(super) async fn create_data_scan(
         let field_id_schema = Some(Arc::clone(config.file_schema()));
         let store_url: &url::Url = config.object_store_url.as_ref();
         let local_files = store_url.scheme() == "file";
-        let cached_probe = if pruning.is_some()
+        let probe_cache = if pruning.is_some()
             && !local_files
             && !is_scoped_store_url(&config.object_store_url)
         {
             session
                 .config()
                 .get_extension::<ParquetReaderFactoryProvider>()
-                .and_then(|provider| provider.cached_probe.as_ref()?(&store))
+                .and_then(|provider| provider.probe_cache.as_ref()?(&store))
         } else {
             None
         };
@@ -188,7 +188,7 @@ pub(super) async fn create_data_scan(
             ParquetPlanning {
                 bloom_pruning: pruning.as_ref(),
                 local_files,
-                cached_probe,
+                probe_cache,
                 sampling,
                 field_id_schema,
                 index_hints,

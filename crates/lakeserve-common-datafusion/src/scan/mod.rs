@@ -53,8 +53,8 @@ pub use metadata_reads::{MetadataReads, page_index_range};
 pub(crate) use metadata_reads::{footer_suffix, metadata_suffix};
 pub use planned_reads::PlannedReads;
 pub use reader::{
-    CachedBytes, CachedProbe, CreateCachedProbe, CreateParquetReaderFactory,
-    ParquetReaderFactoryProvider, ScanBytes, file_metadata_cache_for, is_scoped_store_url,
+    CachedBytes, CreateParquetReaderFactory, ParquetReaderFactoryProvider, ProbeCache,
+    ProbeCacheForStore, ScanBytes, file_metadata_cache_for, is_scoped_store_url,
     large_scan_reader_factory, parquet_reader_factory, planning_files_ahead,
     uncached_parquet_reader_factory,
 };
@@ -361,7 +361,7 @@ pub struct ParquetPlanning<'a> {
     /// Local files need no remote prefetch of Bloom blocks when a probe cannot drop the file.
     pub local_files: bool,
     /// Reads of this store that planning can make without a disk or network wait.
-    pub cached_probe: Option<Arc<CachedProbe>>,
+    pub probe_cache: Option<Arc<dyn ProbeCache>>,
     pub sampling: Option<Sampling>,
     pub field_id_schema: Option<SchemaRef>,
     pub index_hints: IndexHints,
@@ -408,7 +408,7 @@ pub async fn plan_parquet_files(
     let ParquetPlanning {
         bloom_pruning,
         local_files,
-        cached_probe,
+        probe_cache,
         sampling,
         field_id_schema,
         index_hints,
@@ -432,7 +432,7 @@ pub async fn plan_parquet_files(
         metadata_size_hint,
         footer_hint: FooterHint::new(metadata_size_hint),
         bloom_pruning: bloom_pruning.cloned(),
-        probing: Probing::new(local_files, cached_probe),
+        probing: Probing::new(local_files, probe_cache),
         sampling,
         schema_columns: field_id_schema.as_ref().map_or_else(
             || Arc::from(Vec::new()),
