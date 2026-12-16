@@ -468,14 +468,10 @@ impl ExecutionPlan for GroupLimitExec {
             metrics: BaselineMetrics::new(&self.metrics, partition),
         };
         let mut input = self.input.execute(partition, context)?;
-        // Pick the first readers on poll. A partition can be executed without ever being polled.
-        if let Some(start) = self.scan_start.clone() {
-            let stream = futures::stream::once(async move {
-                start.wait().await;
-                input
-            })
-            .flatten();
-            input = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), stream));
+        if let Some(start) = &self.scan_start {
+            let workers = tokio::runtime::Handle::try_current()
+                .map_or(1, |runtime| runtime.metrics().num_workers());
+            input = start.schedule(input, workers);
         }
         let stream = input.filter_map(move |batch| {
             let batch = batch.and_then(|batch| admission.filter(&batch));
@@ -985,6 +981,27 @@ impl ScanStart {
         })
     }
 
+    fn schedule(
+        self: &Arc<Self>,
+        input: SendableRecordBatchStream,
+        workers: usize,
+    ) -> SendableRecordBatchStream {
+        // Explicit partition counts can far exceed the available parallelism. When the
+        // first readers already occupy every worker, let the runtime schedule the rest.
+        if workers <= self.readers {
+            return input;
+        }
+        // Pick the first readers on poll. A partition can be executed without ever being polled.
+        let schema = input.schema();
+        let start = Arc::clone(self);
+        let stream = futures::stream::once(async move {
+            start.wait().await;
+            input
+        })
+        .flatten();
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+    }
+
     async fn wait(&self) {
         let deadline = *self
             .deadline
@@ -1219,8 +1236,15 @@ mod tests {
             .unwrap();
             let start = limit.scan_start.as_ref().unwrap();
             let context = Arc::new(TaskContext::default());
+            // This test runtime has one worker. Even with 32 partitions it should never wait.
+            let mut single = limit.execute(0, Arc::clone(&context)).unwrap();
+            assert!(matches!(single.next().now_or_never(), Some(None)));
+            assert!(start.deadline.get().is_none());
             let mut streams = (0..32)
-                .map(|p| limit.execute(p, Arc::clone(&context)).unwrap())
+                .map(|p| {
+                    let input = limit.input.execute(p, Arc::clone(&context)).unwrap();
+                    start.schedule(input, 32)
+                })
                 .collect::<Vec<_>>();
             assert!(start.deadline.get().is_none());
             // The last streams constructed are the first to be polled.

@@ -568,7 +568,7 @@ mod tests {
         (displayable(plan.as_ref()).indent(true).to_string(), batches)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn the_scan_skips_other_groups_by_their_values_but_not_by_float_columns() {
         // Every group spans both the readers that find the groups and the readers that wait.
         let (session, table) = parquet_session(32).await;
