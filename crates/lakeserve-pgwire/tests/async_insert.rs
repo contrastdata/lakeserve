@@ -379,6 +379,14 @@ where
     F: FnOnce(Addresses, Arc<SparkConnectServer>, Arc<AsyncInserts>) -> Fut,
     Fut: Future<Output = ()>,
 {
+    with_admission(config, admit_all(), test).await;
+}
+
+async fn with_admission<F, Fut>(config: Arc<AppConfig>, admission: AdmissionControl, test: F)
+where
+    F: FnOnce(Addresses, Arc<SparkConnectServer>, Arc<AsyncInserts>) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -387,7 +395,8 @@ where
         pg: pg_listener.local_addr().unwrap(),
         http: http_listener.local_addr().unwrap(),
     };
-    let (services, inserts) = services(&config);
+    let (mut services, inserts) = services(&config);
+    services.admission = admission;
     let stopped = Arc::downgrade(&inserts);
     let http = HttpEndpoint {
         listener: http_listener,
@@ -2347,6 +2356,150 @@ fn prepared_files_survive_orphan_cleanup_but_cannot_cross_a_schema_change() {
             assert!(snapshots(&path, "events").is_empty());
             assert!(files().is_empty());
             assert_eq!(inserts.stats().buffered_bytes, 0);
+        })
+    });
+}
+
+#[test]
+fn incomplete_uploads_compete_for_memory_before_decode_and_release_it_on_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 1 << 20);
+    run(&config, || {
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let admit: AdmissionControl = Arc::new(move |_| {
+            let slot = Arc::clone(&slot);
+            Box::pin(async move {
+                Ok(Box::new(slot.acquire_owned().await.unwrap()) as Box<dyn Send + Sync>)
+            })
+        });
+        with_admission(Arc::clone(&config), admit, |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            let start = |framing: &'static str| async move {
+                let mut stream = TcpStream::connect(at.http).await.unwrap();
+                let request = format!(
+                    "POST /v1/ingest?table=t HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{framing}\r\n\r\n",
+                    at.http,
+                );
+                stream.write_all(request.as_bytes()).await.unwrap();
+                stream
+            };
+            let charged = |bytes| {
+                let inserts = &inserts;
+                async move {
+                    while inserts.stats().buffered_bytes != bytes {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            };
+            let held = start("Content-Length: 1048576").await;
+            charged(1 << 20).await;
+            // Even with just one execution slot, a stalled sender must
+            // leave room for both a query and a definite refusal.
+            assert_eq!(value(&client, "SELECT 6 * 7").await, "42");
+            // A client waiting for 100 Continue must get a final answer
+            // without sending anything. No statement has entered the queue.
+            let mut refused = start("Content-Length: 20\r\nExpect: 100-continue").await;
+            let mut response = String::new();
+            refused.read_to_string(&mut response).await.unwrap();
+            let response = response.to_ascii_lowercase();
+            assert!(response.starts_with("http/1.1 503 "), "{response}");
+            assert!(response.contains("retry-after: 1\r\n"), "{response}");
+            assert!(response.contains("\"retry_after_ms\":1000"), "{response}");
+            assert!(response.contains("connection: close"), "{response}");
+            assert_eq!(inserts.stats().statements, 0);
+            drop(held);
+            charged(0).await;
+
+            // No length hint. Grow as data arrives, then fail a truncated
+            // JSON object and give the reservation back.
+            let mut chunked = start("Transfer-Encoding: chunked").await;
+            chunked.write_all(b"8\r\n{\"id\": 1\r\n").await.unwrap();
+            charged(8).await;
+            chunked.write_all(b"0\r\n\r\n").await.unwrap();
+            let mut response = String::new();
+            chunked.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            charged(0).await;
+
+            // Split a JSON object across receive blocks and HTTP chunks.
+            let mut chunked = start("Transfer-Encoding: chunked").await;
+            let mut prefix = vec![b' '; (2 << 16) - 1];
+            prefix.extend_from_slice(br#"{"id":"#);
+            let length = format!("{:x}\r\n", prefix.len());
+            chunked.write_all(length.as_bytes()).await.unwrap();
+            chunked.write_all(&prefix).await.unwrap();
+            chunked
+                .write_all(b"\r\n2\r\n2}\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            chunked.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert_eq!(value(&client, "SELECT sum(id) FROM t").await, "2");
+            assert_eq!(inserts.stats().overlap_bytes, 0);
+            assert_eq!(inserts.stats().statements, 1);
+            let mut stalled = start("Content-Length: 300").await;
+            charged(300).await;
+            inserts.close().await;
+            let mut response = String::new();
+            stalled.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+            charged(0).await;
+        })
+    });
+}
+
+#[test]
+fn expansion_is_bounded_across_representations_and_never_enqueues_partial_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 64 << 10);
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute("CREATE TABLE t (id BIGINT, n BIGINT)")
+                .await
+                .unwrap();
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut gzip, &b"{}\n".repeat(30_000)).unwrap();
+            let compressed = gzip.finish().unwrap();
+            let (code, answer) = ingest(
+                at.http,
+                "t",
+                &[NDJSON, ("content-encoding", "gzip")],
+                &compressed,
+            )
+            .await;
+            assert_eq!(code, 413, "{answer}");
+            // Short JSON can decode to many more bytes of null columns.
+            let (code, answer) = ingest(at.http, "t", &[NDJSON], &b"{}\n".repeat(10_000)).await;
+            assert_eq!(code, 413, "{answer}");
+            let ids = datafusion::arrow::array::Int32Array::from(vec![7; 10_000]);
+            let nums = datafusion::arrow::array::Int8Array::from(vec![3; 10_000]);
+            let batch = RecordBatch::try_from_iter([
+                ("id", Arc::new(ids) as _),
+                ("n", Arc::new(nums) as _),
+            ])
+            .unwrap();
+            let data = ipc_payload(batch);
+            assert!(data.len() < 64 << 10);
+            // The wire and the source Arrow buffers fit. The cast to BIGINT does not.
+            let (code, answer) = ingest(
+                at.http,
+                "t",
+                &[("content-type", "application/vnd.apache.arrow.stream")],
+                &data,
+            )
+            .await;
+            assert_eq!(code, 413, "{answer}");
+            assert_eq!(inserts.stats().buffered_bytes, 0);
+            assert_eq!(inserts.stats().overlap_bytes, 0);
+            assert_eq!(inserts.stats().statements, 0);
+            assert_eq!(value(&client, "SELECT count(*) FROM t").await, "0");
         })
     });
 }

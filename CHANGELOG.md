@@ -8,6 +8,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- The server now [reserves insert memory](docs/ingest.md#upload-memory) during HTTP
+  upload, decompression and fitting. Coordinators cap the shared insert budget at a
+  quarter of execution memory. Split a request that receives HTTP `413`, including
+  when casts or decoded arrays outgrow the budget. Concurrent uploads can receive
+  `503` with `Retry-After`. An upload idle for 30 seconds receives `408` and gives
+  back its reservation.
+
 - On a single server, large local Parquet scans can split an exact integer
   `count(DISTINCT)` across partitions even when many rows share one grouping key.
   The default `auto` mode uses statistics already read from the files.
