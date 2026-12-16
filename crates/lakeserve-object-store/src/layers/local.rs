@@ -19,8 +19,9 @@ use object_store::{
 /// small from the page cache takes less than handing it to another thread and back.
 const READ_IN_PLACE: u64 = 1 << 20;
 
-/// Local files, read in place by calls that read at most [`READ_IN_PLACE`] bytes of ranges.
-/// A read in place that fails is made again by the local file system, for its error.
+/// Local files, read in place by calls that read at most [`READ_IN_PLACE`] bytes of ranges, or
+/// more that the page cache holds. A read in place that fails is made again by the local file
+/// system, for its error.
 ///
 /// A write is durable when it returns: a put syncs its bytes before they take the object's name
 /// and then the directory that names it, and a multipart upload syncs its file and directory when
@@ -49,6 +50,47 @@ impl LocalFiles {
                 Some(Bytes::from(bytes))
             })
             .collect()
+    }
+
+    /// The bytes of `ranges` of the file at `location` if the page cache holds them all, read
+    /// without waiting for the disk; `None` if any is not cached, or cannot be read so.
+    #[cfg(target_os = "linux")]
+    fn read_cached(&self, location: &Path, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+        use std::os::fd::AsRawFd;
+        let file = File::open(self.inner.path_to_filesystem(location).ok()?).ok()?;
+        let fd = file.as_raw_fd();
+        ranges
+            .iter()
+            .map(|range| {
+                let len = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
+                let mut bytes = Vec::<u8>::with_capacity(len);
+                let mut read = 0;
+                while read < len {
+                    let iov = libc::iovec {
+                        // SAFETY: `read < len`, within the capacity of `bytes`.
+                        iov_base: unsafe { bytes.as_mut_ptr().add(read) }.cast(),
+                        iov_len: len - read,
+                    };
+                    let offset = libc::off_t::try_from(range.start + read as u64).ok()?;
+                    // SAFETY: `iov` addresses the spare capacity of `bytes`, which outlives the
+                    // call. `RWF_NOWAIT` fails with `EAGAIN` rather than wait for the disk.
+                    let n = unsafe { libc::preadv2(fd, &iov, 1, offset, libc::RWF_NOWAIT) };
+                    // Not cached, the end of the file, or an error: the caller reads again.
+                    if n <= 0 {
+                        return None;
+                    }
+                    read += usize::try_from(n).ok()?;
+                }
+                // SAFETY: the reads above initialized all `len` bytes.
+                unsafe { bytes.set_len(len) };
+                Some(Bytes::from(bytes))
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_cached(&self, _location: &Path, _ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+        None
     }
 }
 
@@ -107,6 +149,13 @@ impl ObjectStore for LocalFiles {
             .sum::<u64>();
         if size <= READ_IN_PLACE
             && let Some(bytes) = self.read_in_place(location, ranges)
+        {
+            return Ok(bytes);
+        }
+        // A larger read that the page cache holds is a copy, which takes less than handing it
+        // to a blocking thread and back; one that would wait for the disk goes to such a thread.
+        if size > READ_IN_PLACE
+            && let Some(bytes) = self.read_cached(location, ranges)
         {
             return Ok(bytes);
         }
@@ -444,6 +493,19 @@ mod tests {
             );
         }
         assert!(files.read_in_place(&location, &[0..10]).is_some());
+        // The file was just written: the page cache holds it, and a large read copies it from
+        // there. A range past the end is not read so, and goes to the local file system.
+        if cfg!(target_os = "linux") {
+            let cached = files.read_cached(&location, &[(1 << 20)..(3 << 20) + 7]);
+            if let Some(cached) = cached {
+                assert_eq!(cached[0].as_ref(), &content[(1 << 20)..(3 << 20) + 7]);
+            }
+            assert!(
+                files
+                    .read_cached(&location, &[(4 << 20) - 1..(4 << 20) + 1])
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]
