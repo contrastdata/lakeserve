@@ -4,15 +4,53 @@
 
 use std::sync::Arc;
 
+use lakeserve_catalog::error::CatalogResult;
+use lakeserve_catalog::provider::Namespace;
 use lakeserve_catalog::table_state::{self, TableVersion};
 pub(crate) use lakeserve_catalog::table_state::{FetchError, TableKey, TableStateOptions};
+use lakeserve_common_datafusion::catalog::TableStatus;
 
 use crate::TableMetadataFiles;
 use crate::r#gen::{LoadTableResult, TableMetadata};
+use crate::provider::IcebergRestCatalogProvider;
 
 pub(crate) type Fetched = table_state::Fetched<LoadTableResult>;
 pub(crate) type TableStates = table_state::TableStates<LoadTableResult>;
-pub(crate) type TableStatuses = table_state::TableStatuses<LoadTableResult>;
+
+/// Cache the status used by writes separately. A cache hit must not copy the
+/// historical statistics JSON only to discard it before planning the insert.
+#[derive(Clone)]
+pub(crate) struct TableStatuses {
+    display: table_state::TableStatuses<LoadTableResult>,
+    commit: table_state::TableStatuses<LoadTableResult>,
+}
+
+impl TableStatuses {
+    pub(crate) fn new(max_tables: u64) -> Self {
+        Self {
+            display: table_state::TableStatuses::new(max_tables),
+            commit: table_state::TableStatuses::new(max_tables),
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        catalog: &str,
+        database: &Namespace,
+        table: &str,
+        result: &Arc<LoadTableResult>,
+        for_commit: bool,
+    ) -> CatalogResult<TableStatus> {
+        let cache = if for_commit {
+            &self.commit
+        } else {
+            &self.display
+        };
+        cache.get(database, table, result, |result| {
+            IcebergRestCatalogProvider::table_status(catalog, database, table, result, for_commit)
+        })
+    }
+}
 
 impl TableVersion for LoadTableResult {
     fn same_table(&self, other: &Self) -> bool {
@@ -76,10 +114,14 @@ pub(crate) fn hold_commit(
     etag: Option<String>,
 ) {
     states.committed(key, etag, |previous| {
-        let mut result = previous?.clone();
-        result.metadata_location = Some(metadata_location.to_string());
-        result.metadata = Box::new(metadata.clone());
-        Some(result)
+        // Carry over the access state without cloning the previous snapshot history.
+        let previous = previous?;
+        Some(LoadTableResult {
+            config: previous.config.clone(),
+            storage_credentials: previous.storage_credentials.clone(),
+            metadata_location: Some(metadata_location.to_string()),
+            metadata: Box::new(metadata.clone()),
+        })
     });
 }
 

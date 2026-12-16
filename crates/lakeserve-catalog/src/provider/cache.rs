@@ -1122,6 +1122,7 @@ mod tests {
                     requirements: vec![],
                     updates: vec![],
                     expected_local_metadata_location: None,
+                    metadata_location_only: false,
                     payload: Some(serde_json::json!({"ok": true})),
                 },
             )

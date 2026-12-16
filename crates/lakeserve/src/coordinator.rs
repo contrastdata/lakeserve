@@ -275,10 +275,18 @@ pub(crate) fn run_engine(
                 lakeserve_distributed::CostedJoinDistribution::new(cluster.clone()),
             ));
         }
+        // A buffered commit finishes previously admitted requests. It needs a place
+        // even when SIGTERM has closed admission to new requests.
+        let commits = Arc::clone(&admission);
         let buffer = AsyncInserts::new(
             buffer_options(&app.insert),
             &resources.memory_pool,
-            admission_control(Arc::clone(&admission)),
+            Arc::new(move |_| {
+                let commits = Arc::clone(&commits);
+                Box::pin(async move {
+                    Ok(Box::new(commits.admit_buffered_commit().await?) as Box<dyn Send + Sync>)
+                })
+            }),
         );
         let _ = inserts.set(Arc::clone(&buffer));
         let job_runners = DistributedJobRunnerFactory::new_with_background_limit(

@@ -1053,3 +1053,72 @@ async fn not_modified_and_commits_keep_when_the_state_was_loaded() {
         Some(loaded_at + 2 * MAX_STALENESS + REVALIDATE)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn queued_writers_share_only_a_validation_started_after_they_arrived() {
+    for changed in [false, true] {
+        let states = States::new(options());
+        let catalog = Catalog::new();
+        catalog.push(loaded(1, "v1", Some("e1")));
+        catalog.push(if changed {
+            loaded(2, "v2", Some("e2"))
+        } else {
+            Ok(Fetched::NotModified)
+        });
+        let delayed = |etag| {
+            let response = catalog.fetch()(etag);
+            async move {
+                // Both followers arrive while the first lookup is in flight.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                response.await
+            }
+        };
+        let (first, second, third) = tokio::join!(biased;
+            states.current(key(), delayed),
+            states.current(key(), catalog.fetch()),
+            states.current(key(), catalog.fetch()),
+        );
+        assert_eq!(location(&first.unwrap()), "v1");
+        let second = second.unwrap();
+        assert_eq!(location(&second), if changed { "v2" } else { "v1" });
+        assert!(Arc::ptr_eq(&second, &third.unwrap()));
+        assert_eq!(catalog.requests(), 2);
+        assert_eq!(
+            *catalog.etags.lock().unwrap(),
+            [None, Some("e1".to_string())]
+        );
+
+        // A sequential caller still contacts the catalog, even within the TTL.
+        catalog.push(loaded(3, "v3", None));
+        assert_eq!(
+            location(&states.current(key(), catalog.fetch()).await.unwrap()),
+            "v3"
+        );
+        assert_eq!(catalog.requests(), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_validation_does_not_authorize_queued_writers_to_use_held_state() {
+    let states = States::new(options());
+    let catalog = Catalog::new();
+    catalog.push(loaded(1, "v1", Some("e1")));
+    states.current(key(), catalog.fetch()).await.unwrap();
+    let entry = states.entries.get(&key()).unwrap();
+    let guard = entry.refresh.lock().await;
+    catalog.push(Err(FetchError::Unavailable(CatalogError::External(
+        "down".into(),
+    ))));
+    catalog.push(loaded(2, "v2", None));
+    let (a, b, _) = tokio::join!(biased;
+        states.current(key(), catalog.fetch()),
+        states.current(key(), catalog.fetch()),
+        async {
+            advance(Duration::from_millis(1)).await;
+            drop(guard);
+        }
+    );
+    assert!(matches!(a, Err(CatalogError::Unavailable(_))));
+    assert_eq!(location(&b.unwrap()), "v2");
+    assert_eq!(catalog.requests(), 3);
+}

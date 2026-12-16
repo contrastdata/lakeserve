@@ -106,6 +106,7 @@ fn writer_in(
         fanout,
         fanout_max_open_files: 32,
         encoders: 1,
+        bytes_per_encoder: None,
         max_rows: None,
     };
     IcebergTableWriter::new(

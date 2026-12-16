@@ -58,6 +58,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   commit on interval, `insert.commit_size`, before any other statement, or at process exit so
   sequential scripts batch inserts without waiting on the interval. Turn it off per session with
   `SET lakeserve.async_insert = false`. See [inserting rows](docs/ingest.md).
+- Unordered, unpartitioned Iceberg writes can opt into more Parquet encoders for wide
+  text and binary values with `write.parquet.bytes-per-encoder`. This can speed up writes
+  but produce smaller row groups. The default still uses the row count alone.
 - Every query, interactive as well as background, waits for the memory its plan needs before it
   starts (`admission.memory`, `on` by default), on a single server and on a coordinator with
   workers alike. Most interactive plans need little and start at once. With
@@ -121,6 +124,20 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A `GROUP BY` over several columns could give a group another group's aggregates, or lose
   groups when its memory ran short, where two different keys have the same hash, as
   `(a, 1, NULL)` and `(a, NULL, 1)` do.
+- Shared Arrow allocations count once per buffered statement. Large Arrow IPC requests
+  could hit the insert memory limit even when the retained rows fit in the buffer.
+- A full insert group now observes the maintenance delay even when the table has no
+  explicit batch timer. Inserts under file pressure also schedule an earlier maintenance
+  check for that table. If a table writer exits unexpectedly, its active group reports
+  an unknown commit state and waiting groups are refused instead of hanging.
+- Local Iceberg publication checks the other encodings of the new metadata version
+  directly. It used to list the entire metadata directory after every write. Concurrent
+  writers can share a catalog validation that starts after they arrive.
+- Buffered inserts that exhaust the Iceberg metadata retries now report a serialization
+  failure (PostgreSQL `40001`, HTTP `503` with `Retry-After`) when publication definitely
+  failed. An unknown outcome still requires checking the table before retrying.
+- A coordinator stopping on SIGTERM or SIGINT lets buffered inserts compete for a place
+  to commit. Closing admission used to refuse the final flush along with new requests.
 - `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
 - MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
@@ -185,6 +202,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Iceberg tables can set their own [insert batching](docs/ingest.md#batching-by-table)
+  window, byte and statement triggers and share of a coordinator's buffer. Writing
+  and publishing stay in one job by default. Set `insert.adaptive = true` to let
+  busy tables publish two full writer jobs together. A table can set a positive
+  `lakeserve.ingest.write-bytes` to prepare files on its own schedule or zero to
+  keep a single job regardless of the server setting. The server reports
+  time waiting, writing and publishing, and refusals due to table limits and small files.
+  Maintenance checks a pressured table before the next catalog scan and shares slots
+  among ready tables of equal priority in order of their last check.
 - The server warns when other files on the block cache's disks leave it less than half its size,
   and logs when it has its space again. The cache keeps a fifth of each disk free, so on a disk
   that other files fill it shrinks to 1 GiB, and queries found little of what they read cached

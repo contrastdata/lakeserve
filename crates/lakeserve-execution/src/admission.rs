@@ -310,6 +310,8 @@ struct State {
 
 #[derive(Debug)]
 struct Waiter {
+    /// A commit finishes work accepted before shutdown. It still needs a place.
+    buffered_commit: bool,
     ticket: u64,
     since: Instant,
     /// Receives the place, with when it was granted, or is dropped to refuse it.
@@ -734,10 +736,11 @@ impl Admission {
     }
 
     /// Refuses queued and future requests when the coordinator begins to shut down.
+    /// Leave commits of already buffered inserts in line, under the same capacity limits.
     pub fn close(&self) {
         let mut state = self.inner.state();
         state.closed = true;
-        state.queue.clear();
+        state.queue.retain(|waiter| waiter.buffered_commit);
         state.queue_changed(Instant::now());
         state.above_since = None;
         state.overloaded = false;
@@ -785,12 +788,22 @@ impl Admission {
 
     /// Waits for a place for a query, until `deadline` at the latest, or refuses it.
     pub async fn admit(&self, deadline: Option<Instant>) -> Result<Admitted> {
+        self.acquire(deadline, false).await
+    }
+
+    /// Waits for a place to finish inserts already accepted by the server, including
+    /// those flushed when it stops. Queue limits, shedding and timeouts still apply.
+    pub async fn admit_buffered_commit(&self) -> Result<Admitted> {
+        self.acquire(None, true).await
+    }
+
+    async fn acquire(&self, deadline: Option<Instant>, buffered_commit: bool) -> Result<Admitted> {
         let inner = &self.inner;
         let jitter = jitter();
         let now = Instant::now();
         let (ticket, grant, mut until) = {
             let mut state = inner.state();
-            if state.closed {
+            if state.closed && !buffered_commit {
                 return Err(server_stopping());
             }
             if state.running < state.max_running && state.queue.is_empty() {
@@ -816,6 +829,7 @@ impl Admission {
             state.next_ticket += 1;
             let (sender, receiver) = oneshot::channel();
             state.queue.push_back(Waiter {
+                buffered_commit,
                 ticket,
                 since: now,
                 grant: sender,
@@ -847,7 +861,7 @@ impl Admission {
                 Ok(Err(_)) => {
                     waiting.grant = None;
                     let state = inner.state();
-                    if state.closed {
+                    if state.closed && !buffered_commit {
                         return Err(server_stopping());
                     }
                     return Err(inner.refuse(&state, Instant::now(), Refusal::Shed, jitter));
@@ -956,6 +970,34 @@ mod tests {
         assert_eq!(counts.admitted, 1);
         assert_eq!(counts.running, 0);
         assert_eq!(counts.refused_shed, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_preserves_queued_commits_and_allows_the_final_flush_under_the_same_limit() {
+        let admission = admission(1, 2, Wait::Fixed(Duration::from_secs(60)));
+        let running = admission.admit(None).await.unwrap();
+        let request = waiting(&admission).await;
+        let queued_commit = tokio::spawn({
+            let admission = Arc::clone(&admission);
+            async move { admission.admit_buffered_commit().await }
+        });
+        while queued(&admission) < 2 {
+            tokio::task::yield_now().await;
+        }
+        admission.close();
+        assert!(request.await.unwrap().is_err());
+        assert_eq!(admission.snapshot().queued, 1);
+        assert_eq!(admission.snapshot().running, 1);
+        drop(running);
+        let commit = queued_commit.await.unwrap().unwrap();
+        let final_flush = admission.admit_buffered_commit();
+        tokio::pin!(final_flush);
+        assert!(futures::poll!(&mut final_flush).is_pending());
+        assert_eq!(admission.snapshot().queued, 1);
+        drop(commit);
+        drop(final_flush.await.unwrap());
+        assert_eq!(admission.snapshot().running, 0);
+        assert!(admission.admit(None).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]

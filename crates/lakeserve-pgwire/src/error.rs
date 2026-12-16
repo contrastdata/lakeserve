@@ -33,6 +33,7 @@ pub(crate) mod code {
     pub const INVALID_PASSWORD: &str = "28P01";
     pub const INVALID_CATALOG_NAME: &str = "3D000";
     pub const INVALID_SCHEMA_NAME: &str = "3F000";
+    pub const SERIALIZATION_FAILURE: &str = "40001";
     pub const STATEMENT_COMPLETION_UNKNOWN: &str = "40003";
     pub const SYNTAX_ERROR: &str = "42601";
     pub const UNDEFINED_COLUMN: &str = "42703";
@@ -183,12 +184,18 @@ impl From<datafusion::arrow::error::ArrowError> for PgError {
 pub(crate) fn from_status(status: &Status) -> PgError {
     let message = redact(status.message()).into_owned();
     let info = status.get_details_error_info();
+    let insert_code = info
+        .as_ref()
+        .filter(|i| i.domain == "lakeserve")
+        .and_then(|i| match i.reason.as_str() {
+            "INSERT_REFUSED" => Some(code::TOO_MANY_CONNECTIONS),
+            "INSERT_CONFLICT" => Some(code::SERIALIZATION_FAILURE),
+            _ => None,
+        });
     if status.code() == Code::Unavailable
-        && info
-            .as_ref()
-            .is_some_and(|i| i.domain == "lakeserve" && i.reason == "INSERT_REFUSED")
+        && let Some(code) = insert_code
     {
-        let error = PgError::new(code::TOO_MANY_CONNECTIONS, message);
+        let error = PgError::new(code, message);
         return match status.get_details_retry_info().and_then(|i| i.retry_delay) {
             Some(delay) => error.with_hint(format!("Retry after {} ms.", delay.as_millis())),
             None => error,
@@ -459,6 +466,18 @@ mod tests {
             metadata,
         );
         Status::with_error_details(Code::Internal, message, details)
+    }
+
+    #[test]
+    fn confirmed_insert_conflict_reports_a_serialization_failure() {
+        let mut details = tonic_types::ErrorDetails::new();
+        details.set_error_info(
+            "INSERT_CONFLICT",
+            "lakeserve",
+            std::collections::HashMap::new(),
+        );
+        let status = Status::with_error_details(Code::Unavailable, "commit conflict", details);
+        assert_eq!(from_status(&status).code, "40001");
     }
 
     #[test]

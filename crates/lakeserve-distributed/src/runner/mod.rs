@@ -558,7 +558,8 @@ impl DistributedJobRunner {
         replan: Option<Replan>,
         keeps: bool,
     ) -> Result<(SendableRecordBatchStream, bool)> {
-        let (plan, first_plan, permit, memory) = if effects(&plan)? == Effects::Immediate {
+        let effect = effects(&plan)?;
+        let (plan, first_plan, permit, memory) = if effect == Effects::Immediate {
             let barrier = plan.downcast_ref::<BarrierExec>();
             let write = barrier.map_or(&plan, BarrierExec::plan);
             let Some(commit) = write.downcast_ref::<IcebergCommitExec>() else {
@@ -610,7 +611,11 @@ impl DistributedJobRunner {
         // exhaust the pool before either finishes a file. Queue only those writers together
         // and retain the slot across a pre-commit retry.
         let fanout = match ctx.runtime_env().memory_pool.memory_limit() {
-            MemoryLimit::Finite(pool) if self.cluster.is_none() && permit.is_some() => {
+            // A standalone buffered writer holds the same encoders as a
+            // writer under a commit, even though only the latter needs a permit.
+            MemoryLimit::Finite(pool)
+                if self.cluster.is_none() && (permit.is_some() || effect == Effects::Staged) =>
+            {
                 let threshold = self.background.scan_bytes_threshold.max(pool as u64 / 2);
                 if QueryPriority::of(&plan, threshold) == QueryPriority::Background
                     && plan.exists(|node| {
