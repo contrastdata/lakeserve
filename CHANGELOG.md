@@ -8,6 +8,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- On a single server with at least 128 cores, [automatic parallelism](docs/performance-tuning.md#parallelism)
+  can use fewer partitions for local reductions. It considers the input size and
+  other queries running on the server. Explicit partition settings still take precedence.
 - On a cluster, the coordinator can skip probe files before worker placement using join
   keys it already computed for build sharing or adaptive join distribution. When one
   exact bucket test covers the scan, skipping a quarter of the estimated work can
@@ -225,6 +228,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reattach a path that has since been garbage-collected.
 
 ### Faster
+
+- A Parquet scan under `ORDER BY ... LIMIT` can now fetch columns after the limit even
+  when the scan also computes a value, such as a cast in a view. The scan still evaluates
+  the expression and reads all its inputs. Repeated queries can reuse the result under
+  the original plan’s key. When the selected rows come from one file,
+  readers can fetch different row groups in parallel.
+
+- Decimal division uses 128-bit arithmetic when the scaled values fit. Dividing by a
+  constant can take a single multiplication when the result is exact at the requested
+  scale. Spark rounding and overflow behaviour are unchanged.
 
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`

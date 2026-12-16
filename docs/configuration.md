@@ -83,7 +83,7 @@ it derived from `memory`, `block_cache`, `admission` and `mesh` at startup, in l
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `execution.default_parallelism` | `0` | Partitions per plan node. `0` uses the cores of the process that runs the query (a worker's, when there are workers). Above `0`, every query uses exactly that many, like `SET datafusion.execution.target_partitions`. | Stable |
+| `execution.default_parallelism` | `0` | Partitions per plan node. `0` uses [automatic parallelism](performance-tuning.md#parallelism) based on the executing process's cores and the size of local reductions. Above `0`, every query uses exactly that many, like `SET datafusion.execution.target_partitions`. | Stable |
 | `execution.batch_size` | `8192` | Rows per batch in execution. Workers take the coordinator's value. | Stable |
 | `execution.meta_fetch_concurrency` | `512` | Files a scan reads metadata from at once while planning, including Bloom filters for point lookups. Workers take the coordinator's value. | Stable |
 | `execution.collect_statistics` | `true` | Whether statistics are collected when a path-based table is first created. Workers take the coordinator's value. | Stable |
