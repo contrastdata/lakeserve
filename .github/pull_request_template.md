@@ -14,9 +14,9 @@
 <!-- For a performance change: `bench/modes` (`run.py`, `compare.py`) in one process and on the
 cluster, with reuse off and at the defaults, `small.json` included; plans with `plans.py` for a
 change that should plan nothing differently. The tables, and anything measured on separate hosts.
-For a change of a default, or of what runs without being asked for: the scoreboard on the branch
-(`gh workflow run scoreboard.yml --ref BRANCH`, see bench/scoreboard), whose table has every cell
-and not only the one the change was made for; a loss it accepts goes into the ledger there. -->
+For a change of a default, or of what runs without being asked for, include the full scoreboard
+on the branch (`gh workflow run scoreboard.yml --ref BRANCH -f plan=nightly`, see bench/scoreboard).
+Show every cell and record any accepted loss in the ledger there. -->
 
 ## Tests
 
