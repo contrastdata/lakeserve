@@ -22,6 +22,7 @@ use datafusion::arrow::datatypes::{
     DataType, Date32Type, Decimal128Type, Decimal256Type, DecimalType, Field, FieldRef,
     Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalUnit, IntervalYearMonthType,
 };
+use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_datafusion_err, internal_err,
     plan_err,
@@ -739,17 +740,39 @@ const STATE_SPARK: u8 = 1;
 const STATE_FAST: u8 = 2;
 
 impl GroupState {
-    fn push(&mut self, value: f64, params: &Params) -> Result<()> {
-        self.values.push(value);
+    #[inline]
+    fn push(&mut self, value: f64, params: &Params, group_bytes: &mut usize) -> Result<()> {
+        // Keep the common case as cheap as Vec::push. Only a full buffer can grow.
+        let buffer = &mut self.values;
+        if buffer.len() == buffer.capacity() {
+            buffer.push_accounted(value, group_bytes);
+        } else {
+            buffer.push(value);
+        }
         let limit = if self.sketch.is_some() {
             params.batch
         } else {
             params.buffer
         };
         if self.values.len() > limit {
-            self.flush(params)?;
+            self.update_sketch(group_bytes, |group| group.flush(params))?;
         }
         Ok(())
+    }
+
+    /// A flush or merge can replace the sketch and release capacity. Reconcile
+    /// the allocation even if the operation fails after changing the group.
+    /// Keep sketch accounting out of the per-value push loop.
+    #[inline(never)]
+    fn update_sketch(
+        &mut self,
+        group_bytes: &mut usize,
+        update: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let before = self.size();
+        let result = update(self);
+        *group_bytes = *group_bytes - before + self.size();
+        result
     }
 
     /// Moves the buffered values into the summary.
@@ -844,30 +867,36 @@ impl GroupState {
         Ok(())
     }
 
-    fn merge(&mut self, bytes: &[u8], params: &Params) -> Result<()> {
+    fn merge(&mut self, bytes: &[u8], params: &Params, group_bytes: &mut usize) -> Result<()> {
         let Some((tag, body)) = bytes.split_first() else {
             return Ok(());
         };
         match *tag {
             STATE_VALUES => {
                 for chunk in body.as_chunks::<8>().0 {
-                    self.push(f64::from_le_bytes(*chunk), params)?;
+                    self.push(f64::from_le_bytes(*chunk), params, group_bytes)?;
                 }
             }
             STATE_SPARK => {
                 let other = QuantileSummaries::from_bytes(body)?;
-                self.flush(params)?;
-                if let Some(Sketch::Spark(summary)) = self.sketch.as_deref_mut() {
-                    summary.compress();
-                    summary.merge(&other);
-                }
+                self.update_sketch(group_bytes, |group| {
+                    group.flush(params)?;
+                    if let Some(Sketch::Spark(summary)) = group.sketch.as_deref_mut() {
+                        summary.compress();
+                        summary.merge(&other);
+                    }
+                    Ok(())
+                })?;
             }
             STATE_FAST => {
                 let other = FastSketch::read(body)?;
-                self.flush(params)?;
-                if let Some(Sketch::Fast(fast)) = self.sketch.as_deref_mut() {
-                    fast.merge(&other)?;
-                }
+                self.update_sketch(group_bytes, |group| {
+                    group.flush(params)?;
+                    if let Some(Sketch::Fast(fast)) = group.sketch.as_deref_mut() {
+                        fast.merge(&other)?;
+                    }
+                    Ok(())
+                })?;
             }
             other => return exec_err!("unknown approx_percentile state {other}"),
         }
@@ -1058,6 +1087,8 @@ fn from_doubles(doubles: Float64Array, data_type: &DataType) -> Result<ArrayRef>
 struct PercentileGroups {
     params: Params,
     groups: Vec<GroupState>,
+    /// Sum of GroupState::size across retained groups.
+    group_bytes: usize,
 }
 
 impl PercentileGroups {
@@ -1065,6 +1096,7 @@ impl PercentileGroups {
         Self {
             params,
             groups: vec![],
+            group_bytes: 0,
         }
     }
 
@@ -1073,6 +1105,16 @@ impl PercentileGroups {
             self.groups
                 .resize_with(total_num_groups, GroupState::default);
         }
+    }
+
+    fn take_groups(&mut self, emit_to: EmitTo) -> Vec<GroupState> {
+        let groups = emit_to.take_needed(&mut self.groups);
+        if self.groups.is_empty() {
+            self.group_bytes = 0;
+        } else {
+            self.group_bytes -= groups.iter().map(GroupState::size).sum::<usize>();
+        }
+        groups
     }
 
     /// The answers of `groups`, one row each.
@@ -1136,7 +1178,7 @@ impl GroupsAccumulator for PercentileGroups {
             if let Some(value) = value
                 && selected(opt_filter, i)
             {
-                self.groups[*group].push(value, &self.params)?;
+                self.groups[*group].push(value, &self.params, &mut self.group_bytes)?;
             }
         }
         Ok(())
@@ -1152,7 +1194,7 @@ impl GroupsAccumulator for PercentileGroups {
         let states = values[0].as_binary::<i32>();
         for (i, group) in group_indices.iter().enumerate() {
             if states.is_valid(i) {
-                self.groups[*group].merge(states.value(i), &self.params)?;
+                self.groups[*group].merge(states.value(i), &self.params, &mut self.group_bytes)?;
             }
         }
         Ok(())
@@ -1181,19 +1223,17 @@ impl GroupsAccumulator for PercentileGroups {
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
-        let mut groups = emit_to.take_needed(&mut self.groups);
+        let mut groups = self.take_groups(emit_to);
         self.answers(&mut groups)
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        let mut groups = emit_to.take_needed(&mut self.groups);
+        let mut groups = self.take_groups(emit_to);
         Ok(vec![self.states(&mut groups)?])
     }
 
     fn size(&self) -> usize {
-        size_of_val(self)
-            + self.groups.capacity() * size_of::<GroupState>()
-            + self.groups.iter().map(GroupState::size).sum::<usize>()
+        size_of_val(self) + self.groups.capacity() * size_of::<GroupState>() + self.group_bytes
     }
 }
 
@@ -1201,6 +1241,21 @@ impl GroupsAccumulator for PercentileGroups {
 #[derive(Debug)]
 struct PercentileAccumulator {
     groups: PercentileGroups,
+}
+
+impl PercentileAccumulator {
+    /// Scalar reads retain the group, and both writing and evaluating it can flush the sketch.
+    fn read(
+        &mut self,
+        read: fn(&PercentileGroups, &mut [GroupState]) -> Result<ArrayRef>,
+    ) -> Result<ScalarValue> {
+        self.groups.resize(1);
+        let mut groups = std::mem::take(&mut self.groups.groups);
+        let array = read(&self.groups, &mut groups);
+        self.groups.group_bytes = groups[0].size();
+        self.groups.groups = groups;
+        ScalarValue::try_from_array(&array?, 0)
+    }
 }
 
 impl Accumulator for PercentileAccumulator {
@@ -1215,19 +1270,11 @@ impl Accumulator for PercentileAccumulator {
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        self.groups.resize(1);
-        let mut groups = std::mem::take(&mut self.groups.groups);
-        let state = self.groups.states(&mut groups)?;
-        self.groups.groups = groups;
-        Ok(vec![ScalarValue::try_from_array(&state, 0)?])
+        Ok(vec![self.read(PercentileGroups::states)?])
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        self.groups.resize(1);
-        let mut groups = std::mem::take(&mut self.groups.groups);
-        let answers = self.groups.answers(&mut groups);
-        self.groups.groups = groups;
-        ScalarValue::try_from_array(&answers?, 0)
+        self.read(PercentileGroups::answers)
     }
 
     fn size(&self) -> usize {
@@ -1338,9 +1385,11 @@ mod tests {
 
     fn group_of(values: impl IntoIterator<Item = f64>, params: &Params) -> Result<GroupState> {
         let mut group = GroupState::default();
+        let mut bytes = 0;
         for v in values {
-            group.push(v, params)?;
+            group.push(v, params, &mut bytes)?;
         }
+        assert_eq!(bytes, group.size());
         Ok(group)
     }
 
@@ -1379,7 +1428,9 @@ mod tests {
         let mut bytes = vec![];
         group.write(&p, &mut bytes)?;
         let mut merged = group_of((0..n).map(|i| ((i * 7_919) % n) as f64 / n as f64), &p)?;
-        merged.merge(&bytes, &p)?;
+        let mut group_bytes = merged.size();
+        merged.merge(&bytes, &p, &mut group_bytes)?;
+        assert_eq!(group_bytes, merged.size());
         // Half the values are the discounts, up to 0.1, so the median is about 0.1.
         let got = answers(&mut merged, &p)?;
         assert!((got[2] - 0.1).abs() < 0.01, "{got:?}");
@@ -1408,6 +1459,54 @@ mod tests {
     }
 
     #[test]
+    fn size_tracks_retained_groups_and_sketches() -> Result<()> {
+        fn check(acc: &PercentileGroups) {
+            let bytes: usize = acc.groups.iter().map(GroupState::size).sum();
+            assert_eq!(
+                acc.size(),
+                size_of_val(acc) + acc.groups.capacity() * size_of::<GroupState>() + bytes
+            );
+        }
+        for algorithm in [PercentileAlgorithm::Spark, PercentileAlgorithm::TDigest] {
+            let mut p = params(algorithm, &[0.5]);
+            p.is_array = false;
+            let mut acc = PercentileGroups::new(p);
+            // One group crosses the sketch threshold, one stays buffered, one is empty.
+            let mut ids = vec![0; 100_010];
+            ids.extend([1, 1, 1]);
+            let values: ArrayRef = Arc::new(Float64Array::from_iter_values(
+                (0..ids.len()).map(|i| i as f64),
+            ));
+            acc.update_batch(&[values], &ids, None, 3)?;
+            check(&acc);
+            let states = acc.state(EmitTo::First(2))?;
+            check(&acc);
+            acc.merge_batch(&states, &[1, 2], 3)?;
+            check(&acc);
+            acc.merge_batch(&states, &[1, 1], 3)?;
+            check(&acc);
+            acc.evaluate(EmitTo::First(2))?;
+            check(&acc);
+            acc.state(EmitTo::All)?;
+            check(&acc);
+            acc.merge_batch(&states, &[0, 0], 1)?;
+            check(&acc);
+            acc.evaluate(EmitTo::All)?;
+            check(&acc);
+
+            // Scalar and window reads can flush a sketch but retain the group.
+            let mut scalar = PercentileAccumulator { groups: acc };
+            scalar.merge_batch(&states)?;
+            scalar.state()?;
+            check(&scalar.groups);
+            scalar.merge_batch(&states)?;
+            scalar.evaluate()?;
+            check(&scalar.groups);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn states_round_trip() -> Result<()> {
         for algorithm in [PercentileAlgorithm::Spark, PercentileAlgorithm::TDigest] {
             let p = params(algorithm, &[0.25, 0.5, 0.75]);
@@ -1416,7 +1515,9 @@ mod tests {
                 let mut bytes = vec![];
                 group.write(&p, &mut bytes)?;
                 let mut merged = GroupState::default();
-                merged.merge(&bytes, &p)?;
+                let mut group_bytes = 0;
+                merged.merge(&bytes, &p, &mut group_bytes)?;
+                assert_eq!(group_bytes, merged.size());
                 assert_eq!(
                     answers(&mut merged, &p)?,
                     answers(&mut group, &p)?,
