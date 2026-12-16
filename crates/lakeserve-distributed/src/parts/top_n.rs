@@ -20,7 +20,9 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::{
     DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection, RowGroupAccess,
 };
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, FileSource};
+use datafusion::datasource::physical_plan::{
+    FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource,
+};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
@@ -61,12 +63,7 @@ pub(super) struct TopNScan {
 pub(super) fn top_n_scans(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<TopNScan>> {
     let mut scans = vec![];
     plan.apply(|node| {
-        if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>()
-            && let Some(limit) = merge.fetch()
-            && let Some(sort) = merge.input().downcast_ref::<SortExec>()
-            && sort.fetch() == Some(limit)
-            && sort.preserve_partitioning()
-            && sort.expr() == merge.expr()
+        if let Some((sort, limit)) = local_top_n(node)
             && let Some(scan) = TopNScan::of(node, sort, limit)
         {
             scans.push(scan);
@@ -74,6 +71,68 @@ pub(super) fn top_n_scans(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<TopNScan>
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(scans)
+}
+
+fn local_top_n(node: &Arc<dyn ExecutionPlan>) -> Option<(&SortExec, usize)> {
+    let merge = node.downcast_ref::<SortPreservingMergeExec>()?;
+    let limit = merge.fetch()?;
+    let sort = merge.input().downcast_ref::<SortExec>()?;
+    (sort.fetch() == Some(limit) && sort.preserve_partitioning() && sort.expr() == merge.expr())
+        .then_some((sort, limit))
+}
+
+/// The directly filtered scan of a small top-N, its leading file column and direction.
+/// The execution queue is installed on one scan, so only descend a unary path.
+pub(crate) fn filtered_top_n(
+    mut node: &Arc<dyn ExecutionPlan>,
+    batch: usize,
+) -> Option<(&FileScanConfig, usize, bool)> {
+    loop {
+        if let Some((sort, limit)) = local_top_n(node) {
+            if limit == 0 || limit > batch {
+                return None;
+            }
+            let (config, source) = parquet_scan(sort.input())?;
+            if !source.table_parquet_options().global.pruning {
+                return None;
+            }
+            let filter = source.filter()?;
+            let id = sort
+                .dynamic_expressions_produced()
+                .first()?
+                .expression_id()?;
+            if only_dynamic_filters(&filter)
+                || !datafusion::physical_expr::split_conjunction(&filter)
+                    .iter()
+                    .any(|expr| expr.expression_id() == Some(id))
+            {
+                return None;
+            }
+            let scan = TopNScan::of(node, sort, limit)?;
+            // Parts with bounds are already scheduled by the sort key. Leave
+            // their queue alone before cloning files or decoding footer statistics.
+            if config
+                .file_groups
+                .iter()
+                .flat_map(FileGroup::iter)
+                .any(|file| {
+                    scan.bound(file).is_some()
+                        || file
+                            .extensions
+                            .get::<ScanPart>()
+                            .is_some_and(|part| part.of > 1)
+                })
+            {
+                return None;
+            }
+            return Some((config, scan.ordered_by[0], scan.descending));
+        }
+        let children = node.children();
+        let [input] = children.as_slice() else {
+            return None;
+        };
+        node = input;
+    }
 }
 
 impl TopNScan {
