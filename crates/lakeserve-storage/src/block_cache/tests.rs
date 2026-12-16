@@ -1326,7 +1326,7 @@ fn probe_within(range: std::ops::Range<u64>, within: std::ops::Range<u64>) -> Ge
 }
 
 #[test]
-fn probe_prefetch_needs_recent_store_measurements_and_stops_at_one_block() {
+fn probe_prefetch_requires_enough_parallel_files_and_recent_store_measurements() {
     run(async {
         let (store, _) = store(1).await;
         let observe = |millis| {
@@ -1335,16 +1335,20 @@ fn probe_prefetch_needs_recent_store_measurements_and_stops_at_one_block() {
                 std::time::Instant::now(),
             );
         };
+        let window = (super::MIN_BYTES_IN_FLIGHT / BLOCK_SIZE) as usize;
         for _ in 0..7 {
             observe(1);
         }
-        assert_eq!(store.prefetch_limit(), 0);
+        assert_eq!(store.prefetch_limit(window + 1), 0);
         observe(1);
-        assert_eq!(store.prefetch_limit(), 90_000);
+        assert_eq!(store.prefetch_limit(window), 0);
+        assert_eq!(store.prefetch_limit(window + 1), 90_000);
         for _ in 0..9 {
             observe(100);
         }
-        assert_eq!(store.prefetch_limit(), BLOCK_SIZE);
+        assert_eq!(store.prefetch_limit(1), 0);
+        assert_eq!(store.prefetch_limit(window), 0);
+        assert_eq!(store.prefetch_limit(window + 1), BLOCK_SIZE);
     })
 }
 

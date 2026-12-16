@@ -253,7 +253,7 @@ async fn local_probe_reads_the_file_once_and_keeps_it_on_error() -> Result<()> {
     let file = PartitionedFile::from(controlled.inner.head(&path).await?);
     let store = controlled.clone() as Arc<dyn ObjectStore>;
     let pruning = id_equals(345_678)?;
-    let probing = Probing::new(true, None);
+    let probing = Probing::new(true, 1, None);
     // Both groups' headers and blocks must arrive together, with the file kept
     // for the second group's hit.
     controlled.gates[&path].notify_one();
@@ -328,7 +328,7 @@ pub(super) fn probe_cache(
             self.0(meta, range)
         }
 
-        fn prefetch_limit(&self) -> u64 {
+        fn prefetch_limit(&self, _files_in_flight: usize) -> u64 {
             1024 * 1024
         }
     }
@@ -360,7 +360,7 @@ async fn a_remote_probe_must_rule_out_every_group_including_the_cached_tail() ->
         let cached = probe_cache(move |_, wanted| {
             (wanted == &tail_range).then(|| data.slice(wanted.start as usize..wanted.end as usize))
         });
-        let probing = Probing::new(false, Some(cached));
+        let probing = Probing::new(false, 1, Some(cached));
         // An Iceberg id must match by id. A bad one cannot fall back to a column
         // by name, even if that would rule the file out.
         let mut bad_id = id_equals(absent)?;
@@ -393,6 +393,7 @@ async fn a_remote_probe_must_rule_out_every_group_including_the_cached_tail() ->
             let tail_range = range.clone();
             let probing = Probing::new(
                 false,
+                1,
                 Some(probe_cache(move |_, wanted| {
                     if wanted == &tail_range {
                         bytes.clone()
@@ -428,7 +429,7 @@ async fn group_bounds_only_supplement_remote_bloom_probes() -> Result<()> {
             (false, None, false),
             (false, Some(cached), bloom),
         ] {
-            let probing = Probing::new(local, cache);
+            let probing = Probing::new(local, 1, cache);
             let kept = id_equals(-1)?
                 .probe(&store, &file, &metadata, &probing)
                 .await;
@@ -487,7 +488,7 @@ async fn remote_probes_skip_only_groups_outside_every_required_value() -> Result
             .find(|n| !filter.check(n))
             .expect("miss"),
     );
-    let probing = Probing::new(false, Some(probe_cache(|_, _| None)));
+    let probing = Probing::new(false, 1, Some(probe_cache(|_, _| None)));
     for (keys, ranges) in [
         (vec![0], Some(2)),             // the first group includes its minimum
         (vec![199_998], Some(2)),       // and its maximum
@@ -525,7 +526,7 @@ async fn unproductive_cached_filters_stop_early() -> Result<()> {
         count.fetch_add(1, Ordering::Relaxed);
         Some(data.slice(range.start as usize..range.end as usize))
     });
-    let probing = Probing::new(false, Some(cached));
+    let probing = Probing::new(false, 1, Some(cached));
     for _ in 0..PROBE_SAMPLE_FILES {
         assert!(probing.take());
         assert!(
@@ -549,6 +550,7 @@ async fn cached_remote_blocks_still_reach_workers_without_a_store_read() -> Resu
     let held = data.clone();
     let probing = Probing::new(
         false,
+        1,
         Some(probe_cache(move |_, range| {
             Some(held.slice(range.start as usize..range.end as usize))
         })),
@@ -658,7 +660,7 @@ async fn different_columns_can_rule_out_different_row_groups() -> Result<()> {
                 &store,
                 &files[0],
                 &Arc::new(metadata),
-                &Probing::new(true, None)
+                &Probing::new(true, 1, None)
             )
             .await
             .is_none()

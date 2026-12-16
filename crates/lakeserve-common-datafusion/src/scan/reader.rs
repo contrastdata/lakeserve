@@ -68,9 +68,9 @@ pub trait ProbeCache: Send + Sync {
     /// A read served entirely by memory or the page cache. A miss never fetches from the store.
     fn cached_probe(&self, meta: &ObjectMeta, range: &Range<u64>) -> Option<Bytes>;
 
-    /// The largest span worth prefetching together on a miss, or zero to leave
-    /// the filters separate when the cost of another request is unknown.
-    fn prefetch_limit(&self) -> u64;
+    /// The largest span worth prefetching together on a miss, given the
+    /// number of files planning can read concurrently. Zero keeps reads separate.
+    fn prefetch_limit(&self, files_in_flight: usize) -> u64;
 }
 
 /// The probes a cache can serve for a particular store.

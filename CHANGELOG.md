@@ -254,9 +254,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reads for row groups whose exact integer bounds exclude every lookup key. It
   can check small filters already in memory, often fetched with the footer, and
   stops trying them when too few files are eliminated. It drops a file only when
-  every row group rules out the lookup. When recent store latency makes it
-  worthwhile, adjacent large filters can share a fetch. Workers still receive
-  the individual blocks read for files that remain.
+  every row group rules out the lookup. When enough files can be read in
+  parallel and recent store latency makes it worthwhile, adjacent large filters
+  can share a fetch. Workers still receive the individual blocks read for
+  files that remain.
 
 - For Iceberg lookups on local files, planning reads a Parquet file's Bloom filter headers
   and blocks in one batch. It weighs the ranges read to rule files out against those read

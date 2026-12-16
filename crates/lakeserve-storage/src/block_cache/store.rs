@@ -1597,7 +1597,13 @@ impl ProbeCache for BlockCacheObjectStore {
         Some(bytes)
     }
 
-    fn prefetch_limit(&self) -> u64 {
+    fn prefetch_limit(&self, files_in_flight: usize) -> u64 {
+        // Combining reads trades parallel transfers for fewer requests. If even
+        // one full block per file would only fill the minimum read window,
+        // keep the filters of each file in flight independently.
+        if files_in_flight <= (super::MIN_BYTES_IN_FLIGHT / BLOCK_SIZE) as usize {
+            return 0;
+        }
         // Spend at most one measured first-byte wait on transferring the
         // combined filters. The cache only prefetches up to a block at once.
         self.cache.store_first_byte_median().map_or(0, |latency| {

@@ -432,7 +432,7 @@ pub async fn plan_parquet_files(
         metadata_size_hint,
         footer_hint: FooterHint::new(metadata_size_hint),
         bloom_pruning: bloom_pruning.cloned(),
-        probing: Probing::new(local_files, probe_cache),
+        probing: Probing::new(local_files, concurrency, probe_cache),
         sampling,
         schema_columns: field_id_schema.as_ref().map_or_else(
             || Arc::from(Vec::new()),

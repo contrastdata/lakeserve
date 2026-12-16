@@ -175,8 +175,7 @@ impl BloomPruning {
         let mut reader = RecordingReader {
             store: Arc::clone(store),
             meta: &file.object_meta,
-            cache: probing.probe_cache.as_deref(),
-            local: probing.local_files,
+            probing,
             filters: large,
             metadata: Arc::clone(metadata),
             requested: 0,
@@ -358,8 +357,7 @@ fn probe(range: Range<u64>, within: Range<u64>) -> GetOptions {
 struct RecordingReader<'a> {
     store: Arc<dyn ObjectStore>,
     meta: &'a ObjectMeta,
-    cache: Option<&'a dyn ProbeCache>,
-    local: bool,
+    probing: &'a Probing,
     metadata: Arc<ParquetMetaData>,
     /// The file's Bloom filters, in the order of the file.
     filters: Vec<Range<u64>>,
@@ -392,7 +390,7 @@ impl RecordingReader<'_> {
     /// Serve hits in place. On a miss, neighboring filters whose headers we
     /// need can share a fetch. The scan still gets just its original ranges.
     async fn read_remote(&mut self, ranges: &[Range<u64>]) -> ParquetResult<Vec<Bytes>> {
-        let Some(cache) = self.cache else {
+        let Some(cache) = self.probing.probe_cache.as_deref() else {
             return futures::future::try_join_all(ranges.iter().cloned().map(|r| self.fetch(r)))
                 .await;
         };
@@ -408,7 +406,11 @@ impl RecordingReader<'_> {
             return Ok(read);
         }
         if missing.len() > 1 && self.filters.windows(2).any(|f| f[0].end == f[1].start) {
-            combine_prefetch(&mut self.filters, &mut missing, cache.prefetch_limit());
+            combine_prefetch(
+                &mut self.filters,
+                &mut missing,
+                cache.prefetch_limit(self.probing.files_in_flight),
+            );
         }
         let reads = missing.iter().map(|&(_, i)| self.fetch(ranges[i].clone()));
         let fetched = futures::future::try_join_all(reads).await?;
@@ -485,7 +487,7 @@ impl AsyncFileReader for RecordingReader<'_> {
             // LocalFiles opens the file once for the header and all the blocks, even for
             // an IN list over many row groups. Remote reads need each range's ProbeRead
             // so the cache can fetch the containing filter on a miss.
-            let read = if self.local {
+            let read = if self.probing.local_files {
                 self.read_local(&ranges).await?
             } else {
                 self.read_remote(&ranges).await?
@@ -520,6 +522,7 @@ const MAX_PROBED_FILES: usize = 16_384;
 #[derive(Default)]
 pub(super) struct Probing {
     local_files: bool,
+    files_in_flight: usize,
     probe_cache: Option<Arc<dyn ProbeCache>>,
     /// Kept files checked with whole cached filters, less those dropped.
     small_kept: AtomicIsize,
@@ -533,9 +536,14 @@ pub(super) struct Probing {
 }
 
 impl Probing {
-    pub(super) fn new(local_files: bool, probe_cache: Option<Arc<dyn ProbeCache>>) -> Self {
+    pub(super) fn new(
+        local_files: bool,
+        files_in_flight: usize,
+        probe_cache: Option<Arc<dyn ProbeCache>>,
+    ) -> Self {
         Self {
             local_files,
+            files_in_flight,
             probe_cache: if local_files { None } else { probe_cache },
             ..Self::default()
         }
@@ -648,11 +656,11 @@ mod tests {
         store.put(&path, data.clone().into()).await?;
         let meta = store.head(&path).await?;
         let cache = probe_cache(|_, range| (range.start == 36).then(|| Bytes::from_static(b"hit")));
+        let probing = Probing::new(false, 24, Some(cache));
         let mut reader = RecordingReader {
             store,
             meta: &meta,
-            cache: Some(cache.as_ref()),
-            local: false,
+            probing: &probing,
             metadata: Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?),
             filters: vec![10..20, 20..30, 30..40],
             requested: 0,
@@ -733,7 +741,7 @@ mod tests {
     #[test]
     fn local_coverage_gaps_do_not_decide_for_pending_reads() {
         for pending in [false, true] {
-            let probing = Probing::new(true, None);
+            let probing = Probing::new(true, 1, None);
             if pending {
                 assert!(probing.take());
             }
@@ -750,7 +758,7 @@ mod tests {
         // One in three files is pruned. Only the first lookup saves more range reads
         // than it repeats. All three can still pass the first few survivors to workers.
         for (saved, repeated, pays) in [(6, 2, true), (2, 2, false), (2, 6, false)] {
-            let probing = Probing::new(true, None);
+            let probing = Probing::new(true, 1, None);
             for i in 0..MAX_PLANNED_FILES {
                 if i % 2 == 0 {
                     assert!(probing.take());
@@ -763,7 +771,7 @@ mod tests {
         }
         // When the survivors have more row groups, do not give up on eliminating
         // half the files just because probing the survivors costs more reads.
-        let probing = Probing::new(true, None);
+        let probing = Probing::new(true, 1, None);
         for _ in 0..2 * MAX_PLANNED_FILES {
             assert!(probing.take());
             probing.finish(true, 2);
