@@ -18,6 +18,7 @@ use std::any::Any;
 use std::fmt::Formatter;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch};
 use datafusion::arrow::buffer::BooleanBuffer;
@@ -27,13 +28,15 @@ use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{HashSet, Result, ScalarValue, internal_err};
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::physical_plan::FileSource;
+use datafusion::datasource::source::DataSource;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, in_list, is_null, lit,
 };
-use datafusion::physical_expr::utils::conjunction;
+use datafusion::physical_expr::utils::{conjunction, split_conjunction};
 use datafusion::physical_expr_common::packed_keys::{Key128, KeyPacking};
 use datafusion::physical_plan::execution_plan::apply_expression_roots;
 use datafusion::physical_plan::filter_pushdown::{
@@ -47,6 +50,8 @@ use datafusion::physical_plan::{
     ReplaceChildrenOptions,
 };
 use futures::StreamExt;
+use lakeserve_common_datafusion::scan::{is_sampled_type, parquet_scan};
+use tokio::time::{Instant, timeout_at};
 
 /// Rows seen while fewer groups than the limit are admitted, past which every row passes: the
 /// groups are taken to be fewer than the limit, which admitting them would not cut, and the scan
@@ -64,6 +69,7 @@ pub struct GroupLimitExec {
     /// The filter it hands the scan below, if any group is a column of the input.
     filter: Option<Arc<KeyFilter>>,
     admitted: Arc<AdmittedGroups>,
+    scan_start: Option<Arc<ScanStart>>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -158,6 +164,7 @@ impl GroupLimitExec {
             input,
             groups,
             filter: None,
+            scan_start: None,
             admitted: Arc::new(admitted),
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -172,6 +179,7 @@ impl GroupLimitExec {
             limit: self.limit,
             admitting: Admitting::Later,
             filter: None,
+            scan_start: None,
             admitted: Arc::new(AdmittedGroups::new(
                 self.limit,
                 self.groups.len(),
@@ -247,6 +255,10 @@ impl GroupLimitExec {
     ) -> Self {
         let packing = packing(&groups, &input.schema());
         Self {
+            scan_start: filter
+                .as_ref()
+                .and_then(|filter| ScanStart::for_input(&input, filter, limit))
+                .map(Arc::new),
             input,
             admitted: Arc::new(AdmittedGroups::new(
                 limit,
@@ -455,7 +467,16 @@ impl ExecutionPlan for GroupLimitExec {
             known: HashSet::default(),
             metrics: BaselineMetrics::new(&self.metrics, partition),
         };
-        let input = self.input.execute(partition, context)?;
+        let mut input = self.input.execute(partition, context)?;
+        // Pick the first readers on poll. A partition can be executed without ever being polled.
+        if let Some(start) = self.scan_start.clone() {
+            let stream = futures::stream::once(async move {
+                start.wait().await;
+                input
+            })
+            .flatten();
+            input = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), stream));
+        }
         let stream = input.filter_map(move |batch| {
             let batch = batch.and_then(|batch| admission.filter(&batch));
             futures::future::ready(match batch {
@@ -896,6 +917,88 @@ impl KeyFilter {
     }
 }
 
+/// A Parquet file planned before the group filter arrives cannot use it to prune row groups or
+/// skip decoding other columns. With many readers this can be most of the scan. Let a few
+/// readers find the groups and start sampling the filter before the others plan their files.
+#[derive(Debug)]
+struct ScanStart {
+    filter: Arc<DynamicFilterPhysicalExpr>,
+    readers: usize,
+    started: AtomicUsize,
+    deadline: OnceLock<Instant>,
+}
+
+impl ScanStart {
+    /// One shared budget, including time already spent reading. Empty, slow or cancelled
+    /// readers must never hold the rest of the scan up indefinitely.
+    const MAX_WAIT: Duration = Duration::from_millis(10);
+
+    fn for_input(input: &Arc<dyn ExecutionPlan>, filter: &KeyFilter, limit: usize) -> Option<Self> {
+        let (scan, source) = parquet_scan(input)?;
+        let partitions = scan.file_groups.len();
+        // On narrower scans there are fewer files in flight, or no other column to spare.
+        if limit == 0 || partitions < 32 || input.schema().fields().len() < 2 {
+            return None;
+        }
+        // Only a filter that the scan accepted can spare it work. Use the original column
+        // index for the projected statistics, even when pushdown remapped the scan predicate.
+        let predicate = source.filter()?;
+        let statistics = scan.partition_statistics(None).ok()?;
+        // The first readers should have enough rows between them to release the rest
+        // even when there are fewer groups than the limit. Avoid waiting on small files.
+        let readers = (partitions / 4).min(16);
+        if *statistics.num_rows.get_value()? / partitions < PASS_ALL_AFTER_ROWS.div_ceil(readers) {
+            return None;
+        }
+        let mut selected = None;
+        for term in split_conjunction(&predicate) {
+            // Another predicate can leave the first readers with too few rows to publish
+            // anything. Let all readers start immediately in that case.
+            let dynamic = term.downcast_ref::<DynamicFilterPhysicalExpr>()?;
+            let (expr, key) = filter
+                .exprs
+                .iter()
+                .zip(&filter.columns)
+                .find(|(expr, _)| expr.expression_id() == dynamic.expression_id())?;
+            let column = key.downcast_ref::<Column>()?;
+            let distinct = statistics
+                .column_statistics
+                .get(column.index())
+                .and_then(|stats| stats.distinct_count.get_value());
+            // The Parquet decoder skips runs averaging at least 32 rows. Scattered matches
+            // create two runs apiece. Allow a factor of two for skew before delaying readers,
+            // so at most one row in 128 should match. Without a distinct estimate, only
+            // try cheap fixed-width keys.
+            let selective = match distinct {
+                Some(&values) => values >= limit.saturating_mul(128),
+                None => is_sampled_type(filter.schema.field(column.index()).data_type()),
+            };
+            if selective {
+                selected = Some(expr);
+            }
+        }
+        Some(Self {
+            filter: Arc::clone(selected?),
+            readers,
+            started: AtomicUsize::new(0),
+            deadline: OnceLock::new(),
+        })
+    }
+
+    async fn wait(&self) {
+        let deadline = *self
+            .deadline
+            .get_or_init(|| Instant::now() + Self::MAX_WAIT);
+        if self.started.fetch_add(1, Ordering::Relaxed) < self.readers
+            || self.filter.is_complete()
+            || Instant::now() >= deadline
+        {
+            return;
+        }
+        let _ = timeout_at(deadline, self.filter.wait_complete()).await;
+    }
+}
+
 /// One partition's filtering of its batches.
 struct Admission {
     groups: Vec<Arc<dyn PhysicalExpr>>,
@@ -992,6 +1095,181 @@ mod tests {
                 .admit(&rows, &columns, &mut HashSet::default())
                 .unwrap(),
         )
+    }
+
+    /// A direct Parquet scan with empty partitions. No partition can publish a filter by
+    /// itself, so we can drive publication and the timeout independently of the reader.
+    fn empty_scan(
+        schema: SchemaRef,
+        partitions: usize,
+        predicate: Arc<dyn PhysicalExpr>,
+    ) -> Arc<dyn ExecutionPlan> {
+        use datafusion::datasource::physical_plan::{
+            FileGroup, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        // Model a large input whose readers unexpectedly find no rows.
+        let mut statistics = datafusion::common::Statistics::new_unknown(&schema);
+        statistics.num_rows = datafusion::common::stats::Precision::Inexact(1_000_000);
+        let source = ParquetSource::new(schema)
+            .with_predicate(predicate)
+            .with_pushdown_filters(true);
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .with_statistics(statistics)
+                .with_file_groups(vec![FileGroup::new(vec![]); partitions])
+                .build();
+        DataSourceExec::from_data_source(config)
+    }
+
+    #[test]
+    fn only_a_scan_with_our_filter_and_other_columns_to_spare_waits() {
+        let (_, filter, _) = admitted(2);
+        let (_, other, _) = admitted(2);
+        let scan =
+            |n, f: &KeyFilter| empty_scan(Arc::clone(&filter.schema), n, conjunction(f.dynamic()));
+        assert!(ScanStart::for_input(&scan(32, &other), &filter, 2).is_none());
+        assert!(ScanStart::for_input(&scan(4, &filter), &filter, 2).is_none());
+        let one = Arc::new(filter.schema.project(&[0]).unwrap());
+        let input = empty_scan(one, 32, filter.exprs[0].clone());
+        assert!(ScanStart::for_input(&input, &filter, 2).is_none());
+        // Pushdown may accept only some columns.
+        let input = empty_scan(Arc::clone(&filter.schema), 32, filter.exprs[0].clone());
+        let start = ScanStart::for_input(&input, &filter, 2).unwrap();
+        assert!(Arc::ptr_eq(&start.filter, &filter.exprs[0]));
+    }
+
+    #[test]
+    fn another_predicate_can_leave_too_few_rows_to_fill_the_limit() {
+        let (_, filter, _) = admitted(2);
+        let (_, other, _) = admitted(2);
+        for predicate in [
+            is_null(Arc::clone(&filter.columns[1])).unwrap(),
+            other.exprs[0].clone() as Arc<dyn PhysicalExpr>,
+        ] {
+            let input = empty_scan(
+                Arc::clone(&filter.schema),
+                32,
+                conjunction(filter.dynamic().chain([predicate])),
+            );
+            assert!(ScanStart::for_input(&input, &filter, 2).is_none());
+        }
+    }
+
+    #[test]
+    fn the_filter_must_be_likely_to_skip_other_columns() {
+        use datafusion::common::Statistics;
+        use datafusion::common::stats::Precision;
+        use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+        use datafusion::datasource::source::DataSourceExec;
+
+        let (_, filter, _) = admitted(2);
+        let scan = |key: usize,
+                    distinct: Option<usize>,
+                    rows: Precision<usize>|
+         -> Arc<dyn ExecutionPlan> {
+            let input = empty_scan(Arc::clone(&filter.schema), 32, filter.exprs[key].clone());
+            let (config, _) = parquet_scan(&input).unwrap();
+            let mut statistics = Statistics::new_unknown(&filter.schema);
+            statistics.num_rows = rows;
+            if let Some(values) = distinct {
+                statistics.column_statistics[key].distinct_count = Precision::Inexact(values);
+            }
+            DataSourceExec::from_data_source(
+                FileScanConfigBuilder::from(config.clone())
+                    .with_statistics(statistics)
+                    .build(),
+            )
+        };
+        // Eight of the 32 readers must have a chance to reach the keep-all threshold.
+        let enough = Precision::Inexact(4 * PASS_ALL_AFTER_ROWS);
+        let short = Precision::Inexact(4 * PASS_ALL_AFTER_ROWS - 1);
+        assert!(ScanStart::for_input(&scan(0, None, short), &filter, 2).is_none());
+        assert!(ScanStart::for_input(&scan(0, None, Precision::Absent), &filter, 2).is_none());
+        // No useful distinct estimate for the string. A fixed-width column that did not
+        // reach the scan is no reason to wait for it.
+        assert!(ScanStart::for_input(&scan(1, None, enough), &filter, 2).is_none());
+        assert!(ScanStart::for_input(&scan(1, Some(1024), enough), &filter, 2).is_some());
+        // The same key can be selective for a small limit and dense for a larger one.
+        let input = scan(0, Some(256), enough);
+        assert!(ScanStart::for_input(&input, &filter, 2).is_some());
+        assert!(ScanStart::for_input(&input, &filter, 3).is_none());
+        assert!(ScanStart::for_input(&input, &filter, 0).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readers_start_on_poll_and_resume_when_the_scan_filter_completes() {
+        use futures::FutureExt;
+
+        for restrict in [false, true] {
+            let (_, filter, converter) = admitted(2);
+            let input = empty_scan(
+                Arc::clone(&filter.schema),
+                32,
+                conjunction(filter.dynamic()),
+            );
+            let limit = GroupLimitExec::with_scan_filters(
+                input,
+                filter.columns.clone(),
+                2,
+                filter.dynamic().collect(),
+            )
+            .unwrap();
+            let start = limit.scan_start.as_ref().unwrap();
+            let context = Arc::new(TaskContext::default());
+            let mut streams = (0..32)
+                .map(|p| limit.execute(p, Arc::clone(&context)).unwrap())
+                .collect::<Vec<_>>();
+            assert!(start.deadline.get().is_none());
+            // The last streams constructed are the first to be polled.
+            for stream in streams.iter_mut().rev().take(start.readers) {
+                assert!(matches!(stream.next().now_or_never(), Some(None)));
+            }
+            let mut next = std::pin::pin!(streams[0].next());
+            assert!(futures::poll!(&mut next).is_pending());
+            if restrict {
+                let rows = [(1, None), (2, Some("x")), (3, None), (4, None)];
+                assert_eq!(
+                    admit(&limit.admitted, &converter, &rows),
+                    [true, true, false, false]
+                );
+            } else {
+                limit.keep_all();
+            }
+            assert!(matches!(
+                futures::poll!(&mut next),
+                std::task::Poll::Ready(None)
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_or_cancelled_readers_cost_at_most_one_wait_for_the_whole_scan() {
+        use futures::FutureExt;
+
+        let (_, filter, _) = admitted(2);
+        let input = empty_scan(
+            Arc::clone(&filter.schema),
+            64,
+            conjunction(filter.dynamic()),
+        );
+        let start = ScanStart::for_input(&input, &filter, 2).unwrap();
+        for _ in 0..start.readers {
+            assert!(start.wait().now_or_never().is_some());
+        }
+        let mut waiting = std::pin::pin!(start.wait());
+        assert!(futures::poll!(&mut waiting).is_pending());
+        tokio::time::advance(ScanStart::MAX_WAIT / 2).await;
+        let mut later = std::pin::pin!(start.wait());
+        assert!(futures::poll!(&mut later).is_pending());
+        tokio::time::advance(ScanStart::MAX_WAIT / 2 + Duration::from_millis(1)).await;
+        assert!(futures::poll!(&mut waiting).is_ready());
+        assert!(futures::poll!(&mut later).is_ready());
+        assert!(start.wait().now_or_never().is_some());
+        // The wait only schedules readers. The producer can still publish the real filter.
+        assert!(!start.filter.is_complete());
     }
 
     #[test]
