@@ -655,8 +655,8 @@ impl TaskStream {
             && let Some(timer) = self.timer.take()
         {
             let expected = self.tasks.get(self.index).and_then(|task| task.expected);
-            self.query.cluster.finish_task(timer, expected);
-            if let Some(work) = self.tasks.get(self.index).and_then(|task| task.work)
+            if self.query.cluster.finish_task(timer, expected)
+                && let Some(work) = self.tasks.get(self.index).and_then(|task| task.work)
                 && self.attempt == 0
                 && let Some(receiver) = &self.receiver
                 && !receiver.trailer().is_empty()

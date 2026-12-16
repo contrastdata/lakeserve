@@ -25,7 +25,7 @@ use crate::placements::Placements;
 use crate::reports::Reports;
 use crate::shedding::{Shares, Shedding};
 use crate::steer::Brokers;
-use crate::task_times::{Recent, TaskTimer, TaskTimes};
+use crate::task_times::{QueryLoad, Recent, TaskTimer, TaskTimes};
 
 /// The coordinator's handle on the cluster; cheap to clone.
 #[derive(Clone)]
@@ -96,9 +96,19 @@ impl std::fmt::Debug for Cluster {
 struct Choices {
     placements: HashMap<u64, crate::planner::Memory>,
     executions: HashMap<u64, crate::planner::History>,
+    queries: QueryLoad,
 }
 
 const MAX_CHOICES: usize = 1 << 16;
+
+/// Held through execution, including a rerun after losing a worker.
+pub(crate) struct RunningQuery(Cluster);
+
+impl Drop for RunningQuery {
+    fn drop(&mut self) {
+        self.0.choices().queries.finish(Instant::now());
+    }
+}
 
 impl Cluster {
     /// The cluster of `coordinator`'s workers.
@@ -224,10 +234,10 @@ impl Cluster {
     }
 
     /// Records that the task of `timer` finished now, estimated to take `expected` seconds on an
-    /// idle worker, if it was.
-    pub(crate) fn finish_task(&self, timer: TaskTimer, expected: Option<f64>) {
+    /// idle worker, if it was. Returns whether other coordinators left the worker idle.
+    pub(crate) fn finish_task(&self, timer: TaskTimer, expected: Option<f64>) -> bool {
         let others = self.others_running(timer.worker());
-        timer.finish(expected, others);
+        timer.finish(expected, others)
     }
 
     /// The tasks that other coordinators run on `worker`, as its last report gave them; none if
@@ -276,6 +286,15 @@ impl Cluster {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    pub(crate) fn start_query(&self) -> RunningQuery {
+        self.choices().queries.start();
+        RunningQuery(self.clone())
+    }
+
+    pub(crate) fn quiet(&self, counted: bool) -> bool {
+        self.choices().queries.quiet(counted, Instant::now())
+    }
+
     pub(crate) fn previous_choice(
         &self,
         key: u64,
@@ -312,12 +331,17 @@ impl Cluster {
     }
 
     pub(crate) fn observe_work(&self, key: u64, sample: lakeserve_mesh::proto::TaskCost) {
-        let executions = &mut self.choices().executions;
+        let mut choices = self.choices();
+        let now = Instant::now();
+        // A query that arrived later may already have finished.
+        if !choices.queries.quiet(true, now) {
+            return;
+        }
+        let executions = &mut choices.executions;
         if executions.len() >= MAX_CHOICES {
             executions.clear();
         }
-        let history =
-            crate::planner::History::observe(executions.get(&key).copied(), sample, Instant::now());
+        let history = crate::planner::History::observe(executions.get(&key).copied(), sample, now);
         executions.insert(key, history);
     }
 

@@ -975,7 +975,10 @@ fn whole_or_spread<'a>(
     // its own. Use the usual locality and queue costs then, without even
     // hashing the expressions or asking the worker for a sample.
     let work = scan
-        .filter(|_| recent.iter().all(|worker| worker.running == 0.0))
+        .filter(|_| {
+            recent.iter().all(|worker| worker.running == 0.0)
+                && cluster.quiet(weighing == Weighing::Place)
+        })
         .and_then(|(plan, scans)| execution_key(plan, scans, ranges, decoded));
     let (previous, history) = cluster.previous_choice(ranges, work);
     let measured =

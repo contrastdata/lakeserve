@@ -32,7 +32,8 @@ When a worker sheds load and other processes are using at least a quarter of its
 unbucketed S3 scans with peer caches and at least four ranges per worker can use
 estimated finish times. This covers large scans and small scans spread using
 [measured CPU costs](performance-tuning.md). The coordinator uses those measurements
-when the workers have no outstanding Lakeserve tasks. It divides the measured work
+when the workers have no outstanding Lakeserve tasks and the coordinator has seen no
+overlap between queries in the last five seconds. It divides the measured work
 among ranges in proportion to their bytes and among the scan streams on each core.
 A nondefault scan rate still takes precedence. A burst from Lakeserve's own queries
 can shift from one worker to another while a placement is running. Without evidence

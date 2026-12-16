@@ -1169,6 +1169,35 @@ async fn only_the_measured_query_spreads_its_small_scan() {
 }
 
 #[tokio::test]
+async fn concurrent_placements_cannot_both_spend_idle_capacity_or_teach_the_next_scan() {
+    let workers = [worker("a", 4), worker("b", 4)];
+    let options = DistributedOptions::default();
+    let placer = planner(&workers, &options).await;
+    let cluster = &placer.query.cluster;
+    let scan = files_of("t", 16, 256 << 10);
+    let scans = SingleWorkerScans::of(&scan, 0).unwrap().unwrap();
+    let weigh =
+        |when| single_worker_ranking(cluster, &scan, &scans, true, &workers, &options, when);
+    let first = cluster.start_query();
+    let key = weigh(Weighing::Place).work.unwrap();
+    // The first query hasn't dispatched any tasks yet.
+    assert_eq!(weigh(Weighing::Predict).work, None);
+    let second = cluster.start_query();
+    assert_eq!(weigh(Weighing::Place).work, None);
+    drop(second);
+    cluster.observe_work(
+        key,
+        lakeserve_mesh::proto::TaskCost {
+            cpu_us: 400_000,
+            elapsed_us: 120_000,
+        },
+    );
+    assert!(cluster.previous_choice(0, Some(key)).1.is_none());
+    drop(first);
+    assert_eq!(weigh(Weighing::Predict).work, None);
+}
+
+#[tokio::test]
 async fn a_limit_skips_learning_but_does_not_spend_switching_savings_twice() {
     let workers = [worker("a", 4), worker("b", 4)];
     let options = DistributedOptions::default();

@@ -81,16 +81,19 @@ the coordinator can raise its estimate using recent executions of the same filte
 and aggregates. A limit, an ordered or bucketed scan, a join or a hash exchange disqualifies
 the plan.
 
-The coordinator learns and uses these costs only when the workers have no outstanding tasks
-at placement. A long scan can then use idle workers to finish sooner. When queries overlap,
-giving the scan more workers can make a later short query wait on every worker. Placement
-then uses the ordinary estimates from bytes, locality and queues. It can still spread a scan
-over the workers holding its ranges. The next idle placement can use any unexpired samples.
+The coordinator uses these costs when a scan can use spare workers without making short queries
+wait. It checks outstanding tasks and counts queries from placement through the end of their
+result streams. If queries overlap, it discards their samples and waits until five seconds
+after the last one ends to use learned costs again. This covers gaps in bursts even when the
+workers look idle at placement. Queries keep running with the ordinary estimates from bytes,
+locality and queues, which can still favor spreading a scan over workers holding its ranges.
+An isolated query can use several workers without starting that five-second window.
 
 When one worker runs the entire query successfully, its final message can report elapsed time
 and the time the query's tasks spent running in CPU slots. This excludes waiting for slots and
 work attributed to other queries. It estimates CPU use because a task can be descheduled while
-holding a slot. With CPU slots off, the coordinator keeps its usual estimate.
+holding a slot. With CPU slots off, the coordinator keeps its usual estimate. It also ignores
+a sample if the worker reports work from other coordinators at the start or end of the task.
 
 Both of the last two samples must average at least one busy core. The coordinator uses the
 lower of the two costs. The estimate expires after two minutes. The savings toward switching
