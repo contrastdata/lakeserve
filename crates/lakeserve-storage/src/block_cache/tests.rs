@@ -1335,8 +1335,11 @@ fn cached_probes_neither_fetch_nor_wait_for_disk() {
         let requests = store.requests();
         let blocking = store.cache.disk_blocking_read_bytes();
         let range = SLICE_SIZE - 20..SLICE_SIZE + 12;
+        let before = store.cache.lookup_metrics();
         let bytes = store.cached_probe(&meta, &range).unwrap();
         assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+        let served = store.cache.lookup_metrics();
+        assert!(served[1].2 > before[1].2);
         assert!(
             store
                 .cached_probe(&meta, &(BLOCK_SIZE..BLOCK_SIZE + 32))
@@ -1347,11 +1350,16 @@ fn cached_probes_neither_fetch_nor_wait_for_disk() {
                 .cached_probe(&meta, &(meta.size..meta.size + 1))
                 .is_none()
         );
+        assert!(store.cached_probe(&meta, &(0..SLICE_SIZE + 1)).is_none());
         let tag = meta.e_tag.replace("other-version".into());
         assert!(store.cached_probe(&meta, &range).is_none());
         meta.e_tag = tag;
+        let version = meta.version.replace("other-version".into());
+        assert!(store.cached_probe(&meta, &range).is_none());
+        meta.version = version;
         drop_pages(&store.block_file(0).unwrap());
         assert!(store.cached_probe(&meta, &range).is_none());
+        assert_eq!(store.cache.lookup_metrics(), served);
         assert_eq!(store.cache.disk_blocking_read_bytes(), blocking);
         assert_eq!(store.requests(), requests);
 

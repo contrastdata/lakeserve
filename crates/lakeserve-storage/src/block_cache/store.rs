@@ -307,15 +307,28 @@ impl BlockCacheObjectStore {
         let files = self.cache.files.as_ref()?;
         let key = self.location_key(&meta.location);
         let object = self.cache.known(&key)?;
-        if !object.is_version_of(meta) || range.is_empty() || range.end > meta.size {
+        if !object.is_version_of(meta)
+            || (meta.version.is_some() && meta.version != object.meta.version)
+            || range.is_empty()
+            || range.end > meta.size
+            || range.end - range.start > SLICE_SIZE
+        {
             return None;
         }
         let pieces = self.cached_pieces(files, &object, range, Unit::Slice, None)?;
-        self.record_pieces(&pieces);
-        match files.start_read(PiecesRead::new(pieces)).ok()? {
-            Reading::Read(bytes) => Some(bytes),
-            Reading::Waiting(_) => None,
+        // A probe covers at most one slice's worth of bytes, possibly across a
+        // boundary. A failed attempt leaves accounting to the ordinary read.
+        let mut tiers = [None; 2];
+        for (index, piece) in pieces.iter().enumerate() {
+            *tiers.get_mut(index)? = Some(piece.block.tier());
         }
+        let Reading::Read(bytes) = files.start_read(PiecesRead::new(pieces)).ok()? else {
+            return None;
+        };
+        for tier in tiers.into_iter().flatten() {
+            self.record(tier, 1);
+        }
+        Some(bytes)
     }
 
     /// The bytes of `ranges` of the object at `location` that the cache holds, as reads know

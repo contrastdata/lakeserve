@@ -19,7 +19,7 @@ use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::bloom_filter::Sbbf;
 use datafusion::parquet::data_type::Int64Type;
 use datafusion::parquet::file::metadata::ParquetMetaDataReader;
-use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use datafusion::parquet::file::writer::SerializedFileWriter;
 use datafusion::parquet::schema::parser::parse_message_type;
 use datafusion::physical_expr::PhysicalExpr;
@@ -140,16 +140,21 @@ impl ObjectStore for ControlledStore {
 
 /// A Parquet file of one Int64 column `id` holding `values`, with a Bloom filter per group.
 pub(super) fn file_with_bloom_filter(values: Range<i64>) -> Result<Bytes> {
+    bloom_file(values, EnabledStatistics::Page, true)
+}
+
+fn bloom_file(values: Range<i64>, statistics: EnabledStatistics, bloom: bool) -> Result<Bytes> {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![Arc::new(Int64Array::from_iter_values(values))],
     )?;
     let properties = WriterProperties::builder()
+        .set_statistics_enabled(statistics)
         .set_max_row_group_row_count(Some(200_000))
-        .set_bloom_filter_enabled(true)
         .set_bloom_filter_max_ndv(200_000)
         .set_bloom_filter_fpp(0.01)
+        .set_bloom_filter_enabled(bloom)
         .build();
     let mut out = vec![];
     let mut writer = ArrowWriter::try_new(&mut out, schema, Some(properties))?;
@@ -316,7 +321,8 @@ async fn small_filters_do_not_dilute_selective_local_probes() -> Result<()> {
 #[tokio::test]
 async fn a_remote_probe_must_rule_out_every_group_including_the_cached_tail() -> Result<()> {
     for rows in [1_000, 201_000] {
-        let data = file_with_bloom_filter(0..rows)?;
+        // With no bounds the filters must supply the entire proof.
+        let data = bloom_file(0..rows, EnabledStatistics::None, true)?;
         let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
         let filters = metadata
             .row_groups()
@@ -385,6 +391,106 @@ async fn a_remote_probe_must_rule_out_every_group_including_the_cached_tail() ->
             assert_eq!(reads.len(), if rows > 1_000 { 2 } else { 0 });
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_bounds_only_supplement_remote_bloom_probes() -> Result<()> {
+    for bloom in [false, true] {
+        let data = bloom_file(0..201_000, EnabledStatistics::Page, bloom)?;
+        let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
+        assert_eq!(metadata.num_row_groups(), 2);
+        let store = Arc::new(InMemory::new());
+        let file = same_files(&store, &data, 1).await?.remove(0);
+        let store = store as Arc<dyn ObjectStore>;
+        let cached: Arc<CachedProbe> = Arc::new(|_, _| None);
+        // Both groups exclude -1. Without the bounds check the small last
+        // filter leaves the file to the scan, even on a large-filter miss.
+        for (local, cache, pruned) in [
+            (true, Some(Arc::clone(&cached)), false),
+            (false, None, false),
+            (false, Some(cached), bloom),
+        ] {
+            let probing = Probing::new(local, cache);
+            let kept = id_equals(-1)?
+                .probe(&store, &file, &metadata, &probing)
+                .await;
+            assert_eq!(kept.is_none(), pruned);
+            assert_eq!(probing.any_filtered(), bloom);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_probes_skip_only_groups_outside_every_required_value() -> Result<()> {
+    use datafusion::arrow::array::Int32Array;
+    use datafusion::logical_expr::{col, lit};
+    use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+    use datafusion::physical_expr::planner::logical2physical;
+
+    // The lookup's column was renamed, reordered and widened from int. The
+    // other column now has its name and disjoint bounds in every group.
+    let field = |name, ty, id: i32| {
+        Field::new(name, ty, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.into(),
+            id.to_string(),
+        )]))
+    };
+    let physical = Arc::new(Schema::new(vec![
+        field("id", DataType::Int32, 2),
+        field("old", DataType::Int32, 1),
+    ]));
+    let props = WriterProperties::builder()
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_max_ndv(100_000)
+        .build();
+    let mut writer = ArrowWriter::try_new(vec![], Arc::clone(&physical), Some(props))?;
+    for values in [0..100_000, 200_000..201_000] {
+        writer.write(&RecordBatch::try_new(
+            Arc::clone(&physical),
+            vec![
+                Arc::new(Int32Array::from(vec![-42; values.len()])),
+                Arc::new(Int32Array::from_iter_values(values.map(|n| n * 2))),
+            ],
+        )?)?;
+        writer.flush()?;
+    }
+    let data = Bytes::from(writer.into_inner()?);
+    let metadata = Arc::new(ParquetMetaDataReader::new().parse_and_finish(&data)?);
+    let store = Arc::new(InMemory::new());
+    let file = same_files(&store, &data, 1).await?.remove(0);
+    let store = store as Arc<dyn ObjectStore>;
+    let logical = Arc::new(Schema::new(vec![field("id", DataType::Int64, 1)]));
+    let filter = Sbbf::read_from_column_chunk(metadata.row_group(0).column(1), &data)?
+        .expect("large filter");
+    let miss = i64::from(
+        (1_i32..1_000)
+            .step_by(2)
+            .find(|n| !filter.check(n))
+            .expect("miss"),
+    );
+    let probing = Probing::new(false, Some(Arc::new(|_, _| None)));
+    for (keys, ranges) in [
+        (vec![0], Some(2)),             // the first group includes its minimum
+        (vec![199_998], Some(2)),       // and its maximum
+        (vec![miss], None),             // Bloom miss plus bounds on the tail
+        (vec![250_000], None),          // between the two groups
+        (vec![400_000], Some(0)),       // only the uncached tail can match
+        (vec![miss, 401_998], Some(3)), // one IN key in each group
+    ] {
+        let expr = col("id").in_list(keys.iter().copied().map(lit).collect(), false);
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&logical))
+            .try_build(logical2physical(&expr, &logical))?;
+        let pruning = BloomPruning {
+            predicate: Arc::new(predicate),
+            file_schema: Arc::clone(&logical),
+        };
+        let reads = pruning.probe(&store, &file, &metadata, &probing).await;
+        assert_eq!(reads.map(|reads| reads.len()), ranges, "{keys:?}");
+    }
+    assert!(probing.any_filtered());
     Ok(())
 }
 
