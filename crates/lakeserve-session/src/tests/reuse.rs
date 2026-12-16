@@ -2623,6 +2623,22 @@ async fn the_pages_of_a_window_take_the_rows_that_the_first_of_them_sorted() -> 
 }
 
 #[tokio::test]
+async fn a_top_n_with_a_computed_column_keeps_its_result() -> Result<()> {
+    let reusing = spread(0).await?;
+    reusing.set("lakeserve.reuse.rows", "true")?;
+    let query = "SELECT k, v, CAST(v AS DOUBLE) AS x FROM spread ORDER BY v DESC LIMIT 10";
+    let (first, kept) = reusing.answer(query, true).await?;
+    assert_eq!(kept, KEPT);
+    assert_eq!(reusing.answer(query, true).await?, (first.clone(), TOOK));
+    reusing.sql("INSERT INTO spread VALUES (0, 1000)").await?;
+    let (changed, kept) = reusing.answer(query, true).await?;
+    assert_ne!(changed, first);
+    assert_eq!(kept, KEPT);
+    assert_eq!(reusing.answer(query, true).await?, (changed, TOOK));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_page_read_with_late_materialization_is_not_cut_from_a_window() -> Result<()> {
     let reusing = spread(500).await?;
     // The first page merges the hundred first facts of each partition, of which it reads the
