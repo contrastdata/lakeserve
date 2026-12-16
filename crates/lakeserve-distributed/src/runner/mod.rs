@@ -64,6 +64,7 @@ pub use self::admission::{MEMORY_ADMISSION, MemoryAdmissionCounters, WAIT_BUCKET
 pub use self::background::BackgroundOptions;
 use self::background::{Background, RERUN_MEMORY_WAIT, polled_on};
 use self::group_limits::explained_group_limits;
+pub(crate) use self::join_pruning::RowGroupBounds;
 pub use self::join_pruning::{JOIN_PRUNING, JoinPruningCounters};
 use self::local::{LocalQueries, LocalQuery, prepare_here};
 pub use self::repeated_parts::{REPEATED_PARTS, RepeatedPartsCounters};
