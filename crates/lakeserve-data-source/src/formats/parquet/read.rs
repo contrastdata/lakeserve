@@ -332,9 +332,9 @@ impl ReadFormat for ParquetReadFormat {
             .config_options()
             .execution
             .time_zone
-            .clone()
-            .unwrap_or_else(|| "UTC".to_string());
-        let inferred_key = InferredKey::new(&self.options, &session_timezone, files);
+            .as_ref()
+            .map_or("UTC", |tz| tz.as_str());
+        let inferred_key = InferredKey::new(&self.options, session_timezone, files);
         if let Some(schema) = inferred_schemas().get(&inferred_key) {
             return Ok(schema);
         }
