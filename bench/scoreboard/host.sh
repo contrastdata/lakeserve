@@ -75,4 +75,10 @@ for label, arm in json.load(open('/data/input/meta.json'))['arms'].items():
 python3 "$board/run.py" $arms --plan "$plan" --bench /data/input/bench --tpcds-queries /data/input/tpc-ds \
   --warehouse /data/warehouse --out /data/out > /data/out/run.log 2>&1
 aws s3 cp --quiet --recursive /data/out "$out" --exclude 'scratch/*' --exclude 'logs/*'
+# Each extra workload starts its own processes. None of its times enter the suite scores.
+python3 "$board/latency.py" $arms --warehouse /data/warehouse --out /data/out --pairs 4 > /data/out/latency.log 2>&1 || {
+  aws s3 cp --quiet --recursive /data/out "$out" --exclude 'scratch/*' --exclude 'logs/*'
+  finish FAILED 'additional latency check failed, see latency.log'
+}
+aws s3 cp --quiet --recursive /data/out "$out" --exclude 'scratch/*' --exclude 'logs/*'
 finish DONE
