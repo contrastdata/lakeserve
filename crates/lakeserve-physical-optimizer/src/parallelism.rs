@@ -153,7 +153,7 @@ fn simple_aggregate(aggregate: &AggregateExec) -> bool {
 /// multiply its probe rows. Both sides must qualify and receive the same
 /// target. A general join, a full sort, an explicit repartition, a writer
 /// or an unfamiliar operator leaves the whole plan unchanged.
-fn scan_target(
+pub(super) fn scan_target(
     plan: &Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
     prepared: bool,

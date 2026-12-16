@@ -13,16 +13,15 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::functions::core::coalesce;
 use datafusion::functions_aggregate::average::Avg;
 use datafusion::functions_aggregate::count::{Count, count_udaf};
 use datafusion::functions_aggregate::sum::{Sum, sum_udaf};
 use datafusion::logical_expr::{AggregateUDF, Operator};
+use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion::physical_expr::expressions::{
-    BinaryExpr, CaseExpr, CastExpr, Column, Literal, cast, lit,
+    BinaryExpr, CaseExpr, CastExpr, Column, Literal, cast, is_not_null, lit,
 };
-use datafusion::physical_expr::{PhysicalExprRef, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -244,7 +243,7 @@ fn rewrite(
     {
         return Ok(None);
     }
-    combine(last, partial, Arc::clone(value), rows, config, query_memory)
+    combine(last, partial, Arc::clone(value), rows, query_memory)
 }
 
 // The extra hash aggregation needs large inputs and many values per group
@@ -314,7 +313,6 @@ fn combine(
     partial: &AggregateExec,
     value: PhysicalExprRef,
     rows: usize,
-    config: &ConfigOptions,
     query_memory: Option<u64>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let input = partial.input();
@@ -393,12 +391,13 @@ fn combine(
     for (expr, index) in partial.aggr_expr().iter().zip(outputs) {
         let mut result = column(&schema, index);
         if !expr.is_distinct() && expr.fun().inner().is::<Count>() {
-            // Every group has a count, but SUM's field is nullable.
-            result = Arc::new(ScalarFunctionExpr::try_new(
-                coalesce(),
-                vec![result, lit(0i64)],
-                &schema,
-                Arc::new(config.clone()),
+            // Every group has a count, but SUM's field is nullable. Use
+            // a native expression here. A scalar UDF under a top-k would
+            // make automatic parallelism keep the full exchange width.
+            result = Arc::new(CaseExpr::try_new(
+                None,
+                vec![(is_not_null(Arc::clone(&result))?, result)],
+                Some(lit(0i64)),
             )?);
         } else if expr.fun().inner().is::<Avg>() || expr.fun().inner().is::<SparkAvg>() {
             let count = column(&schema, index + 1);
@@ -530,15 +529,10 @@ mod tests {
             .ok_or_else(|| {
                 datafusion::common::internal_datafusion_err!("expected partial aggregate")
             })?;
-        let result = combine(
-            last,
-            partial,
-            column(&batch.schema(), 1),
-            10,
-            &config(),
-            None,
-        )?
-        .ok_or_else(|| datafusion::common::internal_datafusion_err!("expected mixed rewrite"))?;
+        let result =
+            combine(last, partial, column(&batch.schema(), 1), 10, None)?.ok_or_else(|| {
+                datafusion::common::internal_datafusion_err!("expected mixed rewrite")
+            })?;
         assert_eq!(result.schema(), plan.schema());
         let result = EnsureRequirements::new().optimize(result, &config())?;
         let rows = collect(result, Arc::new(TaskContext::default())).await?;
@@ -668,6 +662,31 @@ mod tests {
             &large,
             &rule.optimize(Arc::clone(&large), &config())?
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_counts_under_a_top_k_keeps_the_local_exchange_budget() -> Result<()> {
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        use crate::parallelism::scan_target;
+
+        let rule = ParallelDistinct {
+            scope: Arc::new(AutoDistinctRewrite::new(Deployment::SingleProcess)),
+            query_memory: None,
+        };
+        let mut config = config();
+        config.execution.target_partitions = 192;
+        let input = scan(Precision::Exact(32 << 20), 96 << 20, 1 << 20, true)?;
+        let order =
+            LexOrdering::new([PhysicalSortExpr::new_default(column(&input.schema(), 1))])
+                .ok_or_else(|| datafusion::common::internal_datafusion_err!("missing ordering"))?;
+        let top: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(order, input).with_fetch(Some(10)));
+        let plan = rule.optimize(Arc::clone(&top), &config)?;
+        assert!(!Arc::ptr_eq(&plan, &top));
+        assert_eq!(scan_target(&plan, &config, false), Some(64));
         Ok(())
     }
 
