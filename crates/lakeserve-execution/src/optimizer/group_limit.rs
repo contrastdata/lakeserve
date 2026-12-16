@@ -486,9 +486,9 @@ mod tests {
     }
 
     /// A session that runs the rule before the filter pushdown of the dynamic filters, as a
-    /// server does, over a Parquet file of `k1`, `k2`, `f` (with NaN) and `v` in row groups of
+    /// server does, over Parquet files of `k1`, `k2`, `f` (with NaN) and `v` in row groups of
     /// 100 rows.
-    async fn parquet_session() -> (SessionContext, DataFrame) {
+    async fn parquet_session(files: usize) -> (SessionContext, DataFrame) {
         let mut options = default_session_options();
         options.execution.parquet.pushdown_filters = true;
         let mut rules = PhysicalOptimizer::new().rules;
@@ -498,12 +498,12 @@ mod tests {
             .unwrap();
         rules.insert(post, Arc::new(GroupLimit));
         let state = SessionStateBuilder::new()
-            .with_config(SessionConfig::from(options).with_target_partitions(4))
+            .with_config(SessionConfig::from(options).with_target_partitions(files.max(4)))
             .with_default_features()
             .with_physical_optimizer_rules(rules)
             .build();
         let session = SessionContext::new_with_state(state);
-        let rows = 0..2_000_i64;
+        let rows = 0..10_000_i64;
         let schema = Arc::new(Schema::new(vec![
             Field::new("k1", DataType::Int64, false),
             Field::new("k2", DataType::Utf8, true),
@@ -540,10 +540,13 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         let store = InMemory::new();
-        store
-            .put(&Path::from("t/a.parquet"), bytes.into())
-            .await
-            .unwrap();
+        let payload = datafusion::object_store::PutPayload::from(bytes);
+        for file in 0..files {
+            store
+                .put(&Path::from(format!("t/{file}.parquet")), payload.clone())
+                .await
+                .unwrap();
+        }
         let url = ObjectStoreUrl::parse("memory://").unwrap();
         session
             .runtime_env()
@@ -565,9 +568,10 @@ mod tests {
         (displayable(plan.as_ref()).indent(true).to_string(), batches)
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
     async fn the_scan_skips_other_groups_by_their_values_but_not_by_float_columns() {
-        let (session, table) = parquet_session().await;
+        // Every group spans both the readers that find the groups and the readers that wait.
+        let (session, table) = parquet_session(32).await;
         let by = |groups: Vec<Expr>, fetch: Option<usize>| {
             let frame = table
                 .clone()
@@ -587,6 +591,7 @@ mod tests {
         let (limited, rows) = groups_of(&limited);
         assert_eq!(rows, 5);
         assert_whole(&limited, &all);
+        assert!(plan.contains("file_groups={32 groups"), "{plan}");
         // Once full, the scan's filter holds the admitted values.
         assert!(plan.contains("GroupLimitExec: limit=5"), "{plan}");
         assert!(plan.contains("DynamicFilter [ k1@0 IN (SET)"), "{plan}");
@@ -619,7 +624,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_limit_below_the_grouping_has_no_scan_filter_below_it() {
-        let (session, table) = parquet_session().await;
+        let (session, table) = parquet_session(1).await;
         let first = table.limit(0, Some(300)).unwrap();
         let grouped = |frame: DataFrame| {
             frame

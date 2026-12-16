@@ -5,7 +5,7 @@ queries computed, without tuning. [Session settings](sql-settings.md) lists ever
 
 ## Parallelism
 
-A query is planned in one partition per core of the processes that run it:
+Planning starts with one partition per core of the processes that run a query.
 
 - A coordinator without workers uses its own cores.
 - A coordinator with workers uses one worker's cores. Workers of a cluster should be alike.
@@ -14,11 +14,53 @@ A query is planned in one partition per core of the processes that run it:
   scans its share in `lakeserve.distributed.scan_partitions_per_core` (default 4) partitions per
   core.
 
+On a server without a mesh and with at least 128 cores, the planner can lower
+the target for a partitioned grouping, a top-K of at most one batch, or a
+partitioned semi or anti equijoin. It adds the row counts available for
+unordered local files and in-memory tables before filtering. A scan with
+a pushed predicate can still supply its original row count. Other estimates require
+`execution.use_row_number_estimates_to_optimize_partitioning`.
+
+An exchange with P inputs and P outputs can have P² pairs. To amortize
+the cost of splitting work, the planner budgets about three batches of
+input per pair. It rounds up the square root of the input rows divided by
+three batch sizes. A small top-K uses the same budget to limit the number
+of streams it merges. The budget is a heuristic. A fused aggregate can
+subdivide its partitions internally.
+
+The planner keeps at least 64 partitions when idle. Narrower plans can
+slow down decoding and processing wide rows, even on small inputs. With
+the default batch size of 8,192, an idle 192-core server targets 64 partitions
+for 100 million rows, 128 for 400 million and 192 for a billion. When it
+lowers the target, it also limits it to the query's share of cores at
+planning time, keeping at least 32 partitions under load.
+
+The planner sizes the scan and both sides of each exchange together. It
+does not change an exchange while it runs. The actual number of scan streams
+also depends on file ranges, available row groups, page splitting and load.
+Use `EXPLAIN` to check file groups and exchanges. The session setting continues
+to show the original target.
+
+The planner can resize grouping without aggregates, counts (including
+distinct counts), sums, averages, and numeric or temporal minima and maxima.
+Other aggregates keep the original target. Comparing and retaining long
+strings can be expensive, and sketches can grow much larger in fewer
+partitions. The planner also skips ordered aggregates, null-safe joins and
+joins with residual conditions. A scalar function, a cast to a nonnumeric
+type or `TRY_CAST` on incoming rows keeps the original target. A function
+applied only to the final output does not block sizing.
+
+Scalar-only aggregates, full sorts, general joins, explicit repartitions,
+ordered or limited sources, unknown input sizes, remote reads and plans that
+declare their own scan partitioning keep the original target. Disabling
+`datafusion.optimizer.repartition_file_scans` also skips automatic reduction.
+The cluster planner still chooses the width of every plan on a mesh.
+
 To force a count, set `execution.default_parallelism` above 0 in the server configuration, set
 `datafusion.execution.target_partitions` in the `session` section, or `SET` that key in a session.
-Every query then uses exactly that many partitions, on the coordinator and the workers, until
-`RESET`. A `repartition(col)` or `REPARTITION` hint without a count also uses the query's
-partitions.
+Every query then uses that target on the coordinator and the workers.
+`RESET` restores the server default. A `repartition(col)` or `REPARTITION` hint
+without a count also uses the query's partitions.
 
 Lakeserve accepts `spark.sql.shuffle.partitions` from Spark clients but ignores it.
 

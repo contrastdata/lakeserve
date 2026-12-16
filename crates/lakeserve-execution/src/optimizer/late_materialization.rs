@@ -60,42 +60,15 @@ impl PhysicalOptimizerRule for LateMaterialization {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let options = LakeserveOptions::of(config)?;
-        let (max_rows, min_bytes) = (
-            options.optimizer.late_materialization_max_rows,
-            options.optimizer.late_materialization_min_bytes,
-        );
-        let reuse = &options.reuse;
-        let window = (reuse.enabled && reuse.subplans && reuse.pagination_window > 0)
-            .then_some(reuse.pagination_window);
-        if max_rows == 0 {
-            return Ok(plan);
-        }
-        let config = Arc::new(config.clone());
-        plan.transform_down(|node| {
-            // A page that the session cuts from a window keeps the window's rows whole, which
-            // later pages take.
-            if let Some(window) = window
-                && is_window_page(&node, window)
-            {
-                return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
-            }
-            let rewritten = match kept_rows(&node) {
-                // A plan that cannot be rewritten runs as it is.
-                Some(rows) if rows <= max_rows => fetched_late(&node, rows, min_bytes, &config)
-                    .unwrap_or_else(|error| {
-                        log::warn!("not reading the rows of a top-N late: {error}");
-                        None
-                    }),
-                _ => None,
-            };
-            Ok(match rewritten {
-                // The scans below read what the top-N needs.
-                Some(plan) => Transformed::new(plan, true, TreeNodeRecursion::Jump),
-                None => Transformed::no(node),
-            })
-        })
-        .map(|transformed| transformed.data)
+        let reuse = &LakeserveOptions::of(config)?.reuse;
+        // A row id uses input_file_name(), which deliberately has no fingerprint. Keep
+        // the existing plan for a mixed projection until the result lookup is done.
+        let scans = if reuse.enabled && (reuse.rows || reuse.subplans) {
+            Scans::Plain
+        } else {
+            Scans::All
+        };
+        rewrite(plan, config, scans)
     }
 
     fn name(&self) -> &str {
@@ -105,6 +78,82 @@ impl PhysicalOptimizerRule for LateMaterialization {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scans {
+    Plain,
+    Mixed,
+    All,
+}
+
+/// After a miss the original plan already has the key by which to keep the result.
+/// The narrow scan still receives the dynamic predicates pushed into the original
+/// scan. Only its output projection changes.
+pub(crate) fn fetch_on_miss(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    rewrite(plan, config, Scans::Mixed)
+}
+
+fn rewrite(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+    scans: Scans,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let options = LakeserveOptions::of(config)?;
+    let (max_rows, min_bytes) = (
+        options.optimizer.late_materialization_max_rows,
+        options.optimizer.late_materialization_min_bytes,
+    );
+    let reuse = &options.reuse;
+    let window = (reuse.enabled && reuse.subplans && reuse.pagination_window > 0)
+        .then_some(reuse.pagination_window);
+    if max_rows == 0 {
+        return Ok(plan);
+    }
+    let shared = std::cell::OnceCell::new();
+    plan.transform_down(|node| {
+        // On a result miss only revisit the top of the query, never a nested
+        // subplan that would lose its own key, or a scan already narrowed.
+        if scans == Scans::Mixed
+            && !node.is::<ProjectionExec>()
+            && !node.is::<GlobalLimitExec>()
+            && !node.is::<SortPreservingMergeExec>()
+            && !node.is::<SortExec>()
+        {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
+        // A page that the session cuts from a window keeps the window's rows whole, which
+        // later pages take.
+        if let Some(window) = window
+            && is_window_page(&node, window)
+        {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
+        let rewritten = match kept_rows(&node) {
+            // A plan that cannot be rewritten runs as it is.
+            Some(rows) if rows <= max_rows => fetched_late(
+                &node,
+                rows,
+                min_bytes,
+                shared.get_or_init(|| Arc::new(config.clone())),
+                scans,
+            )
+            .unwrap_or_else(|error| {
+                log::warn!("not reading the rows of a top-N late: {error}");
+                None
+            }),
+            _ => None,
+        };
+        Ok(match rewritten {
+            // The scans below read what the top-N needs.
+            Some(plan) => Transformed::new(plan, true, TreeNodeRecursion::Jump),
+            None => Transformed::no(node),
+        })
+    })
+    .map(|transformed| transformed.data)
 }
 
 /// The most rows that `node` returns, if the columns its rows leave out are read above it: a
@@ -391,6 +440,7 @@ fn fetched_late(
     rows: usize,
     min_bytes: u64,
     config: &Arc<ConfigOptions>,
+    scans: Scans,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let schema = top.schema();
     let demand = (0..schema.fields().len())
@@ -412,9 +462,15 @@ fn fetched_late(
     };
     let mut narrowed = vec![];
     for scan in walk.scans.iter().filter(once) {
-        if let Some(scan) =
-            NarrowedScan::of(&scan.scan, &scan.demand, scan.key, rows, min_bytes, config)?
-        {
+        if let Some(scan) = NarrowedScan::of(
+            &scan.scan,
+            &scan.demand,
+            scan.key,
+            rows,
+            min_bytes,
+            config,
+            scans,
+        )? {
             narrowed.push(scan);
         }
     }
@@ -429,16 +485,8 @@ fn fetched_late(
         return Ok(None);
     };
     for scan in narrowed {
-        let Some(&row_id) = scan.demand_of(scan.slot).iter().next() else {
-            return Ok(None);
-        };
         let input_schema = plan.schema();
-        let mut fills = vec![];
-        for (source_column, &column) in scan.fetched.iter().enumerate() {
-            for &position in scan.demand_of(column) {
-                fills.push((position, source_column));
-            }
-        }
+        let fills = scan.fills;
         let fields = (0..input_schema.fields().len())
             .map(
                 |position| match fills.iter().any(|(filled, _)| *filled == position) {
@@ -451,7 +499,7 @@ fn fetched_late(
         plan = Arc::new(RowFetchExec::try_new(
             plan,
             scan.source,
-            row_id,
+            scan.row_id,
             scan.file_bits,
             fills,
             output,
@@ -512,34 +560,20 @@ fn rebuilt(
 struct NarrowedScan {
     /// The address of the scan it replaces.
     address: usize,
-    /// The scan, with a row id in place of column `slot` and NULL in that of the others left
-    /// out.
+    /// The scan, with a row id in place of one column and NULL in the others left out.
     scan: Arc<dyn ExecutionPlan>,
-    /// The scan of the columns left out that the top returns, in the order of `fetched`, then
-    /// the row id, over each of the scan's files once and whole, without its filter: it reads
-    /// rows that passed it.
+    /// The columns to fetch, once per table column, then the row id. Reads each file once
+    /// and whole, without its filter: the rows to fetch passed it.
     source: Arc<dyn ExecutionPlan>,
-    /// The column of the scan that holds the row id.
-    slot: usize,
-    /// The columns of the scan that `source` reads.
-    fetched: Vec<usize>,
+    /// Where the top returns the row id, and which source column fills each output position.
+    row_id: usize,
+    fills: Vec<(usize, usize)>,
     file_bits: u32,
-    demand: Vec<Demand>,
 }
 
 impl NarrowedScan {
-    /// The positions where the top returns column `column` of the scan.
-    fn demand_of(&self, column: usize) -> &BTreeSet<usize> {
-        static NONE: BTreeSet<usize> = BTreeSet::new();
-        match &self.demand[column] {
-            Demand::Passed(positions) => positions,
-            _ => &NONE,
-        }
-    }
-
-    /// `scan`, whose columns the nodes above need as `demand`, narrowed to those they read, if
-    /// it is a Parquet scan of plain columns whose other columns are worth reading for the
-    /// `rows` rows of the top-N only.
+    /// Narrows a Parquet scan if it passes through columns worth fetching for just the
+    /// `rows` rows of the top-N.
     fn of(
         scan: &Arc<dyn ExecutionPlan>,
         demand: &[Demand],
@@ -547,6 +581,7 @@ impl NarrowedScan {
         rows: usize,
         min_bytes: u64,
         config: &Arc<ConfigOptions>,
+        scans: Scans,
     ) -> Result<Option<Self>> {
         let Some((file_scan, parquet)) = parquet_scan(scan) else {
             return Ok(None);
@@ -555,54 +590,75 @@ impl NarrowedScan {
             log::debug!("not fetching a scan's rows late: it has a limit");
             return Ok(None);
         }
-        let Some(read) = parquet.projection().and_then(plain_columns) else {
-            log::debug!("not fetching a scan's rows late: it projects expressions");
+        let Some(projection) = parquet.projection() else {
             return Ok(None);
         };
-        // The columns that the scan filters on, which it decodes anyway, and those of an order
-        // it claims, stay.
-        let mut kept: HashSet<usize> = parquet
-            .filter()
-            .iter()
-            .flat_map(collect_columns)
-            .filter_map(|column| read.iter().position(|&table| table == column.index()))
-            .collect();
-        // The orderings are of the table's columns.
+        let mixed = projection.iter().any(|p| !p.expr.is::<Column>());
+        if (scans == Scans::Plain && mixed) || (scans == Scans::Mixed && !mixed) {
+            return Ok(None);
+        }
+        // Filters and orderings refer to table columns. Keep those columns under every
+        // alias, along with the inputs of expressions evaluated in the scan or above it.
+        // Only a plain column can be replaced: a cast, for instance, may fail on a row
+        // that does not make the top-N.
+        let mut kept = HashSet::new();
+        let mut keep = |expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>| {
+            kept.extend(collect_columns(expr).iter().map(Column::index));
+        };
+        if let Some(filter) = parquet.filter() {
+            keep(&filter);
+        }
         for ordering in &file_scan.output_ordering {
             for sort in ordering.iter() {
-                kept.extend(
-                    collect_columns(&sort.expr).iter().filter_map(|column| {
-                        read.iter().position(|&table| table == column.index())
-                    }),
-                );
+                keep(&sort.expr);
             }
         }
-        let left_out: Vec<usize> = (0..read.len())
-            .filter(|column| !kept.contains(column) && demand[*column] != Demand::Read)
-            .collect();
-        let fetched: Vec<usize> = left_out
-            .iter()
-            .copied()
-            .filter(|&column| matches!(&demand[column], Demand::Passed(_)))
-            .collect();
-        let Some(&slot) = fetched.first() else {
+        for (projected, need) in projection.iter().zip(demand) {
+            if *need == Demand::Read || !projected.expr.is::<Column>() {
+                keep(&projected.expr);
+            }
+        }
+        let table_schema = parquet.table_schema().table_schema();
+        let mut left_out = vec![];
+        let mut fetched = vec![];
+        let mut names = vec![];
+        let mut fills = vec![];
+        let mut by_column = HashMap::new();
+        for (position, projected) in projection.iter().enumerate() {
+            let Some(column) = projected.expr.downcast_ref::<Column>() else {
+                continue;
+            };
+            let index = column.index();
+            if kept.contains(&index) {
+                continue;
+            }
+            left_out.push(position);
+            if let Demand::Passed(outputs) = &demand[position] {
+                // Several outputs may name the same column. Cost and fetch it once.
+                let source = *by_column.entry(index).or_insert_with(|| {
+                    names.push(table_schema.field(index).name().as_str());
+                    fetched.push(position);
+                    fetched.len() - 1
+                });
+                fills.extend(outputs.iter().map(|&output| (output, source)));
+            }
+        }
+        let (Some(&slot), Some(&(row_id, _))) = (fetched.first(), fills.first()) else {
             log::debug!(
                 "not fetching a scan's rows late: the top reads or drops every column it could leave out"
             );
             return Ok(None);
         };
-        let table_schema = parquet.table_schema().table_schema();
-        let names: Vec<&str> = fetched
-            .iter()
-            .map(|&column| table_schema.field(read[column]).name().as_str())
-            .collect();
-        // A filter of the scan drops rows that its statistics count.
-        let key = key
-            .filter(|_| parquet.filter().is_none())
-            .map(|key| OrderKey {
-                column: read[key.column],
+        // The file bounds apply only to a plain order key on an unfiltered scan.
+        let key = key.filter(|_| parquet.filter().is_none()).and_then(|key| {
+            let column = projection.as_ref()[key.column]
+                .expr
+                .downcast_ref::<Column>()?;
+            Some(OrderKey {
+                column: column.index(),
                 ..key
-            });
+            })
+        });
         if min_bytes > 0 && !worth_fetching(file_scan, &names, key, rows, min_bytes) {
             log::debug!(
                 "not fetching a scan's rows late: reading {names:?} for {rows} rows is not worth it"
@@ -645,7 +701,7 @@ impl NarrowedScan {
             let name = schema.field(position).name();
             ProjectionExpr::new(Arc::new(Column::new(name, position)), name.clone())
         };
-        let narrow_columns = (0..read.len()).map(|position| {
+        let narrow_columns = (0..demand.len()).map(|position| {
             let name = schema.field(position).name().clone();
             if position == slot {
                 ProjectionExpr::new(row_id_expr(file_bits, config), name)
@@ -693,10 +749,9 @@ impl NarrowedScan {
             address: Arc::as_ptr(scan) as *const () as usize,
             scan: narrow,
             source,
-            slot,
-            fetched,
+            row_id,
+            fills,
             file_bits,
-            demand: demand.to_vec(),
         }))
     }
 }
@@ -720,19 +775,6 @@ fn is_placeholder_schema(
             };
             narrow.field(position).data_type() == expected
         })
-}
-
-/// The table columns that `projection` reads, if it reads nothing else.
-fn plain_columns(projection: &ProjectionExprs) -> Option<Vec<usize>> {
-    projection
-        .iter()
-        .map(|projected| {
-            projected
-                .expr
-                .downcast_ref::<Column>()
-                .map(|column| column.index())
-        })
-        .collect()
 }
 
 /// How many times fewer bytes reading the columns of the rows kept must take than reading them
@@ -985,7 +1027,7 @@ mod tests {
     use datafusion::object_store::{ObjectStore, ObjectStoreExt};
     use datafusion::parquet::arrow::ArrowWriter;
     use datafusion::parquet::file::properties::WriterProperties;
-    use datafusion::physical_expr::expressions::BinaryExpr;
+    use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr};
     use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
     use datafusion::physical_plan::collect;
     use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
@@ -1142,9 +1184,10 @@ mod tests {
                 &max_rows.to_string(),
             )
             .unwrap();
-        LateMaterialization
+        let planned = LateMaterialization
             .optimize(Arc::clone(plan), &options)
-            .unwrap()
+            .unwrap();
+        fetch_on_miss(planned, &options).unwrap()
     }
 
     fn nodes(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
@@ -1255,6 +1298,124 @@ mod tests {
         same_rows(plan, 100, &tables.context).await;
     }
 
+    fn projected_scan(
+        scan: &Arc<dyn ExecutionPlan>,
+        exprs: impl IntoIterator<Item = ProjectionExpr>,
+    ) -> Arc<dyn ExecutionPlan> {
+        let source = scan.downcast_ref::<DataSourceExec>().unwrap().data_source();
+        let projected = source
+            .try_swapping_with_projection(&ProjectionExprs::new(exprs))
+            .unwrap()
+            .unwrap();
+        Arc::new(DataSourceExec::new(projected))
+    }
+
+    #[tokio::test]
+    async fn a_cast_in_the_scan_leaves_unrelated_columns_for_the_fetch() {
+        let tables = Tables::new();
+        let table = tables.table(&["x.parquet", "y.parquet"], &ABC).await;
+        let plan = || -> Arc<dyn ExecutionPlan> {
+            let scan = table.scan(b_under(3000));
+            let cast = CastExpr::new(column(&scan, "b"), DataType::Float64, None);
+            let projected = projected_scan(
+                &scan,
+                [
+                    ProjectionExpr::new(column(&scan, "c"), "payload"),
+                    ProjectionExpr::new(Arc::new(cast), "converted"),
+                    ProjectionExpr::new(column(&scan, "a"), "key"),
+                    ProjectionExpr::new(column(&scan, "c"), "again"),
+                    ProjectionExpr::new(column(&scan, "b"), "filtered"),
+                ],
+            );
+            let sorted = top(projected, "key", "filtered", Some(25));
+            Arc::new(GlobalLimitExec::new(sorted, 20, Some(5)))
+        };
+        let original = plan();
+        let mut options = default_session_options();
+        let before = LateMaterialization
+            .optimize(Arc::clone(&original), &options)
+            .unwrap();
+        assert!(Arc::ptr_eq(&before, &original));
+        let optimized = fetch_on_miss(before, &options).unwrap();
+        options.set("lakeserve.reuse.enabled", "false").unwrap();
+        let immediate = LateMaterialization.optimize(plan(), &options).unwrap();
+        assert!(immediate.is::<RowFetchExec>());
+        assert_eq!(
+            rows(&immediate, &tables.context).await,
+            rows(&optimized, &tables.context).await
+        );
+        let fetch = optimized.downcast_ref::<RowFetchExec>().unwrap();
+        assert_eq!(fetch.fills(), &[(0, 0), (3, 0)]);
+        assert_eq!(fetch.source().schema().fields().len(), 2);
+        assert_eq!(
+            scans(&optimized)[0],
+            [
+                ("payload".to_string(), DataType::Int64),
+                ("converted".to_string(), DataType::Float64),
+                ("key".to_string(), DataType::Int32),
+                ("again".to_string(), DataType::Null),
+                ("filtered".to_string(), DataType::Int32),
+            ]
+        );
+        assert_eq!(optimized.schema(), plan().schema());
+        same_rows(plan, 100, &tables.context).await;
+    }
+
+    #[tokio::test]
+    async fn a_cast_still_fails_on_rows_outside_the_top_n() {
+        let tables = Tables::new();
+        let table = tables.table(&["x.parquet"], &ABC).await;
+        let plan = || {
+            let scan = table.scan(None);
+            // The three largest values of a have b = 1, 2, 3. Only earlier rows overflow.
+            let cast = CastExpr::new(column(&scan, "b"), DataType::Int8, None);
+            let projected = projected_scan(
+                &scan,
+                [
+                    ProjectionExpr::new(column(&scan, "c"), "payload"),
+                    ProjectionExpr::new(Arc::new(cast), "converted"),
+                    ProjectionExpr::new(column(&scan, "a"), "a"),
+                    ProjectionExpr::new(lit(1i32), "one"),
+                ],
+            );
+            top(projected, "a", "one", Some(3))
+        };
+        let optimized = optimize(&plan(), 100);
+        assert!(optimized.is::<RowFetchExec>());
+        for query in [plan(), optimized] {
+            let error = collect(query, Arc::clone(&tables.context))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Int8"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expression_keeps_its_inputs_under_every_alias() {
+        let tables = Tables::new();
+        let table = tables.table(&["x.parquet"], &ABC).await;
+        let plan = |with_payload| {
+            let scan = table.scan(None);
+            let sum = BinaryExpr::new(column(&scan, "a"), Operator::Plus, column(&scan, "b"));
+            let mut projection = vec![
+                ProjectionExpr::new(column(&scan, "b"), "alias"),
+                ProjectionExpr::new(Arc::new(sum), "sum"),
+                ProjectionExpr::new(column(&scan, "b"), "b"),
+                ProjectionExpr::new(column(&scan, "a"), "a"),
+            ];
+            if with_payload {
+                projection.push(ProjectionExpr::new(column(&scan, "c"), "c"));
+            }
+            top(projected_scan(&scan, projection), "sum", "a", Some(3))
+        };
+        let optimized = optimize(&plan(true), 100);
+        let fetch = optimized.downcast_ref::<RowFetchExec>().unwrap();
+        assert_eq!(fetch.fills(), &[(4, 0)]);
+        same_rows(|| plan(true), 100, &tables.context).await;
+        let kept = plan(false);
+        assert!(Arc::ptr_eq(&optimize(&kept, 100), &kept));
+    }
+
     #[tokio::test]
     async fn other_plans_read_every_column_in_the_scan() {
         let tables = Tables::new();
@@ -1268,16 +1429,11 @@ mod tests {
         // A sort of every row.
         assert!(unchanged(top(Arc::clone(&scan), "a", "b", None), 100));
         // A scan of the columns ordered by and filtered on only.
-        let source = scan.downcast_ref::<DataSourceExec>().unwrap().data_source();
         let two = ["a", "b"].map(|name| {
             let index = scan.schema().index_of(name).unwrap();
             ProjectionExpr::new(Arc::new(Column::new(name, index)), name)
         });
-        let narrow = source
-            .try_swapping_with_projection(&ProjectionExprs::new(two))
-            .unwrap()
-            .unwrap();
-        let narrow: Arc<dyn ExecutionPlan> = Arc::new(DataSourceExec::new(narrow));
+        let narrow = projected_scan(&scan, two);
         assert!(unchanged(top(narrow, "a", "b", Some(5)), 100));
     }
 

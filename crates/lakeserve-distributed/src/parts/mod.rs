@@ -52,6 +52,7 @@ use lakeserve_common_datafusion::scan::{
     parquet_scan, read_and_fetched, read_columns,
 };
 use lakeserve_iceberg::physical_plan::{IcebergReadFilesExec, ReadOverlap};
+pub(crate) use top_n::filtered_top_n;
 
 /// The most parts a file range is read in on fewer cores than this; on more, a part per core.
 const MAX_READ_PARTS: usize = 8;

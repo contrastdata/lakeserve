@@ -18,8 +18,8 @@ use datafusion::execution::cache::condition_cache::ConditionCache;
 use datafusion::execution::cache::default_cache::DefaultCache;
 use datafusion::execution::cache::{Cache, CacheEntryInfo};
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::object_store::ObjectStore;
 use datafusion::object_store::path::{Path, PathPart};
+use datafusion::object_store::{ObjectMeta, ObjectStore};
 use datafusion::parquet;
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
@@ -59,7 +59,23 @@ pub struct ParquetReaderFactoryProvider {
     /// The bytes of ranges of an object of a store that the cache serving these factories holds,
     /// if one does: what a scan reads from local disk rather than from the store.
     pub cached_bytes: Option<Arc<CachedBytes>>,
+    /// The cache that can serve a planning probe for a particular store.
+    pub probe_cache: Option<Arc<ProbeCacheForStore>>,
 }
+
+/// What a remote Parquet planner can ask the block cache about this store.
+pub trait ProbeCache: Send + Sync {
+    /// A read served entirely by memory or the page cache. A miss never fetches from the store.
+    fn cached_probe(&self, meta: &ObjectMeta, range: &Range<u64>) -> Option<Bytes>;
+
+    /// The largest span worth prefetching together on a miss, given the
+    /// number of files planning can read concurrently. Zero keeps reads separate.
+    fn prefetch_limit(&self, files_in_flight: usize) -> u64;
+}
+
+/// The probes a cache can serve for a particular store.
+pub type ProbeCacheForStore =
+    dyn Fn(&Arc<dyn ObjectStore>) -> Option<Arc<dyn ProbeCache>> + Send + Sync;
 
 /// The bytes of `ranges` of the object at a path of a store that a cache holds.
 pub type CachedBytes = dyn Fn(&Arc<dyn ObjectStore>, &Path, &[Range<u64>]) -> u64 + Send + Sync;

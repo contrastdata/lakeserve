@@ -809,6 +809,7 @@ impl CatalogType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InsertConfig {
+    pub adaptive: bool,
     pub interval_ms: u64,
     pub commit_size: u64,
     pub buffer_size: u64,
@@ -1161,6 +1162,14 @@ mod tests {
             assert_eq!(config.catalog.default_catalog.as_deref(), Some("glue"));
             Ok(())
         });
+    }
+
+    #[test]
+    fn adaptive_insert_batching_requires_an_opt_in() {
+        let config = load_with_file("insert-default", "").unwrap();
+        assert!(!config.insert.adaptive);
+        let config = load_with_file("insert-adaptive", "insert.adaptive = true").unwrap();
+        assert!(config.insert.adaptive);
     }
 
     #[test]

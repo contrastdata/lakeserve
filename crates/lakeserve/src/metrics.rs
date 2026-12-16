@@ -1028,6 +1028,51 @@ fn write_metric(out: &mut String, kind: &str, name: &str, help: &str, value: imp
 /// What the buffer of inserts did: the statements and rows it took, the commits that held them
 /// and the statements it refused, and what it holds now.
 fn render_inserts(out: &mut String, stats: &BufferStats) {
+    for (name, help, value) in [
+        (
+            "lakeserve_insert_writer_jobs_total",
+            "Writer jobs completed before separate snapshot publication.",
+            stats.writer_jobs,
+        ),
+        (
+            "lakeserve_insert_staged_files_total",
+            "Data files completed before separate snapshot publication.",
+            stats.staged_files,
+        ),
+        (
+            "lakeserve_insert_staged_commits_total",
+            "Snapshots published separately from their writer jobs.",
+            stats.staged_commits,
+        ),
+        (
+            "lakeserve_insert_combined_commits_total",
+            "Snapshots published with files from multiple writer jobs.",
+            stats.combined_commits,
+        ),
+    ] {
+        write_metric(out, "counter", name, help, value);
+    }
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_insert_writer_seconds_total",
+        "Time in jobs preparing files for separate publication.",
+        stats.writer_time.as_secs_f64(),
+    );
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_insert_collection_seconds_total",
+        "Time waiting for more rows between file production and publication.",
+        stats.collection_time.as_secs_f64(),
+    );
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_insert_publish_seconds_total",
+        "Time publishing prepared files, including admission.",
+        stats.publish_time.as_secs_f64(),
+    );
     let _ = writeln!(
         out,
         "# HELP lakeserve_insert_statements_total Inserts whose rows were buffered to be committed together.\n\
@@ -1043,7 +1088,19 @@ fn render_inserts(out: &mut String, stats: &BufferStats) {
          # HELP lakeserve_insert_refused_total Inserts refused with a retryable error, as the buffer or the table's backlog was full.\n\
          # TYPE lakeserve_insert_refused_total counter\n\
          lakeserve_insert_refused_total {}\n\
-         # HELP lakeserve_insert_buffered_bytes Bytes of inserted rows waiting for their commit.\n\
+         # HELP lakeserve_insert_table_full_total Inserts refused for reaching one table's buffer limit.\n\
+         # TYPE lakeserve_insert_table_full_total counter\n\
+         lakeserve_insert_table_full_total {}\n\
+         # HELP lakeserve_insert_backlog_total Inserts refused for their table's backlog of small files.\n\
+         # TYPE lakeserve_insert_backlog_total counter\n\
+         lakeserve_insert_backlog_total {}\n\
+         # HELP lakeserve_insert_queue_seconds_total Time waiting for each group to start committing, from its oldest statement.\n\
+         # TYPE lakeserve_insert_queue_seconds_total counter\n\
+         lakeserve_insert_queue_seconds_total {}\n\
+         # HELP lakeserve_insert_commit_seconds_total Time spent committing buffered inserts, including admission.\n\
+         # TYPE lakeserve_insert_commit_seconds_total counter\n\
+         lakeserve_insert_commit_seconds_total {}\n\
+         # HELP lakeserve_insert_buffered_bytes Bytes reserved for buffered rows, prepared files and replies.\n\
          # TYPE lakeserve_insert_buffered_bytes gauge\n\
          lakeserve_insert_buffered_bytes {}\n\
          # HELP lakeserve_insert_tables Tables whose inserts the server buffers.\n\
@@ -1054,6 +1111,10 @@ fn render_inserts(out: &mut String, stats: &BufferStats) {
         stats.commits,
         stats.failed_commits,
         stats.refused,
+        stats.table_full,
+        stats.backlog,
+        stats.queue_time.as_secs_f64(),
+        stats.commit_time.as_secs_f64(),
         stats.buffered_bytes,
         stats.tables,
     );

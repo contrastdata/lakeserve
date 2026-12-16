@@ -1,10 +1,12 @@
-//! Across the streams of an unordered Parquet LIMIT, start with the files likely to
-//! fill it. DataFusion already does this *within* each stream, but otherwise every
-//! stream opens a file even when the first returns enough rows.
+//! Across the streams of a Parquet LIMIT, start with files likely to fill it
+//! or set a useful top-N cutoff. Otherwise all streams can open files before
+//! any sees the first qualifying rows.
 //!
 //! Only change the supply of work to an existing shared queue. The scan still applies
 //! the predicate and the per-stream limit, and the merge still counts the actual rows.
 //! Install after placement, once per execution, just like the queues in `steer`.
+
+mod ordered;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -298,7 +300,7 @@ type Installed = (Arc<dyn ExecutionPlan>, Option<SpawnedTask<()>>);
 /// The caller holds the producer only while the query runs. Dropping the stream
 /// cancels the producer too, even when the plan is retained for its metrics.
 pub(crate) fn install(ctx: &TaskContext, plan: Arc<dyn ExecutionPlan>) -> Result<Installed> {
-    let Some((source, task)) = queue(ctx, &plan) else {
+    let Some((source, task)) = queue(ctx, &plan).or_else(|| ordered::queue(ctx, &plan)) else {
         return Ok((plan, None));
     };
     // The checked path is unary. Rebuild it once, retaining the scan's metrics.

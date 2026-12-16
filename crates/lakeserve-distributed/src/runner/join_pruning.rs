@@ -1059,8 +1059,8 @@ enum Verdict {
 type FileRowGroupBounds = Arc<Vec<(ScalarValue, ScalarValue)>>;
 
 /// The bounds of the row groups of the files of one scan that the session's footer cache holds,
-/// for level 2: a unit whose every row group's bounds hold no key is dropped. No IO is done.
-struct RowGroupBounds<'a> {
+/// for join pruning and scheduling ordered limits. No IO is done.
+pub(crate) struct RowGroupBounds<'a> {
     cache: &'a FileMetadataCache,
     /// The bounds of each row group of a file's column, by file and table column; `None` where
     /// the footer is not cached or the column's type in the file differs.
@@ -1068,7 +1068,7 @@ struct RowGroupBounds<'a> {
 }
 
 impl<'a> RowGroupBounds<'a> {
-    fn new(cache: &'a FileMetadataCache) -> Self {
+    pub(crate) fn new(cache: &'a FileMetadataCache) -> Self {
         Self {
             cache,
             files: HashMap::new(),
@@ -1089,16 +1089,8 @@ impl<'a> RowGroupBounds<'a> {
         let Some(metadata) = unit.extensions.get::<ParquetScanMetadata>() else {
             return false;
         };
-        let key = (unit.object_meta.location.to_string(), test.column);
-        let bounds = match self.files.get(&key) {
-            Some(bounds) => bounds.clone(),
-            None => {
-                let bounds = self.file_bounds(config, unit, test.column, metadata.row_groups.len());
-                self.files.insert(key, bounds.clone());
-                bounds
-            }
-        };
-        let Some(bounds) = bounds else {
+        let Some(bounds) = self.for_column(config, unit, test.column, metadata.row_groups.len())
+        else {
             return false;
         };
         let mut read = metadata
@@ -1112,6 +1104,24 @@ impl<'a> RowGroupBounds<'a> {
             })
             .peekable();
         read.peek().is_some() && read.all(|(_, (lo, hi))| !test.set.may_contain(lo, hi))
+    }
+
+    pub(crate) fn for_column(
+        &mut self,
+        config: &FileScanConfig,
+        unit: &PartitionedFile,
+        column: usize,
+        groups: usize,
+    ) -> Option<FileRowGroupBounds> {
+        let key = (unit.object_meta.location.to_string(), column);
+        match self.files.get(&key) {
+            Some(bounds) => bounds.clone(),
+            None => {
+                let bounds = self.file_bounds(config, unit, column, groups);
+                self.files.insert(key, bounds.clone());
+                bounds
+            }
+        }
     }
 
     fn file_bounds(

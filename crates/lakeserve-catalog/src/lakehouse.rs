@@ -115,6 +115,10 @@ pub struct LakehouseCommitRequest {
     pub format: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_local_metadata_location: Option<String>,
+    /// An Iceberg writer only needs the location on success. Maintenance can
+    /// require the full response to verify the exact predecessor before cleanup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metadata_location_only: bool,
     pub requirements: Vec<serde_json::Value>,
     pub updates: Vec<serde_json::Value>,
     pub payload: Option<serde_json::Value>,

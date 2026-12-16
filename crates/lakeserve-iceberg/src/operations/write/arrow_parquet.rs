@@ -335,8 +335,11 @@ enum Encoding<W: AsyncFileWriter> {
 struct EncoderTasks<W> {
     tasks: Vec<EncoderTask>,
     max: usize,
-    /// The rows sent to the tasks so far.
+    /// Work sent to this file's encoders. Wide text can fill several MiB
+    /// before the first row-count threshold.
     rows: usize,
+    payload: usize,
+    payload_per_task: Option<usize>,
     filled: mpsc::UnboundedSender<FilledRowGroup>,
     /// The anticipated encoded size of the row groups filled so far.
     filled_bytes: Arc<AtomicUsize>,
@@ -365,6 +368,39 @@ const ENCODER_TASK_BATCHES: usize = 2;
 /// The rows sent per encoder task before another starts, so that a small write stays in one
 /// row group.
 const ROWS_PER_ENCODER_TASK: usize = 64 * 1024;
+
+/// Bytes of top-level strings and binary values to encode, excluding other
+/// slices of the same IPC allocation. Nested inputs retain the row threshold.
+fn payload_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|column| {
+            let len = column.len();
+            match column.data_type() {
+                DataType::Utf8 => {
+                    let offsets = column.as_string::<i32>().value_offsets();
+                    (offsets[len] - offsets[0]) as usize
+                }
+                DataType::LargeUtf8 => {
+                    let offsets = column.as_string::<i64>().value_offsets();
+                    (offsets[len] - offsets[0]) as usize
+                }
+                DataType::Binary => {
+                    let offsets = column.as_binary::<i32>().value_offsets();
+                    (offsets[len] - offsets[0]) as usize
+                }
+                DataType::LargeBinary => {
+                    let offsets = column.as_binary::<i64>().value_offsets();
+                    (offsets[len] - offsets[0]) as usize
+                }
+                DataType::Utf8View => column.as_string_view().total_bytes_len(),
+                DataType::BinaryView => column.as_binary_view().total_bytes_len(),
+                _ => 0,
+            }
+        })
+        .fold(0, usize::saturating_add)
+}
 
 /// A row group in progress.
 struct RowGroupEncoder {
@@ -657,7 +693,7 @@ impl EncoderTask {
 }
 
 impl<W: AsyncFileWriter + Send + 'static> EncoderTasks<W> {
-    fn new(file: ParquetFile<W>, max: usize) -> Self {
+    fn new(file: ParquetFile<W>, max: usize, payload_per_task: Option<usize>) -> Self {
         let (filled, mut row_groups) = mpsc::unbounded_channel::<FilledRowGroup>();
         let file_error = Arc::new(OnceLock::new());
         let error = Arc::clone(&file_error);
@@ -675,6 +711,8 @@ impl<W: AsyncFileWriter + Send + 'static> EncoderTasks<W> {
             tasks: Vec::new(),
             max,
             rows: 0,
+            payload: 0,
+            payload_per_task,
             filled,
             filled_bytes: Arc::new(AtomicUsize::new(0)),
             file,
@@ -691,7 +729,12 @@ impl<W: AsyncFileWriter + Send + 'static> EncoderTasks<W> {
         batch: RecordBatch,
     ) -> Result<(), String> {
         let mut batch = batch;
-        self.rows += batch.num_rows();
+        if self.tasks.len() < self.max {
+            self.rows = self.rows.saturating_add(batch.num_rows());
+            if self.payload_per_task.is_some() {
+                self.payload = self.payload.saturating_add(payload_bytes(&batch));
+            }
+        }
         for task in &self.tasks {
             match task.batches.try_send(batch) {
                 Ok(()) => return Ok(()),
@@ -702,7 +745,11 @@ impl<W: AsyncFileWriter + Send + 'static> EncoderTasks<W> {
             }
         }
         if self.tasks.len() < self.max
-            && (self.tasks.is_empty() || self.rows > self.tasks.len() * ROWS_PER_ENCODER_TASK)
+            && (self.tasks.is_empty()
+                || self.rows > self.tasks.len() * ROWS_PER_ENCODER_TASK
+                || self
+                    .payload_per_task
+                    .is_some_and(|bytes| self.payload > self.tasks.len().saturating_mul(bytes)))
         {
             self.tasks.push(EncoderTask::spawn(
                 Arc::clone(factory),
@@ -851,7 +898,7 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
     }
 
     /// The writer with up to `encoders` row groups encoding at the same time.
-    pub fn with_encoders(self, encoders: usize) -> Self {
+    pub fn with_encoders(self, encoders: usize, bytes_per_encoder: Option<usize>) -> Self {
         let Encoding::Inline {
             encoder: None,
             file,
@@ -860,7 +907,11 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
             return self;
         };
         let encoding = if encoders > 1 {
-            Encoding::Tasks(EncoderTasks::new(*file, encoders))
+            // Keep fixed Bloom and dictionary allocations below a quarter
+            // of the input that justifies an extra encoder.
+            let payload_per_task = bytes_per_encoder
+                .map(|bytes| bytes.max(self.row_group_fixed_bytes.saturating_mul(4)));
+            Encoding::Tasks(EncoderTasks::new(*file, encoders, payload_per_task))
         } else {
             Encoding::Inline {
                 encoder: None,

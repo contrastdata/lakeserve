@@ -141,23 +141,27 @@ where
         admission,
         queries,
     ));
-    // Told to stop, the server takes no more inserted rows, and commits those it buffers: the
-    // statements waiting for them are answered within the grace period.
-    if let Some(inserts) = &inserts {
-        inserts.start(session_manager.clone(), Arc::clone(server.file_counts()));
-        let (inserts, stopping) = (Arc::clone(inserts), shutdown.stopping.clone());
-        tokio::spawn(async move {
-            stopping.cancelled().await;
-            inserts.close().await;
-        });
-    }
-    // Table maintenance works through a session of the server's own, and stops with the
-    // server's signal, its running actions getting their grace from then.
     let maintenance = crate::maintenance::start(
         &config,
         session_manager.clone(),
         Arc::clone(server.file_counts()),
     );
+    // Told to stop, the server takes no more inserted rows, and commits those it buffers: the
+    // statements waiting for them are answered within the grace period.
+    let inserts_stopped = inserts.map(|inserts| {
+        inserts.start(
+            session_manager.clone(),
+            Arc::clone(server.file_counts()),
+            maintenance.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        );
+        let stopping = shutdown.stopping.clone();
+        tokio::spawn(async move {
+            stopping.cancelled().await;
+            inserts.close().await;
+        })
+    });
+    // Table maintenance works through a session of the server's own, and stops with the
+    // server's signal, its running actions getting their grace from then.
     let maintenance_stopped = maintenance.clone().map(|service| {
         server.set_maintenance(Arc::clone(&service));
         let _ = maintenance_slot.set(Arc::clone(&service));
@@ -276,14 +280,19 @@ where
         }
         futures::future::join_all(endpoints).await;
     }
-    if let Some(inserts) = &inserts {
-        inserts.close().await;
-    }
+    // Join the task that started draining at the signal. A second close can
+    // finish before that task even runs, leaving it holding the buffer and
+    // sessions after the server has returned.
+    let flushed = match inserts_stopped {
+        Some(stopped) => stopped.await,
+        None => Ok(()),
+    };
     if let Some(stopped) = maintenance_stopped {
         let _ = stopped.await;
     }
     session_manager.shutdown().await?;
     system.join().await;
+    flushed?;
     result.map_err(Into::into)
 }
 

@@ -15,9 +15,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::{concat_batches, take};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{
-    Constraints, DataFusionError, Result, internal_datafusion_err, internal_err,
-};
+use datafusion::common::{Constraints, Result, internal_datafusion_err, internal_err};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
@@ -513,7 +511,9 @@ impl RowFetch {
         Ok(batch)
     }
 
-    /// The files of `ids`, each a group that selects its rows.
+    /// The files of `ids`, each a group that selects its rows. If all rows are in one
+    /// file, spread its selected row groups across the available partitions. A one-partition
+    /// scan runs inline in `collect`, serializing even the separate columns' decoders.
     async fn file_groups(&self, ids: &Int64Array, context: &TaskContext) -> Result<Vec<FileGroup>> {
         let files: Vec<&PartitionedFile> = self
             .config
@@ -541,15 +541,24 @@ impl RowFetch {
             &context.runtime_env().cache_manager,
             &self.config.object_store_url,
         );
-        futures::future::try_join_all(indexes.into_iter().map(|(key, indexes)| {
+        let partitions = if indexes.len() == 1 {
+            context.session_config().target_partitions()
+        } else {
+            1
+        };
+        let groups = futures::future::try_join_all(indexes.into_iter().map(|(key, indexes)| {
             let file = by_key.get(&key).copied();
             let (store, cache) = (&store, &cache);
             async move {
                 let file = file.ok_or_else(|| {
                     internal_datafusion_err!("a row to fetch comes from no file of the scan")
                 })?;
-                let count = match file.extensions.get::<ParquetScanMetadata>() {
-                    Some(metadata) => metadata.row_groups.iter().map(|group| group.num_rows).sum(),
+                let (count, selections) = match file.extensions.get::<ParquetScanMetadata>() {
+                    Some(metadata) => split_rows(
+                        indexes,
+                        metadata.row_groups.iter().map(|group| group.num_rows),
+                        partitions,
+                    ),
                     None => {
                         let metadata = DFParquetMetadata::new(store.as_ref(), &file.object_meta)
                             .with_metadata_size_hint(file.metadata_size_hint)
@@ -557,17 +566,30 @@ impl RowFetch {
                             .with_page_index_policy(Some(PageIndexPolicy::Skip))
                             .fetch_metadata()
                             .await?;
-                        u64::try_from(metadata.file_metadata().num_rows()).unwrap_or_default()
+                        split_rows(
+                            indexes,
+                            metadata
+                                .row_groups()
+                                .iter()
+                                .map(|group| group.num_rows() as u64),
+                            partitions,
+                        )
                     }
                 };
                 let mut file = file.clone();
                 file.range = None;
                 file.statistics = None;
-                let selection = ParquetRowSelection::new(selection(indexes, count)?);
-                Ok::<_, DataFusionError>(FileGroup::new(vec![file.with_extension(selection)]))
+                selections
+                    .into_iter()
+                    .map(|rows| {
+                        let selection = ParquetRowSelection::new(selection(rows, count)?);
+                        Ok(FileGroup::new(vec![file.clone().with_extension(selection)]))
+                    })
+                    .collect::<Result<Vec<_>>>()
             }
         }))
-        .await
+        .await?;
+        Ok(groups.into_iter().flatten().collect())
     }
 
     /// The scan of the fetched `columns` of the files of `groups`, each a partition, with the
@@ -653,6 +675,40 @@ fn column_splits(columns: usize, splits: usize) -> Vec<Vec<usize>> {
         .collect()
 }
 
+/// Deal the selected row groups to at most `partitions` readers. Keep every row of a
+/// group with the same reader so that no column chunk or dictionary is read twice.
+fn split_rows(
+    mut indexes: Vec<i64>,
+    sizes: impl Iterator<Item = u64>,
+    partitions: usize,
+) -> (u64, Vec<Vec<i64>>) {
+    if partitions <= 1 || indexes.len() <= 1 {
+        return (sizes.sum(), vec![indexes]);
+    }
+    indexes.sort_unstable();
+    let mut rows = indexes.as_slice();
+    let mut selections: Vec<Vec<i64>> = vec![];
+    let mut count = 0;
+    let mut next = 0;
+    for size in sizes {
+        count += size;
+        let end = rows.partition_point(|&row| row < count as i64);
+        if end > 0 {
+            if next == selections.len() {
+                selections.push(vec![]);
+            }
+            selections[next].extend_from_slice(&rows[..end]);
+            rows = &rows[end..];
+            next = (next + 1) % partitions;
+        }
+    }
+    // Let selection() report any invalid indexes.
+    if !rows.is_empty() {
+        selections.push(rows.to_vec());
+    }
+    (count, selections)
+}
+
 /// The selection of the rows at `indexes` of a file of `count` rows.
 fn selection(mut indexes: Vec<i64>, count: u64) -> Result<RowSelection> {
     indexes.sort_unstable();
@@ -685,6 +741,19 @@ mod tests {
     use datafusion::common::ScalarValue;
 
     use super::*;
+
+    #[test]
+    fn fetches_do_not_split_a_row_group_across_readers() {
+        let rows = vec![11, 2, 8, 2, 3, 6, 14];
+        let sizes = [3, 3, 0, 3, 6];
+        let split = |n| split_rows(rows.clone(), sizes.into_iter(), n);
+        assert_eq!(split(1), (15, vec![rows.clone()]));
+        assert_eq!(split(2), (15, vec![vec![2, 2, 6, 8], vec![3, 11, 14]]));
+        assert_eq!(
+            split(8),
+            (15, vec![vec![2, 2], vec![3], vec![6, 8], vec![11, 14]])
+        );
+    }
 
     #[test]
     fn a_file_key_hashes_the_name_a_scan_reads_once_for_a_batch() {

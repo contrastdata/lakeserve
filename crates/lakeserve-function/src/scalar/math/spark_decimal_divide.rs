@@ -2,16 +2,18 @@
 //! `spark.sql.decimalOperations.allowPrecisionLoss`, the default) and Spark's rounding.
 //!
 //! Spark divides the two values to 39 significant digits, truncating, and then rounds the quotient
-//! half up to the result scale. Here the quotient is computed in 256-bit integers truncated to one
+//! half up to the result scale. Here the quotient is computed in integers truncated to one
 //! digit beyond the result scale and then rounded half away from zero, which gives the same value:
 //! a result has at most 38 digits, so that extra digit is always within Spark's 39.
 
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, AsArray, Decimal128Array, PrimitiveArray};
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, i256};
+use datafusion::arrow::datatypes::{
+    DataType, Decimal128Type, i256, validate_decimal_precision_and_scale,
+};
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, exec_err};
+use datafusion_common::{Result, ScalarValue, exec_err};
 use datafusion_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
@@ -104,32 +106,60 @@ impl SparkDecimalDivide {
     }
 }
 
-fn pow10(exponent: u32) -> Option<i256> {
-    i256::from_i128(10).checked_pow(exponent)
+/// The power of ten that gives the unscaled quotient one extra digit for rounding.
+/// All rows in a batch have the same input and result scales.
+#[derive(Clone, Copy)]
+enum Scale {
+    Dividend(i256),
+    Divisor(i256),
 }
 
-/// `a / b` for `a` at `scale_a` and `b` at `scale_b`, rounded half away from zero to `scale`.
-/// Returns `None` when an intermediate value overflows 256 bits.
-fn divide(a: i128, scale_a: i8, b: i128, scale_b: i8, scale: i8) -> Option<i256> {
-    let (a, b) = (i256::from_i128(a), i256::from_i128(b));
-    // Truncated quotient at `scale + 1`: a * 10^(scale_b + scale + 1 - scale_a) / b.
-    let exponent = i32::from(scale_b) + i32::from(scale) + 1 - i32::from(scale_a);
-    let truncated = if exponent >= 0 {
-        a.checked_mul(pow10(exponent as u32)?)?.checked_div(b)?
-    } else {
-        a.checked_div(b.checked_mul(pow10((-exponent) as u32)?)?)?
+impl Scale {
+    fn new(scale_a: i8, scale_b: i8, scale: i8) -> Option<Self> {
+        // a * 10^(scale_b + scale + 1 - scale_a) / b
+        let exponent = i32::from(scale_b) + i32::from(scale) + 1 - i32::from(scale_a);
+        let factor = i256::from_i128(10).checked_pow(exponent.unsigned_abs())?;
+        Some(if exponent >= 0 {
+            Self::Dividend(factor)
+        } else {
+            Self::Divisor(factor)
+        })
+    }
+
+    fn divide_wide(self, a: i128, b: i128) -> Option<i128> {
+        let (a, b) = (i256::from_i128(a), i256::from_i128(b));
+        let truncated = match self {
+            Self::Dividend(factor) => a.checked_mul(factor)?.checked_div(b)?,
+            Self::Divisor(factor) => a.checked_div(b.checked_mul(factor)?)?,
+        };
+        let (quotient, digit) = truncated.checked_div_rem(i256::from_i128(10))?;
+        let five = i256::from_i128(5);
+        let rounded = if digit >= five {
+            quotient.checked_add(i256::ONE)?
+        } else if digit <= five.wrapping_neg() {
+            quotient.checked_sub(i256::ONE)?
+        } else {
+            quotient
+        };
+        rounded.to_i128()
+    }
+}
+
+/// A wider intermediate can still give a small result. Retry just that pair in 256 bits.
+fn divide_narrow(a: i128, b: i128, factor: i128) -> Option<i128> {
+    let truncated = a.checked_mul(factor)?.checked_div(b)?;
+    let digit = truncated % 10;
+    Some(truncated / 10 + if digit.abs() >= 5 { digit.signum() } else { 0 })
+}
+
+/// If a constant divides the factor at the result scale exactly, division needs
+/// only an integer multiplication. Remove the extra digit before testing divisibility.
+fn exact_multiplier(factor: i128, right: &ColumnarValue) -> Option<i128> {
+    let ColumnarValue::Scalar(ScalarValue::Decimal128(Some(b), ..)) = right else {
+        return None;
     };
-    let ten = i256::from_i128(10);
-    let quotient = truncated.checked_div(ten)?;
-    let digit = truncated.checked_rem(ten)?;
-    let five = i256::from_i128(5);
-    Some(if digit >= five {
-        quotient.checked_add(i256::ONE)?
-    } else if digit <= five.wrapping_neg() {
-        quotient.checked_sub(i256::ONE)?
-    } else {
-        quotient
-    })
+    let factor = factor / 10;
+    (factor != 0 && *b != 0 && factor % b == 0).then(|| factor / b)
 }
 
 impl ScalarUDFImpl for SparkDecimalDivide {
@@ -149,32 +179,45 @@ impl ScalarUDFImpl for SparkDecimalDivide {
         let rows = args.number_rows;
         // The signature makes the arguments decimals of the operand types.
         let [left, right] = take_function_args(self.name(), args.args)?;
-        let (left, right) = (left.to_array(rows)?, right.to_array(rows)?);
-        let (a, b) = (
-            left.as_primitive::<Decimal128Type>(),
-            right.as_primitive::<Decimal128Type>(),
-        );
-        let (scale_a, scale_b) = (self.left.1, self.right.1);
-        // A precision is at most 38, so the power fits.
-        let limit = i256::from_i128(10).wrapping_pow(u32::from(self.precision));
+        let left = left.to_array(rows)?;
+        let a = left.as_primitive::<Decimal128Type>();
+        let scale = Scale::new(self.left.1, self.right.1, self.scale);
+        let factor = match scale {
+            Some(Scale::Dividend(factor)) => factor.to_i128(),
+            _ => None,
+        };
+        // Check that the result has at most 38 digits before computing the limit in i128.
+        validate_decimal_precision_and_scale::<Decimal128Type>(self.precision, self.scale)?;
+        let limit = 10_i128.pow(u32::from(self.precision));
         let mut overflow = false;
-        let values: Decimal128Array = a
-            .iter()
-            .zip(b.iter())
-            .map(|pair| match pair {
-                (Some(a), Some(b)) if b != 0 => {
-                    let value = divide(a, scale_a, b, scale_b, self.scale)
-                        .filter(|v| *v < limit && *v > limit.wrapping_neg())
-                        .and_then(|v| v.to_i128());
-                    if value.is_none() {
-                        overflow = true;
-                    }
-                    value
-                }
-                // Division by zero is guarded before this function; NULL in, NULL out.
-                _ => None,
-            })
-            .collect();
+        let mut checked = |value: Option<i128>| {
+            let value = value.filter(|v| *v < limit && *v > -limit);
+            overflow |= value.is_none();
+            value
+        };
+        let values: Decimal128Array =
+            if let Some(multiplier) = factor.and_then(|f| exact_multiplier(f, &right)) {
+                // This product is the final result. If it exceeds i128, it exceeds DECIMAL(38).
+                a.iter()
+                    .map(|v| v.and_then(|v| checked(v.checked_mul(multiplier))))
+                    .collect()
+            } else {
+                let right = right.to_array(rows)?;
+                let b = right.as_primitive::<Decimal128Type>();
+                a.iter()
+                    .zip(b.iter())
+                    .map(|pair| match pair {
+                        (Some(a), Some(b)) if b != 0 => {
+                            let value = factor
+                                .and_then(|f| divide_narrow(a, b, f))
+                                .or_else(|| scale?.divide_wide(a, b));
+                            checked(value)
+                        }
+                        // Division by zero is guarded before this function. NULL in, NULL out.
+                        _ => None,
+                    })
+                    .collect()
+            };
         if overflow && self.fail_on_overflow {
             return exec_err!(
                 "[NUMERIC_VALUE_OUT_OF_RANGE] The result of the division does not fit in DECIMAL({}, {})",
@@ -191,6 +234,10 @@ impl ScalarUDFImpl for SparkDecimalDivide {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
+    use datafusion::arrow::array::Array;
+    use datafusion::arrow::datatypes::Field;
+    use datafusion_common::config::ConfigOptions;
+
     use super::*;
 
     #[test]
@@ -206,13 +253,109 @@ mod tests {
     #[test]
     fn quotients_round_half_away_from_zero() {
         // 2438842.38 / 7.0 at scale 6 = 348406.054285714... -> 348406.054286.
-        let v = divide(243_884_238, 2, 70, 1, 6).unwrap();
-        assert_eq!(v.to_i128().unwrap(), 348_406_054_286);
-        // -1 / 3 at scale 6 -> -0.333333; 2 / 3 -> 0.666667; -2 / 3 -> -0.666667.
-        assert_eq!(divide(-1, 0, 3, 0, 6).unwrap().to_i128().unwrap(), -333_333);
-        assert_eq!(divide(2, 0, 3, 0, 6).unwrap().to_i128().unwrap(), 666_667);
-        assert_eq!(divide(-2, 0, 3, 0, 6).unwrap().to_i128().unwrap(), -666_667);
+        assert_eq!(
+            Scale::new(2, 1, 6).unwrap().divide_wide(243_884_238, 70),
+            Some(348_406_054_286)
+        );
+        let scale = Scale::new(0, 0, 6).unwrap();
+        assert_eq!(scale.divide_wide(-1, 3), Some(-333_333));
+        assert_eq!(scale.divide_wide(2, 3), Some(666_667));
+        assert_eq!(scale.divide_wide(-2, 3), Some(-666_667));
         // 1 / 8 at scale 2: 0.125 -> 0.13.
-        assert_eq!(divide(1, 0, 8, 0, 2).unwrap().to_i128().unwrap(), 13);
+        assert_eq!(Scale::new(0, 0, 2).unwrap().divide_wide(1, 8), Some(13));
+    }
+
+    fn evaluate(
+        udf: &SparkDecimalDivide,
+        left: Vec<Option<i128>>,
+        right: ColumnarValue,
+    ) -> Result<Vec<Option<i128>>> {
+        let array = Decimal128Array::from(left).with_precision_and_scale(udf.left.0, udf.left.1)?;
+        let rows = array.len();
+        let output = udf.invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(Arc::new(array)), right],
+            arg_fields: vec![],
+            number_rows: rows,
+            return_field: Arc::new(Field::new("r", udf.result_type(), true)),
+            config_options: Arc::new(ConfigOptions::default()),
+        })?;
+        let output = output.to_array(rows)?;
+        assert_eq!(output.data_type(), &udf.result_type());
+        Ok(output.as_primitive::<Decimal128Type>().iter().collect())
+    }
+
+    fn samples(precision: u8) -> Vec<Option<i128>> {
+        let max = 10_i128.pow(precision.into()) - 1;
+        let mut values = vec![None, Some(0)];
+        for v in [1, 2, 3, 4, 5, 7, 8, 25, 125, 1_000_000, max / 2, max] {
+            if v <= max {
+                values.extend([Some(v), Some(-v)]);
+            }
+        }
+        values
+    }
+
+    #[test]
+    fn scalar_and_column_divisors_match_wide_division() -> Result<()> {
+        for (left, right) in [
+            ((10, 2), (1, 0)),
+            ((16, 4), (8, 3)),
+            ((10, 2), (2, -5)), // The extra digit needs no scaling.
+            ((10, 2), (2, -6)), // Scale the divisor.
+            ((1, 0), (38, 0)),  // Scaling some dividends overflows i128.
+            ((38, 6), (1, 0)),
+            ((38, 0), (38, 0)),
+            ((38, 6), (38, 6)),
+            ((38, 0), (38, 38)), // Even the factor needs 256 bits.
+            ((38, 38), (38, 0)),
+        ] {
+            let udf = SparkDecimalDivide::new(left, right, false);
+            let limit = 10_i128.pow(udf.precision.into());
+            let scale = Scale::new(left.1, right.1, udf.scale).unwrap();
+            let dividends = samples(left.0);
+            for divisor in samples(right.0) {
+                let expected: Vec<_> = dividends
+                    .iter()
+                    .map(|a| {
+                        let value = scale.divide_wide((*a)?, divisor?)?;
+                        (value > -limit && value < limit).then_some(value)
+                    })
+                    .collect();
+                let scalar = ScalarValue::Decimal128(divisor, right.0, right.1);
+                let column = scalar.to_array_of_size(dividends.len())?;
+                for rhs in [ColumnarValue::Scalar(scalar), ColumnarValue::Array(column)] {
+                    assert_eq!(
+                        evaluate(&udf, dividends.clone(), rhs)?,
+                        expected,
+                        "{left:?} / {right:?} with divisor {divisor:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_checks_apply_to_rounded_results_and_skip_nulls_and_zero_divisors() -> Result<()> {
+        let max = 10_i128.pow(38) - 1;
+        let udf = SparkDecimalDivide::new((38, 0), (1, 0), true);
+        let two = ColumnarValue::Scalar(ScalarValue::Decimal128(Some(2), 1, 0));
+        let last = max / 500_000;
+        assert_eq!(
+            evaluate(&udf, vec![Some(last), None], two.clone())?,
+            [Some(last * 500_000), None]
+        );
+        for value in [last + 1, -last - 1, max] {
+            let error = evaluate(&udf, vec![Some(value)], two.clone()).unwrap_err();
+            assert!(error.to_string().contains("NUMERIC_VALUE_OUT_OF_RANGE"));
+        }
+        let divisors = Decimal128Array::from(vec![Some(1), None, Some(0), Some(3), Some(-3)])
+            .with_precision_and_scale(1, 0)?;
+        let inputs = vec![None, Some(max), Some(max), Some(2), Some(-1)];
+        assert_eq!(
+            evaluate(&udf, inputs, ColumnarValue::Array(Arc::new(divisors)))?,
+            [None, None, None, Some(666_667), Some(333_333)]
+        );
+        Ok(())
     }
 }
