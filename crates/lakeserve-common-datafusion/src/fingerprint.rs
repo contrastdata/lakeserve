@@ -241,19 +241,28 @@ fn file_extensions(
             "no rule for something the scan carries with a file",
         ));
     }
-    // A point lookup reads a subset of a file, independently of position
-    // deletes. Reuse it only when the actual selected runs also agree.
-    state.write_bool(candidates.is_some());
+    // Index matches and position deletes independently restrict the rows.
+    // Distinguish a whole file, runs and a packed mask in the fingerprint.
     if let Some(candidates) = candidates {
         let rows = candidates.selection();
-        if rows.as_mask().is_some() {
-            return Err(NoFingerprint::new("a dense Parquet row mask"));
+        if let Some(mask) = rows.as_mask() {
+            state.write_u8(2);
+            state.write_usize(mask.len());
+            // Hash the logical slice without expanding a run per hit.
+            // Arrow handles the bit offset and zeroes the trailing padding.
+            for word in mask.bit_chunks().iter_padded() {
+                state.write_u64(word);
+            }
+        } else {
+            state.write_u8(1);
+            state.write_usize(rows.iter().count());
+            for run in rows.iter() {
+                state.write_bool(run.skip);
+                state.write_usize(run.row_count);
+            }
         }
-        state.write_usize(rows.iter().count());
-        for run in rows.iter() {
-            state.write_bool(run.skip);
-            state.write_usize(run.row_count);
-        }
+    } else {
+        state.write_u8(0);
     }
     state.write_bool(selection.is_some());
     if let Some(selection) = selection {
@@ -559,24 +568,55 @@ mod tests {
         assert!(files(vec![vec![placed], b()]).is_err());
     }
 
+    fn selected_rows(
+        rows: RowSelection,
+        version: Option<u64>,
+    ) -> Result<Fingerprint, NoFingerprint> {
+        let deletes = DeferredParquetRowSelection::new(Arc::new(Deletes(version)));
+        files(vec![vec![
+            file("a")
+                .with_extension(ParquetRowSelection::new(rows))
+                .with_extension(deletes),
+        ]])
+    }
+
     #[test]
     fn equality_candidates_and_deletes_both_change_the_fingerprint() {
-        use datafusion::parquet::arrow::arrow_reader::RowSelection;
-
         let selected = |row: usize, version: u64| {
             let selection =
                 RowSelection::from_consecutive_ranges(std::iter::once(row..row + 1), 10);
-            let deletes = DeferredParquetRowSelection::new(Arc::new(Deletes(Some(version))));
-            files(vec![vec![
-                file("a")
-                    .with_extension(ParquetRowSelection::new(selection))
-                    .with_extension(deletes),
-            ]])
+            selected_rows(selection, Some(version))
         };
         let first = selected(3, 1).unwrap();
         assert_eq!(selected(3, 1), Ok(first));
         assert_ne!(selected(4, 1), Ok(first));
         assert_ne!(selected(3, 2), Ok(first));
+    }
+
+    #[test]
+    fn packed_candidates_identify_the_logical_bits_and_deletes() {
+        use datafusion::arrow::buffer::BooleanBuffer;
+
+        let packed =
+            |mask, version| selected_rows(RowSelection::from_boolean_buffer(mask), version);
+        let mask = BooleanBuffer::from_iter((0..69).map(|i| i % 3 == 0));
+        let first = packed(mask.clone(), Some(1)).unwrap();
+        // The same bits cross a word boundary at a different offset, with
+        // set bits before and after the slice.
+        let padded =
+            BooleanBuffer::from_iter([true; 5].into_iter().chain(mask.iter()).chain([true; 7]));
+        assert_eq!(packed(padded.slice(5, 69), Some(1)), Ok(first));
+        // The last bit is zero, so shortening the mask changes only its length.
+        assert_ne!(packed(mask.slice(0, 68), Some(1)), Ok(first));
+        for bit in [0, 68] {
+            let mut changed = mask.iter().collect::<Vec<_>>();
+            changed[bit] = !changed[bit];
+            assert_ne!(packed(BooleanBuffer::from(changed), Some(1)), Ok(first));
+        }
+        let runs = RowSelection::from_consecutive_ranges((0..69).step_by(3).map(|i| i..i + 1), 69);
+        assert_ne!(selected_rows(runs, Some(1)), Ok(first));
+        assert_ne!(packed(mask.clone(), Some(2)), Ok(first));
+        assert!(packed(mask, None).is_err());
     }
 
     #[test]

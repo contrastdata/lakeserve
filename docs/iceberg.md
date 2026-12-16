@@ -470,11 +470,14 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   An explicit `write.parquet.bloom-filter-enabled.column.<name>` still
   applies. If building the companion fails, standard Parquet statistics
   and SQL checks remain available.
-- New indexed files default to 64 KiB pages with up to 1,024 rows each.
-  Indexed strings use a 32 KiB dictionary limit unless an initial sample
-  indicates enough repetition to keep the usual 2 MiB. Explicit Parquet
-  page and dictionary settings take precedence. File and row group targets
-  stay the same.
+- New indexed files default to 64 KiB pages with up to 1,024 rows each
+  **on every column**. Smaller pages let sparse matches read less of a
+  projected column, but can make the Parquet file larger. To measure the
+  storage increase, compare the combined Parquet and Puffin bytes with
+  the same rows written without an index. Indexed strings use a 32 KiB
+  dictionary limit unless an initial sample indicates enough repetition
+  to keep the usual 2 MiB. Explicit Parquet page and dictionary settings
+  take precedence. File and row group targets stay the same.
 - The index is optional. Memory pressure, oversized tokens, more than
   16,777,216 rows in one file, a compressed payload above 256 MiB or a
   failed upload can leave a file unindexed.
