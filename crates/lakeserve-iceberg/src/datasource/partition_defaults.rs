@@ -23,8 +23,8 @@ use datafusion_datasource::file::FileSource;
 use datafusion_pruning::PruningPredicateBuilder;
 use lakeserve_common_datafusion::scan::{
     BloomPruning, ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds,
-    IndexHints, ParquetPlanning, ParquetScanMetadata, PlannedReads, Sampling, ScanTable,
-    ValueFrequencies, plan_parquet_files,
+    IndexHints, ParquetPlanning, ParquetReaderFactoryProvider, ParquetScanMetadata, PlannedReads,
+    Sampling, ScanTable, ValueFrequencies, is_scoped_store_url, plan_parquet_files,
 };
 use lakeserve_common_datafusion::schema_evolution::{
     FIELD_DEFAULT_METADATA_KEY, SchemaEvolutionCastColumnExpr, StructFieldMatching,
@@ -166,6 +166,18 @@ pub(super) async fn create_data_scan(
         });
         let field_id_schema = Some(Arc::clone(config.file_schema()));
         let store_url: &url::Url = config.object_store_url.as_ref();
+        let local_files = store_url.scheme() == "file";
+        let probe_cache = if pruning.is_some()
+            && !local_files
+            && !is_scoped_store_url(&config.object_store_url)
+        {
+            session
+                .config()
+                .get_extension::<ParquetReaderFactoryProvider>()
+                .and_then(|provider| provider.probe_cache.as_ref()?(&store))
+        } else {
+            None
+        };
         repeatable = pruning.is_none() && sampling.is_none() && !limited;
         config.file_groups = plan_parquet_files(
             config.file_groups,
@@ -175,7 +187,8 @@ pub(super) async fn create_data_scan(
             session.config_options().execution.meta_fetch_concurrency,
             ParquetPlanning {
                 bloom_pruning: pruning.as_ref(),
-                local_files: store_url.scheme() == "file",
+                local_files,
+                probe_cache,
                 sampling,
                 field_id_schema,
                 index_hints,

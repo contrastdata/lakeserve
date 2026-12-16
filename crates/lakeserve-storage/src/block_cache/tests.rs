@@ -8,6 +8,7 @@ use std::sync::{Arc, mpsc};
 use bytes::Bytes;
 use chrono::DateTime;
 use futures::future::try_join_all;
+use lakeserve_common_datafusion::scan::ProbeCache;
 use lakeserve_memory::{QueryMemory, Tracked};
 use object_store::memory::InMemory;
 use object_store::path::Path;
@@ -1322,6 +1323,96 @@ fn probe_within(range: std::ops::Range<u64>, within: std::ops::Range<u64>) -> Ge
         .extensions
         .insert(lakeserve_common_datafusion::scan::ProbeRead { within });
     options
+}
+
+#[test]
+fn probe_prefetch_requires_enough_parallel_files_and_recent_store_measurements() {
+    run(async {
+        let (store, _) = store(1).await;
+        let observe = |millis| {
+            store.cache.io.latency(
+                std::time::Duration::from_millis(millis),
+                std::time::Instant::now(),
+            );
+        };
+        let window = (super::MIN_BYTES_IN_FLIGHT / BLOCK_SIZE) as usize;
+        for _ in 0..7 {
+            observe(1);
+        }
+        assert_eq!(store.prefetch_limit(window + 1), 0);
+        observe(1);
+        assert_eq!(store.prefetch_limit(window), 0);
+        assert_eq!(store.prefetch_limit(window + 1), 90_000);
+        for _ in 0..9 {
+            observe(100);
+        }
+        assert_eq!(store.prefetch_limit(1), 0);
+        assert_eq!(store.prefetch_limit(window), 0);
+        assert_eq!(store.prefetch_limit(window + 1), BLOCK_SIZE);
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cached_probes_neither_fetch_nor_wait_for_disk() {
+    run(async {
+        let Some((store, data)) = store_of_open_files(0..BLOCK_SIZE).await else {
+            return;
+        };
+        let mut meta = store.objects.head(&Path::from("f")).await.unwrap();
+        let requests = store.requests();
+        let blocking = store.cache.disk_blocking_read_bytes();
+        let range = SLICE_SIZE - 20..SLICE_SIZE + 12;
+        let before = store.cache.lookup_metrics();
+        let bytes = store.cached_probe(&meta, &range).unwrap();
+        assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+        let served = store.cache.lookup_metrics();
+        assert!(served[1].2 > before[1].2);
+        assert!(
+            store
+                .cached_probe(&meta, &(BLOCK_SIZE..BLOCK_SIZE + 32))
+                .is_none()
+        );
+        assert!(
+            store
+                .cached_probe(&meta, &(meta.size..meta.size + 1))
+                .is_none()
+        );
+        assert!(store.cached_probe(&meta, &(0..SLICE_SIZE + 1)).is_none());
+        let tag = meta.e_tag.replace("other-version".into());
+        assert!(store.cached_probe(&meta, &range).is_none());
+        meta.e_tag = tag;
+        let version = meta.version.replace("other-version".into());
+        assert!(store.cached_probe(&meta, &range).is_none());
+        meta.version = version;
+        drop_pages(&store.block_file(0).unwrap());
+        assert!(store.cached_probe(&meta, &range).is_none());
+        assert_eq!(store.cache.lookup_metrics(), served);
+        assert_eq!(store.cache.disk_blocking_read_bytes(), blocking);
+        assert_eq!(store.requests(), requests);
+
+        // Fetch two metadata slices. A read crossing their boundary must
+        // succeed, but one extending into a missing slice must return nothing.
+        let start = 2 * BLOCK_SIZE;
+        store
+            .get_opts(&meta.location, probe(start..start + 2 * SLICE_SIZE))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        settled(&store).await;
+        let requests = store.requests();
+        let across = start + range.start..start + range.end;
+        let bytes = store.cached_probe(&meta, &across).unwrap();
+        assert_eq!(
+            &bytes[..],
+            &data[across.start as usize..across.end as usize]
+        );
+        let end = start + 2 * SLICE_SIZE;
+        assert!(store.cached_probe(&meta, &(end - 1..end + 1)).is_none());
+        assert_eq!(store.requests(), requests);
+    })
 }
 
 #[test]

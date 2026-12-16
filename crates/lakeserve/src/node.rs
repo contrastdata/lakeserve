@@ -14,7 +14,9 @@ use lakeserve_catalog_glue::GlueCatalogFactory;
 use lakeserve_common::config::AppConfig;
 use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager, ask_latency_slice_once};
 use lakeserve_common_datafusion::history::{CardinalityHistory, HistoryOptions};
-use lakeserve_common_datafusion::scan::{CreateParquetReaderFactory, ParquetReaderFactoryProvider};
+use lakeserve_common_datafusion::scan::{
+    CreateParquetReaderFactory, ParquetReaderFactoryProvider, ProbeCache,
+};
 use lakeserve_common_datafusion::session::topology::ProcessResources;
 use lakeserve_execution::memory_pool::{
     MemoryArbiter, MemoryJoinSetTracer, ServerMemoryPool, SpillSharePool,
@@ -389,6 +391,12 @@ impl Node {
                         read_room: Some({
                             let cache = Arc::clone(&cache);
                             Arc::new(move || cache.read_room())
+                        }),
+                        probe_cache: Some({
+                            let cache = Arc::clone(&cache);
+                            Arc::new(move |store| {
+                                cache.served(store).map(|s| s as Arc<dyn ProbeCache>)
+                            })
                         }),
                         cached_bytes: Some({
                             let cache = Arc::clone(&cache);
