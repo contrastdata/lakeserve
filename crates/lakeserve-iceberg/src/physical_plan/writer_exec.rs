@@ -54,6 +54,7 @@ use crate::equality_index::IndexConfig;
 use crate::io::StoreContext;
 use crate::operations::write::compression::leave_uncompressed;
 use crate::operations::write::config::WriterConfig;
+use crate::operations::write::encoding::leave_plain;
 use crate::operations::write::memory::WriterMemory;
 use crate::operations::write::metrics::MetricsConfig;
 use crate::operations::write::table_writer::IcebergTableWriter;
@@ -219,8 +220,9 @@ impl IcebergWriterExec {
         let mut parquet_properties =
             options.parquet_properties(&properties, &default_bloom_filter_columns)?;
         let mut adaptive_compression = adaptive_compression(&properties)?;
-        if adaptive_compression && let Some(columns) = &options.uncompressed_columns {
-            parquet_properties = leave_uncompressed(parquet_properties, columns);
+        if adaptive_compression && let Some(encoding) = &options.sampled_encoding {
+            parquet_properties = leave_uncompressed(parquet_properties, &encoding.uncompressed);
+            parquet_properties = leave_plain(parquet_properties, &encoding.plain);
             adaptive_compression = false;
         }
         let bytes_per_encoder = bytes_per_encoder(&properties)?;

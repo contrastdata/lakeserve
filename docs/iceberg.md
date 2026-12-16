@@ -234,8 +234,10 @@ explicit distribution settings still apply.
 The sample also supplies range boundaries for ordered writes and estimates
 compressed size with the configured Parquet codec. For a sampled write,
 `write.parquet.adaptive-compression.enabled` makes one choice per column before
-the exchange. Small samples keep the table codec. Set the property to `false`
-to keep that codec for all columns. File scans and inputs requiring query
+the exchange. Before splitting rows by partition, Lakeserve can also drop a
+byte array dictionary if the sampled values take no more space without it.
+Small samples keep the table codec. Set the property to `false` to keep that
+codec for all columns. File scans and inputs requiring query
 evaluation keep their existing planning and per-file compression decisions.
 
 These choices affect physical layout within a write. They leave snapshot timing,

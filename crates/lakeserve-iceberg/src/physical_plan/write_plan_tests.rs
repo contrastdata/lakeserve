@@ -1134,3 +1134,61 @@ async fn buffered_sort_distributes_disjoint_ranges() -> Result<()> {
 
     Ok(())
 }
+
+/// A hash exchange can split a large input into batches too small for a
+/// per-file dictionary trial. Check what the resulting Parquet files use.
+#[tokio::test]
+async fn buffered_dictionary_decision_survives_short_partition_runs() -> Result<()> {
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use futures::TryStreamExt;
+
+    for repeated in [false, true] {
+        let fixture = Fixture::new();
+        let (spec, columns) = by_day();
+        let mut table = fixture.table(spec, false, "2").await;
+        table.properties.insert(
+            "write.target-file-size-bytes".into(),
+            (128 << 20).to_string(),
+        );
+        let schema = Fixture::schema();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..16384)),
+                Arc::new(Date32Array::from_iter_values(
+                    (0..16384).map(|i| 19000 + i % 4),
+                )),
+                Arc::new(StringArray::from_iter_values((0..16384).map(|i| {
+                    let key = if repeated { i % 64 } else { i };
+                    format!("https://example.org/{key:016}")
+                }))),
+            ],
+        )?;
+        let runs = (0..16).map(|i| batch.slice(i * 1024, 1024)).collect();
+        let input = MemorySourceConfig::try_new_exec(&[runs], schema, None)?;
+        let plan = fixture
+            .insert_plan(input, &table, columns, Default::default())
+            .await;
+        collect(plan, fixture.session.task_ctx()).await?;
+        let mut files = fixture.store.list(Some(&Path::from("warehouse/db/t")));
+        let mut checked = 0;
+        while let Some(file) = files.try_next().await.unwrap() {
+            if file.location.as_ref().ends_with(".parquet") {
+                let bytes = fixture
+                    .store
+                    .get(&file.location)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+                let column = reader.metadata().row_group(0).column(2);
+                assert_eq!(column.dictionary_page_offset().is_some(), repeated);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 4);
+    }
+    Ok(())
+}

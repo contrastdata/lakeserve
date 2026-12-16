@@ -38,13 +38,15 @@ use parquet::schema::types::ColumnPath;
 
 use super::{compressed, memory_scan_bytes, memory_writers, writer_count};
 use crate::operations::write::compression::{MIN_SAMPLE_ROWS, measure};
-use crate::operations::write::encoding::{bounded_by_rows, integer_encodings};
+use crate::operations::write::encoding::{bounded_by_rows, integer_encodings, plain_columns};
 use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::write_requirements::{
     FANOUT_ENABLED, WriteCommand, WriteDistribution, partition_value_exprs,
     table_write_requirements,
 };
-use crate::physical_plan::writer_options::{IcebergWriterExecOptions, adaptive_compression};
+use crate::physical_plan::writer_options::{
+    IcebergWriterExecOptions, SampledEncoding, adaptive_compression,
+};
 
 /// Contiguous runs preserve local repetition and delta encoding. Use equal row
 /// strata across the input, independent of how the producer split IPC batches.
@@ -103,7 +105,7 @@ pub(in crate::physical_plan) fn plan_memory_write(
     let trial = largest >= MIN_SAMPLE_ROWS && adaptive;
     let sample = if range || trial { input.values() } else { None };
     if adaptive {
-        options.uncompressed_columns = Some(vec![]);
+        let mut encoding = SampledEncoding::default();
         if trial
             && let Some(sample) = sample.as_ref().filter(|s| s.num_rows() >= MIN_SAMPLE_ROWS)
             && let Ok(schema) = ArrowSchemaConverter::new()
@@ -112,12 +114,18 @@ pub(in crate::physical_plan) fn plan_memory_write(
         {
             let props = integer_encodings(props, &schema, Some(sample));
             let props = bounded_by_rows(props, &schema, Some(sample.num_rows() as u64));
+            // Hashing splits a large input into short per-key runs. The first
+            // run can be too small to test a dictionary for a large file.
+            if partitions.as_ref().is_some_and(|keys| keys.len() > 1) {
+                encoding.plain = plain_columns(&props, &schema, Some(sample));
+            }
             let (columns, encoded) = measure(&props, sample);
-            options.uncompressed_columns = Some(columns);
+            encoding.uncompressed = columns;
             if let Some(size) = encoded {
                 bytes = (size as u64).saturating_mul(rows as u64) / sample.num_rows() as u64;
             }
         }
+        options.sampled_encoding = Some(encoding);
     }
     let cores = spread_partitions(session.config());
     let distributes = !matches!(

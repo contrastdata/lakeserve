@@ -223,10 +223,22 @@ pub(crate) fn byte_array_dictionaries(
     schema: &SchemaDescriptor,
     sample: Option<&RecordBatch>,
 ) -> WriterProperties {
+    let plain = plain_columns(&props, schema, sample);
+    leave_plain(props, &plain)
+}
+
+/// The same trial can run before partitioning splits a batch into short runs.
+/// Only negative dictionary decisions travel to the writer. A file can still
+/// drop a dictionary when its local distribution differs from the sample.
+pub(crate) fn plain_columns(
+    props: &WriterProperties,
+    schema: &SchemaDescriptor,
+    sample: Option<&RecordBatch>,
+) -> Vec<String> {
     let Some(sample) = sample.filter(|batch| batch.num_rows() >= MIN_TRIAL_ROWS) else {
-        return props;
+        return vec![];
     };
-    let plain = schema
+    schema
         .columns()
         .iter()
         .filter(|column| {
@@ -250,16 +262,19 @@ pub(crate) fn byte_array_dictionaries(
                     .build();
                 written_size(props, &trial)
             };
-            (size(true)? >= size(false)?).then(|| path.clone())
+            (size(true)? >= size(false)?).then(|| name.clone())
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+pub(crate) fn leave_plain(props: WriterProperties, plain: &[String]) -> WriterProperties {
     if plain.is_empty() {
         return props;
     }
     plain
-        .into_iter()
-        .fold(props.into_builder(), |builder, path| {
-            builder.set_column_dictionary_enabled(path, false)
+        .iter()
+        .fold(props.into_builder(), |builder, name| {
+            builder.set_column_dictionary_enabled(ColumnPath::new(vec![name.clone()]), false)
         })
         .build()
 }

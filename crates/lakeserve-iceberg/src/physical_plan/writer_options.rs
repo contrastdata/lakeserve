@@ -51,6 +51,14 @@ pub struct VariantShreddingOptionPresence {
     variant_inference_buffer_size: bool,
 }
 
+/// Per-write overrides for the table's Parquet defaults. Only column names,
+/// never sample rows, travel with the physical plan.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SampledEncoding {
+    pub(crate) uncompressed: Vec<String>,
+    pub(crate) plain: Vec<String>,
+}
+
 /// Options for the Iceberg writer execution plan.
 /// This is a subset of `IcebergWriteOptions` containing only the fields used
 /// during physical writing. It derives serde for use in the physical plan.
@@ -67,10 +75,9 @@ pub struct IcebergWriterExecOptions {
     pub target_file_size_bytes: Option<u64>,
     pub compression_codec: Option<String>,
     pub compression_level: Option<String>,
-    /// Columns to leave uncompressed, measured across a buffered input before exchange.
-    /// None leaves the choice to each file. No sample rows travel with the plan.
+    /// None leaves compression decisions to individual files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub uncompressed_columns: Option<Vec<String>>,
+    pub sampled_encoding: Option<SampledEncoding>,
     pub merge_schema: bool,
     pub overwrite_schema: bool,
     /// Whether the input's new columns and type changes evolve the table schema, as
@@ -138,7 +145,7 @@ impl Default for IcebergWriterExecOptions {
             target_file_size_bytes: None,
             compression_codec: None,
             compression_level: None,
-            uncompressed_columns: None,
+            sampled_encoding: None,
             merge_schema: false,
             overwrite_schema: false,
             evolve_schema: false,
@@ -171,7 +178,7 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
             target_file_size_bytes: options.target_file_size_bytes,
             compression_codec: options.compression_codec,
             compression_level: options.compression_level,
-            uncompressed_columns: None,
+            sampled_encoding: None,
             merge_schema: options.merge_schema,
             overwrite_schema: options.overwrite_schema,
             evolve_schema: false,
