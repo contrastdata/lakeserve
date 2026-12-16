@@ -10,12 +10,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Compression of a data file's columns, chosen from the file's first batch.
+//! Compression of a data file's columns, chosen from a sample of its rows.
 //!
-//! A column keeps its codec where the codec shrinks the column's first batch by at least
+//! A column keeps its codec where the codec shrinks the sample by at least
 //! [`MIN_SAVING`], and is written uncompressed where it does not: delta-encoded integers,
 //! dictionary indices and dates shrink by a few percent, which does not repay decompressing
-//! them on every read. A file whose first batch has fewer than [`MIN_SAMPLE_ROWS`] rows keeps
+//! them on every read. A sample with fewer than [`MIN_SAMPLE_ROWS`] rows keeps
 //! the codec for every column: the fixed overhead of a page and a file hides what the codec
 //! saves on so few values, and a file that small costs little to read either way.
 //!
@@ -41,7 +41,7 @@ const SAMPLE_ROWS: usize = 1 << 16;
 /// The share of a column's bytes its codec must save to be kept.
 const MIN_SAVING: f64 = 0.05;
 /// The rows of a first batch below which every column keeps its codec.
-const MIN_SAMPLE_ROWS: usize = 4096;
+pub(crate) const MIN_SAMPLE_ROWS: usize = 4096;
 
 /// `props` with the top-level columns of `sample` that their codec shrinks by less than
 /// [`MIN_SAVING`] written uncompressed.
@@ -53,13 +53,61 @@ pub(crate) fn column_compressions(
         return props;
     }
     let sample = sample.slice(0, sample.num_rows().min(SAMPLE_ROWS));
-    let uncompressed = sample
-        .schema()
-        .fields()
+    let (columns, _) = measure(&props, &sample);
+    leave_uncompressed(props, &columns)
+}
+
+pub(crate) fn leave_uncompressed(props: WriterProperties, columns: &[String]) -> WriterProperties {
+    if columns.is_empty() {
+        return props;
+    }
+    columns
         .iter()
-        .zip(sample.columns())
-        .filter(|(field, _)| !field.data_type().is_nested())
-        .filter_map(|(field, array)| {
+        .fold(props.into_builder(), |builder, name| {
+            builder.set_column_compression(
+                ColumnPath::new(vec![name.clone()]),
+                Compression::UNCOMPRESSED,
+            )
+        })
+        .build()
+}
+
+/// The columns to leave uncompressed and the bytes the sample wrote. Missing or
+/// unsupported columns retain their codec and rule out a size estimate.
+pub(crate) fn measure(
+    props: &WriterProperties,
+    sample: &RecordBatch,
+) -> (Vec<String>, Option<usize>) {
+    let mut uncompressed = vec![];
+    let mut bytes = 0;
+    let mut measured = 0;
+    for (path, skip, size) in trials(props, sample) {
+        measured += 1;
+        bytes += size;
+        if skip {
+            uncompressed.push(path.parts()[0].clone());
+        }
+    }
+    (
+        uncompressed,
+        (measured == sample.num_columns()).then_some(bytes),
+    )
+}
+
+fn trials<'a>(
+    props: &'a WriterProperties,
+    sample: &'a RecordBatch,
+) -> impl Iterator<Item = (ColumnPath, bool, usize)> + 'a {
+    let schema = sample.schema();
+    sample
+        .columns()
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, array)| {
+            let field = &schema.fields()[index];
+            if field.data_type().is_nested() {
+                return None;
+            }
             let path = ColumnPath::new(vec![field.name().clone()]);
             let codec = props.compression(&path);
             if codec == Compression::UNCOMPRESSED {
@@ -83,18 +131,9 @@ pub(crate) fn column_compressions(
             };
             let plain = with_codec(Compression::UNCOMPRESSED)?;
             let compressed = with_codec(codec)?;
-            (compressed as f64 > plain as f64 * (1.0 - MIN_SAVING)).then_some(path)
+            let skip = compressed as f64 > plain as f64 * (1.0 - MIN_SAVING);
+            Some((path, skip, if skip { plain } else { compressed }))
         })
-        .collect::<Vec<_>>();
-    if uncompressed.is_empty() {
-        return props;
-    }
-    uncompressed
-        .into_iter()
-        .fold(props.into_builder(), |builder, path| {
-            builder.set_column_compression(path, Compression::UNCOMPRESSED)
-        })
-        .build()
 }
 
 /// Whether Parquet stores `data_type` as a variable-length byte array.
