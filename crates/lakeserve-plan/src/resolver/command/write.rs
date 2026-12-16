@@ -13,7 +13,7 @@ use datafusion_expr::{
 };
 use lakeserve_catalog::command::CatalogCommand;
 use lakeserve_catalog::error::CatalogError;
-use lakeserve_catalog::lakehouse::LakehouseCreateRequest;
+use lakeserve_catalog::lakehouse::{LakehouseCreateRequest, TableAccessPurpose};
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::provider::{
     CatalogPartitionField, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
@@ -675,6 +675,44 @@ impl PlanResolver<'_> {
             Err(CatalogError::NotFound(_, _)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+        // Bind Iceberg writes to the same current catalog status as the schema
+        // and UUID. A second read lookup can give us an older cached table (and
+        // copies the full list of statistics files into the display properties).
+        // Access sessions must still be acquired for this operation.
+        let lakehouse_table = match &status.kind {
+            TableKind::Table { format, .. } if format.eq_ignore_ascii_case("iceberg") => {
+                let resolved = self
+                    .ctx
+                    .extension::<CatalogManager>()?
+                    .resolve_lakehouse_table_status(
+                        table.parts(),
+                        &status,
+                        LakehouseOperation::Read,
+                    )
+                    .await?;
+                self.begin_table_access(
+                    &resolved.execution.catalog_table,
+                    &resolved.execution,
+                    TableAccessPurpose::DataRead,
+                )
+                .await?
+            }
+            TableKind::Table { format, .. } => {
+                let catalog_table = table
+                    .parts()
+                    .iter()
+                    .map(|part| part.as_ref().to_string())
+                    .collect::<Vec<_>>();
+                self.resolve_lakehouse_table_context(
+                    &catalog_table,
+                    LakehouseOperation::Read,
+                    Some(format),
+                    vec![],
+                )
+                .await?
+            }
+            _ => return Ok(None),
+        };
         match status.kind {
             TableKind::Table {
                 mut columns,
@@ -688,19 +726,7 @@ impl PlanResolver<'_> {
                 mut properties,
                 is_external: _,
             } => {
-                let catalog_table = table
-                    .parts()
-                    .iter()
-                    .map(|part| part.as_ref().to_string())
-                    .collect::<Vec<_>>();
-                let mut lakehouse_table = self
-                    .resolve_lakehouse_table_context(
-                        &catalog_table,
-                        LakehouseOperation::Read,
-                        Some(&format),
-                        vec![],
-                    )
-                    .await?;
+                let mut lakehouse_table = lakehouse_table;
                 let write_precondition_lakehouse_table =
                     Some(lakehouse_table.for_operation(LakehouseOperation::WritePrecondition));
                 let mut default_values = HashMap::new();

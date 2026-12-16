@@ -425,6 +425,19 @@ impl IcebergWriterExecOptions {
     }
 }
 
+/// An optional second trigger for starting another encoder on unordered data.
+pub(crate) fn bytes_per_encoder(properties: &HashMap<String, String>) -> Result<Option<usize>> {
+    const KEY: &str = "write.parquet.bytes-per-encoder";
+    let Some(value) = properties.get(KEY) else {
+        return Ok(None);
+    };
+    let bytes = parse_usize_property(KEY, value)?;
+    if bytes == 0 {
+        return datafusion_common::plan_err!("Iceberg {KEY} must be positive");
+    }
+    Ok(Some(bytes))
+}
+
 /// Whether a table's data files leave uncompressed the columns their codec barely shrinks,
 /// `write.parquet.adaptive-compression.enabled`.
 pub(crate) fn adaptive_compression(properties: &HashMap<String, String>) -> Result<bool> {
@@ -617,6 +630,20 @@ mod tests {
     use parquet::schema::types::ColumnPath;
 
     use super::*;
+
+    #[test]
+    fn encoder_byte_threshold_is_opt_in_and_must_be_positive() -> Result<()> {
+        let mut props = HashMap::new();
+        assert_eq!(bytes_per_encoder(&props)?, None);
+        let key = "write.parquet.bytes-per-encoder";
+        for value in ["0", "-1", "2MiB", "18446744073709551616"] {
+            props.insert(key.to_string(), value.to_string());
+            assert!(bytes_per_encoder(&props).is_err());
+        }
+        props.insert(key.to_string(), "2097152".to_string());
+        assert_eq!(bytes_per_encoder(&props)?, Some(2 << 20));
+        Ok(())
+    }
 
     #[test]
     #[expect(clippy::unwrap_used)]

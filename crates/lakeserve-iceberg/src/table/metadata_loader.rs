@@ -59,6 +59,16 @@ pub(crate) struct MetadataFileName {
     pub codec: MetadataFileCodec,
 }
 
+/// The names the metadata file of a version may have, as Iceberg's Hadoop catalog looks for
+/// them: uncompressed, then compressed with gzip in the current and the earlier naming.
+pub fn hadoop_metadata_file_names(version: i32) -> [String; 3] {
+    [
+        format!("v{version}.metadata.json"),
+        format!("v{version}.gz.metadata.json"),
+        format!("v{version}.metadata.json.gz"),
+    ]
+}
+
 fn metadata_file_stem(file_name: &str) -> Option<(&str, MetadataFileCodec)> {
     if let Some(stem) = file_name.strip_suffix(".metadata.json.gz") {
         return Some((stem, MetadataFileCodec::Gzip));
@@ -164,6 +174,15 @@ pub(crate) fn decode_metadata_file(path: &str, data: &[u8]) -> io::Result<Vec<u8
             Ok(decoded)
         }
         Some(MetadataFileCodec::None) | None => Ok(data.to_vec()),
+    }
+}
+
+/// Retain uncompressed JSON for cache insertion without copying the full
+/// document into the object-store payload when compression is disabled.
+pub(crate) fn metadata_file_payload(path: &str, json: &Bytes) -> io::Result<Bytes> {
+    match metadata_file_codec_from_path(path) {
+        Some(MetadataFileCodec::Gzip) => encode_metadata_file(path, json).map(Bytes::from),
+        _ => Ok(json.clone()),
     }
 }
 

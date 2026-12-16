@@ -14,13 +14,13 @@ use std::io::Read;
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::json::ReaderBuilder;
 use flate2::read::MultiGzDecoder;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap};
+use hyper::body::{Body as _, Bytes, Incoming};
+use hyper::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_plan::resolver::PlanResolver;
@@ -45,7 +45,23 @@ const JSON_BATCH_ROWS: usize = 8192;
 
 pub(super) async fn ingest(
     server: &SparkConnectServer,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let mut response = handle(server, &mut request).await;
+    // Admission can refuse an insert before reading its body. HTTP/1 cannot
+    // safely reuse that stream for the next request. Tell the client before
+    // it puts the connection back in its pool.
+    if !response.status().is_success() && !request.body().is_end_stream() {
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
+async fn handle(
+    server: &SparkConnectServer,
+    request: &mut Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let table = match table_name(request.uri().query()) {
         Ok(table) => table,
@@ -55,7 +71,7 @@ pub(super) async fn ingest(
         Ok(body) => body,
         Err(message) => return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, None, &message),
     };
-    match append(server, &table, body, request.into_body()).await {
+    match append(server, &table, body, request.body_mut()).await {
         Ok((rows, snapshot_id)) => json_response(
             StatusCode::OK,
             json!({
@@ -98,7 +114,7 @@ async fn append(
     server: &SparkConnectServer,
     table: &[String],
     body: Body,
-    incoming: Incoming,
+    incoming: &mut Incoming,
 ) -> Result<(u64, Option<i64>), Refused> {
     let (ctx, _metadata, execution) = server
         .start_execution(
@@ -124,32 +140,37 @@ async fn append(
             table.join(".")
         ))
     };
-    let (resolver, schema) = PlanResolver::new(&ctx, config)
-        .bind_append_schema(table)
+    let resolver = PlanResolver::new(&ctx, config);
+    let (version, schema) = resolver
+        .append_schema(table)
         .await
         .map_err(SparkError::from)?
         .ok_or_else(ineligible)?;
-    let empty = resolver
-        .resolve_append(table, Arc::clone(&schema), vec![])
-        .await
-        .map_err(SparkError::from)?;
-    let work = table_work(&ctx, &empty).await?.ok_or_else(ineligible)?;
+    let (_, work) = table_work(&ctx, &inserts, table, version)?;
     let data = match Limited::new(incoming, limit).collect().await {
         Ok(data) => data.to_bytes(),
         Err(e) if e.is::<LengthLimitError>() => return Err(too_large(limit)),
         Err(e) => return Err(bad(e)),
     };
     let size = (!body.gzip && body.format == Format::Ndjson).then_some(data.len());
-    let decoded = run_as_work(&work, size, move || body.decode(&schema, &data, limit)).await?;
-    let batches = decoded?;
-    let Some(schema) = batches.first().map(RecordBatch::schema) else {
-        return Ok((0, None));
-    };
-    let plan = resolver
-        .resolve_append(table, schema, batches)
-        .await
-        .map_err(SparkError::from)?;
-    match buffered_rows(&ctx, &plan, Arc::downgrade(&execution)).await? {
+    let decode_schema = Arc::clone(&schema);
+    let batches = run_as_work(&work, size, move || {
+        body.decode(&decode_schema, &data, limit)
+    })
+    .await??;
+    // Even an empty body must validate the target and its policy. Resolve again after
+    // the upload, pinned to the table that supplied the schema before the upload.
+    let schema = batches.first().map(RecordBatch::schema).unwrap_or(schema);
+    match buffered_rows(
+        &ctx,
+        resolver.with_buffered_target(version),
+        table,
+        schema,
+        batches,
+        Arc::downgrade(&execution),
+    )
+    .await?
+    {
         Some((rows, committed)) => Ok((rows, committed.map(|c| c.snapshot_id))),
         None => Err(ineligible()),
     }
@@ -303,7 +324,22 @@ impl Body {
 /// leaves out is null.
 fn decode_ndjson(schema: &SchemaRef, data: &[u8]) -> Result<Vec<RecordBatch>, String> {
     let invalid = |error: ArrowError| format!("JSON: {error}");
-    let mut decoder = ReaderBuilder::new(Arc::clone(schema))
+    // The Arrow JSON view decoder reserves one 16-byte view per byte of text.
+    // Decode strings straight into the compact representation accepted by the
+    // append, so a long message cannot inflate a pending batch by that factor.
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.data_type() == &DataType::Utf8View {
+                Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8))
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect::<Vec<_>>();
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    let mut decoder = ReaderBuilder::new(Arc::new(schema))
         .with_strict_mode(true)
         .with_batch_size(JSON_BATCH_ROWS)
         .build_decoder()
@@ -508,6 +544,20 @@ mod tests {
             ipc::decode_ipc_stream(&stream, 16384),
             Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
         ));
+    }
+
+    #[test]
+    fn json_text_does_not_reserve_a_view_for_each_byte() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "message",
+            DataType::Utf8View,
+            true,
+        )]));
+        let line = format!("{{\"message\":\"{}\"}}\n", "x".repeat(1024));
+        let data = line.repeat(256);
+        let batches = decode_ndjson(&schema, data.as_bytes()).unwrap();
+        assert_eq!(batches[0].num_rows(), 256);
+        assert!(batches[0].get_array_memory_size() < 2 * data.len());
     }
 
     #[test]

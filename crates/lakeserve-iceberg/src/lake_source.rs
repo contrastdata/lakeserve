@@ -184,6 +184,7 @@ impl DataSource for IcebergLakeSource {
                     target_file_size: None,
                     preserve_input_partitions: false,
                     expected_table_uuid: None,
+                    initial_frequency_stride: None,
                 },
             )?),
         }))
@@ -623,6 +624,9 @@ pub struct IcebergWriteNodeOptions {
     /// The UUID the table must have when the write commits: a buffered append, planned once its
     /// table is known by its UUID, fails as if the table were not found if it was replaced.
     pub expected_table_uuid: Option<uuid::Uuid>,
+    /// If the table still has no rows, sample frequencies as an earlier writer
+    /// of this buffered snapshot did. A populated table supplies its own stride.
+    pub initial_frequency_stride: Option<u64>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -901,6 +905,7 @@ fn statistics_on_write(
     mode: &PhysicalSinkMode,
     table: Option<&TableMetadata>,
     input: &Arc<dyn ExecutionPlan>,
+    initial_frequency_stride: Option<u64>,
 ) -> Option<WriteStatisticsOptions> {
     let current = table.and_then(|table| Some((table, table.current_snapshot()?)));
     let groups = current
@@ -929,7 +934,7 @@ fn statistics_on_write(
                         .find(|blob| blob.r#type == THETA_SKETCH_BLOB)
                         .and_then(|blob| blob.properties.get(FREQUENT_ITEMS_STRIDE)?.parse().ok())
                 }
-                _ => replacing_statistics(input).stride,
+                _ => initial_frequency_stride.or_else(|| replacing_statistics(input).stride),
             };
             Some(WriteStatisticsOptions {
                 replace: false,
@@ -973,6 +978,7 @@ pub(crate) async fn plan_iceberg_write(
         target_file_size,
         preserve_input_partitions,
         expected_table_uuid,
+        initial_frequency_stride,
     } = node.options().clone();
 
     let replace = matches!(mode, SinkMode::Replace);
@@ -1266,8 +1272,12 @@ pub(crate) async fn plan_iceberg_write(
         options.target_file_size_bytes = Some(target_file_size);
     }
     if !defer_commit && statistics_on_write_enabled(ctx) {
-        options.statistics =
-            statistics_on_write(&mode, table.as_ref().map(Table::metadata), &physical_input);
+        options.statistics = statistics_on_write(
+            &mode,
+            table.as_ref().map(Table::metadata),
+            &physical_input,
+            initial_frequency_stride,
+        );
     }
     let table_schema = table
         .as_ref()
@@ -2198,6 +2208,7 @@ mod tests {
                         target_file_size: None,
                         preserve_input_partitions: false,
                         expected_table_uuid: None,
+                        initial_frequency_stride: None,
                     },
                 )?;
                 let expected = if defer_commit {

@@ -149,6 +149,7 @@ impl TestContext {
                     requirements: vec![],
                     updates: vec![],
                     expected_local_metadata_location: None,
+                    metadata_location_only: false,
                     payload: None,
                 },
             )
@@ -2043,6 +2044,61 @@ fn metadata_with_snapshots(location: &str, snapshot_ids: &[i64]) -> serde_json::
     })
 }
 
+#[test]
+fn commit_options_omit_statistics_history_but_describe_keeps_it() {
+    let mut metadata = metadata_with_snapshots("s3://bucket/table/", &[1, 2]);
+    metadata["partition-statistics"] = serde_json::json!([{
+        "snapshot-id": 2,
+        "statistics-path": "s3://bucket/table/metadata/partitions-2.parquet",
+        "file-size-in-bytes": 100,
+    }]);
+    metadata["properties"] = serde_json::json!({
+        "lakeserve.ingest.batch-statements": "16",
+        "metadata.statistics": "shadow",
+        "metadata.partition-statistics": "shadow"
+    });
+    let location = "s3://bucket/table/metadata/v2.metadata.json";
+    let result: crate::r#gen::LoadTableResult = serde_json::from_value(serde_json::json!({
+        "metadata-location": location,
+        "metadata": metadata,
+    }))
+    .unwrap();
+    let result = Arc::new(result);
+    let statuses = TableStatuses::new(4);
+    let namespace = Namespace::try_from(vec!["db".to_string()]).unwrap();
+    let get = |commit| {
+        statuses
+            .get("catalog", &namespace, "events", &result, commit)
+            .unwrap()
+    };
+    let status = get(false);
+    let display = status.kind.properties();
+    assert!(
+        display
+            .iter()
+            .any(|(k, v)| k == "metadata.statistics" && v.contains("stats-2.puffin"))
+    );
+    assert!(
+        display.iter().any(
+            |(k, v)| k == "metadata.partition-statistics" && v.contains("partitions-2.parquet")
+        )
+    );
+    let status = get(true);
+    assert_eq!(get(false).kind.properties(), display);
+    assert_eq!(get(true).kind.properties(), status.kind.properties());
+    let properties: HashMap<_, _> = status
+        .kind
+        .properties()
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(properties[METADATA_LOCATION_KEY], location);
+    assert_eq!(properties["metadata.current-snapshot-id"], "2");
+    assert_eq!(properties["lakeserve.ingest.batch-statements"], "16");
+    assert!(!properties.contains_key("metadata.statistics"));
+    assert!(!properties.contains_key("metadata.partition-statistics"));
+}
+
 #[tokio::test]
 async fn prepare_loads_the_configuration_once() {
     let server = MockServer::start().await;
@@ -2328,6 +2384,7 @@ async fn commit(catalog: &IcebergRestCatalogProvider) -> CatalogResult<Lakehouse
                 requirements: vec![],
                 updates: vec![],
                 expected_local_metadata_location: None,
+                metadata_location_only: false,
                 payload: None,
             },
         )
@@ -2741,6 +2798,7 @@ impl TestContext {
                     requirements: vec![serde_json::json!({"type": "assert-create"})],
                     updates: create_transaction_updates(),
                     expected_local_metadata_location: None,
+                    metadata_location_only: false,
                     payload: None,
                 },
             )

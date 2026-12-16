@@ -749,7 +749,7 @@ impl IcebergTableWriter {
             Some(index) => writer.with_equality_index(index),
             None => writer,
         }
-        .with_encoders(self.config.encoders);
+        .with_encoders(self.config.encoders, self.config.bytes_per_encoder);
         Box::pin(self.reserve_with_extra(headroom + writer.row_group_fixed_bytes()))
             .await
             .map_err(|e| e.to_string())?;

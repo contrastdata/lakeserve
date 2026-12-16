@@ -74,13 +74,15 @@ mod input_pool;
 use input_pool::InputPools;
 
 use crate::physical_plan::writer_options::{
-    IcebergWriterExecOptions, adaptive_compression, default_bloom_filter_columns,
+    IcebergWriterExecOptions, adaptive_compression, bytes_per_encoder, default_bloom_filter_columns,
 };
 use crate::spec::{DataFile, FormatVersion, Transform};
 use crate::utils::get_object_store_from_context;
 
 #[derive(Debug)]
 pub struct IcebergWriterExec {
+    /// Stable across physical rewrites. A consumer running the writer
+    /// separately has already registered the planned completion set.
     pub(crate) writer_id: String,
     input: Arc<dyn ExecutionPlan>,
     table_url: Url,
@@ -101,6 +103,7 @@ pub struct IcebergWriterExec {
     default_bloom_filter_columns: Arc<[String]>,
     /// Whether data files write uncompressed the columns their codec barely shrinks.
     adaptive_compression: bool,
+    bytes_per_encoder: Option<usize>,
     target_file_size_bytes: u64,
     delete_target_file_size_bytes: u64,
     metrics: MetricsConfig,
@@ -222,6 +225,7 @@ impl IcebergWriterExec {
         let parquet_properties =
             options.parquet_properties(&properties, &default_bloom_filter_columns)?;
         let adaptive_compression = adaptive_compression(&properties)?;
+        let bytes_per_encoder = bytes_per_encoder(&properties)?;
         let target_file_size_bytes = options.target_file_size(&properties)?;
         let delete_target_file_size_bytes = options.delete_target_file_size(&properties)?;
         let input_schema = input.schema();
@@ -299,6 +303,7 @@ impl IcebergWriterExec {
             lookup_dictionary,
             default_bloom_filter_columns: default_bloom_filter_columns.into(),
             adaptive_compression,
+            bytes_per_encoder,
             target_file_size_bytes,
             delete_target_file_size_bytes,
             metrics,
@@ -385,21 +390,13 @@ impl IcebergWriterExec {
     /// The writer requiring `distribution` instead of the planned one.
     pub(crate) fn with_distribution(mut self, distribution: WriteDistribution) -> Result<Self> {
         self.options.requirements.distribution = distribution;
-        Self::try_new(
-            self.input,
-            self.table_url,
-            self.partition_columns,
-            self.sink_mode,
-            self.table_exists,
-            self.options,
-            self.write_context,
-            self.row_level_mode,
-        )
+        let input = Arc::clone(&self.input);
+        self.with_input(input)
     }
 
     /// The writer over `input`.
     pub(crate) fn with_input(self, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
-        Self::try_new(
+        let mut writer = Self::try_new(
             input,
             self.table_url,
             self.partition_columns,
@@ -408,7 +405,9 @@ impl IcebergWriterExec {
             self.options,
             self.write_context,
             self.row_level_mode,
-        )
+        )?;
+        writer.writer_id = self.writer_id;
+        Ok(writer)
     }
 
     /// The codec of the data files.
@@ -508,7 +507,7 @@ impl ExecutionPlan for IcebergWriterExec {
         if children.len() != 1 {
             return internal_err!("IcebergWriterExec requires exactly one child");
         }
-        Ok(Arc::new(Self::try_new(
+        let mut writer = Self::try_new(
             Arc::clone(&children[0]),
             self.table_url.clone(),
             self.partition_columns.clone(),
@@ -517,7 +516,9 @@ impl ExecutionPlan for IcebergWriterExec {
             self.options.clone(),
             self.write_context.clone(),
             self.row_level_mode,
-        )?))
+        )?;
+        writer.writer_id.clone_from(&self.writer_id);
+        Ok(Arc::new(writer))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -575,6 +576,7 @@ impl ExecutionPlan for IcebergWriterExec {
         let lookup_dictionary = self.lookup_dictionary.clone();
         let default_bloom_filter_columns = Arc::clone(&self.default_bloom_filter_columns);
         let adaptive_compression = self.adaptive_compression;
+        let bytes_per_encoder = self.bytes_per_encoder;
         let target_file_size_bytes = self.target_file_size_bytes;
         let delete_target_file_size_bytes = self.delete_target_file_size_bytes;
         let metrics = self.metrics.clone();
@@ -688,6 +690,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 fanout,
                 fanout_max_open_files: options.fanout_max_open_files,
                 encoders,
+                bytes_per_encoder,
                 adaptive_compression,
                 default_bloom_filter_columns: Arc::clone(&default_bloom_filter_columns),
                 max_rows,

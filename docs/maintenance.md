@@ -49,7 +49,7 @@ deletes the files it wrote and tries again later.
 
 ## When it looks at a table
 
-The service learns of changes only by reading table metadata. Every 60 seconds it lists the
+The service reads table metadata to learn of changes. Every 60 seconds it lists the
 catalogs for maintained tables. It compares each table's current snapshot with the last one it
 saw, every 2 seconds for a table that changed recently and up to every 60 seconds for one that
 has not changed for a while. When the snapshot moved, it reads only the manifests added since,
@@ -59,6 +59,15 @@ tables, and forgets tables not checked for an hour. A refresh shares the partiti
 the previous count and copies only the changed partitions and their paths through the index.
 If overlapping catalog reads return different versions, the late reader
 checks the head again before changing the cache.
+
+When an insert sees enough small files to slow or refuse writes, it also schedules a check
+of that table on the next maintenance tick (every 500 ms). A newly created table can get
+this check before the next catalog listing. Only maintained tables in the configured catalogs
+qualify. Repeated signals for a snapshot share a check. The service still observes concurrency
+limits and retry delays, and checks the current table before choosing a rewrite.
+When ready tables have the same priority, the scheduler checks the least recently
+scheduled tables first. This lets several busy tables share a maintenance slot even
+when a compaction leaves its table ready for more work.
 
 ## What runs
 

@@ -11,7 +11,7 @@ use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{
-    PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
+    IcebergSchemaVersion, PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
@@ -144,11 +144,11 @@ impl PlanResolver<'_> {
         self.resolve_write_with_builder(input, builder, state).await
     }
 
-    /// Pins the Iceberg table that supplied the schema for decoding a request's rows.
-    pub async fn bind_append_schema(
-        self,
+    /// The schema to decode a request against and the identity to pin on its append.
+    pub async fn append_schema(
+        &self,
         table: &[String],
-    ) -> PlanResult<Option<(Self, SchemaRef)>> {
+    ) -> PlanResult<Option<(IcebergSchemaVersion, SchemaRef)>> {
         let table = spec::ObjectName::from(table.iter().map(String::as_str));
         let Some(info) = self.resolve_table_info(&table).await? else {
             return Err(PlanError::analysis(format!(
@@ -167,10 +167,7 @@ impl PlanResolver<'_> {
             .iter()
             .map(|c| c.field().with_nullable(true))
             .collect::<Vec<_>>();
-        Ok(Some((
-            self.with_buffered_target(version),
-            Arc::new(Schema::new(fields)),
-        )))
+        Ok(Some((version, Arc::new(Schema::new(fields)))))
     }
 
     /// The plan that appends `batches`, rows of `schema`, to `table`, matching the table's

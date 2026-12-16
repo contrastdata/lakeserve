@@ -106,6 +106,7 @@ fn writer_in(
         fanout,
         fanout_max_open_files: 32,
         encoders: 1,
+        bytes_per_encoder: None,
         max_rows: None,
     };
     IcebergTableWriter::new(
@@ -229,6 +230,7 @@ async fn tantivy_probes_follow_parquet_ordinals_across_groups_and_reuse_warm_pag
             .build();
         let mut writer = writer_in(Arc::clone(&pool), properties, u64::MAX, false, false);
         writer.config.encoders = 3;
+        writer.config.bytes_per_encoder = Some(1);
         let config = IndexConfig::resolve(
             &HashMap::from([(property.into(), column.into())]),
             &writer.config.iceberg_schema,
