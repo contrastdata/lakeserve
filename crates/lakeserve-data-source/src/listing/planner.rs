@@ -393,16 +393,24 @@ async fn list_files_for_scan<'a>(
         ctx.config_options().execution.meta_fetch_concurrency.into();
     let file_list = stream::iter(file_list).flatten_unordered(meta_fetch_concurrency);
 
+    // What keys the cached statistics of the files depends only on the table's file schema:
+    // derive it once for the scan rather than once for each file.
+    let statistics_keys = source
+        .config()
+        .collect_stat
+        .then(|| StatisticsKeys::new(source.config().schema.file_schema()));
+    let statistics_keys = statistics_keys.as_ref();
     let files = file_list
         .map(|part_file| async {
             let part_file = part_file?;
-            let (statistics, ordering) = if source.config().collect_stat {
+            let (statistics, ordering) = if let Some(keys) = statistics_keys {
                 do_collect_statistics_and_ordering(
                     source,
                     ctx,
                     &object_store_url,
                     &store,
                     &part_file,
+                    keys,
                 )
                 .await?
             } else {
@@ -468,16 +476,14 @@ async fn do_collect_statistics_and_ordering(
     url: &datafusion::execution::object_store::ObjectStoreUrl,
     store: &Arc<dyn ObjectStore>,
     part_file: &datafusion_datasource::PartitionedFile,
+    keys: &StatisticsKeys,
 ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
     let meta = &part_file.object_meta;
     let file_schema = source.config().schema.file_schema();
-    let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(file_schema.as_ref()));
+    let schema_fingerprint = &keys.fingerprint;
     let file_statistic_cache = ctx.runtime_env().cache_manager.get_file_statistic_cache();
     let cache_key = TableScopedPath {
-        table: Some(statistics_cache_table_ref(
-            part_file.table_reference.as_ref(),
-            file_schema.as_ref(),
-        )),
+        table: Some(keys.table_ref(part_file.table_reference.as_ref())),
         path: meta.location.clone(),
     };
 
@@ -486,7 +492,7 @@ async fn do_collect_statistics_and_ordering(
         .and_then(|x| x.get(&cache_key))
     {
         // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-        if cached.is_valid_for(meta, &schema_fingerprint)
+        if cached.is_valid_for(meta, schema_fingerprint)
             && cached.statistics.column_statistics.len() == file_schema.fields().len()
         {
             return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
@@ -512,7 +518,7 @@ async fn do_collect_statistics_and_ordering(
             &cache_key,
             CachedFileMetadata::new(
                 meta.clone(),
-                schema_fingerprint,
+                Arc::clone(schema_fingerprint),
                 Arc::clone(&statistics),
                 file_meta.ordering.clone(),
             ),
@@ -522,26 +528,37 @@ async fn do_collect_statistics_and_ordering(
     Ok((statistics, file_meta.ordering))
 }
 
-fn statistics_cache_table_ref(
-    table: Option<&datafusion_common::TableReference>,
-    schema: &arrow::datatypes::Schema,
-) -> datafusion_common::TableReference {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+/// The keys of the statistics cache for the files of a scan with one file schema: the schema's
+/// fingerprint, which validates an entry, and the hash that names the table of an entry.
+struct StatisticsKeys {
+    fingerprint: Arc<SchemaFingerprint>,
+    schema_hash: u64,
+}
 
-    for field in schema.fields() {
-        std::hash::Hash::hash(field.name(), &mut hasher);
-        std::hash::Hash::hash(&field.data_type().to_string(), &mut hasher);
-        std::hash::Hash::hash(&field.is_nullable(), &mut hasher);
+impl StatisticsKeys {
+    fn new(schema: &arrow::datatypes::Schema) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for field in schema.fields() {
+            std::hash::Hash::hash(field.name(), &mut hasher);
+            std::hash::Hash::hash(&field.data_type().to_string(), &mut hasher);
+            std::hash::Hash::hash(&field.is_nullable(), &mut hasher);
+        }
+        Self {
+            fingerprint: Arc::new(SchemaFingerprint::from_schema(schema)),
+            schema_hash: std::hash::Hasher::finish(&hasher),
+        }
     }
 
-    let table = table
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "listing".to_string());
-
-    datafusion_common::TableReference::bare(format!(
-        "{table}_{:016x}",
-        std::hash::Hasher::finish(&hasher)
-    ))
+    /// The table of the cached statistics of a file of `table` with this schema.
+    fn table_ref(
+        &self,
+        table: Option<&datafusion_common::TableReference>,
+    ) -> datafusion_common::TableReference {
+        let table = table
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "listing".to_string());
+        datafusion_common::TableReference::bare(format!("{table}_{:016x}", self.schema_hash))
+    }
 }
 
 async fn get_files_with_limit(
