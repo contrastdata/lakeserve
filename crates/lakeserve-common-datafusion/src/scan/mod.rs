@@ -425,6 +425,15 @@ pub async fn plan_parquet_files(
     let files = Arc::new(files.into_iter().flatten().collect::<Vec<_>>());
     let concurrency = concurrency.get().min(files.len()).max(1);
 
+    // Bound speculative index decoding to a lookup whose survivors can
+    // all use planned reads, even if no file is eliminated.
+    let keep_indexes = files.len() <= MAX_PLANNED_FILES
+        && probe_cache.is_some()
+        && metadata_cache.cache_limit() > 0;
+    let mut probing = Probing::new(local_files, concurrency, probe_cache);
+    if keep_indexes {
+        probing.index_cache = Some(Arc::clone(metadata_cache));
+    }
     let planner = Arc::new(FilePlanner {
         store: Arc::clone(store),
         metadata_store: Arc::new(MetadataReads::new(Arc::clone(store))),
@@ -432,7 +441,7 @@ pub async fn plan_parquet_files(
         metadata_size_hint,
         footer_hint: FooterHint::new(metadata_size_hint),
         bloom_pruning: bloom_pruning.cloned(),
-        probing: Probing::new(local_files, concurrency, probe_cache),
+        probing,
         sampling,
         schema_columns: field_id_schema.as_ref().map_or_else(
             || Arc::from(Vec::new()),

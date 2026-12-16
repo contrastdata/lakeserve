@@ -413,6 +413,95 @@ async fn a_remote_probe_must_rule_out_every_group_including_the_cached_tail() ->
 }
 
 #[tokio::test]
+async fn overlapping_probes_keep_a_resident_index_for_the_next_lookup() -> Result<()> {
+    // An even key can be in the large group, an odd key in the short one.
+    // Both groups' bounds include the miss.
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let props = WriterProperties::builder()
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_max_ndv(200_000)
+        .set_bloom_filter_fpp(0.01)
+        .build();
+    let mut writer = ArrowWriter::try_new(vec![], Arc::clone(&schema), Some(props))?;
+    for (offset, count) in [(0_i64, 100_000), (1, 1_000)] {
+        let ids = Int64Array::from_iter_values((0..count).map(|i| 4 * i + offset));
+        writer.write(&RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(ids)],
+        )?)?;
+        writer.flush()?;
+    }
+    let data = Bytes::from(writer.into_inner()?);
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(&data)?;
+    let index = page_index_range(&metadata).expect("index");
+    let filters = metadata
+        .row_groups()
+        .iter()
+        .map(|group| {
+            Sbbf::read_from_column_chunk(group.column(0), &data).map(|f| f.expect("filter"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let miss = (0..999)
+        .map(|i| 4 * i + 2)
+        .find(|v| filters.iter().all(|f| !f.check(v)))
+        .expect("miss");
+    let objects = Arc::new(InMemory::new());
+    let file = same_files(&objects, &data, 1).await?.remove(0);
+    let store = objects.clone() as Arc<dyn ObjectStore>;
+    let cache = CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+    for (value, files) in [(miss, MAX_PLANNED_FILES + 1), (miss, 1), (4, 1), (5, 1)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (count, held, wanted) = (Arc::clone(&calls), data.clone(), index.clone());
+        let cached = probe_cache(move |_, range| {
+            if *range == wanted {
+                count.fetch_add(1, Ordering::Relaxed);
+                if value != miss {
+                    return None;
+                }
+            }
+            Some(held.slice(range.start as usize..range.end as usize))
+        });
+        let groups = plan_parquet_files(
+            vec![FileGroup::new(vec![file.clone(); files])],
+            &store,
+            &cache,
+            None,
+            ConfigNonZeroUsize::try_new(1)?,
+            ParquetPlanning {
+                bloom_pruning: Some(&id_equals(value)?),
+                probe_cache: Some(cached),
+                index_hints: IndexHints::Defer,
+                ..Default::default()
+            },
+        )
+        .await?;
+        if files > MAX_PLANNED_FILES {
+            assert!(groups[0].is_empty());
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        } else if value == miss {
+            assert!(groups[0].is_empty());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            // Neither the store nor the probe cache can supply the index again.
+            objects.delete(&file.object_meta.location).await?;
+        } else {
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            let planned = groups[0].files()[0]
+                .extensions
+                .get::<PlannedReads>()
+                .expect("handoff");
+            assert!(
+                planned
+                    .metadata
+                    .page_index()
+                    .is_some_and(|index| index.is_complete())
+            );
+            assert_eq!(planned.reads.len(), 2);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn group_bounds_only_supplement_remote_bloom_probes() -> Result<()> {
     for bloom in [false, true] {
         let data = bloom_file(0..201_000, EnabledStatistics::Page, bloom)?;
