@@ -825,8 +825,13 @@
     at least a million distinct values of a grouping column. On an idle local executor, a lone
     grouped count of other values also deduplicates (key, value) pairs when Iceberg statistics
     count fewer than a million distinct values of each grouping column: few or skewed groups would
-    otherwise leave most partitions idle. Other grouped counts and mixed aggregates keep their
-    accumulators.
+    otherwise leave most partitions idle.
+    On a large unfiltered local Parquet scan, automatic mode can also use the row count, column
+    bounds and encoded sizes from the file footers to deduplicate pairs of an integer grouping
+    key and a 32-bit or 64-bit integer value. It checks the execution memory budget. When
+    the grouping key appears concentrated, it can also handle nulls in the pair and include
+    counts and exact sums and averages of integers.
+    Other grouped counts and mixed aggregates keep their accumulators.
     In a worker cluster, automatic mode uses the two-stage rewrite for every eligible aggregate,
     so that all workers share the deduplication by value: with the accumulators, the values of
     a group meet in the one partition of the group, and a few groups leave most workers idle.

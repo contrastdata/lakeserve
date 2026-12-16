@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- On a single server, large local Parquet scans can split an exact integer
+  `count(DISTINCT)` across partitions even when many rows share one grouping key.
+  The default `auto` mode uses statistics already read from the files.
+  Set `optimizer.enable_single_distinct_to_group_by = false` to disable the rewrite.
+
 - On a single server with at least 128 cores, [automatic parallelism](docs/performance-tuning.md#parallelism)
   can use fewer partitions for local reductions. It considers the input size and
   other queries running on the server. Explicit partition settings still take precedence.

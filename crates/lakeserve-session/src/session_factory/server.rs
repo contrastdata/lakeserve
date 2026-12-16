@@ -37,7 +37,8 @@ use lakeserve_iceberg::physical_plan::metadata_scan_exec::DistinctMetadataRows;
 use lakeserve_object_store::DynamicObjectStoreRegistry;
 use lakeserve_physical_optimizer::parallelism::local_parallelism;
 use lakeserve_physical_optimizer::{
-    PhysicalOptimizerOptions, get_physical_optimizers, statistics_registry_with_history,
+    ParallelDistinct, PhysicalOptimizerOptions, get_physical_optimizers,
+    statistics_registry_with_history,
 };
 use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
 use lakeserve_telemetry::telemetry::global_system_store_reader;
@@ -277,6 +278,9 @@ impl ServerSessionFactory {
             self.cardinality_history.clone(),
         );
         physical.local_parallelism = local_parallelism(&config);
+        if let Some(rule) = ParallelDistinct::for_session(&config) {
+            physical.before_requirements.push(Arc::new(rule));
+        }
         // We do not add default features to the session state,
         // since we manage data sources and functions ourselves.
         let builder = SessionStateBuilder::new()
