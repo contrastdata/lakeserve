@@ -602,12 +602,12 @@ impl Metrics {
                 ),
                 (
                     "lakeserve_parquet_decompressed_pages_admitted_total",
-                    "Decompressed pages the cache kept: read at least twice recently.",
+                    "Decompressed pages admitted to the cache.",
                     stats.admitted,
                 ),
                 (
                     "lakeserve_parquet_decompressed_pages_declined_total",
-                    "Decompressed pages the cache did not keep: read once recently, or by a scan that does not fill it.",
+                    "Pages skipped by admission policy, capacity or scan settings.",
                     stats.declined,
                 ),
             ] {
@@ -784,7 +784,7 @@ impl Metrics {
             ),
             (
                 "lakeserve_parquet_decompressed_pages_target_bytes",
-                "Bytes of decompressed Parquet pages that save the most time, as last measured.",
+                "Target bytes of decompressed pages based on measured savings and recent local fills.",
                 pages.map(|stats| stats.target_bytes as usize),
             ),
         ]

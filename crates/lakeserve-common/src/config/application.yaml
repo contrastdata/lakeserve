@@ -600,16 +600,24 @@
   type: boolean
   default: "true"
   description: |
-    (Reading) Whether scans through the block cache keep decompressed Parquet pages in memory,
-    so that a page read again is not decompressed again. A page is kept from its second recent
-    read. The cache sizes itself between 64 MiB and `size_limit`: to the size that saves most
-    of the decompression time recent reads would have saved, as measured on a sample of pages;
-    smaller while files the OS page cache dropped are read again; and it gives memory back to
-    queries that need it.
-    Pages are keyed by the location, size and entity tag of the file version the block cache
-    read, and their offset in it.
+    (Reading) Keep decompressed Parquet pages in memory. Scans through the block cache
+    admit pages on their second recent read. Local scans can keep pages earlier.
+    Entries are keyed by file identity, version and page offset. The cache starts at 64 MiB
+    or the configured limit if lower. It adapts to the decompression time saved, shrinks
+    when the OS has to reread files and gives memory back to queries.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: false
+
+- key: parquet.decompressed_pages.local
+  type: boolean
+  default: "true"
+  description: |
+    Allow a single-process server to share decompressed pages of immutable local Parquet
+    files with an entity tag. Requires parquet.decompressed_pages.enabled. Local scans can
+    retain a bounded amount of data on first read so the next scan can save decompression.
+    They share the remote page budget and work with the disk block cache disabled.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
 
 - key: parquet.decompressed_pages.size_limit
   type: number
