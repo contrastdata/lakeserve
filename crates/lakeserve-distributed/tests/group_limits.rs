@@ -486,15 +486,23 @@ async fn explain_analyze_leaves_out_a_query_of_keys_that_ran_out_of_time() {
     )
     .await;
     let by_k = grouped(&ctx, vec![col("k")], vec![count(lit(1)), sum(col("v"))]).await;
-    let started = std::time::Instant::now();
     // The query of keys stops after a millisecond: every group is aggregated, and the analysis
-    // shows the plan that ran, without waiting for the metrics of the stages it stopped.
-    let shown = check(runner.as_ref(), &ctx, &by_k, (0, 10), 1, 10).await;
-    assert!(!shown.contains("Job 1 of 2"), "{shown}");
-    assert!(!shown.contains("GroupLimitExec"), "{shown}");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(4),
-        "{:?}",
-        started.elapsed()
-    );
+    // shows the plan that ran, without waiting for the metrics of the stages it stopped. A
+    // runtime too busy to fire the timer can let the query finish first, and its keys are then
+    // used, as they should be: such a run says nothing of a stopped query, so try again.
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        let shown = check(runner.as_ref(), &ctx, &by_k, (0, 10), 1, 10).await;
+        if shown.contains("Job 1 of 2") {
+            continue;
+        }
+        assert!(!shown.contains("GroupLimitExec"), "{shown}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        return;
+    }
+    panic!("the query of keys finished within its millisecond in every one of five runs");
 }
