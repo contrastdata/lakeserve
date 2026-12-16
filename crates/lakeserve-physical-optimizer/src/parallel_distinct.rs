@@ -232,10 +232,14 @@ fn rewrite(
     if bytes(col).is_none_or(|size| u128::from(size) * 4 < rows as u128 * width) {
         return Ok(None);
     }
-    // With companions, the extra states travel with every distinct pair.
-    // Require evidence of a concentrated key: fewer encoded bits per row than
-    // it takes to name a partition. Highly skewed keys often have this shape.
-    if mixed
+    // Carrying companion states or processing validity bits on the pair
+    // keys can cost more than the merge saves for balanced groups. In those
+    // cases require evidence of a concentrated grouping key: fewer encoded
+    // bits per row than it takes to name a partition.
+    let null_free = [group, col]
+        .iter()
+        .all(|key| stats.column_statistics[key.index()].null_count == Precision::Exact(0));
+    if (mixed || !null_free)
         && bytes(group).is_none_or(|size| {
             u128::from(size) * 8
                 >= rows as u128 * u128::from(config.execution.target_partitions.ilog2())
@@ -557,6 +561,16 @@ mod tests {
         key_bytes: u64,
         mixed: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        scan_with_nulls(rows, bytes, key_bytes, mixed, [Precision::Exact(0); 2])
+    }
+
+    fn scan_with_nulls(
+        rows: Precision<usize>,
+        bytes: u64,
+        key_bytes: u64,
+        mixed: bool,
+        nulls: [Precision<usize>; 2],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, true),
             Field::new("group", DataType::Int32, true),
@@ -564,6 +578,9 @@ mod tests {
         ]));
         let mut stats = Statistics::new_unknown(&schema);
         stats.num_rows = rows;
+        for (column, count) in stats.column_statistics.iter_mut().zip(nulls) {
+            column.null_count = count;
+        }
         stats.column_statistics[0].min_value = Precision::Exact(ScalarValue::from(i64::MIN));
         stats.column_statistics[0].max_value = Precision::Exact(ScalarValue::from(i64::MAX));
         stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::from(0i32));
@@ -662,6 +679,25 @@ mod tests {
             &large,
             &rule.optimize(Arc::clone(&large), &config())?
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn nullable_pairs_need_a_concentrated_grouping_key() -> Result<()> {
+        let rule = ParallelDistinct {
+            scope: Arc::new(AutoDistinctRewrite::new(Deployment::SingleProcess)),
+            query_memory: None,
+        };
+        let rows = Precision::Exact(32 << 20);
+        let zero = Precision::Exact(0);
+        let some = Precision::Exact(1 << 20);
+        for nulls in [[zero, some], [some, zero], [Precision::Absent, zero]] {
+            for (key_bytes, rewrite) in [(32 << 20, false), (1 << 20, true)] {
+                let input = scan_with_nulls(rows, 96 << 20, key_bytes, false, nulls)?;
+                let plan = rule.optimize(Arc::clone(&input), &config())?;
+                assert_eq!(!Arc::ptr_eq(&input, &plan), rewrite);
+            }
+        }
         Ok(())
     }
 
