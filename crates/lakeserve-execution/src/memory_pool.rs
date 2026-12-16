@@ -955,6 +955,12 @@ impl QueryMemoryPool {
         let consumer = reservation.consumer();
         // What an operator may always hold is neither refused nor asked about.
         if !optional && reservation.size().saturating_add(additional) <= self.server.floor() {
+            // Fixed-size accumulators can report zero growth after every batch. Cancellation
+            // was checked by the caller. Only here is admission unconditional, so leave the
+            // shared counters and the consumer registry untouched when nothing changed.
+            if additional == 0 {
+                return Ok(());
+            }
             self.server.inner.grow(reservation, additional);
             let held = self.reserved.fetch_add(additional, Ordering::Relaxed) + additional;
             self.hold(additional, held);
@@ -1330,6 +1336,35 @@ mod tests {
         drop(a);
         assert_eq!(server.reserved(), 0);
         assert_eq!(first.reserved(), 0);
+    }
+
+    #[test]
+    fn zero_growth_still_checks_cancellation_and_the_current_share() {
+        let server = server(10_000, None);
+        let memory = QueryMemory::new();
+        let first: Arc<dyn MemoryPool> =
+            QueryMemoryPool::new(Arc::clone(&server), Arc::clone(&memory));
+        let small = MemoryConsumer::new("small").register(&first);
+        let large = MemoryConsumer::new("large")
+            .with_can_spill(true)
+            .register(&first);
+        large.try_grow(6000).unwrap();
+        small.try_grow_ahead(server.floor()).unwrap();
+        // A second heavy query takes half the pool. The first now exceeds its share.
+        let second = query(&server);
+        let other = MemoryConsumer::new("other").register(&second);
+        other.try_grow(100).unwrap();
+        let held = server.held_by_queries();
+        small.try_grow(0).unwrap();
+        small.try_grow_ahead(0).unwrap();
+        assert!(small.try_grow_optional(0).is_err());
+        assert!(large.try_grow(0).is_err());
+        memory.cancel();
+        assert!(small.try_grow(0).is_err());
+        assert!(small.try_grow_ahead(0).is_err());
+        assert_eq!(server.held_by_queries(), held);
+        drop((large, small, other));
+        assert_eq!(server.held_by_queries(), Held::default());
     }
 
     #[test]

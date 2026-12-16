@@ -298,6 +298,25 @@ mod tests {
     }
 
     #[test]
+    fn zero_growth_within_the_operator_floor_skips_the_consumer_registry() {
+        use crate::memory_pool::{QueryMemoryPool, ServerMemoryPool};
+
+        let inner = Arc::new(SpillSharePool::new(16 * MIB));
+        let server = Arc::new(ServerMemoryPool::new(inner.clone(), 0, None));
+        let pool: Arc<dyn MemoryPool> =
+            QueryMemoryPool::new(server, lakeserve_memory::QueryMemory::new());
+        let reservation = MemoryConsumer::new("aggregate").register(&pool);
+        let id = reservation.consumer().id();
+        reservation.try_grow(0).unwrap();
+        assert!(!inner.shard(id).contains_key(&id));
+        reservation.try_grow(8).unwrap();
+        reservation.try_grow(0).unwrap();
+        assert_eq!(inner.shard(id)[&id].bytes, 8);
+        drop(reservation);
+        assert!(inner.shard(id).is_empty());
+    }
+
+    #[test]
     fn an_operator_at_work_may_take_what_the_others_leave() {
         let pool = pool();
         let fixed = MemoryConsumer::new("join build").register(&pool);
