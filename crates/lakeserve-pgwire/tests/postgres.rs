@@ -2302,6 +2302,53 @@ fn create_index_reports_the_required_type_and_a_working_statement() {
 }
 
 #[test]
+fn preparing_index_maintenance_does_no_work_and_executing_it_requires_a_write() {
+    with_client_config(
+        |config| config.iceberg.text_indexes = true,
+        |client| async move {
+            for sql in [
+                "CREATE TABLE tickets (message TEXT)",
+                "INSERT INTO tickets VALUES ('old ticket')",
+                "CREATE INDEX words ON tickets USING text (message)",
+            ] {
+                client.batch_execute(sql).await.unwrap();
+            }
+
+            let alter = "ALTER TABLE tickets MATERIALIZE INDEX words";
+            let call = "CALL system.materialize_index('tickets', 'words')";
+            let report = client
+                .prepare("SHOW INDEXES EXTENDED VERIFY FROM tickets")
+                .await
+                .unwrap();
+            let build = client.prepare(alter).await.unwrap();
+            let repeat = client.prepare(call).await.unwrap();
+            let before = client.query_one(&report, &[]).await.unwrap();
+            assert_eq!(before.get::<_, f64>("coverage_pct"), 0.0);
+            for sql in [alter, call] {
+                client.batch_execute("BEGIN READ ONLY").await.unwrap();
+                assert_eq!(
+                    fails(&client, sql).await,
+                    SqlState::READ_ONLY_SQL_TRANSACTION
+                );
+                client.batch_execute("ROLLBACK").await.unwrap();
+            }
+
+            let built = client.query_one(&build, &[]).await.unwrap();
+            assert_eq!(built.get::<_, i64>("built_files"), 1);
+            let after = client.query_one(&report, &[]).await.unwrap();
+            assert_eq!(after.get::<_, f64>("coverage_pct"), 100.0);
+            assert_eq!(
+                after.get::<_, i64>("snapshot_id"),
+                built.get::<_, i64>("snapshot_id")
+            );
+            let noop = client.query_one(&repeat, &[]).await.unwrap();
+            assert_eq!(noop.get::<_, i64>("selected_files"), 0);
+            assert_eq!(noop.get::<_, Option<i64>>("snapshot_id"), None);
+        },
+    );
+}
+
+#[test]
 fn primary_keys_are_constraints_and_indexes_of_the_catalog() {
     with_client(|client| async move {
         client
