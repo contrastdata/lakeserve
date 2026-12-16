@@ -162,6 +162,14 @@ message StartTask {
   repeated OwnedRange owned_ranges = 18;
   // The scans of the task's own stage whose files move between workers as they run.
   repeated SteeredScan steered = 19;
+  // Return a TaskCost on the end frame for an individually accounted whole query.
+  bool measure_work = 20;
+}
+
+// Time spent running in the worker's CPU slots and elapsed time on the worker.
+message TaskCost {
+  uint64 cpu_us = 1;
+  uint64 elapsed_us = 2;
 }
 
 // Bytes `start..end` of a data file, which the worker `owner` of the task's `peers` caches.

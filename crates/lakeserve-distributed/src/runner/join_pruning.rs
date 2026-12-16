@@ -1997,7 +1997,12 @@ impl DistributedJobRunner {
                             && is_hash_exchange(join.right())
                     }))
                 })?);
-        if !(options.join_pruning || options.build_once || adapts) || effects(&plan)? > allowed {
+        // Classification can cost a full placement. Only a hash join can
+        // produce a candidate for pruning, sharing or changing distribution.
+        if !(options.join_pruning || options.build_once || adapts)
+            || !plan.exists(|node| Ok(node.is::<HashJoinExec>()))?
+            || effects(&plan)? > allowed
+        {
             return Ok(unchanged(plan));
         }
         let mut selection = Selection::of(&options);
