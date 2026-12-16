@@ -362,6 +362,7 @@ pub struct FileStatisticsCacheConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecompressedPagesConfig {
+    pub local: bool,
     pub enabled: bool,
     pub size_limit: u64,
 }

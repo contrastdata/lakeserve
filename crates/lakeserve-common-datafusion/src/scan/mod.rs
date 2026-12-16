@@ -53,10 +53,10 @@ pub use metadata_reads::{MetadataReads, page_index_range};
 pub(crate) use metadata_reads::{footer_suffix, metadata_suffix};
 pub use planned_reads::PlannedReads;
 pub use reader::{
-    CachedBytes, CreateParquetReaderFactory, ParquetReaderFactoryProvider, ProbeCache,
-    ProbeCacheForStore, ScanBytes, file_metadata_cache_for, is_scoped_store_url,
-    large_scan_reader_factory, parquet_reader_factory, planning_files_ahead,
-    uncached_parquet_reader_factory,
+    CachedBytes, CreateParquetReaderFactory, LocalParquetReaderFactory,
+    ParquetReaderFactoryProvider, ProbeCache, ProbeCacheForStore, ScanBytes,
+    file_metadata_cache_for, is_scoped_store_url, large_scan_reader_factory,
+    parquet_reader_factory, planning_files_ahead, uncached_parquet_reader_factory,
 };
 pub use samples::{ColumnSamples, Sampling, sampled_column, sampled_columns};
 pub use table::{ScanTable, scan_table};

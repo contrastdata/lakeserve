@@ -1,16 +1,16 @@
 //! Decompressed Parquet pages kept in memory, so that a scan that reads a page again does not
 //! decompress it again.
 //!
-//! Pages are keyed by the version of their object that the block cache reads (its location,
-//! size and entity tag) and their offset in it, so a page is found only for the bytes it was
-//! decompressed from. A page is admitted on its second recent read, as TinyLFU's frequency sketch
-//! counts reads, so that pages read once cost nothing; quick_cache's CLOCK-PRO evicts. Scans
-//! that do not fill the block cache do not fill this one either.
+//! The key is the page offset and the version of the file. Remote readers learn that version
+//! through the block cache. Local readers use the identity in the file listing. Remote readers
+//! admit a page on the second recent read, as counted by TinyLFU's frequency sketch. Local
+//! readers can retain a limited amount of data from the first read. A scan that skips
+//! filling the block cache also skips filling this one.
 //!
-//! Two bounds set the capacity: the memory the governor lets the pages hold beside queries
-//! ([`DecompressedPages::resize`]), and the size that saves the most time
-//! ([`DecompressedPages::retune`], see [`sizing`]). An evicted page costs only its decompression
-//! on its next read: its compressed bytes stay in the block cache.
+//! The memory governor bounds what queries leave for pages ([`DecompressedPages::resize`]).
+//! Within that bound the cache adjusts to the time it saves ([`DecompressedPages::retune`]).
+//! A local scan can revisit its files several times between adjustments. Give those pages
+//! room as they arrive so that the next pass can hit before the first adjustment.
 
 mod curve;
 mod sizing;
@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use datafusion::parquet::file::page_cache::PageCache;
 use lakeserve_memory::{Shared, detached};
+use object_store::ObjectMeta;
 use object_store::path::Path;
 use quick_cache::sync::Cache;
 use quick_cache::{OptionsBuilder, Weighter};
@@ -72,11 +73,15 @@ struct PageBytes;
 
 impl Weighter<PageKey, Bytes> for PageBytes {
     fn weight(&self, _: &PageKey, page: &Bytes) -> u64 {
-        page.len() as u64 + ENTRY_OVERHEAD
+        page_weight(page.len())
     }
 }
 
-/// The decompressed pages of the files that scans read through the block cache.
+fn page_weight(len: usize) -> u64 {
+    len as u64 + ENTRY_OVERHEAD
+}
+
+/// The server's shared cache of decompressed Parquet pages.
 pub struct DecompressedPages {
     pages: Cache<PageKey, Bytes, PageBytes>,
     sketch: FrequencySketch,
@@ -85,6 +90,8 @@ pub struct DecompressedPages {
     /// What the memory governor lets the pages hold, what the sizer wants them to, and the
     /// lower of the two, which the cache holds at most.
     allowed: AtomicU64,
+    /// Weight budgeted to new local entries during this tuning interval.
+    local_fills: AtomicU64,
     sizer: Mutex<Sizer>,
     capacity: AtomicU64,
     counters: PageCounters,
@@ -147,6 +154,7 @@ impl DecompressedPages {
             curve: Mutex::new(Curve::new(limit)),
             limit,
             allowed: AtomicU64::new(limit),
+            local_fills: AtomicU64::new(0),
             sizer: Mutex::new(sizer),
             capacity: AtomicU64::new(capacity),
             counters: PageCounters::default(),
@@ -164,12 +172,35 @@ impl DecompressedPages {
     ) -> Arc<dyn PageCache> {
         Arc::new(FilePages {
             pages: Arc::clone(self),
-            store,
-            location,
-            version: OnceLock::new(),
+            version: FileVersion::Remote {
+                store,
+                location,
+                known: OnceLock::new(),
+            },
             fill,
             miss: Mutex::new(None),
         })
+    }
+
+    /// Only local files with a version from the listing can participate. A local ETag
+    /// includes the inode, modification time and size. Include the full timestamp too.
+    pub(crate) fn local_file(self: &Arc<Self>, meta: &ObjectMeta) -> Option<Arc<dyn PageCache>> {
+        let tag = meta.e_tag.as_deref().filter(|tag| !tag.is_empty())?;
+        let key = format!(
+            "file://{}\0{}\0{}\0{}\0{}",
+            meta.location,
+            meta.size,
+            meta.last_modified.timestamp_nanos_opt()?,
+            tag,
+            meta.version.as_deref().unwrap_or_default()
+        );
+        let file = twox_hash::XxHash3_128::oneshot(key.as_bytes());
+        Some(Arc::new(FilePages {
+            pages: Arc::clone(self),
+            version: FileVersion::Local(file),
+            fill: true,
+            miss: Mutex::new(None),
+        }))
     }
 
     /// The bytes the pages hold.
@@ -198,7 +229,7 @@ impl DecompressedPages {
         self.allowed
             .store(allowed.min(self.limit), Ordering::Relaxed);
         let before = self.pages.weight();
-        self.apply_capacity();
+        self.apply_capacity(&lock(&self.sizer));
         before.saturating_sub(self.pages.weight())
     }
 
@@ -218,8 +249,11 @@ impl DecompressedPages {
             curve.age();
             signals
         };
-        lock(&self.sizer).update(&signals);
-        self.apply_capacity();
+        let mut sizer = lock(&self.sizer);
+        sizer.update(&signals);
+        // Give new local entries one interval to turn into measured hits.
+        sizer.allow_reuse(self.local_fills.swap(0, Ordering::Relaxed));
+        self.apply_capacity(&sizer);
     }
 
     pub fn stats(&self) -> DecompressedPagesStats {
@@ -239,11 +273,43 @@ impl DecompressedPages {
         }
     }
 
-    /// Sets the capacity to the lower of what the governor allows and the sizer targets.
-    fn apply_capacity(&self) {
-        let capacity = self.allowed().min(lock(&self.sizer).target());
-        if self.capacity.swap(capacity, Ordering::Relaxed) != capacity {
-            self.pages.set_capacity(capacity);
+    /// Bound local fills between tuning ticks. First reads may use only the first eighth
+    /// of the available page budget. Leave the rest to pages known to be reused. Even a
+    /// repeated scan larger than memory may turn over at most half the budget per tick.
+    /// Neither rule reserves memory or changes admission through the remote block cache.
+    fn admit_local(&self, weight: u64, reads: u64) -> bool {
+        let limit = self.allowed() / if reads < ADMIT_READS { 8 } else { 2 };
+        let Ok(before) =
+            self.local_fills
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(weight).filter(|next| *next <= limit)
+                })
+        else {
+            return false;
+        };
+
+        // Grow in steps, leaving room for unevenly filled shards. Only the thread
+        // crossing half the current capacity takes the sizer lock.
+        let threshold = self.capacity() / 2;
+        if before < threshold && before + weight >= threshold {
+            let mut sizer = lock(&self.sizer);
+            sizer.allow_reuse(
+                self.local_fills
+                    .load(Ordering::Relaxed)
+                    .max(self.capacity()),
+            );
+            self.apply_capacity(&sizer);
+        }
+        true
+    }
+
+    /// Serialize capacity changes with tuning and eviction so that a concurrent fill
+    /// cannot install a stale capacity after a query has reclaimed the memory.
+    fn apply_capacity(&self, sizer: &Sizer) {
+        let capacity = self.allowed().min(sizer.target());
+        if self.capacity() != capacity {
+            detached(|| self.pages.set_capacity(capacity));
+            self.capacity.store(capacity, Ordering::Relaxed);
         }
     }
 
@@ -255,8 +321,7 @@ impl DecompressedPages {
             c.hit_bytes.fetch_add(bytes, Ordering::Relaxed);
             if fill {
                 let nanos = (bytes as f64 * self.nanos_per_byte()) as u64;
-                // A page found was admitted: it was read at least that often.
-                self.sample(key, bytes, nanos, ADMIT_READS);
+                self.sample(key, bytes, nanos, true);
             }
             return Ok(page);
         }
@@ -268,31 +333,44 @@ impl DecompressedPages {
         })
     }
 
-    /// Takes a page that `miss` read and decompressed, if it was read often enough.
-    fn offer(&self, miss: Miss, page: &Bytes, fill: bool) {
+    /// Record decompression and decide whether to retain the buffer.
+    fn admit(&self, miss: Miss, len: usize, fill: bool, local: bool) -> bool {
         let c = &self.counters;
-        let (bytes, nanos) = (page.len() as u64, miss.at.elapsed().as_nanos() as u64);
+        let (bytes, nanos) = (len as u64, miss.at.elapsed().as_nanos() as u64);
         c.decompressed_bytes.fetch_add(bytes, Ordering::Relaxed);
         c.decompress_nanos.fetch_add(nanos, Ordering::Relaxed);
+        let weight = page_weight(len);
+        let admit = fill
+            && if local {
+                self.admit_local(weight, miss.reads)
+            } else {
+                miss.reads >= ADMIT_READS
+            };
         if fill {
-            self.sample(&miss.key, bytes, nanos, miss.reads);
+            // Simulate the admission decision, including first reads kept locally.
+            self.sample(&miss.key, bytes, nanos, admit);
         }
-        if fill && miss.reads >= ADMIT_READS {
+        // quick_cache rejects entries heavier than a shard.
+        if admit && weight <= self.capacity().div_ceil(self.pages.num_shards() as u64) {
             c.admitted.fetch_add(1, Ordering::Relaxed);
-            // The cache keeps a copy of its own, which counts toward no query: the query that
-            // decompressed the page frees its own, and the copy is freed outside any query,
-            // whether the cache evicts it or a query that read it drops it last.
-            let cached = detached(|| Bytes::from_owner(Shared::new(page.to_vec())));
-            detached(|| self.pages.insert(miss.key, cached));
+            true
         } else {
             c.declined.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    fn offer(&self, miss: Miss, page: &Bytes, fill: bool, local: bool) {
+        if self.admit(miss, page.len(), fill, local) {
+            let cached = detached(|| Bytes::from_owner(Shared::new(page.to_vec())));
+            detached(|| self.pages.insert(miss.key, cached));
         }
     }
 
     /// Notes a read of the page under `key` in the curve, if its pages are sampled.
-    fn sample(&self, key: &PageKey, bytes: u64, nanos: u64, reads: u64) {
+    fn sample(&self, key: &PageKey, bytes: u64, nanos: u64, admit: bool) {
         if Curve::samples(key.hash64()) {
-            lock(&self.curve).read(*key, bytes, nanos, reads);
+            lock(&self.curve).read(*key, bytes, nanos, admit);
         }
     }
 
@@ -315,14 +393,20 @@ struct Miss {
     at: Instant,
 }
 
-/// The pages of one object at the version the block cache reads, for one scan of it.
+enum FileVersion {
+    Local(u128),
+    // Learn the version at the first page, after the block cache has read its bytes.
+    Remote {
+        store: Arc<BlockCacheObjectStore>,
+        location: Path,
+        known: OnceLock<Option<u128>>,
+    },
+}
+
+/// The pages of one object version, for one scan of it.
 struct FilePages {
     pages: Arc<DecompressedPages>,
-    store: Arc<BlockCacheObjectStore>,
-    location: Path,
-    /// The key of the object's version, learned at the first page: the scan has read the
-    /// page's bytes through the block cache by then, so the cache knows the version it read.
-    version: OnceLock<Option<u128>>,
+    version: FileVersion,
     fill: bool,
     /// The page the reader is decompressing: a reader decompresses a page it did not find
     /// before it asks for another.
@@ -331,17 +415,30 @@ struct FilePages {
 
 impl fmt::Debug for FilePages {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FilePages")
-            .field("location", &self.location)
-            .finish_non_exhaustive()
+        let mut debug = f.debug_struct("FilePages");
+        if let FileVersion::Remote { location, .. } = &self.version {
+            debug.field("location", location);
+        }
+        debug.finish_non_exhaustive()
     }
 }
 
 impl FilePages {
+    fn take_miss(&self, offset: u64) -> Option<Miss> {
+        lock(&self.miss)
+            .take()
+            .filter(|miss| miss.key.offset == offset)
+    }
+
     fn key(&self, offset: u64) -> Option<PageKey> {
-        let file = (*self
-            .version
-            .get_or_init(|| self.store.object_version(&self.location)))?;
+        let file = match &self.version {
+            FileVersion::Local(id) => *id,
+            FileVersion::Remote {
+                store,
+                location,
+                known,
+            } => (*known.get_or_init(|| store.object_version(location)))?,
+        };
         Some(PageKey { file, offset })
     }
 }
@@ -359,10 +456,37 @@ impl PageCache for FilePages {
     }
 
     fn offer(&self, offset: u64, page: &Bytes) {
-        let miss = lock(&self.miss).take();
-        if let Some(miss) = miss.filter(|miss| miss.key.offset == offset) {
-            self.pages.offer(miss, page, self.fill);
+        if let Some(miss) = self.take_miss(offset) {
+            self.pages.offer(
+                miss,
+                page,
+                self.fill,
+                matches!(self.version, FileVersion::Local(_)),
+            );
         }
+    }
+
+    fn offer_owned(&self, offset: u64, buffer: Vec<u8>) -> Bytes {
+        // Keep the existing path for remote reads. An overallocated decoder
+        // buffer also needs a right-sized copy to respect the cache weight.
+        if !matches!(self.version, FileVersion::Local(_)) || buffer.capacity() != buffer.len() {
+            let page = Bytes::from(buffer);
+            self.offer(offset, &page);
+            return page;
+        }
+        if let Some(miss) = self.take_miss(offset)
+            && self.pages.admit(miss, buffer.len(), self.fill, true)
+        {
+            // The decoder allocated the buffer in this scope. From here both
+            // readers and cache hold the same server-owned allocation.
+            let shared = Shared::from_current_scope(buffer);
+            return detached(|| {
+                let page = Bytes::from_owner(shared);
+                self.pages.pages.insert(miss.key, page.clone());
+                page
+            });
+        }
+        Bytes::from(buffer)
     }
 }
 
@@ -380,6 +504,135 @@ mod tests {
     const PAGE: usize = 4 << 20;
 
     #[test]
+    fn local_pages_follow_file_versions_and_yield_to_queries() {
+        let pages = DecompressedPages::new(64 << 20).unwrap();
+        let mut meta = ObjectMeta {
+            location: Path::from("f.parquet"),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size: 2048,
+            version: None,
+            e_tag: None,
+        };
+        assert!(pages.local_file(&meta).is_none());
+        meta.e_tag = Some(String::new());
+        assert!(pages.local_file(&meta).is_none());
+        meta.e_tag = Some("original".to_string());
+        let data = Bytes::from_static(b"data");
+        let first = pages.local_file(&meta).unwrap();
+        assert!(first.get(10).is_none());
+        first.offer(10, &data);
+        let reader = pages.local_file(&meta).unwrap();
+        assert_eq!(reader.get(10), Some(data));
+        assert!(reader.get(11).is_none());
+        for index in 0..5 {
+            let mut changed = meta.clone();
+            match index {
+                0 => changed.e_tag = Some("new".to_string()),
+                1 => changed.size += 1,
+                2 => changed.last_modified += chrono::Duration::nanoseconds(1),
+                3 => changed.version = Some("other".to_string()),
+                _ => changed.location = Path::from("g.parquet"),
+            }
+            assert!(pages.local_file(&changed).unwrap().get(10).is_none());
+        }
+        assert!(pages.resize(0) > 0);
+        let admitted = pages.stats().admitted;
+        for capacity in [0, 1] {
+            pages.resize(capacity);
+            assert!(reader.get(10).is_none());
+            reader.offer(10, &Bytes::from_static(b"data"));
+            assert_eq!(pages.stats().admitted, admitted);
+            assert_eq!(pages.memory_used(), 0);
+        }
+    }
+
+    #[test]
+    fn local_fills_respect_first_read_and_turnover_limits() {
+        let pages = DecompressedPages::new(4 * FLOOR).unwrap();
+        assert_eq!(pages.capacity(), FLOOR);
+        assert!(pages.admit_local(FLOOR / 2 - 1, 1));
+        assert_eq!(pages.capacity(), FLOOR);
+        assert!(pages.admit_local(1, 1));
+        assert_eq!(pages.capacity(), 2 * FLOOR);
+        assert!(!pages.admit_local(1, 1));
+        assert!(pages.admit_local(3 * FLOOR / 2, 2));
+        assert!(!pages.admit_local(1, 3));
+        pages.resize(FLOOR / 4);
+        assert_eq!(pages.capacity(), FLOOR / 4);
+        assert!(!pages.admit_local(1, 2));
+        pages.retune(Duration::from_secs(1), 0);
+        assert_eq!(pages.capacity(), FLOOR / 4);
+        assert!(pages.admit_local(FLOOR / 32, 1));
+        assert!(!pages.admit_local(1, 1));
+        pages.resize(u64::MAX);
+        assert_eq!(pages.capacity(), 4 * FLOOR);
+        pages.retune(Duration::from_secs(1), 0);
+        assert_eq!(pages.capacity(), FLOOR);
+    }
+
+    #[test]
+    fn a_declined_local_buffer_stays_with_its_query() {
+        let pages = DecompressedPages::new(FLOOR).unwrap();
+        let reader = FilePages {
+            pages: Arc::clone(&pages),
+            version: FileVersion::Local(1),
+            fill: true,
+            miss: Mutex::new(None),
+        };
+        pages.resize(0);
+        let query = QueryMemory::new();
+        in_scope(&query, || {
+            assert!(reader.get(7).is_none());
+            let buffer = vec![3; PAGE];
+            let ptr = buffer.as_ptr();
+            let page = reader.offer_owned(7, buffer);
+            assert_eq!(page.as_ptr(), ptr);
+            assert_eq!(page[0], 3);
+            assert!(query.allocated().used() >= PAGE);
+            assert_eq!(pages.memory_used(), 0);
+            drop(page);
+        });
+        assert!(query.allocated().signed().unsigned_abs() < PAGE / 4);
+        assert_eq!(pages.stats().declined, 1);
+    }
+
+    #[test]
+    fn local_admission_shares_the_decoder_allocation_and_transfers_its_charge() {
+        let pages = DecompressedPages::new(64 << 20).unwrap();
+        let reader = pages
+            .local_file(&ObjectMeta {
+                location: Path::from("owned.parquet"),
+                last_modified: chrono::DateTime::UNIX_EPOCH,
+                size: PAGE as u64,
+                version: None,
+                e_tag: Some("original".into()),
+            })
+            .unwrap();
+        let reading = QueryMemory::new();
+        let evicting = QueryMemory::new();
+        let first = in_scope(&reading, || {
+            assert!(reader.get(10).is_none());
+            let buffer = vec![7u8; PAGE];
+            let ptr = buffer.as_ptr();
+            let page = reader.offer_owned(10, buffer);
+            assert_eq!(page.as_ptr(), ptr);
+            page
+        });
+        assert!(reading.allocated().signed().unsigned_abs() < PAGE / 4);
+        let hit = in_scope(&evicting, || reader.get(10).unwrap());
+        assert_eq!(hit.as_ptr(), first.as_ptr());
+        assert_eq!(pages.memory_used(), page_weight(PAGE));
+        pages.resize(0);
+        assert_eq!(pages.memory_used(), 0);
+        drop(hit);
+        in_scope(&evicting, || {
+            assert_eq!(first[PAGE - 1], 7);
+            drop(first);
+        });
+        assert!(evicting.allocated().signed().unsigned_abs() < PAGE / 4);
+    }
+
+    #[test]
     fn a_page_the_cache_keeps_counts_toward_no_query() {
         let pages = DecompressedPages::new(64 << 20).unwrap();
         let key = PageKey { file: 1, offset: 0 };
@@ -389,7 +642,7 @@ mod tests {
             let _ = pages.get(&key, true);
             let miss = pages.get(&key, true).err().unwrap();
             let page = Bytes::from(vec![1u8; PAGE]);
-            pages.offer(miss, &page, true);
+            pages.offer(miss, &page, true, false);
             assert!(pages.get(&key, true).is_ok());
         });
         // The query that decompressed the page freed its own.

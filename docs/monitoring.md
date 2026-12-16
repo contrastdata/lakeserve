@@ -178,7 +178,11 @@ Object store counters count requests to remote (S3) stores.
 
 #### Decompressed Parquet pages
 
-Present on nodes with a block cache while `parquet.decompressed_pages.enabled` is true (default).
+Present when `parquet.decompressed_pages.enabled` is true (default) and the node has a block
+cache or a single-process server enables `parquet.decompressed_pages.local`. The counters cover
+both kinds of reads. To measure the share of bytes served from memory, divide the increase in
+`hit_bytes_total` by the combined increases in `hit_bytes_total` and `decompressed_bytes_total`.
+A hit still reads the compressed file data.
 
 | Metric | Type | Labels | Meaning | Status |
 |---|---|---|---|---|
@@ -188,10 +192,10 @@ Present on nodes with a block cache while `parquet.decompressed_pages.enabled` i
 | `lakeserve_parquet_decompressed_pages_decompressed_bytes_total` | counter | | Bytes decompressed on a miss. | Stable |
 | `lakeserve_parquet_decompressed_pages_decompress_nanoseconds_total` | counter | | Nanoseconds spent decompressing on a miss. | Stable |
 | `lakeserve_parquet_decompressed_pages_admitted_total` | counter | | Pages kept because they were read at least twice recently. | Stable |
-| `lakeserve_parquet_decompressed_pages_declined_total` | counter | | Pages not kept: read once recently, or by a scan that does not fill the cache. | Stable |
+| `lakeserve_parquet_decompressed_pages_declined_total` | counter | | Pages skipped on first read, when the page cannot fit or when the scan bypasses admission. | Stable |
 | `lakeserve_parquet_decompressed_pages_bytes` | gauge | | Bytes of decompressed pages held. | Stable |
 | `lakeserve_parquet_decompressed_pages_capacity_bytes` | gauge | | Current capacity: the lower of the target and what queries leave. | Stable |
-| `lakeserve_parquet_decompressed_pages_target_bytes` | gauge | | Size that saves the most time, as last measured. | Stable |
+| `lakeserve_parquet_decompressed_pages_target_bytes` | gauge | | Target based on measured savings and recent local page reuse. | Stable |
 
 #### History statistics
 

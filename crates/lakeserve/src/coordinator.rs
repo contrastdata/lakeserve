@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use lakeserve_common::config::AppConfig;
 use lakeserve_common_datafusion::history::CardinalityHistory;
+use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_distributed::{
     BackgroundOptions, CLUSTERED_SESSION_DEFAULTS, Cluster, DistributedJobRunnerFactory, Placements,
 };
@@ -242,6 +243,11 @@ pub(crate) fn run_engine(
         let node = Node::start(
             &app,
             &block_cache,
+            if clustered {
+                Deployment::Mesh
+            } else {
+                Deployment::SingleProcess
+            },
             &budget,
             spill,
             &runtimes.handle(),

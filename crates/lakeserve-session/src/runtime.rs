@@ -16,7 +16,7 @@ use datafusion_common::Result;
 use lakeserve_common::config::{AppConfig, CacheType, TemporaryFilesMaxSize};
 use lakeserve_common::runtime::RuntimeHandle;
 use lakeserve_common_datafusion::history::CardinalityHistory;
-use lakeserve_common_datafusion::scan::ParquetReaderFactoryProvider;
+use lakeserve_common_datafusion::scan::{LocalParquetReaderFactory, ParquetReaderFactoryProvider};
 use lakeserve_execution::options::default_session_options;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
@@ -37,6 +37,8 @@ pub struct ServerResources {
     pub memory_pool: Arc<dyn MemoryPool>,
     /// Wrap the object stores of every session.
     pub object_store_layers: ObjectStoreLayers,
+    /// Creates the readers of the local filesystem on a single-process server.
+    pub local_parquet_reader_factory: Option<Arc<LocalParquetReaderFactory>>,
     /// Creates the reader factories of every session's Parquet scans.
     pub parquet_reader_factory: Option<ParquetReaderFactoryProvider>,
     /// The decoded Iceberg metadata of every session, on their configurations.
@@ -78,6 +80,7 @@ impl Default for ServerResources {
             memory_pool: Arc::new(UnboundedMemoryPool::default()),
             object_store_layers: ObjectStoreLayers::default(),
             parquet_reader_factory: None,
+            local_parquet_reader_factory: None,
             iceberg_cache: Arc::new(IcebergMetadataCache::new(
                 &IcebergMetadataCacheOptions::default(),
             )),
