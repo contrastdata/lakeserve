@@ -28,6 +28,27 @@ class ArrivalTests(unittest.TestCase):
             self.assertTrue(buffered.refresh_idle_connection(conn, 68))
             self.assertEqual(conn.mock_calls, [mock.call.close(), mock.call.connect()])
 
+    def test_refusal_discards_the_socket_without_replaying_the_request(self):
+        conn = mock.Mock()
+        response = conn.getresponse.return_value
+        response.status = 503
+        response.read.return_value = b'{"retry_after_ms":1000}'
+        response.getheader.return_value = '1'
+        self.assertIsNone(buffered.request(0, '/v1/ingest', b'first', conn=conn, count_refusals=True))
+        conn.request.assert_called_once_with('POST', '/v1/ingest', b'first', {})
+        conn.close.assert_called_once()
+        conn.connect.assert_not_called()
+
+        conn.sock = None
+        self.assertFalse(buffered.refresh_idle_connection(conn, buffered.time.monotonic()))
+        conn.connect.assert_called_once()
+        response.status = 200
+        response.read.return_value = b'ok'
+        self.assertEqual(buffered.request(0, '/v1/ingest', b'next', conn=conn, count_refusals=True), b'ok')
+        self.assertEqual(conn.request.call_count, 2)
+        conn.request.assert_called_with('POST', '/v1/ingest', b'next', {})
+        conn.close.assert_called_once()
+
     def test_only_explicitly_retryable_refusals_can_be_counted(self):
         def send(status=503, header='1', enabled=True, **error):
             conn = mock.Mock()

@@ -280,7 +280,10 @@ Repeat with a longer run and the table's intended [maintenance](maintenance.md) 
 By default a refused insert fails the benchmark. To measure overload, add
 `--count-refusals`. It counts HTTP 503 responses with retry advice, keeps sending
 without retries, and enables `--verify-iceberg` to check that refused rows are
-absent. `accepted` and `refused` count requests. `input_bytes` covers all payloads
+absent. Admission can refuse a request before reading the body. The driver drops
+the socket after a counted refusal, including on older servers that may omit
+`Connection: close`. Opening the connection for the next request counts toward
+send lag. `accepted` and `refused` count requests. `input_bytes` covers all payloads
 and `accepted_bytes` covers successful ones. Row rates and insert latency count
 successes only. `refusal_latency` measures refused requests separately. Send lag
 and peak concurrency include all requests.

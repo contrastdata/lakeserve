@@ -39,6 +39,10 @@ def request(port, path, data=None, *, conn=None, headers=None, count_refusals=Fa
             error = json.loads(body)
             if (int(response.getheader('Retry-After', '0')) > 0 and error.get('retry_after_ms', 0) > 0
                     and not error.get('commit_state_unknown')):
+                # Older servers may refuse admission before reading the body
+                # and close the connection without a Connection: close header.
+                if not own:
+                    conn.close()
                 return None
         if response.status != 200:
             raise RuntimeError(f'{response.status} {body[:500]}')
@@ -49,7 +53,10 @@ def request(port, path, data=None, *, conn=None, headers=None, count_refusals=Fa
 
 
 def refresh_idle_connection(conn, idle_since):
-    """Renew an idle socket before the next request. Never retry a send."""
+    """Connect before the next send. Report only renewals due to idle time."""
+    if conn.sock is None:
+        conn.connect()
+        return False
     # The HTTP listener closes idle connections after 30 s. Leave room for
     # scheduling delays, including when many clients are waiting for work.
     if time.monotonic() - idle_since < 15:

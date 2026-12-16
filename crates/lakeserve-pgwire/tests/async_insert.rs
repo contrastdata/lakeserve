@@ -1463,6 +1463,47 @@ fn a_session_may_turn_async_insert_off() {
 }
 
 #[test]
+fn ingest_closes_a_connection_when_refusing_before_reading_the_body() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 1 << 20);
+    run(&config, || {
+        with_server(Arc::clone(&config), |at| async move {
+            connect(at.pg)
+                .await
+                .batch_execute("CREATE TABLE t (id BIGINT)")
+                .await
+                .unwrap();
+            // A missing table is rejected before the upload, just like a
+            // refusal at admission. Malformed rows consume the entire body.
+            let body = "x".repeat(40 << 10);
+            for (table, status, closes) in [("missing", 404, true), ("t", 400, false)] {
+                let mut stream = BufReader::new(TcpStream::connect(at.http).await.unwrap());
+                let request = format!(
+                    "POST /v1/ingest?table={table} HTTP/1.1\r\nHost: {}\r\n\
+                     Content-Type: application/x-ndjson\r\nContent-Length: {}\r\n\r\n{body}",
+                    at.http,
+                    body.len()
+                );
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(stream.read_line(&mut head).await.unwrap(), 0, "{head}");
+                }
+                assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+                assert_eq!(
+                    head.lines()
+                        .any(|s| s.eq_ignore_ascii_case("connection: close")),
+                    closes,
+                    "{head}"
+                );
+            }
+        })
+    });
+}
+
+#[test]
 fn ingest_refuses_requests_it_cannot_take() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::from_millis(100), 1 << 20);

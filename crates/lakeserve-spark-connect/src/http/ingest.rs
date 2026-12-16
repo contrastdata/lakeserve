@@ -19,8 +19,8 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::json::ReaderBuilder;
 use flate2::read::MultiGzDecoder;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap};
+use hyper::body::{Body as _, Bytes, Incoming};
+use hyper::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_plan::resolver::PlanResolver;
@@ -45,7 +45,23 @@ const JSON_BATCH_ROWS: usize = 8192;
 
 pub(super) async fn ingest(
     server: &SparkConnectServer,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let mut response = handle(server, &mut request).await;
+    // Admission can refuse an insert before reading its body. HTTP/1 cannot
+    // safely reuse that stream for the next request. Tell the client before
+    // it puts the connection back in its pool.
+    if !response.status().is_success() && !request.body().is_end_stream() {
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
+async fn handle(
+    server: &SparkConnectServer,
+    request: &mut Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let table = match table_name(request.uri().query()) {
         Ok(table) => table,
@@ -55,7 +71,7 @@ pub(super) async fn ingest(
         Ok(body) => body,
         Err(message) => return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, None, &message),
     };
-    match append(server, &table, body, request.into_body()).await {
+    match append(server, &table, body, request.body_mut()).await {
         Ok((rows, snapshot_id)) => json_response(
             StatusCode::OK,
             json!({
@@ -98,7 +114,7 @@ async fn append(
     server: &SparkConnectServer,
     table: &[String],
     body: Body,
-    incoming: Incoming,
+    incoming: &mut Incoming,
 ) -> Result<(u64, Option<i64>), Refused> {
     let (ctx, _metadata, execution) = server
         .start_execution(
