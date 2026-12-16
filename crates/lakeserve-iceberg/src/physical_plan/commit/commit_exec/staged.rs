@@ -143,6 +143,13 @@ impl StagedAppend {
         self.writers.bytes
     }
 
+    /// On an empty table each job would independently sample its own input.
+    /// Keep the first writer's stride so frequency counts remain mergeable.
+    pub(crate) fn frequency_stride(&self) -> Option<u64> {
+        let statistics = self.writers.meta.as_ref()?.statistics.as_ref()?;
+        statistics.sketches.as_ref()?.stride
+    }
+
     /// Only a resolved buffered fast append can enter this path. Validate
     /// partition coverage independently for each writer job, before merging
     /// any further input or declaring the group ready to publish.

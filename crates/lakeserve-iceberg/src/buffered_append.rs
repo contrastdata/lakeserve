@@ -17,6 +17,7 @@ use lakeserve_source::datasource::{OptionLayer, SinkMode};
 use uuid::Uuid;
 
 use crate::lake_source::IcebergWriteNode;
+use crate::physical_plan::commit::commit_exec::StagedAppend;
 
 /// A buffered append exhausted the table's conflict budget, and its snapshot is
 /// known to be absent. Keep this distinct from a lost publication response.
@@ -141,16 +142,21 @@ fn rows_come_with_the_statement(plan: &LogicalPlan) -> bool {
     only_rows
 }
 
-/// `plan`, a bufferable append, as the commit of buffered rows into the table with `uuid`: it
-/// answers the rows it committed and the snapshot it added, and fails as if the table were not
-/// found unless the table still has `uuid` when it is planned and when it commits.
-pub fn buffered_append(plan: LogicalPlan, uuid: Uuid) -> Result<LogicalPlan> {
+/// Plan a buffered append that returns its row count and snapshot ID. Check
+/// `uuid` at planning and commit time. When writers share a snapshot, carry
+/// forward the first writer's frequency sampling stride until the table has rows.
+pub fn buffered_append(
+    plan: LogicalPlan,
+    uuid: Uuid,
+    previous: Option<&StagedAppend>,
+) -> Result<LogicalPlan> {
     let Some(write) = iceberg_write(&plan) else {
         return Ok(plan);
     };
     let mut options = write.options().clone();
     options.output = CommandOutput::Appended;
     options.expected_table_uuid = Some(uuid);
+    options.initial_frequency_stride = previous.and_then(StagedAppend::frequency_stride);
     Ok(LogicalPlan::Extension(Extension {
         node: Arc::new(IcebergWriteNode::new(node_input(write), options)?),
     }))

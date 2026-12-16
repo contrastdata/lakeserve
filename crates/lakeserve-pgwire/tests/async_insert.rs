@@ -574,9 +574,7 @@ async fn ingest(
 
 const NDJSON: (&str, &str) = ("content-type", "application/x-ndjson");
 
-/// The snapshots of the table `name` in the warehouse under `dir`, oldest first, by the
-/// metadata that its catalog points to.
-fn snapshots(dir: &Path, name: &str) -> Vec<i64> {
+fn latest_metadata(dir: &Path, name: &str) -> serde_json::Value {
     let metadata = dir
         .join("warehouse")
         .join("default")
@@ -597,9 +595,12 @@ fn snapshots(dir: &Path, name: &str) -> Vec<i64> {
         .filter(|path| path.to_str().unwrap().ends_with(".metadata.json"))
         .max_by_key(|path| version(path))
         .unwrap();
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(latest).unwrap()).unwrap();
-    metadata["snapshots"]
+    serde_json::from_slice(&std::fs::read(latest).unwrap()).unwrap()
+}
+
+/// The snapshots of the table `name` in the warehouse under `dir`, oldest first.
+fn snapshots(dir: &Path, name: &str) -> Vec<i64> {
+    latest_metadata(dir, name)["snapshots"]
         .as_array()
         .map(|snapshots| {
             snapshots
@@ -2052,6 +2053,62 @@ fn prepared_files_are_invisible_and_one_snapshot_answers_all_clients() {
             assert_eq!(stats.writer_jobs, 3);
             assert_eq!(stats.combined_commits, 1);
             assert_eq!(stats.buffered_bytes, 0);
+        })
+    });
+}
+
+#[test]
+fn unequal_writers_of_the_first_snapshot_keep_frequency_statistics() {
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 16 << 20);
+    let path = dir.path().to_path_buf();
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute(
+                    "CREATE TABLE events (id BIGINT) USING iceberg TBLPROPERTIES (\
+                 'lakeserve.ingest.write-bytes'='1',\
+                 'lakeserve.ingest.batch-wait-ms'='60000',\
+                 'lakeserve.ingest.batch-statements'='2')",
+                )
+                .await
+                .unwrap();
+            // In isolation the first writer would sample every other row,
+            // the second every row. Only like samples can be merged.
+            let first = tokio::spawn(async move {
+                let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(0..131_072));
+                let payload = ipc_payload(RecordBatch::try_from_iter([("id", ids)]).unwrap());
+                ingest(
+                    at.http,
+                    "events",
+                    &[("content-type", "application/vnd.apache.arrow.stream")],
+                    &payload,
+                )
+                .await
+            });
+            while inserts.stats().writer_jobs == 0 {
+                assert!(!first.is_finished());
+                tokio::task::yield_now().await;
+            }
+            let (status, tail) = ingest(at.http, "events", &[NDJSON], b"{\"id\":131072}\n").await;
+            let (other, head) = first.await.unwrap();
+            assert_eq!((status, other), (200, 200), "{head} {tail}");
+            assert_eq!(head["snapshot_id"], tail["snapshot_id"]);
+            assert_eq!(inserts.stats().combined_commits, 1);
+            let metadata = latest_metadata(&path, "events");
+            let stats = &metadata["statistics"][0];
+            assert_eq!(stats["snapshot-id"], head["snapshot_id"]);
+            assert_eq!(
+                stats["blob-metadata"][0]["properties"]["lakeserve.frequent-items-stride"],
+                "2"
+            );
+            assert_eq!(
+                value(&client, "SELECT count(*) FROM events").await,
+                "131073"
+            );
         })
     });
 }

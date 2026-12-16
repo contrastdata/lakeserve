@@ -556,7 +556,7 @@ impl Append for SessionAppend {
     ) -> Result<Staged<Self::Files>> {
         let ctx = with_work(&self.session().await?, work);
         let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
-        let plan = append_plan(&ctx, table, batches).await?;
+        let plan = append_plan(&ctx, table, batches, previous.as_ref()).await?;
         let (physical, ..) = plan_replannable(&ctx, NamedPlan { plan, fields: None })
             .await
             .map_err(plan_error)?;
@@ -601,7 +601,7 @@ pub(crate) async fn commit_rows(
     table: &TableKey,
     batches: Vec<RecordBatch>,
 ) -> Result<i64> {
-    let plan = append_plan(ctx, table, batches).await?;
+    let plan = append_plan(ctx, table, batches, None).await?;
     committed_snapshot(&run_plan(ctx, plan).await?)
 }
 
@@ -609,6 +609,7 @@ async fn append_plan(
     ctx: &SessionContext,
     table: &TableKey,
     batches: Vec<RecordBatch>,
+    previous: Option<&StagedAppend>,
 ) -> Result<LogicalPlan> {
     let (schema, batches) = one_schema(batches)?;
     let config = ctx
@@ -626,7 +627,7 @@ async fn append_plan(
             table.name.join(".")
         )));
     }
-    buffered_append(plan, table.uuid)
+    buffered_append(plan, table.uuid, previous)
 }
 
 fn committed_snapshot(answer: &[RecordBatch]) -> Result<i64> {

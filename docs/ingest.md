@@ -111,6 +111,10 @@ catalog remains the authority. Readers see none of the new files through Iceberg
 publication succeeds. Each caller then receives the same snapshot ID and its own row
 count. A failed writer fails every insert in this publication.
 
+When collecting statistics on an empty table, all writers in the first
+snapshot use the first writer's sampling rate so their frequency counts can
+be merged. On later appends the table's existing statistics supply that rate.
+
 Prepared files must still match the table UUID, schema, default partition spec
 and sort order when published. A compatible concurrent append can commit in
 the meantime. The coordinator rechecks write restrictions on each current
