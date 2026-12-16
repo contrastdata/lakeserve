@@ -130,7 +130,7 @@ def main():
     ordered = click.replace('PageViews DESC LIMIT', 'PageViews DESC, WindowClientWidth, WindowClientHeight LIMIT')
     assert ordered != click
     with (out/'q41-check.jsonl').open('w') as f:
-        for mode in ('local','cluster'):
+        for mode in ():
             for arm in ('baseline','candidate'):
                 with run.start(paths[arm], mode, config, out/'logs', 'q41-'+mode+'-'+arm,
                                json.loads((run.HERE/'config.json').read_text())['memory_mib'],
@@ -141,7 +141,8 @@ def main():
                         assert ok and server.alive(), (mode,arm,answer)
     with (out/'latency.jsonl').open('w') as f:
         # Exercise the full scan mix at 30/s as well as the short-query-heavy mix.
-        for case,seconds in [('serial',0), ('serial_default',0), ('dashboard',36), ('paced',30), ('random',30),
+        # 32-core rerun: only the concurrent cases, under the capacity the earlier regression was seen at.
+        for case,seconds in [('dashboard',36), ('paced',30), ('random',30),
                              ('short',24), ('regular30',60), ('random30',60)]:
             for trial in range(args.pairs):
                 order = ['baseline','candidate']

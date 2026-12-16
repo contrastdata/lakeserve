@@ -1,7 +1,7 @@
 {
   "aws": {
     "region": "us-east-1",
-    "instance_type": "m8gd.2xlarge",
+    "instance_type": "m8gd.8xlarge",
     "market": "spot",
     "watchdog_minutes": 240
   },
