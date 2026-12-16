@@ -254,8 +254,11 @@ python bench/writes/buffered.py /path/to/lakeserve --format arrow \
 The schedule runs independently of replies. Any free connection can take the next
 request. Check `peak_in_flight` against the client count and `send_lag` for time
 spent waiting to send. Compare latency from scheduled arrival (`scheduled`) with
-latency from actual send (`inserts`). If the clients fall behind, increase their
-number or report the lower achieved rate. `last_send_s` excludes the final drain.
+latency from actual send (`inserts`). The driver replaces sockets idle for
+15 seconds or longer before sending the next request. It reports the count in
+`idle_reconnects` and includes reconnect time in `send_lag`. It never replays a
+failed send. If the clients fall behind, increase their number or report the lower
+achieved rate. `last_send_s` excludes the final drain.
 `files_per_snapshot` counts snapshots by number of data files. Pass
 `--window-commits 1` to see each snapshot's row and file counts, last reply
 time and latency percentiles. Reply times include the work to publish.
@@ -269,6 +272,15 @@ one at 100 ms and one at 1.5 seconds. Replaying the same file with different
 Check commits, file sizes and the size of the latest metadata file alongside throughput.
 A high rate of small commits creates snapshot history even on a table that fits in memory.
 Repeat with a longer run and the table's intended [maintenance](maintenance.md) policy.
+
+By default a refused insert fails the benchmark. To measure overload, add
+`--count-refusals`. It counts HTTP 503 responses with retry advice, keeps sending
+without retries, and enables `--verify-iceberg` to check that refused rows are
+absent. `accepted` and `refused` count requests. `input_bytes` covers all payloads
+and `accepted_bytes` covers successful ones. Row rates and insert latency count
+successes only. `refusal_latency` measures refused requests separately. Send lag
+and peak concurrency include all requests.
+
 Compare the automatic policy against `--write-bytes 0` on the same binary, including
 sparse traffic and full batches. Use `--commit-size` and `--interval-ms` for a different
 server threshold or interval on both runs. For an explicit table cadence, use

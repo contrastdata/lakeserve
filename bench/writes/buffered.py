@@ -27,7 +27,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'modes'))
 import servers  # noqa: E402
 
 
-def request(port, path, data=None, *, conn=None, headers=None):
+def request(port, path, data=None, *, conn=None, headers=None, count_refusals=False):
     own = conn is None
     if own:
         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=120)
@@ -35,12 +35,28 @@ def request(port, path, data=None, *, conn=None, headers=None):
         conn.request('POST' if data is not None else 'GET', path, data, headers or {})
         response = conn.getresponse()
         body = response.read()
+        if count_refusals and response.status == 503:
+            error = json.loads(body)
+            if (int(response.getheader('Retry-After', '0')) > 0 and error.get('retry_after_ms', 0) > 0
+                    and not error.get('commit_state_unknown')):
+                return None
         if response.status != 200:
             raise RuntimeError(f'{response.status} {body[:500]}')
         return body
     finally:
         if own:
             conn.close()
+
+
+def refresh_idle_connection(conn, idle_since):
+    """Renew an idle socket before the next request. Never retry a send."""
+    # The HTTP listener closes idle connections after 30 s. Leave room for
+    # scheduling delays, including when many clients are waiting for work.
+    if time.monotonic() - idle_since < 15:
+        return False
+    conn.close()
+    conn.connect()
+    return True
 
 
 @functools.lru_cache(maxsize=1)
@@ -128,7 +144,8 @@ def commit_windows(samples, rows, size, files, schedule):
     """Disjoint intervals. Attribute a whole snapshot to the time of its last reply."""
     by_snapshot = {}
     for i, (latency, snapshot, end) in enumerate(samples):
-        by_snapshot.setdefault(snapshot, []).append((latency, end, i))
+        if snapshot is not None:
+            by_snapshot.setdefault(snapshot, []).append((latency, end, i))
     completed = sorted((max(end for _, end, _ in group), snapshot, group)
                        for snapshot, group in by_snapshot.items())
     windows, start = [], 0
@@ -179,6 +196,7 @@ def measure(server, warehouse, args):
     arrow = args.format == 'arrow'
     encode = arrow_payload if arrow else ndjson_payload
     schedule = getattr(args, 'schedule', None)
+    count_refusals = getattr(args, 'count_refusals', False)
     count = len(schedule) if schedule else args.clients * args.requests
     if args.rate:
         schedule = [i / args.rate for i in range(count)]
@@ -196,12 +214,14 @@ def measure(server, warehouse, args):
 
     arrivals = queue.SimpleQueue()
     samples = [None] * len(payloads)
+    reconnects = [0] * args.clients
 
     def write(client):
         conn = http.client.HTTPConnection('127.0.0.1', server.http, timeout=120)
         try:
             try:
                 conn.connect()
+                idle_since = time.monotonic()
             except OSError:
                 start.abort()
                 raise
@@ -212,13 +232,20 @@ def measure(server, warehouse, args):
                        else range(client, len(payloads), args.clients))
             for index in indices:
                 payload = payloads[index]
+                if refresh_idle_connection(conn, idle_since):
+                    reconnects[client] += 1
                 t = time.monotonic()
-                result = json.loads(request(server.http, '/v1/ingest?table=events', payload,
-                                            conn=conn, headers=headers))
-                if result['rows'] != args.rows or result['snapshot_id'] is None:
-                    raise RuntimeError(result)
+                body = request(server.http, '/v1/ingest?table=events', payload, conn=conn, headers=headers,
+                               count_refusals=count_refusals)
+                snapshot = None
+                if body is not None:
+                    result = json.loads(body)
+                    snapshot = result['snapshot_id']
+                    if result['rows'] != args.rows or snapshot is None:
+                        raise RuntimeError(result)
                 finished = time.monotonic()
-                samples[index] = (finished - t, result['snapshot_id'], finished - started)
+                idle_since = finished
+                samples[index] = (finished - t, snapshot, finished - started)
         finally:
             conn.close()
 
@@ -262,16 +289,20 @@ def measure(server, warehouse, args):
     cpu = [round(b - a, 3) for a, b in zip(cpu, server.cpu())]
     # Exclude the independent verification scan and its distinct-ID hash table.
     peaks = server.peaks()
+    accepted = [i for i, (_, snapshot, _) in enumerate(samples) if snapshot is not None]
+    accepted_bytes = sum(len(payloads[i]) for i in accepted)
     del payloads
     metrics = {k: round(v - before.get(k, 0), 6) for k, v in counters(server).items()
                if v != before.get(k, 0)}
-    expected = count * args.rows
+    expected = len(accepted) * args.rows
     actual = sql('SELECT count(*), count(DISTINCT id), min(id), max(id) FROM events')
-    if list(map(int, actual[0])) != [expected, expected, 0, expected - 1]:
+    if list(map(int, actual[0][:2])) != [expected, expected]:
         raise RuntimeError(f'missing or duplicate rows: {actual}')
+    if accepted and list(map(int, actual[0][2:])) != [accepted[0] * args.rows, (accepted[-1] + 1) * args.rows - 1]:
+        raise RuntimeError(f'unexpected ID bounds: {actual}')
     metadata = max((table / 'metadata').glob('v*.metadata.json'),
                    key=lambda path: int(path.name[1:].split('.')[0]))
-    history = json.loads(metadata.read_text())['snapshots']
+    history = json.loads(metadata.read_text()).get('snapshots', [])
     added = {s['snapshot-id']: int(s['summary']['added-data-files']) for s in history}
     files_per_snapshot = Counter(added.values())
     published_counts = {0} | {int(s['summary']['total-records']) for s in history}
@@ -281,38 +312,47 @@ def measure(server, warehouse, args):
     # since each update can carry the history of the table.
     versions = sum(p.stat().st_size for p in metadata.parent.glob('v*.metadata.json'))
     avro = sum(p.stat().st_size for p in metadata.parent.glob('*.avro'))
-    if added.keys() != {s for _, s, _ in samples}:
+    if added.keys() != {samples[i][1] for i in accepted}:
         raise RuntimeError('acknowledged snapshot IDs differ from the snapshots in Iceberg')
     row_groups = None
-    if args.verify_iceberg:
+    if args.verify_iceberg or count_refusals:
         import numpy as np
         from pyarrow.parquet import ParquetFile
         from pyiceberg.table import StaticTable
         tab = StaticTable.from_metadata(metadata.as_uri())
-        seen = np.zeros(expected, dtype=np.bool_)
+        seen = np.zeros(count * args.rows, dtype=np.bool_)
         row_count = 0
         row_groups = 0
-        acknowledgements = np.array([snapshot for _, snapshot, _ in samples], dtype=np.int64)
+        acknowledgements = np.zeros(count, dtype=np.int64)
+        acknowledgements[accepted] = [samples[i][1] for i in accepted]
         # Check each row against the snapshot reported to that particular caller.
         # The warehouse is append-only and no compactor runs during this test.
-        for manifest in tab.current_snapshot().manifests(tab.io):
+        current = tab.current_snapshot()
+        manifests = current.manifests(tab.io) if current else []
+        for manifest in manifests:
             for entry in manifest.fetch_manifest_entry(tab.io):
                 with tab.io.new_input(entry.data_file.file_path).open() as src:
                     parquet = ParquetFile(src)
                     row_groups += parquet.num_row_groups
                     for batch in parquet.iter_batches(columns=['id']):
                         ids = batch.column(0).to_numpy()
-                        if np.any(ids < 0) or np.any(ids >= expected):
+                        if np.any(ids < 0) or np.any(ids >= len(seen)):
                             raise RuntimeError('independent reader found unexpected IDs')
                         if np.any(acknowledgements[ids // args.rows] != entry.snapshot_id):
                             raise RuntimeError('row acknowledged in the wrong snapshot')
                         seen[ids] = True
                         row_count += len(ids)
-        if row_count != expected or not seen.all():
-            raise RuntimeError('independent reader found missing or duplicate rows')
+        # Each success must contain every one of its IDs. A refusal must contribute none.
+        per_request = seen.reshape(count, args.rows).sum(axis=1)
+        wanted = np.zeros(count, dtype=np.int64)
+        wanted[accepted] = args.rows
+        if row_count != expected or not np.array_equal(per_request, wanted):
+            raise RuntimeError('independent reader found missing, duplicate or refused rows')
     # Under overload a client can fall behind its intended send time. Count that
     # delay as part of paced latency even when requests have to wait at the client.
-    scheduled = times([end - schedule[i] for i, (_, _, end) in enumerate(samples)]) if schedule else None
+    scheduled = times([samples[i][2] - schedule[i] for i in accepted]) if schedule else None
+    refused = times([end - schedule[i] if schedule else latency
+                     for i, (latency, snapshot, end) in enumerate(samples) if snapshot is None])
     send_lag = times([end - latency - schedule[i]
                       for i, (latency, _, end) in enumerate(samples)]) if schedule else None
     sends = [end - latency for latency, _, end in samples]
@@ -325,14 +365,15 @@ def measure(server, warehouse, args):
     file_sizes = [f.stat().st_size for f in files]
     windows = commit_windows(samples, args.rows, args.window_commits, added, schedule) if args.window_commits else None
     return dict(rows=expected, windows=windows, seconds=round(duration, 3), rows_per_s=round(expected / duration),
+                accepted=len(accepted), refused=count - len(accepted), refusal_latency=refused, accepted_bytes=accepted_bytes,
                 input_bytes=input_bytes, last_send_s=round(max(sends), 6),
                 latest_metadata_bytes=metadata.stat().st_size,
                 commits=len(added), files=len(files), row_groups=row_groups,
                 files_per_snapshot=dict(sorted(files_per_snapshot.items())), reads=len(observed),
                 metadata_json_bytes=versions, metadata_avro_bytes=avro,
-                parquet_bytes=sum(file_sizes), median_file_bytes=statistics.median(file_sizes),
-                inserts=times([t for t, _, _ in samples]), scheduled=scheduled, send_lag=send_lag,
-                peak_in_flight=peak, scans=times(scans), cpu_s=cpu,
+                parquet_bytes=sum(file_sizes), median_file_bytes=statistics.median(file_sizes) if file_sizes else None,
+                inserts=times([samples[i][0] for i in accepted]), scheduled=scheduled, send_lag=send_lag,
+                peak_in_flight=peak, idle_reconnects=sum(reconnects), scans=times(scans), cpu_s=cpu,
                 peak_mib=peaks, metrics=metrics)
 
 
@@ -367,7 +408,11 @@ def main():
     ap.add_argument('--extra-metadata-files', type=int, default=0,
                     help='put N unrelated entries in the temporary metadata directory before timing')
     ap.add_argument('--verify-iceberg', action='store_true')
+    ap.add_argument('--count-refusals', action='store_true',
+                    help='count retryable HTTP 503s without retrying and verify accepted and refused IDs with Iceberg')
     args = ap.parse_args()
+    if args.count_refusals:
+        args.verify_iceberg = True
     if args.schedule and args.requests is not None:
         ap.error('the schedule determines the number of requests')
     if not args.schedule and args.requests is None:

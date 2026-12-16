@@ -1,8 +1,10 @@
 """Checks for the paced benchmark, with no running server."""
 import argparse
+import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 import buffered
 
@@ -17,6 +19,40 @@ class ArrivalTests(unittest.TestCase):
                 path.write_text(bad)
                 with self.subTest(bad=bad), self.assertRaises(argparse.ArgumentTypeError):
                     buffered.read_schedule(path)
+
+    def test_long_pauses_replace_idle_connections_before_sending(self):
+        conn = mock.Mock()
+        with mock.patch.object(buffered.time, 'monotonic', return_value=100):
+            self.assertFalse(buffered.refresh_idle_connection(conn, 99))
+            self.assertEqual(conn.mock_calls, [])
+            self.assertTrue(buffered.refresh_idle_connection(conn, 68))
+            self.assertEqual(conn.mock_calls, [mock.call.close(), mock.call.connect()])
+
+    def test_only_explicitly_retryable_refusals_can_be_counted(self):
+        def send(status=503, header='1', enabled=True, **error):
+            conn = mock.Mock()
+            response = conn.getresponse.return_value
+            response.status = status
+            response.read.return_value = json.dumps(error).encode()
+            response.getheader.return_value = header
+            try:
+                return buffered.request(0, '/v1/ingest', b'rows', conn=conn, count_refusals=enabled)
+            finally:
+                conn.request.assert_called_once()
+
+        self.assertIsNone(send(retry_after_ms=1000))
+        for options in [dict(header='0'), dict(enabled=False), dict(status=500), dict(commit_state_unknown=True)]:
+            with self.subTest(options=options), self.assertRaises(RuntimeError):
+                send(retry_after_ms=1000, **options)
+        with self.assertRaises(RuntimeError):
+            send()
+
+    def test_refused_arrivals_leave_holes_in_the_schedule(self):
+        samples = [(.1, None, .1), (.5, 1, 1.5), (.1, None, 2.1), (.5, 2, 4)]
+        windows = buffered.commit_windows(samples, 20, 1, {1: 1, 2: 3}, [0, 1, 2, 3])
+        self.assertEqual([w['rows'] for w in windows], [20, 20])
+        self.assertEqual([w['scheduled']['p95_ms'] for w in windows], [500, 1000])
+        self.assertEqual(buffered.commit_windows(samples[:1], 20, 1, {}, [0]), [])
 
     def test_windows_follow_replies_and_count_the_wait_for_a_connection(self):
         # Each sample gives send-to-reply time, snapshot ID and reply time.
