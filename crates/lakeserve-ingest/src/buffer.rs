@@ -288,8 +288,9 @@ impl<A: Append> Drop for CommitTask<'_, A> {
                 .fetch_add(1, Ordering::Relaxed);
         }
         log::error!(
-            "the insert writer for {} exited unexpectedly",
-            self.table.uuid
+            "an insert writer exited unexpectedly with {} queued groups (commit in progress: {})",
+            pending.len(),
+            self.committing
         );
         for statement in pending.into_iter().flat_map(|group| group.statements) {
             drop(statement.reservation);
