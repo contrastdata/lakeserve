@@ -16,6 +16,7 @@ use lakeserve_common::config::{AppConfig, ENV_VAR_PREFIX};
 use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager};
 use lakeserve_common_datafusion::session::job::JobRunner;
 use lakeserve_execution::job_runner::LocalJobRunner;
+use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
 use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_maintenance::{InsertPressure, Policy, insert_pressure};
 use lakeserve_pgwire::{PgEndpoint, endpoint};
@@ -89,7 +90,13 @@ fn admit_all() -> AdmissionControl {
 }
 
 fn services(config: &AppConfig) -> (ServerServices, Arc<AsyncInserts>) {
-    let resources = ServerResources::default();
+    let resources = ServerResources {
+        iceberg_cache: Arc::new(IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
+            text_indexes: config.iceberg.text_indexes,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
     let inserts = AsyncInserts::new(
         buffer_options(&config.insert),
         &resources.memory_pool,
@@ -2102,6 +2109,68 @@ fn prepared_files_are_invisible_and_one_snapshot_answers_all_clients() {
             assert_eq!(stats.buffered_bytes, 0);
         })
     });
+}
+
+#[test]
+fn prepared_inserts_build_text_indexes_only_while_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    for (prior, enabled) in [true, false].into_iter().enumerate() {
+        let mut config = config(dir.path(), Duration::ZERO, 16 << 20);
+        Arc::get_mut(&mut config).unwrap().iceberg.text_indexes = enabled;
+        let path = dir.path();
+        run(&config, || {
+            with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+                let client = connect(at.pg).await;
+                if enabled {
+                    client
+                        .batch_execute(
+                            "CREATE TABLE events (message TEXT) USING iceberg TBLPROPERTIES (\
+                             'lakeserve.ingest.write-bytes'='1',\
+                             'lakeserve.ingest.batch-wait-ms'='60000',\
+                             'lakeserve.ingest.batch-statements'='2')",
+                        )
+                        .await
+                        .unwrap();
+                    client
+                        .batch_execute("CREATE INDEX words ON events USING text (message)")
+                        .await
+                        .unwrap();
+                }
+                let writer = connect(at.pg).await;
+                let pending = tokio::spawn(async move {
+                    affected(&writer, "INSERT INTO events VALUES ('request-timeout')").await
+                });
+                while inserts.stats().writer_jobs == 0 {
+                    assert!(!pending.is_finished());
+                    tokio::task::yield_now().await;
+                }
+                // The index cannot expose a staged file before the shared commit.
+                let count = "SELECT count(*) FROM events WHERE has_token(message, 'timeout')";
+                assert_eq!(value(&client, count).await, prior.to_string());
+                affected(&client, "INSERT INTO events VALUES ('ok')")
+                    .await
+                    .unwrap();
+                assert_eq!(pending.await.unwrap().unwrap(), 1);
+                assert_eq!(inserts.stats().combined_commits, 1);
+                assert_eq!(snapshots(path, "events").len(), prior + 1);
+                assert_eq!(value(&client, count).await, (prior + 1).to_string());
+                let data = path.join("warehouse/default/events/data");
+                let files = std::fs::read_dir(data)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|p| p.extension().is_some_and(|ext| ext == "parquet"))
+                    .collect::<Vec<_>>();
+                assert_eq!(files.len(), 2 * (prior + 1));
+                assert_eq!(
+                    files
+                        .iter()
+                        .filter(|p| p.with_extension("puffin").is_file())
+                        .count(),
+                    2
+                );
+            })
+        });
+    }
 }
 
 #[test]

@@ -50,6 +50,7 @@ use parquet::schema::types::ColumnPath;
 use tokio::sync::Semaphore;
 use url::Url;
 
+use crate::equality_index::IndexConfig;
 use crate::io::StoreContext;
 use crate::operations::write::config::WriterConfig;
 use crate::operations::write::memory::WriterMemory;
@@ -96,6 +97,8 @@ pub struct IcebergWriterExec {
     range_ordering: Option<LexOrdering>,
     ordering: Option<LexOrdering>,
     parquet_properties: WriterProperties,
+    equality_index: Option<IndexConfig>,
+    lookup_dictionary: Vec<String>,
     /// The columns that get Bloom filters by default, without the table naming them.
     default_bloom_filter_columns: Arc<[String]>,
     /// Whether data files write uncompressed the columns their codec barely shrinks.
@@ -192,11 +195,26 @@ impl IcebergWriterExec {
         };
         let output_partitions = input.output_partitioning().partition_count().max(1);
         let cache = Self::compute_properties(schema.clone(), output_partitions);
-        let properties = write_context
+        let mut properties = write_context
             .base_table
             .as_ref()
             .map(|base| base.properties.clone())
             .unwrap_or_else(|| options.table_properties.iter().cloned().collect());
+        if !options.text_indexes {
+            // Ignore definitions for this writer's layout, including its Bloom filters.
+            // The committed table properties still carry them for enabled servers.
+            properties.retain(|key, _| !crate::equality_index::index_property(key));
+        }
+        let equality_index = match IndexConfig::resolve(&properties, &write_context.writer_schema) {
+            // Another Iceberg writer may have changed the schema without updating
+            // our optional property. Explicit CREATE and SET validate it at DDL time.
+            Err(error) if table_exists => {
+                log::warn!("Skipping stale Iceberg column index: {error}");
+                properties.retain(|key, _| !crate::equality_index::index_property(key));
+                None
+            }
+            other => other?,
+        };
         let default_bloom_filter_columns = default_bloom_filter_columns(
             &properties,
             &write_context.writer_schema,
@@ -249,6 +267,23 @@ impl IcebergWriterExec {
             &properties,
         )
         .map_err(DataFusionError::Plan)?;
+        // A text equality may have to read the original value to
+        // verify punctuation and word order. Respect explicit limits.
+        let lookup_dictionary = crate::equality_index::configured_columns(&properties)
+            .filter(|_| !properties.contains_key("write.parquet.dict-size-bytes"))
+            .filter(|(_, name)| {
+                matches!(
+                    write_context
+                        .writer_schema
+                        .field_by_name(name)
+                        .map(|f| f.field_type.as_ref()),
+                    Some(crate::spec::Type::Primitive(
+                        crate::spec::PrimitiveType::String
+                    ))
+                )
+            })
+            .map(|(_, name)| name.to_owned())
+            .collect();
         Ok(Self {
             writer_id: uuid::Uuid::new_v4().to_string(),
             input,
@@ -264,6 +299,8 @@ impl IcebergWriterExec {
             range_ordering,
             ordering,
             parquet_properties,
+            equality_index,
+            lookup_dictionary,
             default_bloom_filter_columns: default_bloom_filter_columns.into(),
             adaptive_compression,
             bytes_per_encoder,
@@ -535,6 +572,8 @@ impl ExecutionPlan for IcebergWriterExec {
         let options = self.options.clone();
         let write_context = self.write_context.clone();
         let parquet_properties = self.parquet_properties.clone();
+        let equality_index = self.equality_index.clone();
+        let lookup_dictionary = self.lookup_dictionary.clone();
         let default_bloom_filter_columns = Arc::clone(&self.default_bloom_filter_columns);
         let adaptive_compression = self.adaptive_compression;
         let bytes_per_encoder = self.bytes_per_encoder;
@@ -551,6 +590,14 @@ impl ExecutionPlan for IcebergWriterExec {
             input_partitions,
         );
         let plan_metrics = WriterMetrics::new(&self.plan_metrics, partition);
+        let index_metrics = equality_index.as_ref().map(|_| {
+            let counter = |name| MetricBuilder::new(&self.plan_metrics).counter(name, partition);
+            (
+                counter("equality_indexes_written"),
+                counter("equality_index_bytes"),
+                counter("equality_indexes_skipped"),
+            )
+        });
 
         let retry = (QueryPolicy::of(context.session_config()).memory_retry
             && context.runtime_env().disk_manager.tmp_files_enabled()
@@ -665,7 +712,9 @@ impl ExecutionPlan for IcebergWriterExec {
                 spec_id_val,
                 data_location.clone(),
                 memory,
-            );
+            )
+            .with_equality_index(equality_index, context.memory_pool())
+            .with_lookup_dictionary(lookup_dictionary);
 
             let mut position_deletes = if writes_position_deletes {
                 let base_table_context = base_table_context.ok_or_else(|| {
@@ -817,6 +866,11 @@ impl ExecutionPlan for IcebergWriterExec {
                 .memory_wait_time
                 .add_duration(stats.memory_wait);
             plan_metrics.page_spills.add(stats.page_spills);
+            if let Some((written, bytes, skipped)) = index_metrics {
+                written.add(stats.equality_indexes_written);
+                bytes.add(stats.equality_index_bytes);
+                skipped.add(stats.equality_indexes_skipped);
+            }
             let mut replaced_delete_file_paths = vec![];
             if let Some((mut position_deletes, table_store)) = position_deletes {
                 let flushed = if deletion_vectors {

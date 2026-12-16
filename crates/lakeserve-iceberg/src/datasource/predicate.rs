@@ -5,6 +5,7 @@ use datafusion::functions::math::nans::IsNanFunc;
 use datafusion::functions::string::starts_with::StartsWithFunc;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{BinaryExpr, Expr, Operator};
+use lakeserve_function::scalar::string::has_token::{HasToken, TokenMatch};
 use serde::{Deserialize, Serialize};
 
 use crate::spec::manifest_list::FieldSummary;
@@ -101,6 +102,9 @@ pub(crate) enum Operation {
     IsNull,
     IsNan,
     StartsWith(String),
+    HasToken(String),
+    HasTokenPrefix(String),
+    HasPhrase(String),
 }
 
 impl Predicate {
@@ -254,6 +258,26 @@ impl Predicate {
                 match function.args.as_slice() {
                     [_] if function.func.inner().is::<IsNanFunc>() && floating(primitive) => {
                         Self::leaf(field.id, primitive, Operation::IsNan)
+                    }
+                    [_, Expr::Literal(value, _)]
+                        if function.func.inner().is::<HasToken>()
+                            && primitive == &PrimitiveType::String =>
+                    {
+                        let Some(value) = scalar_string(value) else {
+                            return Self::Unknown;
+                        };
+                        let Some(search) = function.func.inner().downcast_ref::<HasToken>() else {
+                            return Self::Unknown;
+                        };
+                        let operation = match search.mode() {
+                            TokenMatch::Phrase => Operation::HasPhrase(value.to_owned()),
+                            _ if value.is_empty() || !value.chars().all(char::is_alphanumeric) => {
+                                return Self::Unknown;
+                            }
+                            TokenMatch::Prefix => Operation::HasTokenPrefix(value.to_owned()),
+                            TokenMatch::Word => Operation::HasToken(value.to_owned()),
+                        };
+                        Self::leaf(field.id, primitive, operation)
                     }
                     [_, Expr::Literal(value, _)]
                         if function.func.inner().is::<StartsWithFunc>()
@@ -695,6 +719,9 @@ impl Domain {
                     .and_then(|bound| compare(bound, value))
                     .is_none_or(|c| c.is_lt()),
             ),
+            // Whole-value bounds cannot prove a token is absent or present.
+            // The scan evaluates the UDF even after consulting a companion.
+            HasToken(_) | HasTokenPrefix(_) | HasPhrase(_) => (true, true),
             StartsWith(prefix) => {
                 let lower = match lower {
                     Some(PrimitiveLiteral::String(value)) => Some(value.as_str()),

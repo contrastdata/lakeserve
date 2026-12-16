@@ -362,7 +362,11 @@ impl Node {
                 memory_pool: pool,
                 object_store_layers: ObjectStoreLayers {
                     http: config.runtime.read_http_urls,
-                    ..object_store_layers(Arc::clone(&cache), object_store_counters)
+                    ..object_store_layers(
+                        Arc::clone(&cache),
+                        object_store_counters,
+                        config.iceberg.text_indexes,
+                    )
                 },
                 // Prefetches fill the block cache, so a node without one does not. A scan larger
                 // than the cache would only evict what it holds: it reads without filling it.

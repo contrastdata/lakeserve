@@ -1,14 +1,14 @@
 //! Reader factories of Lakeserve's Parquet scans.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, ParquetFileMetrics, ParquetFilePrefetch, ParquetFileReader,
-    ParquetFileReaderFactory, PrefetchReach,
+    ParquetFileReaderFactory, ParquetRowSelection, PrefetchReach,
 };
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::cache::condition_cache::ConditionCache;
@@ -48,6 +48,7 @@ pub fn parquet_reader_factory(
     match served {
         Some(store) => Arc::new(PrefetchingReaderFactory {
             store,
+            selected: OnceLock::new(),
             reach: cache.can_prefetch().then_some(PrefetchReach {
                 speculative_chunk_bytes: cache.prefetch_config().speculative_chunk_bytes,
                 read_ahead_bytes: cache.prefetch_config().read_ahead_bytes,
@@ -72,6 +73,7 @@ pub fn parquet_reader_factory(
 #[derive(Debug)]
 struct PrefetchingReaderFactory {
     store: Arc<BlockCacheObjectStore>,
+    selected: OnceLock<Arc<BlockCacheObjectStore>>,
     /// How far its scans prefetch beyond what their decoders ask for.
     reach: Option<PrefetchReach>,
     /// How many files with data its scans plan ahead of the one they read.
@@ -81,6 +83,19 @@ struct PrefetchingReaderFactory {
     condition_cache: Option<Arc<ConditionCache>>,
     pages: Option<Arc<DecompressedPages>>,
     fill: bool,
+}
+
+impl PrefetchingReaderFactory {
+    /// Decoder reads and prefetches must use the same completion policy. Both still
+    /// fetch the page ranges DataFusion chose from the Parquet offset index.
+    fn store_for(&self, file: &PartitionedFile) -> &Arc<BlockCacheObjectStore> {
+        if file.extensions.contains::<ParquetRowSelection>() {
+            self.selected
+                .get_or_init(|| Arc::new(self.store.for_selected_rows()))
+        } else {
+            &self.store
+        }
+    }
 }
 
 impl ParquetFileReaderFactory for PrefetchingReaderFactory {
@@ -94,7 +109,10 @@ impl ParquetFileReaderFactory for PrefetchingReaderFactory {
         let location = partitioned_file.object_meta.location.clone();
         let file_metrics = ParquetFileMetrics::new(partition_index, location.as_ref(), metrics);
         let object_meta = partitioned_file.object_meta.clone();
-        let store = Arc::new(self.store.with_metrics(metrics, partition_index));
+        let store = Arc::new(
+            self.store_for(&partitioned_file)
+                .with_metrics(metrics, partition_index),
+        );
         let inner = ParquetFileReader::new(file_metrics, store.clone(), partitioned_file)
             .with_metadata_cache(Some(Arc::clone(&self.metadata_cache)))
             .with_metadata_hint(metadata_size_hint);
@@ -143,8 +161,8 @@ impl ParquetFileReaderFactory for PrefetchingReaderFactory {
         partitioned_file: &PartitionedFile,
     ) -> Option<Box<dyn ParquetFilePrefetch>> {
         Some(Box::new(FilePrefetch {
-            store: Arc::clone(&self.store),
             reach: self.reach?,
+            store: Arc::clone(self.store_for(partitioned_file)),
             gate: self.gate.clone(),
             location: partitioned_file.object_meta.location.clone(),
             scope: Arc::default(),

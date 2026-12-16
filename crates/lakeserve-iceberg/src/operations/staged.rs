@@ -75,12 +75,17 @@ impl StagedTable {
             sort_order,
             properties,
         } = definition;
+        // The definition can have placeholder field IDs. Validate distinct
+        // indexed columns against the IDs this transaction will commit.
+        let fresh_schema = SchemaEvolver::assign_schema_field_ids(&schema)?;
         let (requested_format_version, mut properties) =
-            crate::properties::metadata_properties_from_table_properties(&properties)?;
+            crate::properties::metadata_properties_from_table_properties(
+                &properties,
+                &fresh_schema,
+            )?;
         properties
             .entry(PARQUET_COMPRESSION_KEY.to_string())
             .or_insert_with(|| PARQUET_COMPRESSION_DEFAULT.to_string());
-        let fresh_schema = SchemaEvolver::assign_schema_field_ids(&schema)?;
         let format_version = requested_format_version;
         check_schema_format_version(&fresh_schema, format_version, SchemaFor::NewTable)?;
         let spec = partition_spec(&fresh_schema, &partition_by)?;
@@ -162,9 +167,12 @@ impl StagedTable {
             properties,
         } = definition;
         let states_format_version = properties.iter().any(|(key, _)| key == "format-version");
-        let (requested_format_version, properties) =
-            crate::properties::metadata_properties_from_table_properties(&properties)?;
         let fresh_schema = SchemaEvolver::assign_replacement_schema_ids(&schema, base)?;
+        let (requested_format_version, properties) =
+            crate::properties::metadata_properties_from_table_properties(
+                &properties,
+                &fresh_schema,
+            )?;
         // A replacement keeps the table's format version unless the statement sets one.
         let format_version = if states_format_version {
             base.format_version.max(requested_format_version)
@@ -179,6 +187,15 @@ impl StagedTable {
 
         let mut metadata = base.clone();
         let mut updates = Vec::new();
+        updates.extend(crate::properties::evolve_column_index(
+            &mut metadata,
+            &fresh_schema,
+        ));
+        if !properties.is_empty() {
+            metadata.properties.extend(properties.clone());
+            // Validate explicit definitions together with inherited ones.
+            crate::equality_index::IndexConfig::resolve(&metadata.properties, &fresh_schema)?;
+        }
         let mut requirements = base
             .table_uuid
             .map(|uuid| vec![TableRequirement::UuidMatch { uuid }])
@@ -277,7 +294,6 @@ impl StagedTable {
             updates.push(TableUpdate::SetLocation { location });
         }
         if !properties.is_empty() {
-            metadata.properties.extend(properties.clone());
             updates.push(TableUpdate::SetProperties {
                 updates: properties,
             });
@@ -554,6 +570,71 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn replace_removes_an_inherited_index_but_validates_explicit_settings() {
+        use crate::equality_index::COLUMN;
+
+        let mut original = definition(vec![field(0, "s", PrimitiveType::String)], vec![]);
+        original.properties.push((COLUMN.into(), "s".into()));
+        let base = StagedTable::create(original).unwrap().metadata;
+        let mut replacement = definition(vec![field(0, "s", PrimitiveType::Int)], vec![]);
+        let staged = StagedTable::replace(&base, replacement.clone()).unwrap();
+        assert!(!staged.metadata.properties.contains_key(COLUMN));
+        assert!(staged.updates.iter().any(|update| matches!(update,
+            TableUpdate::RemoveProperties { removals } if removals.iter().any(|k| k == COLUMN))));
+        replacement.properties.push((COLUMN.into(), "s".into()));
+        assert!(StagedTable::replace(&base, replacement.clone()).is_err());
+        assert!(StagedTable::create(replacement).is_err());
+    }
+
+    #[test]
+    fn replace_validates_explicit_indexes_against_inherited_properties() {
+        use crate::equality_index::{INVERTED_COLUMN, TEXT_COLUMN};
+
+        let mut definition = definition(
+            vec![
+                field(0, "id", PrimitiveType::Long),
+                field(0, "s", PrimitiveType::String),
+            ],
+            vec![],
+        );
+        definition
+            .properties
+            .push((INVERTED_COLUMN.into(), "id".into()));
+        let base = StagedTable::create(definition.clone()).unwrap().metadata;
+        definition.properties.push((TEXT_COLUMN.into(), "s".into()));
+        let created = StagedTable::create(definition.clone()).unwrap().metadata;
+        let config = crate::equality_index::IndexConfig::resolve(
+            &created.properties,
+            created.current_schema().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            config.fields.iter().map(|f| f.field_id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+
+        // A replacement inherits the old index until explicitly disabled.
+        definition
+            .properties
+            .retain(|(key, _)| key != INVERTED_COLUMN);
+        let both = StagedTable::replace(&base, definition.clone()).unwrap();
+        assert_eq!(both.metadata.properties[INVERTED_COLUMN], "id");
+        assert_eq!(both.metadata.properties[TEXT_COLUMN], "s");
+        let mut duplicate = definition.clone();
+        duplicate
+            .properties
+            .push(("lakeserve.indexes.duplicate".into(), "id".into()));
+        assert!(StagedTable::replace(&base, duplicate).is_err());
+        definition
+            .properties
+            .push((INVERTED_COLUMN.into(), String::new()));
+        let replacement = StagedTable::replace(&base, definition).unwrap();
+        assert!(replacement.metadata.properties[INVERTED_COLUMN].is_empty());
+        assert_eq!(replacement.metadata.properties[TEXT_COLUMN], "s");
     }
 
     #[test]

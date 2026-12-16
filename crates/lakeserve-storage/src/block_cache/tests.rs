@@ -1731,6 +1731,179 @@ async fn read(store: &TestStore, data: &[u8], range: std::ops::Range<u64>) {
     );
 }
 
+/// Keep completions queued so tests can check their admission without timing a task.
+fn hold_completions(cache: &BlockCache) -> tokio::sync::SemaphorePermit<'_> {
+    let permits = cache.fetches.available_permits() / 2;
+    let held = cache.fetches.try_acquire_many(permits as u32).unwrap();
+    assert!(!completion::has_room(cache));
+    held
+}
+
+#[test]
+fn concurrent_metadata_probes_share_slices_without_completing_data_blocks() {
+    use lakeserve_common_datafusion::scan::MetadataReads;
+
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let config = BlockCacheConfig {
+            prefetch: BlockCachePrefetchConfig::default(),
+            ..config(&dir, 64 << 20)
+        };
+        let (store, data) = store_with(BLOCK_SIZE as usize, &config, Some(dir)).await;
+        let _held = hold_completions(&store.cache);
+        let path = Path::from("f");
+        let probes = MetadataReads::new(Arc::new(store.cached.clone()));
+        // A directory suffix is an exact read that also learns the object's version.
+        let suffix = GetOptions::new().with_range(Some(GetRange::Suffix(32768)));
+        let tail = probes
+            .get_opts(&path, suffix)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(&tail[..], &data[data.len() - 32768..]);
+        let range = SLICE_SIZE - 7000..SLICE_SIZE + 9384;
+        let reads = try_join_all((0..8).map(|_| probes.get_range(&path, range.clone())));
+        for bytes in reads.await.unwrap() {
+            assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+        }
+        settled(&store).await;
+        assert_eq!(store.requests(), 2);
+        assert_eq!(store.counters.snapshot().get_bytes, 32768 + 2 * SLICE_SIZE);
+        assert_eq!((store.slice_files(true), store.slice_files(false)), (0, 2));
+        assert_eq!(store.cache.pending_completions(), 0);
+        // An overlapping dictionary page finds those slices on the next lookup.
+        read(&store, &data, SLICE_SIZE..2 * SLICE_SIZE).await;
+        assert_eq!(store.requests(), 2);
+    })
+}
+
+#[test]
+fn caller_cached_ranges_cross_slices_without_overfetch() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let config = BlockCacheConfig {
+            prefetch: BlockCachePrefetchConfig::default(),
+            ..config(&dir, 64 << 20)
+        };
+        let (store, data) = store_with(BLOCK_SIZE as usize, &config, Some(dir)).await;
+        let path = Path::from("f");
+        let range = SLICE_SIZE - 7000..SLICE_SIZE + 9384;
+        for _ in 0..2 {
+            let mut options = GetOptions::new().with_range(Some(GetRange::Bounded(range.clone())));
+            options.extensions.insert(CacheFill::Bypass);
+            let bytes = store
+                .get_opts(&path, options)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+        }
+        settled(&store).await;
+        assert_eq!(store.requests(), 2);
+        assert_eq!(
+            store.counters.snapshot().get_bytes,
+            2 * (range.end - range.start)
+        );
+        assert_eq!((store.slice_files(true), store.slice_files(false)), (0, 0));
+        assert_eq!(store.cache.pending_completions(), 0);
+    })
+}
+
+#[test]
+fn row_selection_defers_completion_until_reads_cover_half_a_block() {
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
+    use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::prelude::SessionContext;
+
+    run(async {
+        let dir = tempfile::tempdir().unwrap();
+        let config = BlockCacheConfig {
+            prefetch: BlockCachePrefetchConfig::default(),
+            ..config(&dir, 64 << 20)
+        };
+        let size = 2 * BLOCK_SIZE + 4 * SLICE_SIZE;
+        let (store, data) = store_with(size as usize, &config, Some(dir)).await;
+        let cache = &store.cache;
+        let held = hold_completions(cache);
+        let path = Path::from("f");
+        let served = cache.serve(
+            Arc::clone(&store.counted),
+            &url::Url::parse("memory://test").unwrap(),
+        );
+        let plain = PartitionedFile::new_from_meta(served.head(&path).await.unwrap());
+        let selected = plain
+            .clone()
+            .with_extension(ParquetRowSelection::new(RowSelection::from(vec![
+                RowSelector::select(1),
+                RowSelector::skip(4095),
+            ])));
+        let metadata = SessionContext::new()
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let factory = crate::parquet_reader_factory(cache, served, metadata, None, None, true);
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut ahead = factory.create_prefetch(0, &selected).unwrap();
+        let mut reader = factory.create_reader(0, selected, None, &metrics).unwrap();
+
+        // Read ahead in the first block and demand one slice from the short last block.
+        let first = 0..SLICE_SIZE;
+        let tail = 2 * BLOCK_SIZE..2 * BLOCK_SIZE + SLICE_SIZE;
+        assert!(ahead.prefetch(std::slice::from_ref(&first)));
+        let ranges = vec![tail, first];
+        for _ in 0..2 {
+            let pages = reader.get_byte_ranges(ranges.clone()).await.unwrap();
+            for (bytes, range) in pages.iter().zip(&ranges) {
+                assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+            }
+        }
+        settled(&store).await;
+        assert_eq!(store.counters.snapshot().get_bytes, 2 * SLICE_SIZE);
+        assert_eq!(cache.pending_completions(), 0);
+
+        // Additional reads in the same block eventually justify fetching the rest.
+        reader
+            .get_bytes(SLICE_SIZE..BLOCK_SIZE / 2 - SLICE_SIZE)
+            .await
+            .unwrap();
+        settled(&store).await;
+        assert_eq!(cache.pending_completions(), 0);
+        reader
+            .get_bytes(BLOCK_SIZE / 2 - SLICE_SIZE..BLOCK_SIZE / 2)
+            .await
+            .unwrap();
+        assert_eq!(cache.pending_completions(), 1);
+        // Ordinary readers from this same factory retain the normal completion policy.
+        let mut plain = factory.create_reader(0, plain, None, &metrics).unwrap();
+        plain
+            .get_bytes(BLOCK_SIZE..BLOCK_SIZE + SLICE_SIZE)
+            .await
+            .unwrap();
+        assert_eq!(cache.pending_completions(), 2);
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while cache.pending_completions() != 0
+                || cache.completed_bytes() < BLOCK_SIZE + BLOCK_SIZE / 2 - SLICE_SIZE
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        settled(&store).await;
+        assert_eq!(
+            store.counters.snapshot().get_bytes,
+            2 * BLOCK_SIZE + SLICE_SIZE
+        );
+    })
+}
+
 #[test]
 fn the_rest_of_a_block_read_in_part_is_fetched_in_the_room_reads_leave() {
     run(async {
@@ -3278,6 +3451,96 @@ fn contiguous_tiny_pages_share_reads_and_remain_independently_cached() {
         let ranges = [1000..3000, 3000..5000, 5000..7000];
         store.get_ranges(&path, &ranges).await.unwrap();
         assert_eq!(store.requests() - before, 2);
+    })
+}
+
+#[test]
+fn warm_pages_are_charged_as_gaps_and_never_extend_the_ends_of_a_fetch() {
+    run(async {
+        let (mut store, data) = store_with(64 << 10, &BlockCacheConfig::default(), None).await;
+        store.cached = store.for_selected_rows();
+        let path = Path::from("f");
+        let ranges = [
+            0..64,
+            64..128,
+            128..192,
+            192..256,
+            256..4352,
+            4352..4416,
+            4416..4480,
+        ];
+        for i in [0, 2, 4, 6] {
+            store.get_range(&path, ranges[i].clone()).await.unwrap();
+        }
+        let before = store.counters.snapshot();
+        let got = store.get_ranges(&path, &ranges).await.unwrap();
+        for (part, range) in got.iter().zip(&ranges) {
+            assert_eq!(&part[..], &data[range.start as usize..range.end as usize]);
+        }
+        let after = store.counters.snapshot();
+        assert_eq!(after.get_requests - before.get_requests, 1);
+        assert_eq!(after.get_bytes - before.get_bytes, 4416 - 64);
+        assert_eq!(store.get_ranges(&path, &ranges).await.unwrap(), got);
+        assert_eq!(store.counters.snapshot().get_requests, after.get_requests);
+
+        // Reads in reversed order, overlapping ranges and empty ranges
+        // are separate. They cannot enter a forward slice of a joined GET.
+        let mixed = [5010..5020, 5000..5010, 5004..5006, 5006..5006, 5011..5022];
+        let got = store.get_ranges(&path, &mixed).await.unwrap();
+        for (part, range) in got.iter().zip(&mixed) {
+            assert_eq!(&part[..], &data[range.start as usize..range.end as usize]);
+        }
+    })
+}
+
+#[test]
+fn page_runs_bound_requests_and_leave_large_gaps_unread() {
+    run(async {
+        let (mut store, data) = store_with(2 << 20, &BlockCacheConfig::default(), None).await;
+        store.cached = store.for_selected_rows();
+        let path = Path::from("f");
+        store.learn().await;
+        let ranges = (0_u64..256)
+            .map(|i| i * 4096..(i + 1) * 4096)
+            .chain([1024..1024, 1_500_000..1_500_100, 1_500_100..1_500_135])
+            .collect::<Vec<_>>();
+        let before = store.counters.snapshot();
+        let got = store.get_ranges(&path, &ranges).await.unwrap();
+        assert_eq!(got.len(), ranges.len());
+        for (range, bytes) in ranges.iter().zip(&got) {
+            assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+        }
+        let after = store.counters.snapshot();
+        assert_eq!(after.get_requests - before.get_requests, 3);
+        assert_eq!(after.get_bytes - before.get_bytes, (1 << 20) + 135);
+        assert_eq!(store.get_ranges(&path, &ranges).await.unwrap(), got);
+        assert_eq!(store.counters.snapshot().get_requests, after.get_requests);
+    })
+}
+
+#[test]
+fn tiny_page_gaps_are_bounded_and_never_cached() {
+    run(async {
+        let (mut store, data) = store_with(64 << 10, &BlockCacheConfig::default(), None).await;
+        store.cached = store.for_selected_rows();
+        let path = Path::from("f");
+        store.learn().await;
+        // The first 4 KiB gap fits. The second would cost too much for
+        // these tiny pages. The last pair is separated by more than 4 KiB.
+        let ranges = [0..8, 4104..4112, 8208..8216, 16384..16392];
+        let before = store.counters.snapshot();
+        let got = store.get_ranges(&path, &ranges).await.unwrap();
+        for (range, bytes) in ranges.iter().zip(&got) {
+            assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+        }
+        let after = store.counters.snapshot();
+        assert_eq!(after.get_requests - before.get_requests, 3);
+        assert_eq!(after.get_bytes - before.get_bytes, 4096 + 32);
+        store.get_range(&path, 8..4104).await.unwrap();
+        assert_eq!(
+            store.counters.snapshot().get_requests,
+            after.get_requests + 1
+        );
     })
 }
 

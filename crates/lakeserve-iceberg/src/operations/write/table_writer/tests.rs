@@ -12,12 +12,11 @@
 
 use std::collections::HashMap;
 
-use datafusion::arrow::array::{Int32Array, Int64Array, StringViewArray};
-use datafusion::arrow::datatypes::Field;
+use datafusion::arrow::array::{AsArray, Int32Array, Int64Array, StringViewArray};
+use datafusion::arrow::datatypes::{Field, Int64Type};
 use datafusion::execution::disk_manager::DiskManagerBuilder;
-use datafusion::execution::memory_pool::{
-    GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
-};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, UnboundedMemoryPool};
+use datafusion::execution::object_store::ObjectStoreUrl;
 use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::properties::WriterProperties;
@@ -25,6 +24,7 @@ use parquet::schema::types::ColumnPath;
 
 use super::*;
 use crate::datasource::type_converter::iceberg_schema_to_arrow;
+use crate::equality_index::{inverted, sidecar_path};
 use crate::operations::write::metrics::MetricsConfig;
 use crate::spec::partition::{UnboundPartitionField, UnboundPartitionSpec};
 use crate::spec::types::{NestedField, PrimitiveType, Type};
@@ -122,6 +122,227 @@ fn writer_in(
             None,
         ),
     )
+}
+
+fn index_names(writer: IcebergTableWriter, pool: &Arc<dyn MemoryPool>) -> IcebergTableWriter {
+    let config = IndexConfig::resolve(
+        &HashMap::from([(crate::equality_index::COLUMN.into(), "name".into())]),
+        &writer.config.iceberg_schema,
+    )
+    .unwrap();
+    writer.with_equality_index(config, pool)
+}
+
+#[tokio::test]
+async fn indexed_positions_follow_physical_rows_across_splits_fanout_and_parallel_encoders() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(4093))
+        .build();
+    let mut writer = writer_in(Arc::clone(&pool), properties, u64::MAX, true, true);
+    writer.config.encoders = 3;
+    let mut writer = index_names(writer, &pool);
+    // Each key occurs twice. Fanout sends half of each batch to each file, so
+    // the input, partition and physical Parquet row offsets are all different.
+    for _ in 0..2 {
+        for start in (0..163_840).step_by(8192) {
+            writer
+                .write(&batch(start..start + 8192, |id| (id % 2) as i32))
+                .await
+                .unwrap();
+        }
+    }
+    let store = Arc::clone(&writer.store);
+    let (files, stats) = writer.close().await.unwrap();
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(files.len(), 2);
+    assert_eq!(stats.equality_indexes_written, 2);
+    assert_eq!(stats.equality_indexes_skipped, 0);
+    let cache = crate::equality_index::index_cache(64 << 20);
+    let url = ObjectStoreUrl::parse("memory://").unwrap();
+    let mut index_bytes = 0;
+    for file in files {
+        let path =
+            crate::utils::url_to_object_path(&Url::parse(file.file_path()).unwrap()).unwrap();
+        let object = store.head(&path).await.unwrap();
+        let companion = sidecar_path(&path).unwrap();
+        index_bytes += store.head(&companion).await.unwrap().size as usize;
+        let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+        let part = match file.partition()[0].as_ref().unwrap() {
+            Literal::Primitive(PrimitiveLiteral::Int(part)) => i64::from(*part),
+            other => unreachable!("unexpected partition {other:?}"),
+        };
+        let reader = inverted::Reader::open(&store, &url, &object, file.record_count(), &cache)
+            .await
+            .unwrap();
+        for id in [0, 8184, 8186, 8192, 65_536, 131_072, 163_838].map(|id| id + part) {
+            let lookup = inverted::Lookup::string(
+                crate::equality_index::Analyzer::String,
+                &format!("name {id}"),
+            )
+            .unwrap();
+            let selection = reader
+                .probe(2, &lookup)
+                .await
+                .unwrap()
+                .selection()
+                .await
+                .unwrap();
+            assert_eq!(selection.row_count(), 2);
+            let candidates = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+                .unwrap()
+                .with_row_selection(selection)
+                .build()
+                .unwrap();
+            let hits = candidates
+                .map(|batch| {
+                    batch
+                        .unwrap()
+                        .column(0)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .iter()
+                        .filter(|&&value| value == id)
+                        .count()
+                })
+                .sum::<usize>();
+            assert_eq!(hits, 2, "id={id}");
+        }
+    }
+    assert_eq!(stats.equality_index_bytes, index_bytes);
+}
+
+#[tokio::test]
+async fn tantivy_probes_follow_parquet_ordinals_across_groups_and_reuse_warm_pages() {
+    use parquet::arrow::arrow_reader::RowSelection;
+
+    use crate::equality_index::inverted::{self, Lookup};
+    use crate::equality_index::{Analyzer, INVERTED_COLUMN, TEXT_COLUMN};
+
+    for (property, column, kind) in [
+        (INVERTED_COLUMN, "name", Analyzer::String),
+        (INVERTED_COLUMN, "part", Analyzer::Integer),
+        (TEXT_COLUMN, "name", Analyzer::Text),
+    ] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2047))
+            .build();
+        let mut writer = writer_in(Arc::clone(&pool), properties, u64::MAX, false, false);
+        writer.config.encoders = 3;
+        writer.config.bytes_per_encoder = Some(1);
+        let config = IndexConfig::resolve(
+            &HashMap::from([(property.into(), column.into())]),
+            &writer.config.iceberg_schema,
+        )
+        .unwrap()
+        .unwrap();
+        let field = config.fields[0].field_id;
+        assert_eq!(config.fields[0].kind, kind);
+        let mut writer = writer.with_equality_index(Some(config), &pool);
+        for _ in 0..2 {
+            for start in [0, 8192] {
+                writer
+                    .write(&batch(start..start + 8192, |id| id as i32 - 8192))
+                    .await
+                    .unwrap();
+            }
+        }
+        let store = Arc::clone(&writer.store);
+        let (files, stats) = writer.close().await.unwrap();
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(files.len(), 1);
+        assert_eq!(stats.equality_indexes_written, 1, "{kind:?}");
+        let file = &files[0];
+        let path =
+            crate::utils::url_to_object_path(&Url::parse(file.file_path()).unwrap()).unwrap();
+        let object = store.head(&path).await.unwrap();
+        let companion = sidecar_path(&path).unwrap();
+        assert!(store.head(&companion).await.unwrap().size > (32 << 10));
+        // Derive the expected positions from the committed physical order,
+        // independently of how the parallel encoders happened to finish.
+        let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert!(reader.metadata().num_row_groups() > 1);
+        let mut ids = Vec::new();
+        for rows in reader.build().unwrap() {
+            let rows = rows.unwrap();
+            ids.extend_from_slice(rows.column(0).as_primitive::<Int64Type>().values());
+        }
+        assert_eq!(ids.len(), 32_768);
+        let url = ObjectStoreUrl::parse("memory://").unwrap();
+        let cache = crate::equality_index::index_cache(64 << 20);
+        for warm in [false, true] {
+            if warm {
+                // Only cached index bytes can satisfy this second pass.
+                store.delete(&companion).await.unwrap();
+            }
+            let reader = inverted::Reader::open(&store, &url, &object, file.record_count(), &cache)
+                .await
+                .unwrap();
+            for id in [0, 2046, 2047, 8192, 16383, 16384] {
+                let lookup = match kind {
+                    Analyzer::String => Lookup::string(kind, &format!("name {id}")).unwrap(),
+                    Analyzer::Text => Lookup::string(kind, &id.to_string()).unwrap(),
+                    Analyzer::Integer => Lookup::integer(id - 8192),
+                };
+                let hits = reader.probe(field, &lookup).await.unwrap();
+                let expected = RowSelection::from_consecutive_ranges(
+                    ids.iter()
+                        .enumerate()
+                        .filter(|(_, value)| **value == id)
+                        .map(|(i, _)| i..i + 1),
+                    ids.len(),
+                );
+                assert_eq!(hits.count(), Some(expected.row_count()));
+                let selection = hits.selection().await.unwrap();
+                assert_eq!(selection, expected, "{kind:?} id={id} warm={warm}");
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn optional_equality_buffers_yield_to_the_parquet_floor() {
+    let limit = 64 << 20;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let plain = writer_in(
+        Arc::clone(&pool),
+        WriterProperties::default(),
+        u64::MAX,
+        false,
+        false,
+    );
+    let mut indexed = index_names(plain, &pool);
+    indexed.write(&batch(0..10_000, |_| 0)).await.unwrap();
+    let other = MemoryConsumer::new("other").register(&pool);
+    other.try_grow(limit - pool.reserved()).unwrap();
+    indexed.reserve_with_extra(1).await.unwrap();
+    assert_eq!(indexed.stats.memory_wait, Duration::ZERO);
+    assert_eq!(indexed.stats.files_closed_for_memory, 0);
+    other.free();
+    let (files, stats) = indexed.close().await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(stats.equality_indexes_skipped, 1);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn an_index_reservation_refusal_leaves_a_readable_data_file() {
+    // Refuse only the optional reservation, independently of Parquet's own floor.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
+    let mut indexed = index_names(writer(u64::MAX, false, false), &pool);
+    indexed.write(&batch(0..10_000, |_| 0)).await.unwrap();
+    let store = Arc::clone(&indexed.store);
+    let (files, stats) = indexed.close().await.unwrap();
+    assert_eq!(stats.equality_indexes_written, 0);
+    assert_eq!(stats.equality_indexes_skipped, 1);
+    assert_eq!(pool.reserved(), 0);
+    let plain = IcebergTableWriter {
+        store,
+        ..writer(u64::MAX, false, false)
+    };
+    assert_eq!(read_rows(&plain, &files).await, 10_000);
 }
 
 /// The rows of the data files `writer` wrote, read back.

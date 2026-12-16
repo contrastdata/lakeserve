@@ -46,8 +46,10 @@ pub struct IcebergMetadataCacheOptions {
     pub written_size_limit: u64,
     /// The bytes of each kind of statistics kept, as estimated: the frequent items sketches read
     /// from statistics files, the sketches of snapshots, and the samples of the rows that filters
-    /// of scans of small tables keep.
+    /// of scans of small tables keep, and, if enabled, the blocks of file-local text indexes.
     pub statistics_size_limit: u64,
+    /// Whether this server creates, builds and probes experimental text indexes.
+    pub text_indexes: bool,
     /// Whether writes keep the statistics of the snapshots they commit.
     pub statistics_on_write: bool,
     /// The most groups of columns whose combinations `compute_table_stats` counts per table when
@@ -69,6 +71,7 @@ impl Default for IcebergMetadataCacheOptions {
             position_delete_size_limit: 256 << 20,
             written_size_limit: 64 << 20,
             statistics_size_limit: 64 << 20,
+            text_indexes: false,
             statistics_on_write: true,
             statistics_max_column_groups: 8,
         }
@@ -88,6 +91,7 @@ pub struct IcebergMetadataCache {
     pub(crate) manifest_prefetch: bool,
     pub(crate) stream_files: bool,
     pub(crate) position_deletes: PositionDeleteCache,
+    pub(crate) text_indexes: Option<crate::equality_index::IndexCache>,
     /// The manifests and manifest lists that this process wrote, by their path in the store:
     /// the reads that follow a commit, such as loading the committed snapshot's files, find them
     /// without a request. Iceberg never writes a file of either kind twice under one name.
@@ -167,6 +171,9 @@ impl IcebergMetadataCache {
             manifest_prefetch: options.manifest_prefetch,
             stream_files: options.stream_files,
             position_deletes: position_delete_cache(options.position_delete_size_limit),
+            text_indexes: options
+                .text_indexes
+                .then(|| crate::equality_index::index_cache(options.statistics_size_limit)),
             written: Cache::builder()
                 .name("iceberg-written-metadata")
                 .max_capacity(options.written_size_limit)
@@ -211,6 +218,10 @@ impl IcebergMetadataCache {
         config
             .get_extension::<Self>()
             .ok_or_else(|| internal_datafusion_err!("the session has no Iceberg metadata cache"))
+    }
+
+    pub(crate) fn text_indexes_enabled(config: &SessionConfig) -> bool {
+        Self::of(config).is_ok_and(|cache| cache.text_indexes.is_some())
     }
 
     /// The cache for reads of the table at `table_url`: the server's, or, for a table read with

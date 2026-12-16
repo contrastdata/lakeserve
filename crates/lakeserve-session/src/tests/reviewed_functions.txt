@@ -214,6 +214,9 @@ scalar gcd
 scalar generate_series
 scalar get_field
 scalar greatest
+scalar has_phrase
+scalar has_token
+scalar has_token_prefix
 scalar hash
 scalar hex
 scalar hll_sketch_estimate

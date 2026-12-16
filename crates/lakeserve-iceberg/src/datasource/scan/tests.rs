@@ -1,3 +1,5 @@
+mod equality;
+
 use url::Url;
 
 use super::*;

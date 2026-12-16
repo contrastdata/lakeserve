@@ -83,6 +83,7 @@ pub struct Table {
     store_ctx: StoreContext,
     metadata_location: String,
     metadata: Arc<TableMetadata>,
+    text_indexes: bool,
 }
 
 impl Table {
@@ -139,6 +140,7 @@ impl Table {
             store_ctx,
             metadata_location,
             metadata,
+            text_indexes: cache.text_indexes.is_some(),
         })
     }
 
@@ -196,7 +198,7 @@ impl Table {
                 )?
             }
         };
-        read_scan.set_table_metadata(&self.metadata)?;
+        read_scan.set_table_metadata(&self.metadata, self.text_indexes)?;
         Ok(read_scan)
     }
 

@@ -278,6 +278,7 @@ pub async fn bootstrap_new_table_with_style(
     let (format_version, table_properties) =
         crate::properties::metadata_properties_from_table_properties(
             &commit_info.table_properties,
+            &iceberg_schema,
         )?;
     check_schema_format_version(&iceberg_schema, format_version, SchemaFor::NewTable)?;
 
@@ -428,7 +429,10 @@ pub(crate) fn prepare_empty_table_metadata(
     metadata_style: NewTableMetadataStyle,
 ) -> Result<PreparedMetadataVersion> {
     let (format_version, table_properties) =
-        crate::properties::metadata_properties_from_table_properties(table_properties)?;
+        crate::properties::metadata_properties_from_table_properties(
+            table_properties,
+            &iceberg_schema,
+        )?;
     check_schema_format_version(&iceberg_schema, format_version, SchemaFor::NewTable)?;
     let commit_timestamp_ms = crate::utils::timestamp::monotonic_timestamp_ms();
 
@@ -506,7 +510,10 @@ pub(crate) fn prepare_empty_table_replacement(
         .iter()
         .any(|(key, _)| key == "format-version");
     let (requested_format_version, table_properties) =
-        crate::properties::metadata_properties_from_table_properties(table_properties)?;
+        crate::properties::metadata_properties_from_table_properties(
+            table_properties,
+            &iceberg_schema,
+        )?;
     // A replacement keeps the table's format version unless the statement sets one.
     let format_version = if states_format_version {
         previous_metadata

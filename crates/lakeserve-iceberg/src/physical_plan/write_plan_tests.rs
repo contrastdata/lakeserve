@@ -312,7 +312,9 @@ impl Fixture {
         metadata: &TableMetadata,
         partition_columns: Vec<CatalogPartitionField>,
     ) -> String {
-        let plan = self.insert_plan(input, metadata, partition_columns).await;
+        let plan = self
+            .insert_plan(input, metadata, partition_columns, Default::default())
+            .await;
         displayable(plan.as_ref()).indent(true).to_string()
     }
 
@@ -322,9 +324,9 @@ impl Fixture {
         input: Arc<dyn ExecutionPlan>,
         metadata: &TableMetadata,
         partition_columns: Vec<CatalogPartitionField>,
+        options: IcebergWriterExecOptions,
     ) -> Arc<dyn ExecutionPlan> {
         let table_url = Url::parse(TABLE).unwrap();
-        let options = IcebergWriterExecOptions::default();
         let write_context = prepare_iceberg_write_context(
             &table_url,
             Some(metadata),
@@ -433,6 +435,62 @@ async fn ordered_ctas_writes_sorted_ranges_by_the_query_key() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn existing_table_index_is_optional_after_an_external_schema_change() -> Result<()> {
+    use futures::TryStreamExt;
+
+    use crate::equality_index::{COLUMN, indexed_field, sidecar_path};
+
+    for (name, text_indexes, field_id) in [
+        ("url", false, None),
+        ("url", true, Some(3)),
+        ("external_old_name", true, None),
+    ] {
+        let fixture = Fixture::new();
+        let mut metadata = fixture
+            .table(PartitionSpec::unpartitioned_spec(), false, "2")
+            .await;
+        metadata.properties.insert(COLUMN.into(), name.into());
+        let options = IcebergWriterExecOptions {
+            text_indexes,
+            ..Default::default()
+        };
+        let plan = fixture
+            .insert_plan(fixture.scan(1).await, &metadata, vec![], options)
+            .await;
+        let mut writer = &plan;
+        while !writer.is::<IcebergWriterExec>() {
+            writer = writer.children()[0];
+        }
+        collect(Arc::clone(writer), fixture.session.task_ctx()).await?;
+        let files: Vec<_> = fixture
+            .store
+            .list(Some(&Path::from("warehouse/db/t/data")))
+            .try_collect()
+            .await
+            .unwrap();
+        for data in files
+            .iter()
+            .filter(|f| f.location.as_ref().ends_with(".parquet"))
+        {
+            assert_eq!(indexed_field(&data.location), field_id);
+            if let Some(companion) = sidecar_path(&data.location) {
+                assert!(files.iter().any(|f| f.location == companion));
+            }
+        }
+        assert_eq!(
+            fixture
+                .written_ids()
+                .await
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>(),
+            100
+        );
+    }
+    Ok(())
+}
+
 /// An unpartitioned insert needs no exchange: each scan partition writes its own files.
 #[tokio::test]
 async fn unpartitioned_insert_writes_from_every_scan_partition() -> Result<()> {
@@ -527,7 +585,9 @@ async fn copy_writes_adjacent_row_groups_in_key_order() -> Result<()> {
         "write.target-file-size-bytes".to_string(),
         (bytes / 4).to_string(),
     );
-    let plan = fixture.insert_plan(input, &metadata, vec![]).await;
+    let plan = fixture
+        .insert_plan(input, &metadata, vec![], Default::default())
+        .await;
     let mut writer = &plan;
     while !writer.is::<IcebergWriterExec>() {
         writer = writer.children()[0];

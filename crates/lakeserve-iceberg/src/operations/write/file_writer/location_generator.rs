@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use object_store::path::Path as ObjectPath;
 use uuid::Uuid;
 
+use crate::equality_index::IndexConfig;
+
 pub struct DefaultLocationGenerator {
     base: ObjectPath,
     counter: AtomicU64,
@@ -32,8 +34,22 @@ impl DefaultLocationGenerator {
         &self,
         partition_dir: Option<&str>,
     ) -> Result<(String, ObjectPath), String> {
+        self.next_data_path_with_index(partition_dir, None)
+    }
+
+    /// Only marked data files have a possible companion. Readers can skip even a
+    /// metadata request for every other file, including historical and external files.
+    pub(crate) fn next_data_path_with_index(
+        &self,
+        partition_dir: Option<&str>,
+        index: Option<&IndexConfig>,
+    ) -> Result<(String, ObjectPath), String> {
         let id = self.counter.fetch_add(1, Ordering::Relaxed);
-        let file = format!("part-{}-{:020}.parquet", Uuid::new_v4(), id);
+        let uuid = Uuid::new_v4();
+        let file = match index {
+            Some(index) => format!("part-{uuid}-{id:020}.{}.parquet", index.marker()),
+            None => format!("part-{uuid}-{id:020}.parquet"),
+        };
         let relative_path = match partition_dir {
             Some(dir) if !dir.is_empty() => format!("{}/{}", dir.trim_matches('/'), file),
             _ => file,

@@ -202,6 +202,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes), off by default.
+  Set `iceberg.text_indexes = true` and use `CREATE INDEX name ON table USING text (column)`
+  to index new and rewritten files. `has_token`, `has_token_prefix` and `has_phrase`
+  also work on unindexed data.
 - Iceberg tables can set their own [insert batching](docs/ingest.md#batching-by-table)
   window, byte and statement triggers and share of a coordinator's buffer. Writing
   and publishing stay in one job by default. Set `insert.adaptive = true` to let

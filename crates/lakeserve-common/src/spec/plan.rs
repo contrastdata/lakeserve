@@ -600,6 +600,9 @@ pub enum CommandNode {
         column: ObjectName,
         value: Option<String>,
     },
+    ShowIndexes {
+        table: ObjectName,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

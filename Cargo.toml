@@ -109,6 +109,7 @@ ecb = { version = "0.2.1", features = ["alloc"] }
 base64 = "0.23.1"
 crc32fast = "1.5.0"
 twox-hash = "2.1.5"
+tantivy = { version = "=0.27.0", default-features = false, features = ["quickwit"] }
 libc = "0.2.189"
 hdrhistogram = "7.5.4"
 ring = "0.17.14"

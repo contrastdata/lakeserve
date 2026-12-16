@@ -4,8 +4,13 @@ use datafusion::common::{DataFusionError, Result, plan_err};
 use lakeserve_common_datafusion::catalog::managed::{
     PREVIOUS_METADATA_LOCATION_KEY, is_metadata_location_key,
 };
+use lakeserve_source::lakesource::IndexOperation;
 
-use crate::spec::{FormatVersion, TableMetadata};
+use crate::equality_index::{
+    Analyzer, INDEX_PREFIX, IndexConfig, configured_columns, index_property,
+};
+use crate::spec::catalog::TableUpdate;
+use crate::spec::{FormatVersion, Schema, TableMetadata};
 
 /// Rejects writes to a table that sets `write.wap.enabled=true`. Iceberg stages such a write
 /// when the session sets `spark.wap.id` and publishes it otherwise; Lakeserve neither stages
@@ -25,6 +30,7 @@ pub(crate) fn validate_write_properties(properties: &HashMap<String, String>) ->
 
 pub(crate) fn metadata_properties_from_table_properties(
     table_properties: &[(String, String)],
+    schema: &Schema,
 ) -> Result<(FormatVersion, HashMap<String, String>)> {
     let mut properties = HashMap::new();
     let mut format_version = FormatVersion::default();
@@ -37,6 +43,7 @@ pub(crate) fn metadata_properties_from_table_properties(
         }
     }
 
+    IndexConfig::resolve(&properties, schema)?;
     Ok((format_version, properties))
 }
 
@@ -70,9 +77,122 @@ pub(crate) fn apply_table_property_changes(
         }
     }
 
+    if changes
+        .iter()
+        .any(|(key, value)| index_property(key) && value.is_some())
+    {
+        let schema = table_meta
+            .current_schema()
+            .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
+        IndexConfig::resolve(&properties, schema)?;
+    }
     table_meta.properties = properties;
     table_meta.format_version = format_version;
     Ok(())
+}
+
+/// Resolve names inside the commit retry loop. Keep separate properties so a
+/// REST catalog can add or remove a single index without replacing its peers.
+pub(crate) fn alter_index(metadata: &mut TableMetadata, operation: &IndexOperation) -> Result<()> {
+    let (name, case_sensitive) = match operation {
+        IndexOperation::Create {
+            name,
+            case_sensitive,
+            ..
+        }
+        | IndexOperation::Drop {
+            name,
+            case_sensitive,
+            ..
+        } => (name, *case_sensitive),
+    };
+    if name.trim().is_empty() {
+        return plan_err!("Index name cannot be empty");
+    }
+    let matches = |a: &str, b: &str| a == b || (!case_sensitive && a.eq_ignore_ascii_case(b));
+    let key = {
+        let mut existing = configured_columns(&metadata.properties).filter(|(key, _)| {
+            key.strip_prefix(INDEX_PREFIX)
+                .is_some_and(|s| matches(s, name))
+        });
+        let key = existing.next().map(|(key, _)| key.to_owned());
+        if existing.next().is_some() {
+            return plan_err!("Ambiguous index name '{name}'");
+        }
+        key
+    };
+    match operation {
+        IndexOperation::Create {
+            column,
+            if_not_exists,
+            ..
+        } => {
+            if key.is_some() {
+                if *if_not_exists {
+                    return Ok(());
+                }
+                return plan_err!("Index '{name}' already exists");
+            }
+            let schema = metadata
+                .current_schema()
+                .ok_or_else(|| DataFusionError::Plan("Missing Iceberg schema".into()))?;
+            let mut columns = schema.fields().iter().filter(|f| matches(&f.name, column));
+            let Some(field) = columns.next() else {
+                return plan_err!("Cannot index unknown column '{column}'");
+            };
+            if columns.next().is_some() {
+                return plan_err!("Ambiguous column '{column}'");
+            }
+            let change = (format!("{INDEX_PREFIX}{name}"), Some(field.name.clone()));
+            apply_table_property_changes(metadata, &[change], false)
+        }
+        IndexOperation::Drop { if_exists, .. } => {
+            if let Some(key) = key {
+                metadata.properties.remove(&key);
+            } else if !if_exists {
+                return plan_err!("Index '{name}' does not exist");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Carry inherited definitions across schema changes by Iceberg field ID.
+/// A new column with the same spelling must not inherit a dropped column's
+/// index. REST commits need the matching property updates in their request.
+pub(crate) fn evolve_column_index(metadata: &mut TableMetadata, next: &Schema) -> Vec<TableUpdate> {
+    let mut changes = HashMap::new();
+    let mut removals = Vec::new();
+    let current = metadata.current_schema();
+    for (key, name) in configured_columns(&metadata.properties) {
+        let field = current
+            .and_then(|schema| schema.fields().iter().find(|f| f.name == name))
+            .and_then(|old| {
+                let kind = Analyzer::for_type(key, &old.field_type)?;
+                next.fields().iter().find(|f| {
+                    f.id == old.id && Analyzer::for_type(key, &f.field_type) == Some(kind)
+                })
+            });
+        match field {
+            Some(field) if field.name == name => {}
+            Some(field) => {
+                changes.insert(key.to_string(), field.name.clone());
+            }
+            None => removals.push(key.to_string()),
+        }
+    }
+    let mut updates = Vec::new();
+    if !changes.is_empty() {
+        metadata.properties.extend(changes.clone());
+        updates.push(TableUpdate::SetProperties { updates: changes });
+    }
+    if !removals.is_empty() {
+        for key in &removals {
+            metadata.properties.remove(key);
+        }
+        updates.push(TableUpdate::RemoveProperties { removals });
+    }
+    updates
 }
 
 pub(crate) fn is_reserved_iceberg_table_property(key: &str) -> bool {

@@ -46,6 +46,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use crate::datasource::type_converter::{iceberg_field_id, is_uuid_arrow_field};
+use crate::equality_index::{FileBuilder, GroupBuilder, IndexWriter};
 use crate::operations::write::compression::column_compressions;
 use crate::operations::write::encoding::{
     bounded_by_rows, byte_array_dictionaries, integer_encodings, row_group_fixed_bytes,
@@ -285,6 +286,7 @@ struct RowGroupFactory {
     started: AtomicUsize,
     max_rows: Option<usize>,
     max_bytes: Option<usize>,
+    equality_index: Option<Arc<FileBuilder>>,
 }
 
 impl RowGroupFactory {
@@ -293,6 +295,11 @@ impl RowGroupFactory {
         Ok(RowGroupEncoder {
             writers: self.writers.create_column_writers(index)?,
             rows: 0,
+            equality_index: self
+                .equality_index
+                .as_ref()
+                .and_then(|index| index.group())
+                .map(Box::new),
         })
     }
 
@@ -406,12 +413,14 @@ fn payload_bytes(batch: &RecordBatch) -> usize {
 struct RowGroupEncoder {
     writers: Vec<ArrowColumnWriter>,
     rows: usize,
+    equality_index: Option<Box<GroupBuilder>>,
 }
 
 /// The column chunks of a row group that filled, and its anticipated encoded size.
 struct FilledRowGroup {
     chunks: Vec<ArrowColumnChunk>,
     estimated: usize,
+    equality_index: Option<Box<GroupBuilder>>,
 }
 
 /// What encoding a batch left: the row group, or itself filled, and the rows beyond it.
@@ -443,7 +452,11 @@ impl RowGroupEncoder {
             .into_iter()
             .map(ArrowColumnWriter::close)
             .collect::<parquet::errors::Result<Vec<_>>>()?;
-        Ok(FilledRowGroup { chunks, estimated })
+        Ok(FilledRowGroup {
+            chunks,
+            estimated,
+            equality_index: self.equality_index,
+        })
     }
 
     /// Encodes the rows of `batch` that fit the row group's limits, as the Arrow writer does,
@@ -468,6 +481,7 @@ impl RowGroupEncoder {
                 fit.min((max_bytes - bytes) / (bytes / self.rows).max(1))
             };
         }
+        let mut index_full = false;
         if fit > 0 {
             let rows = batch.slice(0, fit);
             let mut writers = self.writers.iter_mut();
@@ -481,10 +495,16 @@ impl RowGroupEncoder {
                         .write(&leaf)?;
                 }
             }
+            // Index the exact slice written above, including splits within a batch.
+            // The builder owns its memory reservation even while queued for append.
+            if let Some(index) = &mut self.equality_index {
+                index_full = index.push(&rows);
+            }
             self.rows += fit;
         }
         let rest = (fit < batch.num_rows()).then(|| batch.slice(fit, batch.num_rows() - fit));
-        let full = rest.is_some()
+        let full = index_full
+            || rest.is_some()
             || max_rows.is_some_and(|max_rows| self.rows >= max_rows)
             || max_bytes.is_some_and(|max_bytes| self.estimated_size() >= max_bytes);
         if !full {
@@ -553,10 +573,11 @@ impl std::io::Write for ColumnBuffer {
 }
 
 /// The file the row groups are appended to, and the output its bytes go to.
-struct ParquetFile<W> {
+pub(super) struct ParquetFile<W> {
     file: SerializedFileWriter<ColumnBuffer>,
     buffer: ColumnBuffer,
     output: W,
+    equality_index: Option<Arc<FileBuilder>>,
     /// The leaf columns, by index, whose small Bloom filters are not written: those that get a
     /// filter by default rather than because the table names them.
     small_bloom_filters_dropped: Vec<usize>,
@@ -597,6 +618,10 @@ impl<W: AsyncFileWriter> ParquetFile<W> {
             }
         }
         writer.close().map_err(|e| format!("parquet write: {e}"))?;
+        // With several encoders, only append order determines physical row positions.
+        if let (Some(index), Some(group)) = (&mut self.equality_index, row_group.equality_index) {
+            index.append(*group).await;
+        }
         self.last_row_group = (self.file.bytes_written().saturating_sub(before), estimated);
         self.write_buffered().await
     }
@@ -611,27 +636,13 @@ impl<W: AsyncFileWriter> ParquetFile<W> {
             .map_err(|e| format!("parquet write: {e}"))
     }
 
-    async fn finish(mut self) -> Result<(W, ParquetFileMeta), String> {
-        let metadata = self
-            .file
-            .finish()
-            .map_err(|e| format!("parquet finish: {e}"))?;
+    pub(super) async fn complete(mut self) -> Result<W, String> {
         self.write_buffered().await?;
         self.output
             .complete()
             .await
             .map_err(|e| format!("parquet finish: {e}"))?;
-        let file_size = self.file.bytes_written() as u64;
-        let num_rows = metadata.file_metadata().num_rows() as u64;
-        Ok((
-            self.output,
-            ParquetFileMeta {
-                num_rows,
-                file_size,
-                parquet_metadata: metadata,
-                nan_value_counts: HashMap::new(),
-            },
-        ))
+        Ok(self.output)
     }
 }
 
@@ -859,6 +870,7 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
                 started: AtomicUsize::new(0),
                 max_rows,
                 max_bytes,
+                equality_index: None,
             }),
             row_group_fixed_bytes,
             encoding: Encoding::Inline {
@@ -867,6 +879,7 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
                     file,
                     buffer,
                     output,
+                    equality_index: None,
                     small_bloom_filters_dropped: vec![],
                     last_row_group: (0, 0),
                 }),
@@ -893,6 +906,21 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
                     parts.len() == 1 && columns.iter().any(|name| *name == parts[0])
                 })
                 .collect();
+        }
+        self
+    }
+
+    /// Enable indexing before the encoder tasks start. Keeping both builders optional
+    /// leaves writers of ordinary data files and delete files allocation-free here.
+    pub(crate) fn with_equality_index(mut self, index: &Arc<IndexWriter>) -> Self {
+        if let Encoding::Inline {
+            encoder: None,
+            file,
+        } = &mut self.encoding
+            && let Some(factory) = Arc::get_mut(&mut self.factory)
+        {
+            file.equality_index = Some(index.file());
+            factory.equality_index = file.equality_index.clone();
         }
         self
     }
@@ -1072,7 +1100,16 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
     }
 
     pub async fn close(self) -> Result<(W, ParquetFileMeta), String> {
-        let file = match self.encoding {
+        let (file, meta, _) = self.prepare_close().await?;
+        Ok((file.complete().await?, meta))
+    }
+
+    /// Close the row groups and footer. At this point the data file's length and row
+    /// positions are final, so its last upload and the companion upload can overlap.
+    pub(super) async fn prepare_close(
+        self,
+    ) -> Result<(ParquetFile<W>, ParquetFileMeta, Option<Arc<FileBuilder>>), String> {
+        let mut file = match self.encoding {
             Encoding::Inline { encoder, mut file } => {
                 if let Some(encoder) = encoder.filter(|encoder| encoder.rows > 0) {
                     let row_group = encoder
@@ -1084,9 +1121,18 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
             }
             Encoding::Tasks(tasks) => tasks.finish().await?,
         };
-        let (output, mut meta) = file.finish().await?;
-        meta.nan_value_counts = self.nan_counts.counts;
-        Ok((output, meta))
+        let index = file.equality_index.take();
+        let metadata = file
+            .file
+            .finish()
+            .map_err(|e| format!("parquet finish: {e}"))?;
+        let meta = ParquetFileMeta {
+            num_rows: metadata.file_metadata().num_rows() as u64,
+            file_size: file.file.bytes_written() as u64,
+            parquet_metadata: metadata,
+            nan_value_counts: self.nan_counts.counts,
+        };
+        Ok((file, meta, index))
     }
 }
 

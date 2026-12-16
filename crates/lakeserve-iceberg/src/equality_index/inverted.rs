@@ -1,0 +1,900 @@
+//! File-local, single-segment Tantivy indexes. Every DocId is a Parquet row.
+//!
+//! PFA1 | cold pages | directory | directory length + CRC32 | Puffin footer.
+//! The directory holds everything needed to open the segment, collected by
+//! observing an actual open at build time. A suffix read can open a small
+//! segment and serve its postings too. No temp files or synchronous object IO.
+
+mod directory;
+mod frequent;
+mod phrase;
+
+use std::io;
+use std::ops::Range;
+use std::sync::{Arc, Weak};
+
+use datafusion::arrow::array::BooleanBufferBuilder;
+use datafusion::execution::object_store::ObjectStoreUrl;
+pub(super) use frequent::{Dictionary, Frequent};
+use futures::FutureExt;
+use moka::future::Cache;
+use object_store::{GetRange, ObjectMeta, ObjectStore};
+use parquet::arrow::arrow_reader::RowSelection;
+use tantivy::directory::{OwnedBytes, RamDirectory};
+use tantivy::postings::TermInfo;
+use tantivy::schema::{Field, IndexRecordOption};
+use tantivy::{DocSet, Index, InvertedIndexReader, TERMINATED, Term};
+
+use super::codec::Layout;
+use super::reader::{Block, FieldReader, IndexCache, Key, Page};
+use super::{Analyzer, IndexedField, MAX_FIELDS};
+use crate::operations::statistics_file::{PUFFIN_MAGIC, finish_puffin};
+use crate::spec::BlobMetadata;
+
+// Version covers the embedded Quickwit SSTable format, normalization and
+// postings contract. A change to any of those needs a new version.
+const SINGLE: &[u8; 4] = b"LTI1";
+const MULTIPLE: &[u8; 4] = b"LTI2";
+const PAGE: usize = 16 << 10;
+const MAX_DIRECTORY: usize = 2 << 20;
+pub(super) const MAX_PAYLOAD: usize = 256 << 20;
+// Bound decode work even on highly compressed, very frequent terms. Larger
+// lists still support a dictionary-only count.
+const MAX_POSTINGS: usize = 4 << 20;
+const MAX_POSTING_BYTES: usize = 2 << 20;
+const MAX_POSITION_BYTES: usize = 4 << 20;
+// The dictionary interval stays small even on a compacted file. Its
+// contiguous posting span can be larger, up to one single-list read.
+const MAX_PREFIX_TERMS: usize = 512;
+const MAX_PREFIX_POSTINGS: usize = 1 << 20;
+// For a point lookup a decoded entry costs more than walking the list.
+// Keep the working set of rare keys in the existing compressed pages.
+const CACHE_POSTINGS_FROM: usize = 1024;
+const MAX_READ: usize = 256 << 10;
+const TAIL: usize = 32 << 10;
+const FIELD: Field = Field::from_field_id(0);
+
+// Preserve the small-file limits through 64 MiB. For larger objects,
+// spending a bounded fraction of the Parquet bytes on exact positions
+// can avoid fetching the entire text column for a SQL recheck.
+fn prefix_bytes(data_size: u64) -> usize {
+    (data_size / 256).clamp(MAX_READ as u64, MAX_POSTING_BYTES as u64) as usize
+}
+
+fn phrase_bytes(data_size: u64) -> usize {
+    (data_size / 32).clamp(MAX_POSTING_BYTES as u64, 12 << 20) as usize
+}
+
+// Compressed pages already share the object read. A second, decoded
+// copy can evict many of those pages for a sparse term on a large file.
+// Keep the CPU shortcut when a bitmap fits in one page or within twice
+// the compressed postings. The cache still weighs the actual selection.
+fn cache_postings(term: &TermInfo, rows: usize) -> bool {
+    (CACHE_POSTINGS_FROM..rows).contains(&(term.doc_freq as usize))
+        && rows.div_ceil(8) <= PAGE.max(term.postings_range.len().saturating_mul(2))
+}
+
+fn initial_read(layout: Layout) -> usize {
+    // Keep the first request smaller than a typical tiny Parquet
+    // object. Multiple fields can have many more opening ranges.
+    if layout.field > 0 && layout.data_size <= TAIL as u64 {
+        PAGE
+    } else {
+        TAIL
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FieldInfo {
+    pub(super) field: IndexedField,
+    pub(super) whole_tokens: bool,
+}
+
+impl FieldInfo {
+    fn tag(&self) -> [u8; 4] {
+        match self.field.kind {
+            Analyzer::String => [1, 0, 0, 0],
+            Analyzer::Integer => [2, 0, 0, 0],
+            Analyzer::Text => {
+                // is_alphanumeric can change with a Rust Unicode update.
+                let (a, b, c) = char::UNICODE_VERSION;
+                [if self.whole_tokens { 4 } else { 3 }, a, b, c]
+            }
+        }
+    }
+
+    fn read(field_id: i32, header: &mut OwnedBytes) -> Option<Self> {
+        let tag = take(header, 4)?;
+        let kind = match tag[0] {
+            1 => Analyzer::String,
+            2 => Analyzer::Integer,
+            3 | 4 => Analyzer::Text,
+            _ => return None,
+        };
+        let info = Self {
+            field: IndexedField { field_id, kind },
+            whole_tokens: tag[0] == 4,
+        };
+        (tag.as_slice() == info.tag()).then_some(info)
+    }
+}
+
+fn put_size(bytes: &mut Vec<u8>, n: usize) -> Option<()> {
+    bytes.extend_from_slice(&u32::try_from(n).ok()?.to_le_bytes());
+    Some(())
+}
+
+fn take_size(bytes: &mut OwnedBytes) -> Option<usize> {
+    let n = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+    bytes.advance(4);
+    Some(n as usize)
+}
+
+fn take(bytes: &mut OwnedBytes, n: usize) -> Option<OwnedBytes> {
+    if n > bytes.len() {
+        return None;
+    }
+    let part = bytes.slice(0..n);
+    bytes.advance(n);
+    Some(part)
+}
+
+pub(super) fn encode(
+    layout: Layout,
+    fields: &[FieldInfo],
+    index: &Index,
+    directory: &RamDirectory,
+    frequent: Frequent,
+) -> Option<Vec<u8>> {
+    let multiple = layout.field == 0;
+    let mut header = if multiple { MULTIPLE } else { SINGLE }.to_vec();
+    header.extend_from_slice(&layout.identity.to_le_bytes());
+    if multiple {
+        if !(2..=MAX_FIELDS).contains(&fields.len()) {
+            return None;
+        }
+        put_size(&mut header, fields.len())?;
+        for info in fields {
+            header.extend_from_slice(&info.field.field_id.to_le_bytes());
+            header.extend_from_slice(&info.tag());
+        }
+    } else {
+        let [info] = fields else { return None };
+        if info.field.field_id != layout.field {
+            return None;
+        }
+        header.extend_from_slice(&info.tag());
+    }
+    let mut bytes = PUFFIN_MAGIC.to_vec();
+    directory::pack(index, directory, layout, &mut bytes, &mut header, frequent)?;
+    if header.len() > MAX_DIRECTORY || bytes.len() > MAX_PAYLOAD {
+        return None;
+    }
+    bytes.extend_from_slice(&header);
+    put_size(&mut bytes, header.len())?;
+    bytes.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
+    let blob = BlobMetadata {
+        r#type: if multiple {
+            "lakeserve-inverted-v2"
+        } else {
+            "lakeserve-inverted-v1"
+        }
+        .into(),
+        snapshot_id: -1,
+        sequence_number: -1,
+        fields: fields.iter().map(|info| info.field.field_id).collect(),
+        properties: Default::default(),
+    };
+    let length = bytes.len() - PUFFIN_MAGIC.len();
+    finish_puffin(bytes, [(&blob, length)]).ok().map(|(v, _)| v)
+}
+
+/// Offset and checksum bind each cold page to its position in this directory.
+struct Remote {
+    key: Key,
+    // The cache owns the reader, which in turn owns this handle.
+    cache: Weak<Cache<Key, Page>>,
+    tail: OwnedBytes,
+    tail_start: usize,
+    crc: u32,
+}
+
+fn valid_pages(data: &[u8], checksums: &[u8]) -> bool {
+    let pages = data.chunks(PAGE);
+    checksums.len() == pages.len() * 4
+        && pages
+            .zip(checksums.as_chunks::<4>().0)
+            .all(|(page, expected)| crc32fast::hash(page).to_le_bytes() == *expected)
+}
+
+impl Remote {
+    // Check the fully resident pages once as we open the segment. This includes
+    // a file's short last page, but excludes partial pages at the tail boundary.
+    fn validate_inline(&self, offset: usize, len: usize, checksums: &[u8]) -> Option<()> {
+        let first = self.tail_start.saturating_sub(offset).div_ceil(PAGE);
+        let start = offset + first * PAGE;
+        let end = offset + len;
+        if start >= end {
+            return Some(());
+        }
+        let bytes = self
+            .tail
+            .get(start - self.tail_start..end - self.tail_start)?;
+        valid_pages(bytes, checksums.get(first * 4..)?).then_some(())
+    }
+
+    // One bounded GET for adjacent pages, even for a long posting list.
+    // Cache the aligned range so concurrent requests can share the result.
+    async fn read(
+        &self,
+        range: Range<usize>,
+        checksums: &[u8],
+        compressed: Option<&[u8]>,
+    ) -> io::Result<OwnedBytes> {
+        if range.start >= self.tail_start {
+            return Ok(self
+                .tail
+                .slice(range.start - self.tail_start..range.end - self.tail_start));
+        }
+        let mut key = self.key.clone();
+        key.block = Block::Range(self.crc, range.clone());
+        let cache = self
+            .cache
+            .upgrade()
+            .ok_or_else(|| io::Error::other("index cache closed"))?;
+        let page = cache
+            .try_get_with_by_ref(&key, async {
+                // Charge expanded dictionary bytes to the same bounded
+                // cache as a range read. Frequency hits need neither.
+                let bytes = match compressed {
+                    Some(data) => directory::inflate_terms(data, range.len()).ok_or(())?,
+                    // Do not retain a slice of a larger store allocation.
+                    None => key.read(range).await?.to_vec(),
+                };
+                if !valid_pages(&bytes, checksums) {
+                    return Err(());
+                }
+                Ok(Page::Range(OwnedBytes::new(bytes)))
+            })
+            .await
+            .map_err(|_| io::Error::other("unavailable index page"))?;
+        match page {
+            Page::Range(bytes) => Ok(bytes),
+            _ => Err(io::Error::other("invalid cached index page")),
+        }
+    }
+}
+
+fn trailing_size(bytes: &[u8], n: usize) -> Option<usize> {
+    let end = bytes.len().checked_sub(n)?;
+    Some(u32::from_le_bytes(bytes.get(end.checked_sub(4)?..end)?.try_into().ok()?) as usize)
+}
+
+fn header_bounds(tail: &[u8]) -> Option<(usize, usize, u32)> {
+    if !tail.ends_with(PUFFIN_MAGIC) {
+        return None;
+    }
+    let footer = trailing_size(tail, 8)?.checked_add(16)?;
+    if footer > 1024 || tail.get(tail.len().checked_sub(footer)?..)?.get(..4)? != PUFFIN_MAGIC {
+        return None;
+    }
+    let len = trailing_size(tail, footer + 4)?;
+    if !(16..=MAX_DIRECTORY).contains(&len) {
+        return None;
+    }
+    Some((len, footer + 8, trailing_size(tail, footer)? as u32))
+}
+
+/// Moka coalesces the I/O and the synchronous open. Failed opens never enter
+/// the cache. Retain only the reader and its owned, size-bounded trailer.
+async fn open_reader(cache: &IndexCache, key: &Key, layout: Layout) -> Result<Page, ()> {
+    let initial = initial_read(layout);
+    let res = key.get(GetRange::Suffix(initial as u64)).await?;
+    let size = usize::try_from(res.meta.size).map_err(|_| ())?;
+    if size > MAX_PAYLOAD + MAX_DIRECTORY + 2048 || res.range.end != res.meta.size {
+        return Err(());
+    }
+    let tail = res.bytes().await.map_err(|_| ())?;
+    if tail.len() != size.min(initial) {
+        return Err(());
+    }
+    let (len, after, crc) = header_bounds(&tail).ok_or(())?;
+    if len + after + 4 > size {
+        return Err(());
+    }
+    let tail = OwnedBytes::new(if len + after > tail.len() {
+        let start = size - len - after;
+        let prefix = key.read(start..size - tail.len()).await?;
+        [&prefix[..], &tail[..]].concat()
+    } else {
+        tail.to_vec()
+    });
+    let mut header = tail.slice(tail.len() - after - len..tail.len() - after);
+    if header[4..12] != layout.identity.to_le_bytes() || crc32fast::hash(&header) != crc {
+        return Err(());
+    }
+    let version = take(&mut header, 12).ok_or(())?;
+    let mut fields = vec![];
+    match (&version[..4], layout.field) {
+        (v, 0) if v == MULTIPLE => {
+            let n = take_size(&mut header)
+                .filter(|n| (2..=MAX_FIELDS).contains(n))
+                .ok_or(())?;
+            let mut previous = 0;
+            for _ in 0..n {
+                let id = take_size(&mut header).ok_or(())? as i32;
+                if id <= previous {
+                    return Err(());
+                }
+                fields.push(FieldInfo::read(id, &mut header).ok_or(())?);
+                previous = id;
+            }
+        }
+        (v, id) if v == SINGLE && id > 0 => {
+            fields.push(FieldInfo::read(id, &mut header).ok_or(())?);
+        }
+        _ => return Err(()),
+    }
+    let tail_bytes = tail.len();
+    let remote = Arc::new(Remote {
+        key: key.clone(),
+        cache: Arc::downgrade(cache),
+        tail,
+        tail_start: size - tail_bytes,
+        crc,
+    });
+    let fields = directory::open(header, remote, size - len - after, layout.rows, fields)
+        .ok_or(())?
+        .into();
+    Ok(Page::Directory {
+        fields,
+        tail_bytes,
+        crc,
+    })
+}
+
+#[derive(PartialEq)]
+enum MatchKind {
+    Token,
+    Value,
+    TokenPrefix,
+    ValuePrefix,
+    Phrase,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Lookup {
+    kind: Analyzer,
+    term: Term,
+    // For whole-value equality each extra word is an optional probe.
+    // For a phrase the order and every repetition are required.
+    extra: Vec<Term>,
+    mode: MatchKind,
+    single: bool,
+}
+
+impl Lookup {
+    pub(crate) fn string(kind: Analyzer, value: &str) -> Option<Self> {
+        if value.len() > tantivy::tokenizer::MAX_TOKEN_LEN {
+            return None;
+        }
+        Some(Self {
+            kind,
+            term: Term::from_field_text(FIELD, value),
+            extra: Vec::new(),
+            mode: if kind == Analyzer::String {
+                MatchKind::Value
+            } else {
+                MatchKind::Token
+            },
+            single: true,
+        })
+    }
+
+    pub(crate) fn equality(kind: Analyzer, value: &str) -> Option<Self> {
+        if kind == Analyzer::String {
+            return Self::string(kind, value);
+        }
+        let mut words = value
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty());
+        let longest = words.clone().max_by_key(|s| s.len())?;
+        let mut lookup = Self::string(kind, longest)?;
+        lookup.mode = MatchKind::Value;
+        lookup.single = longest.len() == value.len();
+        if !lookup.single {
+            // A common prefix can be longer than a unique ID. Try the
+            // suffix and a few leading words within the scan's I/O budget.
+            let last = words.next_back()?;
+            for word in std::iter::once(last)
+                .chain(words)
+                .filter(|&s| s != longest)
+                .take(3)
+            {
+                let term = Term::from_field_text(FIELD, word);
+                if !lookup.extra.contains(&term) {
+                    lookup.extra.push(term);
+                }
+            }
+        }
+        Some(lookup)
+    }
+
+    pub(crate) fn limit_extra(&mut self, remaining: &mut usize) {
+        if self.mode == MatchKind::Value {
+            self.extra.truncate(*remaining);
+            *remaining -= self.extra.len();
+        }
+    }
+
+    pub(crate) fn required_terms(&self) -> usize {
+        if self.mode == MatchKind::Phrase {
+            1 + self.extra.len()
+        } else {
+            1
+        }
+    }
+
+    pub(crate) fn phrase(value: &str, limit: usize) -> Option<Self> {
+        let mut terms = lakeserve_function::scalar::string::has_token::words(value);
+        let mut lookup = Self::string(Analyzer::Text, terms.next()?)?;
+        for word in terms {
+            if lookup.extra.len() + 1 >= limit || word.len() > tantivy::tokenizer::MAX_TOKEN_LEN {
+                return None;
+            }
+            lookup.mode = MatchKind::Phrase;
+            lookup.extra.push(Term::from_field_text(FIELD, word));
+        }
+        Some(lookup)
+    }
+
+    pub(crate) fn prefix(value: &str, whole_value: bool) -> Option<Self> {
+        if value.is_empty() || !value.chars().all(char::is_alphanumeric) {
+            return None;
+        }
+        let mut lookup = Self::string(Analyzer::Text, value)?;
+        lookup.mode = if whole_value {
+            MatchKind::ValuePrefix
+        } else {
+            MatchKind::TokenPrefix
+        };
+        Some(lookup)
+    }
+
+    pub(crate) fn is_prefix(&self) -> bool {
+        matches!(self.mode, MatchKind::TokenPrefix | MatchKind::ValuePrefix)
+    }
+
+    pub(crate) fn is_token(&self) -> bool {
+        matches!(self.mode, MatchKind::Token | MatchKind::TokenPrefix)
+    }
+
+    pub(crate) fn integer(value: i64) -> Self {
+        Self {
+            kind: Analyzer::Integer,
+            term: Term::from_field_i64(FIELD, value),
+            extra: Vec::new(),
+            mode: MatchKind::Value,
+            single: true,
+        }
+    }
+
+    pub(crate) fn is_value(&self) -> bool {
+        self.mode == MatchKind::Value
+    }
+}
+
+enum Lists {
+    Single(Option<TermInfo>),
+    Prefix(Vec<TermInfo>),
+    Phrase(Vec<TermInfo>),
+}
+
+/// A validated dictionary hit. Tantivy counts a document once even when a
+/// token occurs repeatedly. A missing term is a verified zero.
+pub(crate) struct Matches {
+    reader: Arc<FieldReader>,
+    rows: usize,
+    lists: Lists,
+    pub(crate) needs_recheck: bool,
+    postings: Option<(IndexCache, Key)>,
+}
+
+/// The file is the unit of coverage. Hold the directory for a whole
+/// expression even if its size prevents the cache from retaining it.
+pub(crate) struct Reader<'a> {
+    cache: &'a IndexCache,
+    key: Key,
+    fields: Arc<[Arc<FieldReader>]>,
+    layout: Layout,
+    crc: u32,
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) async fn open(
+        store: &Arc<dyn ObjectStore>,
+        url: &ObjectStoreUrl,
+        object: &ObjectMeta,
+        rows: u64,
+        cache: &'a IndexCache,
+    ) -> Option<Self> {
+        let layout = Layout::new(&object.location, object.size, rows)?;
+        let key = Key::new(
+            store,
+            url,
+            &object.location,
+            layout.identity,
+            Block::Directory,
+        );
+        // A library decoder must never turn optional acceleration into a failed SQL query.
+        let open = cache.try_get_with_by_ref(&key, open_reader(cache, &key, layout));
+        let Page::Directory { fields, crc, .. } = std::panic::AssertUnwindSafe(open)
+            .catch_unwind()
+            .await
+            .ok()?
+            .ok()?
+        else {
+            return None;
+        };
+        Some(Self {
+            cache,
+            key,
+            fields,
+            layout,
+            crc,
+        })
+    }
+
+    fn column(&self, field: i32, lookup: &Lookup) -> Option<&Arc<FieldReader>> {
+        self.fields
+            .iter()
+            .find(|c| c.field.field_id == field && c.field.kind == lookup.kind)
+    }
+
+    pub(crate) fn covers(&self, field: i32, lookup: &Lookup) -> bool {
+        self.column(field, lookup).is_some()
+    }
+
+    pub(crate) async fn probe(&self, field: i32, lookup: &Lookup) -> Option<Matches> {
+        let column = self.column(field, lookup)?;
+        std::panic::AssertUnwindSafe(async {
+            let rows = self.layout.rows;
+            let text_equality = lookup.kind == Analyzer::Text && lookup.is_value();
+            let lists = if lookup.is_prefix() {
+                let mut entries = expand_prefix(
+                    &column.reader,
+                    self.layout,
+                    lookup.term.serialized_value_bytes(),
+                )
+                .await?;
+                if entries.len() <= 1 {
+                    Lists::Single(entries.pop())
+                } else {
+                    Lists::Prefix(entries)
+                }
+            } else if column.whole_tokens
+                && (text_equality && !lookup.single || lookup.mode == MatchKind::Phrase)
+            {
+                Lists::Single(None)
+            } else {
+                lookup.required_lists(column, self.layout).await?
+            };
+            // A per-word proof applies only to an equality whose entire
+            // literal is that word. Prefixes still need a file-wide proof.
+            let needs_recheck = match &lists {
+                Lists::Single(None) | Lists::Phrase(_) => false,
+                _ if lookup.mode == MatchKind::Phrase => true,
+                _ if column.whole_tokens => false,
+                _ if text_equality => {
+                    !lookup.single
+                        || !column
+                            .frequent
+                            .is_whole_value(lookup.term.serialized_value_bytes())
+                }
+                _ => lookup.mode == MatchKind::ValuePrefix,
+            };
+            // Field-local postings offsets can coincide. Include the Iceberg
+            // field ID and keep deletes and query state out of the cache.
+            let postings = if let Lists::Single(Some(term)) = &lists
+                && cache_postings(term, rows)
+            {
+                let mut key = self.key.clone();
+                key.block =
+                    Block::Postings(self.crc, field, term.postings_range.clone(), term.doc_freq);
+                Some((Arc::clone(self.cache), key))
+            } else {
+                None
+            };
+            Some(Matches {
+                reader: Arc::clone(column),
+                needs_recheck,
+                rows,
+                lists,
+                postings,
+            })
+        })
+        .catch_unwind()
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+impl Lookup {
+    /// Consult dictionaries before reading postings. An absent required
+    /// word rules out the file. Without positions a phrase can still use
+    /// its rarest word, provided SQL verifies order and adjacency.
+    async fn required_lists(&self, column: &FieldReader, layout: Layout) -> Option<Lists> {
+        let mut best: Option<TermInfo> = None;
+        let mut phrase = Vec::new();
+        for term in std::iter::once(&self.term).chain(&self.extra) {
+            let hit = match column.frequent.find(term.serialized_value_bytes()) {
+                Some(hit) => Some(hit),
+                None => column
+                    .reader
+                    .terms()
+                    .get_async(term.serialized_value_bytes())
+                    .await
+                    .ok()?,
+            };
+            let Some(hit) = hit else {
+                return Some(Lists::Single(None));
+            };
+            if hit.doc_freq == 0 || hit.doc_freq as usize > layout.rows {
+                return None;
+            }
+            if self.mode == MatchKind::Phrase {
+                phrase.push(hit.clone());
+            }
+            if best.as_ref().is_none_or(|b| hit.doc_freq < b.doc_freq) {
+                best = Some(hit);
+            }
+        }
+        if self.mode == MatchKind::Phrase
+            && phrase::within_budget(&phrase, phrase_bytes(layout.data_size))
+        {
+            Some(Lists::Phrase(phrase))
+        } else {
+            Some(Lists::Single(best))
+        }
+    }
+}
+
+/// The range must be complete and cheap to read as a single posting span.
+/// An empty range proves absence. None means SQL needs to scan this file.
+async fn expand_prefix(
+    inv: &InvertedIndexReader,
+    layout: Layout,
+    prefix: &[u8],
+) -> Option<Vec<TermInfo>> {
+    let mut expansion: Vec<TermInfo> = Vec::new();
+    let max_bytes = prefix_bytes(layout.data_size);
+    // A nonempty UTF-8 prefix never ends in 0xff. The exclusive
+    // upper bound is a byte key and need not itself be UTF-8.
+    let mut end = prefix.to_vec();
+    *end.last_mut()? += 1;
+    let mut terms = inv
+        .terms()
+        .range()
+        .ge(prefix)
+        .lt(end)
+        // The stream can stop at a block boundary. Request one
+        // extra term so a truncated prefix is never a result.
+        .limit((MAX_PREFIX_TERMS + 1) as u64)
+        .into_stream_async()
+        .await
+        .ok()?;
+    let mut docs = 0usize;
+    while let Some((key, hit)) = terms.next() {
+        if !key.starts_with(prefix)
+            || expansion.len() == MAX_PREFIX_TERMS
+            || hit.doc_freq == 0
+            || hit.doc_freq as usize > layout.rows
+            || hit.postings_range.is_empty()
+        {
+            return None;
+        }
+        docs = docs.checked_add(hit.doc_freq as usize)?;
+        if let Some(previous) = expansion.last()
+            && (previous.postings_range.end != hit.postings_range.start
+                || docs > MAX_PREFIX_POSTINGS
+                || hit
+                    .postings_range
+                    .end
+                    .checked_sub(expansion[0].postings_range.start)?
+                    > max_bytes)
+        {
+            return None;
+        }
+        expansion.push(hit.clone());
+    }
+    Some(expansion)
+}
+
+impl Matches {
+    pub(crate) fn count(&self) -> Option<usize> {
+        match &self.lists {
+            Lists::Single(hit) => Some(hit.as_ref().map_or(0, |i| i.doc_freq as usize)),
+            Lists::Phrase(_) | Lists::Prefix(_) => None,
+        }
+    }
+
+    // A phrase or prefix can hold large compressed buffers even for
+    // few rows. None requires a permit regardless of the row count.
+    pub(crate) fn decode_bound(&self) -> Option<usize> {
+        self.count().map(|n| if n == self.rows { 0 } else { n })
+    }
+
+    /// Keep sparse results in consecutive runs. Once the runs would take
+    /// more space than a bitmap, switch to one bit per row. Clustering can
+    /// keep even a very common term in a handful of runs.
+    pub(crate) async fn selection(mut self) -> Option<RowSelection> {
+        let Some((cache, key)) = self.postings.take() else {
+            return self.checked_decode().await;
+        };
+        let page = cache
+            .try_get_with(key, async {
+                let rows = self.checked_decode().await.ok_or(())?;
+                Ok::<_, ()>(Page::Postings(Arc::new(rows)))
+            })
+            .await
+            .ok()?;
+        match page {
+            Page::Postings(rows) => Some(Arc::unwrap_or_clone(rows)),
+            _ => None,
+        }
+    }
+
+    async fn checked_decode(self) -> Option<RowSelection> {
+        std::panic::AssertUnwindSafe(self.decode())
+            .catch_unwind()
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn decode(self) -> Option<RowSelection> {
+        let info = match self.lists {
+            Lists::Phrase(terms) => return phrase::selection(&self.reader, self.rows, terms).await,
+            Lists::Prefix(terms) => {
+                let range = terms.first()?.postings_range.start..terms.last()?.postings_range.end;
+                let decode = decode_prefix(&self.reader.reader, self.rows, terms);
+                return self.reader.with_postings(range, None, decode).await;
+            }
+            Lists::Single(info) => info,
+        };
+        let Some(info) = info else {
+            return Some(RowSelection::from_consecutive_ranges(
+                std::iter::empty(),
+                self.rows,
+            ));
+        };
+        if info.doc_freq as usize == self.rows {
+            return Some(RowSelection::from_consecutive_ranges(
+                std::iter::once(0..self.rows),
+                self.rows,
+            ));
+        }
+        if info.doc_freq as usize > MAX_POSTINGS {
+            return None;
+        }
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        let mut mask: Option<BooleanBufferBuilder> = None;
+        // Two runs (skip and select) per isolated position. Amortize the
+        // bitmap allocation on small files and cap sparse run growth.
+        let threshold = (self.rows / (16 * size_of::<parquet::arrow::arrow_reader::RowSelector>()))
+            .clamp(32, 4096);
+        let decode = visit_postings(&self.reader.reader, &info, self.rows, |pos| {
+            if let Some(bits) = &mut mask {
+                bits.set_bit(pos, true);
+            } else if let Some(last) = ranges.last_mut()
+                && last.end == pos
+            {
+                last.end += 1;
+            } else if ranges.len() >= threshold {
+                let mut bits = BooleanBufferBuilder::new(self.rows);
+                bits.advance(self.rows);
+                for run in std::mem::take(&mut ranges) {
+                    for i in run {
+                        bits.set_bit(i, true);
+                    }
+                }
+                bits.set_bit(pos, true);
+                mask = Some(bits);
+            } else {
+                ranges.push(pos..pos + 1);
+            }
+        });
+        self.reader
+            .with_postings(info.postings_range.clone(), None, decode)
+            .await?;
+        Some(match mask {
+            Some(mut bits) => RowSelection::from_boolean_buffer(bits.finish()),
+            None => RowSelection::from_consecutive_ranges(ranges.into_iter(), self.rows),
+        })
+    }
+}
+
+async fn decode_prefix(
+    reader: &InvertedIndexReader,
+    rows: usize,
+    terms: Vec<TermInfo>,
+) -> Option<RowSelection> {
+    // Sorted by term, not by document. Overlapping words set the same bit.
+    let mut bits = BooleanBufferBuilder::new(rows);
+    bits.advance(rows);
+    for info in terms {
+        visit_postings(reader, &info, rows, |pos| bits.set_bit(pos, true)).await?;
+    }
+    Some(RowSelection::from_boolean_buffer(bits.finish()))
+}
+
+async fn visit_postings(
+    reader: &InvertedIndexReader,
+    info: &TermInfo,
+    rows: usize,
+    mut visit: impl FnMut(usize),
+) -> Option<()> {
+    let mut postings = reader
+        .read_postings_from_terminfo(info, IndexRecordOption::Basic)
+        .ok()?;
+    let mut doc = postings.doc();
+    let mut count = 0u32;
+    let mut end = 0;
+    while doc != TERMINATED {
+        let pos = doc as usize;
+        if pos < end || pos >= rows {
+            return None;
+        }
+        visit(pos);
+        end = pos + 1;
+        count += 1;
+        if count.is_multiple_of(65_536) {
+            tokio::task::yield_now().await;
+        }
+        doc = postings.advance();
+    }
+    if count != info.doc_freq || count != postings.doc_freq() {
+        return None;
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn larger_files_can_trade_bounded_index_reads_for_a_parquet_scan() {
+        for bytes in [0, 64 << 20] {
+            assert_eq!(prefix_bytes(bytes), 256 << 10);
+            assert_eq!(phrase_bytes(bytes), 2 << 20);
+        }
+        assert_eq!(prefix_bytes(128 << 20), 512 << 10);
+        assert_eq!(phrase_bytes(128 << 20), 4 << 20);
+        assert_eq!(prefix_bytes(u64::MAX), 2 << 20);
+        assert_eq!(phrase_bytes(u64::MAX), 12 << 20);
+    }
+
+    #[test]
+    fn a_phrase_must_fit_each_stream_and_both_aggregate_limits() {
+        let term = |docs, postings, positions| TermInfo {
+            doc_freq: docs,
+            postings_range: 0..postings,
+            positions_range: 0..positions,
+        };
+        let half = term(2 << 20, 2 << 20, 4 << 20);
+        let terms = [half.clone(), half];
+        assert!(phrase::within_budget(&terms, 12 << 20));
+        assert!(!phrase::within_budget(&terms, (12 << 20) - 1));
+        for oversized in [
+            term((2 << 20) + 1, 1, 1),
+            term(1, (2 << 20) + 1, 1),
+            term(1, 1, (4 << 20) + 1),
+            term(1, 1, 0),
+        ] {
+            let pair = [terms[0].clone(), oversized];
+            assert!(!phrase::within_budget(&pair, 12 << 20));
+        }
+    }
+}

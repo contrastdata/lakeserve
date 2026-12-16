@@ -322,16 +322,23 @@ impl TableFiles {
                 {
                     return;
                 }
-                match keep
+                let mut include = |kind, location: String| match keep
                     .as_ref()
-                    .map_or(Ok(true), |keep| keep(&entry.data_file.file_path))
+                    .map_or(Ok(true), |keep| keep(&location))
                 {
-                    Ok(true) => {
-                        files.push((entry.data_file.content.into(), entry.data_file.file_path))
-                    }
+                    Ok(true) => files.push((kind, location)),
                     Ok(false) => {}
                     Err(error) => failed = Some(error),
+                };
+                let file = entry.data_file;
+                // A companion follows the physical file even after the property
+                // is removed. The retained-snapshot filter is per object path.
+                if file.content == DataContentType::Data
+                    && let Some(index) = crate::equality_index::sidecar_location(&file.file_path)
+                {
+                    include(FileKind::Statistics, index);
                 }
+                include(file.content.into(), file.file_path);
             })
             .map_err(DataFusionError::Execution)?;
             failed.map_or(Ok(files), Err)

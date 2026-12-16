@@ -1374,9 +1374,14 @@ fn reject_unsupported(tokens: &[Token<'_>]) -> Result<(), PgError> {
                 .map(|t| t.text.to_ascii_lowercase())
                 .unwrap_or_default();
             match object.as_str() {
+                "index"
+                    if first == "create"
+                        && tokens.get(1).is_some_and(|t| t.is("index"))
+                        && !tokens.get(2).is_some_and(|t| t.is("concurrently")) => {}
+                "index" if first == "drop" && tokens.iter().any(|t| t.is("on")) => {}
                 "index" => {
-                    return Err(unsupported("CREATE INDEX").with_hint(
-                        "Iceberg tables have no indexes; sort or partition the table instead",
+                    return Err(unsupported("this index operation").with_hint(
+                        "use CREATE INDEX name ON table USING text (column) or DROP INDEX name ON table",
                     ));
                 }
                 "trigger" | "event" => return Err(unsupported_plural("triggers")),
@@ -3617,13 +3622,26 @@ mod tests {
     }
 
     #[test]
+    fn table_local_text_indexes_pass_through() {
+        for query in [
+            "CREATE INDEX i ON t USING text (a)",
+            "CREATE INDEX IF NOT EXISTS i ON t USING text (a)",
+            "DROP INDEX IF EXISTS i ON t",
+        ] {
+            assert_eq!(spark(query), query);
+        }
+    }
+
+    #[test]
     fn what_lakeserve_lacks_fails_loudly() {
         for sql in [
             "INSERT INTO t VALUES (1) RETURNING id",
             "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
             "SELECT * FROM t FOR UPDATE",
             "LISTEN x",
-            "CREATE INDEX i ON t (a)",
+            "CREATE UNIQUE INDEX i ON t (a)",
+            "CREATE INDEX CONCURRENTLY i ON t (a)",
+            "DROP INDEX i",
             "CREATE TEMP TABLE x (a int)",
             "CREATE TABLE t (a int) PARTITION BY RANGE (a)",
             "DO $$ BEGIN END $$",

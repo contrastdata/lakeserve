@@ -21,3 +21,16 @@ pub use path::{
 };
 pub use registry::{DynamicObjectStoreRegistry, ObjectStoreLayer, ObjectStoreLayers};
 pub use s3::AwsCredentials;
+
+/// A per-request override in `object_store::GetOptions::extensions` for
+/// stores that cache object ranges. Other stores ignore the hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheFill {
+    /// Populate the block cache as usual.
+    Fill,
+    /// Use cached data but avoid populating the cache on a miss.
+    Skip,
+    /// Forward the original range unchanged. The caller already coalesces
+    /// concurrent requests and caches these bytes at its own granularity.
+    Bypass,
+}

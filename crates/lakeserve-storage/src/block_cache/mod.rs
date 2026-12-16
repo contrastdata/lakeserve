@@ -147,7 +147,8 @@ pub(super) const PERMITS_PER_BLOCK: usize = (BLOCK_SIZE / SLICE_SIZE) as usize;
 pub(super) const METADATA_BIT: u128 = 1 << 127;
 
 /// Reads up to this size, such as of Bloom filter headers, take a slice rather than a block;
-/// without a directory they fetch only their range.
+/// without a directory each such range is cached independently, even
+/// when a batch fetches nearby ranges in one request.
 const TINY_READ_BYTES: u64 = 4096;
 
 /// Tiny reads in flight: a planner probing the Bloom filters of thousands of files would
@@ -230,7 +231,8 @@ pub struct BlockCachePrefetchConfig {
     /// Whether the rest of a block that a read fetched only slices of is fetched in the room that
     /// reads leave within the bytes the cache keeps in flight, so that later reads of its other
     /// columns find it cached and the block is one file, as fixed-size cache pages and segments
-    /// are.
+    /// are. A scan with a file-level Parquet row selection waits until at least half the
+    /// slices of a block are held or requested before it fills in the rest.
     pub complete_blocks: bool,
 }
 

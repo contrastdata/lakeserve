@@ -1237,6 +1237,7 @@ impl Shape {
             | C::ListDatabases { .. }
             | C::ListCatalogs { .. }
             | C::ShowTableProperties { .. }
+            | C::ShowIndexes { .. }
             | C::ShowTables { .. }
             | C::ShowTableExtended { .. }
             | C::ShowFunctions { .. }

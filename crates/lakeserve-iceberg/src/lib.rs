@@ -26,6 +26,7 @@ pub(crate) mod catalog_support;
 pub mod catalog_tables;
 pub mod datasource;
 pub mod ddl;
+mod equality_index;
 mod equality_schema;
 pub mod error;
 pub mod file_counts;
