@@ -221,6 +221,8 @@ pub(crate) struct StageTask {
     pub(crate) reads: Arc<[RangeRead]>,
     /// The seconds the task is estimated to take on an idle worker, if placement weighed it.
     pub(crate) expected: Option<f64>,
+    /// The work key of a whole query whose CPU time can inform its next placement.
+    pub(crate) work: Option<u64>,
     /// The ranges of data files the task's stages read, with the workers that own them: the
     /// worker that runs the task reads those it does not own from their owners' caches.
     pub(crate) owned_ranges: Arc<[OwnedRange]>,
@@ -251,6 +253,7 @@ impl StageTask {
             shared_builds: vec![],
             reads: Arc::new([]),
             expected: None,
+            work: None,
             owned_ranges: Arc::new([]),
             steering: vec![],
         }
@@ -653,6 +656,14 @@ impl TaskStream {
         {
             let expected = self.tasks.get(self.index).and_then(|task| task.expected);
             self.query.cluster.finish_task(timer, expected);
+            if let Some(work) = self.tasks.get(self.index).and_then(|task| task.work)
+                && self.attempt == 0
+                && let Some(receiver) = &self.receiver
+                && !receiver.trailer().is_empty()
+                && let Ok(sample) = lakeserve_mesh::proto::TaskCost::decode(receiver.trailer())
+            {
+                self.query.cluster.observe_work(work, sample);
+            }
         }
         match &batch {
             Some(Ok(batch)) => {
@@ -783,6 +794,10 @@ impl TaskStream {
             policy: Some(encode_policy(self.query.policy)),
             role: encode_role(task.role) as i32,
             observe: task.observe,
+            measure_work: task.work.is_some()
+                && self.attempt == 0
+                && !self.query.policy.analyze
+                && !self.query.policy.memory_retry,
             owned_ranges: (task.owned_ranges.iter())
                 .filter(|range| range.owner != self.worker)
                 .cloned()

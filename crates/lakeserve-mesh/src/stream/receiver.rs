@@ -25,6 +25,7 @@ pub struct StreamReceiver {
     expected: bool,
     /// The frames of a message so far, while it continues; joined, in one copy, once it ends.
     pending: Option<Vec<Bytes>>,
+    trailer: Bytes,
     finished: bool,
 }
 
@@ -56,6 +57,7 @@ impl StreamReceiver {
             was_backlogged: false,
             expected: false,
             pending: None,
+            trailer: Bytes::new(),
             finished: false,
         }
     }
@@ -85,6 +87,11 @@ impl StreamReceiver {
                 growth.to_le_bytes().to_vec(),
             ))
             .await
+    }
+
+    /// The payload of a clean end frame, empty until then.
+    pub fn trailer(&self) -> &[u8] {
+        &self.trailer
     }
 
     /// The next message, `None` at the end of the stream.
@@ -134,7 +141,10 @@ impl StreamReceiver {
                         None => frame.payload,
                     }));
                 }
-                FrameKind::End if self.pending.is_none() => return None,
+                FrameKind::End if self.pending.is_none() => {
+                    self.trailer = frame.payload;
+                    return None;
+                }
                 FrameKind::End => {
                     return Some(Err(MeshError::Protocol(format!(
                         "stream {} ended inside a message",

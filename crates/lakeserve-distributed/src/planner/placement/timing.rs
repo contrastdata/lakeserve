@@ -1,3 +1,4 @@
+use lakeserve_execution::options::DistributedOptions;
 use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::WorkerRouting;
 
@@ -49,8 +50,27 @@ fn capacity(share: f64, report: Option<&WorkerRouting>) -> f64 {
     }
 }
 
+/// A core runs several scan streams. Divide its measured rate between them so
+/// that the sum of the local pieces' costs on an idle worker is CPU time / cores.
+fn scan_priors(options: &DistributedOptions, work: Option<(u64, f64)>) -> Priors {
+    let mut priors = Priors::new(options, true);
+    if let Some((bytes, cpu)) = work
+        && bytes > 0
+        && cpu > 0.0
+        && options.dynamic_scans_prior_rate
+            == DistributedOptions::default().dynamic_scans_prior_rate
+    {
+        priors.rate = bytes as f64 / (cpu * options.scan_partitions_per_core.max(1) as f64);
+    }
+    priors
+}
+
 impl<'a> Schedule<'a> {
-    pub(super) fn for_load(planner: &'a StagePlanner<'_>, shares: &[f64]) -> Option<Self> {
+    pub(super) fn for_load(
+        planner: &'a StagePlanner<'_>,
+        shares: &[f64],
+        work: Option<(u64, f64)>,
+    ) -> Option<Self> {
         let cluster = &planner.query.cluster;
         let reports = cluster.routing();
         let report_for =
@@ -63,7 +83,7 @@ impl<'a> Schedule<'a> {
         {
             return None;
         }
-        let priors = Priors::new(planner.options, true);
+        let priors = scan_priors(planner.options, work);
         let queues = planner
             .workers
             .iter()
@@ -182,10 +202,9 @@ impl<'a> Schedule<'a> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use lakeserve_execution::options::DistributedOptions;
     use lakeserve_mesh::proto::ScanTimings;
 
-    use super::*;
+    use super::{DistributedOptions, *};
     use crate::planner::placement::tests::ranges;
     use crate::planner::split::{RANGE_BYTES, range_read};
     use crate::test::worker;
@@ -276,6 +295,18 @@ mod tests {
         let mixed = queue.cost(RANGE_BYTES, &[queue.worker | peer, peer, 0], peer);
         assert!(local < remote && remote < store);
         assert_eq!(mixed, (local + remote + store) / 3.0);
+    }
+
+    #[test]
+    fn scan_streams_share_the_measured_cpu_cost_unless_the_rate_is_explicit() {
+        let mut options = DistributedOptions::default();
+        let sample = Some((256 << 20, 2.0));
+        let per_core = options.scan_partitions_per_core as f64;
+        let costs = scan_priors(&options, sample);
+        assert_eq!(costs.rate * per_core, (128 << 20) as f64);
+        assert_eq!(scan_priors(&options, None), Priors::new(&options, true));
+        options.dynamic_scans_prior_rate = 42 << 20;
+        assert_eq!(scan_priors(&options, sample), Priors::new(&options, true));
     }
 
     #[test]

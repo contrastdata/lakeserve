@@ -577,6 +577,7 @@ impl PhysicalOptimizerRule for CostedJoinDistribution {
         if !options.costed_join_distribution
             || config.optimizer.hash_join_single_partition_threshold == 0
             || config.optimizer.hash_join_single_partition_threshold_rows == 0
+            || !plan.exists(|node| Ok(node.is::<HashJoinExec>()))?
         {
             return Ok(plan);
         }

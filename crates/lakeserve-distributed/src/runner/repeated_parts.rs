@@ -154,6 +154,17 @@ impl DistributedJobRunner {
         {
             return Ok(unchanged(plan));
         }
+        // A positive saving needs at least two scans. Stop at the second
+        // source, before pricing placement or estimating any file sizes.
+        let mut sources = 0;
+        if options.distributed.build_once_min_bytes > 0
+            && !plan.exists(|node| {
+                sources += usize::from(node.is::<DataSourceExec>());
+                Ok(sources >= 2)
+            })?
+        {
+            return Ok(unchanged(plan));
+        }
         // A plan that one process runs whole shares its parts itself.
         let class = classify(cluster, &plan, &options.distributed)?.class;
         if class == PlacementClass::Local {
