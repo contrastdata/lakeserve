@@ -235,6 +235,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the original plan’s key. When the selected rows come from one file,
   readers can fetch different row groups in parallel.
 
+- Decimal division uses 128-bit arithmetic when the scaled values fit. Dividing by a
+  constant can take a single multiplication when the result is exact at the requested
+  scale. Spark rounding and overflow behaviour are unchanged.
+
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
   used to miss the cache on every run. Different time zones still get separate results.
