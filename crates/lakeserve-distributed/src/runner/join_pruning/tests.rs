@@ -22,7 +22,12 @@ use crate::runner::{Background, BackgroundOptions};
 
 /// The pruning joins of `plan`, estimated by each operator's own statistics.
 fn select(plan: &Arc<dyn ExecutionPlan>, selection: Selection) -> Result<Vec<Candidate>> {
-    super::select(plan, selection, &Estimates::unregistered())
+    super::select(
+        plan,
+        selection,
+        &Estimates::unregistered(),
+        &node_uses(plan)?,
+    )
 }
 
 /// The selection of every join, chains as given.
@@ -432,6 +437,7 @@ fn test_of(set: KeySet) -> Vec<KeyTest> {
         column: 0,
         name: "k".to_string(),
         set: Arc::new(set),
+        bucket_rows: 0,
     }]
 }
 
@@ -449,6 +455,7 @@ fn units_without_a_key_in_their_bounds_are_dropped_and_groups_kept() {
         &test_of(int_set(&[Some(150), Some(250)])),
         false,
         None,
+        false,
     );
     let pruned = pruned.unwrap();
     // `a` holds no key; `d` has no bounds and is kept. Survivors spread over both groups.
@@ -470,10 +477,11 @@ fn units_without_a_key_in_their_bounds_are_dropped_and_groups_kept() {
         &test_of(int_set(&[Some(50), Some(150), Some(250)])),
         false,
         None,
+        false,
     );
     assert!(unchanged.is_none());
     // An empty build drops every unit, and the groups stay.
-    let (none, counts) = prune_scan(&config, &[], true, None);
+    let (none, counts) = prune_scan(&config, &[], true, None, false);
     assert_eq!(none.unwrap().file_groups.len(), 2);
     assert_eq!(counts.kept_units, 0);
 }
@@ -487,7 +495,7 @@ fn units_whose_bucket_holds_no_key_are_dropped() {
         .chain([bucketed("null", None)])
         .collect();
     let config = scan_config(vec![files]);
-    let (pruned, counts) = prune_scan(&config, &test_of(int_set(&keys)), false, None);
+    let (pruned, counts) = prune_scan(&config, &test_of(int_set(&keys)), false, None, false);
     let kept: Vec<String> = names(&pruned.unwrap()).concat();
     let expected: Vec<String> = (0..16)
         .filter(|b| held.contains(b))
@@ -495,6 +503,24 @@ fn units_whose_bucket_holds_no_key_are_dropped() {
         .collect();
     assert_eq!(kept, expected);
     assert_eq!(counts.by_buckets, 17 - expected.len());
+    let mut tests = test_of(int_set(&keys));
+    tests[0].bucket_rows = keys.len();
+    let (pruned, _) = prune_scan(&config, &tests, false, None, true);
+    assert_eq!(names(&pruned.unwrap()).concat(), expected);
+    // The location of a rare key in a large build must not affect the result.
+    let mut many = vec![Some(3); 1000];
+    tests[0].bucket_rows = many.len();
+    tests[0].set = Arc::new(int_set(&many));
+    let (pruned, _) = prune_scan(&config, &tests, false, None, true);
+    assert_eq!(
+        names(&pruned.unwrap()).concat(),
+        [format!("f{}", bucket_long(3, 16))]
+    );
+    many.push(Some(40));
+    tests[0].bucket_rows = many.len();
+    tests[0].set = Arc::new(int_set(&many));
+    let (pruned, _) = prune_scan(&config, &tests, false, None, true);
+    assert_eq!(names(&pruned.unwrap()).concat(), expected);
 }
 
 #[test]
@@ -513,6 +539,7 @@ fn groups_that_are_buckets_or_ordered_keep_their_units() {
         &test_of(int_set(&[Some(150), Some(250)])),
         false,
         None,
+        false,
     );
     assert_eq!(
         names(&pruned.unwrap()),
@@ -722,6 +749,32 @@ async fn a_pruned_plan_answers_as_the_plan_does() {
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&plan, &estimate_skipped));
+}
+
+#[tokio::test]
+async fn a_rejected_rewrite_reports_no_scan_savings() {
+    use datafusion::physical_plan::limit::GlobalLimitExec;
+
+    let ctx = context(&[("lakeserve.distributed.join_pruning", "true")]);
+    let join = plan_of(&ctx, vec![Some(150), Some(350)], JoinType::Inner).await;
+    // Two probe files would be dropped. Omit the gather above the two remaining
+    // partitions so the limit's single-partition requirement fails the sanity check.
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(join, 0, Some(1)));
+    let result = runner()
+        .prune_joins_reporting(&ctx, Arc::clone(&plan))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&result.plan, &plan));
+    let report = result.report.unwrap();
+    assert!(report.rejected);
+    assert!(report.scans.is_empty());
+    assert!(
+        report
+            .lines()
+            .last()
+            .unwrap()
+            .contains("original plan kept")
+    );
 }
 
 /// A versioned build may prune different probe files on each hit. Replacing the
@@ -1976,10 +2029,11 @@ async fn row_groups_of_keys_stored_narrower_are_dropped_by_their_bounds() {
         column: 0,
         name: "o_orderkey".to_string(),
         set: Arc::new(set),
+        bucket_rows: 0,
     }];
     let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
     let mut levels = RowGroupBounds::new(cache.as_ref());
-    let (pruned, counts) = prune_scan(&config, &tests, false, Some(&mut levels));
+    let (pruned, counts) = prune_scan(&config, &tests, false, Some(&mut levels), false);
     let mut ranges: Vec<i64> = pruned
         .unwrap()
         .file_groups
@@ -2007,6 +2061,7 @@ async fn row_groups_whose_footer_bounds_hold_no_key_are_dropped() {
         &test_of(int_set(&[Some(150), Some(160), Some(399)])),
         false,
         Some(&mut levels),
+        false,
     );
     let ranges: Vec<i64> = pruned
         .unwrap()
@@ -2036,8 +2091,474 @@ async fn row_groups_whose_footer_bounds_hold_no_key_are_dropped() {
         &test_of(int_set(&[Some(150)])),
         false,
         Some(&mut levels),
+        false,
     );
     assert!(pruned.is_none());
-    let (pruned, _) = prune_scan(&config, &test_of(int_set(&[Some(150)])), false, None);
+    let (pruned, _) = prune_scan(&config, &test_of(int_set(&[Some(150)])), false, None, false);
     assert!(pruned.is_none());
+}
+
+#[test]
+fn automatic_pruning_prices_scan_work_and_keeps_unknown_files() {
+    let file = |name, cost, bounds| {
+        let mut file = unit(name, 100, bounds);
+        file.extensions.insert(ScanCost(cost));
+        file
+    };
+    let config = scan_config(vec![vec![
+        file("large", 700, Some((1, 10))),
+        file("small", 200, Some((11, 20))),
+        file("unknown", 100, None),
+    ]]);
+    let keys = test_of(int_set(&[Some(15)]));
+    let (pruned, counts) = prune_scan(&config, &keys, false, None, true);
+    assert_eq!(names(&pruned.unwrap()), [vec!["small", "unknown"]]);
+    assert_eq!(counts.by_bounds, 1);
+    assert!(counts.cost_limit.is_none());
+
+    // Same file count eliminated, but only a fifth of the work. No false savings
+    // in EXPLAIN or the pruning counters. Explicit pruning still drops the file.
+    let keys = test_of(int_set(&[Some(5)]));
+    let (unchanged, counts) = prune_scan(&config, &keys, false, None, true);
+    assert!(unchanged.is_none());
+    assert_eq!(
+        (counts.kept_units, counts.kept_bytes, counts.by_bounds),
+        (3, 300, 0)
+    );
+    assert_eq!(
+        counts.cost_limit,
+        Some(CostLimit {
+            kept: 700,
+            total: 1000,
+            ruled_out: 0
+        })
+    );
+    let (explicit, counts) = prune_scan(&config, &keys, false, None, false);
+    assert!(explicit.is_some());
+    assert!(counts.cost_limit.is_none());
+    let (_, empty) = prune_scan(&config, &[], true, None, true);
+    assert_eq!(empty.kept_units, 0);
+    assert!(empty.cost_limit.is_none());
+}
+
+#[test]
+fn cost_cutoff_reports_partial_evidence_without_claiming_savings() {
+    let config = scan_config(vec![vec![
+        unit("outside", 100, Some((2, 3))),
+        bucketed("nulls", None),
+        unit("a", 100, Some((1, 1))),
+        unit("b", 100, Some((1, 1))),
+        unit("c", 100, None),
+        unit("d", 100, None),
+        bucketed("unvisited", None),
+    ]]);
+    let keys = test_of(int_set(&[Some(1)]));
+    let (pruned, counts) = prune_scan(&config, &keys, false, None, true);
+    assert!(pruned.is_none());
+    let report = Report {
+        scans: vec![("fact".into(), counts)],
+        ..Report::default()
+    };
+    assert_eq!(
+        report.lines()[1],
+        "scan fact: units 7->7 (bounds -0, buckets -0, row groups -0), bytes 700->700, \
+         0 us, cost cutoff (kept at least 400/700 estimated cost, units ruled out so far 2)"
+    );
+
+    // Stop even before batching when the prefix with unknown bounds is too costly.
+    for size in [0, 100] {
+        let config = scan_config(vec![vec![
+            unit("a", size, None),
+            unit("b", size, None),
+            unit("c", size, Some((2, 3))),
+        ]]);
+        let (pruned, counts) = prune_scan(&config, &keys, false, None, true);
+        assert!(pruned.is_none());
+        assert_eq!(
+            counts.cost_limit,
+            Some(CostLimit {
+                kept: 2 * size,
+                total: 3 * size,
+                ruled_out: 0
+            })
+        );
+    }
+}
+
+#[test]
+fn evaluated_keys_can_exclude_even_identical_file_ranges() {
+    let config = scan_config(vec![vec![
+        unit("a", 10 << 20, Some((0, 1000))),
+        unit("b", 10 << 20, Some((0, 1000))),
+    ]]);
+    let columns = [(0, 0, "k".to_string())];
+    assert!(!worth_pruning(
+        &config,
+        &columns,
+        ScanSelection::BeforeBuild {
+            skip_unprunable: true
+        }
+    ));
+    assert!(worth_pruning(&config, &columns, ScanSelection::AfterBuild));
+    let keys = test_of(int_set(&[Some(1001)]));
+    let (pruned, counts) = prune_scan(&config, &keys, false, None, true);
+    assert!(pruned.is_some());
+    assert_eq!(counts.by_bounds, 2);
+}
+
+#[test]
+fn only_one_exact_bucket_layout_can_lower_the_cost_cutoff() {
+    let keys = test_of(int_set(&[Some(0)]));
+    let hit = bucket_long(0, 16) as u32;
+    let miss = (hit + 1) % 16;
+    let retained = || bucketed("kept", Some(hit));
+    let dropped = || bucketed("out", Some(miss));
+
+    // The last unit alone can change the cutoff, even when it is excluded.
+    let mut other = dropped();
+    other.extensions.insert(FileBuckets(vec![FileBucket {
+        column: "k".into(),
+        function: "iceberg.bucket(long)".into(),
+        count: 24,
+        bucket: Some((bucket_long(0, 24) as u32 + 1) % 24),
+    }]));
+    for (extra, uniform) in [
+        (dropped(), true),
+        (retained(), true),
+        (other, false),
+        (bucketed("nulls", None), false),
+        (bucketed("invalid", Some(16)), false),
+        (unit("unknown", 100, None), false),
+        (unit("outside", 100, Some((1, 2))), false),
+    ] {
+        let mut files = vec![
+            retained(),
+            retained(),
+            retained(),
+            retained(),
+            retained(),
+            dropped(),
+            dropped(),
+            extra,
+        ];
+        for _ in 0..files.len() {
+            files.rotate_left(1);
+            let scan = scan_config(vec![files.clone()]);
+            let (pruned, counts) = prune_scan(&scan, &keys, false, None, true);
+            assert_eq!(pruned.is_some(), uniform);
+            assert_eq!(counts.cost_limit.is_some(), !uniform);
+            assert!(prune_scan(&scan, &keys, false, None, false).0.is_some());
+        }
+    }
+    // The cutoff rounds up the savings required, using cost rather than file
+    // count. A dominant surviving unit still rules out an automatic rewrite.
+    for (costs, expected) in [
+        ([2, 2, 2, 2], true),
+        ([2, 2, 3, 2], false),
+        ([5, 1, 1, 3], true),
+        ([6, 1, 0, 3], false),
+        ([0, 0, 0, 0], false),
+    ] {
+        let mut files = vec![retained(), retained(), retained(), dropped()];
+        for (file, cost) in files.iter_mut().zip(costs) {
+            file.extensions.insert(ScanCost(cost));
+        }
+        let scan = scan_config(vec![files]);
+        let (pruned, _) = prune_scan(&scan, &keys, false, None, true);
+        assert_eq!(pruned.is_some(), expected, "{costs:?}");
+    }
+}
+
+/// Compare the early exit and redistribution with an exhaustive check of the keys
+/// against each unit. Costs vary independently of bytes and of the order of files.
+#[test]
+fn automatic_pruning_agrees_with_exhaustive_file_checks() {
+    let mut numbers = Numbers(29);
+    for case in 0..1024 {
+        let keys: Vec<_> = (0..numbers.next(40))
+            .map(|_| (numbers.next(5) != 0).then(|| numbers.next(128) - 64))
+            .collect();
+        let mut tests = test_of(int_set(&keys));
+        tests[0].bucket_rows = keys.len();
+        let mut groups = vec![vec![]; 1 + numbers.next(6) as usize];
+        let mut expected = vec![];
+        let mut total = 0;
+        let mut needed = 0;
+        let mut largest_kept = 0;
+        let mut bytes = 0;
+        let mut kept = 0;
+        let distinct: HashSet<_> = keys.iter().flatten().collect();
+        let skip_buckets = distinct.len() > 16;
+        let mut uniform = !skip_buckets;
+        let n = 2 + numbers.next(190) as usize;
+        for i in 0..n {
+            let name = format!("f{i}");
+            let lo = numbers.next(180) - 90;
+            let hi = lo + numbers.next(32);
+            let size = 1 + numbers.next(5000) as u64;
+            let mut file = unit(&name, size, None);
+            let kind = if case < 512 { numbers.next(4) } else { 1 };
+            uniform &= kind == 1;
+            let may_match = match kind {
+                0 => true, // No metadata.
+                1 => {
+                    let bucket = numbers.next(16) as u32;
+                    file = bucketed(&name, Some(bucket));
+                    skip_buckets
+                        || keys
+                            .iter()
+                            .flatten()
+                            .any(|&k| bucket_long(k, 16) == bucket as i32)
+                }
+                _ => {
+                    file = unit(&name, size, Some((lo, hi)));
+                    keys.iter().flatten().any(|k| (lo..=hi).contains(k))
+                }
+            };
+            let size = file.object_meta.size;
+            let cost = if case % 7 == 0 {
+                size
+            } else {
+                let cost = if case % 13 == 0 {
+                    0
+                } else {
+                    numbers.next(100) as u64
+                };
+                file.extensions.insert(ScanCost(cost));
+                cost
+            };
+            total += cost;
+            bytes += size;
+            if !keys.is_empty() && may_match {
+                expected.push(name);
+                needed += cost;
+                largest_kept = largest_kept.max(cost);
+                kept += size;
+            }
+            let group = numbers.next(groups.len() as i64) as usize;
+            groups[group].push(file);
+        }
+        let config = scan_config(groups);
+        let (pruned, counts) = prune_scan(&config, &tests, keys.is_empty(), None, true);
+        assert_eq!((counts.units, counts.bytes), (n, bytes));
+        let enough = needed * 2 <= total
+            || (uniform && largest_kept * 2 <= total && needed * 4 <= total * 3);
+        if expected.is_empty() || (total > 0 && enough) {
+            assert!(counts.cost_limit.is_none());
+            let mut actual = names(&pruned.unwrap()).concat();
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "case {case}");
+            assert_eq!(
+                (counts.kept_units, counts.kept_bytes),
+                (expected.len(), kept)
+            );
+        } else {
+            assert!(pruned.is_none(), "case {case}");
+            assert_eq!((counts.kept_units, counts.kept_bytes), (n, bytes));
+            let limit = counts.cost_limit.unwrap();
+            assert_eq!(limit.total, total);
+            assert!(limit.kept <= needed && (total == 0 || limit.kept > total / 2));
+            assert!(limit.ruled_out <= n - expected.len());
+        }
+        assert_eq!(counts.by_bounds + counts.by_buckets, n - counts.kept_units);
+    }
+}
+
+#[test]
+fn exact_buckets_preserve_collisions_and_reject_incomplete_sets() {
+    // Three distinct keys in two buckets. Place the two new keys after
+    // thousands of duplicates, well past the old prefix.
+    let collision = (1..)
+        .find(|&k| bucket_long(k, 32) == bucket_long(0, 32))
+        .unwrap();
+    let other = (1..)
+        .find(|&k| bucket_long(k, 32) != bucket_long(0, 32))
+        .unwrap();
+    let mut values = vec![Some(0); 4096];
+    values.extend([None, Some(collision), Some(other)]);
+    let set = int_set(&values);
+    let full = set.buckets("iceberg.bucket(long)", 32).unwrap();
+    assert_eq!(full.iter().filter(|&&bit| bit).count(), 2);
+    assert_eq!(
+        set.buckets_from_summary("iceberg.bucket(long)", 32),
+        Some(full)
+    );
+    assert!(
+        set.buckets_from_summary("iceberg.bucket(long)", 2)
+            .is_none()
+    );
+    assert!(
+        set.buckets_from_summary("iceberg.bucket(long)", 0)
+            .is_none()
+    );
+    assert!(
+        set.buckets_from_summary("iceberg.bucket(long)", 65537)
+            .is_none()
+    );
+    assert!(
+        set.buckets_from_summary("iceberg.bucket(int)", 32)
+            .is_none()
+    );
+    assert!(set.buckets_from_summary("spark.hash", 32).is_none());
+
+    let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 3]));
+    let summary = KeySummary::try_new(&[values], 1).unwrap().unwrap();
+    assert!(!summary.is_exact());
+    let compressed = KeySet::of_summary(&DataType::Int64, summary);
+    assert!(
+        compressed
+            .buckets_from_summary("iceberg.bucket(long)", 32)
+            .is_none()
+    );
+}
+
+#[test]
+fn summary_buckets_match_iceberg_across_physical_types() {
+    use datafusion::arrow::array::{
+        Date32Array, Decimal128Array, Int32Array, TimestampMicrosecondArray,
+    };
+
+    let decimals: ArrayRef = Arc::new(
+        Decimal128Array::from(vec![Some(-128), None, Some(0), Some(-129), Some(128)])
+            .with_precision_and_scale(12, 2)
+            .unwrap(),
+    );
+    let values = [Some(-1), Some(1), None, Some(i32::MIN), Some(i32::MAX)];
+    let micros = TimestampMicrosecondArray::from(vec![
+        None,
+        Some(i64::MIN),
+        Some(i64::MAX),
+        Some(-1),
+        Some(0),
+    ]);
+    for (name, array) in [
+        (
+            "long",
+            Arc::new(Int64Array::from(vec![i64::MIN, i64::MAX, 0])) as ArrayRef,
+        ),
+        ("int", Arc::new(Int32Array::from(values.to_vec()))),
+        ("date", Arc::new(Date32Array::from(values.to_vec()))),
+        ("timestamp", Arc::new(micros.clone())),
+        ("timestamptz", Arc::new(micros.with_timezone("UTC"))),
+        ("decimal(14,2)", Arc::clone(&decimals)),
+    ] {
+        let set = KeySet::try_new(array.data_type(), &[Arc::clone(&array)])
+            .unwrap()
+            .unwrap();
+        let function = format!("iceberg.bucket({name})");
+        for count in [5, 31, 256, 65536] {
+            let expected = set.buckets(&function, count).unwrap();
+            assert_eq!(
+                set.buckets_from_summary(&function, count),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+    let set = KeySet::try_new(decimals.data_type(), &[Arc::clone(&decimals)])
+        .unwrap()
+        .unwrap();
+    for name in ["decimal(12,3)", "decimal(1,2)", "decimal", "decimal(12,x)"] {
+        let function = format!("iceberg.bucket({name})");
+        assert!(set.buckets(&function, 16).is_none());
+        assert!(set.buckets_from_summary(&function, 16).is_none());
+    }
+}
+
+#[test]
+fn bounded_summary_hashing_agrees_with_all_rows() {
+    let mut random = Numbers(163);
+    for count in [1, 2, 3, 16, 32, 63] {
+        for cardinality in [1, 2, 5, 32, 129] {
+            for _ in 0..30 {
+                let keys: Vec<_> = (0..130)
+                    .map(|_| (random.next(4) != 0).then(|| random.next(cardinality) - 10))
+                    .collect();
+                let arrays: Vec<ArrayRef> = keys
+                    .chunks(7)
+                    .map(|chunk| Arc::new(Int64Array::from(chunk.to_vec())) as ArrayRef)
+                    .collect();
+                let set = KeySet::try_new(&DataType::Int64, &arrays).unwrap().unwrap();
+                let distinct: HashSet<_> = keys.iter().flatten().collect();
+                let expected = (distinct.len() <= count as usize)
+                    .then(|| set.buckets("iceberg.bucket(long)", count).unwrap());
+                assert_eq!(
+                    set.buckets_from_summary("iceberg.bucket(long)", count),
+                    expected
+                );
+            }
+        }
+    }
+    // Distinct byte strings can have identical ordinals in the summary.
+    let array: ArrayRef = Arc::new(StringArray::from(vec!["a", "a", "a", "a\0"]));
+    let set = KeySet::try_new(&DataType::Utf8, &[array]).unwrap().unwrap();
+    assert!(
+        set.buckets_from_summary("iceberg.bucket(string)", 2)
+            .is_none()
+    );
+}
+
+#[test]
+fn batch_bounds_match_individual_checks() {
+    fn bounded(lo: ScalarValue, hi: ScalarValue) -> PartitionedFile {
+        let mut file = unit("f", 1, None);
+        let mut stats =
+            Statistics::new_unknown(&Schema::new(vec![Field::new("k", lo.data_type(), true)]));
+        stats.column_statistics[0].min_value = Precision::Exact(lo);
+        stats.column_statistics[0].max_value = Precision::Exact(hi);
+        file.extensions.insert(FileBounds(Arc::new(stats)));
+        file
+    }
+    let check = |tests: &[KeyTest], files: Vec<PartitionedFile>| {
+        let units: Vec<_> = files.iter().collect();
+        let mask = excluded_by_bounds(&units, tests);
+        for (i, file) in files.iter().enumerate() {
+            let excluded = tests.iter().any(|test| {
+                unit_bounds(file, test.column).is_some_and(|(lo, hi)| !test.set.may_contain(lo, hi))
+            });
+            assert_eq!(mask & (1 << i) != 0, excluded, "unit {i}");
+        }
+    };
+    let mut tests = test_of(int_set(&[Some(5), Some(59)]));
+    tests.extend(test_of(int_set(&[Some(59)])));
+    check(
+        &tests,
+        (0..64).map(|i| unit("f", 1, Some((i, i)))).collect(),
+    );
+    check(
+        &tests,
+        vec![
+            unit("f", 1, None),
+            bounded(ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2))),
+            bounded(ScalarValue::Date32(Some(1)), ScalarValue::Date32(Some(2))),
+            unit("f", 1, Some((77, 11))),
+        ],
+    );
+    let strings: ArrayRef = Arc::new(StringArray::from(vec!["abc", "def"]));
+    let set = KeySet::try_new(&DataType::Utf8, &[strings])
+        .unwrap()
+        .unwrap();
+    let text = |v: &str| ScalarValue::Utf8(Some(v.into()));
+    check(
+        &test_of(set),
+        vec![
+            bounded(text("aaa"), text("aaa")),
+            bounded(text("a"), text("b")),
+            bounded(ScalarValue::Utf8(None), text("a")),
+            bounded(text("z"), text("z")),
+        ],
+    );
+    let dec = |i, scale| ScalarValue::Decimal128(Some(i), 8, scale);
+    let key = dec(123, 2);
+    let set = KeySet::try_new(&key.data_type(), &[key.to_array().unwrap()])
+        .unwrap()
+        .unwrap();
+    check(
+        &test_of(set),
+        vec![
+            bounded(dec(200, 2), dec(300, 2)),
+            bounded(dec(200, 1), dec(300, 1)),
+        ],
+    );
 }

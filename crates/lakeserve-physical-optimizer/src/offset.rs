@@ -10,11 +10,15 @@ use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 
+use crate::parallelism::LocalParallelism;
+
 /// DataFusion's sort enforcement treats an offset without fetch as an order-preserving
 /// unary node. Changing its input ordering changes the rows it discards. Hide that
 /// propagation path during enforcement, while keeping the original ordering required.
 #[derive(Debug, Default)]
-pub struct OffsetSafeRequirements;
+pub struct OffsetSafeRequirements {
+    pub local_parallelism: Option<LocalParallelism>,
+}
 
 impl PhysicalOptimizerRule for OffsetSafeRequirements {
     fn optimize(
@@ -22,6 +26,9 @@ impl PhysicalOptimizerRule for OffsetSafeRequirements {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let sized =
+            crate::parallelism::requirements_config(&plan, config, self.local_parallelism.as_ref());
+        let config = sized.as_ref().unwrap_or(config);
         let plan = plan
             .transform_up(|plan| {
                 if plan

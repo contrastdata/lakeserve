@@ -304,8 +304,7 @@ fn key(
             cast(key, DataType::new_list(element, true))
         }
         DataType::Struct(_) | DataType::Map(..) => return Err(key_type_error(name, &data_type)),
-        _ => ScalarUDF::from(SparkToUtf8::new().with_timezone(Some(Arc::clone(timezone))))
-            .call(vec![key]),
+        _ => SparkToUtf8::udf(Some(Arc::clone(timezone))).call(vec![key]),
     })
 }
 

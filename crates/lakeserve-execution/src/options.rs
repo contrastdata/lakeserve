@@ -204,9 +204,9 @@ config_namespace! {
         /// How far over its share of a stage's split bytes a worker may be given the ranges that
         /// it caches before ranges go to the next worker of their ranking, at least 1. Higher
         /// keeps more ranges with the worker that caches them; lower balances the workers more
-        /// evenly. 0 derives it from where a range read away from its owner comes from: 1 when
-        /// the workers read one another's caches (`peer_cache_reads`), as such a range then
-        /// reads from its owner's cache, and 1.25 when it would come from object storage.
+        /// evenly. At 0, when a worker sheds load and other processes take at least a quarter
+        /// of its CPU, large unbucketed S3 scans with peer reads use estimated finish times.
+        /// Other split stages use a bound of 1 with peer reads and 1.25 without them.
         pub fanout_load_bound: f64, default = 0.0
         /// Whether a query that runs whole on one worker gives a worker that sheds split stages
         /// (`fanout_load_aware`) for work outside Lakeserve's counts, as another program's,
@@ -300,6 +300,9 @@ config_namespace! {
         /// drops the files and row groups of the scans each join's filter reaches whose key bounds
         /// or buckets hold none of the build's keys before its other scans are placed.
         pub join_pruning: bool, default = false
+        /// When join_pruning is off, use the keys of builds already kept by build_once or
+        /// adaptive_join_distribution to skip substantial probe work before worker placement.
+        pub prune_evaluated_builds: bool, default = true
         /// On a coordinator with workers, whether a partitioned hash join whose probe side is
         /// exchanged for at least `adaptive_join_min_probe_bytes` evaluates its build side first,
         /// as join pruning does, and collects it in place of exchanging both sides when its rows

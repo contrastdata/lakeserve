@@ -17,8 +17,9 @@ use super::split::{
 };
 use super::write::writer_partitions;
 use crate::parts::free_scans;
-use crate::steer::broker::{PieceRange, PlannedTask, Priors, hold_back};
+use crate::steer::broker::{PieceRange, PlannedTask, hold_back};
 use crate::steer::files::PieceKey;
+use crate::steer::model::Priors;
 use crate::steer::{ScanBroker, TaskSteering};
 
 /// How many more pieces than streams a scan's tasks must hold, together, for any to move: with
@@ -156,12 +157,6 @@ impl StagePlanner<'_> {
                 steering.marks[index].insert(scan.node, tag);
                 tasks.push((index, task));
             }
-            let store_costs = (
-                self.options.dynamic_scans_cold_us as f64,
-                self.options.dynamic_scans_cold_percent as f64 / 100.0,
-            );
-            let (cold_us, cold_slowdown) =
-                crate::steer::model::cold_costs(store_costs.0, store_costs.1, owners);
             let locality = self.query.cluster.locality();
             let holders =
                 locality.holders(reads.iter().map(|(_, read, _)| {
@@ -192,12 +187,7 @@ impl StagePlanner<'_> {
                     )
                 })
                 .collect();
-            let priors = Priors {
-                store_costs,
-                rate: self.options.dynamic_scans_prior_rate as f64,
-                cold_us,
-                cold_slowdown,
-            };
+            let priors = Priors::new(self.options, owners);
             let broker = ScanBroker::new(
                 &self.query.cluster,
                 Arc::clone(&self.query.id),

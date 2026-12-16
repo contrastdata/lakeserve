@@ -1,6 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use datafusion::arrow::datatypes::SchemaRef;
@@ -17,6 +17,8 @@ use datafusion::physical_expr::utils::Guarantee;
 use datafusion_pruning::PruningPredicate;
 use futures::FutureExt;
 use futures::future::BoxFuture;
+
+use super::MAX_PLANNED_FILES;
 
 /// A predicate a scan applies, over its files' schema, that planning checks against the files'
 /// Bloom filters: a file they rule out is not scanned at all.
@@ -38,18 +40,22 @@ impl BloomPruning {
     ) -> Option<Vec<(Range<u64>, Bytes)>> {
         let filters = self.probe_filters(metadata, probing);
         if filters.is_empty() {
+            probing.finish(false, 0);
             return Some(vec![]);
         }
         let mut reader = RecordingReader {
             store: Arc::clone(store),
             location: file.object_meta.location.clone(),
+            local: probing.local_files,
             filters,
             metadata: Arc::clone(metadata),
+            requested: 0,
             read: vec![],
         };
         let ruled_out =
             bloom_filters_rule_out_file(&mut reader, metadata, &self.predicate, &self.file_schema)
                 .await;
+        probing.finish(ruled_out, reader.requested);
         (!ruled_out).then_some(reader.read)
     }
 
@@ -145,13 +151,36 @@ fn probe(range: Range<u64>, within: Range<u64>) -> GetOptions {
 struct RecordingReader {
     store: Arc<dyn ObjectStore>,
     location: Path,
+    local: bool,
     metadata: Arc<ParquetMetaData>,
     /// The file's Bloom filters, in the order of the file.
     filters: Vec<Range<u64>>,
+    /// Include failed reads in the cost even when there is nothing to pass to a scan.
+    requested: usize,
     read: Vec<(Range<u64>, Bytes)>,
 }
 
 impl RecordingReader {
+    /// LocalFiles reads a small batch in place. A cold page should wait for disk on a
+    /// blocking thread so other files can be probed meanwhile. If the store itself
+    /// yields (including a retry on the blocking pool), resume it on the async runtime.
+    async fn read_local(&self, ranges: &[Range<u64>]) -> ParquetResult<Vec<Bytes>> {
+        let store = Arc::clone(&self.store);
+        let location = self.location.clone();
+        let ranges = ranges.to_vec();
+        let mut read = async move { store.get_ranges(&location, &ranges).await }.boxed();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            read = runtime
+                .spawn_blocking(move || match read.as_mut().now_or_never() {
+                    Some(result) => futures::future::ready(result).boxed(),
+                    None => read,
+                })
+                .await
+                .map_err(|e| ParquetError::External(Box::new(e)))?;
+        }
+        read.await.map_err(|e| ParquetError::External(Box::new(e)))
+    }
+
     /// `range` of the file, read as a probe of the Bloom filter it is a piece of, if any.
     async fn read(&self, range: Range<u64>) -> ParquetResult<Bytes> {
         let at = self
@@ -174,6 +203,7 @@ impl RecordingReader {
 impl AsyncFileReader for RecordingReader {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
         async move {
+            self.requested += 1;
             let bytes = self.read(range.clone()).await?;
             // A copy: the range may be a slice of a cached block, which would stay with it.
             self.read.push((range, Bytes::copy_from_slice(&bytes)));
@@ -187,8 +217,16 @@ impl AsyncFileReader for RecordingReader {
         ranges: Vec<Range<u64>>,
     ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
         async move {
-            let reads = ranges.iter().map(|range| self.read(range.clone()));
-            let read = futures::future::try_join_all(reads).await?;
+            self.requested += ranges.len();
+            // LocalFiles opens the file once for the header and all the blocks, even for
+            // an IN list over many row groups. Remote reads need each range's ProbeRead
+            // so the cache can fetch the containing filter on a miss.
+            let read = if self.local {
+                self.read_local(&ranges).await?
+            } else {
+                let reads = ranges.iter().map(|range| self.read(range.clone()));
+                futures::future::try_join_all(reads).await?
+            };
             self.read.extend(
                 ranges
                     .into_iter()
@@ -208,8 +246,7 @@ impl AsyncFileReader for RecordingReader {
     }
 }
 
-/// Planning stops probing once this many files were probed and fewer than half were ruled out:
-/// the predicate is not selective on these files, and each probe is a request.
+/// The first wave of a filtered LIMIT, also the sample for remote probes.
 pub(super) const PROBE_SAMPLE_FILES: usize = 64;
 /// The most files one planning probes.
 const MAX_PROBED_FILES: usize = 16_384;
@@ -223,6 +260,8 @@ pub(super) struct Probing {
     taken: AtomicUsize,
     probed: AtomicUsize,
     ruled_out: AtomicUsize,
+    /// Local Bloom ranges in files ruled out, less those in files kept.
+    useful_ranges: AtomicIsize,
     /// Sampled files with a Bloom filter that their scans test, even a small one.
     filtered: AtomicUsize,
 }
@@ -240,22 +279,41 @@ impl Probing {
         self.pays() && self.taken.fetch_add(1, Ordering::Relaxed) < MAX_PROBED_FILES
     }
 
-    /// Whether probing pays: fewer files probed than the sample, or at least half ruled out.
-    pub(super) fn pays(&self) -> bool {
+    /// A local scan can reject a file using the same filters, so credit just the work
+    /// of testing its filters. Count the header and distinct blocks
+    /// DataFusion actually requested. A gap in coverage costs no reads. Limit the influence
+    /// of one file to a wave of single-key probes, each a header and a block.
+    fn finish(&self, ruled_out: bool, ranges: usize) {
+        if self.local_files && ranges > 0 {
+            let cost = ranges.min(2 * MAX_PLANNED_FILES) as isize;
+            self.useful_ranges
+                .fetch_add(if ruled_out { cost } else { -cost }, Ordering::Relaxed);
+        }
+        if ruled_out {
+            self.ruled_out.fetch_add(1, Ordering::Relaxed);
+        }
+        self.probed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn pays(&self) -> bool {
         let probed = self.probed.load(Ordering::Relaxed);
         let ruled_out = self.ruled_out.load(Ordering::Relaxed);
-        probed < PROBE_SAMPLE_FILES || 2 * ruled_out >= probed
-    }
-
-    /// Counts a probe that kept its file.
-    pub(super) fn keep(&self) {
-        self.probed.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Counts a probe that ruled its file out.
-    pub(super) fn rule_out(&self) {
-        self.ruled_out.fetch_add(1, Ordering::Relaxed);
-        self.probed.fetch_add(1, Ordering::Relaxed);
+        // A file ruled out saves a scan even when it has fewer row groups than the
+        // files kept. Keep going if we save at least as many files as we keep.
+        if 2 * ruled_out >= probed {
+            return true;
+        }
+        if !self.local_files {
+            // The cache may fetch a whole filter for several ranges on a remote store.
+            return probed < PROBE_SAMPLE_FILES;
+        }
+        // A local lookup can also pay by fitting in PlannedReads, which sends the
+        // survivors' footers to workers, or by saving as many range reads as it repeats.
+        // Gaps can finish before the first read. Wait for that evidence, but stop
+        // inspecting footers when the entire sample had nothing to probe.
+        probed - ruled_out < MAX_PLANNED_FILES
+            || (self.useful_ranges.load(Ordering::Relaxed) >= 0
+                && (ruled_out > 0 || self.taken.load(Ordering::Relaxed) > probed))
     }
 
     /// Counts a planned file with a Bloom filter that its scan tests.
@@ -282,19 +340,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_coverage_gaps_do_not_decide_for_pending_reads() {
+        for pending in [false, true] {
+            let probing = Probing::new(true);
+            if pending {
+                assert!(probing.take());
+            }
+            for _ in 0..MAX_PLANNED_FILES {
+                assert!(probing.take());
+                probing.finish(false, 0);
+            }
+            assert_eq!(probing.take(), pending);
+        }
+    }
+
+    #[test]
+    fn local_probing_weighs_the_ranges_each_file_needed() {
+        // One in three files is pruned. Only the first lookup saves more range reads
+        // than it repeats. All three can still pass the first few survivors to workers.
+        for (saved, repeated, pays) in [(6, 2, true), (2, 2, false), (2, 6, false)] {
+            let probing = Probing::new(true);
+            for i in 0..MAX_PLANNED_FILES {
+                if i % 2 == 0 {
+                    assert!(probing.take());
+                    probing.finish(true, saved);
+                }
+                assert!(probing.take());
+                probing.finish(false, repeated);
+            }
+            assert_eq!(probing.take(), pays);
+        }
+        // When the survivors have more row groups, do not give up on eliminating
+        // half the files just because probing the survivors costs more reads.
+        let probing = Probing::new(true);
+        for _ in 0..2 * MAX_PLANNED_FILES {
+            assert!(probing.take());
+            probing.finish(true, 2);
+            assert!(probing.take());
+            probing.finish(false, 6);
+        }
+    }
+
+    #[test]
     fn planning_stops_probing_files_that_are_not_ruled_out() {
         // A selective predicate keeps probing.
         let selective = Probing::default();
         for _ in 0..1000 {
             assert!(selective.take());
-            selective.rule_out();
+            selective.finish(true, 2);
         }
         // One that rules out nothing stops after the sample.
         let unselective = Probing::default();
         let probed = (0..1000)
             .take_while(|_| {
                 unselective.take() && {
-                    unselective.keep();
+                    unselective.finish(false, 2);
                     true
                 }
             })
@@ -313,12 +413,12 @@ mod tests {
         let probing = Probing::default();
         assert!((0..2 * PROBE_SAMPLE_FILES).all(|_| probing.take()));
         // They rule out their files, so probing goes on.
-        (0..2 * PROBE_SAMPLE_FILES).for_each(|_| probing.rule_out());
+        (0..2 * PROBE_SAMPLE_FILES).for_each(|_| probing.finish(true, 2));
         assert!(probing.take());
         // Had they kept them, it would stop.
         let unselective = Probing::default();
         assert!((0..2 * PROBE_SAMPLE_FILES).all(|_| unselective.take()));
-        (0..2 * PROBE_SAMPLE_FILES).for_each(|_| unselective.keep());
+        (0..2 * PROBE_SAMPLE_FILES).for_each(|_| unselective.finish(false, 2));
         assert!(!unselective.take());
     }
 }

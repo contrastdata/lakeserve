@@ -35,6 +35,7 @@ use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_iceberg::operations::commit_retry::CommitTurns;
 use lakeserve_iceberg::physical_plan::metadata_scan_exec::DistinctMetadataRows;
 use lakeserve_object_store::DynamicObjectStoreRegistry;
+use lakeserve_physical_optimizer::parallelism::local_parallelism;
 use lakeserve_physical_optimizer::{
     PhysicalOptimizerOptions, get_physical_optimizers, statistics_registry_with_history,
 };
@@ -269,6 +270,13 @@ impl ServerSessionFactory {
         let mut optimizer_rules =
             optimizer_rules_for(config.get_extension::<AutoDistinctRewrite>());
         optimizer_rules.extend(self.optimizer_rules.iter().cloned());
+        let mut physical = physical_optimizer_options(
+            &self.config,
+            self.physical_optimizer_rules.clone(),
+            &self.partitioning_rules,
+            self.cardinality_history.clone(),
+        );
+        physical.local_parallelism = local_parallelism(&config);
         // We do not add default features to the session state,
         // since we manage data sources and functions ourselves.
         let builder = SessionStateBuilder::new()
@@ -276,12 +284,7 @@ impl ServerSessionFactory {
             .with_runtime_env(runtime)
             .with_analyzer_rules(default_analyzer_rules())
             .with_optimizer_rules(optimizer_rules)
-            .with_physical_optimizer_rules(get_physical_optimizers(physical_optimizer_options(
-                &self.config,
-                self.physical_optimizer_rules.clone(),
-                &self.partitioning_rules,
-                self.cardinality_history.clone(),
-            )))
+            .with_physical_optimizer_rules(get_physical_optimizers(physical))
             .with_statistics_registry(registry)
             .with_query_planner(new_query_planner());
         let builder = self.mutator.mutate_state(builder, info)?;

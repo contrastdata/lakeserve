@@ -976,13 +976,14 @@ impl DistributedJobRunnerFactory {
                     }
                     let task = query_task_context(state)?;
                     let (plan, ranges) = crate::repeated_reads::share(&task, plan)?;
-                    Ok(((task, ranges), plan))
+                    let (plan, limit) = crate::progressive_limit::install(&task, plan)?;
+                    Ok(((task, ranges, limit), plan))
                 },
-                |ctx, plan, (task, ranges)| {
+                |ctx, plan, (task, ranges, limit)| {
                     let stream = execute_query(Arc::clone(&plan), task)?;
-                    let stream = match ranges {
-                        Some(ranges) => held_while(stream, ranges),
-                        None => stream,
+                    let stream = match (ranges, limit) {
+                        (None, None) => stream,
+                        hold => held_while(stream, hold),
                     };
                     Ok(observed(ctx, plan, stream))
                 },

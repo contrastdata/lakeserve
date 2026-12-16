@@ -14,7 +14,8 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-use lakeserve_mesh::proto::ScanProgress;
+use lakeserve_execution::options::DistributedOptions;
+use lakeserve_mesh::proto::{ScanProgress, ScanTimings};
 
 /// A floor on a stream's rate, so that a worker with no measure yet is not taken for one that
 /// never finishes: 16 KiB/s.
@@ -36,6 +37,7 @@ const MIN_GAIN_US: f64 = 1_000.0;
 /// own cache.
 const PEER_COLD_US: f64 = 2_000.0;
 const PEER_COLD_SLOWDOWN: f64 = 1.2;
+const STORE_ROUND_TRIPS: f64 = 4.0;
 
 /// The fixed cost, in microseconds, and the slowdown of a piece read away from the worker that
 /// caches it, from where it comes: from object storage, `store_us` and `store_slowdown` (the
@@ -48,6 +50,59 @@ pub(crate) fn cold_costs(store_us: f64, store_slowdown: f64, peer_reads: bool) -
             store_slowdown.min(PEER_COLD_SLOWDOWN),
         ),
         false => (store_us, store_slowdown),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Priors {
+    pub(crate) rate: f64,
+    pub(crate) cold_us: f64,
+    pub(crate) cold_slowdown: f64,
+    pub(crate) store_costs: (f64, f64),
+    pub(crate) measure: bool,
+}
+
+impl Priors {
+    pub(crate) fn new(options: &DistributedOptions, peers: bool) -> Self {
+        let store_costs = (
+            options.dynamic_scans_cold_us as f64,
+            options.dynamic_scans_cold_percent as f64 / 100.0,
+        );
+        let (cold_us, cold_slowdown) = cold_costs(store_costs.0, store_costs.1, peers);
+        let defaults = DistributedOptions::default();
+        Self {
+            rate: options.dynamic_scans_prior_rate as f64,
+            cold_us,
+            cold_slowdown,
+            store_costs,
+            measure: peers
+                && options.dynamic_scans_cold_us == defaults.dynamic_scans_cold_us
+                && options.dynamic_scans_cold_percent == defaults.dynamic_scans_cold_percent,
+        }
+    }
+
+    pub(crate) fn observed(mut self, timings: Option<ScanTimings>) -> Self {
+        let Some(sample) = timings.filter(|_| self.measure) else {
+            return self;
+        };
+        if sample.store_first_byte_us > 0 {
+            self.store_costs.0 = STORE_ROUND_TRIPS * sample.store_first_byte_us as f64;
+        }
+        if sample.held_read_us > 0 && sample.held_bytes_per_second > 0 {
+            self.cold_us = sample.held_read_us as f64;
+            self.cold_slowdown = 1.0 + self.rate / sample.held_bytes_per_second as f64;
+        }
+        self.cold_us = self.cold_us.min(self.store_costs.0);
+        self.cold_slowdown = self.cold_slowdown.min(self.store_costs.1);
+        self
+    }
+
+    pub(crate) fn speed(self, rate: f64) -> Speed {
+        Speed {
+            rate: rate.max(MIN_RATE),
+            cold_us: self.cold_us,
+            cold_slowdown: self.cold_slowdown.max(1.0),
+        }
     }
 }
 
@@ -67,6 +122,18 @@ pub(crate) enum Access {
     Local,
     Peer,
     Store,
+}
+
+impl Access {
+    pub(crate) fn for_reader(holders: u64, reader: u64, owner_held: impl FnOnce() -> bool) -> Self {
+        if holders & reader != 0 {
+            Self::Local
+        } else if owner_held() {
+            Self::Peer
+        } else {
+            Self::Store
+        }
+    }
 }
 
 impl Speed {
@@ -508,8 +575,12 @@ pub(crate) fn give_away(
     let warm = home.warm_us(bytes);
     let here = asker.first_free() + cold;
     let there = home_free_in + warm;
-    let added = asker_busy.clamp(0.0, 1.0) * (cold - warm).max(0.0);
-    there - here - added > (there * MIN_GAIN_SHARE).max(MIN_GAIN_US)
+    move_gain(there, here, cold - warm, asker_busy) > 0.0
+}
+
+pub(crate) fn move_gain(home_end: f64, away_end: f64, extra: f64, busy: f64) -> f64 {
+    let added = busy.clamp(0.0, 1.0) * extra.max(0.0);
+    home_end - away_end - added - (home_end * MIN_GAIN_SHARE).max(MIN_GAIN_US)
 }
 
 /// A worker's estimate of how fast its streams read, from the pieces they took and finished:
@@ -663,6 +734,52 @@ mod tests {
 
     fn singles(bytes: &[u64]) -> Vec<Candidate> {
         candidates_from_back(bytes, |_| None::<((), usize)>)
+    }
+
+    #[test]
+    fn reader_measurements_price_remote_work_but_not_local_hits_or_overrides() {
+        let mut options = DistributedOptions::default();
+        let fallback = Priors::new(&options, true);
+        assert_eq!(fallback.observed(None), fallback);
+        let timings = Some(ScanTimings {
+            store_first_byte_us: 18_000,
+            held_read_us: 4_000,
+            held_bytes_per_second: 512 * MIB,
+        });
+        let measured = fallback.observed(timings);
+        assert_eq!(measured.store_costs.0, 72_000.0);
+        let slow = fallback.observed(Some(ScanTimings {
+            store_first_byte_us: 32_000,
+            ..Default::default()
+        }));
+        assert_eq!(slow.store_costs.0, 128_000.0);
+        assert_eq!(slow.cold_us, fallback.cold_us);
+        assert_eq!(measured.cold_us, 4_000.0);
+        assert_eq!(measured.cold_slowdown, 1.25);
+        let local = measured
+            .speed(100.0)
+            .for_access(Access::Local, measured.store_costs);
+        assert_eq!(local.cold_us(100), local.warm_us(100));
+        let plain = Priors::new(&options, false);
+        assert_eq!(plain.observed(timings), plain);
+        options.dynamic_scans_cold_us = 50_000;
+        let manual = Priors::new(&options, true);
+        assert_eq!(manual.observed(timings), manual);
+    }
+
+    #[test]
+    fn a_slow_peer_costs_no_more_than_the_store_and_samples_are_independent() {
+        let prior = Priors::new(&DistributedOptions::default(), true);
+        let measured = prior.observed(Some(ScanTimings {
+            held_read_us: 150_000,
+            held_bytes_per_second: 1,
+            ..Default::default()
+        }));
+        assert_eq!(measured.store_costs, prior.store_costs);
+        assert_eq!(
+            (measured.cold_us, measured.cold_slowdown),
+            prior.store_costs
+        );
     }
 
     #[test]

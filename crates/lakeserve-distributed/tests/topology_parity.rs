@@ -372,3 +372,58 @@ async fn every_topology_returns_the_same_rows_and_runs_where_it_should() {
         panic!("{}", failures.join("\n"));
     }
 }
+
+/// A fetch pushed into Parquet can stop after any matching rows. Check the
+/// predicate, OFFSET, cardinality and uniqueness through both job runners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filtered_fetch_with_offset_on_one_node_and_a_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    write_table(dir.path(), 16);
+    let local = local_runner();
+    let (cluster, _workers) = start_cluster(2).await;
+    let mut options = default_session_options();
+    options.execution.parquet.adaptive_row_filters = true;
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::from(options).with_target_partitions(16));
+    let table = ctx
+        .read_parquet(dir.path().to_str().unwrap(), ParquetReadOptions::default())
+        .await
+        .unwrap();
+    for runner in [local.as_ref(), cluster.as_ref()] {
+        for (lo, hi) in [(1i64, 159_999i64), (125_001, 125_015), (159_999, 160_000)] {
+            let plan = table
+                .clone()
+                .filter(col("id").gt_eq(lit(lo)).and(col("id").lt(lit(hi))))
+                .unwrap()
+                .select(vec![col("id")])
+                .unwrap()
+                .limit(5, Some(20))
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let batches = collect(runner.execute(&ctx, plan).await.unwrap())
+                .await
+                .unwrap();
+            let mut ids = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>();
+            assert!(ids.iter().all(|id| (lo..hi).contains(id)));
+            let wanted = (hi - lo - 5).clamp(0, 20) as usize;
+            assert_eq!(ids.len(), wanted);
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), wanted);
+        }
+    }
+}

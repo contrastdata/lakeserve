@@ -8,6 +8,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- On a single server with at least 128 cores, [automatic parallelism](docs/performance-tuning.md#parallelism)
+  can use fewer partitions for local reductions. It considers the input size and
+  other queries running on the server. Explicit partition settings still take precedence.
+- On a cluster, the coordinator can skip probe files before worker placement using join
+  keys it already computed for build sharing or adaptive join distribution. When one
+  exact bucket test covers the scan, skipping a quarter of the estimated work can
+  suffice. Other scans still need to save at least half. Set
+  `lakeserve.distributed.prune_evaluated_builds=false` to disable this. Evaluating builds
+  solely for pruning still requires `lakeserve.distributed.join_pruning=true`.
 - `glue` catalogs hold table state as `iceberg_rest` and `iceberg_local` catalogs do, with the same
   code: state past `table_revalidate_secs` is used at once while one background request revalidates
   it, instead of every query waiting for Glue, and `table_max_staleness_secs`, `table_max_entries`
@@ -94,6 +103,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Join pruning no longer reports files or bytes saved by a rewrite that failed the plan
+  sanity check. [`EXPLAIN ANALYZE` and the counters](docs/monitoring.md#join-pruning)
+  show how long probe scan checks took and when the cost cutoff kept a scan intact.
 - Query history recorded the rows of an operator whose row counters another operator of the same
   plan also holds, as a scan and the copy of it that planning runs apart do (the join reorder
   copies the scan of a dimension's filtered keys below an aggregation that way): each counted the
@@ -217,6 +229,32 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A Parquet scan under `ORDER BY ... LIMIT` can now fetch columns after the limit even
+  when the scan also computes a value, such as a cast in a view. The scan still evaluates
+  the expression and reads all its inputs. Repeated queries can reuse the result under
+  the original plan’s key. When the selected rows come from one file,
+  readers can fetch different row groups in parallel.
+
+- Decimal division uses 128-bit arithmetic when the scaled values fit. Dividing by a
+  constant can take a single multiplication when the result is exact at the requested
+  scale. Spark rounding and overflow behaviour are unchanged.
+
+- Repeated queries that cast dates, timestamps or other values to strings can reuse cached
+  results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
+  used to miss the cache on every run. Different time zones still get separate results.
+
+- Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
+  Scans with at least eight streams can start with two files or row groups when statistics
+  suggest each could fill the limit. The scan opens more as readers fall short. If the
+  first reads stall, two more can start after 6 ms and all can read after 12 ms.
+  Ordered scans, single-file scans and scans without usable estimates keep their
+  usual parallelism.
+
+- For Iceberg lookups on local files, planning reads a Parquet file's Bloom filter headers
+  and blocks in one batch. It weighs the ranges read to rule files out against those read
+  for files it keeps. Small or missing filters no longer count against useful reads on other
+  files. Remote files keep their existing prefetch behaviour.
+
 - Join estimates count a join's conditions besides its equalities, such as `a.x < b.y`,
   `a.d > b.d + 5` or an `OR` of terms over both sides, where they used to estimate the join as its
   equalities match it. A comparison keeps the share of the matched pairs that Trino's
@@ -227,10 +265,21 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   own share over what those filters keep, rather than counting them twice. The join reorder and
   every later rule read the same estimate, so join order, build sides and modes follow it.
 
+- When two tables have many of the same customers and items, they may still have few
+  customer and item pairs in common. For joins on several columns, the planner now
+  estimates that overlap when the combinations are sparse and both tables have nulls in
+  their keys. Measured column-group statistics still take precedence. This lets TPC-DS
+  q17, q25 and q29 filter store sales by a small set of matching tickets.
+
 - Repeated queries that scan the same table more than once can reuse a join order planned
   with observed row counts. For example, TPC-DS q64 joins two copies of the date table on
   different customer columns. On one node and on a cluster, the planner now uses those join
   conditions to match earlier observations and avoid repeating the join search.
+
+- When the planner compares join orders with and without observed join counts, it can
+  reuse the order it found without those counts on a later run with the same inputs.
+  It also estimates each condition of a join filter once, saving work on complex `OR`
+  expressions. Both changes apply locally and on a cluster.
 
 - When choosing which side of a join to collect into one hash table, the planner checks the
   estimated row size against the space the fixed-width columns take in memory. Compressed file

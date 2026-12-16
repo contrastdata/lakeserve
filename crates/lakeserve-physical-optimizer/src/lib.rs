@@ -39,6 +39,7 @@ pub use crate::join_reorder::{JoinEstimate, JoinReorder, JoinReorderOptions, red
 pub use crate::join_shape::{Disagreement, JoinShape, disagreements, join_shapes};
 use crate::narrow_partitioning::NarrowAggregatePartitioning;
 use crate::offset::OffsetSafeRequirements;
+use crate::parallelism::LocalParallelism;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
 pub use crate::statistics::{statistics_registry, statistics_registry_with_history};
@@ -60,6 +61,7 @@ mod key_summaries;
 mod mixed_numeric;
 mod narrow_partitioning;
 mod offset;
+pub mod parallelism;
 mod projection_pushdown;
 mod scan_partitions;
 mod select_semi_join_build_side;
@@ -68,6 +70,8 @@ pub mod statistics;
 
 #[derive(Debug, Clone, Default)]
 pub struct PhysicalOptimizerOptions {
+    /// The server session's partition setting, for a single-process deployment.
+    pub local_parallelism: Option<LocalParallelism>,
     pub enable_join_reorder: bool,
     pub join_reorder: JoinReorderOptions,
     /// Rules that run once sorts and limits are in place, before the filter pushdown that
@@ -134,7 +138,9 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(WrapInputFileMetadataSource::new()));
     rules.push(Arc::new(PushDownInputFileMetadata::new()));
     rules.extend(options.before_requirements);
-    rules.push(Arc::new(OffsetSafeRequirements));
+    rules.push(Arc::new(OffsetSafeRequirements {
+        local_parallelism: options.local_parallelism,
+    }));
     rules.push(Arc::new(NarrowAggregatePartitioning));
     rules.push(Arc::new(scan_partitions::OptimizeScanPartitions));
     rules.push(Arc::new(CombinePartialFinalAggregate::new()));
@@ -218,7 +224,7 @@ mod tests {
                 AggregateStatistics::new().name(),
                 JoinSelection::new().name(),
                 JoinReorder::new(JoinReorderOptions::default()).name(),
-                OffsetSafeRequirements.name(),
+                OffsetSafeRequirements::default().name(),
                 PostFilterPushdown.name(),
             ] {
                 if let Some(later) = position(later) {

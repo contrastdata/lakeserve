@@ -190,7 +190,7 @@ fn apply_timestamp_string_in_coercion(
                 DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None)
                     if timezone.is_some() =>
                 {
-                    let string = ScalarUDF::from(SparkToUtf8::new()).call(vec![expression]);
+                    let string = SparkToUtf8::udf(None).call(vec![expression]);
                     ScalarUDF::from(SparkTimestamp::try_new(timezone.clone(), ansi_mode, false)?)
                         .call(vec![string])
                 }
@@ -813,10 +813,10 @@ fn stringify_non_ansi_expression(
         let metadata = interval
             .to_json()
             .map_err(|error| datafusion_common::DataFusionError::Plan(error.to_string()))?;
-        return Ok(ScalarUDF::from(SparkToUtf8::new()).call(vec![expression, lit(metadata)]));
+        return Ok(SparkToUtf8::udf(None).call(vec![expression, lit(metadata)]));
     }
     let expression = localize_timestamp_for_string(expression, data_type, session_timezone);
-    Ok(ScalarUDF::from(SparkToUtf8::new()).call(vec![expression]))
+    Ok(SparkToUtf8::udf(None).call(vec![expression]))
 }
 
 pub(in crate::resolver) fn spark_interval_metadata_for_expression(

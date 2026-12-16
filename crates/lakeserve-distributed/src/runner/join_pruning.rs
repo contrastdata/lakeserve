@@ -1,4 +1,5 @@
-//! Build-first join pruning (`lakeserve.distributed.join_pruning`).
+//! Before placement, prune from the builds already evaluated on a cluster. With
+//! `lakeserve.distributed.join_pruning`, also evaluate builds specifically to prune.
 //!
 //! A collected hash join whose build side is small is evaluated before the rest of its query is
 //! placed, as a query of its own. Its keys become one sorted set of distinct values per key, and
@@ -13,6 +14,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -100,6 +102,13 @@ pub struct JoinPruningCounters {
     pub joins_abandoned: AtomicU64,
     pub build_rows: AtomicU64,
     pub build_micros: AtomicU64,
+    /// Probe scans checked in the chosen rewrite and time spent checking and regrouping them.
+    pub scans_considered: AtomicU64,
+    pub scan_micros: AtomicU64,
+    /// Scans left intact by the automatic cost cutoff.
+    pub scans_cost_limited: AtomicU64,
+    /// Units already ruled out at the cutoff but left in the scan.
+    pub units_retained_by_cost: AtomicU64,
     /// Units of the scans the selected joins reached, and their bytes.
     pub units_considered: AtomicU64,
     pub bytes_considered: AtomicU64,
@@ -146,6 +155,10 @@ impl JoinPruningCounters {
             joins_abandoned: AtomicU64::new(0),
             build_rows: AtomicU64::new(0),
             build_micros: AtomicU64::new(0),
+            scans_considered: AtomicU64::new(0),
+            scan_micros: AtomicU64::new(0),
+            scans_cost_limited: AtomicU64::new(0),
+            units_retained_by_cost: AtomicU64::new(0),
             units_considered: AtomicU64::new(0),
             bytes_considered: AtomicU64::new(0),
             units_pruned_bounds: AtomicU64::new(0),
@@ -197,6 +210,7 @@ struct Candidate {
     /// evaluated first, and their keys stand in for those filters in this one's.
     needs: HashSet<u64>,
     build: Arc<dyn ExecutionPlan>,
+    probe: Arc<dyn ExecutionPlan>,
     build_keys: Vec<PhysicalExprRef>,
     scans: Vec<ReachedScan>,
     /// The estimated rows of the build, `usize::MAX` if unknown.
@@ -268,15 +282,22 @@ fn unit_bucket<'a>(unit: &'a PartitionedFile, name: &str) -> Option<&'a FileBuck
         .find(|bucket| bucket.column == name)
 }
 
+#[derive(Clone, Copy)]
+enum ScanSelection {
+    /// Decide whether to run a build for its keys.
+    BeforeBuild { skip_unprunable: bool },
+    /// We already have the keys and can test them directly.
+    AfterBuild,
+}
+
 /// The scans of `probe` that the dynamic filter `id` reaches as a conjunct of their predicate,
-/// read once in the plan, and worth pruning: at least two units, [`min_scan_bytes`] to read, and
-/// bounds or buckets for a key column.
+/// read once in the plan and worth checking for pruning.
 fn reached_scans(
     probe: &Arc<dyn ExecutionPlan>,
     id: u64,
     keys: usize,
     uses: &HashMap<usize, usize>,
-    skip_unprunable: bool,
+    selection: ScanSelection,
 ) -> Result<Vec<ReachedScan>> {
     let mut scans = vec![];
     probe.apply(|node| {
@@ -309,7 +330,7 @@ fn reached_scans(
                         .then(|| (key, column.index(), column.name().to_string()))
                 })
                 .collect();
-            if !columns.is_empty() && worth_pruning(config, &columns, skip_unprunable) {
+            if !columns.is_empty() && worth_pruning(config, &columns, selection) {
                 scans.push(ReachedScan {
                     node: node_id(node),
                     keys: columns,
@@ -325,17 +346,21 @@ fn reached_scans(
 fn worth_pruning(
     config: &FileScanConfig,
     columns: &[(usize, usize, String)],
-    skip_unprunable: bool,
+    selection: ScanSelection,
 ) -> bool {
-    let units: Vec<&PartitionedFile> = config
-        .file_groups
-        .iter()
-        .flat_map(FileGroup::iter)
-        .collect();
-    if units.len() < 2 || units.iter().map(|unit| unit_bytes(unit)).sum::<u64>() < min_scan_bytes()
-    {
+    let units = || config.file_groups.iter().flat_map(FileGroup::iter);
+    let mut bytes = 0;
+    if !units().enumerate().any(|(index, unit)| {
+        bytes += unit_bytes(unit);
+        index > 0 && bytes >= min_scan_bytes()
+    }) {
         return false;
     }
+    let ScanSelection::BeforeBuild { skip_unprunable } = selection else {
+        // Even identical bounds can exclude every key of an evaluated build.
+        return true;
+    };
+    let units: Vec<_> = units().collect();
     let prunable = columns.iter().any(|(_, column, name)| {
         units.iter().any(|unit| unit_bucket(unit, name).is_some())
             || bounds_tell_units_apart(&units, *column)
@@ -503,8 +528,7 @@ pub(super) fn fresh_copy(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Execut
 /// Which joins the pass selects.
 #[derive(Debug, Clone, Copy)]
 struct Selection {
-    /// Whether joins are selected for what their builds' keys prune; without it, only for the
-    /// work that building them once saves.
+    /// Whether to select additional joins specifically to prune their scans.
     prune: bool,
     /// The most estimated rows of a build.
     max_rows: usize,
@@ -551,8 +575,7 @@ impl Adaptive {
 }
 
 impl Selection {
-    /// The selection `options` ask for. Without `join_pruning`, joins are selected only to be
-    /// built once: none prunes, none reads another's keys, and no partitioned join is collected.
+    /// Without `join_pruning`, only build sharing and adaptive distribution select joins.
     fn of(options: &DistributedOptions) -> Self {
         let prune = options.join_pruning;
         Self {
@@ -775,7 +798,9 @@ fn candidate(
             id,
             join.on().len(),
             uses,
-            selection.skip_unprunable,
+            ScanSelection::BeforeBuild {
+                skip_unprunable: selection.skip_unprunable,
+            },
         )?,
         _ => vec![],
     };
@@ -841,6 +866,7 @@ fn candidate(
         filter: id,
         needs,
         build: Arc::clone(build),
+        probe: Arc::clone(join.right()),
         build_keys: join.on().iter().map(|(left, _)| Arc::clone(left)).collect(),
         prunes: within && !scans.is_empty(),
         computes,
@@ -858,8 +884,8 @@ fn select(
     plan: &Arc<dyn ExecutionPlan>,
     selection: Selection,
     estimates: &Estimates<'_>,
+    uses: &HashMap<usize, usize>,
 ) -> Result<Vec<Candidate>> {
-    let uses = node_uses(plan)?;
     let replicated = match selection.build_once {
         Some(build_once) => replicated_scans(plan, build_once.rows_inline_max),
         None => HashSet::new(),
@@ -885,7 +911,7 @@ fn select(
                 node,
                 join,
                 selection,
-                &uses,
+                uses,
                 &replicated,
                 &join_filters,
                 statistics,
@@ -975,6 +1001,10 @@ struct KeyTest {
     column: usize,
     name: String,
     set: Arc<KeySet>,
+    /// Number of retained build rows for automatic pruning. If this exceeds a layout's
+    /// bucket count, hash only a complete, bounded set of distinct keys. Explicit
+    /// pruning uses zero here to keep hashing all available rows.
+    bucket_rows: usize,
 }
 
 /// What pruning did to one scan.
@@ -987,6 +1017,34 @@ struct ScanPruning {
     by_bounds: usize,
     by_buckets: usize,
     by_row_groups: usize,
+    cost_limit: Option<CostLimit>,
+    micros: u64,
+}
+
+/// Evidence at the point we stopped. The rest of the scan need not have been tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CostLimit {
+    kept: u64,
+    total: u64,
+    ruled_out: usize,
+}
+
+impl ScanPruning {
+    /// Preserve the reason for keeping the original scan without crediting any savings.
+    fn limited(self, kept: u64, total: u64) -> Self {
+        Self {
+            units: self.units,
+            bytes: self.bytes,
+            kept_units: self.units,
+            kept_bytes: self.bytes,
+            cost_limit: Some(CostLimit {
+                kept,
+                total,
+                ruled_out: self.by_bounds + self.by_buckets + self.by_row_groups,
+            }),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1106,45 +1164,131 @@ impl<'a> RowGroupBounds<'a> {
     }
 }
 
-/// `config` with only the units that may hold a key of every test, or `None` if all may; all
-/// are dropped if a join reaching the scan has an empty build.
-fn prune_scan(
-    config: &FileScanConfig,
-    tests: &[KeyTest],
-    empty: bool,
-    mut row_groups: Option<&mut RowGroupBounds<'_>>,
-) -> (Option<FileScanConfig>, ScanPruning) {
-    let mut counts = ScanPruning::default();
-    let bytes_before = scan_bytes_of(config);
-    let mut buckets: HashMap<(usize, String, u32), Option<Vec<bool>>> = HashMap::new();
-    let mut verdict = |unit: &PartitionedFile| -> Verdict {
-        if empty {
-            return Verdict::Bounds;
-        }
-        for test in tests {
-            if let Some((lo, hi)) = unit_bounds(unit, test.column)
-                && !test.set.may_contain(lo, hi)
+/// Test a bounded batch so a scan that keeps most of its cost can still stop early.
+/// One bit per unit in scan order. Missing bounds never exclude a unit.
+const BOUNDS_BATCH: usize = u64::BITS as usize;
+
+fn excluded_by_bounds(units: &[&PartitionedFile], tests: &[KeyTest]) -> u64 {
+    debug_assert!(units.len() <= BOUNDS_BATCH);
+    let mut excluded = 0;
+    let mut bounds = Vec::new();
+    for test in tests {
+        bounds.clear();
+        for (i, unit) in units.iter().enumerate() {
+            let bit = 1u64 << i;
+            if excluded & bit == 0
+                && let Some((lo, hi)) = unit_bounds(unit, test.column)
             {
-                return Verdict::Bounds;
+                bounds.push((bit, lo, hi));
             }
         }
+        let Some(&(_, first_lo, first_hi)) = bounds.first() else {
+            continue;
+        };
+        // Scalar comparisons build two single-element Arrow arrays per unit.
+        // Check repeated ranges once (e.g. splits of one file), otherwise share
+        // the conversions across the batch. Don't coerce mixed statistics to
+        // the first file's type, especially decimals of different scales.
+        if bounds
+            .iter()
+            .all(|&(_, lo, hi)| lo == first_lo && hi == first_hi)
+        {
+            if !test.set.may_contain(first_lo, first_hi) {
+                for &(bit, _, _) in &bounds {
+                    excluded |= bit;
+                }
+            }
+            continue;
+        }
+        let data_type = first_lo.data_type();
+        if (data_type.is_primitive()
+            || matches!(
+                data_type,
+                DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View
+                    | DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
+            ))
+            && bounds
+                .iter()
+                .all(|&(_, lo, hi)| lo.data_type() == data_type && hi.data_type() == data_type)
+            && let Ok(low) = ScalarValue::iter_to_array(bounds.iter().map(|&(_, lo, _)| lo.clone()))
+            && let Ok(high) =
+                ScalarValue::iter_to_array(bounds.iter().map(|&(_, _, hi)| hi.clone()))
+        {
+            let hits = test.set.summary().may_contain(&low, &high);
+            for (i, &(bit, _, _)) in bounds.iter().enumerate() {
+                if !hits.value(i) {
+                    excluded |= bit;
+                }
+            }
+        } else {
+            for &(bit, lo, hi) in &bounds {
+                if !test.set.may_contain(lo, hi) {
+                    excluded |= bit;
+                }
+            }
+        }
+    }
+    excluded
+}
+
+/// Bucket and optional row group checks for units not excluded by file bounds.
+/// Cache each layout only for this scan. The same column may use different specs.
+fn metadata_tests<'a>(
+    config: &'a FileScanConfig,
+    tests: &'a [KeyTest],
+    mut row_groups: Option<&'a mut RowGroupBounds<'_>>,
+) -> impl FnMut(&'a PartitionedFile, &mut bool) -> Verdict {
+    let mut buckets: HashMap<(usize, &str, u32), Option<Vec<bool>>> = HashMap::new();
+    let mut first = None;
+    let mut unavailable = None;
+    move |unit: &'a PartitionedFile, uniform: &mut bool| -> Verdict {
+        let mut checked = false;
         for (index, test) in tests.iter().enumerate() {
             let Some(bucket) = unit_bucket(unit, &test.name) else {
                 continue;
             };
             // A unit whose values of the column are all NULL matches no key.
             let Some(number) = bucket.bucket else {
+                *uniform = false;
                 return Verdict::Buckets;
             };
-            let bits = buckets
-                .entry((index, bucket.function.clone(), bucket.count))
-                .or_insert_with(|| test.set.buckets(&bucket.function, bucket.count));
-            if let Some(bits) = bits
-                && !bits.get(number as usize).copied().unwrap_or(true)
-            {
-                return Verdict::Buckets;
+            // Most units share a layout. Remember an unavailable result so a
+            // dense build can skip even the next layout lookup.
+            let layout = (index, bucket.function.as_str(), bucket.count);
+            if unavailable == Some(layout) {
+                continue;
+            }
+            let compute = || {
+                if test.bucket_rows > bucket.count as usize {
+                    test.set
+                        .buckets_from_summary(&bucket.function, bucket.count)
+                } else {
+                    test.set.buckets(&bucket.function, bucket.count)
+                }
+            };
+            // The common case needs no hash table. Once the key or layout
+            // changes, keep testing but require the usual savings.
+            let (initial, values) = first.get_or_insert_with(|| (layout, compute()));
+            let bits = if *initial == layout {
+                values
+            } else {
+                *uniform = false;
+                buckets.entry(layout).or_insert_with(compute)
+            };
+            match bits {
+                None => unavailable = Some(layout),
+                Some(bits) => match bits.get(number as usize) {
+                    Some(false) => return Verdict::Buckets,
+                    Some(true) => checked = true,
+                    None => {}
+                },
             }
         }
+        *uniform &= checked;
         if let Some(row_groups) = row_groups.as_deref_mut()
             && tests
                 .iter()
@@ -1153,38 +1297,147 @@ fn prune_scan(
             return Verdict::RowGroups;
         }
         Verdict::Keep
+    }
+}
+
+/// `config` with only the units that may hold a key of every test, or `None` if all may; all
+/// are dropped if a join reaching the scan has an empty build.
+fn prune_scan(
+    config: &FileScanConfig,
+    tests: &[KeyTest],
+    empty: bool,
+    row_groups: Option<&mut RowGroupBounds<'_>>,
+    automatic: bool,
+) -> (Option<FileScanConfig>, ScanPruning) {
+    let mut counts = ScanPruning::default();
+    let mut remaining_tests = metadata_tests(config, tests, row_groups);
+    let units = || config.file_groups.iter().flat_map(FileGroup::iter);
+    let mut cost = 0;
+    let mut largest = None;
+    let mut largest_cost = 0;
+    for unit in units() {
+        counts.units += 1;
+        counts.bytes += unit_bytes(unit);
+        let work = unit_cost(unit);
+        cost += work;
+        if work > largest_cost {
+            largest = Some(unit);
+            largest_cost = work;
+        }
+    }
+    // Range filters can already save reads on the workers. An exact bucket
+    // exclusion can also save reading a file whose bounds overlap every key.
+    // Accept a quarter saving only while one bucket test covers every unit.
+    let mut uniform = true;
+    let limit = |uniform: bool| {
+        if uniform {
+            cost - cost.div_ceil(4)
+        } else {
+            cost / 2
+        }
     };
-    let mut groups: Vec<Vec<PartitionedFile>> = Vec::with_capacity(config.file_groups.len());
-    let (mut kept_cost, mut cost) = (0u64, 0u64);
-    for group in &config.file_groups {
-        let mut kept = vec![];
-        for unit in group.iter() {
-            let bytes = unit_bytes(unit);
-            counts.units += 1;
-            counts.bytes += bytes;
-            cost += unit_cost(unit);
-            match verdict(unit) {
+    // A dominant survivor still settles a skewed scan at the usual threshold.
+    // Check it before materializing any batch, regardless of its scan order.
+    if automatic
+        && !empty
+        && largest_cost > cost / 2
+        && let Some(unit) = largest
+        && tests.iter().all(|test| {
+            unit_bounds(unit, test.column).is_none_or(|(lo, hi)| test.set.may_contain(lo, hi))
+        })
+        && remaining_tests(unit, &mut uniform) == Verdict::Keep
+    {
+        return (None, counts.limited(largest_cost, cost));
+    }
+    let mut kept_cost = 0;
+    // Skip an initial run of units with no bounds and no bucket exclusion.
+    // When that alone accounts for most of the cost, allocate no buffers.
+    let mut units = units().peekable();
+    if automatic && !empty {
+        while let Some(&unit) = units.peek() {
+            if tests
+                .iter()
+                .any(|test| unit_bounds(unit, test.column).is_some())
+                || remaining_tests(unit, &mut uniform) != Verdict::Keep
+            {
+                break;
+            }
+            kept_cost += unit_cost(unit);
+            if cost == 0 || kept_cost > limit(uniform) {
+                return (None, counts.limited(kept_cost, cost));
+            }
+            counts.kept_units += 1;
+            counts.kept_bytes += unit_bytes(unit);
+            units.next();
+        }
+    }
+    let mut keep = Vec::with_capacity(counts.units);
+    keep.resize(counts.kept_units, true);
+    let mut batch = Vec::with_capacity(BOUNDS_BATCH.min(counts.units));
+    while keep.len() < counts.units {
+        batch.clear();
+        batch.extend(units.by_ref().take(BOUNDS_BATCH));
+        let excluded = if empty {
+            u64::MAX
+        } else {
+            excluded_by_bounds(&batch, tests)
+        };
+        for (i, &unit) in batch.iter().enumerate() {
+            let decision = if excluded & (1 << i) != 0 {
+                Verdict::Bounds
+            } else {
+                remaining_tests(unit, &mut uniform)
+            };
+            keep.push(decision == Verdict::Keep);
+            match decision {
                 Verdict::Keep => {
                     counts.kept_units += 1;
-                    counts.kept_bytes += bytes;
+                    counts.kept_bytes += unit_bytes(unit);
                     kept_cost += unit_cost(unit);
+                }
+                Verdict::Bounds => {
+                    uniform = false;
+                    counts.by_bounds += 1;
+                }
+                Verdict::Buckets => counts.by_buckets += 1,
+                Verdict::RowGroups => counts.by_row_groups += 1,
+            }
+            // Even an excluded unit can end uniform coverage. Check here so
+            // the order of the files cannot decide whether to rewrite.
+            if automatic && (kept_cost > limit(uniform) || (cost == 0 && counts.kept_units > 0)) {
+                return (None, counts.limited(kept_cost, cost));
+            }
+        }
+    }
+    if counts.kept_units == counts.units {
+        return (None, counts);
+    }
+    // Only surviving units carry the cost before pruning.
+    let bytes_before = if counts.kept_units == 0 {
+        0
+    } else {
+        scan_bytes_of(config)
+    };
+    let mut keep = keep.into_iter();
+    let groups: Vec<Vec<PartitionedFile>> = config
+        .file_groups
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .zip(&mut keep)
+                .filter(|(_, keep)| *keep)
+                .map(|(unit, _)| {
                     let mut unit = unit.clone();
                     unit.extensions.insert(JoinPruned {
                         bytes_before,
                         replicate_by_before: true,
                     });
-                    kept.push(unit);
-                }
-                Verdict::Bounds => counts.by_bounds += 1,
-                Verdict::Buckets => counts.by_buckets += 1,
-                Verdict::RowGroups => counts.by_row_groups += 1,
-            }
-        }
-        groups.push(kept);
-    }
-    if counts.kept_units == counts.units {
-        return (None, counts);
-    }
+                    unit
+                })
+                .collect()
+        })
+        .collect();
     let groups = if config.output_partitioning.is_some()
         || config.preserve_order
         || !config.output_ordering.is_empty()
@@ -1550,8 +1803,10 @@ pub(crate) struct Report {
     build_millis: u128,
     keys: Vec<usize>,
     builds: Vec<BuildReport>,
-    /// Each pruned scan's table and what pruning did to it.
+    /// Each checked scan's table and what pruning did to it.
     scans: Vec<(String, ScanPruning)>,
+    /// The sanity check rejected the rewrite and the original plan ran.
+    rejected: bool,
     millis: u128,
     /// The bytes of evaluated builds reserved in the server's memory pool for the query.
     reserved: usize,
@@ -1623,18 +1878,36 @@ impl Report {
                 build.substituted
             ));
         }
+        if self.rejected {
+            lines.push("sanity check rejected the rewrite, original plan kept".into());
+        }
         for (table, scan) in &self.scans {
-            lines.push(format!(
+            let mut line = format!(
                 "scan {table}: units {}->{} (bounds -{}, buckets -{}, row groups -{}), \
-                 bytes {}->{}",
+                 bytes {}->{}, {} us",
                 scan.units,
                 scan.kept_units,
                 scan.by_bounds,
                 scan.by_buckets,
                 scan.by_row_groups,
                 scan.bytes,
-                scan.kept_bytes
-            ));
+                scan.kept_bytes,
+                scan.micros
+            );
+            if let Some(limit) = scan.cost_limit {
+                line.push_str(", cost cutoff (");
+                if limit.total == 0 {
+                    line.push_str("zero estimated cost");
+                } else {
+                    let _ = write!(
+                        line,
+                        "kept at least {}/{} estimated cost",
+                        limit.kept, limit.total
+                    );
+                }
+                let _ = write!(line, ", units ruled out so far {})", limit.ruled_out);
+            }
+            lines.push(line);
         }
         lines
     }
@@ -1759,8 +2032,7 @@ impl DistributedJobRunner {
                 rows_inline_max: options.replicated_rows_inline_max_size,
             });
         }
-        // Without pruning, a join is selected only to be built once, which takes a cluster of
-        // several workers: anywhere else the pass has nothing to select.
+        // Sharing or adapting a build needs at least two workers.
         if !selection.prune
             && selection.build_once.is_none_or(|once| once.workers < 2)
             && selection
@@ -1770,7 +2042,8 @@ impl DistributedJobRunner {
             return Ok(unchanged(plan));
         }
         let estimates = Estimates::of_state(&ctx.state());
-        let candidates = select(&plan, selection, &estimates)?;
+        let uses = node_uses(&plan)?;
+        let candidates = select(&plan, selection, &estimates, &uses)?;
         if candidates.is_empty() {
             return Ok(unchanged(plan));
         }
@@ -1810,14 +2083,17 @@ impl DistributedJobRunner {
             .flat_map(|c| c.scans.iter().map(|scan| scan.node))
             .collect();
         let mut scan_configs: HashMap<usize, FileScanConfig> = HashMap::new();
-        plan.apply(|node| {
-            if reached.contains(&node_id(node))
-                && let Some((config, _)) = parquet_scan(node)
-            {
-                scan_configs.insert(node_id(node), config.clone());
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        // Only speculative builds need a pre-build pass over scan configurations.
+        if !reached.is_empty() {
+            plan.apply(|node| {
+                if reached.contains(&node_id(node))
+                    && let Some((config, _)) = parquet_scan(node)
+                {
+                    scan_configs.insert(node_id(node), config.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
         let metadata = ctx.runtime_env().cache_manager.get_file_metadata_cache();
         let row_group_tests = options.join_pruning_row_groups;
         let rules_out = |candidate: &Candidate, sets: &[Option<Arc<KeySet>>]| -> bool {
@@ -1833,6 +2109,7 @@ impl DistributedJobRunner {
                             column: *column,
                             name: name.clone(),
                             set: Arc::clone(sets.get(*key)?.as_ref()?),
+                            bucket_rows: 0,
                         })
                     })
                     .collect();
@@ -1841,7 +2118,7 @@ impl DistributedJobRunner {
                 }
                 let mut row_groups = RowGroupBounds::new(metadata.as_ref());
                 let levels = row_group_tests.then_some(&mut row_groups);
-                let (_, counts) = prune_scan(config, &tests, false, levels);
+                let (_, counts) = prune_scan(config, &tests, false, levels, false);
                 counts.kept_units < counts.units
             })
         };
@@ -2057,7 +2334,8 @@ impl DistributedJobRunner {
         let mut tests: HashMap<usize, (Vec<KeyTest>, bool)> = HashMap::new();
         // The evaluated build of each join, and whether the join was partitioned.
         let mut joins: HashMap<usize, (Arc<dyn ExecutionPlan>, bool, bool)> = HashMap::new();
-        for ((candidate, build), sets) in candidates.iter().zip(builds).zip(sets) {
+        let automatic = !options.join_pruning && options.prune_evaluated_builds;
+        for ((mut candidate, build), sets) in candidates.into_iter().zip(builds).zip(sets) {
             let Some(build) = build else {
                 report.abandoned += 1;
                 continue;
@@ -2071,6 +2349,22 @@ impl DistributedJobRunner {
             report
                 .keys
                 .extend(sets.iter().flatten().map(|set| set.key_count()));
+            // Only after the build has finished and its rows are kept. Discovering
+            // these scans earlier could let a build run past its caps for a summary
+            // or change the decision to send its rows to the workers.
+            if automatic
+                && build.batches.is_some()
+                && let Some(id) = candidate.filter
+                && (build.rows == 0 || sets.iter().any(Option::is_some))
+            {
+                candidate.scans = reached_scans(
+                    &candidate.probe,
+                    id,
+                    sets.len(),
+                    &uses,
+                    ScanSelection::AfterBuild,
+                )?;
+            }
             for scan in &candidate.scans {
                 let entry = tests.entry(scan.node).or_default();
                 entry.1 |= build.rows == 0;
@@ -2080,6 +2374,7 @@ impl DistributedJobRunner {
                             column: *column,
                             name: name.clone(),
                             set: Arc::clone(set),
+                            bucket_rows: if automatic { build.rows } else { 0 },
                         });
                     }
                 }
@@ -2167,8 +2462,13 @@ impl DistributedJobRunner {
                     {
                         // Column positions and file paths are relative to this scan.
                         let mut row_groups = RowGroupBounds::new(cache.as_ref());
-                        let levels = options.join_pruning_row_groups.then_some(&mut row_groups);
-                        let (pruned, counts) = prune_scan(config, &scan_tests, empty, levels);
+                        // Automatic pruning uses just the file metadata in this plan.
+                        let levels = (options.join_pruning && options.join_pruning_row_groups)
+                            .then_some(&mut row_groups);
+                        let scan_started = Instant::now();
+                        let (pruned, mut counts) =
+                            prune_scan(config, &scan_tests, empty, levels, automatic);
+                        counts.micros = scan_started.elapsed().as_micros() as u64;
                         scan_report.push((scan_table(config), counts));
                         if let Some(mut pruned) = pruned {
                             if !options.join_pruning_replicate_by_bytes_before {
@@ -2205,22 +2505,23 @@ impl DistributedJobRunner {
             (rewritten, scan_report) = rewrite(true)?;
             report.rehashed = true;
         }
-        for (_, counts) in &scan_report {
-            record(counts);
-        }
-        report.scans.extend(scan_report);
         report.millis = started.elapsed().as_millis();
         if let Err(e) = sane(&rewritten) {
             log::warn!(
                 "join pruning: the rewritten plan fails the sanity check; running it as planned: {e}"
             );
             JOIN_PRUNING.plans_rejected.fetch_add(1, Ordering::Relaxed);
+            report.rejected = true;
             return Ok(Pruned {
                 plan,
                 report: Some(report),
                 memory: None,
             });
         }
+        for (_, counts) in &scan_report {
+            record(counts);
+        }
+        report.scans = scan_report;
         report.reserved = memory.size();
         log_report(&report);
         Ok(Pruned {
@@ -2778,8 +3079,17 @@ impl KeyCollector {
 }
 
 fn record(counts: &ScanPruning) {
+    JoinPruningCounters::add(&JOIN_PRUNING.scans_considered, 1);
+    JOIN_PRUNING
+        .scan_micros
+        .fetch_add(counts.micros, Ordering::Relaxed);
     JoinPruningCounters::add(&JOIN_PRUNING.units_considered, counts.units);
     JoinPruningCounters::add(&JOIN_PRUNING.bytes_considered, counts.bytes as usize);
+    if let Some(limit) = counts.cost_limit {
+        JoinPruningCounters::add(&JOIN_PRUNING.scans_cost_limited, 1);
+        JoinPruningCounters::add(&JOIN_PRUNING.units_retained_by_cost, limit.ruled_out);
+        return;
+    }
     JoinPruningCounters::add(&JOIN_PRUNING.units_pruned_bounds, counts.by_bounds);
     JoinPruningCounters::add(&JOIN_PRUNING.units_pruned_buckets, counts.by_buckets);
     JoinPruningCounters::add(&JOIN_PRUNING.units_pruned_row_groups, counts.by_row_groups);

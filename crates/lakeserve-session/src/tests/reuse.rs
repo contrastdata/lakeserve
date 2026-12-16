@@ -902,6 +902,44 @@ async fn repeated_averages_reuse_the_result_for_the_same_rows() -> Result<()> {
 }
 
 #[tokio::test]
+async fn repeated_string_casts_reuse_results_in_the_same_time_zone() -> Result<()> {
+    let session = rows_only().await?;
+    session
+        .tables
+        .create("events", "d DATE, ts TIMESTAMP", "iceberg")
+        .await?;
+    session
+        .sql(
+            "INSERT INTO events SELECT CAST(timestamp_seconds(1704069000 + id * 86400) AS DATE), \
+              timestamp_seconds(1704069000 + id * 3600) FROM range(1000)",
+        )
+        .await?;
+
+    let months = "SELECT substr(CAST(d AS STRING), 1, 7), count(*) FROM events GROUP BY 1";
+    let (rows, first) = session.parts(months).await?;
+    assert_eq!(first, KEPT);
+    assert_eq!(session.parts(months).await?, (rows, TOOK));
+
+    let query = "SELECT min(CAST(ts AS STRING)) FROM events";
+    for (zone, expected) in [
+        ("UTC", "2024-01-01 00:30:00"),
+        ("America/Los_Angeles", "2023-12-31 16:30:00"),
+    ] {
+        let config = PlanConfig {
+            session_timezone: zone.into(),
+            ..Default::default()
+        };
+        for reuse in [KEPT, TOOK] {
+            assert_eq!(
+                session.parts_with(query, &config).await?,
+                (vec_of(&[expected]), reuse)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn repeated_decimal_operations_reuse_only_their_own_results() -> Result<()> {
     let session = rows_only().await?;
     let mut answers = Vec::new();
@@ -2581,6 +2619,22 @@ async fn the_pages_of_a_window_take_the_rows_that_the_first_of_them_sorted() -> 
     // Two windows and the seven pages after the first.
     let stats = reusing.cache.stats();
     assert_eq!((stats.entries, stats.stored), (9, 9));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_top_n_with_a_computed_column_keeps_its_result() -> Result<()> {
+    let reusing = spread(0).await?;
+    reusing.set("lakeserve.reuse.rows", "true")?;
+    let query = "SELECT k, v, CAST(v AS DOUBLE) AS x FROM spread ORDER BY v DESC LIMIT 10";
+    let (first, kept) = reusing.answer(query, true).await?;
+    assert_eq!(kept, KEPT);
+    assert_eq!(reusing.answer(query, true).await?, (first.clone(), TOOK));
+    reusing.sql("INSERT INTO spread VALUES (0, 1000)").await?;
+    let (changed, kept) = reusing.answer(query, true).await?;
+    assert_ne!(changed, first);
+    assert_eq!(kept, KEPT);
+    assert_eq!(reusing.answer(query, true).await?, (changed, TOOK));
     Ok(())
 }
 
