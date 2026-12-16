@@ -134,6 +134,17 @@ fn grouped(
     masks: Vec<Vec<bool>>,
     count: Option<&str>,
 ) -> Result<Plan> {
+    let partitioned = !masks.is_empty();
+    grouped_with_final(input, names, masks, count, partitioned)
+}
+
+fn grouped_with_final(
+    input: Plan,
+    names: &[&str],
+    masks: Vec<Vec<bool>>,
+    count: Option<&str>,
+    partitioned: bool,
+) -> Result<Plan> {
     let schema = input.schema();
     let mut keys = vec![];
     let mut nulls = vec![];
@@ -168,7 +179,7 @@ fn grouped(
         input,
         Arc::clone(&schema),
     )?;
-    let (mode, input): (_, Plan) = if groups.has_grouping_set() {
+    let (mode, input): (_, Plan) = if partitioned {
         let hash = Partitioning::Hash(groups.output_exprs(), 3);
         (
             AggregateMode::FinalPartitioned,
@@ -190,7 +201,7 @@ fn grouped(
     )?))
 }
 
-async fn sorted(plan: Plan, cfg: SessionConfig) -> Result<RecordBatch> {
+async fn collected(plan: Plan, cfg: SessionConfig) -> Result<RecordBatch> {
     check_plan_tree_sanity(&plan, &cfg.options().optimizer)?;
     let schema = plan.schema();
     let batches = collect(
@@ -198,7 +209,11 @@ async fn sorted(plan: Plan, cfg: SessionConfig) -> Result<RecordBatch> {
         Arc::new(TaskContext::default().with_session_config(cfg)),
     )
     .await?;
-    let batch = concat_batches(&schema, &batches)?;
+    Ok(concat_batches(&schema, &batches)?)
+}
+
+async fn sorted(plan: Plan, cfg: SessionConfig) -> Result<RecordBatch> {
+    let batch = collected(plan, cfg).await?;
     let columns = batch
         .columns()
         .iter()
@@ -370,6 +385,55 @@ fn costs_memory_retry_and_value_uses_leave_the_plan_alone() -> Result<()> {
         config().set_bool("lakeserve.optimizer.dictionary_encoding", false),
         site(),
     )
+}
+
+#[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn fused_topk_prunes_groups_before_decoding_and_breaks_ties_on_text() -> Result<()> {
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::physical_optimizer::topk_aggregation::TopKAggregation;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+
+    let make = || -> Result<Plan> {
+        let groups = grouped_with_final(joined(false, 4096)?, &["a", "value"], vec![], None, true)?;
+        // Reorder the outputs. The leading sort key is an aggregate at index 2.
+        let schema = groups.schema();
+        let projection: Plan = Arc::new(ProjectionExec::try_new(
+            vec![
+                (col("s", &schema)?, "total".to_owned()),
+                (col("a", &schema)?, "label".to_owned()),
+                (col("value", &schema)?, "v".to_owned()),
+            ],
+            groups,
+        )?);
+        let key = |name| col(name, &projection.schema()).map(PhysicalSortExpr::new_default);
+        let order = LexOrdering::from([key("total")?, key("label")?, key("v")?]);
+        let sort = SortExec::new(order.clone(), projection)
+            .with_preserve_partitioning(true)
+            .with_fetch(Some(7));
+        Ok(Arc::new(
+            SortPreservingMergeExec::new(order, Arc::new(sort)).with_fetch(Some(7)),
+        ))
+    };
+    let expected = collected(make()?, config()).await?;
+    assert_eq!(expected.num_rows(), 7);
+    for enabled in [true, false] {
+        let cfg = config().set_bool("datafusion.optimizer.enable_topk_aggregation", enabled);
+        let before = TopKAggregation::new().optimize(make()?, cfg.options())?;
+        let after = compress(before, &cfg, &site())?;
+        assert!(after.exists(|n| Ok(DictionaryExec::decoder(n).is_some()))?);
+        assert_eq!(collected(Arc::clone(&after), cfg).await?, expected);
+        let pruned = after.exists(|node| {
+            let metrics = node.metrics().unwrap_or_default();
+            Ok(metrics
+                .iter()
+                .any(|m| m.value().name() == "fused_topk_pruned" && m.value().as_usize() > 0))
+        })?;
+        assert_eq!(pruned, enabled);
+    }
+    Ok(())
 }
 
 #[tokio::test]

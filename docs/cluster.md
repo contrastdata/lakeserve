@@ -200,6 +200,8 @@ A hash join can carry integer IDs for build labels used only as grouping keys. T
 must be small relative to the probe input and, when known, the estimated join output. Each stage
 restores strings before its groups leave the process. A whole plan can also keep IDs through
 the local exchange and final grouping when no parent needs the original hash partitioning.
+For a top-N ordered by an eligible integer aggregate, DataFusion can discard completed
+groups before decoding. The sort still uses the original strings to break ties.
 The history of scan and join row counts follows the original column identities through both
 endpoints. `EXPLAIN ANALYZE` shows the endpoints and the affected columns.
 

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
+use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_optimizer::sanity_checker::input_requirements_hold;
 use datafusion::physical_plan::aggregates::{
@@ -21,7 +22,9 @@ use datafusion::physical_plan::aggregates::{
 };
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
@@ -57,6 +60,7 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
     // Leave most of the pool for the hash tables and anything above them.
     let mut room =
         site.process.query_memory.unwrap_or(u64::MAX) / site.concurrent.max(1) as u64 / 8;
+    let mut encoded_final = false;
     // A shared producer may feed readers with different plans. Neither its
     // partitioning nor its IDs can depend on which copy happens to run first.
     let rewritten = Arc::clone(&plan).transform_down_up(
@@ -68,6 +72,18 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
             }
         },
         |node| {
+            if encoded_final
+                && config.options().optimizer.enable_topk_aggregation
+                && config.options().execution.fused_aggregation
+                && let Some(sort) = node.downcast_ref::<SortExec>()
+                && let Some(fetch) = sort.fetch()
+                && sort.expr().iter().all(|key| key.expr.is::<Column>())
+                && let Some(input) = prune_completed_groups(sort.input(), fetch, sort.expr())?
+            {
+                return Ok(Transformed::yes(
+                    node.replace_children(vec![input], recompute())?,
+                ));
+            }
             let Some(agg) = node.downcast_ref::<AggregateExec>() else {
                 return Ok(Transformed::no(node));
             };
@@ -79,6 +95,7 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
                 if matches!(site.role, Role::Local | Role::WorkerWhole)
                     && let Some(plan) = through_final(agg)?
                 {
+                    encoded_final = true;
                     return Ok(Transformed::yes(plan));
                 }
                 return Ok(Transformed::no(node));
@@ -167,6 +184,48 @@ fn through_final(agg: &AggregateExec) -> Result<Option<Plan>> {
     )?
     .with_keeps_aggregating(agg.keeps_aggregating());
     DictionaryExec::decode(Arc::new(result), columns.clone(), agg.schema()).map(Some)
+}
+
+/// Rebuilding a final aggregation with integer keys loses DataFusion's fused
+/// top-K hint. Reapply it from the bounded sort above our decoder. Only pass
+/// through projections that cannot filter, fail or compute a different rank.
+/// The sort still sees strings, including when it breaks ties on a label.
+fn prune_completed_groups(input: &Plan, fetch: usize, order: &LexOrdering) -> Result<Option<Plan>> {
+    let child: Plan = if let Some((encoded, _)) = DictionaryExec::decoder(input) {
+        let Some(pruned) = encoded
+            .downcast_ref::<AggregateExec>()
+            .and_then(|agg| agg.clone().try_optimize_fused_topk(fetch, order))
+        else {
+            return Ok(None);
+        };
+        Arc::new(pruned)
+    } else if let Some(projection) = input.downcast_ref::<ProjectionExec>()
+        && projection
+            .expr()
+            .iter()
+            .all(|item| item.expr.is::<Column>() || item.expr.is::<Literal>())
+    {
+        let keys = order
+            .iter()
+            .cloned()
+            .map(|mut key| {
+                key.expr = projection.projection_expr().unproject_expr(&key.expr)?;
+                Ok(key)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Some(keys) = LexOrdering::new(keys) else {
+            return Ok(None);
+        };
+        let Some(child) = prune_completed_groups(projection.input(), fetch, &keys)? else {
+            return Ok(None);
+        };
+        child
+    } else {
+        return Ok(None);
+    };
+    Arc::clone(input)
+        .replace_children(vec![child], recompute())
+        .map(Some)
 }
 
 struct Region<'a> {
