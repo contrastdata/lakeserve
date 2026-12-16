@@ -25,7 +25,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 # Before the build, so that a host without cargo-about fails at once.
 packaging/licenses.sh "$stage"
-cargo build --profile "$profile" -p lakeserve
+cargo build --locked --profile "$profile" -p lakeserve
 cp "${CARGO_TARGET_DIR:-target}/$profile/lakeserve" "$stage/"
 mkdir -p "$out"
 archive=$out/lakeserve-$target.tar.gz
@@ -36,3 +36,21 @@ else
   shasum -a 256 "$archive" | cut -d ' ' -f 1 > "$archive.sha256"
 fi
 echo "built $archive ($version)"
+
+# Diagnostic branch only. Keep the first binary and undo the engine diff
+# to build its exact parent with the same compiler, profile and dependencies.
+test "$target" = linux-aarch64
+test "$(git write-tree --prefix=crates/)" = 9171dfe53f22ec4220258930a0f691e828644924
+git apply --index --unidiff-zero --reverse bench/scoreboard/startup.patch
+test "$(git write-tree --prefix=crates/)" = 6e2f84bdfdd9c0ac98ece04d4707c4c4050a50f6
+cargo build --locked --profile "$profile" -p lakeserve
+binary="${CARGO_TARGET_DIR:-target}/$profile/lakeserve"
+if cmp -s "$stage/lakeserve" "$binary"; then
+  echo 'Expected different binaries' >&2
+  exit 1
+fi
+sha256sum "$stage/lakeserve" "$binary"
+base="$out/baseline-lakeserve-$target.tar.gz"
+cp "$binary" "$stage/lakeserve"
+tar -czf "$base" -C "$stage" lakeserve LICENSE NOTICE THIRD-PARTY-LICENSES.txt
+sha256sum "$base" | cut -d ' ' -f 1 > "$base.sha256"

@@ -1,0 +1,2344 @@
+diff --git a/crates/lakeserve-common-datafusion/src/history/key.rs b/crates/lakeserve-common-datafusion/src/history/key.rs
+index a4396b7..0818d9b 100644
+--- a/crates/lakeserve-common-datafusion/src/history/key.rs
++++ b/crates/lakeserve-common-datafusion/src/history/key.rs
+@@ -352,2 +352,3 @@ pub(crate) fn unwrapped(plan: &dyn ExecutionPlan) -> &dyn ExecutionPlan {
+-/// The input of `plan` if it outputs exactly the rows and columns of its input: repartitioning,
+-/// coalescing and cooperative scheduling, without a limit.
++/// The input of `plan` if it preserves row counts and logical column identities.
++/// Dictionary endpoints only change the representation of a label. Neither
++/// the numbering nor the change of physical type belongs in a history key.
+@@ -373 +374,6 @@ pub(crate) fn row_preserving_input(plan: &dyn ExecutionPlan) -> Option<&dyn Exec
+-        "BufferExec" | "CoalesceBatchesExec" | "RuntimeFilterBuildExec" | "StealJoinExec"
++        "BufferExec"
++            | "CoalesceBatchesExec"
++            | "RuntimeFilterBuildExec"
++            | "StealJoinExec"
++            | "DictionaryEncodeExec"
++            | "DictionaryDecodeExec"
+diff --git a/crates/lakeserve-common-datafusion/src/history/observe.rs b/crates/lakeserve-common-datafusion/src/history/observe.rs
+index 29237a7..a4733dd 100644
+--- a/crates/lakeserve-common-datafusion/src/history/observe.rs
++++ b/crates/lakeserve-common-datafusion/src/history/observe.rs
+@@ -1238,0 +1239,4 @@ fn reading(plan: &dyn ExecutionPlan) -> Reading {
++        // A wrapper that preserves the rows for history keys also preserves
++        // their count. Treating a representation change as an unknown filter
++        // would downgrade every observation below it to a lower bound.
++        _ if row_preserving_input(plan).is_some() => Reading::Whole,
+diff --git a/crates/lakeserve-distributed/src/planner/portability.rs b/crates/lakeserve-distributed/src/planner/portability.rs
+index c3957ba..c64b966 100644
+--- a/crates/lakeserve-distributed/src/planner/portability.rs
++++ b/crates/lakeserve-distributed/src/planner/portability.rs
+@@ -395,0 +396,9 @@ pub(crate) static OPERATORS: &[Entry] = &[
++    // Assigned as each build partition runs. Only the matching decoder in this
++    // same process and attempt can interpret these IDs.
++    Entry::new(&[
++        "DictionaryExec",
++        "DictionaryEncodeExec",
++        "DictionaryDecodeExec",
++    ])
++    .split(Split::InProcess)
++    .not_repeatable(),
+diff --git a/crates/lakeserve-distributed/src/prepare.rs b/crates/lakeserve-distributed/src/prepare.rs
+index 6ea64e4..0030b9a 100644
+--- a/crates/lakeserve-distributed/src/prepare.rs
++++ b/crates/lakeserve-distributed/src/prepare.rs
+@@ -32,0 +33 @@ use lakeserve_execution::row_fetch::RowFetchExec;
++use lakeserve_execution::shared_subplans::share_subplans;
+@@ -72,0 +74,2 @@ pub(crate) enum Step {
++    ShareSubplans,
++    CompressColumns,
+@@ -87,3 +90,6 @@ impl Step {
+-    /// - a stage is reused before its joins spill; orderings are restored last, right after the
+-    ///   joins that may spill, as a join that spills does not keep its order.
+-    pub(crate) const ORDER: [Step; 12] = [
++    /// - a stage is reused before its joins spill. Orderings are restored after
++    ///   spilling, as a join that spills does not keep its order;
++    /// - identify repeated work on the original, shareable columns before adding
++    ///   any execution-local dictionary. Encoding checks the new plan's input
++    ///   requirements and never changes the layout of shared rows.
++    pub(crate) const ORDER: [Step; 14] = [
+@@ -101,0 +108,2 @@ impl Step {
++        Step::ShareSubplans,
++        Step::CompressColumns,
+@@ -115,0 +124,2 @@ impl Step {
++            Step::ShareSubplans => "share_subplans",
++            Step::CompressColumns => "compress_columns",
+@@ -162 +172,5 @@ impl Step {
+-                No("whole-plan subplan reuse runs after preparation on the coordinator")
++                No("the coordinator reuses subplans of the placed query")
++            }
++            (Step::ShareSubplans, Local | CoordinatorRemainder) => Yes,
++            (Step::ShareSubplans, WorkerWhole | WorkerStage) => {
++                No("the coordinator placed the repeated work")
+@@ -169 +183 @@ impl Step {
+-                Step::SpillingJoins | Step::RestoreOrderings,
++                Step::CompressColumns | Step::SpillingJoins | Step::RestoreOrderings,
+@@ -369,0 +384,7 @@ async fn run(
++        Step::ShareSubplans => match effects(&plan)? {
++            Effects::None => share_subplans(plan, env.config.options(), &crate::runner::gathers),
++            _ => Ok(plan),
++        },
++        Step::CompressColumns => {
++            lakeserve_execution::optimizer::compression::compress(plan, env.config, &env.site)
++        }
+@@ -428 +449,3 @@ mod tests {
+-                "restore_orderings"
++                "restore_orderings",
++                "share_subplans",
++                "compress_columns"
+@@ -441,0 +465 @@ mod tests {
++            "compress_columns",
+@@ -451 +475,3 @@ mod tests {
+-                "restore_orderings"
++                "restore_orderings",
++                "share_subplans",
++                "compress_columns"
+diff --git a/crates/lakeserve-distributed/src/runner/mod.rs b/crates/lakeserve-distributed/src/runner/mod.rs
+index bb7f149..678bd02 100644
+--- a/crates/lakeserve-distributed/src/runner/mod.rs
++++ b/crates/lakeserve-distributed/src/runner/mod.rs
+@@ -52 +51,0 @@ use lakeserve_execution::reuse_rows::{keep_as_result, reuse_subplans};
+-use lakeserve_execution::shared_subplans::share_subplans;
+@@ -1105 +1104 @@ fn paging(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn
+-fn gathers(node: &Arc<dyn ExecutionPlan>) -> bool {
++pub(crate) fn gathers(node: &Arc<dyn ExecutionPlan>) -> bool {
+@@ -1127,8 +1126 @@ fn reusing_subplans(
+-    let read_only = effects(statement)? == Effects::None;
+-    // A part that the plan computes more than once is computed once, whatever is kept beyond the
+-    // query.
+-    let placed = match read_only {
+-        true => share_subplans(placed, options, &gathers)?,
+-        false => placed,
+-    };
+-    if !reuse.enabled || !reuse.subplans || !read_only {
++    if !reuse.enabled || !reuse.subplans || effects(statement)? != Effects::None {
+diff --git a/crates/lakeserve-execution/src/optimizer/columns.rs b/crates/lakeserve-execution/src/optimizer/columns.rs
+new file mode 100644
+index 0000000..9af7cc1
+--- /dev/null
++++ b/crates/lakeserve-execution/src/optimizer/columns.rs
+@@ -0,0 +1,267 @@
++//! Track columns that can travel through a plan in another representation.
++//!
++//! A use of the value anywhere on the path wins over all the aliases that merely
++//! forward it. The caller decides which sources to change and where to restore
++//! the original values. Positions stay fixed when the types change.
++
++use std::collections::{BTreeSet, HashMap};
++use std::sync::Arc;
++
++use datafusion::arrow::datatypes::SchemaRef;
++use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
++use datafusion::common::{Constraints, JoinSide, Result};
++use datafusion::physical_expr::expressions::Column;
++use datafusion::physical_expr::projection::{ProjectionMapping, ProjectionTargets};
++use datafusion::physical_expr::utils::collect_columns;
++use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
++use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
++use datafusion::physical_plan::coop::CooperativeExec;
++use datafusion::physical_plan::filter::FilterExec;
++use datafusion::physical_plan::joins::HashJoinExec;
++use datafusion::physical_plan::joins::utils::build_join_schema;
++use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
++use datafusion::physical_plan::projection::ProjectionExec;
++use datafusion::physical_plan::repartition::RepartitionExec;
++use datafusion::physical_plan::sorts::sort::SortExec;
++use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
++use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
++
++use crate::reuse_rows::recompute;
++
++/// What the nodes above a column need of it.
++#[derive(Debug, Clone, Default, PartialEq)]
++pub(super) enum Demand {
++    /// Nothing: no node reads it, and none passes it on to the top.
++    #[default]
++    None,
++    /// The top returns it at these positions, and no node reads it on the way.
++    Passed(BTreeSet<usize>),
++    /// A node reads it.
++    Read,
++}
++
++impl Demand {
++    pub(super) fn add(&mut self, other: &Demand) {
++        *self = match (std::mem::take(self), other) {
++            (Demand::Read, _) | (_, Demand::Read) => Demand::Read,
++            (Demand::Passed(mut a), Demand::Passed(b)) => {
++                a.extend(b);
++                Demand::Passed(a)
++            }
++            (Demand::None, other) => other.clone(),
++            (this, Demand::None) => this,
++        };
++    }
++}
++
++pub(super) fn read(columns: &mut [Demand], expr: &Arc<dyn PhysicalExpr>) {
++    for column in collect_columns(expr) {
++        if let Some(demand) = columns.get_mut(column.index()) {
++            *demand = Demand::Read;
++        }
++    }
++}
++
++fn projection_input(projection: &ProjectionExec, demand: &[Demand]) -> Vec<Demand> {
++    let mut input = vec![Demand::None; projection.input().schema().fields().len()];
++    for (expr, demand) in projection.expr().iter().zip(demand) {
++        match expr.expr.downcast_ref::<Column>() {
++            Some(column) => input[column.index()].add(demand),
++            None => read(&mut input, &expr.expr),
++        }
++    }
++    input
++}
++
++fn filter_input(filter: &FilterExec, demand: Vec<Demand>) -> Vec<Demand> {
++    let mut input = if let Some(projection) = filter.projection() {
++        let mut input = vec![Demand::None; filter.input().schema().fields().len()];
++        for (&column, demand) in projection.iter().zip(&demand) {
++            input[column].add(demand);
++        }
++        input
++    } else {
++        demand
++    };
++    read(&mut input, filter.predicate());
++    input
++}
++
++fn join_inputs(join: &HashJoinExec, demand: &[Demand]) -> [Vec<Demand>; 2] {
++    let (left, right) = (join.left(), join.right());
++    let (_, origins) = build_join_schema(&left.schema(), &right.schema(), join.join_type());
++    let mut sides = [
++        vec![Demand::None; left.schema().fields().len()],
++        vec![Demand::None; right.schema().fields().len()],
++    ];
++    for (position, demand) in demand.iter().enumerate() {
++        let index = match &join.projection {
++            Some(projection) => projection[position],
++            None => position,
++        };
++        let origin = &origins[index];
++        match origin.side {
++            JoinSide::Left => sides[0][origin.index].add(demand),
++            JoinSide::Right => sides[1][origin.index].add(demand),
++            JoinSide::None => {}
++        }
++    }
++    for (left, right) in join.on() {
++        read(&mut sides[0], left);
++        read(&mut sides[1], right);
++    }
++    if let Some(filter) = join.filter() {
++        for column in filter.column_indices() {
++            match column.side {
++                JoinSide::Left => sides[0][column.index] = Demand::Read,
++                JoinSide::Right => sides[1][column.index] = Demand::Read,
++                JoinSide::None => {}
++            }
++        }
++    }
++
++    sides
++}
++
++fn repartition_reads(repartition: &RepartitionExec) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
++    let mut exprs = match repartition.partitioning() {
++        Partitioning::Hash(exprs, _) => exprs.clone(),
++        Partitioning::RoundRobinBatch(_) => vec![],
++        _ => return None,
++    };
++    if repartition.preserve_order()
++        && let Some(ordering) = repartition.input().output_ordering()
++    {
++        exprs.extend(ordering.iter().map(|sort| Arc::clone(&sort.expr)));
++    }
++    Some(exprs)
++}
++
++type Plan = Arc<dyn ExecutionPlan>;
++
++/// The inputs that can pass columns through to the output. A join is also
++/// a place where a caller may choose a new representation for its build.
++pub(super) enum Inputs<'a> {
++    One(&'a Plan, Vec<Demand>),
++    Join(&'a HashJoinExec, [Vec<Demand>; 2]),
++}
++
++/// Follow all aliases and mark every value use. An unknown operator stops the
++/// walk, even if it happens to produce the same schema as its child.
++pub(super) fn inputs(node: &Plan, mut demand: Vec<Demand>) -> Option<Inputs<'_>> {
++    if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
++        return Some(Inputs::One(
++            projection.input(),
++            projection_input(projection, &demand),
++        ));
++    }
++    if let Some(filter) = node.downcast_ref::<FilterExec>() {
++        return Some(Inputs::One(filter.input(), filter_input(filter, demand)));
++    }
++    if let Some(join) = node.downcast_ref::<HashJoinExec>() {
++        return Some(Inputs::Join(join, join_inputs(join, &demand)));
++    }
++    if let Some(exchange) = node.downcast_ref::<RepartitionExec>() {
++        for expr in repartition_reads(exchange)? {
++            read(&mut demand, &expr);
++        }
++    } else if let Some(sort) = node.downcast_ref::<SortExec>() {
++        for expr in sort.expr().iter() {
++            read(&mut demand, &expr.expr);
++        }
++    } else if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
++        for expr in merge.expr().iter() {
++            read(&mut demand, &expr.expr);
++        }
++    } else if !(node.is::<CoalescePartitionsExec>()
++        || node.is::<CooperativeExec>()
++        || node.is::<GlobalLimitExec>()
++        || node.is::<LocalLimitExec>())
++    {
++        return None;
++    }
++    let children = node.children();
++    let [input] = children.as_slice() else {
++        return None;
++    };
++    Some(Inputs::One(input, demand))
++}
++
++pub(super) fn address(plan: &Plan) -> usize {
++    Arc::as_ptr(plan) as *const () as usize
++}
++
++/// Count paths including ones beyond a barrier. An unseen use of the same
++/// input must never receive a replacement meant for another branch.
++pub(super) fn visits(plan: &Plan) -> Result<HashMap<usize, usize>> {
++    let mut counts = HashMap::new();
++    plan.apply(|node| {
++        *counts.entry(address(node)).or_default() += 1;
++        Ok(TreeNodeRecursion::Continue)
++    })?;
++    Ok(counts)
++}
++
++/// Replace nodes by address, rebuilding just the paths with changed inputs.
++pub(super) fn rebuilt(node: &Plan, replaced: &HashMap<usize, Plan>) -> Result<Option<Plan>> {
++    if let Some(scan) = replaced.get(&address(node)) {
++        return Ok(Some(Arc::clone(scan)));
++    }
++    let mut changed = false;
++    let mut children = vec![];
++    for child in node.children() {
++        match rebuilt(child, replaced)? {
++            Some(child) => {
++                changed = true;
++                children.push(child);
++            }
++            None => children.push(Arc::clone(child)),
++        }
++    }
++    if !changed {
++        return Ok(None);
++    }
++    // A projection given new inputs keeps the output schema it computed of its old ones.
++    if let Some(projection) = node.downcast_ref::<ProjectionExec>()
++        && let [input] = children.as_slice()
++    {
++        let projection = ProjectionExec::try_new_with_schema_metadata(
++            projection.expr().iter().cloned(),
++            Arc::clone(input),
++            &node.schema(),
++        )?;
++        return Ok(Some(Arc::new(projection)));
++    }
++    Ok(Some(
++        Arc::clone(node).replace_children(children, recompute())?,
++    ))
++}
++
++/// Preserve equalities, ordering and partitioning of unchanged columns only. A
++/// placeholder or a dictionary code no longer satisfies the original constraints.
++pub(crate) fn unchanged_properties(
++    input: &Arc<dyn ExecutionPlan>,
++    filled: &[bool],
++    schema: &SchemaRef,
++) -> (EquivalenceProperties, Partitioning) {
++    let input_schema = input.schema();
++    let mapping: ProjectionMapping = filled
++        .iter()
++        .enumerate()
++        .filter(|(_, filled)| !**filled)
++        .map(|(position, _)| {
++            let source: Arc<dyn PhysicalExpr> =
++                Arc::new(Column::new(input_schema.field(position).name(), position));
++            let target: Arc<dyn PhysicalExpr> =
++                Arc::new(Column::new(schema.field(position).name(), position));
++            (source, ProjectionTargets::from(vec![(target, position)]))
++        })
++        .collect();
++
++    let eq = input.equivalence_properties();
++    (
++        eq.project(&mapping, Arc::clone(schema))
++            .with_constraints(Constraints::default()),
++        input.output_partitioning().project(&mapping, eq),
++    )
++}
+diff --git a/crates/lakeserve-execution/src/optimizer/compression.rs b/crates/lakeserve-execution/src/optimizer/compression.rs
+new file mode 100644
+index 0000000..ec3b1c2
+--- /dev/null
++++ b/crates/lakeserve-execution/src/optimizer/compression.rs
+@@ -0,0 +1,362 @@
++//! Execute a region of a physical plan on compact column values.
++//!
++//! Start at an equality consumer, trace aliases back through operators which
++//! only transport the values, and encode where the small side of a hash join
++//! would otherwise copy strings onto many rows. Restore the SQL types at the
++//! consumer's output. Run after placement so every dictionary, including one
++//! used by several partitions, lives entirely in one process and one attempt.
++
++mod dictionary;
++
++use std::collections::{BTreeSet, HashMap};
++use std::sync::Arc;
++
++use datafusion::arrow::datatypes::DataType;
++use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
++use datafusion::common::{Result, ScalarValue};
++use datafusion::physical_expr::expressions::{Column, Literal};
++use datafusion::physical_optimizer::sanity_checker::input_requirements_hold;
++use datafusion::physical_plan::aggregates::{
++    AggregateExec, AggregateMode, GroupClusteringMode, PhysicalGroupBy,
++};
++use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
++use datafusion::physical_plan::joins::HashJoinExec;
++use datafusion::physical_plan::repartition::RepartitionExec;
++use datafusion::physical_plan::{ExecutionPlan, Partitioning};
++use datafusion::prelude::SessionConfig;
++use lakeserve_common_datafusion::session::policy::QueryPolicy;
++use lakeserve_common_datafusion::session::topology::{Role, Site};
++use lakeserve_common_datafusion::statistics::Estimates;
++
++use self::dictionary::{Columns, Dictionary, DictionaryExec};
++use super::columns::{Demand, Inputs, address, inputs, read, rebuilt, visits};
++use crate::options::LakeserveOptions;
++use crate::reuse_rows::recompute;
++use crate::shared_subplans::SharedSubplanExec;
++
++type Plan = Arc<dyn ExecutionPlan>;
++
++/// Estimate a hash entry, a view and a reverse lookup, excluding the text.
++const BYTES_PER_LABEL: usize = 64;
++
++/// Allocate dictionaries only after splitting the query into local plans.
++/// Estimates guide admission only. Actual storage is charged to the query's
++/// memory pool, and a retry under memory pressure keeps the original plan.
++pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan> {
++    // Only a hash join build can introduce codes. Skip the statistics context
++    // and column demand analysis even for string groups on a single scan.
++    if !LakeserveOptions::of(config.options())?
++        .optimizer
++        .dictionary_encoding
++        || QueryPolicy::of(config).memory_retry
++        || !plan.exists(|node| Ok(node.is::<HashJoinExec>()))?
++    {
++        return Ok(plan);
++    }
++    let estimates = std::cell::LazyCell::new(|| Estimates::of_session(config));
++    // Leave most of the pool for the hash tables and anything above them.
++    let mut room =
++        site.process.query_memory.unwrap_or(u64::MAX) / site.concurrent.max(1) as u64 / 8;
++    // A shared producer may feed readers with different plans. Neither its
++    // partitioning nor its IDs can depend on which copy happens to run first.
++    let rewritten = Arc::clone(&plan).transform_down_up(
++        |node| {
++            if node.is::<SharedSubplanExec>() {
++                Ok(Transformed::new(node, false, TreeNodeRecursion::Jump))
++            } else {
++                Ok(Transformed::no(node))
++            }
++        },
++        |node| {
++            let Some(agg) = node.downcast_ref::<AggregateExec>() else {
++                return Ok(Transformed::no(node));
++            };
++            if matches!(
++                agg.mode(),
++                AggregateMode::Final | AggregateMode::FinalPartitioned
++            ) {
++                // Only a complete local plan exposes all users of its partitioning.
++                if matches!(site.role, Role::Local | Role::WorkerWhole)
++                    && let Some(plan) = through_final(agg)?
++                {
++                    return Ok(Transformed::yes(plan));
++                }
++                return Ok(Transformed::no(node));
++            }
++            if !agg
++                .schema()
++                .fields()
++                .iter()
++                .take(agg.group_expr().expr().len())
++                .any(|f| string(f.data_type()))
++            {
++                return Ok(Transformed::no(node));
++            }
++            let mut region = Region {
++                estimates: &estimates,
++                batch_size: config.batch_size(),
++                room,
++                replacements: HashMap::new(),
++                decode: vec![],
++            };
++            match region.aggregate(agg)? {
++                Some(new) => {
++                    room = region.room;
++                    Ok(Transformed::yes(new))
++                }
++                None => Ok(Transformed::no(node)),
++            }
++        },
++    );
++    match rewritten {
++        Ok(new) if !new.transformed || input_requirements_hold(&new.data) => Ok(new.data),
++        // In particular, a parent may still need the original string hash.
++        Ok(_) => Ok(plan),
++        // A prepared build, for example, cannot accept a different input.
++        Err(error) => {
++            log::debug!("keeping original column representations: {error}");
++            Ok(plan)
++        }
++    }
++}
++
++fn unordered(agg: &AggregateExec) -> bool {
++    agg.limit_options().is_none()
++        && agg.dynamic_expressions_produced().is_empty()
++        && agg.group_clustering_mode() == &GroupClusteringMode::None
++}
++
++/// A matching two-phase aggregate can hash and merge codes locally. No other
++/// branch may use that hash as the partitioning of the restored strings (the
++/// decoder drops that property and the caller checks all input requirements).
++fn through_final(agg: &AggregateExec) -> Result<Option<Plan>> {
++    let exchange = agg.input();
++    let decoded = if let Some(hash) = exchange.downcast_ref::<RepartitionExec>() {
++        let Partitioning::Hash(exprs, _) = hash.partitioning() else {
++            return Ok(None);
++        };
++        if hash.preserve_order() || !exprs.iter().all(|expr| expr.is::<Column>()) {
++            return Ok(None);
++        }
++        hash.input()
++    } else if let Some(merge) = exchange.downcast_ref::<CoalescePartitionsExec>() {
++        merge.input()
++    } else {
++        return Ok(None);
++    };
++    let Some((encoded, columns)) = DictionaryExec::decoder(decoded) else {
++        return Ok(None);
++    };
++    let Some(partial) = encoded.downcast_ref::<AggregateExec>() else {
++        return Ok(None);
++    };
++    if partial.mode() != &AggregateMode::Partial
++        || !unordered(agg)
++        || partial.group_expr().as_final() != *agg.group_expr()
++    {
++        return Ok(None);
++    }
++    let input = Arc::clone(exchange).replace_children(vec![Arc::clone(encoded)], recompute())?;
++    let result = AggregateExec::try_new(
++        *agg.mode(),
++        agg.group_expr().clone(),
++        agg.aggr_expr().to_vec(),
++        agg.filter_expr().to_vec(),
++        input,
++        partial.input_schema(),
++    )?
++    .with_keeps_aggregating(agg.keeps_aggregating());
++    DictionaryExec::decode(Arc::new(result), columns.clone(), agg.schema()).map(Some)
++}
++
++struct Region<'a> {
++    estimates: &'a Estimates<'a>,
++    batch_size: usize,
++    room: u64,
++    replacements: HashMap<usize, Plan>,
++    decode: Columns,
++}
++
++fn string(t: &DataType) -> bool {
++    matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
++}
++
++impl Region<'_> {
++    fn aggregate(&mut self, agg: &AggregateExec) -> Result<Option<Plan>> {
++        let group = agg.group_expr();
++        if !matches!(
++            agg.mode(),
++            AggregateMode::Partial | AggregateMode::Single | AggregateMode::SinglePartitioned
++        ) || !unordered(agg)
++        {
++            return Ok(None);
++        }
++
++        // Only plain keys accept codes. If a value is also used by a filter,
++        // an aggregate function or a computed key, the original is needed.
++        let mut demand = vec![Demand::None; agg.input().schema().fields().len()];
++        for (index, (expr, _)) in group.expr().iter().enumerate() {
++            if let Some(column) = expr.downcast_ref::<Column>() {
++                demand[column.index()].add(&Demand::Passed(BTreeSet::from([index])));
++            } else {
++                read(&mut demand, expr);
++            }
++        }
++        for aggregate in agg.aggr_expr() {
++            let args = aggregate.all_expressions();
++            for expr in args.args.iter().chain(&args.order_by_exprs) {
++                read(&mut demand, expr);
++            }
++        }
++        for expr in agg.filter_expr().iter().flatten() {
++            read(&mut demand, expr);
++        }
++        let Some(input) = self.rewrite(agg.input(), demand)? else {
++            return Ok(None);
++        };
++
++        // ROLLUP, CUBE and GROUPING SETS add real NULL columns for keys
++        // absent from a set. Their types change with the keys; masks and the
++        // grouping ID do not.
++        let mut nulls = group.null_expr().to_vec();
++        if !nulls.is_empty() {
++            for (index, _) in &self.decode {
++                let Some((expr, _)) = nulls.get_mut(*index) else {
++                    return Ok(None);
++                };
++                if !expr
++                    .downcast_ref::<Literal>()
++                    .is_some_and(|lit| lit.value().is_null())
++                {
++                    return Ok(None);
++                }
++                *expr = Arc::new(Literal::new(ScalarValue::UInt32(None)));
++            }
++        }
++        let keys = PhysicalGroupBy::new(
++            group.expr().to_vec(),
++            nulls,
++            group.groups().to_vec(),
++            group.has_grouping_set(),
++        );
++        let encoded = AggregateExec::try_new(
++            *agg.mode(),
++            keys,
++            agg.aggr_expr().to_vec(),
++            agg.filter_expr().to_vec(),
++            Arc::clone(&input),
++            input.schema(),
++        )?
++        .with_keeps_aggregating(agg.keeps_aggregating());
++        let decode = DictionaryExec::decode(
++            Arc::new(encoded),
++            std::mem::take(&mut self.decode),
++            agg.schema(),
++        )?;
++        Ok(Some(decode))
++    }
++
++    fn rewrite(&mut self, input: &Plan, demand: Vec<Demand>) -> Result<Option<Plan>> {
++        self.find(input, demand)?;
++        if self.replacements.is_empty() {
++            return Ok(None);
++        }
++        // A shared input could also feed an operator outside the path we
++        // inspected. Never replace it by address in both places.
++        let reached = visits(input)?;
++        if self
++            .replacements
++            .keys()
++            .any(|id| reached.get(id) != Some(&1))
++        {
++            return Ok(None);
++        }
++        rebuilt(input, &self.replacements)
++    }
++
++    fn find(&mut self, node: &Plan, demand: Vec<Demand>) -> Result<()> {
++        if !demand
++            .iter()
++            .zip(node.schema().fields())
++            .any(|(d, f)| matches!(d, Demand::Passed(_)) && string(f.data_type()))
++        {
++            return Ok(());
++        }
++        match inputs(node, demand) {
++            Some(Inputs::One(child, demand)) => self.find(child, demand)?,
++            Some(Inputs::Join(join, [left, right])) => {
++                if !self.encode_build(node, join, &left)? {
++                    self.find(join.left(), left)?;
++                }
++                self.find(join.right(), right)?;
++            }
++            None => {}
++        }
++        Ok(())
++    }
++
++    /// Charge at least a batch of work for setup. Each build string must
++    /// avoid several copies and hashes to pay for interning and recovery.
++    fn encode_build(
++        &mut self,
++        output: &Plan,
++        join: &HashJoinExec,
++        demand: &[Demand],
++    ) -> Result<bool> {
++        let build = join.left();
++        let schema = build.schema();
++        let candidates = demand
++            .iter()
++            .enumerate()
++            .filter_map(|(column, d)| match d {
++                Demand::Passed(groups) if string(schema.field(column).data_type()) => {
++                    Some((column, groups))
++                }
++                _ => None,
++            })
++            .collect::<Vec<_>>();
++        if candidates.is_empty() {
++            return Ok(false);
++        }
++        let Some(rows) = self.estimates.rows(build) else {
++            return Ok(false);
++        };
++        let Some(probes) = self.estimates.rows(join.right()) else {
++            return Ok(false);
++        };
++        // Only rows that survive the join carry a label. A selective join
++        // can examine millions of probes and return very few build rows.
++        let enough = |n: usize| n >= self.batch_size && rows <= n / 8;
++        if rows == 0
++            || rows > u32::MAX as usize
++            || !enough(probes)
++            || self.estimates.rows(output).is_some_and(|n| !enough(n))
++        {
++            return Ok(false);
++        }
++        // Assume no repetition on the build side.
++        let bytes = (rows as u64)
++            .saturating_mul(BYTES_PER_LABEL as u64)
++            .saturating_mul(candidates.len() as u64)
++            .saturating_add(self.estimates.bytes(build).unwrap_or(0) as u64);
++        if bytes > self.room {
++            return Ok(false);
++        }
++        self.room -= bytes;
++        let mut columns = vec![];
++        for (column, groups) in candidates {
++            let dict = Dictionary::new(&schema.fields()[column])?;
++            self.decode
++                .extend(groups.iter().map(|&i| (i, dict.clone())));
++            columns.push((column, dict));
++        }
++        self.replacements.insert(
++            address(build),
++            DictionaryExec::encode(Arc::clone(build), columns),
++        );
++        Ok(true)
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/lakeserve-execution/src/optimizer/compression/dictionary.rs b/crates/lakeserve-execution/src/optimizer/compression/dictionary.rs
+new file mode 100644
+index 0000000..546cc1d
+--- /dev/null
++++ b/crates/lakeserve-execution/src/optimizer/compression/dictionary.rs
+@@ -0,0 +1,607 @@
++//! Paired, execution-local changes of representation. Keys are ordinary nullable
++//! UInt32 columns between the two endpoints. In particular a spill within the
++//! region needs no new format. Neither endpoint is fingerprintable: cached rows
++//! containing IDs must never be used with another execution's dictionary.
++
++use std::fmt::{self, Formatter};
++use std::sync::{Arc, Mutex};
++
++use datafusion::arrow::array::{
++    Array, ArrayRef, AsArray, RecordBatch, UInt32Array, new_null_array,
++};
++use datafusion::arrow::compute::{TakeOptions, concat, max, take};
++use datafusion::arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, UInt32Type};
++use datafusion::common::tree_node::TreeNodeRecursion;
++use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
++use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
++use datafusion::execution::{SendableRecordBatchStream, TaskContext};
++use datafusion::logical_expr::GroupSelection;
++use datafusion::physical_expr::PhysicalExpr;
++use datafusion::physical_expr_common::distinct_views::distinct_views;
++use datafusion::physical_plan::aggregates::group_values::{GroupValues, new_group_values};
++use datafusion::physical_plan::aggregates::order::GroupClustering;
++use datafusion::physical_plan::metrics::{
++    BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput,
++};
++use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
++use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
++use futures::StreamExt;
++
++use super::{BYTES_PER_LABEL, Plan};
++use crate::optimizer::columns::unchanged_properties;
++
++/// All partitions of one source column share one append-only numbering. The same
++/// string can have different Parquet dictionary indices even within a single file.
++#[derive(Clone)]
++pub(super) struct Dictionary(Arc<Mutex<Option<State>>>);
++
++fn failed_build() -> DataFusionError {
++    DataFusionError::ResourcesExhausted("dictionary build already failed".into())
++}
++
++struct State {
++    groups: Box<dyn GroupValues>,
++    snapshot: Option<Arc<Snapshot>>,
++    reservation: Option<MemoryReservation>,
++}
++
++// The gather of one partition can outlive this snapshot in the dictionary
++// if another partition adds a label. Charge it until its last reader leaves.
++struct Snapshot {
++    values: ArrayRef,
++    _reservation: MemoryReservation,
++}
++
++impl State {
++    /// A take of a view retains the snapshot's text buffers. Share those
++    /// buffers across extensions so batches from earlier partitions don't
++    /// each pin a separate copy of all the strings seen so far.
++    fn refresh(&mut self) -> Result<Arc<Snapshot>> {
++        let prefix = self
++            .snapshot
++            .take()
++            .filter(|s| s.values.data_type() == &DataType::Utf8View);
++        let reservation = self
++            .reservation
++            .as_ref()
++            .ok_or_else(|| internal_datafusion_err!("missing dictionary for non-null IDs"))?
++            .new_empty();
++        // The prefix still holds its reservation while we build the new views.
++        let shared = prefix.as_ref().map_or(0, |s| {
++            s.values
++                .as_string_view()
++                .data_buffers()
++                .iter()
++                .map(|b| b.len())
++                .sum()
++        });
++        let estimate = self.groups.size().saturating_sub(shared);
++        reservation.try_grow_ahead(estimate)?;
++        let len = self.groups.len();
++        let indices;
++        let selection = if let Some(prefix) = &prefix {
++            indices = (prefix.values.len()..len).collect::<Vec<_>>();
++            GroupSelection::try_from_indices(&indices, len)?
++        } else {
++            GroupSelection::all(len)
++        };
++        let mut values = self
++            .groups
++            .values_preserving(selection)?
++            .pop()
++            .ok_or_else(|| internal_datafusion_err!("missing dictionary values"))?;
++        if let Some(prefix) = prefix {
++            // Avoid retaining a fresh builder's capacity for each small extension.
++            if let Some(suffix) = Arc::get_mut(&mut values) {
++                suffix.shrink_to_fit();
++            }
++            values = concat(&[prefix.values.as_ref(), values.as_ref()])?;
++        }
++        reservation.backed(estimate);
++        reservation.try_resize(values.get_array_memory_size())?;
++        let snapshot = Arc::new(Snapshot {
++            values,
++            _reservation: reservation,
++        });
++        self.snapshot = Some(Arc::clone(&snapshot));
++        Ok(snapshot)
++    }
++}
++
++impl Dictionary {
++    pub(super) fn new(field: &FieldRef) -> Result<Self> {
++        let schema = Arc::new(Schema::new(vec![Arc::clone(field)]));
++        let mut groups = new_group_values(schema, &GroupClustering::None)?;
++        if !groups.supports_values_preserving() {
++            return internal_err!("cannot recover dictionary values for {field}");
++        }
++        // Planning has no execution pool yet. Don't retain the string maps'
++        // initial table and buffer allocations until the first batch arrives.
++        groups.clear_shrink(0);
++        let state = State {
++            groups,
++            snapshot: None,
++            reservation: None,
++        };
++        Ok(Self(Arc::new(Mutex::new(Some(state)))))
++    }
++
++    /// Different substrings can overlap in one buffer. Count their logical
++    /// lengths, discounting repeated views of the same dictionary page value
++    /// when the sum exceeds the size of the buffers.
++    fn value_bytes(array: &ArrayRef) -> Result<usize> {
++        if *array.data_type() != DataType::Utf8View {
++            return Ok(array.to_data().get_slice_memory_size()?);
++        }
++        let view = array.as_string_view();
++        let bytes = view.total_buffer_bytes_used();
++        if bytes > view.data_buffers().iter().map(|b| b.len()).sum()
++            && let Some(distinct) = distinct_views(view)?
++        {
++            return Ok(distinct.values.as_string_view().total_buffer_bytes_used());
++        }
++        Ok(bytes)
++    }
++
++    fn encode(&self, array: &ArrayRef, context: &TaskContext) -> Result<ArrayRef> {
++        let ids = {
++            let mut slot = self
++                .0
++                .lock()
++                .map_err(|_| internal_datafusion_err!("poisoned dictionary"))?;
++            // On failure drop the map and its reservation together, even if the
++            // plan lives on. No other partition can restart the numbering.
++            let mut state = slot.take().ok_or_else(failed_build)?;
++            let groups = &mut state.groups;
++            let reservation = state.reservation.get_or_insert_with(|| {
++                MemoryConsumer::new("DictionaryEncode").register(context.memory_pool())
++            });
++            // The string maps report their current size from size_to_intern.
++            // Reserve per-row space before any scratch work on repeated views,
++            // then reserve the text itself before copying it.
++            reservation.try_resize(groups.size_to_intern(array.len()))?;
++            let entries = array.len().saturating_mul(BYTES_PER_LABEL);
++            reservation.try_grow_ahead(entries)?;
++            let bytes = Self::value_bytes(array)?;
++            // An underestimate must lead to a memory retry, never a truncated
++            // key or an overflow in the 32-bit offsets of a Utf8 value buffer.
++            if groups.len().saturating_add(array.len()) > u32::MAX as usize
++                || (*array.data_type() == DataType::Utf8
++                    && groups.size().saturating_add(bytes) > i32::MAX as usize)
++            {
++                return Err(DataFusionError::ResourcesExhausted(
++                    "dictionary too large".into(),
++                ));
++            }
++            if bytes != 0 {
++                reservation.try_grow_ahead(bytes)?;
++            }
++            let mut ids = Vec::with_capacity(array.len());
++            groups.intern(std::slice::from_ref(array), &mut ids)?;
++            // Reconcile capacity changes, including a possible rehash.
++            reservation.backed(entries.saturating_add(bytes));
++            reservation.try_resize(groups.size())?;
++            *slot = Some(state);
++            ids
++        };
++        // NULL is a real null bit (including after an outer join or a grouping set).
++        let keys = ids.into_iter().map(|id| id as u32).collect::<Vec<_>>();
++        Ok(Arc::new(UInt32Array::new(
++            keys.into(),
++            array.nulls().cloned(),
++        )))
++    }
++
++    fn decode(&self, array: &ArrayRef, data_type: &DataType) -> Result<ArrayRef> {
++        if array.null_count() == array.len() {
++            return Ok(new_null_array(data_type, array.len()));
++        }
++        // Do the gather outside the lock so all partitions can decode concurrently.
++        let snapshot = {
++            let mut state = self
++                .0
++                .lock()
++                .map_err(|_| internal_datafusion_err!("poisoned dictionary"))?;
++            let state = state.as_mut().ok_or_else(failed_build)?;
++            // An earlier build partition may still be decoding its own labels
++            // while another appends more. Only a new ID requires a new copy.
++            if let Some(snapshot) = &state.snapshot
++                && (snapshot.values.len() == state.groups.len()
++                    || max(array.as_primitive::<UInt32Type>())
++                        .is_none_or(|id| (id as usize) < snapshot.values.len()))
++            {
++                Arc::clone(snapshot)
++            } else {
++                state.refresh()?
++            }
++        };
++        Ok(take(
++            snapshot.values.as_ref(),
++            array.as_ref(),
++            Some(TakeOptions { check_bounds: true }),
++        )?)
++    }
++}
++
++pub(super) type Columns = Vec<(usize, Dictionary)>;
++
++#[derive(Clone, Copy)]
++enum Direction {
++    Encode,
++    Decode,
++}
++
++pub(super) struct DictionaryExec {
++    input: Plan,
++    columns: Columns,
++    direction: Direction,
++    properties: Arc<PlanProperties>,
++    metrics: ExecutionPlanMetricsSet,
++}
++
++impl DictionaryExec {
++    pub(super) fn decoder(plan: &Plan) -> Option<(&Plan, &Columns)> {
++        let node = plan.downcast_ref::<Self>()?;
++        matches!(node.direction, Direction::Decode).then_some((&node.input, &node.columns))
++    }
++
++    fn encoded_schema(schema: &SchemaRef, columns: &Columns) -> SchemaRef {
++        let mut fields = schema.fields().to_vec();
++        for (index, _) in columns {
++            fields[*index] = Arc::new(
++                schema
++                    .field(*index)
++                    .clone()
++                    .with_data_type(DataType::UInt32),
++            );
++        }
++        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
++    }
++
++    pub(super) fn encode(input: Plan, columns: Columns) -> Plan {
++        let schema = Self::encoded_schema(&input.schema(), &columns);
++        Self::wrap(input, columns, Direction::Encode, schema)
++    }
++
++    pub(super) fn decode(input: Plan, columns: Columns, schema: SchemaRef) -> Result<Plan> {
++        // A change to a projection, a grouping key or an aggregate state must not
++        // silently reinterpret another column as an ID.
++        if Self::encoded_schema(&schema, &columns) != input.schema() {
++            return internal_err!("unexpected columns at dictionary decode");
++        }
++        Ok(Self::wrap(input, columns, Direction::Decode, schema))
++    }
++
++    fn wrap(input: Plan, columns: Columns, direction: Direction, schema: SchemaRef) -> Plan {
++        let mut changed = vec![false; schema.fields().len()];
++        for (index, _) in &columns {
++            changed[*index] = true;
++        }
++        let (eq, partitioning) = unchanged_properties(&input, &changed, &schema);
++        let properties = PlanProperties::new(
++            eq,
++            partitioning,
++            input.properties().emission_type,
++            input.properties().boundedness,
++        );
++        Arc::new(Self {
++            input,
++            columns,
++            direction,
++            properties: Arc::new(properties),
++            metrics: ExecutionPlanMetricsSet::new(),
++        })
++    }
++}
++
++impl fmt::Debug for DictionaryExec {
++    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
++        self.fmt_as(DisplayFormatType::Default, f)
++    }
++}
++
++impl DisplayAs for DictionaryExec {
++    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
++        let schema = self.schema();
++        let names = self
++            .columns
++            .iter()
++            .map(|(i, _)| schema.field(*i).name().as_str())
++            .collect::<Vec<_>>();
++        write!(f, "{}: [{}]", self.name(), names.join(", "))
++    }
++}
++
++impl ExecutionPlan for DictionaryExec {
++    fn name(&self) -> &'static str {
++        match self.direction {
++            Direction::Encode => "DictionaryEncodeExec",
++            Direction::Decode => "DictionaryDecodeExec",
++        }
++    }
++
++    fn properties(&self) -> &Arc<PlanProperties> {
++        &self.properties
++    }
++
++    fn children(&self) -> Vec<&Plan> {
++        vec![&self.input]
++    }
++
++    fn apply_expressions(
++        &self,
++        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
++    ) -> Result<TreeNodeRecursion> {
++        Ok(TreeNodeRecursion::Continue)
++    }
++
++    fn maintains_input_order(&self) -> Vec<bool> {
++        vec![true]
++    }
++
++    fn with_new_children(self: Arc<Self>, children: Vec<Plan>) -> Result<Plan> {
++        let [input] = children.as_slice() else {
++            return internal_err!("{} needs one input", self.name());
++        };
++        if input.schema() != self.input.schema() {
++            return internal_err!("{} input changed type", self.name());
++        }
++        Ok(Self::wrap(
++            Arc::clone(input),
++            self.columns.clone(),
++            self.direction,
++            self.schema(),
++        ))
++    }
++
++    fn execute(
++        &self,
++        partition: usize,
++        context: Arc<TaskContext>,
++    ) -> Result<SendableRecordBatchStream> {
++        let input = self.input.execute(partition, Arc::clone(&context))?;
++        let columns = self.columns.clone();
++        let direction = self.direction;
++        let schema = self.schema();
++        let metrics = BaselineMetrics::new(&self.metrics, partition);
++        let stream = input.map(move |batch| {
++            let batch = batch?;
++            let _timer = metrics.elapsed_compute().timer();
++            let mut arrays = batch.columns().to_vec();
++            for (i, dictionary) in &columns {
++                arrays[*i] = match direction {
++                    Direction::Encode => dictionary.encode(batch.column(*i), &context)?,
++                    Direction::Decode => {
++                        dictionary.decode(batch.column(*i), schema.field(*i).data_type())?
++                    }
++                };
++            }
++            Ok(RecordBatch::try_new(Arc::clone(&schema), arrays)?.record_output(&metrics))
++        });
++        Ok(Box::pin(RecordBatchStreamAdapter::new(
++            self.schema(),
++            stream,
++        )))
++    }
++
++    fn metrics(&self) -> Option<MetricsSet> {
++        Some(self.metrics.clone_inner())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use datafusion::arrow::array::{StringArray, StringViewArray, StringViewBuilder};
++    use datafusion::arrow::buffer::Buffer;
++    use datafusion::arrow::datatypes::Field;
++    use datafusion::execution::memory_pool::GreedyMemoryPool;
++    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
++
++    use super::*;
++
++    fn context(bytes: usize) -> Result<TaskContext> {
++        Ok(TaskContext::default().with_runtime(
++            RuntimeEnvBuilder::new()
++                .with_memory_pool(Arc::new(GreedyMemoryPool::new(bytes)))
++                .build_arc()?,
++        ))
++    }
++
++    fn dictionary(t: DataType) -> Result<Dictionary> {
++        Dictionary::new(&Arc::new(Field::new("label", t, true)))
++    }
++
++    #[test]
++    fn extending_after_a_decode_keeps_existing_ids_and_releases_memory() -> Result<()> {
++        let ctx = context(4 << 20)?;
++        let d = dictionary(DataType::Utf8View)?;
++        let values: ArrayRef = Arc::new(StringViewArray::from(vec![
++            Some("a long string with a prefix"),
++            None,
++            Some(""),
++        ]));
++        let first = d.encode(&values, &ctx)?;
++        let before = ctx.memory_pool().reserved();
++        assert!(before > 0);
++        assert_eq!(
++            d.decode(&first, values.data_type())?.as_ref(),
++            values.as_ref()
++        );
++        assert!(ctx.memory_pool().reserved() > before);
++        let more: ArrayRef = Arc::new(StringViewArray::from(vec![
++            Some("a long string with a suffix"),
++            Some(""),
++            None,
++        ]));
++        let second = d.encode(&more, &ctx)?;
++        // A partition still using the first IDs needs no new snapshot.
++        let held = ctx.memory_pool().reserved();
++        assert_eq!(
++            d.decode(&first, values.data_type())?.as_ref(),
++            values.as_ref()
++        );
++        assert_eq!(ctx.memory_pool().reserved(), held);
++        assert_eq!(first.slice(2, 1).as_ref(), second.slice(1, 1).as_ref());
++        assert_eq!(d.decode(&second, more.data_type())?.as_ref(), more.as_ref());
++        assert_eq!(
++            d.decode(&first, values.data_type())?.as_ref(),
++            values.as_ref()
++        );
++        drop(d);
++        assert_eq!(ctx.memory_pool().reserved(), 0);
++        Ok(())
++    }
++
++    #[test]
++    fn extending_a_view_dictionary_shares_text_with_outstanding_batches() -> Result<()> {
++        let ctx = context(4 << 20)?;
++        let d = dictionary(DataType::Utf8View)?;
++        let initial: ArrayRef = Arc::new(StringViewArray::from(vec!["first long label"]));
++        let first = d.encode(&initial, &ctx)?;
++        let held = d.decode(&first, initial.data_type())?;
++        let buffer = &held.as_string_view().data_buffers()[0];
++        for i in 0..8 {
++            let more: ArrayRef = Arc::new(StringViewArray::from(vec![
++                Some(format!("a new long label {i}")),
++                None,
++                Some("first long label".to_owned()),
++            ]));
++            let ids = d.encode(&more, &ctx)?;
++            let next = d.decode(&ids, more.data_type())?;
++            assert_eq!(next.as_ref(), more.as_ref());
++            assert!(next.as_string_view().data_buffers()[0].ptr_eq(buffer));
++        }
++        assert_eq!(held.as_ref(), initial.as_ref());
++        Ok(())
++    }
++
++    #[test]
++    fn empty_build_accepts_only_null_keys_and_pool_denial_is_recoverable() -> Result<()> {
++        let d = dictionary(DataType::Utf8)?;
++        let nulls = new_null_array(&DataType::UInt32, 17);
++        let result = d.decode(&nulls, &DataType::Utf8)?;
++        assert_eq!(result.null_count(), 17);
++        assert_eq!(result.data_type(), &DataType::Utf8);
++        let bad: ArrayRef = Arc::new(UInt32Array::from(vec![100]));
++        assert!(d.decode(&bad, &DataType::Utf8).is_err());
++        let data: ArrayRef = Arc::new(StringArray::from(vec!["one"]));
++        let tiny = context(1)?;
++        assert!(matches!(
++            d.encode(&data, &tiny),
++            Err(DataFusionError::ResourcesExhausted(_))
++        ));
++        drop(d);
++        assert_eq!(tiny.memory_pool().reserved(), 0);
++        let d = dictionary(DataType::Utf8)?;
++        d.encode(&data, &context(4 << 20)?)?;
++        assert!(d.decode(&bad, &DataType::Utf8).is_err());
++        Ok(())
++    }
++
++    #[test]
++    fn refused_growth_releases_the_failed_dictionary_and_never_recycles_ids() -> Result<()> {
++        let ctx = context(256 << 10)?;
++        // A whole MiB fails up front. A little over 128 KiB fits the estimate
++        // but the map rounds its buffer up to 256 KiB before reconciliation.
++        for len in [1 << 20, (128 << 10) + 1] {
++            let d = dictionary(DataType::Utf8)?;
++            let small: ArrayRef = Arc::new(StringArray::from(vec!["first"]));
++            let keys = d.encode(&small, &ctx)?;
++            d.decode(&keys, small.data_type())?;
++
++            let large: ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(len)]));
++            assert!(matches!(
++                d.encode(&large, &ctx),
++                Err(DataFusionError::ResourcesExhausted(_))
++            ));
++            // The plan and other partitions can outlive the failing stream.
++            assert_eq!(ctx.memory_pool().reserved(), 0);
++            assert!(matches!(
++                d.encode(&small, &ctx),
++                Err(DataFusionError::ResourcesExhausted(_))
++            ));
++            assert!(matches!(
++                d.decode(&keys, small.data_type()),
++                Err(DataFusionError::ResourcesExhausted(_))
++            ));
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn a_small_slice_does_not_charge_the_whole_input_buffer() -> Result<()> {
++        let ctx = context(256 << 10)?;
++        let large = "x".repeat(1 << 20);
++        for array in [
++            Arc::new(StringArray::from(vec![large.as_str(), "tail"])) as ArrayRef,
++            Arc::new(StringViewArray::from(vec![large.as_str(), "tail"])),
++        ] {
++            let small = array.slice(1, 1);
++            assert!(small.get_buffer_memory_size() > 256 << 10);
++            let d = dictionary(small.data_type().clone())?;
++            let keys = d.encode(&small, &ctx)?;
++            let values = d.decode(&keys, small.data_type())?;
++            assert_eq!(values.as_ref(), small.as_ref());
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn overlapping_substrings_are_charged_before_interning() -> Result<()> {
++        // A different prefix of one dictionary entry per row. The backing
++        // buffer is small, but interning copies each distinct prefix.
++        let mut builder = StringViewBuilder::new();
++        let bytes = 32 * 1024;
++        let block = builder.append_block(Buffer::from(vec![b'x'; bytes as usize]));
++        let lengths = bytes - 511..=bytes;
++        for len in lengths.clone() {
++            builder.try_append_view(block, 0, len)?;
++        }
++        let input: ArrayRef = Arc::new(builder.finish());
++        assert_eq!(
++            Dictionary::value_bytes(&input)?,
++            lengths.sum::<u32>() as usize
++        );
++        let ctx = context(256 << 10)?;
++        let d = dictionary(DataType::Utf8View)?;
++        assert!(matches!(
++            d.encode(&input, &ctx),
++            Err(DataFusionError::ResourcesExhausted(_))
++        ));
++        assert_eq!(ctx.memory_pool().reserved(), 0);
++        Ok(())
++    }
++
++    #[test]
++    fn repeated_views_fit_and_a_refused_snapshot_can_be_retried() -> Result<()> {
++        let limit = 256 << 10;
++        let ctx = context(limit)?;
++        let d = dictionary(DataType::Utf8View)?;
++        let page = StringViewArray::from(vec!["a".repeat(2048)]);
++        let input = take(&page, &UInt32Array::from(vec![0; 1024]), None)?;
++        let keys = d.encode(&input, &ctx)?;
++        let held = ctx.memory_pool().reserved();
++        let other = MemoryConsumer::new("other").register(ctx.memory_pool());
++        other.try_grow(limit - held)?;
++        assert!(matches!(
++            d.decode(&keys, input.data_type()),
++            Err(DataFusionError::ResourcesExhausted(_))
++        ));
++        drop(other);
++        assert_eq!(ctx.memory_pool().reserved(), held);
++        assert_eq!(d.decode(&keys, input.data_type())?.as_ref(), input.as_ref());
++        Ok(())
++    }
++
++    #[test]
++    fn ids_are_not_limited_to_a_page_or_sixteen_bits() -> Result<()> {
++        let ctx = context(64 << 20)?;
++        let d = dictionary(DataType::Utf8)?;
++        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
++            (0..70000).map(|i| format!("account/{i:06}")),
++        ));
++        let ids = d.encode(&values, &ctx)?;
++        assert_eq!(d.decode(&ids, &DataType::Utf8)?.as_ref(), values.as_ref());
++        Ok(())
++    }
++}
+diff --git a/crates/lakeserve-execution/src/optimizer/compression/tests.rs b/crates/lakeserve-execution/src/optimizer/compression/tests.rs
+new file mode 100644
+index 0000000..03b3e37
+--- /dev/null
++++ b/crates/lakeserve-execution/src/optimizer/compression/tests.rs
+@@ -0,0 +1,590 @@
++use datafusion::arrow::array::{
++    Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
++};
++use datafusion::arrow::compute::{
++    SortColumn, concat_batches, lexsort_to_indices, take_record_batch,
++};
++use datafusion::arrow::datatypes::{Field, Schema};
++use datafusion::common::{JoinType, NullEquality};
++use datafusion::datasource::memory::MemorySourceConfig;
++use datafusion::execution::TaskContext;
++use datafusion::functions_aggregate::count::count_udaf;
++use datafusion::functions_aggregate::sum::sum_udaf;
++use datafusion::logical_expr::Operator;
++use datafusion::physical_expr::aggregate::AggregateExprBuilder;
++use datafusion::physical_expr::expressions::{binary, col, lit};
++use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
++use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
++use datafusion::physical_plan::filter::FilterExecBuilder;
++use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
++use datafusion::physical_plan::projection::ProjectionExec;
++use datafusion::physical_plan::repartition::RepartitionExec;
++use datafusion::physical_plan::union::UnionExec;
++use datafusion::physical_plan::{Partitioning, collect, displayable};
++use lakeserve_common_datafusion::session::topology::{ProcessResources, Role};
++
++use super::*;
++use crate::options::default_session_options;
++use crate::reuse_rows::none_remote;
++use crate::shared_subplans::share_subplans;
++use crate::test_source::Source;
++
++fn site() -> Site {
++    Site {
++        role: Role::Local,
++        process: ProcessResources::with_cores(3),
++        processes: 1,
++        concurrent: 1,
++    }
++}
++
++fn config() -> SessionConfig {
++    SessionConfig::from(default_session_options())
++        .with_target_partitions(3)
++        .with_batch_size(128)
++}
++
++// Each build partition sees the labels in a different order. Include real NULLs,
++// missing dimension rows, duplicate labels and keys longer than an inline view.
++fn joined(partitioned: bool, probes: usize) -> Result<Plan> {
++    let labels = [
++        Some(""),
++        None,
++        Some("é\0♫"),
++        Some("the same prefix, a"),
++        Some("the same prefix, b"),
++    ];
++    let build = Arc::new(Schema::new(vec![
++        Field::new("key", DataType::Int32, false),
++        Field::new("a", DataType::Utf8View, true),
++        Field::new("b", DataType::Utf8, true),
++        Field::new("c", DataType::LargeUtf8, true),
++    ]));
++    let probe = Arc::new(Schema::new(vec![
++        Field::new("fk", DataType::Int32, false),
++        Field::new("value", DataType::Int64, false),
++    ]));
++    let mut dimensions = vec![];
++    let mut facts = vec![];
++    for p in 0..3 {
++        let column = |stride: usize| {
++            (0..32)
++                .map(|i| labels[(i / stride + p) % labels.len()])
++                .collect::<Vec<_>>()
++        };
++        dimensions.push(vec![RecordBatch::try_new(
++            Arc::clone(&build),
++            vec![
++                Arc::new(Int32Array::from_iter_values(
++                    (0..32).map(|i| (p * 32 + i) as i32),
++                )),
++                Arc::new(StringViewArray::from(column(1))),
++                Arc::new(StringArray::from(column(3))),
++                Arc::new(LargeStringArray::from(column(5))),
++            ],
++        )?]);
++        facts.push(vec![RecordBatch::try_new(
++            Arc::clone(&probe),
++            vec![
++                Arc::new(Int32Array::from_iter_values(
++                    (0..probes).map(|i| ((i + p) % 101) as i32),
++                )),
++                Arc::new(Int64Array::from_iter_values(
++                    (0..probes).map(|i| (i * p) as i64 - 7),
++                )),
++            ],
++        )?]);
++    }
++    let mut left: Plan = Arc::new(Source::over(
++        Some(0),
++        MemorySourceConfig::try_new_exec(&dimensions, build, None)?,
++    ));
++    let mut right: Plan = Arc::new(Source::over(
++        Some(probes as u64),
++        MemorySourceConfig::try_new_exec(&facts, probe, None)?,
++    ));
++    let l = col("key", &left.schema())?;
++    let r = col("fk", &right.schema())?;
++    let mode = if partitioned {
++        left = Arc::new(RepartitionExec::try_new(
++            left,
++            Partitioning::Hash(vec![l.clone()], 3),
++        )?);
++        right = Arc::new(RepartitionExec::try_new(
++            right,
++            Partitioning::Hash(vec![r.clone()], 3),
++        )?);
++        PartitionMode::Partitioned
++    } else {
++        left = Arc::new(CoalescePartitionsExec::new(left));
++        PartitionMode::CollectLeft
++    };
++    Ok(Arc::new(
++        HashJoinExecBuilder::new(left, right, vec![(l, r)], JoinType::Right)
++            .with_partition_mode(mode)
++            .with_projection(Some(vec![5, 2, 1, 3]))
++            .with_null_equality(NullEquality::NullEqualsNothing)
++            .build()?,
++    ))
++}
++
++fn grouped(
++    input: Plan,
++    names: &[&str],
++    masks: Vec<Vec<bool>>,
++    count: Option<&str>,
++) -> Result<Plan> {
++    let schema = input.schema();
++    let mut keys = vec![];
++    let mut nulls = vec![];
++    for &name in names {
++        let key = col(name, &schema)?;
++        nulls.push((
++            lit(ScalarValue::try_from(&key.data_type(&schema)?)?),
++            name.to_owned(),
++        ));
++        keys.push((key, name.to_owned()));
++    }
++    let groups = if masks.is_empty() {
++        PhysicalGroupBy::new_single(keys)
++    } else {
++        PhysicalGroupBy::new(keys, nulls, masks, true)
++    };
++    let (function, arg) = match count {
++        Some(arg) => (count_udaf(), arg),
++        None => (sum_udaf(), "value"),
++    };
++    let aggs = vec![Arc::new(
++        AggregateExprBuilder::new(function, vec![col(arg, &schema)?])
++            .schema(Arc::clone(&schema))
++            .alias("s")
++            .build()?,
++    )];
++    let partial = AggregateExec::try_new(
++        AggregateMode::Partial,
++        groups.clone(),
++        aggs.clone(),
++        vec![None],
++        input,
++        Arc::clone(&schema),
++    )?;
++    let (mode, input): (_, Plan) = if groups.has_grouping_set() {
++        let hash = Partitioning::Hash(groups.output_exprs(), 3);
++        (
++            AggregateMode::FinalPartitioned,
++            Arc::new(RepartitionExec::try_new(Arc::new(partial), hash)?),
++        )
++    } else {
++        (
++            AggregateMode::Final,
++            Arc::new(CoalescePartitionsExec::new(Arc::new(partial))),
++        )
++    };
++    Ok(Arc::new(AggregateExec::try_new(
++        mode,
++        groups.as_final(),
++        aggs,
++        vec![None],
++        input,
++        schema,
++    )?))
++}
++
++async fn sorted(plan: Plan, cfg: SessionConfig) -> Result<RecordBatch> {
++    check_plan_tree_sanity(&plan, &cfg.options().optimizer)?;
++    let schema = plan.schema();
++    let batches = collect(
++        plan,
++        Arc::new(TaskContext::default().with_session_config(cfg)),
++    )
++    .await?;
++    let batch = concat_batches(&schema, &batches)?;
++    let columns = batch
++        .columns()
++        .iter()
++        .map(|c| SortColumn {
++            values: Arc::clone(c),
++            options: None,
++        })
++        .collect::<Vec<_>>();
++    let order = lexsort_to_indices(&columns, None)?;
++    Ok(take_record_batch(&batch, &order)?)
++}
++
++async fn compare(
++    make: impl Fn() -> Result<Plan>,
++    cfg: SessionConfig,
++    expected: &str,
++) -> Result<()> {
++    let original = make()?;
++    let plan = compress(make()?, &cfg, &site())?;
++    let text = displayable(plan.as_ref()).indent(true).to_string();
++    assert!(text.contains(expected), "{text}");
++    assert_eq!(text.matches("DictionaryDecodeExec").count(), 1, "{text}");
++    assert_eq!(plan.name(), "DictionaryDecodeExec", "{text}");
++    assert_eq!(plan.schema(), original.schema());
++    assert_eq!(
++        sorted(original, cfg.clone()).await?,
++        sorted(Arc::clone(&plan), cfg).await?
++    );
++    let metrics = plan.metrics().unwrap_or_default();
++    for name in ["output_rows", "output_batches", "output_bytes"] {
++        assert!(
++            metrics
++                .iter()
++                .any(|metric| metric.value().name() == name && metric.value().as_usize() > 0),
++            "{name} missing from {metrics:?}"
++        );
++    }
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
++async fn multiple_key_types_across_partitions_and_outer_join() -> Result<()> {
++    for partitioned in [false, true] {
++        compare(
++            || grouped(joined(partitioned, 1024)?, &["a", "b", "c"], vec![], None),
++            config(),
++            "DictionaryEncodeExec: [a, b, c]",
++        )
++        .await?;
++    }
++    Ok(())
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
++async fn rollup_and_repeated_sets_preserve_nulls_and_grouping_ids() -> Result<()> {
++    for cascade in [false, true] {
++        for masks in [
++            vec![vec![false, false], vec![false, true], vec![true, true]],
++            vec![
++                vec![true, false],
++                vec![false, true],
++                vec![true, false],
++                vec![true, true],
++            ],
++        ] {
++            compare(
++                || grouped(joined(true, 1024)?, &["b", "a"], masks.clone(), None),
++                config().set_bool("datafusion.execution.enable_grouping_set_cascade", cascade),
++                "DictionaryEncodeExec: [a, b]",
++            )
++            .await?;
++        }
++    }
++    Ok(())
++}
++
++#[tokio::test]
++async fn aliases_share_one_code_and_value_uses_veto_only_the_column_they_read() -> Result<()> {
++    compare(
++        || {
++            let input = joined(false, 1024)?;
++            let s = input.schema();
++            let filter =
++                FilterExecBuilder::new(binary(col("b", &s)?, Operator::NotEq, lit(""), &s)?, input)
++                    .apply_projection(Some(vec![2, 3, 1]))?
++                    .build()?;
++            let input = Arc::new(ProjectionExec::try_new(
++                ["a", "c", "b", "a"]
++                    .into_iter()
++                    .zip(["x", "y", "z", "again"])
++                    .map(|(from, to)| Ok((col(from, &filter.schema())?, to.to_owned())))
++                    .collect::<Result<Vec<_>>>()?,
++                Arc::new(filter),
++            )?);
++            grouped(input, &["x", "again", "y", "z"], vec![], Some("y"))
++        },
++        config(),
++        "DictionaryEncodeExec: [a]",
++    )
++    .await
++}
++
++#[test]
++fn many_probes_cannot_pay_for_encoding_if_the_join_returns_few_rows() -> Result<()> {
++    let cfg = config();
++    let input = joined(false, 1024)?;
++    let Some(join) = input.downcast_ref::<HashJoinExec>() else {
++        return datafusion::common::internal_err!("expected a hash join");
++    };
++    // The same build and probe qualify for the right join. A left semi join
++    // returns at most one row per build row, however many probes match.
++    let many = grouped(Arc::clone(&input), &["a"], vec![], None)?;
++    assert!(!Arc::ptr_eq(
++        &many,
++        &compress(Arc::clone(&many), &cfg, &site())?
++    ));
++    let semi = HashJoinExecBuilder::new(
++        Arc::clone(join.left()),
++        Arc::clone(join.right()),
++        join.on().to_vec(),
++        JoinType::LeftSemi,
++    )
++    .with_partition_mode(PartitionMode::CollectLeft)
++    .with_null_equality(NullEquality::NullEqualsNothing)
++    .build()?;
++    let few = grouped(Arc::new(semi), &["a"], vec![], Some("key"))?;
++    assert!(Arc::ptr_eq(
++        &few,
++        &compress(Arc::clone(&few), &cfg, &site())?
++    ));
++    Ok(())
++}
++
++#[test]
++fn costs_memory_retry_and_value_uses_leave_the_plan_alone() -> Result<()> {
++    let plain = |plan: Plan, config: SessionConfig, site: Site| -> Result<()> {
++        assert!(Arc::ptr_eq(
++            &plan,
++            &compress(Arc::clone(&plan), &config, &site)?
++        ));
++        Ok(())
++    };
++    let group = |n| grouped(joined(false, n)?, &["a", "b"], vec![], None);
++    // Group the same string labels directly on the dimension scan, without a join.
++    let scan = Arc::clone(joined(false, 1024)?.children()[0]);
++    plain(
++        grouped(scan, &["a", "b"], vec![], Some("key"))?,
++        config(),
++        site(),
++    )?;
++    plain(group(128)?, config(), site())?;
++    plain(
++        grouped(joined(false, 1024)?, &["b"], vec![], Some("b"))?,
++        config(),
++        site(),
++    )?;
++    let mut small = site();
++    small.process.query_memory = Some(2048);
++    plain(group(1024)?, config(), small)?;
++    let mut retry = config();
++    QueryPolicy {
++        memory_retry: true,
++        ..Default::default()
++    }
++    .install(&mut retry);
++    plain(group(1024)?, retry, site())?;
++    plain(
++        group(1024)?,
++        config().set_bool("lakeserve.optimizer.dictionary_encoding", false),
++        site(),
++    )
++}
++
++#[tokio::test]
++async fn a_stage_restores_values_before_the_exchange_and_never_changes_its_output_hash()
++-> Result<()> {
++    let make = || {
++        grouped(
++            joined(true, 1024)?,
++            &["a", "c"],
++            vec![vec![false, false], vec![false, true]],
++            None,
++        )
++    };
++    let cfg = config();
++    let expected = sorted(make()?, cfg.clone()).await?;
++    for role in Role::ALL {
++        let plan = compress(make()?, &cfg, &Site { role, ..site() })?;
++        let text = displayable(plan.as_ref()).indent(true).to_string();
++        assert!(text.contains("DictionaryEncodeExec"), "{text}");
++        match role {
++            Role::WorkerStage | Role::CoordinatorRemainder => {
++                assert_eq!(plan.name(), "AggregateExec", "{text}");
++                assert!(
++                    text.find("RepartitionExec") < text.find("DictionaryDecodeExec"),
++                    "{text}"
++                );
++            }
++            Role::Local | Role::WorkerWhole => {
++                assert_eq!(plan.name(), "DictionaryDecodeExec", "{text}")
++            }
++        }
++        assert_eq!(expected, sorted(plan, cfg.clone()).await?);
++    }
++    Ok(())
++}
++
++#[tokio::test]
++async fn hashing_a_label_on_the_way_to_the_group_needs_its_string_value() -> Result<()> {
++    compare(
++        || {
++            let input = joined(false, 1024)?;
++            let key = col("a", &input.schema())?;
++            let exchange = RepartitionExec::try_new(input, Partitioning::Hash(vec![key], 3))?;
++            grouped(Arc::new(exchange), &["a", "b"], vec![], None)
++        },
++        config(),
++        "DictionaryEncodeExec: [b]",
++    )
++    .await
++}
++
++#[tokio::test]
++async fn single_aggregate_filter_keeps_its_argument_as_text() -> Result<()> {
++    compare(
++        || {
++            let input: Plan = Arc::new(CoalescePartitionsExec::new(joined(false, 1024)?));
++            let schema = input.schema();
++            let group = PhysicalGroupBy::new_single(vec![
++                (col("b", &schema)?, "filtered".into()),
++                (col("c", &schema)?, "label".into()),
++            ]);
++            let sum = AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
++                .schema(Arc::clone(&schema))
++                .alias("total")
++                .build()?;
++            let condition = binary(col("b", &schema)?, Operator::NotEq, lit(""), &schema)?;
++            Ok(Arc::new(AggregateExec::try_new(
++                AggregateMode::Single,
++                group,
++                vec![Arc::new(sum)],
++                vec![Some(condition)],
++                input,
++                schema,
++            )?))
++        },
++        config(),
++        "DictionaryEncodeExec: [c]",
++    )
++    .await
++}
++
++#[test]
++fn a_parent_join_cannot_pair_partitions_by_independently_assigned_ids() -> Result<()> {
++    let make = || {
++        grouped(
++            joined(true, 1024)?,
++            &["a"],
++            vec![vec![false], vec![true]],
++            None,
++        )
++    };
++    let left = make()?;
++    let right = make()?;
++    let on = (0..2)
++        .map(|i| {
++            let name = left.schema().field(i).name().to_owned();
++            Ok((col(&name, &left.schema())?, col(&name, &right.schema())?))
++        })
++        .collect::<Result<Vec<_>>>()?;
++    let plan: Plan = Arc::new(
++        HashJoinExecBuilder::new(left, right, on, JoinType::Inner)
++            .with_partition_mode(PartitionMode::Partitioned)
++            .with_null_equality(NullEquality::NullEqualsNothing)
++            .build()?,
++    );
++    let cfg = config();
++    check_plan_tree_sanity(&plan, &cfg.options().optimizer)?;
++    let after = compress(Arc::clone(&plan), &cfg, &site())?;
++    assert!(
++        Arc::ptr_eq(&plan, &after),
++        "{}",
++        displayable(after.as_ref()).indent(true)
++    );
++    Ok(())
++}
++
++#[tokio::test]
++async fn share_repeated_groups_once_and_still_encode_independent_work() -> Result<()> {
++    let branch = |n| grouped(joined(false, n)?, &["a", "b"], vec![], None);
++    let make = || UnionExec::try_new(vec![branch(1024)?, branch(1024)?, branch(2048)?]);
++    let cfg = config();
++    let shared = share_subplans(make()?, cfg.options(), &none_remote)?;
++    let compressed = compress(shared, &cfg, &site())?;
++    let text = displayable(compressed.as_ref()).indent(true).to_string();
++    assert_eq!(text.matches("SharedSubplanExec").count(), 2, "{text}");
++    assert_eq!(text.matches("DictionaryEncodeExec").count(), 1, "{text}");
++    assert_eq!(
++        sorted(make()?, cfg.clone()).await?,
++        sorted(compressed, cfg).await?
++    );
++    Ok(())
++}
++
++#[tokio::test]
++async fn history_keys_and_observations_survive_encoding_and_decoding() -> Result<()> {
++    use datafusion::datasource::listing::PartitionedFile;
++    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
++    use datafusion::datasource::source::DataSourceExec;
++    use datafusion::execution::object_store::ObjectStoreUrl;
++    use datafusion::object_store::ObjectStoreExt;
++    use datafusion::object_store::memory::InMemory;
++    use datafusion::object_store::path::Path;
++    use datafusion::parquet::arrow::ArrowWriter;
++    use datafusion::physical_plan::limit::LocalLimitExec;
++    use datafusion::prelude::SessionContext;
++    use lakeserve_common_datafusion::history::{describe, observe};
++    use lakeserve_common_datafusion::scan::ScanTable;
++
++    let schema = Arc::new(Schema::new(vec![
++        Field::new("label", DataType::Utf8View, true),
++        Field::new("value", DataType::Int64, false),
++    ]));
++    let batch = RecordBatch::try_new(
++        Arc::clone(&schema),
++        vec![
++            Arc::new(StringViewArray::from(vec!["blue", "blue", "green"])),
++            Arc::new(Int64Array::from(vec![2, 3, 5])),
++        ],
++    )?;
++    let mut writer = ArrowWriter::try_new(Vec::new(), Arc::clone(&schema), None)?;
++    writer.write(&batch)?;
++    let bytes = writer.into_inner()?;
++    let ctx = SessionContext::new_with_config(config());
++    let store = Arc::new(InMemory::new());
++    let url = ObjectStoreUrl::parse("memory://")?;
++    let mut file = PartitionedFile::new("labels.parquet", bytes.len() as u64);
++    store
++        .put(&Path::from("labels.parquet"), bytes.into())
++        .await?;
++    ctx.register_object_store(url.as_ref(), store);
++    file.extensions.insert(ScanTable {
++        table: Arc::from("labels"),
++        snapshot: 1,
++        rows: Some(3),
++    });
++    // Independent scans keep their output counters independent too.
++    let scan = || -> Plan {
++        DataSourceExec::from_data_source(
++            FileScanConfigBuilder::new(
++                url.clone(),
++                Arc::new(ParquetSource::new(Arc::clone(&schema))),
++            )
++            .with_file_group(FileGroup::new(vec![file.clone()]))
++            .build(),
++        )
++    };
++    let source = scan();
++    let columns = vec![(0, Dictionary::new(&schema.fields()[0])?)];
++    let encoded = DictionaryExec::encode(scan(), columns.clone());
++    let identity = |plan: &Plan| describe(plan.as_ref()).map(|d| (d.key(), d.columns().to_vec()));
++    assert!(identity(&source).is_some());
++    assert_eq!(identity(&source), identity(&encoded));
++    let plain = grouped(source, &["label"], vec![], None)?;
++    let grouped_ids = grouped(encoded, &["label"], vec![], None)?;
++    let decoded = DictionaryExec::decode(grouped_ids, columns, plain.schema())?;
++    assert!(identity(&plain).is_some());
++    assert_eq!(identity(&plain), identity(&decoded));
++
++    // A matching key is not enough. Downgrading an exact row count to a lower
++    // bound changes how much parallelism the next execution can use.
++    collect(Arc::clone(&plain), ctx.task_ctx()).await?;
++    collect(Arc::clone(&decoded), ctx.task_ctx()).await?;
++    let expected = observe(&plain);
++    assert_eq!(expected.len(), 2);
++    assert!(expected.iter().all(|o| o.exact));
++    assert_eq!(observe(&decoded), expected);
++
++    // A limit above the endpoints can still stop a streaming scan early.
++    let columns = vec![(0, Dictionary::new(&schema.fields()[0])?)];
++    let encoded = DictionaryExec::encode(scan(), columns.clone());
++    let decoded = DictionaryExec::decode(encoded, columns, Arc::clone(&schema))?;
++    let limited: Plan = Arc::new(LocalLimitExec::new(decoded, 1));
++    collect(Arc::clone(&limited), ctx.task_ctx()).await?;
++    let observations = observe(&limited);
++    assert_eq!(observations.len(), 1);
++    assert!(!observations[0].exact);
++    Ok(())
++}
+diff --git a/crates/lakeserve-execution/src/optimizer/late_materialization.rs b/crates/lakeserve-execution/src/optimizer/late_materialization.rs
+index b78b4dd..a62e73a 100644
+--- a/crates/lakeserve-execution/src/optimizer/late_materialization.rs
++++ b/crates/lakeserve-execution/src/optimizer/late_materialization.rs
+@@ -23 +23 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+-use datafusion::common::{JoinSide, Result, ScalarValue, Statistics};
++use datafusion::common::{Result, ScalarValue, Statistics};
+@@ -35,2 +34,0 @@ use datafusion::physical_plan::filter::FilterExec;
+-use datafusion::physical_plan::joins::HashJoinExec;
+-use datafusion::physical_plan::joins::utils::build_join_schema;
+@@ -39 +36,0 @@ use datafusion::physical_plan::projection::ProjectionExec;
+-use datafusion::physical_plan::repartition::RepartitionExec;
+@@ -42 +39 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
+-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
++use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+@@ -44,0 +42 @@ use lakeserve_common_datafusion::scan::{ParquetScanMetadata, RowGroupStatistics,
++use super::columns::{Demand, Inputs, address, inputs, rebuilt, visits};
+@@ -46 +43,0 @@ use crate::options::LakeserveOptions;
+-use crate::reuse_rows::recompute;
+@@ -214,26 +210,0 @@ fn is_window_page(node: &Arc<dyn ExecutionPlan>, window: usize) -> bool {
+-/// What the nodes above a column need of it.
+-#[derive(Debug, Clone, Default, PartialEq)]
+-enum Demand {
+-    /// Nothing: no node reads it, and none passes it on to the top.
+-    #[default]
+-    None,
+-    /// The top returns it at these positions, and no node reads it on the way.
+-    Passed(BTreeSet<usize>),
+-    /// A node reads it.
+-    Read,
+-}
+-
+-impl Demand {
+-    fn add(&mut self, other: &Demand) {
+-        *self = match (std::mem::take(self), other) {
+-            (Demand::Read, _) | (_, Demand::Read) => Demand::Read,
+-            (Demand::Passed(mut a), Demand::Passed(b)) => {
+-                a.extend(b);
+-                Demand::Passed(a)
+-            }
+-            (Demand::None, other) => other.clone(),
+-            (this, Demand::None) => this,
+-        };
+-    }
+-}
+-
+@@ -256,2 +226,0 @@ struct ScanDemand {
+-    /// How many times the plan reaches it.
+-    seen: usize,
+@@ -260 +229 @@ struct ScanDemand {
+-/// The scans under the nodes walked, by their address.
++/// The scans under the nodes walked.
+@@ -278,20 +247,5 @@ impl Walk {
+-            let address = Arc::as_ptr(node) as *const () as usize;
+-            match self
+-                .scans
+-                .iter_mut()
+-                .find(|scan| Arc::as_ptr(&scan.scan) as *const () as usize == address)
+-            {
+-                Some(scan) => {
+-                    scan.seen += 1;
+-                    scan.key = None;
+-                    for (column, demand) in scan.demand.iter_mut().zip(&demand) {
+-                        column.add(demand);
+-                    }
+-                }
+-                None => self.scans.push(ScanDemand {
+-                    scan: Arc::clone(node),
+-                    demand,
+-                    key,
+-                    seen: 1,
+-                }),
+-            }
++            self.scans.push(ScanDemand {
++                scan: Arc::clone(node),
++                demand,
++                key,
++            });
+@@ -300,18 +254,3 @@ impl Walk {
+-        let width = |plan: &Arc<dyn ExecutionPlan>| plan.schema().fields().len();
+-        let read = |columns: &mut [Demand],
+-                    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>| {
+-            for column in collect_columns(expr) {
+-                if let Some(demand) = columns.get_mut(column.index()) {
+-                    *demand = Demand::Read;
+-                }
+-            }
+-        };
+-        if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+-            let mut input = vec![Demand::None; width(projection.input())];
+-            for (expr, demand) in projection.expr().iter().zip(&demand) {
+-                match expr.expr.downcast_ref::<Column>() {
+-                    Some(column) => input[column.index()].add(demand),
+-                    None => read(&mut input, &expr.expr),
+-                }
+-            }
+-            let key = key.and_then(|key| {
++        // The order of a top-N reaches its scan only where all rows survive.
++        let key = if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
++            key.and_then(|key| {
+@@ -325,52 +264,23 @@ impl Walk {
+-            });
+-            return self.node(projection.input(), input, key);
+-        }
+-        if let Some(filter) = node.downcast_ref::<FilterExec>() {
+-            let mut input = vec![Demand::None; width(filter.input())];
+-            match filter.projection() {
+-                Some(projection) => {
+-                    for (&column, demand) in projection.iter().zip(&demand) {
+-                        input[column].add(demand);
+-                    }
+-                }
+-                None => {
+-                    for (column, demand) in input.iter_mut().zip(&demand) {
+-                        column.add(demand);
+-                    }
+-                }
+-            }
+-            read(&mut input, filter.predicate());
+-            // Its rows do not all reach the top-N.
+-            return self.node(filter.input(), input, None);
+-        }
+-        if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+-            let (left, right) = (join.left(), join.right());
+-            let (_, origins) = build_join_schema(&left.schema(), &right.schema(), join.join_type());
+-            let mut sides = [
+-                vec![Demand::None; width(left)],
+-                vec![Demand::None; width(right)],
+-            ];
+-            for (position, demand) in demand.iter().enumerate() {
+-                let index = match &join.projection {
+-                    Some(projection) => projection[position],
+-                    None => position,
+-                };
+-                let origin = &origins[index];
+-                match origin.side {
+-                    JoinSide::Left => sides[0][origin.index].add(demand),
+-                    JoinSide::Right => sides[1][origin.index].add(demand),
+-                    JoinSide::None => {}
+-                }
+-            }
+-            for (left, right) in join.on() {
+-                read(&mut sides[0], left);
+-                read(&mut sides[1], right);
+-            }
+-            if let Some(filter) = join.filter() {
+-                for column in filter.column_indices() {
+-                    match column.side {
+-                        JoinSide::Left => sides[0][column.index] = Demand::Read,
+-                        JoinSide::Right => sides[1][column.index] = Demand::Read,
+-                        JoinSide::None => {}
+-                    }
+-                }
++            })
++        } else if node.is::<FilterExec>()
++            || node.is::<GlobalLimitExec>()
++            || node.is::<LocalLimitExec>()
++        {
++            None
++        } else if let Some(sort) = node.downcast_ref::<SortExec>()
++            && let Some(rows) = sort.fetch()
++        {
++            let first = sort.expr().first();
++            first.expr.downcast_ref::<Column>().map(|column| OrderKey {
++                column: column.index(),
++                options: first.options,
++                rows,
++            })
++        } else {
++            key
++        };
++        match inputs(node, demand) {
++            Some(Inputs::One(child, demand)) => self.node(child, demand, key),
++            Some(Inputs::Join(join, [left, right])) => {
++                self.node(join.left(), left, None)?;
++                self.node(join.right(), right, None)
+@@ -378,49 +288 @@ impl Walk {
+-            let [left_demand, right_demand] = sides;
+-            self.node(left, left_demand, None)?;
+-            return self.node(right, right_demand, None);
+-        }
+-        let mut input = demand;
+-        let mut key = key;
+-        let reads: Vec<Arc<dyn datafusion::physical_expr::PhysicalExpr>> =
+-            if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
+-                let mut exprs = match repartition.partitioning() {
+-                    Partitioning::Hash(exprs, _) => exprs.clone(),
+-                    Partitioning::RoundRobinBatch(_) => vec![],
+-                    _ => return Ok(()),
+-                };
+-                if repartition.preserve_order()
+-                    && let Some(ordering) = repartition.input().output_ordering()
+-                {
+-                    exprs.extend(ordering.iter().map(|sort| Arc::clone(&sort.expr)));
+-                }
+-                exprs
+-            } else if let Some(sort) = node.downcast_ref::<SortExec>() {
+-                if let Some(rows) = sort.fetch() {
+-                    let first = sort.expr().first();
+-                    key = first.expr.downcast_ref::<Column>().map(|column| OrderKey {
+-                        column: column.index(),
+-                        options: first.options,
+-                        rows,
+-                    });
+-                }
+-                sort.expr()
+-                    .iter()
+-                    .map(|sort| Arc::clone(&sort.expr))
+-                    .collect()
+-            } else if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
+-                merge
+-                    .expr()
+-                    .iter()
+-                    .map(|sort| Arc::clone(&sort.expr))
+-                    .collect()
+-            } else if node.is::<CoalescePartitionsExec>() {
+-                vec![]
+-            } else if node.is::<GlobalLimitExec>() || node.is::<LocalLimitExec>() {
+-                // Under a top-N, a limit cuts the rows that reach it.
+-                key = None;
+-                vec![]
+-            } else {
+-                return Ok(());
+-            };
+-        for expr in &reads {
+-            read(&mut input, expr);
++            None => Ok(()),
+@@ -428,5 +289,0 @@ impl Walk {
+-        let children = node.children();
+-        let [child] = children.as_slice() else {
+-            return Ok(());
+-        };
+-        self.node(child, input, key)
+@@ -453,10 +310,2 @@ fn fetched_late(
+-    let mut reached = HashMap::<usize, usize>::new();
+-    top.apply(|node| {
+-        *reached
+-            .entry(Arc::as_ptr(node) as *const () as usize)
+-            .or_default() += 1;
+-        Ok(TreeNodeRecursion::Continue)
+-    })?;
+-    let once = |scan: &&ScanDemand| {
+-        scan.seen == 1 && reached.get(&(Arc::as_ptr(&scan.scan) as *const () as usize)) == Some(&1)
+-    };
++    let reached = visits(top)?;
++    let once = |scan: &&ScanDemand| reached.get(&address(&scan.scan)) == Some(&1);
+@@ -522,37 +370,0 @@ fn fetched_late(
+-/// `node` with the scans of `replaced` in place of those at their addresses, and each node above
+-/// one rebuilt over its new inputs, whose columns may have other types; `None` if it holds none
+-/// of them.
+-fn rebuilt(
+-    node: &Arc<dyn ExecutionPlan>,
+-    replaced: &HashMap<usize, Arc<dyn ExecutionPlan>>,
+-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+-    if let Some(scan) = replaced.get(&(Arc::as_ptr(node) as *const () as usize)) {
+-        return Ok(Some(Arc::clone(scan)));
+-    }
+-    let mut changed = false;
+-    let mut children = vec![];
+-    for child in node.children() {
+-        match rebuilt(child, replaced)? {
+-            Some(child) => {
+-                changed = true;
+-                children.push(child);
+-            }
+-            None => children.push(Arc::clone(child)),
+-        }
+-    }
+-    if !changed {
+-        return Ok(None);
+-    }
+-    // A projection given new inputs keeps the output schema it computed of its old ones.
+-    if let Some(projection) = node.downcast_ref::<ProjectionExec>()
+-        && let [input] = children.as_slice()
+-    {
+-        let projection =
+-            ProjectionExec::try_new(projection.expr().iter().cloned(), Arc::clone(input))?;
+-        return Ok(Some(Arc::new(projection)));
+-    }
+-    Ok(Some(
+-        Arc::clone(node).replace_children(children, recompute())?,
+-    ))
+-}
+-
+@@ -749 +561 @@ impl NarrowedScan {
+-            address: Arc::as_ptr(scan) as *const () as usize,
++            address: address(scan),
+@@ -1032 +843,0 @@ mod tests {
+-    use datafusion::physical_plan::collect;
+@@ -1033,0 +845,2 @@ mod tests {
++    use datafusion::physical_plan::repartition::RepartitionExec;
++    use datafusion::physical_plan::{Partitioning, collect};
+diff --git a/crates/lakeserve-execution/src/optimizer/mod.rs b/crates/lakeserve-execution/src/optimizer/mod.rs
+index dac963e..27ea441 100644
+--- a/crates/lakeserve-execution/src/optimizer/mod.rs
++++ b/crates/lakeserve-execution/src/optimizer/mod.rs
+@@ -1,0 +2,2 @@ pub mod bucket_aware;
++pub(crate) mod columns;
++pub mod compression;
+diff --git a/crates/lakeserve-execution/src/options.rs b/crates/lakeserve-execution/src/options.rs
+index d39a20f..a43f3b2 100644
+--- a/crates/lakeserve-execution/src/options.rs
++++ b/crates/lakeserve-execution/src/options.rs
+@@ -462,0 +463,2 @@ config_namespace! {
++        /// Whether repeated string labels can travel through joins and grouping as integer IDs.
++        pub dictionary_encoding: bool, default = true
+diff --git a/crates/lakeserve-execution/src/row_fetch.rs b/crates/lakeserve-execution/src/row_fetch.rs
+index 7d1497e..b8239f9 100644
+--- a/crates/lakeserve-execution/src/row_fetch.rs
++++ b/crates/lakeserve-execution/src/row_fetch.rs
+@@ -18 +18 @@ use datafusion::common::tree_node::TreeNodeRecursion;
+-use datafusion::common::{Constraints, Result, internal_datafusion_err, internal_err};
++use datafusion::common::{Result, internal_datafusion_err, internal_err};
+@@ -31,7 +31,3 @@ use datafusion::parquet::file::metadata::PageIndexPolicy;
+-use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+-use datafusion::physical_expr::projection::{
+-    ProjectionExprs, ProjectionMapping, ProjectionTargets,
+-};
+-use datafusion::physical_expr::{
+-    EquivalenceProperties, Partitioning, PhysicalExpr, ScalarFunctionExpr,
+-};
++use datafusion::physical_expr::expressions::{BinaryExpr, lit};
++use datafusion::physical_expr::projection::ProjectionExprs;
++use datafusion::physical_expr::{Partitioning, PhysicalExpr, ScalarFunctionExpr};
+@@ -273 +269 @@ impl RowFetchExec {
+-            Self::equivalence(&input, &filled, &schema)?,
++            crate::optimizer::columns::unchanged_properties(&input, &filled, &schema).0,
+@@ -314,33 +309,0 @@ impl RowFetchExec {
+-
+-    /// What the input's rows are known to satisfy, over the output: rows keep their order, and
+-    /// the columns it does not fill keep their constants and equalities, as a predicate of its
+-    /// scan gives them; no constraint is carried. Without the constants, a sort above that
+-    /// relies on one would find its input unsorted: a sort by a column that a filter fixes and
+-    /// another, over input sorted by the other alone. Nothing is carried of a filled column,
+-    /// whose input was a placeholder: a NULL constant or a row id.
+-    fn equivalence(
+-        input: &Arc<dyn ExecutionPlan>,
+-        filled: &[bool],
+-        schema: &SchemaRef,
+-    ) -> Result<EquivalenceProperties> {
+-        let input_schema = input.schema();
+-        let mapping: ProjectionMapping = filled
+-            .iter()
+-            .enumerate()
+-            .filter(|(_, filled)| !**filled)
+-            .map(|(position, _)| {
+-                let source: Arc<dyn PhysicalExpr> =
+-                    Arc::new(Column::new(input_schema.field(position).name(), position));
+-                let target: Arc<dyn PhysicalExpr> =
+-                    Arc::new(Column::new(schema.field(position).name(), position));
+-                (source, ProjectionTargets::from(vec![(target, position)]))
+-            })
+-            .collect();
+-        // The input's constraints are not carried: they may hold of the row ids, not of the
+-        // columns that replace them.
+-        Ok(input
+-            .properties()
+-            .equivalence_properties()
+-            .project(&mapping, Arc::clone(schema))
+-            .with_constraints(Constraints::default()))
+-    }
+diff --git a/crates/lakeserve-execution/src/test_source.rs b/crates/lakeserve-execution/src/test_source.rs
+index 74f6850..63f89a7 100644
+--- a/crates/lakeserve-execution/src/test_source.rs
++++ b/crates/lakeserve-execution/src/test_source.rs
+@@ -13 +13 @@ use datafusion::common::tree_node::TreeNodeRecursion;
+-use datafusion::common::{Result, exec_err};
++use datafusion::common::{Result, Statistics, exec_err};
+@@ -21,0 +22 @@ use datafusion::physical_plan::fingerprint::{Fingerprinter, NoFingerprint, NodeF
++use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+@@ -134,0 +136,8 @@ impl ExecutionPlan for Source {
++    fn statistics_from_inputs(
++        &self,
++        _inputs: &[Arc<Statistics>],
++        args: &StatisticsArgs,
++    ) -> Result<Arc<Statistics>> {
++        StatisticsContext::new().compute_arc(&self.plan, args)
++    }
++

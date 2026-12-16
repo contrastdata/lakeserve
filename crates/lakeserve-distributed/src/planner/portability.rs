@@ -393,6 +393,15 @@ pub(crate) static OPERATORS: &[Entry] = &[
     Entry::new(&["UnnestExec"]),
     Entry::new(&["WorkTableExec"]),
     // Operators that placement itself puts in plans, and wrappers.
+    // Assigned as each build partition runs. Only the matching decoder in this
+    // same process and attempt can interpret these IDs.
+    Entry::new(&[
+        "DictionaryExec",
+        "DictionaryEncodeExec",
+        "DictionaryDecodeExec",
+    ])
+    .split(Split::InProcess)
+    .not_repeatable(),
     Entry::new(&["GatherExec"]),
     Entry::new(&["PlanAsRun"]),
     Entry::new(&["ReuseRowsExec"]),
