@@ -6,9 +6,10 @@
 //! to their table, and their commit is whatever [`Append`] does.
 //!
 //! A table publishes one snapshot at a time. After idle it commits the first group immediately.
-//! Small groups observe [the server interval](BufferOptions::interval). Full groups start writing
-//! as soon as possible and can share a publication when producers overlap. Each statement stays
-//! whole. All statements in one publication receive its snapshot ID or its error.
+//! Small groups observe [the server interval](BufferOptions::interval). By default one job
+//! writes and publishes each group. With [adaptive batching](BufferOptions::adaptive), two
+//! full groups can share a publication when producers overlap. Each statement stays whole.
+//! All statements in one publication receive its snapshot ID or its error.
 //!
 //! A table may instead set a [batch policy](BatchPolicy) that waits from the arrival of its
 //! oldest pending statement, and set its own size, statement count and memory thresholds.
@@ -156,7 +157,7 @@ impl Reserve for Unreserved {
 /// How a buffer commits.
 #[derive(Debug, Clone, Copy)]
 pub struct BufferOptions {
-    /// Allow automatic batching on tables without explicit flush triggers.
+    /// Opt into automatic batching on tables without explicit flush triggers.
     pub adaptive: bool,
     /// Spacing of small groups and upper bound on automatic collection of full jobs.
     pub interval: Duration,
@@ -174,7 +175,7 @@ pub struct BufferOptions {
 impl Default for BufferOptions {
     fn default() -> Self {
         Self {
-            adaptive: true,
+            adaptive: false,
             interval: Duration::from_millis(500),
             commit_size: 64 << 20,
             max_size: 256 << 20,

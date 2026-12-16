@@ -1165,6 +1165,14 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_insert_batching_requires_an_opt_in() {
+        let config = load_with_file("insert-default", "").unwrap();
+        assert!(!config.insert.adaptive);
+        let config = load_with_file("insert-adaptive", "insert.adaptive = true").unwrap();
+        assert!(config.insert.adaptive);
+    }
+
+    #[test]
     fn refresh_prefetch_defaults_on_independently_of_scan_prefetch() {
         let config = load_with_file("refresh-default", "").unwrap();
         assert!(config.iceberg.manifest_prefetch_on_refresh);

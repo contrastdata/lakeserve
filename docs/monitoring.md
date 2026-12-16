@@ -120,7 +120,9 @@ rates by the same commit rate to see how long the oldest statement waits before
 work starts and how long the whole commit takes. Use an interval spanning several complete groups.
 These group measurements cover all tables on this coordinator and exclude direct commits.
 
-For tables that write files early, compare the rates of combined and staged commits.
+The staged writer and publication counters stay at zero with the default settings.
+After [enabling early writing](ingest.md#writing-files-before-publishing), compare
+the rates of combined and staged commits.
 If few staged commits combine jobs but collection time is high, producers may be
 waiting for replies. Compare a shorter window or more concurrent requests. On a
 run without failures, divide the publication time rate by the staged commit rate

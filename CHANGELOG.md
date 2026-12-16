@@ -191,10 +191,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 ### Added
 
 - Iceberg tables can set their own [insert batching](docs/ingest.md#batching-by-table)
-  window, byte and statement triggers and share of a coordinator's buffer. By default
-  a busy table can publish two full writer jobs together. Set `insert.adaptive = false`
-  to restore the previous server behavior. Set `lakeserve.ingest.write-bytes` to
-  control when files are prepared or to zero for a single job. The server reports
+  window, byte and statement triggers and share of a coordinator's buffer. Writing
+  and publishing stay in one job by default. Set `insert.adaptive = true` to let
+  busy tables publish two full writer jobs together. A table can set a positive
+  `lakeserve.ingest.write-bytes` to prepare files on its own schedule or zero to
+  keep a single job regardless of the server setting. The server reports
   time waiting, writing and publishing, and refusals due to table limits and small files.
   Maintenance checks a pressured table before the next catalog scan and shares slots
   among ready tables of equal priority in order of their last check.

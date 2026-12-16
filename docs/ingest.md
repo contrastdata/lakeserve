@@ -44,9 +44,10 @@ wait for a planning slot.
    in the server's memory.
 3. By default the first rows into a table commit at once. After that the server starts the next
    group after `insert.interval_ms` (500 ms), or sooner once `insert.commit_size` (64 MiB)
-   of fitted rows wait. On a busy table, two full groups can share a snapshot.
-   The ordinary spacing applies to a single client sending small inserts as soon as the
-   last one is acknowledged.
+   of fitted rows wait. Each group writes and publishes in one job unless the
+   [server or table opts into early writing](#writing-files-before-publishing).
+   The ordinary spacing applies to a single client sending small inserts as soon as
+   the last one is acknowledged.
    Set `lakeserve.async_insert = false` for a client that wants to commit each
    statement immediately instead of batching.
    The server uses its own session to write files and publish the snapshot. Each job takes an
@@ -102,9 +103,15 @@ the sizes and number of Parquet files.
 
 ### Writing files before publishing
 
-Each coordinator collects compatible inserts for a table in order. When producers keep
-sending full groups during earlier writes, the server can write several groups of Parquet
-files for one snapshot. Each writer returns file descriptions, statistics and a count of
+**Early writing is off by default.** To let busy tables combine two full writer jobs
+automatically, set `insert.adaptive = true` in the server configuration or
+`LAKESERVE_INSERT__ADAPTIVE=true` in its environment. To choose a fixed cadence for
+one table, set a positive `lakeserve.ingest.write-bytes` on that table. Either option
+can reduce snapshot count at the cost of longer acknowledgement times.
+
+Each coordinator collects compatible inserts for a table in order. With early writing,
+the server can prepare several groups of Parquet files for one snapshot.
+Each writer returns file descriptions, statistics and a count of
 the rows written. The server releases the input rows, keeps credit for the writer output
 and replies, and publishes through the same Iceberg commit as an ordinary insert. The
 catalog remains the authority. Readers see none of the new files through Iceberg until
@@ -122,7 +129,7 @@ metadata version it uses to commit. Iceberg REST has no atomic requirement on
 arbitrary table properties. When enabling write-audit-publish, drain writers
 first to avoid racing a submission already in progress.
 
-With `insert.adaptive = true` (the default), each table has its own clock.
+With `insert.adaptive = true`, each table without explicit flush triggers has its own clock.
 
 - The first group after idle and full inserts from a single client waiting for each
   reply keep the single-job path. When several clients send their next requests
@@ -142,10 +149,7 @@ With `insert.adaptive = true` (the default), each table has its own clock.
   server interval, or at the interval if shorter. A backlog that has already
   reached twice the writer threshold uses a single job.
 
-This trades some acknowledgement latency on a sustained feed for fewer snapshots.
-Set `insert.adaptive = false` to restore the original server policy. A table can
-still opt into early writing explicitly.
-
+Table settings take precedence even when `insert.adaptive = false`.
 To choose a cadence for a continuous feed, set a positive `write-bytes` and a wait.
 For example, this table starts a writer at 32 MiB of input, publishes after up to two
 seconds of collection, and can take a snapshot sooner at 128 MiB total.
@@ -224,7 +228,7 @@ Even one snapshot every two seconds produces 43,200 snapshots per day. Plan for
 Compare the rate of successful commits, files per commit, refusals and p95 reply
 time under the same offered load. If latency exceeds the client's budget, shorten
 the window or set `lakeserve.ingest.write-bytes` to zero and unset any explicit wait.
-A server rollback with `insert.adaptive = false` leaves explicit table policies in
+Turning off `insert.adaptive` leaves explicit table policies in
 effect. Already published snapshots need no conversion.
 
 ### Measuring a workload
@@ -288,9 +292,12 @@ and `accepted_bytes` covers successful ones. Row rates and insert latency count
 successes only. `refusal_latency` measures refused requests separately. Send lag
 and peak concurrency include all requests.
 
-Compare the automatic policy against `--write-bytes 0` on the same binary, including
-sparse traffic and full batches. Use `--commit-size` and `--interval-ms` for a different
-server threshold or interval on both runs. For an explicit table cadence, use
+To compare adaptive batching with the default, run the paced example twice,
+replacing both `--write-bytes 67108864` and `--wait-ms 2000` with `--adaptive` on
+one run and `--no-adaptive` on the other. Omit table triggers in both runs so that
+the server policy applies. Include sparse traffic and full batches. Use
+`--commit-size` and `--interval-ms` for a different server threshold or interval
+on both runs. For an explicit table cadence, use
 `--write-bytes 33554432 --wait-ms 2000`. The output includes median file size and
 the cumulative times of separate writers and publication.
 
@@ -432,7 +439,7 @@ password checks.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `insert.adaptive` | `true` | Adapt to bursts and combine full jobs on busy tables without explicit batching settings. |
+| `insert.adaptive` | `false` | Adapt to bursts and combine full jobs on busy tables without explicit flush triggers. |
 | `insert.interval_ms` | `500` | Spacing for small groups and maximum automatic collection window. |
 | `insert.commit_size` | `64 MiB` | Input bytes that start a writer before the interval ends. |
 | `insert.buffer_size` | `256 MiB` | Budget for buffered input and prepared file descriptions across all tables. |

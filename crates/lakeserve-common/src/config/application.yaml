@@ -907,12 +907,12 @@
 
 - key: insert.adaptive
   type: boolean
-  default: "true"
+  default: "false"
   description: |
-    Adapt batching to each table's arrival rate and let full writer jobs share an
-    Iceberg snapshot. Disable to restore a single writer job per snapshot. Explicit
-    table settings for batching and early writing take precedence.
-  experimental: false
+    Adapt batching to each table's arrival rate and let two full writer jobs share
+    an Iceberg snapshot. By default one job writes and publishes each snapshot.
+    Explicit table settings for batching and early writing take precedence.
+  experimental: true
 
 - key: insert.interval_ms
   type: number
@@ -928,7 +928,7 @@
   default: "67108864"
   description: |
     The bytes of buffered rows at which a table starts writing without waiting for
-    `insert.interval_ms`. On busy tables several writers can share one snapshot.
+    `insert.interval_ms`. By default the same job publishes the snapshot.
   experimental: false
 
 - key: insert.buffer_size

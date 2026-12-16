@@ -263,9 +263,9 @@ How a server buffers small inserts and commits them together. See [inserting row
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `insert.adaptive` | `true` | Adapt buffering to each table's traffic. Set to `false` to restore single-job commits. [Explicit table settings](ingest.md#writing-files-before-publishing) take precedence. | Experimental |
+| `insert.adaptive` | `false` | Adapt to bursts and let two full writer jobs share a snapshot on busy tables. [Explicit table settings](ingest.md#writing-files-before-publishing) take precedence. | Experimental |
 | `insert.interval_ms` | `500` | Spacing for small buffered inserts and maximum automatic collection window per table. The first group after idle commits at once. | Experimental |
-| `insert.commit_size` | `67108864` (64 MiB) | Fitted Arrow bytes that trigger early file production. A busy table can publish two full jobs together. | Experimental |
+| `insert.commit_size` | `67108864` (64 MiB) | Fitted Arrow bytes that start a writer before the interval ends. By default the same job publishes the snapshot. | Experimental |
 | `insert.buffer_size` | `268435456` (256 MiB) | Maximum bytes reserved for buffered rows and prepared writer output across tables. A full buffer returns a retryable error. A single statement too large to buffer commits on its own. This also limits the size of a `POST /v1/ingest` body. | Experimental |
 
 ## Iceberg

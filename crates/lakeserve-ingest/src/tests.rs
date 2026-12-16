@@ -209,12 +209,9 @@ fn fitted_rows_charge_shared_allocations_once_but_keep_the_whole_allocation() {
 
 fn options() -> BufferOptions {
     BufferOptions {
-        adaptive: true,
-        interval: Duration::from_millis(500),
         commit_size: 1 << 20,
         max_size: 16 << 20,
-        idle: Duration::from_secs(60),
-        retry_after: Duration::from_secs(1),
+        ..BufferOptions::default()
     }
 }
 
@@ -1382,7 +1379,10 @@ async fn sustained_work_is_bounded_even_if_the_deadline_is_far_away() {
 
 #[test]
 fn explicit_batch_controls_preserve_their_existing_flush_behavior() {
-    let opts = options();
+    let opts = BufferOptions {
+        adaptive: true,
+        ..options()
+    };
     assert_eq!(opts.default_policy().write_bytes, None);
     let immediate = BufferOptions {
         commit_size: 0,
@@ -1407,13 +1407,53 @@ fn explicit_batch_controls_preserve_their_existing_flush_behavior() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn overlapping_full_groups_keep_single_job_commits_by_default_and_with_a_table_opt_out() {
+    let opts = BufferOptions {
+        commit_size: FittedRows::new(rows(500)).bytes(),
+        ..BufferOptions::default()
+    };
+    let enabled = BufferOptions {
+        adaptive: true,
+        ..opts
+    };
+    let opt_out = [("lakeserve.ingest.write-bytes".into(), "0".into())];
+    for (opts, policy) in [
+        (opts, opts.for_table(&[]).unwrap()),
+        (enabled, enabled.for_table(&opt_out).unwrap()),
+    ] {
+        let fake = Fake {
+            write_delay: Duration::from_millis(25),
+            ..Fake::new()
+        };
+        let buffer = buffer(&fake, opts);
+        let table = key("events");
+        let first = queue(&buffer, &table, policy, 1024);
+        settle().await;
+        let a = queue(&buffer, &table, policy, 500);
+        assert_eq!(first.await.unwrap().unwrap().snapshot_id, 1);
+        settle().await;
+        let start = Instant::now();
+        let b = queue(&buffer, &table, policy, 600);
+        assert_eq!(a.await.unwrap().unwrap().snapshot_id, 2);
+        assert_eq!(b.await.unwrap().unwrap().snapshot_id, 3);
+        assert_eq!(start.elapsed(), fake.took * 2);
+        assert_eq!(buffer.stats().writer_jobs, 0);
+        assert_eq!(buffer.stats().buffered_bytes, 0);
+        buffer.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn automatic_staging_combines_overlapping_writes_but_never_waits_for_an_empty_queue() {
     let fake = Fake {
         write_delay: Duration::from_millis(25),
         ..Fake::new()
     };
-    let mut opts = options();
-    opts.commit_size = FittedRows::new(rows(500)).bytes();
+    let opts = BufferOptions {
+        adaptive: true,
+        commit_size: FittedRows::new(rows(500)).bytes(),
+        ..options()
+    };
     let policy = opts.default_policy();
     let buffer = buffer(&fake, opts);
     let table = key("events");
@@ -1477,11 +1517,9 @@ async fn failed_second_writer_aborts_its_predecessor_but_leaves_the_table_usable
 }
 
 #[test]
-fn server_opt_out_preserves_explicit_windows_and_separate_size_limits() {
-    let opts = BufferOptions {
-        adaptive: false,
-        ..options()
-    };
+fn tables_can_opt_into_early_writing_with_the_default_server_settings() {
+    let opts = BufferOptions::default();
+    assert!(!opts.adaptive);
     assert_eq!(opts.for_table(&[]).unwrap().write_bytes, Some(0));
     let policy = opts
         .for_table(&[
@@ -1504,6 +1542,7 @@ async fn a_stalled_tail_cannot_hold_up_a_full_automatic_writer() {
             ..Fake::new()
         };
         let opts = BufferOptions {
+            adaptive: true,
             commit_size: FittedRows::new(rows(500)).bytes(),
             ..options()
         };
@@ -1550,6 +1589,7 @@ async fn a_shorter_quiet_gap_can_end_collection_before_the_first_alarm() {
         ..Fake::new()
     };
     let opts = BufferOptions {
+        adaptive: true,
         commit_size: FittedRows::new(rows(500)).bytes(),
         ..options()
     };
@@ -1587,6 +1627,7 @@ async fn continued_arrivals_cannot_move_the_automatic_deadline() {
         ..Fake::new()
     };
     let opts = BufferOptions {
+        adaptive: true,
         interval: Duration::from_millis(120),
         commit_size: FittedRows::new(rows(500)).bytes(),
         ..options()
@@ -1626,6 +1667,7 @@ async fn a_burst_stops_coalescing_at_half_the_table_limit() {
     let fake = Fake::new();
     let one = FittedRows::new(rows(100)).bytes();
     let opts = BufferOptions {
+        adaptive: true,
         commit_size: 2 * one,
         max_size: 16 * one,
         ..options()
@@ -1656,6 +1698,7 @@ async fn a_burst_checks_the_space_left_by_other_tables() {
         let fake = Fake::new();
         let one = FittedRows::new(rows(100)).bytes();
         let opts = BufferOptions {
+            adaptive: true,
             commit_size: 2 * one,
             max_size: 8 * one,
             ..options()

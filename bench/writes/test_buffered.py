@@ -10,6 +10,16 @@ import buffered
 
 
 class ArrivalTests(unittest.TestCase):
+    def test_adaptive_policy_is_only_set_on_request(self):
+        for flag, value in [(None, None), ('--adaptive', 'true'), ('--no-adaptive', 'false')]:
+            argv = ['buffered.py', 'lakeserve'] + ([flag] if flag else [])
+            with self.subTest(flag=flag), mock.patch.object(buffered.sys, 'argv', argv), \
+                    mock.patch.object(buffered.servers, 'start') as start, \
+                    mock.patch.object(buffered, 'measure', return_value={}), mock.patch('builtins.print'):
+                buffered.main()
+                env = start.call_args.kwargs['env']
+                self.assertEqual(env.get('LAKESERVE_INSERT__ADAPTIVE'), value)
+
     def test_trace_allows_bursts_and_rejects_invalid_timestamps(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / 'trace.json'

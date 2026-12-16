@@ -5,8 +5,9 @@ Payloads are prebuilt. Budget about 38 bytes per row for Arrow, 112 for --wide o
 For bulk inserts install PyArrow. Add --wide for a seeded 96-byte random string per row.
 python bench/writes/buffered.py /path/to/lakeserve --format arrow --clients 16 --requests 10 \
     --rows 100000 --wait-ms 500 --batch-statements 16 --no-reader --verify-iceberg
-Use the same arguments for a base binary that ignores the new table properties. For an independent
-read of the final snapshot, install pyiceberg[pyarrow] and pass --verify-iceberg. No external services.
+Compare --adaptive and --no-adaptive on the same binary without table triggers. Omit both for
+older binaries. For an independent read of the final snapshot, install pyiceberg[pyarrow] and
+pass --verify-iceberg. No external services.
 """
 import argparse
 from collections import Counter
@@ -403,6 +404,8 @@ def main():
                        help='replay a JSON array of request times in seconds from start, replacing --requests')
     ap.add_argument('--partitions', type=int, default=1)
     ap.add_argument('--maintained', action='store_true', help='apply file pressure without a compactor')
+    ap.add_argument('--adaptive', action=argparse.BooleanOptionalAction,
+                    help='set insert.adaptive on the server (default off). Explicit table triggers take precedence.')
     ap.add_argument('--wait-ms', type=int)
     ap.add_argument('--batch-bytes', type=int)
     ap.add_argument('--write-bytes', type=int, help='table writer threshold, 0 disables staging')
@@ -458,7 +461,10 @@ def main():
             for key in ('commit_size', 'interval_ms'):
                 if (value := getattr(args, key)) is not None:
                     f.write(f'{key} = {value}\n')
-        with servers.start(args.binary, args.mode, config, root, 'ingest') as server:
+        env = {}
+        if args.adaptive is not None:
+            env['LAKESERVE_INSERT__ADAPTIVE'] = str(args.adaptive).lower()
+        with servers.start(args.binary, args.mode, config, root, 'ingest', env=env) as server:
             print(json.dumps(dict(args=vars(args), **measure(server, warehouse, args))))
 
 
