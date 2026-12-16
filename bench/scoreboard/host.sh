@@ -41,18 +41,26 @@ done
 
 # The tables: the same files every night, at the path their Iceberg metadata names.
 data=s3://$BUCKET/data/$version
-if aws s3 ls "$data/warehouse/MANIFEST.json" > /dev/null 2>&1; then
+expected=/data/warehouse/FILES.txt
+if [ "$plan" = smoke ]; then
+  # Both smoke suites use only the two TPC-H databases. Check their files against the
+  # same list as the nightly run, without copying ClickBench or TPC-DS to this host.
+  aws s3 sync --quiet "$data/warehouse" /data/warehouse --exclude '*' \
+    --include FILES.txt --include MANIFEST.json --include 'tpch_sf1/*' --include 'tpch_sf10/*'
+  expected=/data/work/smoke-files.txt
+  grep -E '^(MANIFEST\.json |tpch_sf(1|10)/)' /data/warehouse/FILES.txt > "$expected"
+elif aws s3 ls "$data/warehouse/MANIFEST.json" > /dev/null 2>&1; then
   aws s3 sync --quiet "$data/warehouse" /data/warehouse
 else
   apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -q -y python3-venv
   python3 -m venv /data/work/venv && /data/work/venv/bin/pip install -q duckdb
   tar -xzf /data/input/writer/lakeserve-linux-aarch64.tar.gz -C /data/input/writer
   /data/work/venv/bin/python "$board/seed.py" /data/input/writer/lakeserve /data/warehouse /data/work
-  (cd /data/warehouse && find . -type f ! -name FILES.txt -printf '%P %s\n' | sort > FILES.txt)
+  (cd /data/warehouse && find . -type f ! -name FILES.txt -printf '%P %s\n' | sort) > "$expected"
   aws s3 sync --quiet /data/warehouse "$data/warehouse" --exclude MANIFEST.json
   aws s3 cp --quiet /data/warehouse/MANIFEST.json "$data/warehouse/MANIFEST.json"
 fi
-(cd /data/warehouse && find . -type f ! -name FILES.txt -printf '%P %s\n' | sort | diff -q - FILES.txt) \
+(cd /data/warehouse && find . -type f ! -name FILES.txt -printf '%P %s\n' | sort | diff -q - "$expected") \
   || finish FAILED "the tables differ from those of data $version"
 
 token=$(curl -s -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')

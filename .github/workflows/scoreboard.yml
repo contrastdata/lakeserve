@@ -3,10 +3,9 @@ name: Scoreboard
 # dedicated host that it starts and terminates: see bench/scoreboard/README.md. A run that fails
 # opens (or adds to) the issue labelled `scoreboard`; the run's summary has the table.
 #
-# Started by hand on a branch (`gh workflow run scoreboard.yml --ref BRANCH`), it measures that
-# branch in main's place, against the same references, and records nothing. A pull request that
-# changes the scoreboard itself runs the short `smoke` plan with the last release standing in for
-# main, which tests the scoreboard and not the engine.
+# Branch runs use the short smoke plan by default. Add `-f plan=nightly` for every cell on the
+# same size host as main. A pull request that changes the scoreboard tests it with the smoke
+# plan and the last release standing in for main.
 #
 # The account it runs in comes from SCOREBOARD_ROLE (the role it assumes) and SCOREBOARD_AWS (the
 # bucket, security group and subnets, as JSON: see nightly.py), kept as repository secrets so that
@@ -20,10 +19,10 @@ on:
   workflow_dispatch:
     inputs:
       plan:
-        description: The plan of bench/scoreboard/config.json to run
+        description: Smoke runs short queries and TPC-H on 4 cores. Nightly runs all suites on 8 cores.
         type: choice
-        options: [nightly, smoke]
-        default: nightly
+        options: [smoke, nightly]
+        default: smoke
       anchors:
         description: Releases to run as extra arms, such as v0.1.5 (comma-separated)
         default: ''
@@ -76,6 +75,11 @@ jobs:
 
   run:
     needs: build
+    # At most one manual host per plan across branches. Queue the rest before acquiring
+    # credentials. The schedule and pull request checks have their own groups.
+    concurrency:
+      group: scoreboard-host-${{ github.event_name == 'workflow_dispatch' && (inputs.plan || 'smoke') || github.run_id }}
+      queue: max
     if: >-
       ${{ !cancelled() && github.repository == 'contrastdata/lakeserve'
       && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -100,6 +104,9 @@ jobs:
         with:
           name: lakeserve-linux-aarch64
           path: dist
+      - name: Test the launcher
+        if: github.event_name == 'pull_request'
+        run: python3 -B -m unittest discover -s bench/scoreboard
       - name: Read the configuration
         id: config
         env:
@@ -141,7 +148,7 @@ jobs:
           plan=nightly anchors=$ANCHORS_INPUT main=
           case $EVENT in
             pull_request) plan=smoke ;;
-            workflow_dispatch) plan=$PLAN_INPUT ;;
+            workflow_dispatch) plan=${PLAN_INPUT:-smoke} ;;
           esac
           # On Sundays the older releases of config.json run too.
           if [ "$EVENT" = schedule ] && [ "$(date -u +%u)" = 7 ]; then anchors=$WEEKLY; fi

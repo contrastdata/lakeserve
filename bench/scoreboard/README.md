@@ -7,10 +7,16 @@ the one place where every night's main meets the same queries, the same files an
 
 ## What runs
 
-One `m8gd.2xlarge` (8 cores, 32 GiB, local NVMe; a spot instance when there is one) per run, which
-the workflow starts and which terminates itself. On it, `run.py` runs each suite of the `nightly`
-plan of `config.json` in two topologies, as `bench/modes` has them: `local`, one process, and
-`cluster`, a coordinator with two workers pinned to half the cores each.
+Each run has a dedicated host with local NVMe. The plan sets the host, memory limits and time
+before forced shutdown in `config.json`. The host terminates itself as soon as it finishes.
+
+| Plan | Host | Cores | RAM | Time limit | Suites |
+|---|---|---:|---:|---:|---|
+| `smoke` (manual default) | `m8gd.xlarge` | 4 | 16 GiB | 60 min | `small`, `tpch` |
+| `nightly` | `m8gd.2xlarge` | 8 | 32 GiB | 240 min | All four |
+
+On either host, `run.py` measures each suite in two topologies, `local` (one process) and
+`cluster` (a coordinator with two workers pinned to half the cores each).
 
 | Suite | Queries | Tables |
 |---|---|---|
@@ -20,8 +26,9 @@ plan of `config.json` in two topologies, as `bench/modes` has them: `local`, one
 | `clickbench` | ClickBench's 43 | `hits`, 100M rows |
 
 The tables are local Iceberg tables written once (`seed.py`, by the release `data.writer` names)
-and kept in the scoreboard's bucket: every night reads the same files, checked against their list.
-A new `data.version` writes new ones.
+and kept in the scoreboard's bucket. Every night reads the same files, checked against their list.
+Smoke downloads and checks just the two TPC-H databases. For a new `data.version`, first run
+the trusted `nightly` plan to generate the tables on the larger host.
 
 The arms of a run, each on fresh servers, in an order that rotates by round:
 
@@ -91,13 +98,15 @@ outlive their gaps.
 
 ## Running it
 
-- A branch, before it merges: `gh workflow run scoreboard.yml --ref BRANCH` builds the branch and
-  measures it in main's place, against the last release and the last main that passed, on a host
-  of its own; nothing is recorded. This is the measurement for a change of a default: its table
-  shows every cell, not the one the change was made for. `-f plan=smoke` runs the short plan,
-  `-f anchors=v0.1.5` adds older releases.
+- For a quick check, `gh workflow run scoreboard.yml --ref BRANCH` runs `smoke` against the last
+  release and the last main that passed. Compare the arms within the run. The host size and
+  number of repetitions differ from those of the full comparison.
+- For a change to an engine default, run `gh workflow run scoreboard.yml --ref BRANCH -f plan=nightly`
+  to measure every cell on the same size host as the nightly run. Use `-f anchors=v0.1.5` to add
+  older releases. Only a `nightly` run on main can update the history and the last passing build.
 - A pull request that changes `bench/scoreboard` or the workflow runs the `smoke` plan with the
-  last release standing in for main: it tests the scoreboard, not the engine.
+  last release standing in for main. Test the launcher locally without AWS with
+  `python3 -B -m unittest discover -s bench/scoreboard`.
 - By hand, with `aws` credentials of that role and `gh`: `SCOREBOARD_AWS` and `GH_REPO` set,
   `nightly.py prepare`, `launch`, `wait`, then `score.py`, and `terminate` whatever happened, as
   the workflow's steps do.
@@ -127,18 +136,20 @@ again for each commit to measure.
 
 ## What it costs, and what it uses
 
-About an hour and three quarters of one host a night: some 0.20 USD as a spot instance, 0.80 USD
-on demand. In AWS (the region of `config.json`, all tagged `Application=lakeserve-scoreboard`): a
-bucket, and the role that the workflow assumes (the repository secret `SCOREBOARD_ROLE`), which
-may start and terminate instances tagged so and use that bucket; the host's instance profile
-(`config.json`), which reads and writes that bucket's `data/` and `runs/` only; the more
-restricted instance profile of a pull request's host (`untrusted_instance_profile`); and a
-security group without inbound rules. [aws/README.md](aws/README.md) has the IAM policies as
-templates. The repository secret `SCOREBOARD_AWS` names the bucket, the security group and the
-subnets, as JSON: `{"bucket": "...", "security_group": "sg-...", "subnets": ["subnet-...", ...],
-"untrusted_instance_profile": "..."}`.
-They are secrets so that the public logs never show them; variables of the same names also work.
-The host reaches nothing else of the account, and nothing reaches the host.
+Manual workflow runs share one queue per plan across branches. At most one smoke run and
+one full comparison can use hosts at the same time. Other manual jobs for that plan wait on
+GitHub before starting a host. Scheduled runs and pull request checks have separate queues.
+
+Manual workflow runs and smoke checks use Spot only. If every subnet lacks Spot capacity or the
+host is reclaimed, the run fails without buying an on-demand replacement. Scheduled comparisons
+and maintainer-approved pull request builds can still fall back to on-demand capacity.
+
+The workflow assumes `SCOREBOARD_ROLE` to use the bucket and start and terminate instances
+tagged `Application=lakeserve-scoreboard` in the region set in `config.json`. The repository
+secret `SCOREBOARD_AWS` names the bucket, security group, subnets, image and instance profiles.
+The security group has no inbound rules. Outside builds use the restricted profile described
+above. See [aws/README.md](aws/README.md) for the JSON settings and IAM policy templates.
+Use repository secrets for both settings to keep account details out of public logs.
 
 ## What it does not measure
 

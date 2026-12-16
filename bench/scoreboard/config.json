@@ -1,9 +1,19 @@
 {
   "aws": {
     "region": "us-east-1",
-    "instance_type": "m8gd.2xlarge",
-    "market": "spot",
-    "watchdog_minutes": 240
+    "market": "spot"
+  },
+  "hosts": {
+    "nightly": {
+      "instance_type": "m8gd.2xlarge",
+      "watchdog_minutes": 240,
+      "memory_mib": {"local": 20480, "coordinator": 4096, "worker": 9216}
+    },
+    "smoke": {
+      "instance_type": "m8gd.xlarge",
+      "watchdog_minutes": 60,
+      "memory_mib": {"local": 10240, "coordinator": 2048, "worker": 4608}
+    }
   },
   "downloads": "https://lakeserve.contrastdb.com",
   "latest_release": "v0.1.10",
@@ -12,11 +22,6 @@
     "writer": "v0.1.8"
   },
   "anchors_weekly": ["v0.1.5"],
-  "memory_mib": {
-    "local": 20480,
-    "coordinator": 4096,
-    "worker": 9216
-  },
   "plans": {
     "nightly": [
       {"suite": "small", "modes": ["local", "cluster"], "rounds": 8, "passes": 12, "drop_caches": true},
