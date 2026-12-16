@@ -758,6 +758,50 @@ async fn top_n_orders_dates_as_timestamps_without_changing_the_metadata_view() -
 }
 
 #[tokio::test]
+async fn the_manifest_cache_counts_the_timestamp_units_in_its_keys() -> Result<()> {
+    use super::snapshot_files::SnapshotFiles;
+
+    let store = Arc::new(CountingStore::new(Duration::ZERO));
+    let (scan, _) = promoted_scan(
+        &store,
+        vec![dated_manifest(
+            "new",
+            1,
+            1,
+            DataContentType::Data,
+            Some(MIDNIGHT),
+        )],
+    )
+    .await?;
+    let (_, cache) = session(&store, &scan);
+    let url = Url::parse(scan.table_uri()).unwrap();
+    let ctx = StoreContext::new(store, &url)?;
+    let raw = SnapshotFiles::load(
+        &cache,
+        &url,
+        &ctx,
+        scan.snapshot.as_ref().unwrap().manifest_list(),
+        FormatVersion::V3,
+    )
+    .await?;
+    // The file already stores timestamps. Only the key grows for a scan.
+    raw.data_manifests()[0]
+        .files(&cache.manifests, &ctx, true)
+        .await?;
+    cache.manifests.run_pending_tasks().await;
+    let raw_bytes = cache.manifests_memory_used();
+    assert!(raw_bytes > 0);
+    let resolved = scan.load_snapshot_files(&cache, &ctx).await?;
+    resolved.data_manifests()[0]
+        .files(&cache.manifests, &ctx, true)
+        .await?;
+    cache.manifests.run_pending_tasks().await;
+    assert_eq!(cache.manifests.entry_count(), 2);
+    assert!(cache.manifests_memory_used() > 2 * raw_bytes);
+    Ok(())
+}
+
+#[tokio::test]
 async fn early_and_catalog_reads_warm_the_promoted_snapshot() -> Result<()> {
     use super::snapshot_files::cached_manifest_list;
     let store = Arc::new(CountingStore::new(Duration::ZERO));

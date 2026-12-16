@@ -441,7 +441,8 @@ async fn check_commit_cache(
             Arc::clone(&cache),
         );
         async move {
-            let mut statement = CommitStatement::new(1).with_metadata_cache(Some(cache));
+            let mut statement = CommitStatement::new(transaction.snapshot().snapshot_id() + 1)
+                .with_metadata_cache(Some(cache));
             let prepared = SnapshotProducer::new(
                 &transaction,
                 vec![data_file(path)],
@@ -478,7 +479,7 @@ async fn check_commit_cache(
         .expect("parent snapshot");
     let first = commit(
         Transaction::new(table_url.to_string(), parent, 0),
-        "first.parquet",
+        "file:///tmp/iceberg-commit-cache/first.parquet",
         true,
     )
     .await;
@@ -510,10 +511,12 @@ async fn check_commit_cache(
         .expect("deleted manifest list");
     let second = commit(
         Transaction::new(table_url.to_string(), first, 1),
-        "second.parquet",
+        "file:///tmp/iceberg-commit-cache/second.parquet",
         false,
     )
     .await;
+    assert_eq!(second.parent_snapshot_id(), Some(1));
+    assert_eq!(second.snapshot_id(), 2);
     let second_list =
         crate::io::load_manifest_list_with_version(&store_ctx, second.manifest_list(), version)
             .await
