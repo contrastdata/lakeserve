@@ -39,6 +39,7 @@ pub use crate::join_reorder::{JoinEstimate, JoinReorder, JoinReorderOptions, red
 pub use crate::join_shape::{Disagreement, JoinShape, disagreements, join_shapes};
 use crate::narrow_partitioning::NarrowAggregatePartitioning;
 use crate::offset::OffsetSafeRequirements;
+pub use crate::parallel_distinct::ParallelDistinct;
 use crate::parallelism::LocalParallelism;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
@@ -61,6 +62,7 @@ mod key_summaries;
 mod mixed_numeric;
 mod narrow_partitioning;
 mod offset;
+mod parallel_distinct;
 pub mod parallelism;
 mod projection_pushdown;
 mod scan_partitions;
