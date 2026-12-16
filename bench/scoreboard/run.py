@@ -223,6 +223,7 @@ def main():
     ap.add_argument('--out', required=True)
     a = ap.parse_args()
     config = json.load(open(HERE / 'config.json'))
+    memory = config['hosts'][a.plan]['memory_mib']
     bench = pathlib.Path(a.bench)
     out = pathlib.Path(a.out)
     (out / 'scratch').mkdir(parents=True, exist_ok=True)
@@ -255,7 +256,7 @@ def main():
                     began = time.monotonic()
                     try:
                         with start(binary, mode, server_config, out / 'logs', tag,
-                                   config['memory_mib'], env, out / 'scratch') as server:
+                                   memory, env, out / 'scratch') as server:
                             for p in range(step['passes']):
                                 for name, sql in queries:
                                     c0, host0, t = server.cpu(), busy_seconds(), time.monotonic()

@@ -7,11 +7,11 @@ nightly.py prepare --run ID --plan PLAN --sha SHA [--main ARCHIVE [--name NAME]]
     names, and meta.json, and puts them under s3://BUCKET/runs/ID/input. Without --main the last release stands in for main, so that the
     run tests the scoreboard and not the engine.
 nightly.py launch --run ID
-    Starts the host: a spot instance if config.json says so, in the first subnet that has one,
-    else on demand. Its user data starts host.sh.
+    Starts the host in the first subnet with capacity. Smoke runs and manual workflow runs
+    use only Spot. Its user data starts host.sh.
 nightly.py wait --run ID
-    Waits for the host's DONE or FAILED, and fetches its output into work/output. A spot host
-    reclaimed before it finished is started again once, on demand.
+    Waits for the host's DONE or FAILED, and fetches its output into work/output. When the run
+    permits on-demand instances, a reclaimed Spot host is replaced once on demand.
 nightly.py publish --run ID --score FILE
     After a nightly run of main: appends the cells to history/history.jsonl, and for a run that
     passed keeps tonight's binary and makes it the `prev` of later runs.
@@ -83,10 +83,27 @@ def prefix(a):
     return f'{"untrusted-runs" if a.untrusted else "runs"}/{a.run}'
 
 
+def tpcds_queries(commit, inputs):
+    """DataFusion's TPC-DS queries at the fork commit the build is pinned to."""
+    fork = WORK / 'datafusion'
+    queries = 'datafusion/core/tests/tpc-ds'
+    sh('git', 'init', '-q', str(fork))
+    sh('git', '-C', str(fork), 'sparse-checkout', 'set', queries)
+    url = sh('ci/fork-pins.sh').stdout.split('\n')[0].split()[1]
+    sh('git', '-C', str(fork), 'fetch', '-q', '--depth', '1', url, commit)
+    sh('git', '-C', str(fork), 'checkout', '-q', 'FETCH_HEAD')
+    shutil.copytree(fork / queries, inputs / 'tpc-ds', dirs_exist_ok=True)
+
+
 def prepare(a):
     forks = json.loads(a.forks) if a.forks else {}
     if 'datafusion' not in forks:
         raise SystemExit('--forks must name the DataFusion fork commit, as Cargo.lock resolves it')
+    seeded = exists(f'data/{CONFIG["data"]["version"]}/warehouse/MANIFEST.json')
+    # Generating all the tables needs the memory of the full host.
+    if not seeded and (a.untrusted or a.plan == 'smoke'):
+        raise SystemExit(f'data version {CONFIG["data"]["version"]} has no tables yet. '
+                         'Run the trusted nightly plan first to write them.')
     inputs = WORK / 'input'
     arms = inputs / 'arms'
     latest = latest_release()
@@ -112,35 +129,37 @@ def prepare(a):
         if tag != latest:
             release_archive(tag, arms / tag)
             meta_arms[tag] = dict(role='anchor', name=tag, binary=tag)
-    # DataFusion's TPC-DS queries, from the fork commit the build is pinned to.
-    fork = WORK / 'datafusion'
-    queries = 'datafusion/core/tests/tpc-ds'
-    sh('git', 'init', '-q', str(fork))
-    sh('git', '-C', str(fork), 'sparse-checkout', 'set', queries)
-    url = sh('ci/fork-pins.sh').stdout.split('\n')[0].split()[1]
-    sh('git', '-C', str(fork), 'fetch', '-q', '--depth', '1', url, forks['datafusion'])
-    sh('git', '-C', str(fork), 'checkout', '-q', 'FETCH_HEAD')
-    shutil.copytree(fork / queries, inputs / 'tpc-ds', dirs_exist_ok=True)
+    if any(step['suite'] == 'tpcds' for step in CONFIG['plans'][a.plan]):
+        tpcds_queries(forks['datafusion'], inputs)
     with tarfile.open(inputs / 'bundle.tar.gz', 'w:gz') as bundle:
         bundle.add('bench', filter=lambda m: None if m.name.endswith(('.tar.gz', '.tar.xz')) else m)
-    if not exists(f'data/{CONFIG["data"]["version"]}/warehouse/MANIFEST.json'):
-        if a.untrusted:
-            raise SystemExit(f'data version {CONFIG["data"]["version"]} has no tables yet: a run of main '
-                             'writes them, and a run of an outside build only reads them')
+    if not seeded:
         release_archive(CONFIG['data']['writer'], inputs / 'writer')
-    meta = dict(run=a.run, plan=a.plan, sha=a.sha, arms=meta_arms,
-                forks=forks,
-                host=f'{AWS["instance_type"]} ({AWS["region"]})')
+    host = CONFIG['hosts'][a.plan]
+    if a.plan == 'smoke' or os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
+        markets = ['spot']
+    else:
+        markets = ['spot', 'on-demand'] if AWS['market'] == 'spot' else ['on-demand']
+    meta = dict(run=a.run, plan=a.plan, sha=a.sha, arms=meta_arms, forks=forks, markets=markets,
+                host=f'{host["instance_type"]} ({AWS["region"]})')
     (inputs / 'meta.json').write_text(json.dumps(meta, indent=1))
     (inputs / 'host.sh').write_text((HERE / 'host.sh').read_text())
     aws('s3', 'cp', '--only-show-errors', '--recursive', str(inputs), f's3://{BUCKET}/{prefix(a)}/input')
     print(json.dumps(meta, indent=1))
 
 
-def user_data(run_prefix):
+def host_settings(a):
+    """Launch and wait run in fresh processes. Use the same plan as the host."""
+    meta = json.loads((WORK / 'input' / 'meta.json').read_text())
+    if meta['run'] != a.run:
+        raise SystemExit(f'work/input was not prepared for run {a.run}')
+    return CONFIG['hosts'][meta['plan']], meta['markets']
+
+
+def user_data(run_prefix, watchdog_minutes):
     script = f'''#!/bin/bash
 # Whatever happens, this host does not outlive the watchdog.
-shutdown -h +{AWS["watchdog_minutes"]}
+shutdown -h +{watchdog_minutes}
 export PATH=$PATH:/snap/bin BUCKET={BUCKET} RUN={run_prefix} AWS_DEFAULT_REGION={AWS["region"]}
 snap install aws-cli --classic
 aws s3 cp s3://$BUCKET/$RUN/input/host.sh /root/host.sh && bash /root/host.sh
@@ -148,8 +167,8 @@ aws s3 cp s3://$BUCKET/$RUN/input/host.sh /root/host.sh && bash /root/host.sh
     return base64.b64encode(script.encode()).decode()
 
 
-def launch(a, market=None):
-    market = market or AWS['market']
+def launch(a, retry=False):
+    host, markets = host_settings(a)
     name = f'lakeserve-scoreboard-{a.run}'
     profile = AWS['instance_profile']
     if a.untrusted:
@@ -158,15 +177,17 @@ def launch(a, market=None):
         if not profile:
             raise SystemExit('SCOREBOARD_AWS names no untrusted_instance_profile: see '
                              'bench/scoreboard/aws/README.md')
-    for kind in (['spot', 'on-demand'] if market == 'spot' else ['on-demand']):
+    for kind in markets:
+        if retry and kind == 'spot':
+            continue
         for subnet in AWS['subnets']:
-            cmd = ['ec2', 'run-instances', '--image-id', AWS['image'], '--instance-type', AWS['instance_type'],
+            cmd = ['ec2', 'run-instances', '--image-id', AWS['image'], '--instance-type', host['instance_type'],
                    '--subnet-id', subnet, '--security-group-ids', AWS['security_group'],
                    '--associate-public-ip-address',
                    '--iam-instance-profile', f'Name={profile}',
                    '--instance-initiated-shutdown-behavior', 'terminate',
                    '--metadata-options', 'HttpTokens=required',
-                   '--user-data', user_data(prefix(a)),
+                   '--user-data', user_data(prefix(a), host['watchdog_minutes']),
                    '--tag-specifications',
                    f'ResourceType=instance,Tags=[{{Key=Application,Value=lakeserve-scoreboard}},'
                    f'{{Key=Name,Value={name}}},{{Key=Run,Value={a.run}}},'
@@ -185,7 +206,7 @@ def launch(a, market=None):
                 print(f'started {instance} ({kind}) in {subnet}', flush=True)
                 return
             print(f'{kind} in {subnet}: {r.stderr.strip().splitlines()[-1][:200]}', flush=True)
-    raise SystemExit('no host could be started')
+    raise SystemExit(f'no {host["instance_type"]} host could be started on {", ".join(markets)}')
 
 
 def state(instance):
@@ -196,7 +217,8 @@ def state(instance):
 
 def wait(a):
     output = f'{prefix(a)}/output'
-    deadline = time.monotonic() + AWS['watchdog_minutes'] * 60
+    settings, markets = host_settings(a)
+    deadline = time.monotonic() + settings['watchdog_minutes'] * 60
     retried = False
     while time.monotonic() < deadline:
         for marker in ('DONE', 'FAILED'):
@@ -213,10 +235,10 @@ def wait(a):
             time.sleep(30)  # its last uploads may still be landing
             if exists(f'{output}/DONE') or exists(f'{output}/FAILED'):
                 continue
-            if host['market'] == 'spot' and not retried:
+            if host['market'] == 'spot' and 'on-demand' in markets and not retried:
                 print('the spot host went away before it finished; starting one on demand', flush=True)
                 retried = True
-                launch(a, market='on-demand')
+                launch(a, retry=True)
                 continue
             raise SystemExit('the host stopped without a result')
         time.sleep(60)
@@ -227,6 +249,8 @@ def publish(a):
     if a.untrusted:
         raise SystemExit('a run of an outside build is never published')
     score = json.loads(pathlib.Path(a.score).read_text())
+    if score['plan'] != 'nightly':
+        raise SystemExit('only the nightly plan can be published')
     today = time.strftime('%Y-%m-%d', time.gmtime())
     history = aws('s3', 'cp', f's3://{BUCKET}/history/history.jsonl', '-', check=False)
     lines = history.stdout if history.returncode == 0 else ''
@@ -262,7 +286,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('command', choices=['prepare', 'launch', 'wait', 'publish', 'terminate'])
     ap.add_argument('--run', required=True)
-    ap.add_argument('--plan', default='nightly')
+    ap.add_argument('--plan', choices=CONFIG['plans'], default='nightly')
     ap.add_argument('--sha', default='')
     ap.add_argument('--main', default='')
     ap.add_argument('--anchors', default='')
