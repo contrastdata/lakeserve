@@ -262,7 +262,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   every row group rules out the lookup. When enough files can be read in
   parallel and recent store latency makes it worthwhile, adjacent large filters
   can share a fetch. Workers still receive the individual blocks read for
-  files that remain.
+  files that remain. On lookups of up to 64 files, when Bloom probes rule
+  out a file after checking several row groups, planning can keep a small
+  page index already in the block cache with the footer. A later lookup
+  can then skip a remote read before sending the file to a worker.
 
 - For Iceberg lookups on local files, planning reads a Parquet file's Bloom filter headers
   and blocks in one batch. It weighs the ranges read to rule files out against those read
