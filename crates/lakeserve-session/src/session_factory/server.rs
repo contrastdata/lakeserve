@@ -23,7 +23,9 @@ use lakeserve_common_datafusion::history::CardinalityHistory;
 use lakeserve_common_datafusion::options::{
     AutoDistinctRewrite, SINGLE_DISTINCT_TO_GROUP_BY, SessionDefaults,
 };
-use lakeserve_common_datafusion::scan::{ParquetReaderFactoryProvider, ScanBytes};
+use lakeserve_common_datafusion::scan::{
+    LocalParquetReaderFactory, ParquetReaderFactoryProvider, ScanBytes,
+};
 use lakeserve_common_datafusion::session::activity::ActivityTracker;
 use lakeserve_common_datafusion::session::job::{JobRunner, JobService};
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, TARGET_PARTITIONS};
@@ -98,6 +100,7 @@ pub struct ServerSessionFactory {
     commit_turns: Arc<CommitTurns>,
     cardinality_history: Option<Arc<CardinalityHistory>>,
     parquet_reader_factory: Option<ParquetReaderFactoryProvider>,
+    local_parquet_reader_factory: Option<Arc<LocalParquetReaderFactory>>,
     plan_artifacts: Option<Arc<ArtifactCache>>,
     /// Logical optimizer rules that run after the defaults: the server's, then the resources'.
     optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
@@ -131,6 +134,7 @@ impl ServerSessionFactory {
             cache: Arc::clone(&iceberg_cache),
         };
         let parquet_reader_factory = resources.parquet_reader_factory.take();
+        let local_parquet_reader_factory = resources.local_parquet_reader_factory.take();
         let plan_artifacts = resources.plan_artifacts.take();
         let cardinality_history = resources.cardinality_history.clone();
         let mut optimizer_rules = server_optimizer_rules();
@@ -166,6 +170,7 @@ impl ServerSessionFactory {
             commit_turns: Arc::default(),
             cardinality_history,
             parquet_reader_factory,
+            local_parquet_reader_factory,
             plan_artifacts,
             optimizer_rules,
             physical_optimizer_rules,
@@ -253,6 +258,9 @@ impl ServerSessionFactory {
         )));
         if deployment == Deployment::SingleProcess {
             config = config.with_extension(Arc::new(ScanBytes::default()));
+            if let Some(local) = &self.local_parquet_reader_factory {
+                config = config.with_extension(Arc::clone(local));
+            }
         }
         let config = self.mutator.mutate_config(config, info)?;
         Ok(config)

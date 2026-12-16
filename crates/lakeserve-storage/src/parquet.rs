@@ -20,7 +20,7 @@ use datafusion::parquet::file::page_cache::PageCache;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use lakeserve_common_datafusion::scan::{MetadataReads, ProbeRead};
+use lakeserve_common_datafusion::scan::{LocalParquetReaderFactory, MetadataReads, ProbeRead};
 use lakeserve_memory::ScanGate;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
@@ -63,6 +63,50 @@ pub fn parquet_reader_factory(
             CachedParquetFileReaderFactory::new(store, metadata_cache)
                 .with_condition_cache(condition_cache),
         ),
+    }
+}
+
+impl DecompressedPages {
+    /// A local scan uses the ordinary DataFusion reader, including its footer and condition
+    /// caches. Only the per-file page lookup differs. It needs no block store or prefetcher.
+    pub fn local_reader_factory(self: &Arc<Self>) -> Arc<LocalParquetReaderFactory> {
+        let pages = Arc::clone(self);
+        Arc::new(LocalParquetReaderFactory {
+            create: Box::new(move |store, metadata, conditions| {
+                Arc::new(LocalReaderFactory {
+                    inner: CachedParquetFileReaderFactory::new(store, metadata)
+                        .with_condition_cache(conditions),
+                    pages: Arc::clone(&pages),
+                })
+            }),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct LocalReaderFactory {
+    inner: CachedParquetFileReaderFactory,
+    pages: Arc<DecompressedPages>,
+}
+
+impl ParquetFileReaderFactory for LocalReaderFactory {
+    fn create_reader(
+        &self,
+        partition_index: usize,
+        file: PartitionedFile,
+        metadata_size_hint: Option<usize>,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> datafusion_common::Result<Box<dyn AsyncFileReader + Send>> {
+        self.inner
+            .create_reader(partition_index, file, metadata_size_hint, metrics)
+    }
+
+    fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
+        self.inner.condition_cache()
+    }
+
+    fn page_cache(&self, file: &PartitionedFile) -> Option<Arc<dyn PageCache>> {
+        self.pages.local_file(&file.object_meta)
     }
 }
 
@@ -842,6 +886,56 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         (schema, Bytes::from(buffer))
+    }
+
+    #[tokio::test]
+    async fn local_scans_share_pages_across_readers_until_the_file_is_replaced() {
+        let (schema, file) = zstd_file();
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let path = Path::from("t.parquet");
+        store.put(&path, file.clone().into()).await.unwrap();
+        let ctx = SessionContext::new();
+        let conditions = Arc::new(ConditionCache::new(1 << 20));
+        let pages = DecompressedPages::new(64 << 20).unwrap();
+        let local = pages.local_reader_factory();
+        let scan = |meta: ObjectMeta| {
+            let factory = (local.create)(
+                Arc::clone(&store),
+                ctx.runtime_env().cache_manager.get_file_metadata_cache(),
+                Some(Arc::clone(&conditions)),
+            );
+            assert!(Arc::ptr_eq(
+                &factory.condition_cache().unwrap(),
+                &conditions
+            ));
+            let source =
+                ParquetSource::new(Arc::clone(&schema)).with_parquet_file_reader_factory(factory);
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                    .with_file(PartitionedFile::from(meta))
+                    .build();
+            collect(DataSourceExec::from_data_source(config), ctx.task_ctx())
+        };
+
+        let meta = store.head(&path).await.unwrap();
+        let first = scan(meta.clone()).await.unwrap();
+        let reads = pages.stats().misses;
+        assert!(reads > 0);
+        assert_eq!(pages.memory_used(), 0);
+        assert_eq!(first, scan(meta.clone()).await.unwrap());
+        assert_eq!(pages.stats().admitted, reads);
+        assert_eq!(first, scan(meta.clone()).await.unwrap());
+        assert_eq!(pages.stats().hits, reads);
+
+        // Replace the file with one of the same size at the same path.
+        store.put(&path, file.into()).await.unwrap();
+        let replacement = store.head(&path).await.unwrap();
+        assert_ne!(meta.e_tag, replacement.e_tag);
+        assert_eq!(first, scan(replacement).await.unwrap());
+        assert_eq!(pages.stats().hits, reads);
+        assert_eq!(pages.stats().misses, 3 * reads);
     }
 
     #[tokio::test]

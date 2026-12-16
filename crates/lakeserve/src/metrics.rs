@@ -607,7 +607,7 @@ impl Metrics {
                 ),
                 (
                     "lakeserve_parquet_decompressed_pages_declined_total",
-                    "Decompressed pages the cache did not keep: read once recently, or by a scan that does not fill it.",
+                    "Pages skipped on first read, when the page cannot fit or when the scan bypasses admission.",
                     stats.declined,
                 ),
             ] {
@@ -784,7 +784,7 @@ impl Metrics {
             ),
             (
                 "lakeserve_parquet_decompressed_pages_target_bytes",
-                "Bytes of decompressed Parquet pages that save the most time, as last measured.",
+                "Target bytes of decompressed pages based on measured savings and recent local reuse.",
                 pages.map(|stats| stats.target_bytes as usize),
             ),
         ]
