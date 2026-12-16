@@ -49,7 +49,6 @@ use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::pagination::paginate;
 use lakeserve_execution::reuse::query_context;
 use lakeserve_execution::reuse_rows::{keep_as_result, reuse_subplans};
-use lakeserve_execution::shared_subplans::share_subplans;
 use lakeserve_iceberg::physical_plan::commit::commit_exec::CommitPermit;
 use lakeserve_iceberg::physical_plan::{IcebergCommitExec, IcebergWriterExec};
 use lakeserve_physical_plan::barrier::BarrierExec;
@@ -1102,7 +1101,7 @@ fn paging(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn 
 }
 
 /// Whether `node` gathers the rows of a stage, which the workers computed.
-fn gathers(node: &Arc<dyn ExecutionPlan>) -> bool {
+pub(crate) fn gathers(node: &Arc<dyn ExecutionPlan>) -> bool {
     node.is::<GatherExec>()
 }
 
@@ -1124,14 +1123,7 @@ fn reusing_subplans(
     let state = state.read();
     let options = state.config().options();
     let reuse = &LakeserveOptions::of(options)?.reuse;
-    let read_only = effects(statement)? == Effects::None;
-    // A part that the plan computes more than once is computed once, whatever is kept beyond the
-    // query.
-    let placed = match read_only {
-        true => share_subplans(placed, options, &gathers)?,
-        false => placed,
-    };
-    if !reuse.enabled || !reuse.subplans || !read_only {
+    if !reuse.enabled || !reuse.subplans || effects(statement)? != Effects::None {
         return Ok((placed, false));
     }
     let placed = reuse_subplans(placed, options, &gathers)?;
