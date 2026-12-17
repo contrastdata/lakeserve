@@ -587,7 +587,7 @@ fn parts_read_slices_of_the_rows_of_a_range() {
             end: range.1,
         };
         let (kept, pages) = (vec![None; groups.len()], vec![None; groups.len()]);
-        part_plans(groups, Some(&range), parts, &kept, &pages, false)
+        part_plans(groups, Some(&range), parts, &kept, &pages, false, false)
             .iter()
             .map(|plan| {
                 plan.inner()
@@ -618,6 +618,20 @@ fn parts_read_slices_of_the_rows_of_a_range() {
         rows(&row_groups(3, false), whole, 3),
         vec![vec![1_000_000; 3]]
     );
+    // Unless the parts may read its column chunks whole, as from a local disk.
+    let range = FileRange {
+        start: whole.0,
+        end: whole.1,
+    };
+    let unindexed = row_groups(3, false);
+    let (kept, pages) = (vec![None; 3], vec![None; 3]);
+    let plans = part_plans(&unindexed, Some(&range), 3, &kept, &pages, false, true);
+    assert_eq!(plans.len(), 3);
+    assert!(plans.iter().all(|plan| {
+        plan.inner()
+            .iter()
+            .any(|access| !matches!(access, RowGroupAccess::Skip))
+    }));
 }
 
 #[test]
@@ -705,7 +719,7 @@ fn parts_of_files_that_prune_as_planned_read_only_the_kept_rows() {
         start: 0,
         end: 2 << 30,
     };
-    let plans = part_plans(&groups, Some(&range), 3, &kept, &pages, true);
+    let plans = part_plans(&groups, Some(&range), 3, &kept, &pages, true, false);
     // No part reads the rows outside the kept ones, and each kept row is read once.
     let mut read = vec![];
     for plan in &plans {
@@ -736,7 +750,7 @@ fn parts_of_files_that_prune_as_planned_read_only_the_kept_rows() {
     }));
     // Pruned again in the opener instead, one more part reads the rows outside.
     assert_eq!(
-        part_plans(&groups, Some(&range), 3, &kept, &pages, false).len(),
+        part_plans(&groups, Some(&range), 3, &kept, &pages, false, false).len(),
         plans.len() + 1
     );
 }

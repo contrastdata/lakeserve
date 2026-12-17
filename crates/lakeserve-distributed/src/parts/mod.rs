@@ -27,6 +27,7 @@ use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
 };
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
@@ -703,6 +704,8 @@ async fn scan_in_parts(
     .await
     .ok()?;
     let pruned = files_prune_as_planned(source, &layouts);
+    // Local files are read again cheaply, which the parts of a range without an offset index do.
+    let rereads = config.object_store_url == ObjectStoreUrl::local_filesystem();
     let mut planned: Vec<(&PartitionedFile, usize, ParquetAccessPlan)> = files
         .into_iter()
         .zip(of_file)
@@ -720,6 +723,7 @@ async fn scan_in_parts(
                 &layout.kept,
                 &layout.starts,
                 pruned,
+                rereads,
             )
             .into_iter()
             .map(move |plan| (file, index, plan))
@@ -1075,9 +1079,10 @@ fn kept_rows(pages: &FilePages, footer: &ParquetMetaData) -> Option<Vec<Option<R
 /// Of the rows of the row groups whose first page is in the range, in order, up to `parts` parts
 /// read the slices of [`part_slices`]: the kept rows, and in one part the rows before and after
 /// them, which it prunes when it opens the file. Without an offset index on every column chunk, with which a
-/// reader reads some rows of a row group cheaply, one part reads the range whole. If the files
-/// prune their pages as `kept` does (`pruned`), the parts read the kept rows only, and none the
-/// others.
+/// reader reads some rows of a row group cheaply, one part reads the range whole, unless re-reading
+/// whole column chunks is cheap (`rereads`) and no column repeats; see [`slices_rows`]. If the
+/// files prune their pages as `kept` does (`pruned`), the parts read the kept rows only, and none
+/// the others.
 fn part_plans(
     groups: &[RowGroupMetaData],
     range: Option<&FileRange>,
@@ -1085,8 +1090,9 @@ fn part_plans(
     kept: &[Option<RowSelection>],
     pages: &[Option<Vec<u128>>],
     pruned: bool,
+    rereads: bool,
 ) -> Vec<ParquetAccessPlan> {
-    let plans = plans_of_slices(groups, range, parts, kept, pages, pruned);
+    let plans = plans_of_slices(groups, range, parts, kept, pages, pruned, rereads);
     if !pruned {
         return plans;
     }
@@ -1130,11 +1136,12 @@ fn plans_of_slices(
     kept: &[Option<RowSelection>],
     pages: &[Option<Vec<u128>>],
     pruned: bool,
+    rereads: bool,
 ) -> Vec<ParquetAccessPlan> {
     let read = row_groups_in(groups, range);
     let rows = |index: usize| u128::try_from(groups[index].num_rows()).unwrap_or(0);
     let total: u128 = read.iter().map(|&index| rows(index)).sum();
-    if !has_offset_indexes(groups, &read) || total == 0 {
+    if !slices_rows(groups, &read, rereads) || total == 0 {
         let mut plan = vec![RowGroupAccess::Skip; groups.len()];
         for &index in &read {
             plan[index] = RowGroupAccess::Scan;
@@ -1345,6 +1352,22 @@ fn row_groups_in(groups: &[RowGroupMetaData], range: Option<&FileRange>) -> Vec<
             })
         })
         .collect()
+}
+
+/// Whether parts may read slices of the rows of the row groups `read` of `groups`: with an offset
+/// index on every column chunk, a part reads only the pages of its rows. Without one, each part
+/// reads the column chunks whole, which `rereads` says is cheap, as from a local disk, and skips
+/// the pages before its rows by their headers, without decompressing them, where no column
+/// repeats: a page's values are then its rows.
+fn slices_rows(groups: &[RowGroupMetaData], read: &[usize], rereads: bool) -> bool {
+    has_offset_indexes(groups, read)
+        || rereads
+            && read.iter().all(|&index| {
+                groups[index]
+                    .columns()
+                    .iter()
+                    .all(|column| column.column_descr().max_rep_level() == 0)
+            })
 }
 
 /// Whether every column chunk of the row groups `read` of `groups` has an offset index.
