@@ -8,6 +8,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- On a single server, the split `count(DISTINCT)` of large local Parquet scans also
+  applies to filtered scans, and to grouping keys of several columns or of strings
+  whose encoded keys take at most 8 bytes a row. A filtered scan relies on the row and
+  null counts in its files' footers. Set `optimizer.enable_single_distinct_to_group_by
+  = false` to disable the rewrite.
+
 - [Adaptive inserts](docs/ingest.md#writing-files-before-publishing) are on by
   default. Repeated bursts can commit sooner. Two full writers can share a
   snapshot when observed file sizes and publication costs justify it. This can
@@ -290,6 +296,22 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reattach a path that has since been garbage-collected.
 
 ### Faster
+
+- Planning a query over unchanged local Parquet files whose footers are cached reuses what
+  it derived from each footer, the schema it inferred, the statistics it merged and each
+  file's row-group statistics, instead of deriving them for every query. With the changes
+  below, warm ClickBench queries over its 105-column table on a 192-core server took 24%
+  less time by geometric mean, and the shortest about a third less.
+
+- On a single server reading local Parquet files, a scan leaves out file ranges whose row
+  groups its filters rule out by statistics before opening them. Large reads that the page
+  cache already holds are copied without a thread hop, and concurrent reads of the same
+  uncached ranges share one read that asks the disk for all of them at once.
+
+- [Automatic parallelism](docs/performance-tuning.md#parallelism) keeps resizing an
+  aggregation whose functions or casts make numbers or times, such as a date part or a
+  length. Functions and casts that make or read strings or other types keep the original
+  target.
 
 - When planning parallel Parquet scans, Lakeserve can skip files whose exact statistics
   rule out a filter before splitting the remaining files into row groups. This saves work
