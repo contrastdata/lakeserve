@@ -128,10 +128,10 @@ impl<'a> Schedule<'a> {
     }
 
     /// Keep the same split by cores when work per byte is uniform and
-    /// each known column can be read locally there. An extra reader
-    /// does not make a range cheaper to read elsewhere. Unknown columns
-    /// share a store, so differences in recent first bytes on unrelated
-    /// requests should not break these ties.
+    /// no other reader can avoid opening a cold range. A partial hit
+    /// still waits for the store. Its known columns can arrive from
+    /// the owner in parallel with that fetch. Only a reader with all
+    /// the columns can eliminate the first byte for the range.
     fn proportional(
         &self,
         workers: &[WorkerInfo],
@@ -164,10 +164,8 @@ impl<'a> Schedule<'a> {
                 split.range,
             );
             let worker = by_share(&rank, &load, &caps, split.bytes);
-            if columns
-                .iter()
-                .any(|&held| held != 0 && held & self.queues[worker].worker == 0)
-            {
+            let local = columns.iter().fold(u64::MAX, |all, column| all & column);
+            if local != 0 && local & self.queues[worker].worker == 0 {
                 return None;
             }
             load[worker] += split.bytes;
@@ -420,7 +418,8 @@ mod tests {
         );
         warm[0].push(schedule.queues[1 - split[0].0].worker);
         assert_eq!(schedule.proportional(&workers, &units, &warm), None);
-        warm[0].pop();
+        warm[0].push(0);
+        assert_eq!(schedule.proportional(&workers, &units, &warm), Some(split));
         schedule.queues[1].priors.rate /= 2.0;
         assert_eq!(schedule.proportional(&workers, &units, &warm), None);
         Ok(())

@@ -29,8 +29,9 @@ worker will finish. It uses this placement for large scans with at least four ra
 per worker and for small scans spread using [measured CPU costs](performance-tuning.md).
 When workers have equal rates, no measured CPU price and no sustained load
 difference, the coordinator checks a stable split in proportion to cores. It uses
-that split if each worker can read every previously read column locally. Columns
-that nobody has read share the same object store.
+that split unless another worker can supply a complete range locally where the
+assigned worker cannot. A partial hit can still leave the scan waiting for the
+object store while it receives the cached columns from a peer.
 
 Otherwise it first reserves each range on its owner, or on a previous reader that
 holds all requested columns if the owner does not. It then considers the largest ranges
