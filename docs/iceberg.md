@@ -109,7 +109,7 @@ commits a write, and an invalid value is an error.
 | `write.delete.isolation-level` | `serializable` | `serializable` or `snapshot`: which concurrent commits make a `DELETE` fail at commit. | Experimental |
 | `write.update.isolation-level` | `serializable` | The same for `UPDATE`. | Experimental |
 | `write.merge.isolation-level` | `serializable` | The same for `MERGE`. | Experimental |
-| `write.target-file-size-bytes` | `512 MiB` (536870912) | Size at which a writer closes a data file and starts another. | Stable |
+| `write.target-file-size-bytes` | `512 MiB` (536870912), `128 MiB` (134217728) when building [text indexes](#text-indexes) | Size at which a writer closes a data file and starts another. | Stable |
 | `write.delete.target-file-size-bytes` | `64 MiB` (67108864) | Size at which a position delete file is closed. | Experimental |
 | `write.delete.granularity` | `file` | Version 2 position deletes: `file` writes one file per data file, `partition` one per partition. Version 3 always uses one deletion vector per data file. | Stable |
 | `write.distribution-mode` | see below | How insert rows are spread over writers: `none`, `hash` (by partition) or `range` (by sort order). Unset: `range` if sorted, `hash` if partitioned, else `none`. | Stable |
@@ -561,10 +561,11 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   For files built in runs, the first run chooses the posting format for
   the file. If it has only single-word values, later multi-word values
   still contribute every word, and phrase queries on that file use SQL
-  to check adjacency. The run builder targets 96 MiB of uncompressed
-  values or 2,097,152 rows at a row group boundary. It keeps at most
-  64 compressed runs. A file can reserve up to one eighth of a finite
-  query memory pool, with a 768 MiB ceiling for building runs. Only
+  to check adjacency. A file can reserve up to one eighth of a finite
+  query memory pool, with a 768 MiB ceiling for building runs. Each
+  run targets the smaller of 96 MiB of uncompressed values and one
+  sixth of the file's allowance, or 2,097,152 rows. Runs end at row
+  group boundaries. The builder keeps at most 64 compressed runs. Only
   the final merge of compressed runs can reserve additional memory
   alongside the compressed input. New merge scratch is limited to one
   eighth of the pool. Together the input and scratch can consume at
@@ -585,6 +586,14 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   An explicit `write.parquet.bloom-filter-enabled.column.<name>` still
   applies. If building the companion fails, standard Parquet statistics
   and SQL checks remain available.
+- While building text indexes, writes and compaction target 128 MiB
+  data files by default. Smaller files leave room to merge each file's
+  compressed index in memory. More files can mean more object requests.
+  `write.target-file-size-bytes` and explicit write or rewrite options
+  still take precedence. The default stays out of table metadata.
+  Dropping the last index or disabling indexing restores the ordinary
+  512 MiB default for future writes. Existing data files keep their size.
+  Materializing an index never splits a file.
 - New indexed files default to 64 KiB pages with up to 1,024 rows each
   **on every column**. Smaller pages let sparse matches read less of a
   projected column, but can make the Parquet file larger. To measure the
@@ -592,7 +601,8 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   the same rows written without an index. Indexed strings use a 32 KiB
   dictionary limit unless an initial sample indicates enough repetition
   to keep the usual 2 MiB. Explicit Parquet page and dictionary settings
-  take precedence. File and row group targets stay the same.
+  take precedence. The Parquet row group target stays the same, though
+  the writer can finish a group earlier at an index run boundary.
 - The index is optional. Memory pressure, oversized tokens, more than
   16,777,216 rows in one file, a compressed payload above 256 MiB or a
   failed upload can leave a file unindexed.

@@ -25,9 +25,7 @@ use crate::utils::{parse_absolute_url, url_to_object_path};
 
 type Buffer = Mutex<Option<Collected>>;
 
-// Leave room for the term table, the compressed runs and the next row
-// group. The actual reservations and the hard per-file limits still apply.
-const RUN_BYTES: usize = 96 << 20;
+const MAX_RUN_BYTES: usize = 96 << 20;
 const RUN_ROWS: usize = 2 << 20;
 const MAX_RUNS: usize = 64;
 
@@ -192,10 +190,18 @@ impl Collected {
         self.columns.iter().map(|(_, c)| c.input_bytes()).sum()
     }
 
+    // While sealing a run we also hold the next row group. Each input
+    // buffer can have up to twice its used capacity. Leave another two
+    // shares for postings, the term table and previously compressed runs.
+    // The reservations still enforce the actual limit for every file.
+    fn run_bytes(&self) -> usize {
+        MAX_RUN_BYTES.min(self.limit / 6)
+    }
+
     fn needs_run(&self, next: &Self) -> bool {
         self.rows > 0
             && (self.rows + next.rows > RUN_ROWS
-                || self.input_bytes() + next.input_bytes() > RUN_BYTES)
+                || self.input_bytes() + next.input_bytes() > self.run_bytes())
     }
 
     fn add(&mut self, batch: &RecordBatch) -> Option<()> {
@@ -307,7 +313,7 @@ impl GroupBuilder {
         }
         buffer
             .as_ref()
-            .is_some_and(|r| r.rows >= RUN_ROWS || r.input_bytes() >= RUN_BYTES)
+            .is_some_and(|r| r.rows >= RUN_ROWS || r.input_bytes() >= r.run_bytes())
     }
 }
 

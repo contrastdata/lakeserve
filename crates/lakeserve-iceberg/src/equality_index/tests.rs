@@ -108,6 +108,55 @@ async fn ranges_preserve_null_gaps_long_runs_and_unicode() {
     }
 }
 
+#[tokio::test]
+async fn small_pools_seal_runs_before_two_input_buffers_crowd_out_the_postings() {
+    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    // A 192 MiB pool allows 24 MiB for the file, with a 4 MiB input target.
+    // Each string and its length occupy 1024 bytes.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(192 << 20));
+    let owner = Arc::new(IndexWriter::new(
+        IndexConfig::single(2, Analyzer::Text),
+        &pool,
+    ));
+    let file = owner.file();
+    let field = Field::new("message", DataType::Utf8, false).with_metadata(HashMap::from([(
+        parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(),
+        "2".to_string(),
+    )]));
+    let schema = Arc::new(ArrowSchema::new(vec![field]));
+    for token in ["before", "needle", "after"] {
+        let value = format!("{token:1020}");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vec![value.as_str(); 2048]))],
+        )
+        .unwrap();
+        let mut group = file.group().unwrap();
+        assert!(!group.push(&batch));
+        assert!(group.push(&batch));
+        file.append(group).await;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = serde_json::from_value(serde_json::json!({
+        "content": "DATA", "file_path": format!("memory:///{}", inverted_object().location), "file_format": "PARQUET",
+        "partition": [], "record_count": 12288, "file_size_in_bytes": 12345,
+        "partition_spec_id": 0
+    })).unwrap();
+    file.publish(&store, &data).await.unwrap();
+    assert_eq!(pool.reserved(), 0);
+    let found = inverted_lookup(&store, &cache(), 12288, Analyzer::Text, "needle")
+        .await
+        .unwrap();
+    assert_eq!(
+        found,
+        RowSelection::from_consecutive_ranges(std::iter::once(4096..8192), 12288)
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stalled_store_releases_the_upload_and_disables_more_index_puts() {
     use std::time::Duration;

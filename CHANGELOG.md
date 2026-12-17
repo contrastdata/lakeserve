@@ -207,6 +207,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   files. Only declared columns are indexed. Existing declarations take effect on
   upgrade unless you set `iceberg.text_indexes = false`. Upgrade coordinators and
   workers together for the new protocol that carries exact row selections.
+  Writes and compaction target 128 MiB files when building indexes to leave room
+  for the final index merge. Explicit file size settings still take precedence.
   `has_token`, `has_token_prefix` and `has_phrase` also work on unindexed data.
   `SHOW INDEXES EXTENDED FROM table` reports [coverage](docs/iceberg.md#checking-coverage)
   from manifests. Add `VERIFY` after `EXTENDED` to check the index directories.

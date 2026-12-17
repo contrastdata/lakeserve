@@ -213,7 +213,7 @@ pub(super) async fn plan_rewrite_data_files(
     let metadata = table.metadata();
     let options = RewriteOptions::new(
         optional_string_map(invocation, "options")?.unwrap_or_default(),
-        &metadata.properties,
+        &table.maintenance_properties(),
     )?;
     let sort_order = strategy.sort_order(metadata)?;
     let nothing = || {
@@ -503,7 +503,7 @@ impl RewriteOptions {
         let target_file_size = option_u64(&options, "target-file-size-bytes")?
             .or_else(|| {
                 table_properties
-                    .get("write.target-file-size-bytes")
+                    .get(lakeserve_maintenance::TARGET_FILE_SIZE)
                     .and_then(|value| value.parse().ok())
             })
             .unwrap_or(DEFAULT_TARGET_FILE_SIZE);

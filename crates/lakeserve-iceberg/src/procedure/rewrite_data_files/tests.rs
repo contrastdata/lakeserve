@@ -327,6 +327,27 @@ fn options_default_as_iceberg_defaults_them() -> Result<()> {
 }
 
 #[test]
+fn a_finished_indexed_file_stays_out_of_the_next_compaction() -> Result<()> {
+    let properties = HashMap::from([(
+        lakeserve_maintenance::TARGET_FILE_SIZE.into(),
+        crate::equality_index::INDEXED_TARGET_FILE_SIZE.to_string(),
+    )]);
+    let files = (0..5)
+        .map(|i| data_file(&format!("part{i}"), 100 << 20, 0))
+        .collect::<Vec<_>>();
+    let defaults = RewriteOptions::new(BTreeMap::new(), &properties)?;
+    assert_eq!(defaults.min_file_size, 96 << 20);
+    assert!(select_file_groups(&files, &defaults)?.is_empty());
+    let larger = RewriteOptions::new(
+        BTreeMap::from([("target-file-size-bytes".into(), (256 << 20).to_string())]),
+        &properties,
+    )?;
+    assert_eq!(larger.min_file_size, 192 << 20);
+    assert_eq!(select_file_groups(&files, &larger)?[0].len(), 5);
+    Ok(())
+}
+
+#[test]
 fn the_compaction_of_the_benchmarks_parses() -> Result<()> {
     let options = options(&[
         ("rewrite-all", "true"),

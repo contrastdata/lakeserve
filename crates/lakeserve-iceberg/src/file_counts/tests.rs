@@ -3,6 +3,77 @@ use lakeserve_maintenance::PartitionFiles;
 use super::*;
 
 #[tokio::test]
+async fn counts_follow_the_active_writer_without_persisting_its_default()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::cache::IcebergMetadataCache;
+
+    let runtime = SessionContext::new().runtime_env();
+    let counts = FileCounts::new();
+    let url = url::Url::parse("file:///t/")?;
+    let mut meta = metadata()?;
+    meta.table_uuid = Some(Uuid::nil());
+    meta.snapshots.clear();
+    meta.current_snapshot_id = None;
+    meta.schemas.push(serde_json::from_value(serde_json::json!({
+        "schema-id": 0, "type": "struct",
+        "fields": [{"id": 1, "name": "message", "required": false, "type": "string"}]
+    }))?);
+    for (version, enabled, column, explicit_mib, expected_mib) in [
+        (1, true, None, None, 512),
+        (2, true, Some("message"), None, 128),
+        (2, false, Some("message"), None, 512),
+        (2, true, Some("message"), None, 128),
+        (3, true, Some("removed"), None, 512),
+        (4, true, Some("message"), Some(256), 256),
+        (5, true, None, None, 512),
+    ] {
+        let mut current = meta.clone();
+        if let Some(name) = column {
+            current
+                .properties
+                .insert("lakeserve.indexes.words".into(), name.into());
+        }
+        if let Some(mib) = explicit_mib {
+            current.properties.insert(
+                lakeserve_maintenance::TARGET_FILE_SIZE.into(),
+                (mib << 20).to_string(),
+            );
+        }
+        let current = Arc::new(current);
+        let cache = IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
+            text_indexes: enabled,
+            ..Default::default()
+        });
+        let location = format!("{url}v{version}.metadata.json");
+        cache.insert_table_metadata(location.clone(), Arc::clone(&current), 0);
+        let updated = counts
+            .refresh_with(&[], || async {
+                Table::load_with_metadata_location(
+                    &runtime,
+                    &cache,
+                    url.clone(),
+                    Some(location.clone()),
+                )
+                .await
+                .map(Some)
+            })
+            .await?
+            .ok_or("expected Iceberg counts")?;
+        let policy = Policy::for_table(&updated.properties);
+        assert_eq!(policy.target_file_size, expected_mib << 20);
+        assert_eq!(updated.min_file_size, policy.target_file_size * 3 / 4);
+        assert_eq!(updated.min_file_size, policy.min_file_size);
+        assert_eq!(
+            current
+                .properties
+                .contains_key(lakeserve_maintenance::TARGET_FILE_SIZE),
+            explicit_mib.is_some()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn delayed_catalog_response_does_not_regress_the_counts()
 -> Result<(), Box<dyn std::error::Error>> {
     delayed_catalog_response(false).await

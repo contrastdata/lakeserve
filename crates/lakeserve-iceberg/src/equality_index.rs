@@ -32,6 +32,10 @@ use crate::spec::{PrimitiveType, Schema, Type};
 
 const MAX_FIELDS: usize = 16;
 
+/// The compressed runs and the document maps must fit together when a writer
+/// closes a file. Use the same target for new files and for compaction.
+pub(crate) const INDEXED_TARGET_FILE_SIZE: u64 = 128 << 20;
+
 pub(crate) fn configured_columns(
     properties: &HashMap<String, String>,
 ) -> impl Iterator<Item = (&str, &str)> {
