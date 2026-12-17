@@ -399,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn keep_a_warm_split_only_while_its_local_costs_tie() {
+    fn keep_a_warm_split_only_while_its_local_costs_tie() -> Result<(), &'static str> {
         let workers = [worker("a", 1), worker("b", 1)];
         let locality = ReadLocality::default();
         let mut schedule = Schedule {
@@ -410,7 +410,9 @@ mod tests {
         let mut units = ranges(20, RANGE_BYTES);
         sort_units(&mut units);
         let cold = vec![vec![0]; units.len()];
-        let split = schedule.proportional(&workers, &units, &cold).unwrap();
+        let split = schedule
+            .proportional(&workers, &units, &cold)
+            .ok_or("cold split missing")?;
         let mut warm = vec![vec![worker_bit("a") | worker_bit("b")]; units.len()];
         assert_eq!(
             schedule.proportional(&workers, &units, &warm),
@@ -421,6 +423,7 @@ mod tests {
         warm[0].pop();
         schedule.queues[1].priors.rate /= 2.0;
         assert_eq!(schedule.proportional(&workers, &units, &warm), None);
+        Ok(())
     }
 
     #[test]
