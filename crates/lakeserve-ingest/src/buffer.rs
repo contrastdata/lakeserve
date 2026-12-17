@@ -67,8 +67,10 @@ struct Inner<A: Append> {
     memory: Box<dyn Reserve>,
     options: BufferOptions,
     tables: Mutex<Tables<A>>,
-    /// The bytes of rows buffered over all tables, those of commits in progress included.
+    /// Input, buffered rows and pending publication, across all tables.
     buffered: AtomicUsize,
+    /// Additional bytes while replacing one representation of an input with another.
+    overlap: AtomicUsize,
     closing: CancellationToken,
     tasks: TaskTracker,
     counters: Counters,
@@ -105,8 +107,17 @@ struct Group<A: Append> {
     last: Instant,
     /// When the publisher will next check for a stalled second writer.
     quiet_check: Option<Instant>,
+    /// Fitted bytes suggested by the preceding publication. Zero without a sample.
+    file_goal: usize,
     bytes: usize,
     statements: Vec<Statement<A>>,
+}
+
+/// Automatic collection can spend a little of its remaining window on
+/// file size. Explicit triggers always count input across the snapshot.
+enum Collection {
+    Automatic { goal: usize, grow_until: Instant },
+    Explicit { bytes: usize, statements: usize },
 }
 
 impl<A: Append> Group<A> {
@@ -125,7 +136,7 @@ impl<A: Append> Group<A> {
         cadence: &Cadence,
         extra: Duration,
         boundary: bool,
-        server_has_room: bool,
+        has_room: bool,
     ) -> Option<Instant> {
         // Under pressure we produce one larger job. A low writer threshold
         // must not turn into an early publication trigger.
@@ -136,13 +147,9 @@ impl<A: Append> Group<A> {
                 self.publishable()
             };
         let automatic = self.policy.write_bytes.is_none() && !boundary && extra.is_zero();
-        if automatic
-            && ready
-            && self.statements.len() > 1
-            && server_has_room
-            && self.bytes < self.policy.buffer_bytes / 2
-        {
-            return cadence.burst_end(self.last);
+        if automatic && ready && self.statements.len() > 1 && has_room {
+            let quiet = (self.bytes < self.file_goal).then(|| self.quiet_at());
+            return cadence.burst_end(self.last, quiet);
         }
         // A partial group might be the start of the next burst. Keep the
         // usual spacing even if the previous group filled very quickly.
@@ -159,11 +166,25 @@ impl<A: Append> Group<A> {
         (self.last - self.first).checked_div((self.statements.len() - 1) as u32)
     }
 
-    /// Stay with a partial second writer only while rows keep arriving.
+    /// Stay with a busy group only while rows keep arriving.
     /// A lone outstanding statement cannot establish an arrival rate.
     fn quiet_at(&self) -> Instant {
         let gap = self.gap().unwrap_or_default();
         self.last + (gap * 3).min(Cadence::MIN_WINDOW)
+    }
+
+    /// At the observed mean size and inter-arrival gap, can we reach
+    /// the goal without keeping a full job waiting past the cutoff?
+    fn can_fill(&self, goal: usize, until: Instant) -> bool {
+        if self.bytes >= goal || self.statements.len() < 2 {
+            return false;
+        }
+        let remaining = (goal - self.bytes) as u128 * self.statements.len() as u128;
+        let requests = remaining.div_ceil(self.bytes as u128);
+        self.gap().is_some_and(|gap| {
+            gap.as_nanos().saturating_mul(requests)
+                <= until.saturating_duration_since(self.last).as_nanos()
+        })
     }
 
     /// Only a full writer group can start a separate publication window.
@@ -209,6 +230,7 @@ impl<A: Append> Table<A> {
                 let publishable = group.publishable();
                 let half = policy.buffer_bytes / 2;
                 let under_half = group.bytes < half;
+                let below_goal = group.bytes < group.file_goal;
                 group.last = Instant::now();
                 group.bytes += statement.reservation.bytes;
                 group.statements.push(statement);
@@ -216,9 +238,10 @@ impl<A: Append> Table<A> {
                 // count towards the limits on the *whole* publication.
                 (!full && (group.full() || policy.write_bytes.is_some_and(|n| n > 0)))
                     || (!publishable && group.publishable())
-                    // A burst can shorten the mean gap. Later deadlines
-                    // are rechecked when the existing timer fires.
-                    || group.quiet_check.is_some_and(|due| group.quiet_at() < due)
+                    // A full second job rechecks its size and projected finish.
+                    // A partial one only needs to wake for an earlier quiet gap.
+                    || group.quiet_check.is_some_and(|due| full || group.quiet_at() < due)
+                    || (below_goal && group.bytes >= group.file_goal)
                     || (policy.write_bytes.is_none() && under_half && group.bytes >= half)
             }
             _ => {
@@ -229,6 +252,7 @@ impl<A: Append> Table<A> {
                     first,
                     last: first,
                     quiet_check: None,
+                    file_goal: 0,
                     bytes: statement.reservation.bytes,
                     statements: vec![statement],
                 });
@@ -303,49 +327,54 @@ struct Reservation<A: Append> {
     inner: Weak<Inner<A>>,
     table: Arc<AtomicUsize>,
     bytes: usize,
+    overlap: usize,
 }
 
 impl<A: Append> Drop for Reservation<A> {
     fn drop(&mut self) {
-        self.shrink_to(0);
+        let _ = self.resize(0, 0, 0);
     }
 }
 
 impl<A: Append> Reservation<A> {
-    /// Reuse input credit for the written file descriptors. A tiny input
-    /// can produce more metadata than it retained in Arrow. In that case
-    /// charge the difference or publish now instead of waiting with debt.
-    fn grow_by(&mut self, bytes: usize, limit: usize) -> bool {
-        let Some(inner) = self.inner.upgrade() else {
-            return false;
-        };
-        if !reserve(&self.table, bytes, limit) {
-            return false;
+    /// Trade one representation for the next, including the final handoff to
+    /// prepared files. Grow the pool only by the net increase. A conversion
+    /// may move bytes from overlap to primary even in a completely full pool.
+    fn resize(&mut self, bytes: usize, overlap: usize, limit: usize) -> Result<(), Busy> {
+        if (bytes, overlap) == (self.bytes, self.overlap) {
+            return Ok(());
         }
-        if !reserve(&inner.buffered, bytes, inner.options.max_size) {
-            self.table.fetch_sub(bytes, Ordering::AcqRel);
-            return false;
+        let inner = self.inner.upgrade().ok_or(Busy::Memory)?;
+        let before = self.bytes + self.overlap;
+        let after = bytes.checked_add(overlap).ok_or(Busy::Memory)?;
+        let growth = bytes.saturating_sub(self.bytes);
+        if growth > 0 && !reserve(&self.table, growth, limit) {
+            return Err(Busy::TableMemory);
         }
-        if !inner.memory.try_grow(bytes) {
-            self.table.fetch_sub(bytes, Ordering::AcqRel);
-            inner.buffered.fetch_sub(bytes, Ordering::AcqRel);
-            return false;
+        if !inner.try_grow(growth, after.saturating_sub(before)) {
+            self.table.fetch_sub(growth, Ordering::AcqRel);
+            return Err(Busy::Memory);
         }
-        self.bytes += bytes;
-        true
-    }
-
-    fn shrink_to(&mut self, retained: usize) {
-        let bytes = self.bytes - retained;
-        if bytes == 0 {
-            return;
+        if after < before {
+            inner.memory.shrink(before - after);
         }
-        self.bytes = retained;
-        self.table.fetch_sub(bytes, Ordering::AcqRel);
-        if let Some(inner) = self.inner.upgrade() {
-            inner.memory.shrink(bytes);
-            inner.buffered.fetch_sub(bytes, Ordering::AcqRel);
+        if bytes < self.bytes {
+            let released = self.bytes - bytes;
+            self.table.fetch_sub(released, Ordering::AcqRel);
+            inner.buffered.fetch_sub(released, Ordering::AcqRel);
         }
+        if overlap > self.overlap {
+            inner
+                .overlap
+                .fetch_add(overlap - self.overlap, Ordering::Relaxed);
+        } else if overlap < self.overlap {
+            inner
+                .overlap
+                .fetch_sub(self.overlap - overlap, Ordering::Relaxed);
+        }
+        self.bytes = bytes;
+        self.overlap = overlap;
+        Ok(())
     }
 }
 
@@ -357,6 +386,8 @@ struct Counters {
     failed_commits: AtomicU64,
     writer_jobs: AtomicU64,
     staged_files: AtomicU64,
+    staged_data_bytes: AtomicU64,
+    staged_input_bytes: AtomicU64,
     staged_commits: AtomicU64,
     combined_commits: AtomicU64,
     writer_micros: AtomicU64,
@@ -383,6 +414,9 @@ pub struct BufferStats {
     /// Jobs that prepared files separately from publishing the snapshot.
     pub writer_jobs: u64,
     pub staged_files: u64,
+    /// Fitted input and actual Parquet bytes for the same completed writer jobs.
+    pub staged_input_bytes: u64,
+    pub staged_data_bytes: u64,
     /// Successful publications of staged files, and the subset combining jobs.
     pub staged_commits: u64,
     pub combined_commits: u64,
@@ -399,8 +433,10 @@ pub struct BufferStats {
     /// time in append (including admission), for successful and failed commits together.
     pub queue_time: Duration,
     pub commit_time: Duration,
-    /// The bytes of rows buffered now, those of commits in progress included.
+    /// Bytes reserved from receipt through publication.
     pub buffered_bytes: usize,
+    /// Extra pool memory held during a conversion, at most the bytes of its input.
+    pub overlap_bytes: usize,
     /// The tables the buffer keeps now.
     pub tables: usize,
 }
@@ -427,6 +463,7 @@ impl<A: Append> Buffer<A> {
                     closed: false,
                 }),
                 buffered: AtomicUsize::new(0),
+                overlap: AtomicUsize::new(0),
                 closing: CancellationToken::new(),
                 tasks: TaskTracker::new(),
                 counters: Counters::default(),
@@ -488,62 +525,53 @@ impl<A: Append> Buffer<A> {
         fitted: FittedRows,
         rows: u64,
     ) -> Result<Committed, InsertError<A::Error>> {
+        self.begin_input(table, policy, fitted.bytes)?
+            .insert(policy, fitted, rows)
+            .await
+    }
+
+    /// Begin receiving a statement. A single request may exceed its table's
+    /// share and commit directly, but still competes for server memory.
+    pub fn begin_input(
+        &self,
+        table: &TableKey,
+        policy: BatchPolicy,
+        bytes: usize,
+    ) -> Result<Input<A>, InsertError<A::Error>> {
         let inner = &self.inner;
-        let FittedRows { batches, bytes } = fitted;
+        let limit = policy.buffer_bytes;
+        let bytes = bytes.max(1);
         let buffer = {
             let mut tables = lock(&inner.tables);
             let buffer = inner.table(&mut tables, table).ok_or(InsertError::Closed)?;
-            // Pin this queue through the pressure check. Idle eviction uses the same lock.
-            if !reserve(&buffer.buffered, bytes, policy.buffer_bytes) {
-                inner.counters.refused.fetch_add(1, Ordering::Relaxed);
-                let reason = if policy.buffer_bytes < inner.options.max_size {
-                    inner.counters.table_full.fetch_add(1, Ordering::Relaxed);
-                    Busy::TableMemory
-                } else {
-                    Busy::Memory
-                };
-                return Err(InsertError::Busy {
-                    retry_after: inner.options.retry_after,
-                    reason,
-                });
+            // Pin this queue through upload and pressure checks. Eviction uses the same lock.
+            if !reserve(&buffer.buffered, bytes, limit.max(bytes)) {
+                return Err(inner.full(Busy::TableMemory, limit));
             }
             buffer
         };
-        let Some(reservation) = inner.reserve(&buffer, bytes) else {
+        if !inner.try_grow(bytes, bytes) {
             buffer.buffered.fetch_sub(bytes, Ordering::AcqRel);
-            inner.counters.refused.fetch_add(1, Ordering::Relaxed);
-            return Err(InsertError::Busy {
-                retry_after: inner.options.retry_after,
-                reason: Busy::Memory,
-            });
-        };
-        if matches!(
-            inner.pressure.current(table),
-            Some(InsertPressure::Reject { .. })
-        ) {
-            buffer
-                .stopped
-                .run_until_cancelled(self.check_direct_insert(table))
-                .await
-                .ok_or(InsertError::WriterStopped)??;
+            return Err(inner.full(Busy::Memory, limit));
         }
-        let (answer, answered) = oneshot::channel();
-        buffer.enqueue(
-            table,
-            policy,
-            Statement {
-                batches,
-                reservation,
-                answer,
-            },
-            &inner.closing,
-        )?;
-        inner.counters.statements.fetch_add(1, Ordering::Relaxed);
-        inner.counters.rows.fetch_add(rows, Ordering::Relaxed);
-        let snapshot_id = answered
-            .await
-            .map_err(|_| InsertError::CommitStateUnknown)??;
-        Ok(Committed { snapshot_id })
+        let reservation = Reservation {
+            inner: Arc::downgrade(inner),
+            table: Arc::clone(&buffer.buffered),
+            bytes,
+            overlap: 0,
+        };
+        Ok(Input {
+            owner: self.clone(),
+            key: table.clone(),
+            buffer,
+            reservation,
+            limit,
+        })
+    }
+
+    /// A server stopping its buffer can abandon uploads that have no rows queued.
+    pub async fn closing(&self) {
+        self.inner.closing.cancelled().await;
     }
 
     /// Stops taking rows, commits what is buffered and returns once every statement is answered.
@@ -571,6 +599,8 @@ impl<A: Append> Buffer<A> {
             failed_commits: load(&counters.failed_commits),
             writer_jobs: load(&counters.writer_jobs),
             staged_files: load(&counters.staged_files),
+            staged_data_bytes: load(&counters.staged_data_bytes),
+            staged_input_bytes: load(&counters.staged_input_bytes),
             staged_commits: load(&counters.staged_commits),
             combined_commits: load(&counters.combined_commits),
             writer_time: Duration::from_micros(load(&counters.writer_micros)),
@@ -582,8 +612,96 @@ impl<A: Append> Buffer<A> {
             queue_time: Duration::from_micros(load(&counters.queue_micros)),
             commit_time: Duration::from_micros(load(&counters.commit_micros)),
             buffered_bytes: self.inner.buffered.load(Ordering::Relaxed),
+            overlap_bytes: self.inner.overlap.load(Ordering::Relaxed),
             tables: counters.tables.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// An insert's reservation before it reaches the queue. Cancelling a receive,
+/// decode or fit drops the same credit that would travel with its rows.
+pub struct Input<A: Append> {
+    owner: Buffer<A>,
+    key: TableKey,
+    buffer: Arc<Table<A>>,
+    reservation: Reservation<A>,
+    limit: usize,
+}
+
+impl<A: Append> Input<A> {
+    /// Reserve for the next representation and any distinct bytes still needed
+    /// from the old one. Charge the larger to the insert budget and the smaller
+    /// as temporary space in the same server pool. Thus conversions together
+    /// need at most one extra buffer. Never wait with a partial reservation.
+    pub fn resize(&mut self, bytes: usize, live: usize) -> Result<(), InsertError<A::Error>> {
+        let inner = &self.owner.inner;
+        if inner.closing.is_cancelled() {
+            return Err(InsertError::Closed);
+        }
+        if self.buffer.stopped.is_cancelled() {
+            return Err(InsertError::WriterStopped);
+        }
+        let primary = bytes.max(live).max(1);
+        self.reservation
+            .resize(primary, bytes.min(live), self.limit.max(primary))
+            .map_err(|reason| inner.full(reason, self.limit))
+    }
+
+    /// Convert the input credit into the fitted rows' reservation. Check the
+    /// current policy again in case it changed while the statement arrived.
+    pub async fn insert(
+        mut self,
+        policy: BatchPolicy,
+        fitted: FittedRows,
+        rows: u64,
+    ) -> Result<Committed, InsertError<A::Error>> {
+        self.resize(fitted.bytes, 0)?;
+        if fitted.bytes > policy.buffer_bytes
+            || (policy.buffer_bytes < self.limit
+                && self.buffer.buffered.load(Ordering::Acquire) > policy.buffer_bytes)
+        {
+            return Err(self
+                .owner
+                .inner
+                .full(Busy::TableMemory, policy.buffer_bytes));
+        }
+        let Self {
+            owner,
+            key,
+            buffer,
+            reservation,
+            ..
+        } = self;
+        let table = &key;
+        let inner = &owner.inner;
+        let batches = fitted.batches;
+        if matches!(
+            inner.pressure.current(table),
+            Some(InsertPressure::Reject { .. })
+        ) {
+            buffer
+                .stopped
+                .run_until_cancelled(owner.check_direct_insert(table))
+                .await
+                .ok_or(InsertError::WriterStopped)??;
+        }
+        let (answer, answered) = oneshot::channel();
+        buffer.enqueue(
+            table,
+            policy,
+            Statement {
+                batches,
+                reservation,
+                answer,
+            },
+            &inner.closing,
+        )?;
+        inner.counters.statements.fetch_add(1, Ordering::Relaxed);
+        inner.counters.rows.fetch_add(rows, Ordering::Relaxed);
+        let snapshot_id = answered
+            .await
+            .map_err(|_| InsertError::CommitStateUnknown)??;
+        Ok(Committed { snapshot_id })
     }
 }
 
@@ -596,6 +714,20 @@ fn reserve(counter: &AtomicUsize, bytes: usize, max: usize) -> bool {
 }
 
 impl<A: Append> Inner<A> {
+    fn full(&self, reason: Busy, limit: usize) -> InsertError<A::Error> {
+        self.counters.refused.fetch_add(1, Ordering::Relaxed);
+        let reason = if reason == Busy::TableMemory && limit < self.options.max_size {
+            self.counters.table_full.fetch_add(1, Ordering::Relaxed);
+            Busy::TableMemory
+        } else {
+            Busy::Memory
+        };
+        InsertError::Busy {
+            retry_after: self.options.retry_after,
+            reason,
+        }
+    }
+
     async fn refresh(&self, key: &TableKey) -> Option<InsertPressure> {
         self.closing
             .run_until_cancelled(self.pressure.refresh(key))
@@ -653,17 +785,21 @@ impl<A: Append> Inner<A> {
         Some(table)
     }
 
-    fn reserve(self: &Arc<Self>, table: &Table<A>, bytes: usize) -> Option<Reservation<A>> {
-        let fits = reserve(&self.buffered, bytes, self.options.max_size);
-        if fits && !self.memory.try_grow(bytes) {
-            self.buffered.fetch_sub(bytes, Ordering::AcqRel);
-            return None;
+    fn try_grow(&self, bytes: usize, pool: usize) -> bool {
+        if bytes > 0 && !reserve(&self.buffered, bytes, self.options.max_size) {
+            return false;
         }
-        fits.then(|| Reservation {
-            inner: Arc::downgrade(self),
-            table: Arc::clone(&table.buffered),
-            bytes,
-        })
+        if pool > 0 && !self.memory.try_grow(pool) {
+            self.buffered.fetch_sub(bytes, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    /// Check both budgets, including uploads that have not reached the queue.
+    fn has_room(&self, table: &Table<A>, policy: BatchPolicy) -> bool {
+        self.buffered.load(Ordering::Relaxed) < self.options.max_size / 2
+            && table.buffered.load(Ordering::Relaxed) < policy.buffer_bytes / 2
     }
 
     /// Commits the rows of `table` as they arrive, one commit at a time, until the table has
@@ -693,9 +829,9 @@ impl<A: Append> Inner<A> {
                 let due = {
                     let pending = lock(&table.pending);
                     pending.front().and_then(|group| {
-                        let server_has_room =
-                            self.buffered.load(Ordering::Relaxed) < self.options.max_size / 2;
-                        group.ready_at(&cadence, extra, pending.len() > 1, server_has_room)
+                        let room = group.policy.write_bytes.is_none()
+                            && self.has_room(&table, group.policy);
+                        group.ready_at(&cadence, extra, pending.len() > 1, room)
                     })
                 };
                 let Some(due) = due else {
@@ -832,14 +968,18 @@ impl<A: Append> Inner<A> {
         const MAX_STATEMENTS: usize = 8192;
         let mut previous = None;
         let mut prior_count = 0;
+        let mut prior_data = 0;
+        let mut input = bytes;
         let mut prior_bytes = 0;
         let mut start = 0;
         let mut jobs = 0;
         let mut last = false;
+        let mut goal;
         let (files, admitted) = loop {
             let now = Instant::now();
             let job = async {
                 let permit = self.append.admit().await?;
+                let started = Instant::now();
                 self.append
                     .write(
                         key,
@@ -848,19 +988,29 @@ impl<A: Append> Inner<A> {
                         previous,
                     )
                     .await
-                    .map(|stage| (stage, permit))
+                    .map(|stage| (stage, permit, started.elapsed()))
             }
             .await;
             self.counters
                 .writer_micros
                 .fetch_add(now.elapsed().as_micros() as u64, Ordering::Relaxed);
-            let (stage, permit) = job?;
+            let (stage, permit, cost) = job?;
             jobs += 1;
+            // The stage is cumulative, the observation belongs to this job only.
+            let files = stage.count.saturating_sub(prior_count);
+            let encoded = stage.data_bytes.saturating_sub(prior_data);
+            self.counters
+                .staged_files
+                .fetch_add(files as u64, Ordering::Relaxed);
+            self.counters
+                .staged_data_bytes
+                .fetch_add(encoded, Ordering::Relaxed);
+            self.counters
+                .staged_input_bytes
+                .fetch_add(input as u64, Ordering::Relaxed);
             self.counters.writer_jobs.fetch_add(1, Ordering::Relaxed);
-            self.counters.staged_files.fetch_add(
-                stage.count.saturating_sub(prior_count) as u64,
-                Ordering::Relaxed,
-            );
+            goal = policy.writer_target(input, files, encoded, stage.unfilled_file_target);
+            prior_data = stage.data_bytes;
             prior_count = stage.count;
             let reserved = retain_output(
                 &mut statements[start..],
@@ -883,8 +1033,22 @@ impl<A: Append> Inner<A> {
             }
             drop(permit);
             let waiting = Instant::now();
+            let collection = if policy.write_bytes.is_none() {
+                // Reserve the time of another write. This only limits
+                // extra collection, never the original publication window.
+                let spare = until
+                    .saturating_duration_since(waiting)
+                    .saturating_sub(cost);
+                let grow_until = waiting + spare.min(cost).min(Cadence::MAX_BURST);
+                Collection::Automatic { goal, grow_until }
+            } else {
+                Collection::Explicit {
+                    bytes,
+                    statements: statements.len(),
+                }
+            };
             let next = self
-                .next_writer(table, key, policy, until, bytes, statements.len())
+                .next_writer(table, key, policy, until, collection)
                 .await;
             self.counters
                 .collection_micros
@@ -894,6 +1058,7 @@ impl<A: Append> Inner<A> {
             };
             last = publish;
             start = statements.len();
+            input = next.bytes;
             bytes = bytes.saturating_add(next.bytes);
             statements.append(&mut next.statements);
             previous = Some(stage.files);
@@ -911,6 +1076,14 @@ impl<A: Append> Inner<A> {
             .publish_micros
             .fetch_add(now.elapsed().as_micros() as u64, Ordering::Relaxed);
         if result.is_ok() {
+            // Don't retain a sample across idle time or a policy/schema boundary.
+            if goal > policy.write_threshold()
+                && let Some(front) = lock(&table.pending).front_mut()
+                && front.key == *key
+                && front.policy == policy
+            {
+                front.file_goal = goal;
+            }
             self.counters.staged_commits.fetch_add(1, Ordering::Relaxed);
             if jobs > 1 {
                 self.counters
@@ -929,46 +1102,52 @@ impl<A: Append> Inner<A> {
         key: &TableKey,
         policy: BatchPolicy,
         until: Instant,
-        bytes: usize,
-        statements: usize,
+        collection: Collection,
     ) -> Option<(Group<A>, bool)> {
-        let automatic = policy.write_bytes.is_none();
         loop {
             let mut check = until;
             {
                 let mut pending = lock(&table.pending);
-                let expired = Instant::now() >= until || self.closing.is_cancelled();
+                let now = Instant::now();
+                let expired = now >= until || self.closing.is_cancelled();
                 let boundary = pending.len() > 1;
                 if let Some(front) = pending.front_mut() {
                     front.quiet_check = None;
                     if &front.key != key || front.policy != policy || front.first > until {
                         return None;
                     }
-                    if automatic {
-                        if expired {
-                            return None;
+                    match collection {
+                        Collection::Automatic { goal, grow_until } => {
+                            if expired {
+                                return None;
+                            }
+                            check = until.min(front.quiet_at());
+                            if front.full() {
+                                check = check.min(grow_until);
+                                if boundary
+                                    || now >= check
+                                    || !self.has_room(table, policy)
+                                    || !front.can_fill(goal, grow_until)
+                                {
+                                    return pending.pop_front().map(|group| (group, true));
+                                }
+                            } else if boundary || now >= check {
+                                return None;
+                            }
+                            front.quiet_check = Some(check);
                         }
-                        // One extra full job amortizes the catalog swap while
-                        // limiting how long the oldest producer waits.
-                        if front.full() {
-                            return pending.pop_front().map(|group| (group, true));
-                        }
-                        check = until.min(front.quiet_at());
-                        if boundary || Instant::now() >= check {
-                            return None;
-                        }
-                        front.quiet_check = Some(check);
-                    } else {
-                        let publish = expired
-                            || boundary
-                            || statements.saturating_add(front.statements.len())
-                                >= policy.statements
-                            || bytes.saturating_add(front.bytes) >= policy.bytes;
-                        if front.full() || publish {
-                            return pending.pop_front().map(|group| (group, publish));
+                        Collection::Explicit { bytes, statements } => {
+                            let publish = expired
+                                || boundary
+                                || statements.saturating_add(front.statements.len())
+                                    >= policy.statements
+                                || bytes.saturating_add(front.bytes) >= policy.bytes;
+                            if front.full() || publish {
+                                return pending.pop_front().map(|group| (group, publish));
+                            }
                         }
                     }
-                } else if automatic || expired {
+                } else if matches!(collection, Collection::Automatic { .. }) || expired {
                     return None;
                 }
             }
@@ -988,9 +1167,14 @@ fn retain_output<A: Append>(statements: &mut [Statement<A>], bytes: usize, limit
     for statement in &mut *statements {
         let keep = needed.min(statement.reservation.bytes);
         needed -= keep;
-        statement.reservation.shrink_to(keep);
+        let _ = statement.reservation.resize(keep, 0, limit);
     }
-    needed == 0 || statements[0].reservation.grow_by(needed, limit)
+    let first = &mut statements[0].reservation;
+    needed == 0
+        || first
+            .bytes
+            .checked_add(needed)
+            .is_some_and(|bytes| first.resize(bytes, 0, limit).is_ok())
 }
 
 fn take_rows<A: Append>(statements: &mut [Statement<A>]) -> Vec<RecordBatch> {

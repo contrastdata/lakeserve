@@ -284,8 +284,12 @@ pub(crate) fn run_engine(
         // A buffered commit finishes previously admitted requests. It needs a place
         // even when SIGTERM has closed admission to new requests.
         let commits = Arc::clone(&admission);
+        // Even when every input is converting at once the two representations
+        // together leave half the execution pool for writers and other queries.
+        let mut options = buffer_options(&app.insert);
+        options.max_size = options.max_size.min(budget.execution / 4);
         let buffer = AsyncInserts::new(
-            buffer_options(&app.insert),
+            options,
             &resources.memory_pool,
             Arc::new(move |_| {
                 let commits = Arc::clone(&commits);

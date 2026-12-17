@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::catalog::IcebergSchemaVersion;
 
@@ -17,6 +18,13 @@ mod query;
 mod schema;
 mod state;
 mod tree;
+
+/// The target of an upload, as resolved before reading its body.
+pub struct AppendSchema {
+    pub version: IcebergSchemaVersion,
+    pub schema: SchemaRef,
+    pub properties: Vec<(String, String)>,
+}
 
 pub struct PlanResolver<'a> {
     ctx: &'a SessionContext,

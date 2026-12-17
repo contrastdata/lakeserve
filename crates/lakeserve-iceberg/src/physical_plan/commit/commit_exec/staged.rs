@@ -13,6 +13,7 @@ use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 
 use super::*;
 use crate::buffered_append::has_session_credentials;
+use crate::operations::write::table_writer::file_close_threshold;
 use crate::physical_plan::IcebergWriterExec;
 use crate::physical_plan::action_schema::iceberg_action_schema;
 use crate::physical_plan::writer_completion::WriterCompletions;
@@ -114,6 +115,26 @@ fn same_target(before: &LakehouseExecutionContext, after: &LakehouseExecutionCon
         && LakehouseTableBinding::from_execution(before).matches_access_context(after)
 }
 
+/// Once a partition already spans files, more input can create another
+/// short tail. Only recommend growth for one small file per partition.
+pub(super) fn growth_target(files: &[DataFile], target: u64) -> Option<u64> {
+    // Bound scratch space even when one statement fans out beyond a
+    // publication's file limit. The set borrows the existing partition values.
+    if files.is_empty() || files.len() >= 1024 {
+        return None;
+    }
+    let mut partitions = HashSet::new();
+    let full = file_close_threshold(target);
+    for file in files {
+        if file.file_size_in_bytes() >= full
+            || (files.len() > 1 && !partitions.insert(file.partition()))
+        {
+            return None;
+        }
+    }
+    Some(target)
+}
+
 /// One unpublished snapshot. No input plan, client session, or Arrow input rows
 /// survive a call to `write`. Dropping this before submission aborts its uploads.
 pub struct StagedAppend {
@@ -121,6 +142,8 @@ pub struct StagedAppend {
     uuid: uuid::Uuid,
     table: LakehouseExecutionContext,
     layout: (i32, i64),
+    data_bytes: u64,
+    unfilled_file_target: Option<u64>,
     pub(super) writers: WriterOutput,
     pub(super) statement: CommitStatement,
 }
@@ -139,6 +162,17 @@ impl StagedAppend {
         self.writers.data.len()
     }
 
+    /// Total encoded size of the staged data files, including footers.
+    pub fn data_bytes(&self) -> u64 {
+        self.data_bytes
+    }
+
+    /// File size target if the latest job made one small file per partition.
+    pub fn unfilled_file_target(&self) -> Option<u64> {
+        self.unfilled_file_target
+    }
+
+    /// Memory charged for writer output while awaiting publication.
     pub fn bytes(&self) -> usize {
         self.writers.bytes
     }
@@ -178,12 +212,13 @@ impl StagedAppend {
         {
             return internal_err!("only buffered appends may stage files");
         }
-        let mut layout = None;
+        let mut physical = None;
         commit.input.apply(|node| {
             if let Some(writer) = node.downcast_ref::<IcebergWriterExec>() {
                 let write = writer.write_context();
-                if layout
-                    .replace((write.writer_partition_spec_id(), write.sort_order.order_id))
+                let layout = (write.writer_partition_spec_id(), write.sort_order.order_id);
+                if physical
+                    .replace((layout, writer.target_file_size()))
                     .is_some()
                 {
                     return internal_err!("more than one writer in a buffered append");
@@ -192,7 +227,7 @@ impl StagedAppend {
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        let Some(layout) = layout else {
+        let Some((layout, target_file_bytes)) = physical else {
             return internal_err!("buffered append has no Iceberg writer");
         };
         let task = ctx.task_ctx();
@@ -213,6 +248,8 @@ impl StagedAppend {
                 table_url: commit.table_url.clone(),
                 table: table.clone(),
                 layout,
+                data_bytes: 0,
+                unfilled_file_target: None,
                 writers: WriterOutput::default(),
                 statement: CommitStatement::new(commit.snapshot_id)
                     .with_metadata_cache(cache.clone()),
@@ -235,11 +272,15 @@ impl StagedAppend {
         let Some(meta) = job.meta else {
             return internal_err!("buffered append returned no writer metadata");
         };
-        let written = job
-            .data
-            .iter()
-            .try_fold(0_u64, |n, file| n.checked_add(file.record_count()));
-        if written != Some(expected_rows)
+        let mut written = 0_u64;
+        for file in &job.data {
+            let Some(total) = written.checked_add(file.record_count()) else {
+                return internal_err!("buffered writer row count overflow");
+            };
+            written = total;
+            files.data_bytes = files.data_bytes.saturating_add(file.file_size_in_bytes());
+        }
+        if written != expected_rows
             || meta.row_count != expected_rows
             || job.data.is_empty()
             || !job.deletes.is_empty()
@@ -260,6 +301,7 @@ impl StagedAppend {
                 .statement
                 .inherit_publish_deadline(context.publish_deadline);
         }
+        files.unfilled_file_target = growth_target(&job.data, target_file_bytes);
         files.writers.append_job(meta)?;
         files.writers.data.extend(job.data);
         files.writers.bytes = files.writers.bytes.saturating_add(job.bytes);

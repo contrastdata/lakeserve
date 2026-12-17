@@ -301,7 +301,7 @@ impl BlockCacheObjectStore {
 
     /// The read of the units of `run`, `bytes` from the first, from the server that owns them, if
     /// reads through this store may take blocks from peers and another server is known to own
-    /// them. Only data blocks are shared. Each server caches its own slices.
+    /// them. Metadata can also come from a previous reader on a cache hit.
     fn peer_read(
         &self,
         location: &Path,
@@ -309,7 +309,7 @@ impl BlockCacheObjectStore {
         run: &[Claimed],
         bytes: u64,
     ) -> Option<PeerReply> {
-        if !self.peers || run.iter().any(|claimed| claimed.unit == Unit::Slice) {
+        if !self.peers {
             return None;
         }
         let peers = self.cache.peers.get()?;
@@ -319,13 +319,18 @@ impl BlockCacheObjectStore {
         if start >= end {
             return None;
         }
-        peers.read(PeerRead {
+        let read = PeerRead {
             scope: self.scope_arc(),
             location: location.clone(),
             size,
             e_tag: object.meta.e_tag.clone(),
             range: start..end,
-        })
+        };
+        if run.iter().any(|claimed| claimed.unit == Unit::Slice) {
+            peers.read_slice(read)
+        } else {
+            peers.read(read)
+        }
     }
 
     /// The `bytes` from `start` of `object` that `read` takes from a peer, holding `permits` of
@@ -352,9 +357,18 @@ impl BlockCacheObjectStore {
             .map_err(|_| Tier::Store)?;
         PeerCounters::add(&counters.reads, 1);
         let expected = (start + bytes).min(object.meta.size) - start;
+        let begun = tokio::time::Instant::now();
         let answered = |result: Result<(Bytes, Tier), PeerReadError>| match result {
             Ok((fetched, tier)) if fetched.len() as u64 == expected => {
                 PeerCounters::add(&counters.read_bytes, expected);
+                if matches!(tier, Tier::PeerFetching) {
+                    PeerCounters::add(&counters.fetching_reads, 1);
+                    PeerCounters::add(&counters.fetching_read_bytes, expected);
+                    PeerCounters::add(
+                        &counters.fetching_read_micros,
+                        begun.elapsed().as_micros() as u64,
+                    );
+                }
                 Ok((fetched, tier))
             }
             Ok((fetched, _)) => {
@@ -380,7 +394,6 @@ impl BlockCacheObjectStore {
                 Err(Tier::Store)
             }
         };
-        let begun = tokio::time::Instant::now();
         // The owner is due to answer as the store would: what it holds as soon as a typical
         // request to the store (the median) would bring it, and what it fetches first as soon as
         // all but the slowest twentieth of such requests would, as a request is hedged past the

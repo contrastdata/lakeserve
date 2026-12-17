@@ -49,6 +49,8 @@ struct Fake {
     write_delay: Duration,
     fail_writer: Option<usize>,
     descriptor_bytes: usize,
+    file_size: u64,
+    file_target: u64,
     next: Arc<AtomicI64>,
 }
 
@@ -64,6 +66,8 @@ impl Fake {
             write_delay: Duration::ZERO,
             fail_writer: None,
             descriptor_bytes: 1,
+            file_size: 0,
+            file_target: 0,
             next: Arc::new(AtomicI64::new(1)),
         }
     }
@@ -111,6 +115,8 @@ impl Append for Fake {
         Ok(crate::Staged {
             count: files.len(),
             bytes: files.len() * self.descriptor_bytes,
+            data_bytes: files.len() as u64 * self.file_size,
+            unfilled_file_target: (self.file_size < self.file_target).then_some(self.file_target),
             files,
         })
     }
@@ -1821,4 +1827,286 @@ async fn a_large_fanout_publishes_its_whole_writer_immediately() {
     assert_eq!(start.elapsed(), fake.took);
     assert_eq!(buffer.stats().buffered_bytes, 0);
     buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_trades_its_credit_for_rows_even_in_a_full_pool() {
+    let fake = Fake::held();
+    let table = key("t");
+    let rows = FittedRows::new(rows(32));
+    let bytes = rows.bytes();
+    let options = BufferOptions {
+        max_size: bytes,
+        ..options()
+    };
+    let policy = options.default_policy();
+    let buffer = Buffer::new(
+        fake.clone(),
+        Box::new(NoPressure),
+        Box::new(Limited(Mutex::new(bytes))),
+        options,
+    );
+    let mut input = buffer.begin_input(&table, policy, bytes).unwrap();
+    // The queue and the work identity must stay pinned across slow uploads.
+    let before = buffer.work(&table).unwrap();
+    tokio::time::advance(options.idle * 2).await;
+    settle().await;
+    assert!(Arc::ptr_eq(&before, &buffer.work(&table).unwrap()));
+    assert!(matches!(
+        buffer.begin_input(&key("other"), policy, 1),
+        Err(InsertError::Busy {
+            reason: Busy::Memory,
+            ..
+        })
+    ));
+    // A shared buffer needs no second reservation.
+    input.resize(bytes, 0).unwrap();
+    let waiting = tokio::spawn(input.insert(policy, rows, 32));
+    settle().await;
+    assert_eq!(buffer.stats().statements, 1);
+    waiting.abort();
+    settle().await;
+    assert_eq!(buffer.stats().buffered_bytes, bytes);
+    fake.gate.add_permits(1);
+    settle().await;
+    tokio::time::advance(fake.took).await;
+    settle().await;
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    assert_eq!(buffer.stats().commits, 1);
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_expansion_rolls_back_and_cancellation_returns_both_charges() {
+    let fake = Fake::new();
+    let policy = options().default_policy();
+    let buffer = Buffer::new(
+        fake,
+        Box::new(NoPressure),
+        Box::new(Limited(Mutex::new(100))),
+        options(),
+    );
+    let table = key("events");
+    let mut input = buffer.begin_input(&table, policy, 20).unwrap();
+    input.resize(40, 20).unwrap();
+    assert_eq!(buffer.stats().buffered_bytes, 40);
+    assert_eq!(buffer.stats().overlap_bytes, 20);
+    // A failed growth must preserve both old charges.
+    assert!(matches!(
+        input.resize(70, 40),
+        Err(InsertError::Busy {
+            reason: Busy::Memory,
+            ..
+        })
+    ));
+    assert_eq!(buffer.stats().buffered_bytes, 40);
+    assert_eq!(buffer.stats().overlap_bytes, 20);
+    input.resize(60, 40).unwrap();
+    // A conversion can retain both allocations (e.g. IPC with mixed
+    // compression). Transfer credit even when no fresh bytes are available.
+    input.resize(100, 0).unwrap();
+    assert_eq!(buffer.stats().buffered_bytes, 100);
+    assert_eq!(buffer.stats().overlap_bytes, 0);
+    input.resize(60, 40).unwrap();
+    drop(input);
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    assert_eq!(buffer.stats().overlap_bytes, 0);
+    let mut remaining = buffer.begin_input(&table, policy, 100).unwrap();
+    buffer.close().await;
+    assert!(matches!(remaining.resize(50, 0), Err(InsertError::Closed)));
+    drop(remaining);
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_inputs_observe_table_shares_and_policy_changes_before_enqueue() {
+    let fake = Fake::new();
+    let buffer = buffer(&fake, options());
+    let table = key("hot");
+    let fitted = FittedRows::new(rows(16));
+    let bytes = fitted.bytes();
+    let mut policy = options().default_policy();
+    policy.buffer_bytes = bytes * 2;
+    let first = buffer.begin_input(&table, policy, bytes).unwrap();
+    let mut second = buffer.begin_input(&table, policy, bytes).unwrap();
+    assert!(matches!(
+        second.resize(bytes + 1, 0),
+        Err(InsertError::Busy {
+            reason: Busy::TableMemory,
+            ..
+        })
+    ));
+    buffer.insert(&key("cold"), rows(16), 16).await.unwrap();
+    policy.buffer_bytes = bytes;
+    assert!(matches!(
+        first.insert(policy, fitted, 16).await,
+        Err(InsertError::Busy {
+            reason: Busy::TableMemory,
+            ..
+        })
+    ));
+    assert_eq!(buffer.stats().table_full, 2);
+    assert_eq!(buffer.stats().statements, 1);
+    drop(second);
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    buffer.close().await;
+}
+
+#[test]
+fn writer_target_accounts_for_compression_fanout_and_headroom() {
+    let mut policy = BufferOptions {
+        adaptive: true,
+        commit_size: 100,
+        max_size: 800,
+        ..options()
+    }
+    .default_policy();
+    // At the same encoded size a single file is healthy, two are small.
+    assert_eq!(policy.writer_target(100, 1, 120, Some(100)), 100);
+    assert_eq!(policy.writer_target(100, 2, 120, Some(100)), 167);
+    // A full file followed by a short tail can have the same mean.
+    assert_eq!(policy.writer_target(100, 2, 120, None), 100);
+    assert_eq!(early_writer(500).writer_target(100, 2, 120, Some(100)), 1);
+    assert_eq!(policy.writer_target(100, 2, 150, Some(100)), 100);
+    assert_eq!(policy.writer_target(100, 1, 1, Some(100)), 200);
+    assert_eq!(
+        policy.writer_target(usize::MAX, usize::MAX, 1, Some(u64::MAX)),
+        200
+    );
+    for (files, size, target) in [(0, 1, 100), (1, 0, 100), (1, 1, 0)] {
+        assert_eq!(policy.writer_target(100, files, size, Some(target)), 100);
+    }
+    policy.buffer_bytes = 320;
+    assert_eq!(policy.writer_target(100, 2, 120, Some(100)), 160);
+    policy.buffer_bytes = 150;
+    assert_eq!(policy.writer_target(100, 2, 120, Some(100)), 100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn small_files_can_grow_a_full_second_writer_without_holding_a_permit() {
+    let one = FittedRows::new(rows(100)).bytes();
+    let ms = Duration::from_millis;
+    // One successful extension, one stalled burst, and three reasons to
+    // proceed immediately: healthy files, a short window or a live upload.
+    for (file_size, interval, upload, more, delay) in [
+        (10, 500, false, true, 3),
+        (10, 500, false, false, 5),
+        (75, 500, false, false, 0),
+        (10, 50, false, false, 0),
+        (10, 500, true, false, 0),
+    ] {
+        let fake = Fake {
+            slots: Arc::new(Semaphore::new(1)),
+            write_delay: ms(20),
+            file_size,
+            file_target: 100,
+            ..Fake::new()
+        };
+        let opts = BufferOptions {
+            adaptive: true,
+            commit_size: 2 * one,
+            interval: ms(interval),
+            ..options()
+        };
+        let mut policy = opts.default_policy();
+        policy.buffer_bytes = 10 * one;
+        let buffer = buffer(&fake, opts);
+        let table = key("events");
+        let first = queue(&buffer, &table, policy, 250);
+        settle().await;
+        let full = queue(&buffer, &table, policy, 250);
+        first.await.unwrap().unwrap();
+        settle().await;
+        let start = Instant::now();
+        let held = upload.then(|| buffer.begin_input(&table, policy, 3 * one).unwrap());
+        let mut tail = Vec::new();
+        // Two producers fill the base trigger just before the first writer
+        // finishes. A short window only has time for the write itself.
+        for at in [17, 19] {
+            tokio::time::sleep_until(start + ms(at)).await;
+            tail.push(queue(&buffer, &table, policy, 100));
+            settle().await;
+        }
+        tokio::time::sleep_until(start + ms(20)).await;
+        settle().await;
+        assert_eq!(fake.slots.available_permits(), usize::from(delay > 0));
+        if more {
+            for at in [21, 23] {
+                tokio::time::sleep_until(start + ms(at)).await;
+                tail.push(queue(&buffer, &table, policy, 100));
+                settle().await;
+            }
+            assert_eq!(fake.slots.available_permits(), 0);
+        }
+        let expected = tail.len();
+        assert_eq!(full.await.unwrap().unwrap().snapshot_id, 2);
+        assert_eq!(start.elapsed(), ms(50 + delay));
+        for request in tail {
+            assert_eq!(request.await.unwrap().unwrap().snapshot_id, 2);
+        }
+        drop(held);
+        let stats = buffer.stats();
+        assert_eq!(stats.combined_commits, 1);
+        assert_eq!(stats.staged_files, 1 + expected as u64);
+        assert_eq!(stats.staged_data_bytes, file_size * stats.staged_files);
+        assert_eq!(
+            stats.staged_input_bytes,
+            (FittedRows::new(rows(250)).bytes() + expected * one) as u64
+        );
+        assert_eq!(stats.buffered_bytes, 0);
+        buffer.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_successful_publication_can_advise_its_compatible_successor() {
+    let ms = Duration::from_millis;
+    for (fail, new_schema, gap, wait) in [
+        (false, false, 4, 11),
+        (true, false, 4, 2),
+        (false, true, 4, 2),
+        (false, false, 7, 2),
+    ] {
+        let fake = Fake {
+            write_delay: ms(10),
+            file_size: 10,
+            file_target: 100,
+            ..Fake::new()
+        };
+        let opts = BufferOptions {
+            adaptive: true,
+            commit_size: 2 * FittedRows::new(rows(100)).bytes(),
+            ..options()
+        };
+        let policy = opts.default_policy();
+        let buffer = buffer(&fake, opts);
+        let mut table = key("events");
+        let first = queue(&buffer, &table, policy, 250);
+        settle().await;
+        let full = queue(&buffer, &table, policy, 250);
+        first.await.unwrap().unwrap();
+        settle().await;
+        let start = Instant::now();
+        if fail {
+            *fake.fail.lock().unwrap() = Some("publication failed".into());
+        }
+        if new_schema {
+            table.schema_id += 1;
+        }
+        // Both arrivals overlap publication. Three 4 ms gaps fit in the
+        // 20 ms burst, three 7 ms gaps do not. One ms has already elapsed.
+        tokio::time::sleep_until(start + ms(19 - gap)).await;
+        let a = queue(&buffer, &table, policy, 100);
+        settle().await;
+        tokio::time::sleep_until(start + ms(19)).await;
+        let b = queue(&buffer, &table, policy, 100);
+        settle().await;
+        assert_eq!(full.await.unwrap().is_err(), fail);
+        *fake.fail.lock().unwrap() = None;
+        assert_eq!(a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
+        let seen = fake.seen();
+        assert_eq!(seen[2].started - seen[1].ended, ms(wait) + fake.write_delay);
+        assert_eq!(buffer.stats().buffered_bytes, 0);
+        buffer.close().await;
+    }
 }

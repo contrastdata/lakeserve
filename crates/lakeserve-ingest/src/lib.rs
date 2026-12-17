@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use async_trait::async_trait;
-pub use buffer::{Buffer, BufferStats, FittedRows};
+pub use buffer::{Buffer, BufferStats, FittedRows, Input};
 pub use lakeserve_maintenance::InsertPressure;
 pub use lakeserve_memory::Work;
 pub use policy::BatchPolicy;
@@ -60,8 +60,14 @@ impl fmt::Display for TableKey {
 /// this value until publication. Dropping it before submission abandons them.
 pub struct Staged<T> {
     pub files: T,
+    /// Number of data files in the unpublished snapshot.
     pub count: usize,
+    /// Memory retained by their descriptors and statistics.
     pub bytes: usize,
+    /// Encoded data file bytes in the snapshot, including Parquet footers.
+    pub data_bytes: u64,
+    /// The latest job's file size target, if its layout allows growth.
+    pub unfilled_file_target: Option<u64>,
 }
 
 /// Writes rows into a table and commits them.
@@ -164,7 +170,8 @@ pub struct BufferOptions {
     /// The bytes of rows waiting for a table at which its next writer starts without waiting for
     /// the interval.
     pub commit_size: usize,
-    /// The most bytes reserved for rows and prepared files across all tables.
+    /// The most bytes of input, rows and prepared files across all tables.
+    /// While converting an input the smaller representation also needs pool space.
     pub max_size: usize,
     /// How long a table with no rows keeps its place, and the identity its work is ranked by.
     pub idle: Duration,

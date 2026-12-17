@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use datafusion::arrow::array::{Array, AsArray, RecordBatch};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Int64Type, Schema, SchemaRef};
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
@@ -24,6 +25,7 @@ use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::physical_plan::common::collect;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::config::InsertConfig;
 use lakeserve_common_datafusion::catalog::IcebergSchemaVersion;
@@ -156,9 +158,91 @@ impl AsyncInserts {
         self.buffer.options().max_size
     }
 
+    /// Hold the target's place before receiving any data. Its policy is
+    /// resolved again when fitting, along with the schema and table identity.
+    pub(crate) fn upload(
+        &self,
+        key: &TableKey,
+        properties: &[(String, String)],
+        bytes: usize,
+    ) -> Result<Upload> {
+        let limit = self.max_size();
+        if bytes > limit {
+            return Err(UploadTooLarge(limit).into());
+        }
+        let policy = self
+            .buffer
+            .options()
+            .for_table(properties)
+            .map_err(DataFusionError::Plan)?;
+        let input = self
+            .buffer
+            .begin_input(key, policy, bytes)
+            .map_err(insert_error)?;
+        Ok(Upload { input, limit })
+    }
+
+    pub(crate) async fn closing(&self) -> DataFusionError {
+        self.buffer.closing().await;
+        insert_error(InsertError::Closed)
+    }
+
     /// The identity under which the work of inserts into `table` is ranked.
     pub(crate) fn work(&self, table: &TableKey) -> Option<Arc<Work>> {
         self.buffer.work(table)
+    }
+}
+
+/// A request that can never fit should be split, even on an idle server.
+#[derive(Debug, thiserror::Error)]
+#[error("the insert needs more than {0} bytes")]
+pub(crate) struct UploadTooLarge(pub usize);
+
+impl From<UploadTooLarge> for DataFusionError {
+    fn from(error: UploadTooLarge) -> Self {
+        Self::External(Box::new(error))
+    }
+}
+
+pub(crate) struct Upload {
+    input: lakeserve_ingest::Input<SessionAppend>,
+    limit: usize,
+}
+
+impl Upload {
+    pub(crate) fn resize(&mut self, bytes: usize, live: usize) -> Result<()> {
+        if bytes > self.limit {
+            return Err(UploadTooLarge(self.limit).into());
+        }
+        self.input.resize(bytes, live).map_err(insert_error)
+    }
+
+    async fn fit(
+        &mut self,
+        ctx: &SessionContext,
+        work: &Arc<Work>,
+        plan: LogicalPlan,
+        decoded: Vec<RecordBatch>,
+    ) -> Result<Vec<RecordBatch>> {
+        if let Some(batches) = projected_rows(&plan, &decoded) {
+            return Ok(batches);
+        }
+        // Casts may allocate new columns alongside the decoded ones. Keep
+        // the originals alive until the counter has seen all their aliases,
+        // including slices across batches.
+        let mut memory = RecordBatchMemoryCounter::new();
+        for batch in &decoded {
+            memory.count_batch_with_array_overhead(batch);
+        }
+        let live = memory.memory_usage();
+        let mut stream = execute_plan(&with_work(ctx, work), plan).await?;
+        let mut batches = vec![];
+        while let Some(batch) = stream.try_next().await? {
+            memory.count_batch_with_array_overhead(&batch);
+            self.resize(memory.memory_usage() - live, live)?;
+            batches.push(batch);
+        }
+        Ok(batches)
     }
 }
 
@@ -211,6 +295,7 @@ pub(crate) async fn buffered_rows(
     table: &[String],
     schema: SchemaRef,
     decoded: Vec<RecordBatch>,
+    upload: Upload,
     execution: Weak<Execution>,
 ) -> SparkResult<Option<(u64, Option<Committed>)>> {
     let plan = resolver
@@ -220,8 +305,11 @@ pub(crate) async fn buffered_rows(
         return Ok(None);
     };
     drop(plan);
-    let ready = projected_rows(&prepared.input, decoded);
-    Ok(Some(prepared.run(ctx, execution, ready).await?))
+    Ok(Some(
+        prepared
+            .run(ctx, execution, Some((upload, decoded)))
+            .await?,
+    ))
 }
 
 /// A matching HTTP payload usually needs only column aliases. Prove that the resolved
@@ -229,7 +317,7 @@ pub(crate) async fn buffered_rows(
 /// allowed are widening nullability and changing the Arrow representation of the same
 /// string or binary values. As in `one_schema`, the grouped append accepts either
 /// representation. All other plans (including checks and casts) run in full.
-fn projected_rows(input: &LogicalPlan, decoded: Vec<RecordBatch>) -> Option<Vec<RecordBatch>> {
+fn projected_rows(input: &LogicalPlan, decoded: &[RecordBatch]) -> Option<Vec<RecordBatch>> {
     let view_cast = |source: &DataType, target: &DataType| {
         matches!(
             (source, target),
@@ -316,7 +404,7 @@ fn projected_rows(input: &LogicalPlan, decoded: Vec<RecordBatch>) -> Option<Vec<
         .collect::<Option<Vec<_>>>()?;
     let schema = Arc::new(Schema::new_with_metadata(fields, output.metadata().clone()));
     decoded
-        .into_iter()
+        .iter()
         .map(|batch| RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()).ok())
         .collect()
 }
@@ -386,7 +474,7 @@ impl Prepared {
         self,
         ctx: &SessionContext,
         execution: Weak<Execution>,
-        ready: Option<Vec<RecordBatch>>,
+        source: Option<(Upload, Vec<RecordBatch>)>,
     ) -> Result<(u64, Option<Committed>)> {
         let Self {
             inserts,
@@ -396,12 +484,12 @@ impl Prepared {
             input,
             output: _,
         } = self;
-        let batches = match ready {
-            Some(batches) => {
-                drop(input);
-                batches
+        let (batches, mut upload) = match source {
+            Some((mut upload, decoded)) => {
+                let batches = upload.fit(ctx, &work, input, decoded).await?;
+                (batches, Some(upload))
             }
-            None => run_plan(&with_work(ctx, &work), input).await?,
+            None => (run_plan(&with_work(ctx, &work), input).await?, None),
         };
         let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
         let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
@@ -409,6 +497,9 @@ impl Prepared {
             return Ok((0, None));
         }
         let fitted = FittedRows::new(batches);
+        if let Some(upload) = &mut upload {
+            upload.resize(fitted.bytes(), 0)?;
+        }
         let report = |error| report_conflict(error, inserts.buffer.options().retry_after);
         if fitted.bytes() > policy.buffer_bytes {
             inserts
@@ -424,10 +515,15 @@ impl Prepared {
         if let Some(execution) = execution.upgrade() {
             execution.release_admission();
         }
-        let committed = inserts
-            .buffer
-            .insert_with_policy(&key, policy, fitted, rows)
-            .await;
+        let committed = match upload {
+            Some(upload) => upload.input.insert(policy, fitted, rows).await,
+            None => {
+                inserts
+                    .buffer
+                    .insert_with_policy(&key, policy, fitted, rows)
+                    .await
+            }
+        };
         if let Ok(catalogs) = ctx.extension::<CatalogManager>() {
             let _ = catalogs.table_written(&key.name);
         }
@@ -480,15 +576,20 @@ pub(crate) fn with_work(ctx: &SessionContext, work: &Arc<Work>) -> SessionContex
 
 /// Plans `plan` and runs it to its end through the session's job runner.
 pub(crate) async fn run_plan(ctx: &SessionContext, plan: LogicalPlan) -> Result<Vec<RecordBatch>> {
+    collect(execute_plan(ctx, plan).await?).await
+}
+
+async fn execute_plan(
+    ctx: &SessionContext,
+    plan: LogicalPlan,
+) -> Result<SendableRecordBatchStream> {
     let (physical, ..) = plan_replannable(ctx, NamedPlan { plan, fields: None })
         .await
         .map_err(plan_error)?;
-    let stream = ctx
-        .extension::<JobService>()?
+    ctx.extension::<JobService>()?
         .runner()
         .execute(ctx, physical)
-        .await?;
-    collect(stream).await
+        .await
 }
 
 fn plan_error(error: lakeserve_plan::error::PlanError) -> DataFusionError {
@@ -564,6 +665,8 @@ impl Append for SessionAppend {
         Ok(Staged {
             count: files.file_count(),
             bytes: files.bytes(),
+            data_bytes: files.data_bytes(),
+            unfilled_file_target: files.unfilled_file_target(),
             files,
         })
     }

@@ -8,10 +8,27 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- With [adaptive inserts](docs/ingest.md#writing-files-before-publishing) enabled,
+  a busy table producing small Parquet files can collect more rows per writer.
+  This can increase acknowledgement latency. Adaptive inserts remain off by
+  default. Explicit table triggers keep their existing timing.
+
+- The server now [reserves insert memory](docs/ingest.md#upload-memory) during HTTP
+  upload, decompression and fitting. Coordinators cap the shared insert budget at a
+  quarter of execution memory. Split a request that receives HTTP `413`, including
+  when casts or decoded arrays outgrow the budget. Concurrent uploads can receive
+  `503` with `Retry-After`. An upload idle for 30 seconds receives `408` and gives
+  back its reservation.
+
 - On a single server, large local Parquet scans can split an exact integer
   `count(DISTINCT)` across partitions even when many rows share one grouping key.
   The default `auto` mode uses statistics already read from the files.
   Set `optimizer.enable_single_distinct_to_group_by = false` to disable the rewrite.
+
+- With peer reads, large unbucketed S3 scans and smaller scans split using measured CPU
+  costs can [place ranges by estimated finish time](docs/cluster.md#placement-under-load)
+  even on an idle cluster. Set `lakeserve.distributed.fanout_load_bound` to a positive
+  value to place by bytes.
 
 - On a single server with at least 128 cores, [automatic parallelism](docs/performance-tuning.md#parallelism)
   can use fewer partitions for local reductions. It considers the input size and
@@ -111,6 +128,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- On a cluster, a task whose start message exceeded the mesh's 64 MiB frame limit, as one carrying
+  shared join builds of more than 64 MiB does, closed the connection to its worker without an error,
+  interrupting every query using that connection; its retry on another worker failed the same way.
+  Such a message now fails only its own query, with an error that gives its size and the limit.
 - Join pruning no longer reports files or bytes saved by a rewrite that failed the plan
   sanity check. [`EXPLAIN ANALYZE` and the counters](docs/monitoring.md#join-pruning)
   show how long probe scan checks took and when the cost cutoff kept a scan intact.
@@ -268,6 +289,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reattach a path that has since been garbage-collected.
 
 ### Faster
+
+- When planning parallel Parquet scans, Lakeserve can skip files whose exact statistics
+  rule out a filter before splitting the remaining files into row groups. This saves work
+  opening ranges and starting partitions. Listings also compute the schema fingerprint
+  once per scan and still validate each file separately.
 
 - A Parquet scan under `ORDER BY ... LIMIT` can now fetch columns after the limit even
   when the scan also computes a value, such as a cast in a view. The scan still evaluates

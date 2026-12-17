@@ -132,6 +132,7 @@ pub(crate) struct Recent {
     pub(crate) jobs: f64,
     /// The tasks it runs now.
     pub(crate) running: f64,
+    pub(crate) timings: Option<lakeserve_mesh::proto::ScanTimings>,
 }
 
 impl Recent {
@@ -265,6 +266,7 @@ impl TaskTimes {
             delays,
             jobs: busy / window,
             running: *running as f64,
+            timings: None,
         }
     }
 }
@@ -447,6 +449,7 @@ mod tests {
             delays: vec![],
             jobs,
             running,
+            timings: None,
         };
         assert_eq!(recent(1.0, 1.0).wait_scale(), 1.0);
         assert_eq!(recent(1.0, 3.0).wait_scale(), 2.0);

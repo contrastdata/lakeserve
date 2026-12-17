@@ -28,7 +28,9 @@ use crate::operations::SnapshotUpdateKind;
 use crate::operations::staged::StagedTable;
 use crate::physical_plan::commit::validation::CommitValidation;
 use crate::physical_plan::write_context::IcebergWriteContext;
-use crate::physical_plan::write_distribution::{plan_write_exchange, project_write_input};
+use crate::physical_plan::write_distribution::{
+    plan_insert_exchange, plan_memory_write, project_write_input,
+};
 use crate::physical_plan::write_requirements::{
     WriteCommand, WriteDistribution, WriteKey, WriteSortKey, table_write_requirements,
 };
@@ -159,11 +161,20 @@ impl IcebergPlanBuilder {
         if self.preserve_input_partitions {
             options.requirements.distribution = WriteDistribution::Unspecified;
         }
-        let input = project_write_input(
-            self.add_projection_node(Arc::clone(&self.input))?,
-            &config.write_context,
-            &options.requirements,
-        )?;
+        let sources = self.partition_source_columns()?;
+        let input = self.add_projection_node(Arc::clone(&self.input), &sources)?;
+        let memory = if self.preserve_input_partitions {
+            None
+        } else {
+            plan_memory_write(
+                session,
+                &input,
+                &config.write_context,
+                &mut options,
+                &sources,
+            )?
+        };
+        let input = project_write_input(input, &config.write_context, &options.requirements)?;
         let writer = IcebergWriterExec::new(
             input,
             config.table_url.clone(),
@@ -176,12 +187,15 @@ impl IcebergPlanBuilder {
         if self.preserve_input_partitions {
             return Ok(Arc::new(writer));
         }
-        plan_write_exchange(session, writer).await
+        plan_insert_exchange(session, writer, memory).await
     }
 
-    fn add_projection_node(&self, input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    fn add_projection_node(
+        &self,
+        input: Arc<dyn ExecutionPlan>,
+        source_columns: &[String],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = input.schema();
-        let source_columns = self.partition_source_columns()?;
         if source_columns
             .iter()
             .all(|name| schema.index_of(name).is_ok())
@@ -201,10 +215,10 @@ impl IcebergPlanBuilder {
             .collect::<Vec<_>>();
         let writer_schema = self.table_config.write_context.writer_arrow_schema()?;
         for source_name in source_columns {
-            if expressions.iter().any(|(_, name)| name == &source_name) {
+            if expressions.iter().any(|(_, name)| name == source_name) {
                 continue;
             }
-            let target = writer_schema.field_with_name(&source_name)?;
+            let target = writer_schema.field_with_name(source_name)?;
             let value = match lakeserve_common_datafusion::schema_evolution::field_default(target)?
             {
                 Some(value) => value,
@@ -220,7 +234,7 @@ impl IcebergPlanBuilder {
             };
             expressions.push((
                 Arc::new(datafusion::physical_expr::expressions::Literal::new(value)),
-                source_name,
+                source_name.clone(),
             ));
         }
         Ok(Arc::new(

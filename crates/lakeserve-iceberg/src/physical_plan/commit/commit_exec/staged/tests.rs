@@ -113,6 +113,8 @@ fn rewrites_share_one_submission_with_no_other_input() -> Result<()> {
         uuid: uuid::Uuid::nil(),
         table: target("v1"),
         layout: (7, 9),
+        data_bytes: 0,
+        unfilled_file_target: None,
         writers: WriterOutput {
             meta: Some(job("v1", 100)),
             ..Default::default()

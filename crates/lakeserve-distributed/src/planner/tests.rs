@@ -1082,7 +1082,7 @@ async fn learning_must_cover_the_cost_of_opening_a_scan_on_new_workers() {
     let first = History::observe(None, sample, now);
     let history = History::observe(Some(first), sample, now);
     assert_eq!(
-        history.price(cluster, 1 << 20, &workers, &options, true),
+        history.price(&cluster.recent(&workers), 1 << 20, &workers, &options, true),
         None
     );
     let cheaper = DistributedOptions {
@@ -1090,11 +1090,17 @@ async fn learning_must_cover_the_cost_of_opening_a_scan_on_new_workers() {
         ..options.clone()
     };
     assert_eq!(
-        history.price(cluster, 1 << 20, &workers, &cheaper, true),
+        history.price(&cluster.recent(&workers), 1 << 20, &workers, &cheaper, true),
         Some(0.2)
     );
     assert_eq!(
-        history.price(cluster, 300 << 20, &workers, &cheaper, true),
+        history.price(
+            &cluster.recent(&workers),
+            300 << 20,
+            &workers,
+            &cheaper,
+            true
+        ),
         None
     );
 }
