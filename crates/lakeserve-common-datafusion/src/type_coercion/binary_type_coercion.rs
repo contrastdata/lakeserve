@@ -1926,7 +1926,9 @@ mod tests {
                     let expected = match coercer.get_result(lhs, rhs) {
                         Ok(ret) => (lhs.clone(), rhs.clone(), ret),
                         Err(_) => {
-                            let numeric = mathematics_numerical_coercion(lhs, rhs).unwrap();
+                            let Some(numeric) = mathematics_numerical_coercion(lhs, rhs) else {
+                                return plan_err!("no common type for {lhs} {op} {rhs}");
+                            };
                             (numeric.clone(), numeric.clone(), numeric)
                         }
                     };
