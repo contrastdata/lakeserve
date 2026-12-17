@@ -360,6 +360,12 @@ across the coordinator and all workers. Check both the first query with
 empty caches and a repeated query. A warm scan can need fewer requests
 than looking up an index for the first time.
 
+Compare `index_bytes` with `indexed_data_bytes` in `SHOW INDEXES EXTENDED`
+before indexing the rest of a large table. Unique terms and consecutive
+integer IDs can produce a larger index than the compressed Parquet data.
+Test a representative partition first, especially for narrow tables.
+Count a shared companion only once when estimating storage.
+
 #### Building and removing an index
 
 Creating an index commits a definition to the table metadata. It leaves
@@ -414,7 +420,9 @@ CALL system.materialize_index(
   when those files belong to different manifests. These limits do
   not bound metadata reads or the optional checks of existing
   companions in the filter's scope. Narrow `where` to a date or partition
-  when repairing a large table.
+  when repairing a large table. Reuse the same server for consecutive
+  batches so it can reuse cached manifests. Each successful batch adds
+  a snapshot and can require new metadata reads.
 - `dry_run` and `verify` default to false. A dry run reports the selection
   without building or committing. With `verify`, the procedure rechecks
   recorded coverage and selects files with unreadable companions for
@@ -589,9 +597,12 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   query memory pool, with a 768 MiB ceiling for building runs. Each
   run targets the smaller of 96 MiB of uncompressed values and one
   sixth of the file's allowance, or 2,097,152 rows. Runs end at row
-  group boundaries. The builder keeps at most 64 compressed runs. Only
-  the final merge of compressed runs can reserve additional memory
-  alongside the compressed input. New merge scratch is limited to one
+  group boundaries. The builder keeps at most 64 compressed runs.
+  At file close it merges the dictionaries in term order. For each
+  term it appends the postings in run order, adding the number of rows
+  in earlier runs to each row ID. This needs one row offset per run.
+  Only the final merge can reserve additional memory alongside the
+  compressed input. New merge scratch is limited to one
   eighth of the pool. Together the input and scratch can consume at
   most one sixth of the pool or 1.25 GiB, whichever is smaller.
   If a reservation fails, the data write can continue without that
