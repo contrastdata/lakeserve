@@ -123,6 +123,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- On a cluster, a task whose start message exceeded the mesh's 64 MiB frame limit, as one carrying
+  shared join builds of more than 64 MiB does, closed the connection to its worker without an error,
+  interrupting every query using that connection; its retry on another worker failed the same way.
+  Such a message now fails only its own query, with an error that gives its size and the limit.
 - Join pruning no longer reports files or bytes saved by a rewrite that failed the plan
   sanity check. [`EXPLAIN ANALYZE` and the counters](docs/monitoring.md#join-pruning)
   show how long probe scan checks took and when the cost cutoff kept a scan intact.
