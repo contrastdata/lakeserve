@@ -1521,6 +1521,64 @@ async fn automatic_staging_uses_ready_input_and_the_last_successful_publication_
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_run_of_small_statements_keeps_its_publication_boundary() {
+    let one = FittedRows::new(rows(500)).bytes();
+    // Each group as a whole is large enough. A small final insert in
+    // either group keeps the two publications separate.
+    let full = &[500][..];
+    for (first_job, second_job, combine) in [
+        (&[300, 300][..], full, false),
+        (full, &[300, 300][..], false),
+        (full, &[500, 100][..], false),
+        (full, &[100, 500][..], true),
+    ] {
+        let fake = Fake {
+            write_delay: Duration::from_millis(2),
+            file_size: 80,
+            file_target: 100,
+            ..Fake::new()
+        };
+        let opts = BufferOptions {
+            commit_size: one,
+            ..options()
+        };
+        let policy = opts.default_policy();
+        let buffer = buffer(&fake, opts);
+        let table = key("events");
+        let first = queue(&buffer, &table, policy, 500);
+        settle().await;
+        let sample = queue(&buffer, &table, policy, 500);
+        first.await.unwrap().unwrap();
+        settle().await;
+
+        let send = |sizes: &[usize]| {
+            sizes
+                .iter()
+                .map(|&n| queue(&buffer, &table, policy, n))
+                .collect::<Vec<_>>()
+        };
+        let third = send(first_job);
+        assert_eq!(sample.await.unwrap().unwrap().snapshot_id, 2);
+        settle().await;
+        let fourth = send(second_job);
+        for statement in third {
+            assert_eq!(statement.await.unwrap().unwrap().snapshot_id, 3);
+        }
+        for statement in fourth {
+            assert_eq!(
+                statement.await.unwrap().unwrap().snapshot_id,
+                if combine { 3 } else { 4 }
+            );
+        }
+        let stats = buffer.stats();
+        assert_eq!(stats.combined_commits, u64::from(combine));
+        assert_eq!(stats.writer_jobs, 2 + u64::from(combine));
+        assert_eq!(stats.buffered_bytes, 0);
+        buffer.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_second_writer_aborts_its_predecessor_but_leaves_the_table_usable() {
     let fake = Fake {
         fail_writer: Some(2),

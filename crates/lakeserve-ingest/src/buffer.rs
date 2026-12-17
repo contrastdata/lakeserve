@@ -126,6 +126,15 @@ impl<A: Append> Group<A> {
             || self.statements.len() >= self.policy.statements
     }
 
+    /// A group assembled from small inserts may still be growing when the
+    /// previous writer finishes. Only cut it there if the final statement
+    /// could have started a writer on its own.
+    fn ends_with_full_insert(&self) -> bool {
+        self.statements
+            .last()
+            .is_some_and(|s| s.reservation.bytes >= self.policy.write_threshold())
+    }
+
     fn publishable(&self) -> bool {
         self.bytes >= self.policy.bytes.min(self.policy.buffer_bytes)
             || self.statements.len() >= self.policy.statements
@@ -215,7 +224,9 @@ impl<A: Append> Group<A> {
             Some(_) if self.bytes >= self.policy.bytes => None,
             Some(_) => Some(self.first + self.policy.wait.unwrap_or(cadence.interval)),
             // A backlog of two full groups already amortizes the catalog swap.
-            None if self.bytes < self.policy.write_threshold().saturating_mul(2) => {
+            None if self.bytes < self.policy.write_threshold().saturating_mul(2)
+                && self.ends_with_full_insert() =>
+            {
                 cadence.publication_deadline(self.first)
             }
             None => None,
@@ -1073,6 +1084,7 @@ impl<A: Append> Inner<A> {
                     front.key == *key
                         && front.policy == policy
                         && front.bytes >= goal
+                        && front.ends_with_full_insert()
                         && cost
                             .as_nanos()
                             .saturating_mul(front.bytes.max(input) as u128)

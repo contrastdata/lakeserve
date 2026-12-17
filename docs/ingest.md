@@ -150,9 +150,14 @@ for this table, less than half of both buffer budgets in use and no maintenance
 delay. A later arrival can fall into the next snapshot. Check file counts
 as well as latency.
 
-**Full writers never wait for more input in automatic mode.** If rows arrived
-during the previous commit and less than half the publication window has
-elapsed, the coordinator can write files separately. A backlog already at
+**Full writers never wait for more input in automatic mode.** Two jobs can
+share a snapshot only when each ends with a statement large enough to start
+a writer on its own. A stream of smaller statements can cross the byte
+threshold while more rows are arriving. Keeping those groups on the ordinary
+write path avoids cutting another file in the middle of the stream.
+
+If rows arrived during the previous commit and less than half the publication
+window has elapsed, the coordinator can write files separately. A backlog at
 twice the trigger uses one job. The window starts at half the server interval.
 Frequent arrivals increase it by half. Long gaps between both arrivals and
 commits halve it. It stays between 50 ms and the server interval, or at the

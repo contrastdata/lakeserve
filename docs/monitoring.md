@@ -124,7 +124,8 @@ work starts and how long the whole commit takes. Use an interval spanning severa
 These group measurements cover all tables on this coordinator and exclude direct commits.
 
 Compare the rates of [staged and combined commits](ingest.md#writing-files-before-publishing).
-Automatic batching publishes a staged job immediately unless a second job
+Automatic batching keeps groups ending in a small statement on the ordinary
+write path. It publishes a staged job immediately unless a second job
 is ready and fits the time, size and memory limits. Only explicit writer
 triggers can spend time collecting more input between jobs. High collection
 time with few combined commits can mean producers are waiting for replies.
