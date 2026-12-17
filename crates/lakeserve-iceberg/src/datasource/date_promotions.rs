@@ -5,10 +5,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion_common::{DataFusionError, Result};
-
 use crate::spec::{
-    DataFile, Datum, FormatVersion, Literal, PartitionSpec, PrimitiveType, Schema, Transform, Type,
+    DataFile, Datum, FormatVersion, Literal, PartitionSpec, PrimitiveLiteral, PrimitiveType,
+    Schema, Transform, Type,
 };
 
 /// The timestamp units a scan reads with, by field ID. Manifests and snapshots can outlive
@@ -68,12 +67,7 @@ impl DatePromotions {
             })
     }
 
-    pub(crate) fn apply(
-        file: &mut DataFile,
-        spec: &PartitionSpec,
-        id: i32,
-        ty: &PrimitiveType,
-    ) -> Result<()> {
+    pub(crate) fn apply(file: &mut DataFile, spec: &PartitionSpec, id: i32, ty: &PrimitiveType) {
         for bounds in [&mut file.lower_bounds, &mut file.upper_bounds] {
             if let Some(bound) = bounds.get_mut(&id) {
                 if let Some(value) = ty.promote_literal(&bound.literal) {
@@ -83,40 +77,52 @@ impl DatePromotions {
                 }
             }
         }
-        Self::promote_identity(file, spec, id, ty)
+        Self::promote_identity(file, spec, id, ty);
     }
 
     /// Commit validation reads the original manifests, not a scan's resolved files.
-    pub(crate) fn partition(&self, file: &mut DataFile, spec: &PartitionSpec) -> Result<()> {
+    pub(crate) fn partition(&self, file: &mut DataFile, spec: &PartitionSpec) {
         for (id, ty) in self.0.as_deref().unwrap_or_default() {
-            Self::promote_identity(file, spec, *id, ty)?;
+            Self::promote_identity(file, spec, *id, ty);
         }
-        Ok(())
     }
 
-    fn promote_identity(
-        file: &mut DataFile,
-        spec: &PartitionSpec,
-        id: i32,
-        ty: &PrimitiveType,
-    ) -> Result<()> {
-        // A bound can be omitted on overflow. A partition is also a delete key:
-        // never substitute a null or compare it as an unscaled integer.
+    /// PartitionKey widens Int to Long for numeric promotions. On a timestamp identity,
+    /// however, a remaining Int is an out-of-range day, never a Long of the same value.
+    pub(crate) fn same_units(
+        &self,
+        spec: Option<&PartitionSpec>,
+        data: &DataFile,
+        delete: &DataFile,
+    ) -> bool {
+        let (Some(fields), Some(spec)) = (&self.0, spec) else {
+            return true;
+        };
+        let day = |value: &Option<Literal>| {
+            matches!(value, Some(Literal::Primitive(PrimitiveLiteral::Int(_))))
+        };
+        spec.fields()
+            .iter()
+            .zip(data.partition.iter().zip(&delete.partition))
+            .all(|(field, (left, right))| {
+                day(left) == day(right)
+                    || field.transform != Transform::Identity
+                    || !field
+                        .source_id()
+                        .is_ok_and(|id| fields.binary_search_by_key(&id, |(id, _)| *id).is_ok())
+            })
+    }
+
+    fn promote_identity(file: &mut DataFile, spec: &PartitionSpec, id: i32, ty: &PrimitiveType) {
+        // An out-of-range day has no timestamp bound but is still its own partition.
         for (field, value) in spec.fields().iter().zip(&mut file.partition) {
             if field.transform == Transform::Identity
                 && field.source_id() == Ok(id)
                 && let Some(Literal::Primitive(value)) = value
+                && let Some(promoted) = ty.promote_literal(value)
             {
-                *value = ty
-                    .promote_literal(value)
-                    .ok_or_else(|| {
-                        DataFusionError::Plan(format!(
-                            "Cannot promote date partition of field {id} to {ty}"
-                        ))
-                    })?
-                    .into_owned();
+                *value = promoted.into_owned();
             }
         }
-        Ok(())
     }
 }

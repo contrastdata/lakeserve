@@ -198,6 +198,21 @@ pub struct IcebergScan {
     scoped: Option<crate::scoped::ScopedRead>,
 }
 
+/// Do not let an Arrow cast turn an out-of-range day into a timestamp near the epoch.
+/// `to_scalar` leaves the original integer when the midnight conversion overflows.
+fn identity_scalar(value: &Literal, ty: &Type) -> Result<ScalarValue> {
+    let scalar = to_scalar(value, ty)?;
+    if matches!(scalar, ScalarValue::Int32(_))
+        && matches!(
+            ty,
+            Type::Primitive(PrimitiveType::Timestamp | PrimitiveType::TimestampNs)
+        )
+    {
+        return plan_err!("Date partition is out of range for {ty}");
+    }
+    Ok(scalar)
+}
+
 impl IcebergScan {
     pub(crate) fn with_input_file_metadata_required(mut self) -> Self {
         self.input_file_metadata_required = true;
@@ -443,12 +458,10 @@ impl IcebergScan {
         })
     }
 
-    fn date_promotions(&self) -> DatePromotions {
-        self.date_promotions
-            .get_or_init(|| {
-                DatePromotions::for_scan(self.format_version, &self.schema, &self.schema_history)
-            })
-            .clone()
+    fn date_promotions(&self) -> &DatePromotions {
+        self.date_promotions.get_or_init(|| {
+            DatePromotions::for_scan(self.format_version, &self.schema, &self.schema_history)
+        })
     }
 
     pub(crate) fn set_table_metadata(
@@ -646,7 +659,7 @@ impl IcebergScan {
                     "Iceberg table metadata has no default partition spec".to_string(),
                 )
             })?;
-        let identity_fields = default_spec
+        let mut identity_fields = default_spec
             .fields()
             .iter()
             .enumerate()
@@ -654,6 +667,7 @@ impl IcebergScan {
                 matches!(field.transform, Transform::Identity).then_some((field.source_id, index))
             })
             .collect::<HashMap<_, _>>();
+        let mut referenced = std::collections::HashSet::new();
         for column in condition.column_refs() {
             let field = self.schema.field_by_name(&column.name).ok_or_else(|| {
                 datafusion::common::DataFusionError::Plan(format!(
@@ -669,7 +683,9 @@ impl IcebergScan {
                     ),
                 ));
             }
+            referenced.insert(field.id);
         }
+        identity_fields.retain(|id, _| referenced.contains(id));
 
         let table_url = parse_table_uri(&self.table_uri)?;
         let object_store = get_object_store_from_session(session, &table_url)?;
@@ -697,7 +713,7 @@ impl IcebergScan {
             .map(|(file, _)| file)
             .collect::<Vec<_>>();
         // Each file is probed with a single planning-only row that carries the file's
-        // identity-partition values and NULL for every other column. The probe schema
+        // referenced identity values and NULL for every other column. The probe schema
         // keeps the table's names and types but lets every column hold that NULL, since
         // a required column would otherwise reject the probe row.
         let probe_schema = Arc::new(ArrowSchema::new_with_metadata(
@@ -733,7 +749,7 @@ impl IcebergScan {
                                 .copied()
                                 .and_then(|index| file.partition.get(index))
                                 .and_then(Option::as_ref)
-                                .map(|literal| to_scalar(literal, &field.field_type))
+                                .map(|literal| identity_scalar(literal, &field.field_type))
                         })
                         .unwrap_or_else(|| ScalarValue::try_from(arrow_field.data_type()));
                     lakeserve_common_datafusion::schema_evolution::cast_array_with_schema_evolution(
@@ -1232,7 +1248,7 @@ impl IcebergScan {
                     && let Some(source) = self.schema.field_by_id(field_id)
                 {
                     let scalar = match value {
-                        Some(value) => to_scalar(value, &source.field_type)
+                        Some(value) => identity_scalar(value, &source.field_type)
                             .and_then(|scalar| {
                                 if scalar.data_type() == *field.data_type() {
                                     Ok(scalar)

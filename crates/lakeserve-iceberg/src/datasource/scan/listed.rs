@@ -399,8 +399,12 @@ impl IcebergScan {
         let file_columns = (0..self.arrow_schema.fields().len())
             .filter(|&index| !is_identity(index))
             .collect::<Vec<_>>();
+        // Do not materialize an unused partition value: a date in an old file may
+        // be out of range for the timestamp the table now declares.
         let partition_columns = (0..self.arrow_schema.fields().len())
-            .filter(|&index| is_identity(index))
+            .filter(|&index| {
+                is_identity(index) && columns.as_ref().is_none_or(|read| read.contains(&index))
+            })
             .collect::<Vec<_>>();
         let file_schema = Arc::new(ArrowSchema::new_with_metadata(
             file_columns

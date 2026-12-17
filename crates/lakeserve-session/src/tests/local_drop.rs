@@ -17,7 +17,7 @@ pub(super) async fn local() -> Result<Tables> {
 }
 
 /// Such a session, whose warehouse is the directory `name` of the session's directory.
-async fn local_at(name: &str) -> Result<Tables> {
+pub(super) async fn local_at(name: &str) -> Result<Tables> {
     let dir = tempfile::tempdir()?;
     let warehouse = dir.path().join(name);
     std::fs::create_dir_all(&warehouse)?;

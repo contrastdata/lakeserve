@@ -332,6 +332,16 @@ impl DeleteFileIndex {
         data_file: &DataFile,
         data_sequence_number: i64,
     ) -> Result<MatchedDeletes, DeleteIndexError> {
+        Self::matching(indexes, data_file, data_sequence_number, |_| true)
+    }
+
+    /// Check the units of partition keys resolved by a scan before applying scoped deletes.
+    pub(crate) fn matching<I: std::borrow::Borrow<DeleteFileIndex>>(
+        indexes: &[I],
+        data_file: &DataFile,
+        data_sequence_number: i64,
+        same_units: impl Fn(&DataFile) -> bool,
+    ) -> Result<MatchedDeletes, DeleteIndexError> {
         let mut matched = MatchedDeletes::default();
         let key = PartitionKey::new(data_file.partition_spec_id, &data_file.partition);
 
@@ -345,6 +355,7 @@ impl DeleteFileIndex {
                 vectors += usize::from(r.is_deletion_vector());
                 if data_sequence_number <= r.data_sequence_number
                     && key == PartitionKey::new(r.partition_spec_id, &r.data_file.partition)
+                    && same_units(&r.data_file)
                 {
                     matched.positional.push(DeleteFileRef::clone(r));
                 }
@@ -360,7 +371,7 @@ impl DeleteFileIndex {
             .filter_map(|index| index.borrow().pos_by_partition.get(&key))
         {
             for r in refs {
-                if data_sequence_number <= r.data_sequence_number {
+                if data_sequence_number <= r.data_sequence_number && same_units(&r.data_file) {
                     matched.positional.push(DeleteFileRef::clone(r));
                 }
             }
@@ -381,6 +392,7 @@ impl DeleteFileIndex {
         {
             for r in refs {
                 if data_sequence_number < r.data_sequence_number
+                    && same_units(&r.data_file)
                     && equality_may_match(data_file, &r.data_file)
                 {
                     matched.equality.push(DeleteFileRef::clone(r));
@@ -593,6 +605,11 @@ mod tests {
         let m = idx.for_data_file(&df, 5);
         assert_eq!(m.positional.len(), 1);
         assert!(m.equality.is_empty());
+        assert!(
+            DeleteFileIndex::matching(&[&idx], &df, 5, |_| false)
+                .unwrap()
+                .is_empty()
+        );
 
         // data_seq > delete_seq: does not apply
         let m = idx.for_data_file(&df, 6);
@@ -619,6 +636,12 @@ mod tests {
         df.partition_spec_id = 1;
         let m = idx.for_data_file(&df, 3);
         assert_eq!(m.positional.len(), 1);
+
+        assert!(
+            DeleteFileIndex::matching(&[&idx], &df, 3, |_| false)
+                .unwrap()
+                .is_empty()
+        );
 
         // Different partition value: does not apply
         df.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(20)))];

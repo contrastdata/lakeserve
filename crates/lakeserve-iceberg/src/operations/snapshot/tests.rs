@@ -411,17 +411,24 @@ async fn check_commit_cache(
     let memory_store = Arc::new(object_store::memory::InMemory::new());
     let store: Arc<dyn ObjectStore> = memory_store.clone();
     let store_ctx = StoreContext::new(store, &table_url).expect("store context");
-    let schema = Schema::builder()
+    let ts = NestedField::optional(1, "ts", Type::Primitive(PrimitiveType::Timestamp));
+    let history = [Schema::builder()
         .with_fields([
-            NestedField::optional(1, "ts", Type::Primitive(PrimitiveType::Timestamp)).into(),
+            ts.clone().into(),
+            NestedField::optional(2, "dropped", Type::Primitive(PrimitiveType::Timestamp)).into(),
         ])
         .build()
+        .expect("old schema")];
+    let schema = Schema::builder()
+        .with_schema_id(1)
+        .with_fields([ts.into()])
+        .build()
         .expect("schema");
-    let promotions = DatePromotions::for_scan(version, &schema, &[]);
+    let promotions = DatePromotions::for_scan(version, &schema, &history);
     let partition_spec = PartitionSpec::builder().with_spec_id(0).build();
     let metadata = ManifestMetadata::new(
         Arc::new(schema),
-        0,
+        1,
         partition_spec.clone(),
         version,
         ManifestContentType::Data,
@@ -434,6 +441,7 @@ async fn check_commit_cache(
         file
     };
     let commit = |transaction: Transaction, path: &'static str, bootstrap: bool| {
+        let history = &history;
         let (store_ctx, metadata, partition_spec, cache) = (
             store_ctx.clone(),
             metadata.clone(),
@@ -454,6 +462,7 @@ async fn check_commit_cache(
             )
             .with_bootstrap(bootstrap)
             .with_partition_specs(vec![partition_spec])
+            .with_schema_history(history)
             .prepare(SnapshotUpdateKind::FastAppend, &mut statement)
             .await
             .expect("prepared snapshot");

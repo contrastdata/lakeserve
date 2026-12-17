@@ -286,6 +286,7 @@ pub struct SnapshotProducer<'a> {
     pub store_ctx: Option<StoreContext>,
     pub manifest_metadata: Option<crate::spec::manifest::ManifestMetadata>,
     pub partition_specs: Vec<PartitionSpec>,
+    schema_history: &'a [Schema],
     pub write_path_mode: crate::utils::WritePathMode,
     /// If true, create a snapshot with no parent (for bootstrap scenarios)
     pub is_bootstrap: bool,
@@ -430,6 +431,7 @@ impl<'a> SnapshotProducer<'a> {
             store_ctx,
             manifest_metadata,
             partition_specs: Vec::new(),
+            schema_history: &[],
             write_path_mode: crate::utils::WritePathMode::Absolute,
             is_bootstrap: false,
             row_lineage_start_row_id: None,
@@ -539,6 +541,11 @@ impl<'a> SnapshotProducer<'a> {
                     .map(|path| (path.as_str(), None)),
             )
             .collect()
+    }
+
+    pub(crate) fn with_schema_history(mut self, schemas: &'a [Schema]) -> Self {
+        self.schema_history = schemas;
+        self
     }
 
     pub fn with_partition_specs(mut self, partition_specs: Vec<PartitionSpec>) -> Self {
@@ -673,7 +680,8 @@ impl<'a> SnapshotProducer<'a> {
             }
         };
         let format_version = metadata.format_version;
-        let promotions = DatePromotions::for_scan(format_version, &metadata.schema, &[]);
+        let promotions =
+            DatePromotions::for_scan(format_version, &metadata.schema, self.schema_history);
         validate_delete_files_for_format(format_version, &added_delete_files)?;
 
         let snapshot_id = statement.snapshot_id();

@@ -1976,6 +1976,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 .with_removed_delete_files(removed_delete_files.clone())
                 .with_replaced_delete_file_paths(replaced_delete_file_paths.clone())
                 .with_partition_specs(table_meta.partition_specs.clone())
+                .with_schema_history(&table_meta.schemas)
                 .with_row_lineage_start_row_id(row_lineage_start_row_id)
                 .with_added_data_sequence_number(added_data_sequence_number)
                 .mark_dynamic_partition_overwrite(dynamic_partition_overwrite)

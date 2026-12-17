@@ -280,7 +280,7 @@ async fn resolve_manifest(
                     &metadata.partition_spec,
                     id,
                     ty,
-                )?;
+                );
             }
         }
         if let Some(mut next) = first_row_id {
@@ -777,15 +777,14 @@ impl ScanDeletes {
         &self,
         data_file: &DataFile,
         data_sequence_number: i64,
+        same_units: impl Fn(&DataFile) -> bool,
     ) -> Result<MatchedDeletes> {
-        match self {
-            Self::All(index) => Ok(index.for_data_file(data_file, data_sequence_number)),
-            Self::Manifests(indexes) => {
-                DeleteFileIndex::for_data_file_in(indexes, data_file, data_sequence_number).map_err(
-                    |e| DataFusionError::Plan(format!("failed to index Iceberg delete file: {e}")),
-                )
-            }
-        }
+        let indexes = match self {
+            Self::All(index) => std::slice::from_ref(index),
+            Self::Manifests(indexes) => indexes.as_slice(),
+        };
+        DeleteFileIndex::matching(indexes, data_file, data_sequence_number, same_units)
+            .map_err(|e| DataFusionError::Plan(format!("failed to index Iceberg delete file: {e}")))
     }
 }
 

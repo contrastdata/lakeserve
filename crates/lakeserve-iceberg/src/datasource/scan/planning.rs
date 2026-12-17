@@ -105,7 +105,7 @@ impl IcebergScan {
             store_ctx,
             snapshot.manifest_list().to_owned(),
             self.format_version,
-            self.date_promotions(),
+            self.date_promotions().clone(),
         );
     }
 
@@ -149,7 +149,7 @@ impl IcebergScan {
             &store_ctx,
             snapshot.manifest_list(),
             self.format_version,
-            self.date_promotions(),
+            self.date_promotions().clone(),
         )
         .await?;
         // The top-N of the files of an unfiltered scan of a snapshot without deletes is a query
@@ -317,7 +317,12 @@ impl IcebergScan {
             .map(|(filter, _)| (*filter).clone())
             .collect();
         let deletes = deletes
-            .map(|deletes| deletes.for_data_file(&data_file, data_sequence_number))
+            .map(|deletes| {
+                let promotions = self.date_promotions();
+                deletes.for_data_file(&data_file, data_sequence_number, |delete| {
+                    promotions.same_units(spec, &data_file, delete)
+                })
+            })
             .transpose()?
             .unwrap_or_default();
         Ok(IcebergFileScanTask {
@@ -346,7 +351,7 @@ impl IcebergScan {
             store_ctx,
             snapshot.manifest_list(),
             self.format_version,
-            self.date_promotions(),
+            self.date_promotions().clone(),
         )
         .await
     }

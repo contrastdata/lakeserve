@@ -244,9 +244,9 @@ impl ListFiles {
     }
 
     /// The values of the identity partition of `column` in each of `files`.
-    pub(crate) fn identity_column(
+    pub(crate) fn identity_column<'a>(
         &self,
-        files: &[(Arc<DataFile>, i64)],
+        files: impl IntoIterator<Item = &'a (Arc<DataFile>, i64)>,
         column: &FileColumn,
     ) -> Result<ArrayRef> {
         let specs: HashMap<i32, &PartitionSpec> = self
@@ -256,7 +256,7 @@ impl ListFiles {
             .collect();
         let null = ScalarValue::try_new_null(&column.data_type)?;
         let values = files
-            .iter()
+            .into_iter()
             .map(|(file, _)| {
                 Ok(self
                     .identity_value(file, column, &specs)?
@@ -297,7 +297,7 @@ impl ListFiles {
         let Some(value) = file.partition.get(index).ok_or_else(no_value)? else {
             return Ok(None);
         };
-        let value = to_scalar(value, &source.field_type)?;
+        let value = super::identity_scalar(value, &source.field_type)?;
         if value.data_type() == column.data_type {
             return Ok(Some(value));
         }
