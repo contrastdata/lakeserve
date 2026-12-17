@@ -34,7 +34,7 @@ use lakeserve_common_datafusion::session::parallelism::session_topology;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_function::aggregate::avg::SparkAvg;
 
-use crate::statistics::column_groups::table_column;
+use crate::statistics::column_groups::{table_column, table_index};
 
 #[derive(Debug)]
 /// Choose a parallel distinct merge for local Parquet scans in automatic mode.
@@ -218,18 +218,17 @@ fn rewrite(
         return Ok(None);
     }
 
-    let bytes = |column: &Column| {
-        let index = match projection {
-            Some(p) => p
-                .expr()
+    let scan_index = |column: &Column| match projection {
+        Some(p) => Some(
+            p.expr()
                 .get(column.index())?
                 .expr
                 .downcast_ref::<Column>()?
                 .index(),
-            None => column.index(),
-        };
-        encoded_size(files, index)
+        ),
+        None => Some(column.index()),
     };
+    let bytes = |column: &Column| encoded_size(files, scan_index(column)?);
     // A wide min/max range alone also admits a handful of widely spaced IDs.
     // Keep their small accumulators when the values compress by more than 4x.
     // These are cost hints only. Neither the encoding nor the estimated domains
@@ -263,10 +262,27 @@ fn rewrite(
     // Carrying companion states or processing validity bits on the pair
     // keys can cost more than the merge saves for balanced groups. Those
     // cases need a concentrated key too.
-    let null_free = keys
-        .iter()
-        .chain([&col])
-        .all(|key| stats.column_statistics[key.index()].null_count == Precision::Exact(0));
+    // A filter keeps no nulls of a column whose files hold none, though it
+    // leaves the count inexact.
+    let unfiltered_null_free = |column: &Column| {
+        files.file_source.filter().is_some()
+            && scan_index(column)
+                .and_then(|index| table_index(files, index))
+                .is_some_and(|index| {
+                    files.file_groups.iter().all(|group| {
+                        group.statistics().is_some_and(|statistics| {
+                            statistics
+                                .column_statistics
+                                .get(index)
+                                .is_some_and(|c| c.null_count == Precision::Exact(0))
+                        })
+                    })
+                })
+    };
+    let null_free = keys.iter().chain([&col]).all(|key| {
+        stats.column_statistics[key.index()].null_count == Precision::Exact(0)
+            || unfiltered_null_free(key)
+    });
     if !concentrated && (!(small_integer_key || narrow) || mixed || !null_free) {
         return Ok(None);
     }
@@ -743,6 +759,16 @@ mod tests {
     /// A count of distinct `id` grouped by `keys`, each a type and its encoded
     /// bytes, over 32 Mi rows of one file, optionally filtered.
     fn keyed(keys: &[(DataType, u64)], filtered: bool) -> Result<Arc<dyn ExecutionPlan>> {
+        keyed_with(keys, filtered, true)
+    }
+
+    /// With `group_statistics`, the file group keeps the footers' exact null
+    /// counts, which a filter leaves inexact on the scan.
+    fn keyed_with(
+        keys: &[(DataType, u64)],
+        filtered: bool,
+        group_statistics: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let rows = 32usize << 20;
         let mut fields = vec![Field::new("id", DataType::Int64, false)];
         for (i, (data_type, _)) in keys.iter().enumerate() {
@@ -761,6 +787,17 @@ mod tests {
         }
         stats.column_statistics[0].min_value = Precision::Exact(ScalarValue::from(i64::MIN));
         stats.column_statistics[0].max_value = Precision::Exact(ScalarValue::from(i64::MAX));
+        let mut group = FileGroup::new(vec![]);
+        if group_statistics {
+            let mut unfiltered = stats.clone();
+            unfiltered.num_rows = Precision::Exact(rows);
+            group = group.with_statistics(Arc::new(unfiltered));
+        }
+        if filtered {
+            for column in &mut stats.column_statistics {
+                column.null_count = Precision::Inexact(0);
+            }
+        }
         let sizes: Vec<u64> = [96 << 20]
             .into_iter()
             .chain(keys.iter().map(|k| k.1))
@@ -784,7 +821,10 @@ mod tests {
         let input = DataSourceExec::from_data_source(
             FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
                 .with_statistics(stats)
-                .with_file_groups(vec![FileGroup::new(vec![file])])
+                .with_file_groups(vec![{
+                    group.push(file);
+                    group
+                }])
                 .build(),
         );
         let groups = PhysicalGroupBy::new_single(
@@ -828,6 +868,8 @@ mod tests {
         // An integer key without a known domain also needs narrow keys.
         assert!(changed(keyed(&[(DataType::Int32, narrow)], true)?)?);
         assert!(!changed(keyed(&[(DataType::Int32, wide)], true)?)?);
+        // Without the footers' null counts, a filtered narrow key may carry nulls.
+        assert!(!changed(keyed_with(&[(string, narrow)], true, false)?)?);
         Ok(())
     }
 
