@@ -59,6 +59,22 @@ fn capacity(share: f64, report: Option<&WorkerRouting>) -> f64 {
     }
 }
 
+// A burst of our own tasks can trip shedding while the workers still
+// have all their cores. Replaying those delays on every new scan would
+// move warm ranges for a queue that can drain before we start.
+fn capacity_reduced<'a>(
+    workers: &[WorkerInfo],
+    shares: Option<&[f64]>,
+    report_for: impl Fn(&WorkerInfo) -> Option<&'a WorkerRouting>,
+) -> bool {
+    shares.is_some_and(|shares| {
+        workers
+            .iter()
+            .zip(shares)
+            .any(|(worker, &share)| capacity(share, report_for(worker)) < 1.0)
+    })
+}
+
 /// A core runs several scan streams. Divide its measured rate between them so
 /// that the sum of the local pieces' costs on an idle worker is CPU time / cores.
 fn scan_priors(options: &DistributedOptions, work: Option<(u64, f64)>) -> Priors {
@@ -84,6 +100,7 @@ impl<'a> Schedule<'a> {
         let reports = cluster.routing();
         let report_for =
             |worker: &WorkerInfo| reports.get(&worker.id).map(|report| &*report.routing);
+        let constrained = capacity_reduced(workers, shares, report_for);
         let priors = scan_priors(options, work);
         let queues = workers
             .iter()
@@ -96,12 +113,7 @@ impl<'a> Schedule<'a> {
                     .map_or(1.0, |load| f64::from(load.min(1000)) / 1000.0);
                 let streams = f64::from(worker.cores) * options.scan_partitions_per_core as f64;
                 let share = shares.map_or(1.0, |s| s[index]);
-                // Recent delay includes the tail of other Lakeserve queries,
-                // which may clear before this scan starts. Reserve that wait
-                // only under sustained load. Otherwise balance this stage's
-                // own queue and let steering observe stragglers in flight.
-                let wait = if shares.is_some() && recent.running > 0.0 && !recent.delays.is_empty()
-                {
+                let wait = if constrained && recent.running > 0.0 && !recent.delays.is_empty() {
                     recent.delays.iter().sum::<f64>() / recent.delays.len() as f64
                         * recent.wait_scale()
                 } else {
@@ -128,7 +140,7 @@ impl<'a> Schedule<'a> {
             // Use the same queue comparison on every projection of a
             // scan under sustained load. Alternating between layouts
             // as columns warm up strands reads on a busy peer.
-            uniform: work.is_none() && shares.is_none(),
+            uniform: work.is_none() && !constrained,
         }
     }
 
@@ -520,6 +532,31 @@ mod tests {
         assert_eq!(scan_priors(&options, None), Priors::new(&options, true));
         options.dynamic_scans_prior_rate = 42 << 20;
         assert_eq!(scan_priors(&options, sample), Priors::new(&options, true));
+    }
+
+    #[test]
+    fn only_external_pressure_on_a_shedding_worker_reserves_delay() {
+        let workers = [worker("a", 4), worker("b", 4)];
+        let shares = Some([0.5, 1.0].as_slice());
+        let own = WorkerRouting {
+            cpu_demand_permille: Some(1600),
+            cpu_busy_permille: Some(900),
+            process_busy_permille: Some(900),
+            ..Default::default()
+        };
+        let external = WorkerRouting {
+            cpu_busy_permille: Some(900),
+            process_busy_permille: Some(400),
+            ..Default::default()
+        };
+        assert!(!capacity_reduced(&workers, None, |_| Some(&external)));
+        assert!(!capacity_reduced(&workers, shares, |_| None));
+        assert!(!capacity_reduced(&workers, shares, |w| Some(
+            if w.id == "a" { &own } else { &external }
+        )));
+        assert!(capacity_reduced(&workers, shares, |w| Some(
+            if w.id == "a" { &external } else { &own }
+        )));
     }
 
     #[test]

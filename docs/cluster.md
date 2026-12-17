@@ -27,7 +27,7 @@ For a split stage, rendezvous hashing gives each 64 MiB file range a preferred w
 owner. For unbucketed S3 scans with peer reads, the coordinator estimates when each
 worker will finish. It uses this placement for large scans with at least four ranges
 per worker and for small scans spread using [measured CPU costs](performance-tuning.md).
-When rates are equal, no worker is shedding load and there is no measured
+When rates are equal, all workers retain their capacity and there is no measured
 CPU price, the coordinator checks a stable split in proportion to available
 streams. A partial hit still waits for the store even if the known columns
 arrive from a peer during the fetch. If a previous reader holds a complete
@@ -52,8 +52,11 @@ read through an owner pays the full store cost. The coordinator charges the peer
 for CPU spent serving bytes. Among moves that save enough time on the source,
 it prefers the earliest finish after accounting for work added on busy peers.
 
-Under sustained load it compares recent queue delays on all workers. A burst of queries can
-clear before the scan begins, so transient delays alone do not move its ranges.
+When a worker sheds load and other processes consume enough CPU to reduce its
+available scan capacity, the coordinator compares recent queue delays across
+workers. A burst of LakeServe queries can trigger shedding even while the
+process has all its cores. In that case the coordinator keeps the stable
+split eligible and prices the new stage without carrying over previous waits.
 Steering can still move work during execution.
 
 The coordinator divides measured CPU work among ranges in proportion to their bytes
