@@ -950,10 +950,11 @@
   type: number
   default: "268435456"
   description: |
-    The most bytes of buffered rows and prepared writer output across all tables,
-    reserved from query memory. A full buffer refuses inserts with a retry hint;
-    a single statement larger than the buffer commits on its own. A `POST /v1/ingest` body
-    over the limit, before or after gzip decompression, is refused with HTTP 413.
+    Maximum bytes for uploads, buffered rows and prepared writer output across tables.
+    A coordinator caps this at one quarter of execution memory to leave room for conversion
+    and writing. A full buffer refuses inserts with a retry hint. A single oversized SQL
+    statement commits directly. An HTTP upload that exceeds the limit on the wire, after
+    decompression, during Arrow decoding or after fitting receives HTTP 413.
   experimental: false
 
 - key: iceberg.manifest_prefetch

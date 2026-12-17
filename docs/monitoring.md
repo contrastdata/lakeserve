@@ -37,7 +37,7 @@ Present on coordinators only.
 |---|---|---|---|---|
 | `lakeserve_queries_total` | counter | `outcome`: `finished`, `failed`, `cancelled` | Queries the coordinator answered, by outcome. | Stable |
 | `lakeserve_query_seconds_total` | counter | | Time from request to last response, summed over queries. | Stable |
-| `lakeserve_admission_admitted_total` | counter | | Queries admitted, at once or after waiting. | Stable |
+| `lakeserve_admission_admitted_total` | counter | | Admissions granted, at once or after waiting. An HTTP insert that yields its slot during upload counts again when it resumes. | Stable |
 | `lakeserve_admission_waited_total` | counter | | Queries admitted after waiting for a place. | Stable |
 | `lakeserve_admission_wait_seconds_total` | counter | | Total time queries spent waiting. | Stable |
 | `lakeserve_admission_refused_total` | counter | `reason`: `queue_full`, `expected_wait`, `timeout`, `shed` | Queries refused with a retryable error: full queue, expected wait too long, wait timed out, or shed under overload. | Stable |
@@ -62,7 +62,7 @@ Present on coordinators only.
 | `lakeserve_memory_slack_bytes` | gauge | | Bytes held beyond the allocator's count, such as freed pages it keeps. | Stable |
 | `lakeserve_query_memory_held_bytes` | gauge | | Bytes running queries hold, including others' allocations they hold. | Stable |
 | `lakeserve_query_memory_adopted_bytes` | gauge | | Bytes running queries hold that other threads allocated for them, such as block cache reads. | Stable |
-| `lakeserve_query_memory_reserved_bytes` | gauge | | Bytes running queries have reserved from the query memory pool. | Stable |
+| `lakeserve_query_memory_reserved_bytes` | gauge | | Bytes running queries have reserved from the query memory pool. The server's own [insert reservations](#inserts) are reported separately. | Stable |
 | `lakeserve_query_memory_granted_bytes` | gauge | | Bytes running queries were granted when admitted on memory, which the budget counts as theirs until they end. | Experimental |
 | `lakeserve_heavy_queries` | gauge | | Running queries that hold more memory than a light query may. | Stable |
 | `lakeserve_scan_gate_waiting_reads` | gauge | | Scan reads waiting for memory to fall below the budget. | Stable |
@@ -111,7 +111,8 @@ Present on a server that buffers inserts (see [inserting rows](ingest.md)).
 | `lakeserve_insert_publish_seconds_total` | counter | | Time publishing prepared files, including admission, retries and failures. | Experimental |
 | `lakeserve_insert_queue_seconds_total` | counter | | Time from the first waiting statement of each group to the start of its commit, summed over groups. | Experimental |
 | `lakeserve_insert_commit_seconds_total` | counter | | Time from the first writer through publication, including admission, collection between jobs and failures. | Experimental |
-| `lakeserve_insert_buffered_bytes` | gauge | | Bytes reserved for inserts, including pressure checks, running writes and retained writer output. | Experimental |
+| `lakeserve_insert_buffered_bytes` | gauge | | Bytes reserved for inserts, including HTTP uploads, pressure checks, running writes and retained writer output. | Experimental |
+| `lakeserve_insert_overlap_bytes` | gauge | | Additional query pool bytes reserved while [converting input](ingest.md#upload-memory). Add to `lakeserve_insert_buffered_bytes` for the combined reservation. | Experimental |
 | `lakeserve_insert_tables` | gauge | | Tables whose inserts the server buffers. | Experimental |
 
 On a steady workload, divide the rate of buffered statements by the rate of commits

@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use async_trait::async_trait;
-pub use buffer::{Buffer, BufferStats, FittedRows};
+pub use buffer::{Buffer, BufferStats, FittedRows, Input};
 pub use lakeserve_maintenance::InsertPressure;
 pub use lakeserve_memory::Work;
 pub use policy::BatchPolicy;
@@ -164,7 +164,8 @@ pub struct BufferOptions {
     /// The bytes of rows waiting for a table at which its next writer starts without waiting for
     /// the interval.
     pub commit_size: usize,
-    /// The most bytes reserved for rows and prepared files across all tables.
+    /// The most bytes of input, rows and prepared files across all tables.
+    /// While converting an input the smaller representation also needs pool space.
     pub max_size: usize,
     /// How long a table with no rows keeps its place, and the identity its work is ranked by.
     pub idle: Duration,

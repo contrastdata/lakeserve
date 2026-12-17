@@ -1822,3 +1822,126 @@ async fn a_large_fanout_publishes_its_whole_writer_immediately() {
     assert_eq!(buffer.stats().buffered_bytes, 0);
     buffer.close().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_trades_its_credit_for_rows_even_in_a_full_pool() {
+    let fake = Fake::held();
+    let table = key("t");
+    let rows = FittedRows::new(rows(32));
+    let bytes = rows.bytes();
+    let options = BufferOptions {
+        max_size: bytes,
+        ..options()
+    };
+    let policy = options.default_policy();
+    let buffer = Buffer::new(
+        fake.clone(),
+        Box::new(NoPressure),
+        Box::new(Limited(Mutex::new(bytes))),
+        options,
+    );
+    let mut input = buffer.begin_input(&table, policy, bytes).unwrap();
+    // The queue and the work identity must stay pinned across slow uploads.
+    let before = buffer.work(&table).unwrap();
+    tokio::time::advance(options.idle * 2).await;
+    settle().await;
+    assert!(Arc::ptr_eq(&before, &buffer.work(&table).unwrap()));
+    assert!(matches!(
+        buffer.begin_input(&key("other"), policy, 1),
+        Err(InsertError::Busy {
+            reason: Busy::Memory,
+            ..
+        })
+    ));
+    // A shared buffer needs no second reservation.
+    input.resize(bytes, 0).unwrap();
+    let waiting = tokio::spawn(input.insert(policy, rows, 32));
+    settle().await;
+    assert_eq!(buffer.stats().statements, 1);
+    waiting.abort();
+    settle().await;
+    assert_eq!(buffer.stats().buffered_bytes, bytes);
+    fake.gate.add_permits(1);
+    settle().await;
+    tokio::time::advance(fake.took).await;
+    settle().await;
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    assert_eq!(buffer.stats().commits, 1);
+    buffer.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_expansion_rolls_back_and_cancellation_returns_both_charges() {
+    let fake = Fake::new();
+    let policy = options().default_policy();
+    let buffer = Buffer::new(
+        fake,
+        Box::new(NoPressure),
+        Box::new(Limited(Mutex::new(100))),
+        options(),
+    );
+    let table = key("events");
+    let mut input = buffer.begin_input(&table, policy, 20).unwrap();
+    input.resize(40, 20).unwrap();
+    assert_eq!(buffer.stats().buffered_bytes, 40);
+    assert_eq!(buffer.stats().overlap_bytes, 20);
+    // A failed growth must preserve both old charges.
+    assert!(matches!(
+        input.resize(70, 40),
+        Err(InsertError::Busy {
+            reason: Busy::Memory,
+            ..
+        })
+    ));
+    assert_eq!(buffer.stats().buffered_bytes, 40);
+    assert_eq!(buffer.stats().overlap_bytes, 20);
+    input.resize(60, 40).unwrap();
+    // A conversion can retain both allocations (e.g. IPC with mixed
+    // compression). Transfer credit even when no fresh bytes are available.
+    input.resize(100, 0).unwrap();
+    assert_eq!(buffer.stats().buffered_bytes, 100);
+    assert_eq!(buffer.stats().overlap_bytes, 0);
+    input.resize(60, 40).unwrap();
+    drop(input);
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    assert_eq!(buffer.stats().overlap_bytes, 0);
+    let mut remaining = buffer.begin_input(&table, policy, 100).unwrap();
+    buffer.close().await;
+    assert!(matches!(remaining.resize(50, 0), Err(InsertError::Closed)));
+    drop(remaining);
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_inputs_observe_table_shares_and_policy_changes_before_enqueue() {
+    let fake = Fake::new();
+    let buffer = buffer(&fake, options());
+    let table = key("hot");
+    let fitted = FittedRows::new(rows(16));
+    let bytes = fitted.bytes();
+    let mut policy = options().default_policy();
+    policy.buffer_bytes = bytes * 2;
+    let first = buffer.begin_input(&table, policy, bytes).unwrap();
+    let mut second = buffer.begin_input(&table, policy, bytes).unwrap();
+    assert!(matches!(
+        second.resize(bytes + 1, 0),
+        Err(InsertError::Busy {
+            reason: Busy::TableMemory,
+            ..
+        })
+    ));
+    buffer.insert(&key("cold"), rows(16), 16).await.unwrap();
+    policy.buffer_bytes = bytes;
+    assert!(matches!(
+        first.insert(policy, fitted, 16).await,
+        Err(InsertError::Busy {
+            reason: Busy::TableMemory,
+            ..
+        })
+    ));
+    assert_eq!(buffer.stats().table_full, 2);
+    assert_eq!(buffer.stats().statements, 1);
+    drop(second);
+    assert_eq!(buffer.stats().buffered_bytes, 0);
+    buffer.close().await;
+}

@@ -1075,7 +1075,10 @@ fn render_inserts(out: &mut String, stats: &BufferStats) {
     );
     let _ = writeln!(
         out,
-        "# HELP lakeserve_insert_statements_total Inserts whose rows were buffered to be committed together.\n\
+        "# HELP lakeserve_insert_overlap_bytes Extra bytes reserved from query memory while converting insert input.\n\
+         # TYPE lakeserve_insert_overlap_bytes gauge\n\
+         lakeserve_insert_overlap_bytes {}\n\
+         # HELP lakeserve_insert_statements_total Inserts whose rows were buffered to be committed together.\n\
          # TYPE lakeserve_insert_statements_total counter\n\
          lakeserve_insert_statements_total {}\n\
          # HELP lakeserve_insert_rows_total Rows of the inserts that were buffered.\n\
@@ -1100,12 +1103,13 @@ fn render_inserts(out: &mut String, stats: &BufferStats) {
          # HELP lakeserve_insert_commit_seconds_total Time spent committing buffered inserts, including admission.\n\
          # TYPE lakeserve_insert_commit_seconds_total counter\n\
          lakeserve_insert_commit_seconds_total {}\n\
-         # HELP lakeserve_insert_buffered_bytes Bytes reserved for buffered rows, prepared files and replies.\n\
+         # HELP lakeserve_insert_buffered_bytes Bytes reserved for inputs, buffered rows, prepared files and replies.\n\
          # TYPE lakeserve_insert_buffered_bytes gauge\n\
          lakeserve_insert_buffered_bytes {}\n\
          # HELP lakeserve_insert_tables Tables whose inserts the server buffers.\n\
          # TYPE lakeserve_insert_tables gauge\n\
          lakeserve_insert_tables {}",
+        stats.overlap_bytes,
         stats.statements,
         stats.rows,
         stats.commits,

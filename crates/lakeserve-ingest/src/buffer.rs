@@ -67,8 +67,10 @@ struct Inner<A: Append> {
     memory: Box<dyn Reserve>,
     options: BufferOptions,
     tables: Mutex<Tables<A>>,
-    /// The bytes of rows buffered over all tables, those of commits in progress included.
+    /// Input, buffered rows and pending publication, across all tables.
     buffered: AtomicUsize,
+    /// Additional bytes while replacing one representation of an input with another.
+    overlap: AtomicUsize,
     closing: CancellationToken,
     tasks: TaskTracker,
     counters: Counters,
@@ -303,49 +305,54 @@ struct Reservation<A: Append> {
     inner: Weak<Inner<A>>,
     table: Arc<AtomicUsize>,
     bytes: usize,
+    overlap: usize,
 }
 
 impl<A: Append> Drop for Reservation<A> {
     fn drop(&mut self) {
-        self.shrink_to(0);
+        let _ = self.resize(0, 0, 0);
     }
 }
 
 impl<A: Append> Reservation<A> {
-    /// Reuse input credit for the written file descriptors. A tiny input
-    /// can produce more metadata than it retained in Arrow. In that case
-    /// charge the difference or publish now instead of waiting with debt.
-    fn grow_by(&mut self, bytes: usize, limit: usize) -> bool {
-        let Some(inner) = self.inner.upgrade() else {
-            return false;
-        };
-        if !reserve(&self.table, bytes, limit) {
-            return false;
+    /// Trade one representation for the next, including the final handoff to
+    /// prepared files. Grow the pool only by the net increase. A conversion
+    /// may move bytes from overlap to primary even in a completely full pool.
+    fn resize(&mut self, bytes: usize, overlap: usize, limit: usize) -> Result<(), Busy> {
+        if (bytes, overlap) == (self.bytes, self.overlap) {
+            return Ok(());
         }
-        if !reserve(&inner.buffered, bytes, inner.options.max_size) {
-            self.table.fetch_sub(bytes, Ordering::AcqRel);
-            return false;
+        let inner = self.inner.upgrade().ok_or(Busy::Memory)?;
+        let before = self.bytes + self.overlap;
+        let after = bytes.checked_add(overlap).ok_or(Busy::Memory)?;
+        let growth = bytes.saturating_sub(self.bytes);
+        if growth > 0 && !reserve(&self.table, growth, limit) {
+            return Err(Busy::TableMemory);
         }
-        if !inner.memory.try_grow(bytes) {
-            self.table.fetch_sub(bytes, Ordering::AcqRel);
-            inner.buffered.fetch_sub(bytes, Ordering::AcqRel);
-            return false;
+        if !inner.try_grow(growth, after.saturating_sub(before)) {
+            self.table.fetch_sub(growth, Ordering::AcqRel);
+            return Err(Busy::Memory);
         }
-        self.bytes += bytes;
-        true
-    }
-
-    fn shrink_to(&mut self, retained: usize) {
-        let bytes = self.bytes - retained;
-        if bytes == 0 {
-            return;
+        if after < before {
+            inner.memory.shrink(before - after);
         }
-        self.bytes = retained;
-        self.table.fetch_sub(bytes, Ordering::AcqRel);
-        if let Some(inner) = self.inner.upgrade() {
-            inner.memory.shrink(bytes);
-            inner.buffered.fetch_sub(bytes, Ordering::AcqRel);
+        if bytes < self.bytes {
+            let released = self.bytes - bytes;
+            self.table.fetch_sub(released, Ordering::AcqRel);
+            inner.buffered.fetch_sub(released, Ordering::AcqRel);
         }
+        if overlap > self.overlap {
+            inner
+                .overlap
+                .fetch_add(overlap - self.overlap, Ordering::Relaxed);
+        } else if overlap < self.overlap {
+            inner
+                .overlap
+                .fetch_sub(self.overlap - overlap, Ordering::Relaxed);
+        }
+        self.bytes = bytes;
+        self.overlap = overlap;
+        Ok(())
     }
 }
 
@@ -399,8 +406,10 @@ pub struct BufferStats {
     /// time in append (including admission), for successful and failed commits together.
     pub queue_time: Duration,
     pub commit_time: Duration,
-    /// The bytes of rows buffered now, those of commits in progress included.
+    /// Bytes reserved from receipt through publication.
     pub buffered_bytes: usize,
+    /// Extra pool memory held during a conversion, at most the bytes of its input.
+    pub overlap_bytes: usize,
     /// The tables the buffer keeps now.
     pub tables: usize,
 }
@@ -427,6 +436,7 @@ impl<A: Append> Buffer<A> {
                     closed: false,
                 }),
                 buffered: AtomicUsize::new(0),
+                overlap: AtomicUsize::new(0),
                 closing: CancellationToken::new(),
                 tasks: TaskTracker::new(),
                 counters: Counters::default(),
@@ -488,62 +498,53 @@ impl<A: Append> Buffer<A> {
         fitted: FittedRows,
         rows: u64,
     ) -> Result<Committed, InsertError<A::Error>> {
+        self.begin_input(table, policy, fitted.bytes)?
+            .insert(policy, fitted, rows)
+            .await
+    }
+
+    /// Begin receiving a statement. A single request may exceed its table's
+    /// share and commit directly, but still competes for server memory.
+    pub fn begin_input(
+        &self,
+        table: &TableKey,
+        policy: BatchPolicy,
+        bytes: usize,
+    ) -> Result<Input<A>, InsertError<A::Error>> {
         let inner = &self.inner;
-        let FittedRows { batches, bytes } = fitted;
+        let limit = policy.buffer_bytes;
+        let bytes = bytes.max(1);
         let buffer = {
             let mut tables = lock(&inner.tables);
             let buffer = inner.table(&mut tables, table).ok_or(InsertError::Closed)?;
-            // Pin this queue through the pressure check. Idle eviction uses the same lock.
-            if !reserve(&buffer.buffered, bytes, policy.buffer_bytes) {
-                inner.counters.refused.fetch_add(1, Ordering::Relaxed);
-                let reason = if policy.buffer_bytes < inner.options.max_size {
-                    inner.counters.table_full.fetch_add(1, Ordering::Relaxed);
-                    Busy::TableMemory
-                } else {
-                    Busy::Memory
-                };
-                return Err(InsertError::Busy {
-                    retry_after: inner.options.retry_after,
-                    reason,
-                });
+            // Pin this queue through upload and pressure checks. Eviction uses the same lock.
+            if !reserve(&buffer.buffered, bytes, limit.max(bytes)) {
+                return Err(inner.full(Busy::TableMemory, limit));
             }
             buffer
         };
-        let Some(reservation) = inner.reserve(&buffer, bytes) else {
+        if !inner.try_grow(bytes, bytes) {
             buffer.buffered.fetch_sub(bytes, Ordering::AcqRel);
-            inner.counters.refused.fetch_add(1, Ordering::Relaxed);
-            return Err(InsertError::Busy {
-                retry_after: inner.options.retry_after,
-                reason: Busy::Memory,
-            });
-        };
-        if matches!(
-            inner.pressure.current(table),
-            Some(InsertPressure::Reject { .. })
-        ) {
-            buffer
-                .stopped
-                .run_until_cancelled(self.check_direct_insert(table))
-                .await
-                .ok_or(InsertError::WriterStopped)??;
+            return Err(inner.full(Busy::Memory, limit));
         }
-        let (answer, answered) = oneshot::channel();
-        buffer.enqueue(
-            table,
-            policy,
-            Statement {
-                batches,
-                reservation,
-                answer,
-            },
-            &inner.closing,
-        )?;
-        inner.counters.statements.fetch_add(1, Ordering::Relaxed);
-        inner.counters.rows.fetch_add(rows, Ordering::Relaxed);
-        let snapshot_id = answered
-            .await
-            .map_err(|_| InsertError::CommitStateUnknown)??;
-        Ok(Committed { snapshot_id })
+        let reservation = Reservation {
+            inner: Arc::downgrade(inner),
+            table: Arc::clone(&buffer.buffered),
+            bytes,
+            overlap: 0,
+        };
+        Ok(Input {
+            owner: self.clone(),
+            key: table.clone(),
+            buffer,
+            reservation,
+            limit,
+        })
+    }
+
+    /// A server stopping its buffer can abandon uploads that have no rows queued.
+    pub async fn closing(&self) {
+        self.inner.closing.cancelled().await;
     }
 
     /// Stops taking rows, commits what is buffered and returns once every statement is answered.
@@ -582,8 +583,96 @@ impl<A: Append> Buffer<A> {
             queue_time: Duration::from_micros(load(&counters.queue_micros)),
             commit_time: Duration::from_micros(load(&counters.commit_micros)),
             buffered_bytes: self.inner.buffered.load(Ordering::Relaxed),
+            overlap_bytes: self.inner.overlap.load(Ordering::Relaxed),
             tables: counters.tables.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// An insert's reservation before it reaches the queue. Cancelling a receive,
+/// decode or fit drops the same credit that would travel with its rows.
+pub struct Input<A: Append> {
+    owner: Buffer<A>,
+    key: TableKey,
+    buffer: Arc<Table<A>>,
+    reservation: Reservation<A>,
+    limit: usize,
+}
+
+impl<A: Append> Input<A> {
+    /// Reserve for the next representation and any distinct bytes still needed
+    /// from the old one. Charge the larger to the insert budget and the smaller
+    /// as temporary space in the same server pool. Thus conversions together
+    /// need at most one extra buffer. Never wait with a partial reservation.
+    pub fn resize(&mut self, bytes: usize, live: usize) -> Result<(), InsertError<A::Error>> {
+        let inner = &self.owner.inner;
+        if inner.closing.is_cancelled() {
+            return Err(InsertError::Closed);
+        }
+        if self.buffer.stopped.is_cancelled() {
+            return Err(InsertError::WriterStopped);
+        }
+        let primary = bytes.max(live).max(1);
+        self.reservation
+            .resize(primary, bytes.min(live), self.limit.max(primary))
+            .map_err(|reason| inner.full(reason, self.limit))
+    }
+
+    /// Convert the input credit into the fitted rows' reservation. Check the
+    /// current policy again in case it changed while the statement arrived.
+    pub async fn insert(
+        mut self,
+        policy: BatchPolicy,
+        fitted: FittedRows,
+        rows: u64,
+    ) -> Result<Committed, InsertError<A::Error>> {
+        self.resize(fitted.bytes, 0)?;
+        if fitted.bytes > policy.buffer_bytes
+            || (policy.buffer_bytes < self.limit
+                && self.buffer.buffered.load(Ordering::Acquire) > policy.buffer_bytes)
+        {
+            return Err(self
+                .owner
+                .inner
+                .full(Busy::TableMemory, policy.buffer_bytes));
+        }
+        let Self {
+            owner,
+            key,
+            buffer,
+            reservation,
+            ..
+        } = self;
+        let table = &key;
+        let inner = &owner.inner;
+        let batches = fitted.batches;
+        if matches!(
+            inner.pressure.current(table),
+            Some(InsertPressure::Reject { .. })
+        ) {
+            buffer
+                .stopped
+                .run_until_cancelled(owner.check_direct_insert(table))
+                .await
+                .ok_or(InsertError::WriterStopped)??;
+        }
+        let (answer, answered) = oneshot::channel();
+        buffer.enqueue(
+            table,
+            policy,
+            Statement {
+                batches,
+                reservation,
+                answer,
+            },
+            &inner.closing,
+        )?;
+        inner.counters.statements.fetch_add(1, Ordering::Relaxed);
+        inner.counters.rows.fetch_add(rows, Ordering::Relaxed);
+        let snapshot_id = answered
+            .await
+            .map_err(|_| InsertError::CommitStateUnknown)??;
+        Ok(Committed { snapshot_id })
     }
 }
 
@@ -596,6 +685,20 @@ fn reserve(counter: &AtomicUsize, bytes: usize, max: usize) -> bool {
 }
 
 impl<A: Append> Inner<A> {
+    fn full(&self, reason: Busy, limit: usize) -> InsertError<A::Error> {
+        self.counters.refused.fetch_add(1, Ordering::Relaxed);
+        let reason = if reason == Busy::TableMemory && limit < self.options.max_size {
+            self.counters.table_full.fetch_add(1, Ordering::Relaxed);
+            Busy::TableMemory
+        } else {
+            Busy::Memory
+        };
+        InsertError::Busy {
+            retry_after: self.options.retry_after,
+            reason,
+        }
+    }
+
     async fn refresh(&self, key: &TableKey) -> Option<InsertPressure> {
         self.closing
             .run_until_cancelled(self.pressure.refresh(key))
@@ -653,17 +756,15 @@ impl<A: Append> Inner<A> {
         Some(table)
     }
 
-    fn reserve(self: &Arc<Self>, table: &Table<A>, bytes: usize) -> Option<Reservation<A>> {
-        let fits = reserve(&self.buffered, bytes, self.options.max_size);
-        if fits && !self.memory.try_grow(bytes) {
-            self.buffered.fetch_sub(bytes, Ordering::AcqRel);
-            return None;
+    fn try_grow(&self, bytes: usize, pool: usize) -> bool {
+        if bytes > 0 && !reserve(&self.buffered, bytes, self.options.max_size) {
+            return false;
         }
-        fits.then(|| Reservation {
-            inner: Arc::downgrade(self),
-            table: Arc::clone(&table.buffered),
-            bytes,
-        })
+        if pool > 0 && !self.memory.try_grow(pool) {
+            self.buffered.fetch_sub(bytes, Ordering::AcqRel);
+            return false;
+        }
+        true
     }
 
     /// Commits the rows of `table` as they arrive, one commit at a time, until the table has
@@ -988,9 +1089,14 @@ fn retain_output<A: Append>(statements: &mut [Statement<A>], bytes: usize, limit
     for statement in &mut *statements {
         let keep = needed.min(statement.reservation.bytes);
         needed -= keep;
-        statement.reservation.shrink_to(keep);
+        let _ = statement.reservation.resize(keep, 0, limit);
     }
-    needed == 0 || statements[0].reservation.grow_by(needed, limit)
+    let first = &mut statements[0].reservation;
+    needed == 0
+        || first
+            .bytes
+            .checked_add(needed)
+            .is_some_and(|bytes| first.resize(bytes, 0, limit).is_ok())
 }
 
 fn take_rows<A: Append>(statements: &mut [Statement<A>]) -> Vec<RecordBatch> {

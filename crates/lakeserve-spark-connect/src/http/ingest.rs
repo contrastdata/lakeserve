@@ -6,7 +6,7 @@
 //! `{"table": ..., "rows": N, "snapshot_id": S}`.
 //!
 //! Errors have the shape of `/v1/query`'s: 400 for a body or rows that do not fit the table, 404
-//! for a table that does not exist, 413 for a body over `insert.buffer_size`, 415 for a body in
+//! for a table that does not exist, 408 for an idle upload, 413 for an oversized insert, 415 for a body in
 //! a form the endpoint does not read, and 503 with `Retry-After` while the server buffers as
 //! much as it may or the table's backlog of small files is full.
 
@@ -17,8 +17,9 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::json::ReaderBuilder;
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use flate2::read::MultiGzDecoder;
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
@@ -29,7 +30,7 @@ use tonic::Status;
 
 use super::{error, failed, json_response};
 use crate::error::SparkError;
-use crate::insert::{AsyncInserts, buffered_rows, run_as_work, table_work};
+use crate::insert::{AsyncInserts, Upload, UploadTooLarge, buffered_rows, run_as_work, table_work};
 use crate::server::SparkConnectServer;
 use crate::session::SparkSession;
 
@@ -96,6 +97,12 @@ enum Refused {
 
 impl From<SparkError> for Refused {
     fn from(e: SparkError) -> Self {
+        if let SparkError::DataFusionError(datafusion::common::DataFusionError::External(cause)) =
+            &e
+            && let Some(UploadTooLarge(limit)) = cause.downcast_ref()
+        {
+            return too_large(*limit);
+        }
         Self::Status(e.into())
     }
 }
@@ -141,21 +148,33 @@ async fn append(
         ))
     };
     let resolver = PlanResolver::new(&ctx, config);
-    let (version, schema) = resolver
+    let target = resolver
         .append_schema(table)
         .await
         .map_err(SparkError::from)?
         .ok_or_else(ineligible)?;
-    let (_, work) = table_work(&ctx, &inserts, table, version)?;
-    let data = match Limited::new(incoming, limit).collect().await {
-        Ok(data) => data.to_bytes(),
-        Err(e) if e.is::<LengthLimitError>() => return Err(too_large(limit)),
-        Err(e) => return Err(bad(e)),
+    let (key, work) = table_work(&ctx, &inserts, table, target.version)?;
+    let declared = incoming
+        .size_hint()
+        .exact()
+        .map(|size| usize::try_from(size).map_err(|_| too_large(limit)))
+        .transpose()?;
+    let mut upload = inserts.upload(&key, &target.properties, declared.unwrap_or(0))?;
+    let data = tokio::select! {
+        result = server.receive(&execution, receive(incoming, declared, limit, &mut upload)) => result?,
+        closed = inserts.closing() => return Err(closed.into()),
     };
     let size = (!body.gzip && body.format == Format::Ndjson).then_some(data.len());
+    let schema = target.schema;
     let decode_schema = Arc::clone(&schema);
-    let batches = run_as_work(&work, size, move || {
-        body.decode(&decode_schema, &data, limit)
+    // The task owns the reservation as long as it owns the bytes, even
+    // when its caller disconnects during a synchronous decode.
+    let (batches, upload) = run_as_work(&work, size, move || {
+        let data = data.contiguous(&mut upload)?;
+        let batches = body.decode_reserved(&decode_schema, data, limit, |bytes, live| {
+            upload.resize(bytes, live).map_err(Refused::from)
+        })?;
+        Ok::<_, Refused>((batches, upload))
     })
     .await??;
     // Even an empty body must validate the target and its policy. Resolve again after
@@ -163,10 +182,11 @@ async fn append(
     let schema = batches.first().map(RecordBatch::schema).unwrap_or(schema);
     match buffered_rows(
         &ctx,
-        resolver.with_buffered_target(version),
+        resolver.with_buffered_target(target.version),
         table,
         schema,
         batches,
+        upload,
         Arc::downgrade(&execution),
     )
     .await?
@@ -176,10 +196,100 @@ async fn append(
     }
 }
 
+/// A declared body uses a single allocation. Without a length, accumulate
+/// full blocks so a slow stream doesn't repeatedly copy its entire prefix
+/// or pin a large transport allocation for every tiny chunk.
+#[derive(Default)]
+struct Received {
+    full: Vec<Vec<u8>>,
+    tail: Vec<u8>,
+}
+
+impl Received {
+    const BLOCK: usize = 64 << 10;
+
+    fn len(&self) -> usize {
+        self.full.len() * Self::BLOCK + self.tail.len()
+    }
+
+    /// Join blocks once, under execution admission, before decoding.
+    fn contiguous(self, upload: &mut Upload) -> Result<Vec<u8>, Refused> {
+        if self.full.is_empty() {
+            return Ok(self.tail);
+        }
+        let len = self.len();
+        let held = self.full.len() * Self::BLOCK + self.tail.capacity();
+        upload.resize(len, held)?;
+        let mut data = Vec::with_capacity(len);
+        for block in self.full.into_iter().chain([self.tail]) {
+            data.extend_from_slice(&block);
+        }
+        upload.resize(len, 0)?;
+        Ok(data)
+    }
+}
+
+async fn receive(
+    incoming: &mut Incoming,
+    declared: Option<usize>,
+    limit: usize,
+    upload: &mut Upload,
+) -> Result<Received, Refused> {
+    let mut data = Received::default();
+    while let Some(frame) = tokio::time::timeout(super::HEADER_READ_TIMEOUT, incoming.frame())
+        .await
+        .map_err(|_| {
+            Refused::Request(StatusCode::REQUEST_TIMEOUT, "insert upload stalled".into())
+        })?
+    {
+        let Ok(chunk) = frame.map_err(bad)?.into_data() else {
+            continue;
+        };
+        let needed = data
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| too_large(limit))?;
+        if needed > declared.unwrap_or(limit) {
+            return Err(too_large(limit));
+        }
+        if let Some(length) = declared {
+            if data.tail.capacity() == 0 {
+                data.tail.reserve_exact(length);
+            }
+            data.tail.extend_from_slice(&chunk);
+            continue;
+        }
+        let mut rest = chunk.as_ref();
+        while !rest.is_empty() {
+            if data.tail.len() == Received::BLOCK {
+                data.full.push(std::mem::take(&mut data.tail));
+            }
+            let offset = data.full.len() * Received::BLOCK;
+            let end = (needed - offset).min(Received::BLOCK);
+            if end > data.tail.capacity() {
+                // Grow the first block with the request. A few bytes
+                // should not need a whole block of credit.
+                let size = if offset == 0 {
+                    end.next_power_of_two()
+                } else {
+                    Received::BLOCK
+                };
+                let size = size.min(limit - offset);
+                upload.resize(offset + size, 0)?;
+                data.tail.reserve_exact(size - data.tail.len());
+            }
+            let (bytes, more) = rest.split_at(end - data.tail.len());
+            data.tail.extend_from_slice(bytes);
+            rest = more;
+        }
+    }
+    Ok(data)
+}
+
 fn too_large(limit: usize) -> Refused {
     Refused::Request(
         StatusCode::PAYLOAD_TOO_LARGE,
-        format!("the body is larger than the server buffers for inserts: {limit} bytes"),
+        format!("the insert exceeds the server buffer limit of {limit} bytes"),
     )
 }
 
@@ -289,41 +399,84 @@ impl Body {
         Ok(Self { format, gzip })
     }
 
-    /// The rows of `data`: JSON objects decoded as rows of `schema`, the table's columns, or the
-    /// batches of an Arrow stream as they are. The body decompresses to at most `limit` bytes.
+    #[cfg(test)]
     fn decode(
         self,
         schema: &SchemaRef,
         data: &[u8],
         limit: usize,
     ) -> Result<Vec<RecordBatch>, Refused> {
-        let inflated;
-        let data = if self.gzip {
+        self.decode_reserved(schema, data.to_vec(), limit, |_, _| Ok(()))
+    }
+
+    /// Each conversion owns its source until the destination is ready.
+    /// Drop it before starting the next conversion.
+    fn decode_reserved(
+        self,
+        schema: &SchemaRef,
+        mut data: Vec<u8>,
+        limit: usize,
+        mut reserve: impl FnMut(usize, usize) -> Result<(), Refused>,
+    ) -> Result<Vec<RecordBatch>, Refused> {
+        if self.gzip {
+            // RFC 1952 ISIZE is the last member's size modulo 2^32. It
+            // can trim a growth, never authorize one. Keep decoding and
+            // checking the true length even after passing this hint.
+            let hint = data
+                .last_chunk::<4>()
+                .map(|size| u32::from_le_bytes(*size) as usize);
             let mut out = Vec::new();
-            MultiGzDecoder::new(data)
-                .take((limit as u64).saturating_add(1))
-                .read_to_end(&mut out)
-                .map_err(|e| bad(format!("gzip: {e}")))?;
-            if out.len() > limit {
-                return Err(too_large(limit));
+            let mut decoder = MultiGzDecoder::new(data.as_slice());
+            let mut chunk = [0; 32 << 10];
+            loop {
+                let n = decoder
+                    .read(&mut chunk)
+                    .map_err(|e| bad(format!("gzip: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                let needed = out.len().checked_add(n).ok_or_else(|| too_large(limit))?;
+                if needed > limit {
+                    return Err(too_large(limit));
+                }
+                if needed > out.capacity() {
+                    let ceiling = hint.filter(|&n| n >= needed).unwrap_or(limit).min(limit);
+                    let next = out.capacity().saturating_mul(2).clamp(needed, ceiling);
+                    reserve(next, data.capacity())?;
+                    out.reserve_exact(next - out.len());
+                }
+                out.extend_from_slice(&chunk[..n]);
             }
-            inflated = out;
-            inflated.as_slice()
-        } else {
-            data
-        };
-        match self.format {
-            Format::Ndjson => decode_ndjson(schema, data).map_err(bad),
-            Format::ArrowStream => ipc::decode_ipc_stream(data, limit),
+            data = out;
+            reserve(data.capacity(), 0)?;
         }
+        if self.format == Format::ArrowStream {
+            return ipc::decode(data, limit, reserve);
+        }
+        let mut memory = RecordBatchMemoryCounter::new();
+        let mut batches = vec![];
+        decode_ndjson(schema, &data, limit, |batch| {
+            memory.count_batch_with_array_overhead(&batch);
+            reserve(memory.memory_usage(), data.capacity())?;
+            batches.push(batch);
+            Ok(())
+        })?;
+        drop(data);
+        reserve(memory.memory_usage(), 0)?;
+        Ok(batches)
     }
 }
 
 /// Decodes newline-delimited JSON objects into batches of `schema`. A key that names no column
 /// is an error, and so is a value that does not fit its column's type. A column that an object
 /// leaves out is null.
-fn decode_ndjson(schema: &SchemaRef, data: &[u8]) -> Result<Vec<RecordBatch>, String> {
-    let invalid = |error: ArrowError| format!("JSON: {error}");
+fn decode_ndjson(
+    schema: &SchemaRef,
+    data: &[u8],
+    limit: usize,
+    mut retain: impl FnMut(RecordBatch) -> Result<(), Refused>,
+) -> Result<(), Refused> {
+    let invalid = |error: ArrowError| bad(format!("JSON: {error}"));
     // The Arrow JSON view decoder reserves one 16-byte view per byte of text.
     // Decode strings straight into the compact representation accepted by the
     // append, so a long message cannot inflate a pending batch by that factor.
@@ -339,12 +492,17 @@ fn decode_ndjson(schema: &SchemaRef, data: &[u8]) -> Result<Vec<RecordBatch>, St
         })
         .collect::<Vec<_>>();
     let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    // Arrow sizes its JSON tape by rows * flattened fields, even for "{}".
+    // Bound the work before the first accounting check. Keep full batches
+    // through 32 fields and target at most a quarter of the budget in i64s.
+    let fields = schema.flattened_fields().len().max(1);
+    let values = (JSON_BATCH_ROWS * 32).min(limit / (4 * size_of::<i64>()));
+    let rows = (values / fields).clamp(1, JSON_BATCH_ROWS);
     let mut decoder = ReaderBuilder::new(Arc::new(schema))
         .with_strict_mode(true)
-        .with_batch_size(JSON_BATCH_ROWS)
+        .with_batch_size(rows)
         .build_decoder()
         .map_err(invalid)?;
-    let mut batches = Vec::new();
     let mut rest = data;
     while !rest.is_empty() {
         let read = decoder.decode(rest).map_err(invalid)?;
@@ -353,15 +511,15 @@ fn decode_ndjson(schema: &SchemaRef, data: &[u8]) -> Result<Vec<RecordBatch>, St
             break;
         }
         match decoder.flush().map_err(invalid)? {
-            Some(batch) => batches.push(batch),
-            None if read == 0 => return Err("JSON: the decoder made no progress".to_string()),
+            Some(batch) => retain(batch)?,
+            None if read == 0 => return Err(bad("JSON: the decoder made no progress")),
             None => {}
         }
     }
     if let Some(batch) = decoder.flush().map_err(invalid)? {
-        batches.push(batch);
+        retain(batch)?;
     }
-    Ok(batches)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -426,6 +584,14 @@ mod tests {
         }
     }
 
+    fn decode_ipc_stream(data: &[u8], limit: usize) -> Result<Vec<RecordBatch>, Refused> {
+        Body {
+            format: Format::ArrowStream,
+            gzip: false,
+        }
+        .decode(&Arc::new(Schema::empty()), data, limit)
+    }
+
     #[test]
     fn an_arrow_body_must_be_one_complete_stream() {
         use datafusion::arrow::ipc::writer::StreamWriter;
@@ -433,10 +599,11 @@ mod tests {
         let mut writer = StreamWriter::try_new(&mut data, &Schema::empty()).unwrap();
         writer.finish().unwrap();
         drop(writer);
-        assert!(ipc::decode_ipc_stream(&data, usize::MAX).is_ok());
-        assert!(ipc::decode_ipc_stream(&data.repeat(2), usize::MAX).is_err());
+        assert!(decode_ipc_stream(&data, usize::MAX).is_ok());
+        assert!(decode_ipc_stream(&data[..data.len() - 8], usize::MAX).is_ok());
+        assert!(decode_ipc_stream(&data.repeat(2), usize::MAX).is_err());
         data.truncate(data.len() - 7);
-        assert!(ipc::decode_ipc_stream(&data, usize::MAX).is_err());
+        assert!(decode_ipc_stream(&data, usize::MAX).is_err());
     }
 
     fn ipc_stream(
@@ -537,13 +704,33 @@ mod tests {
         writer.write(&second).unwrap();
         let stream = writer.into_inner().unwrap();
         assert_eq!(
-            ipc::decode_ipc_stream(&stream, 32768).ok().unwrap(),
+            decode_ipc_stream(&stream, 32768).ok().unwrap(),
             [first, second]
         );
         assert!(matches!(
-            ipc::decode_ipc_stream(&stream, 16384),
+            decode_ipc_stream(&stream, 16384),
             Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
         ));
+    }
+
+    #[test]
+    fn wide_sparse_json_checks_memory_before_building_a_large_batch() {
+        let fields = (0..256)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int64, true))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(Schema::new(fields));
+        let limit = 2 << 20;
+        let mut rows = 0;
+        let result = decode_ndjson(&schema, &b"{}\n".repeat(JSON_BATCH_ROWS), limit, |batch| {
+            rows += batch.num_rows();
+            assert!(batch.get_array_memory_size() < limit);
+            Err(too_large(limit))
+        });
+        assert!(matches!(
+            result,
+            Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
+        ));
+        assert!(rows > 0 && rows < JSON_BATCH_ROWS);
     }
 
     #[test]
@@ -555,7 +742,13 @@ mod tests {
         )]));
         let line = format!("{{\"message\":\"{}\"}}\n", "x".repeat(1024));
         let data = line.repeat(256);
-        let batches = decode_ndjson(&schema, data.as_bytes()).unwrap();
+        let batches = Body {
+            format: Format::Ndjson,
+            gzip: false,
+        }
+        .decode(&schema, data.as_bytes(), usize::MAX)
+        .ok()
+        .unwrap();
         assert_eq!(batches[0].num_rows(), 256);
         assert!(batches[0].get_array_memory_size() < 2 * data.len());
     }
@@ -606,5 +799,70 @@ mod tests {
             gzip.decode(&schema, &members, 12),
             Err(Refused::Request(StatusCode::PAYLOAD_TOO_LARGE, _))
         ));
+    }
+
+    #[test]
+    fn gzip_can_share_the_budget_with_another_upload_past_a_growth_boundary() {
+        use std::io::Write;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let length = (1 << 20) + 1;
+        let mut text = br#"{"id":42}"#.to_vec();
+        text.resize(length, b' ');
+        let mut encoder = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        encoder.write_all(&text).unwrap();
+        let gzip = encoder.finish().unwrap();
+        let batches = Body {
+            format: Format::Ndjson,
+            gzip: true,
+        }
+        .decode_reserved(&schema, gzip, 3 << 20, |bytes, live| {
+            assert!(bytes.max(live) <= length);
+            Ok(())
+        })
+        .ok()
+        .unwrap();
+        assert_eq!(batches[0].num_rows(), 1);
+    }
+
+    #[test]
+    fn ipc_reuses_plain_input_and_releases_replaced_buffers() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::ipc::CompressionType;
+        use datafusion::arrow::ipc::writer::StreamWriter;
+        use lakeserve_ingest::FittedRows;
+
+        let ids = Arc::new(Int64Array::from(vec![42; 4096]));
+        let batch = RecordBatch::try_from_iter([("id", ids as _)]).unwrap();
+        let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+        for _ in 0..4 {
+            writer.write(&batch).unwrap();
+        }
+        let plain = writer.into_inner().unwrap();
+        for (compressed, bytes) in [
+            (false, plain),
+            (true, ipc_stream(&batch, 4, CompressionType::ZSTD)),
+            (true, ipc_stream(&batch, 4, CompressionType::LZ4_FRAME)),
+        ] {
+            for end in [bytes.len(), bytes.len() - 8] {
+                let mut peak = 0;
+                let mut held = 0;
+                let result = ipc::decode(bytes[..end].to_vec(), 1 << 20, |bytes, live| {
+                    held = bytes + live;
+                    peak = peak.max(held);
+                    Ok(())
+                })
+                .ok()
+                .unwrap();
+                assert_eq!(result, vec![batch.clone(); 4]);
+                assert_eq!(held, FittedRows::new(result).bytes());
+                if compressed {
+                    assert!(peak >= end + 4 * 4096 * size_of::<i64>());
+                } else {
+                    // One allocation across the four messages, plus array headers.
+                    assert!((end..end + 1024).contains(&peak), "{peak} vs {end}");
+                }
+            }
+        }
     }
 }
