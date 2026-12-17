@@ -2,7 +2,9 @@ use lakeserve_execution::options::DistributedOptions;
 use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::WorkerRouting;
 
-use super::{Assignment, PlacedBytes, Placement, Unit, ranked_workers, sort_units};
+use super::{
+    Assignment, PlacedBytes, Placement, Unit, by_share, load_caps, ranked_workers, sort_units,
+};
 use crate::locality::{ReadLocality, worker_bit};
 use crate::planner::split::{owner_of, previous_holder};
 use crate::steer::model::{Access, Priors, move_gain, serving_seconds};
@@ -10,7 +12,7 @@ use crate::steer::model::{Access, Priors, move_gain, serving_seconds};
 pub(super) struct Schedule<'a> {
     locality: &'a ReadLocality,
     queues: Vec<Queue>,
-    shared_cold: bool,
+    uniform: bool,
 }
 
 struct Queue {
@@ -121,8 +123,57 @@ impl<'a> Schedule<'a> {
         Self {
             locality: cluster.locality(),
             queues,
-            shared_cold: shares.is_none() && work.is_none(),
+            uniform: shares.is_none() && work.is_none(),
         }
+    }
+
+    /// Keep the same split by cores when work per byte is uniform and
+    /// each known column can be read locally there. An extra reader
+    /// does not make a range cheaper to read elsewhere. Unknown columns
+    /// share a store, so differences in recent first bytes on unrelated
+    /// requests should not break these ties.
+    fn proportional(
+        &self,
+        workers: &[WorkerInfo],
+        units: &[Unit],
+        readers: &[Vec<u64>],
+    ) -> Option<Vec<(usize, usize)>> {
+        if !self.uniform
+            || self
+                .queues
+                .windows(2)
+                .any(|pair| pair[0].priors.rate != pair[1].priors.rate)
+        {
+            return None;
+        }
+        let total = units.iter().map(Unit::bytes).sum();
+        let caps = load_caps(
+            workers,
+            None,
+            1.0,
+            total,
+            units.first().map_or(0, Unit::bytes),
+        );
+        let mut load = vec![0; workers.len()];
+        let mut stable = Vec::with_capacity(units.len());
+        for (unit, columns) in units.iter().zip(readers) {
+            let split = &unit.splits[0].1;
+            let rank = ranked_workers(
+                workers,
+                split.file.object_meta.location.as_ref(),
+                split.range,
+            );
+            let worker = by_share(&rank, &load, &caps, split.bytes);
+            if columns
+                .iter()
+                .any(|&held| held != 0 && held & self.queues[worker].worker == 0)
+            {
+                return None;
+            }
+            load[worker] += split.bytes;
+            stable.push((worker, rank[0]));
+        }
+        Some(stable)
     }
 
     pub(super) fn assign(
@@ -140,13 +191,18 @@ impl<'a> Schedule<'a> {
                 split.columns.as_ref(),
             )
         }));
-        // An unobserved scan with no readers, no CPU price and no sustained
-        // queue difference draws from one shared store. Its estimated work
-        // per byte is the same everywhere. Split that work in proportion to
-        // cores, keeping the same ranges across requests. A single worker's
-        // most recent first byte would break these ties at random.
-        if self.shared_cold && readers.iter().flatten().all(|&held| held == 0) {
-            return super::assign(workers, units, None, None, 1.0);
+        if let Some(stable) = self.proportional(workers, &units, &readers) {
+            for (unit, (worker, owner)) in units.into_iter().zip(stable) {
+                placement.push(unit, worker, owner, |unit| {
+                    let split = &unit.splits[0].1;
+                    ranked_workers(
+                        workers,
+                        split.file.object_meta.location.as_ref(),
+                        split.range,
+                    )
+                });
+            }
+            return placement.finish();
         }
         let mut reservations = Vec::with_capacity(units.len());
         for (unit, columns) in units.into_iter().zip(readers) {
@@ -287,7 +343,7 @@ mod tests {
         let schedule = Schedule {
             locality: &locality,
             queues,
-            shared_cold: false,
+            uniform: false,
         };
         let (assignments, placed) = schedule.assign(&workers, units);
         let mut result = [0; 2];
@@ -332,7 +388,7 @@ mod tests {
         let schedule = Schedule {
             locality: &locality,
             queues,
-            shared_cold: true,
+            uniform: true,
         };
         let (assignments, _) = schedule.assign(&workers, ranges(40, RANGE_BYTES));
         let mut counts = [0; 2];
@@ -340,6 +396,31 @@ mod tests {
             counts[task.worker] = task.splits[&0].len();
         }
         assert_eq!(counts, [10, 30]);
+    }
+
+    #[test]
+    fn keep_a_warm_split_only_while_its_local_costs_tie() {
+        let workers = [worker("a", 1), worker("b", 1)];
+        let locality = ReadLocality::default();
+        let mut schedule = Schedule {
+            locality: &locality,
+            queues: vec![idle_queue("a"), idle_queue("b")],
+            uniform: true,
+        };
+        let mut units = ranges(20, RANGE_BYTES);
+        sort_units(&mut units);
+        let cold = vec![vec![0]; units.len()];
+        let split = schedule.proportional(&workers, &units, &cold).unwrap();
+        let mut warm = vec![vec![worker_bit("a") | worker_bit("b")]; units.len()];
+        assert_eq!(
+            schedule.proportional(&workers, &units, &warm),
+            Some(split.clone())
+        );
+        warm[0].push(schedule.queues[1 - split[0].0].worker);
+        assert_eq!(schedule.proportional(&workers, &units, &warm), None);
+        warm[0].pop();
+        schedule.queues[1].priors.rate /= 2.0;
+        assert_eq!(schedule.proportional(&workers, &units, &warm), None);
     }
 
     #[test]

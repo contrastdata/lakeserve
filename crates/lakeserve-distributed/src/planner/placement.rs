@@ -500,11 +500,7 @@ fn assign(
             for unit in units {
                 let (unweighted, _) = rank(&unit);
                 let bytes = unit.bytes();
-                let owner = unweighted
-                    .iter()
-                    .copied()
-                    .find(|&w| load[w] + bytes / 2 <= caps[w])
-                    .unwrap_or_else(|| least_over(&unweighted, &load, &caps, bytes));
+                let owner = by_share(&unweighted, &load, &caps, bytes);
                 place(unit, owner, unweighted, &mut load);
             }
         }
@@ -535,8 +531,14 @@ fn assign(
     placement.finish()
 }
 
-/// The worker that each of `splits` goes to when a stage spreads them, each a unit of its own, as
-/// [`assign`] places them within `bound`.
+fn by_share(ranking: &[usize], load: &[u64], caps: &[u64], bytes: u64) -> usize {
+    ranking
+        .iter()
+        .copied()
+        .find(|&w| load[w] + bytes / 2 <= caps[w])
+        .unwrap_or_else(|| least_over(ranking, load, caps, bytes))
+}
+
 /// The worker of `ranking` that a unit of `bytes`, which none has room for, takes least far over
 /// its cap, as a share of the cap: what each worker runs ends the stage in proportion to it. The
 /// first of the ranking among equals, which caches the unit.

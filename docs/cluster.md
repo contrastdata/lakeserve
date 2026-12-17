@@ -27,9 +27,10 @@ For a split stage, rendezvous hashing gives each 64 MiB file range a preferred w
 owner. For unbucketed S3 scans with peer reads, the coordinator estimates when each
 worker will finish. It uses this placement for large scans with at least four ranges
 per worker and for small scans spread using [measured CPU costs](performance-tuning.md).
-When no worker has read the requested columns and there is no CPU estimate or
-sustained load difference, each byte has the same estimated cost. The coordinator
-divides the work in proportion to cores and keeps the assignment stable.
+When workers have equal rates, no measured CPU price and no sustained load
+difference, the coordinator checks a stable split in proportion to cores. It uses
+that split if each worker can read every previously read column locally. Columns
+that nobody has read share the same object store.
 
 Otherwise it first reserves each range on its owner, or on a previous reader that
 holds all requested columns if the owner does not. It then considers the largest ranges

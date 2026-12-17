@@ -969,12 +969,6 @@ fn whole_or_spread<'a>(
     }
     let splits: Vec<_> = splits.collect();
     let mut recent = cluster.recent(workers);
-    if crate::steer::model::Priors::new(options, peer_reads).measure {
-        let reports = cluster.routing();
-        for (info, load) in workers.iter().zip(&mut recent) {
-            load.timings = reports.get(&info.id).and_then(|r| r.routing.scan_timings);
-        }
-    }
     let ranges = work_key(&splits);
     // A long scan can use the idle workers to finish sooner. Once queries
     // overlap, splitting it can leave a later short query no worker of
@@ -987,6 +981,16 @@ fn whole_or_spread<'a>(
         })
         .and_then(|(plan, scans)| execution_key(plan, scans, ranges, decoded));
     let (previous, history) = cluster.previous_choice(ranges, work);
+    // During overlapping queries a request's latency includes the wait
+    // already represented by the task histories. Keep the shared rates
+    // for that aggregate estimate. Individual ranges still use each
+    // worker's observed prices in placement and steering.
+    if history.is_some() && crate::steer::model::Priors::new(options, peer_reads).measure {
+        let reports = cluster.routing();
+        for (info, load) in workers.iter().zip(&mut recent) {
+            load.timings = reports.get(&info.id).and_then(|r| r.routing.scan_timings);
+        }
+    }
     let measured =
         history.and_then(|history| history.price(&recent, decoded, workers, options, peer_reads));
     // Locality is common to all users of these ranges. Savings predicted
