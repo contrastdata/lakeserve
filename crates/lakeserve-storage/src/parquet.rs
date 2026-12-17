@@ -705,8 +705,13 @@ mod tests {
             Arc::new(CountingObjectStore::new(objects, Arc::clone(&counters))),
             &url,
         );
-        // Learn the version as a footer read would.
-        store.get_range(&path, 131_064..131_072).await.unwrap();
+        // A metadata hint larger than a tiny page goes straight to the
+        // store through get_ranges. The first selected batch is still cold.
+        let footer = 122_880..131_072;
+        store
+            .get_ranges(&path, std::slice::from_ref(&footer))
+            .await
+            .unwrap();
         let metadata = SessionContext::new()
             .runtime_env()
             .cache_manager
@@ -743,6 +748,7 @@ mod tests {
             }
             let end = counters.snapshot();
             assert_eq!(end.get_requests - start.get_requests, gets);
+            assert_eq!(end.head_requests, start.head_requests);
             assert_eq!(end.get_bytes - start.get_bytes, sent);
         }
         let mut reader = factory.create_reader(0, file, None, &metrics).unwrap();

@@ -3483,6 +3483,60 @@ fn memory_only_reads_join_adjacent_pages_without_reading_across_gaps_or_hits() {
 }
 
 #[test]
+fn cold_selected_pages_learn_the_object_without_a_head() {
+    run(async {
+        let (mut store, data) = store_with(2 << 20, &BlockCacheConfig::default(), None).await;
+        store.cached = store.for_selected_rows();
+        let path = Path::from("f");
+        // No footer read on this worker. Ask for a run split by the GET
+        // limit, then another column with a gap. Preserve input order.
+        let ranges = (0_u64..513)
+            .map(|i| 8192 + i * 1024..8192 + (i + 1) * 1024)
+            .chain([0..64, 128..192, 150..160, 160..160])
+            .collect::<Vec<_>>();
+        assert!(store.cache.known(&store.location_key(&path)).is_none());
+        let parts = store.get_ranges(&path, &ranges).await.unwrap();
+        assert_eq!(parts.len(), ranges.len());
+        for (range, bytes) in ranges.iter().zip(&parts) {
+            assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+        }
+        let first = store.counters.snapshot();
+        assert_eq!(first.head_requests, 0);
+        assert_eq!(first.get_requests, 4);
+        assert_eq!(first.get_bytes, 513 * 1024 + 192 + 10);
+        assert_eq!(store.get_ranges(&path, &ranges).await.unwrap(), parts);
+        assert_eq!(store.requests(), 4);
+
+        // Two new misses must use the learned version.
+        store
+            .objects
+            .put(&path, other_bytes(data.len()).into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.get_ranges(&path, &[256..288, 320..352]).await,
+            Err(object_store::Error::Precondition { .. })
+        ));
+    })
+}
+
+#[test]
+fn a_short_first_selected_run_caches_no_pages() {
+    run(async {
+        let (mut store, data) = store_with(128, &BlockCacheConfig::default(), None).await;
+        store.cached = store.for_selected_rows();
+        let path = Path::from("f");
+        // A bounded GET may be truncated at EOF. Do not return or retain
+        // even the first page until the entire span has arrived.
+        assert!(store.get_ranges(&path, &[0..64, 96..160]).await.is_err());
+        assert_eq!(store.requests(), 1);
+        let got = store.get_range(&path, 0..64).await.unwrap();
+        assert_eq!(&got[..], &data[..64]);
+        assert_eq!(store.requests(), 2);
+    })
+}
+
+#[test]
 fn warm_pages_are_charged_as_gaps_and_never_extend_the_ends_of_a_fetch() {
     run(async {
         let (mut store, data) = store_with(64 << 10, &BlockCacheConfig::default(), None).await;
