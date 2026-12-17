@@ -156,10 +156,11 @@ With `insert.adaptive = true`, each table without explicit flush triggers has it
 
 When a staged writer finishes, the coordinator compares its mean data file size
 with the writer's Iceberg target (`write.target-file-size-bytes`, normally 512 MiB).
-If the mean is below 75% of the target and no file reached the target, it
-estimates the fitted input needed to fill files at the observed encoding ratio
-and file count. This avoids treating a short final file after a full one as a
-reason to wait. For example, if 32 MiB of input produced two 10 MiB files,
+If every file is below the writer's 75% close threshold and each partition
+produced just one file, it estimates the fitted input needed to fill files at
+the observed encoding ratio and file count. This avoids treating a short tail
+after file rolling or parallel writing as a reason to wait. For example, if
+32 MiB of input produced two 10 MiB files in separate partitions,
 the estimate for a 16 MiB target is about 51 MiB of input.
 The coordinator can aim for up to twice `insert.commit_size`, subject to the
 half-buffer checks. Partition skew, changes in compression and file rolling can

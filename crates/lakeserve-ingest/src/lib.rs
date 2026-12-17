@@ -66,7 +66,7 @@ pub struct Staged<T> {
     pub bytes: usize,
     /// Encoded data file bytes in the snapshot, including Parquet footers.
     pub data_bytes: u64,
-    /// The latest job's file size target, if none of its files reached it.
+    /// The latest job's file size target, if its layout allows growth.
     pub unfilled_file_target: Option<u64>,
 }
 
