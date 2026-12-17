@@ -49,10 +49,6 @@ pub(crate) struct Attachment {
 }
 
 impl TextIndex {
-    pub(crate) fn needs_attachment(&self) -> bool {
-        self.generation.is_some() || self.bytes == 0 || self.fields.len() > 1
-    }
-
     pub(crate) fn attach(self, store: &StoreContext) -> Attachment {
         let path = self
             .generation
@@ -111,6 +107,18 @@ impl TextIndex {
 }
 
 impl DataFile {
+    /// A single-field sibling is discoverable by name. Keep its receipt
+    /// when the exact directory size saves a second range request at open.
+    pub(crate) fn index_for_scan(&self) -> Option<&TextIndex> {
+        self.text_index.as_deref().filter(|index| {
+            index.generation.is_some()
+                || index.bytes == 0
+                || index.fields.len() > 1
+                || index.directory_bytes as usize
+                    > super::inverted::initial_read(index.marker(), self.file_size_in_bytes)
+        })
+    }
+
     pub(crate) fn index_location(&self) -> Option<String> {
         match self.text_index.as_deref().and_then(|r| r.generation) {
             Some(id) => Some(TextIndex::location(id)),

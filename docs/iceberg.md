@@ -555,7 +555,10 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
 - Each lookup still checks files left after normal Iceberg pruning.
   Partition filters and compaction matter. The reader starts with a
   32 KiB suffix, reduced to 16 KiB for a single indexed column when the
-  Parquet file is at most 32 KiB. It fetches checksummed directory,
+  Parquet file is at most 32 KiB. When a manifest records a larger
+  directory, the first request includes it in full. Without that hint,
+  the reader can fetch the remaining bytes in a second request.
+  It fetches checksummed directory,
   dictionary and posting ranges as needed. Only multi-word phrase
   probes request position lists. A bounded cache shares readers and
   compressed ranges before applying deletes. Sparse positions use runs

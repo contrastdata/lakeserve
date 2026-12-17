@@ -50,6 +50,37 @@ fn traces() -> Result<IcebergScan> {
     Ok(scan)
 }
 
+#[test]
+fn planned_and_streamed_scans_keep_large_sibling_directory_sizes() -> Result<()> {
+    use super::super::list_files::ListFiles;
+    use crate::equality_index::TextIndex;
+    use crate::equality_index::receipt::Attachment;
+
+    let scan = traces()?;
+    let url = Url::parse(scan.table_uri()).map_err(crate::utils::external_error)?;
+    let store = StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url)?;
+    let fields = IndexConfig::single(2, Analyzer::Text).fields;
+    let (mut file, _) = trace_file(&scan, &name(1), &[Some(TRACE)], 0)?;
+    // At the exact suffix boundary the filename is sufficient. A directory
+    // one byte larger would need two GETs without its manifest hint.
+    for (size, initial) in [(32 << 10, 16 << 10), (128 << 20, 32 << 10)] {
+        file.file_size_in_bytes = size;
+        for directory in [initial, initial + 1] {
+            file.text_index = Some(Box::new(TextIndex::new(&fields, 1 << 20, directory, None)));
+            let stats = Statistics::new_unknown(&scan.schema());
+            let planned = scan.partitioned_files(&store, [(&file, stats)])?;
+            let attached = planned[0].extensions.get::<Attachment>();
+            assert_eq!(
+                attached.map(|a| a.receipt.directory_bytes as usize),
+                (directory > initial).then_some(directory)
+            );
+            let streamed = ListFiles::index_column(std::iter::once(&file))?;
+            assert_eq!(streamed.is_valid(0), directory > initial);
+        }
+    }
+    Ok(())
+}
+
 fn parquet(path: &str, batch: RecordBatch) -> Result<(DataFile, Vec<u8>)> {
     let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None)?;
     let midpoint = batch.num_rows() / 2;

@@ -210,11 +210,7 @@ impl ListFiles {
     pub(super) fn index_column<'a>(files: impl Iterator<Item = &'a DataFile>) -> Result<ArrayRef> {
         let mut builder = datafusion::arrow::array::BinaryBuilder::new();
         for file in files {
-            match file
-                .text_index
-                .as_deref()
-                .filter(|index| index.needs_attachment())
-            {
+            match file.index_for_scan() {
                 Some(index) => builder
                     .append_value(serde_json::to_vec(index).map_err(crate::utils::external_error)?),
                 None => builder.append_null(),

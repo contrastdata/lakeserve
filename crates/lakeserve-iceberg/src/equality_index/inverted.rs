@@ -75,10 +75,10 @@ fn cache_postings(term: &TermInfo, rows: usize) -> bool {
         && rows.div_ceil(8) <= PAGE.max(term.postings_range.len().saturating_mul(2))
 }
 
-fn initial_read(layout: Layout) -> usize {
+pub(super) fn initial_read(field: i32, data_size: u64) -> usize {
     // Keep the first request smaller than a typical tiny Parquet
     // object. Multiple fields can have many more opening ranges.
-    if layout.field > 0 && layout.data_size <= TAIL as u64 {
+    if field > 0 && data_size <= TAIL as u64 {
         PAGE
     } else {
         TAIL
@@ -579,15 +579,16 @@ impl<'a> Reader<'a> {
         };
         let key = Key::new(store, url, &path, layout.identity, Block::Directory);
         // A library decoder must never turn optional acceleration into a failed SQL query.
+        let default = initial_read(layout.field, layout.data_size);
         let initial = match attachment.map(|a| a.receipt.directory_bytes as usize) {
             Some(len) if (1..=MAX_DIRECTORY + 1032).contains(&len) => {
                 if directory_only {
                     len
                 } else {
-                    len.max(initial_read(layout))
+                    len.max(default)
                 }
             }
-            _ => initial_read(layout),
+            _ => default,
         };
         let materialized = attachment.is_some_and(|a| a.path.is_some());
         let open = cache.try_get_with_by_ref(

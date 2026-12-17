@@ -843,8 +843,7 @@ impl IcebergScan {
             // inexact: a join's keys may rule the file out by them.
             partitioned_file.extensions.insert(FileBounds(statistics));
             if self.index_config.is_some()
-                && let Some(index) = data_file.text_index.as_deref()
-                && index.needs_attachment()
+                && let Some(index) = data_file.index_for_scan()
             {
                 partitioned_file
                     .extensions
