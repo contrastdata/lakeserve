@@ -42,10 +42,11 @@ wait for a planning slot.
    validates its target and publishes through the normal Iceberg writer.
 2. The statement gives back its place among the [admitted requests](capacity.md) and its rows wait
    in the server's memory.
-3. By default the first rows into a table commit at once. After that the server starts the next
-   group after `insert.interval_ms` (500 ms), or sooner once `insert.commit_size` (64 MiB)
-   of fitted rows wait. Each group writes and publishes in one job unless the
-   [server or table opts into early writing](#writing-files-before-publishing).
+3. By default the first rows into an idle table commit at once. Subsequent small
+   groups usually start `insert.interval_ms` (500 ms) after the previous commit.
+   A writer can start sooner once `insert.commit_size` (64 MiB) of fitted rows wait.
+   [Adaptive batching](#writing-files-before-publishing) can shorten the interval
+   for repeated bursts and let two full writer jobs share a snapshot.
    The ordinary spacing applies to a single client sending small inserts as soon as
    the last one is acknowledged.
    Set `lakeserve.async_insert = false` for a client that wants to commit each
@@ -108,11 +109,12 @@ the sizes and number of Parquet files.
 
 ### Writing files before publishing
 
-**Early writing is off by default.** To let busy tables combine two full writer jobs
-automatically, set `insert.adaptive = true` in the server configuration or
-`LAKESERVE_INSERT__ADAPTIVE=true` in its environment. To choose a fixed cadence for
-one table, set a positive `lakeserve.ingest.write-bytes` on that table. Either option
-can reduce snapshot count at the cost of longer acknowledgement times.
+**Adaptive batching is on by default.** Set `insert.adaptive = false` in the
+server configuration or `LAKESERVE_INSERT__ADAPTIVE=false` in its environment
+to restore the ordinary interval and one job per snapshot. Explicit table
+triggers take precedence. To choose a fixed cadence for one table, set a positive
+`lakeserve.ingest.write-bytes`. Combining jobs can reduce snapshot count and
+delay the first group's reply.
 
 Each coordinator collects compatible inserts for a table in order. With early writing,
 the server can prepare several groups of Parquet files for one snapshot.
@@ -134,47 +136,48 @@ metadata version it uses to commit. Iceberg REST has no atomic requirement on
 arbitrary table properties. When enabling write-audit-publish, drain writers
 first to avoid racing a submission already in progress.
 
-With `insert.adaptive = true`, each table without explicit flush triggers has its own clock.
+Each table without explicit flush triggers has its own clock. Adaptive batching
+keeps the first commit after idle immediate. With an interval over 100 ms, two
+patterns can shorten the wait for a partial group.
 
-- The first group after idle and full inserts from a single client waiting for each
-  reply keep the single-job path. When several clients send their next requests
-  together, a full group can collect the rest of the burst until a 2 ms quiet gap.
-  That extra wait ends within 20 ms of the previous commit, sooner if that commit
-  took less time. At each scheduling decision the server skips this wait if the
-  group fills half the table buffer or all tables together use half the server buffer.
-- If rows arrived during the previous commit and another full job could fit in the
-  remaining time at that rate, the server can publish two writer jobs together.
-  It publishes immediately if the queue is empty after the first writer. It stops
-  waiting for a partially filled second job after three average arrival gaps, at
-  most 50 ms of silence. A single pending request gets no extra wait. Partial rows
-  stay in the queue for the next snapshot, with the usual time and size triggers.
-- The oldest waiting insert starts the publication clock. The window starts at half
-  the server interval. Frequent arrivals grow the next window by half. Long gaps
-  between both arrivals and commits halve it. It stays between 50 ms and the
-  server interval, or at the interval if shorter. A backlog that has already
-  reached twice the writer threshold uses a single job.
+- Several clients can be waiting for replies before sending their next rows.
+  If a successful partial group had multiple statements arriving within 50 ms
+  after the preceding commit, the server looks for a repeat. A matching group
+  arriving within the same window can commit after 50 ms of silence once it
+  reaches the earlier statement count and fitted byte count.
+- A partial group already queued behind a successful staged publication can
+  finish after three quarters of an interval of silence, measured from the
+  later of that commit and the latest arrival. It must reach at least half
+  the writer threshold. Its original deadline still applies.
 
-When a staged writer finishes, the coordinator compares its mean data file size
-with the writer's Iceberg target (`write.target-file-size-bytes`, normally 512 MiB).
-If every file is below the writer's 75% close threshold and each partition
-produced just one file, it estimates the fitted input needed to fill files at
-the observed encoding ratio and file count. This avoids treating a short tail
-after file rolling or parallel writing as a reason to wait. For example, if
-32 MiB of input produced two 10 MiB files in separate partitions,
-the estimate for a 16 MiB target is about 51 MiB of input.
-The coordinator can aim for up to twice `insert.commit_size`, subject to the
-half-buffer checks. Partition skew, changes in compression and file rolling can
-all change the result.
+Both shortcuts require no other outstanding input for this table, less than
+half of both buffer budgets in use and no maintenance delay. A later arrival
+can fall into the next snapshot. Check file counts as well as latency.
 
-- A second full job can collect more rows if recent arrivals could reach that
-  size in time. Extra collection ends at the first quiet gap and uses at most
-  20 ms or the time the first writer took, whichever is shorter. It leaves
-  room for another write of that duration within the original window.
-- After successful publication, only a compatible group already queued behind
-  it can use the last writer's estimate. If three average arrival gaps fit in
-  the burst limit, the group can wait that long instead of the usual 2 ms of
-  silence. The same burst limit still applies. The estimate expires with the
-  group. No history is read from the catalog.
+**Full writers never wait for more input in automatic mode.** If rows arrived
+during the previous commit and less than half the publication window has
+elapsed, the coordinator can write files separately. A backlog already at
+twice the trigger uses one job. The window starts at half the server interval.
+Frequent arrivals increase it by half. Long gaps between both arrivals and
+commits halve it. It stays between 50 ms and the server interval, or at the
+interval if shorter.
+
+After writing, the coordinator can include one more compatible job already
+in the queue. It estimates the input needed to reach the Iceberg target
+(`write.target-file-size-bytes`, normally 512 MiB) from the fitted bytes and
+the encoded bytes per file. For example, 32 MiB of input producing two 10 MiB
+files in separate partitions suggests about 51 MiB of input for a 16 MiB
+target. The writer threshold is the floor. Growth stops at twice that threshold
+or half the table budget. If any partition already spans files or a file
+reached the writer's 75% close threshold, the ordinary threshold applies.
+
+The queued job must reach this size and leave room for another writer in both
+buffers. Its estimated write time must fit both the remaining window and the
+preceding staged publication time. Only a successful publication passes its
+timing to a compatible group already waiting behind it. Otherwise the coordinator
+publishes immediately and leaves queued rows together for the next snapshot.
+The estimate excludes admission and can be wrong when the input or load changes.
+No catalog history is read.
 
 Table settings take precedence even when `insert.adaptive = false`.
 To choose a cadence for a continuous feed, set a positive `write-bytes` and a wait.
@@ -319,7 +322,7 @@ and `accepted_bytes` covers successful ones. Row rates and insert latency count
 successes only. `refusal_latency` measures refused requests separately. Send lag
 and peak concurrency include all requests.
 
-To compare adaptive batching with the default, run the paced example twice,
+To measure the effect of adaptive batching, run the paced example twice,
 replacing both `--write-bytes 67108864` and `--wait-ms 2000` with `--adaptive` on
 one run and `--no-adaptive` on the other. Omit table triggers in both runs so that
 the server policy applies. Include sparse traffic and full batches. Use
@@ -495,7 +498,7 @@ A transport error alone still leaves the [outcome uncertain](#failures-and-resta
 
 | Key | Default | Meaning |
 |---|---|---|
-| `insert.adaptive` | `false` | Adapt to bursts and observed file sizes on busy tables without explicit flush triggers. |
+| `insert.adaptive` | `true` | Adapt to bursts and observed file sizes on busy tables without explicit flush triggers. |
 | `insert.interval_ms` | `500` | Spacing for small groups and maximum automatic collection window. |
 | `insert.commit_size` | `64 MiB` | Input bytes that start a writer before the interval ends. |
 | `insert.buffer_size` | `256 MiB` | Upper bound for [insert reservations](#upload-memory) across all tables, including HTTP uploads and prepared files. |
