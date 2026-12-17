@@ -2,6 +2,7 @@
 // specifically the `TableProvider::scan_with_args` trait method.
 // [CREDIT]: https://github.com/apache/datafusion/blob/53.1.0/datafusion/catalog-listing/src/table.rs
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,7 +10,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::helpers::pruned_partition_list;
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
-use datafusion::execution::cache::cache_manager::CachedFileMetadata;
+use datafusion::execution::cache::cache_manager::{CachedFileMetadata, FileStatisticsCache};
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
@@ -21,7 +22,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
-use datafusion_common::{SplitPoint, Statistics, internal_err, project_schema};
+use datafusion_common::{SplitPoint, Statistics, TableReference, internal_err, project_schema};
 use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
@@ -393,6 +394,14 @@ async fn list_files_for_scan<'a>(
         ctx.config_options().execution.meta_fetch_concurrency.into();
     let file_list = stream::iter(file_list).flatten_unordered(meta_fetch_concurrency);
 
+    let statistics_cache = if source.config().collect_stat {
+        ctx.runtime_env()
+            .cache_manager
+            .get_file_statistic_cache()
+            .map(|cache| ScanStatisticsCache::new(cache, source.config().schema.file_schema()))
+    } else {
+        None
+    };
     let files = file_list
         .map(|part_file| async {
             let part_file = part_file?;
@@ -403,6 +412,7 @@ async fn list_files_for_scan<'a>(
                     &object_store_url,
                     &store,
                     &part_file,
+                    statistics_cache.as_ref(),
                 )
                 .await?
             } else {
@@ -468,29 +478,17 @@ async fn do_collect_statistics_and_ordering(
     url: &datafusion::execution::object_store::ObjectStoreUrl,
     store: &Arc<dyn ObjectStore>,
     part_file: &datafusion_datasource::PartitionedFile,
+    cache: Option<&ScanStatisticsCache>,
 ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
     let meta = &part_file.object_meta;
     let file_schema = source.config().schema.file_schema();
-    let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(file_schema.as_ref()));
-    let file_statistic_cache = ctx.runtime_env().cache_manager.get_file_statistic_cache();
-    let cache_key = TableScopedPath {
-        table: Some(statistics_cache_table_ref(
-            part_file.table_reference.as_ref(),
-            file_schema.as_ref(),
-        )),
-        path: meta.location.clone(),
-    };
-
-    if let Some(cached) = file_statistic_cache
-        .as_ref()
-        .and_then(|x| x.get(&cache_key))
+    let entry = cache.map(|cache| (cache, cache.key(part_file)));
+    if let Some((cache, key)) = &entry
+        && let Some(cached) = cache.files.get(key)
+        && cached.is_valid_for(meta, &cache.fingerprint)
+        && cached.statistics.column_statistics.len() == file_schema.fields().len()
     {
-        // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-        if cached.is_valid_for(meta, &schema_fingerprint)
-            && cached.statistics.column_statistics.len() == file_schema.fields().len()
-        {
-            return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
-        }
+        return Ok((cached.statistics, cached.ordering));
     }
 
     let file_meta = source
@@ -507,41 +505,58 @@ async fn do_collect_statistics_and_ordering(
         .await?;
     let statistics = Arc::new(file_meta.statistics);
 
-    file_statistic_cache.as_ref().map(|x| {
-        x.put(
-            &cache_key,
+    if let Some((cache, key)) = entry {
+        cache.files.put(
+            &key,
             CachedFileMetadata::new(
                 meta.clone(),
-                schema_fingerprint,
+                Arc::clone(&cache.fingerprint),
                 Arc::clone(&statistics),
                 file_meta.ordering.clone(),
             ),
-        )
-    });
+        );
+    }
 
     Ok((statistics, file_meta.ordering))
 }
 
-fn statistics_cache_table_ref(
-    table: Option<&datafusion_common::TableReference>,
-    schema: &arrow::datatypes::Schema,
-) -> datafusion_common::TableReference {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+/// All paths in a listing scan use the same file schema. Derive its cache namespace
+/// and exact validation fingerprint once, even when many files are planned concurrently.
+struct ScanStatisticsCache {
+    files: Arc<FileStatisticsCache>,
+    fingerprint: Arc<SchemaFingerprint>,
+    schema_hash: u64,
+}
 
-    for field in schema.fields() {
-        std::hash::Hash::hash(field.name(), &mut hasher);
-        std::hash::Hash::hash(&field.data_type().to_string(), &mut hasher);
-        std::hash::Hash::hash(&field.is_nullable(), &mut hasher);
+impl ScanStatisticsCache {
+    fn new(files: Arc<FileStatisticsCache>, schema: &arrow::datatypes::Schema) -> Self {
+        let mut hasher = DefaultHasher::new();
+        for field in schema.fields() {
+            field.name().hash(&mut hasher);
+            field.data_type().to_string().hash(&mut hasher);
+            field.is_nullable().hash(&mut hasher);
+        }
+        Self {
+            files,
+            fingerprint: Arc::new(SchemaFingerprint::from_schema(schema)),
+            schema_hash: hasher.finish(),
+        }
     }
 
-    let table = table
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "listing".to_string());
-
-    datafusion_common::TableReference::bare(format!(
-        "{table}_{:016x}",
-        std::hash::Hasher::finish(&hasher)
-    ))
+    fn key(&self, file: &datafusion_datasource::PartitionedFile) -> TableScopedPath {
+        let table = file
+            .table_reference
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "listing".to_string());
+        TableScopedPath {
+            table: Some(TableReference::bare(format!(
+                "{table}_{:016x}",
+                self.schema_hash
+            ))),
+            path: file.object_meta.location.clone(),
+        }
+    }
 }
 
 async fn get_files_with_limit(
