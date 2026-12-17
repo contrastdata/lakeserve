@@ -110,6 +110,6 @@ pub async fn check_refresh(
             )
             .await
             .unwrap()
-            .expect("Iceberg scan");
+            .unwrap();
     }
 }

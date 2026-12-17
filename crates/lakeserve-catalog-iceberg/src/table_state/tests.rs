@@ -213,7 +213,7 @@ async fn refresh_uses_the_current_schema_for_the_next_scan() {
             cache,
         };
         let mut next = result(1, "metadata");
-        next.metadata = Box::new(serde_json::from_value(metadata).unwrap());
+        *next.metadata = serde_json::from_value(metadata).unwrap();
         let mut previous = next.metadata.clone();
         previous.current_snapshot_id = None;
         previous.snapshots = None;
