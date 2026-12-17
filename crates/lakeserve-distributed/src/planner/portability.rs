@@ -410,9 +410,9 @@ pub(crate) static OPERATORS: &[Entry] = &[
     Entry::new(&["TracingExec"]),
 ];
 
-/// An operator no entry names: one that only a test builds. It is placed by its requirements,
-/// and is not run whole by several workers, since nothing says it would return the same rows.
-static UNKNOWN: Entry = Entry::new(&[]).not_repeatable();
+/// An operator supplied by an extension has no worker codec or placement contract.
+/// Keep it in this process even when its input distribution would permit a split.
+static UNKNOWN: Entry = Entry::new(&[]).split(Split::InProcess).not_repeatable();
 
 static BY_NAME: LazyLock<HashMap<&'static str, &'static Entry>> = LazyLock::new(|| {
     OPERATORS

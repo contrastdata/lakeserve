@@ -135,6 +135,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A statement reading a table and a related table such as `events.files` now uses the
+  same catalog entry for both, even if a commit lands while the statement is planned.
+  Explicit time travel still selects its own version.
 - On a cluster, a task whose start message exceeded the mesh's 64 MiB frame limit, as one carrying
   shared join builds of more than 64 MiB does, closed the connection to its worker without an error,
   interrupting every query using that connection; its retry on another worker failed the same way.

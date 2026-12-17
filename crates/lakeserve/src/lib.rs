@@ -1,4 +1,4 @@
-//! The Lakeserve server process. One binary runs every role.
+//! Build a Lakeserve binary with additional sources, catalogs, planning rules and endpoints.
 //!
 //! `Server::new().run()` runs the stock CLI. The server owns the process's tracked global
 //! allocator, logging, runtimes and signal handling. Call it once from `main`.
@@ -32,8 +32,17 @@ mod worker;
 
 use std::error::Error;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
+use datafusion::optimizer::OptimizerRule;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_planner::ExtensionPlanner;
+use lakeserve_catalog::provider::CatalogProvider;
+use lakeserve_common_datafusion::logical_rewriter::LogicalRewriter;
+use lakeserve_session::runtime::SessionExtensions;
+use lakeserve_source::datasource::DataSource;
+pub use lakeserve_spark_connect::entrypoint::{Endpoint, EndpointShutdown};
 use log::error;
 
 use crate::cli::{Cli, Role};
@@ -88,14 +97,74 @@ fn server_defaults() -> [(&'static str, String); 1] {
     )]
 }
 
-/// Start a Lakeserve process using the server's configuration and role dispatch.
+/// Additions to the stock server, linked into the binary. Local sessions and coordinators
+/// plan with the same extensions. A custom physical operator runs on the coordinator until
+/// the distributed planner and worker codec understand it.
 #[derive(Default)]
 #[must_use]
-pub struct Server {}
+pub struct Server {
+    extensions: SessionExtensions,
+    endpoints: Vec<Endpoint>,
+}
 
 impl Server {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Register a format by its source name, including any lake capabilities it exposes.
+    pub fn with_source(mut self, source: Arc<dyn DataSource>) -> Self {
+        self.extensions.sources.push(source);
+        self
+    }
+
+    /// Share this named catalog across sessions, preserving the configured default catalog.
+    pub fn with_catalog(mut self, catalog: Arc<dyn CatalogProvider>) -> Self {
+        self.extensions.catalogs.push(catalog);
+        self
+    }
+
+    /// Rewrite optimized logical plans after Lakeserve's own rewriters.
+    pub fn with_rewriter(mut self, rewriter: Arc<dyn LogicalRewriter>) -> Self {
+        self.extensions.rewriters.push(rewriter);
+        self
+    }
+
+    /// Plan logical extensions the built-in planners did not handle.
+    pub fn with_planner(mut self, planner: Arc<dyn ExtensionPlanner + Send + Sync>) -> Self {
+        self.extensions.planners.push(planner);
+        self
+    }
+
+    /// Append a rule to the logical optimizer.
+    pub fn with_optimizer(mut self, rule: Arc<dyn OptimizerRule + Send + Sync>) -> Self {
+        self.extensions.optimizer_rules.push(rule);
+        self
+    }
+
+    /// Add a physical rule before the last filter pushdown.
+    pub fn with_physical_optimizer(
+        mut self,
+        rule: Arc<dyn PhysicalOptimizerRule + Send + Sync>,
+    ) -> Self {
+        self.extensions.physical_optimizer_rules.push(rule);
+        self
+    }
+
+    /// Add a physical rule after join selection and before distribution enforcement.
+    pub fn with_partitioning_rule(
+        mut self,
+        rule: Arc<dyn PhysicalOptimizerRule + Send + Sync>,
+    ) -> Self {
+        self.extensions.partitioning_rules.push(rule);
+        self
+    }
+
+    /// Serve another protocol on `start` and `coordinator`. The endpoint must enforce
+    /// authentication and observe the server's shutdown signals.
+    pub fn with_endpoint(mut self, endpoint: Endpoint) -> Self {
+        self.endpoints.push(endpoint);
+        self
     }
 
     /// Parse the process arguments and run the selected role.
@@ -113,7 +182,7 @@ impl Server {
         let local = matches!(cli.role, Role::Local(_));
         #[cfg(feature = "mimalloc")]
         configure_allocator();
-        match dispatch(cli) {
+        match dispatch(cli, self) {
             Ok(()) => ExitCode::SUCCESS,
             // `lakeserve local ... | head`: the reader has what it wanted.
             Err(e) if e.is::<shell::OutputClosed>() => ExitCode::SUCCESS,
@@ -128,23 +197,23 @@ impl Server {
     }
 }
 
-fn dispatch(cli: Cli) -> Result<(), Box<dyn Error>> {
+fn dispatch(cli: Cli, server: Server) -> Result<(), Box<dyn Error>> {
     let file = cli.config.as_deref();
     let memory = os::memory_bytes();
     match cli.role {
         Role::Coordinator(args) => {
             let config = Config::load(file, &server_defaults())?;
-            coordinator::run(config, memory, args)
+            coordinator::run(config, memory, args, server)
         }
         Role::Worker(args) => {
             let config = Config::load(file, &server_defaults())?;
             worker::run(config, memory, args)
         }
-        Role::Start(args) => start::run(file, memory, args),
+        Role::Start(args) => start::run(file, memory, args, server),
         Role::Install(args) => service::install(file, args),
         Role::Uninstall => service::uninstall(),
         Role::Client(args) => client::run(args),
-        Role::Local(args) => local::run(file, memory, args),
+        Role::Local(args) => local::run(file, memory, args, server.extensions),
         Role::Password(args) => start::create_password_file(
             &args.file,
             "The password that clients of the coordinator must present.",

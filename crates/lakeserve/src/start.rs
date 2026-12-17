@@ -33,7 +33,12 @@ const DEFAULT_DATABASE: &str = "default";
 /// The variable that gives the password non-interactively.
 pub(crate) const PASSWORD_VARIABLE: &str = "LAKESERVE_PASSWORD";
 
-pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(), Box<dyn Error>> {
+pub(crate) fn run(
+    file: Option<&Path>,
+    memory: u64,
+    args: StartArgs,
+    server: crate::Server,
+) -> Result<(), Box<dyn Error>> {
     let data = data_dir(args.data_dir.clone())?;
     let cache = data.join("cache");
     let warehouse = create_warehouse(&data)?;
@@ -79,6 +84,7 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: StartArgs) -> Result<(
             pg_address: Some(args.pg_address),
             pg_tls: args.pg_tls,
         },
+        server,
     )
 }
 
