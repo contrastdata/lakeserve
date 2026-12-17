@@ -2,34 +2,40 @@ use lakeserve_execution::options::DistributedOptions;
 use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::WorkerRouting;
 
-use super::{Assignment, PlacedBytes, Placement, StagePlanner, Unit, ranked_workers, sort_units};
+use super::{Assignment, PlacedBytes, Placement, Unit, ranked_workers, sort_units};
 use crate::locality::{ReadLocality, worker_bit};
 use crate::planner::split::{owner_of, previous_holder};
-use crate::steer::model::{Access, Priors, move_gain};
+use crate::steer::model::{Access, Priors, move_gain, serving_seconds};
 
 pub(super) struct Schedule<'a> {
     locality: &'a ReadLocality,
     queues: Vec<Queue>,
+    shared_cold: bool,
 }
 
 struct Queue {
     worker: u64,
     priors: Priors,
+    fetching: (f64, f64),
     streams: f64,
     busy: f64,
     end: f64,
+    serve_us_per_byte: f64,
 }
 
 impl Queue {
     fn cost(&self, bytes: u64, columns: &[u64], peer: u64) -> f64 {
         let speed = self.priors.speed(self.priors.rate);
+        let miss = if peer == 0 {
+            self.priors.store_costs
+        } else {
+            self.fetching
+        };
         let cost = columns
             .iter()
             .map(|&holders| {
                 let access = Access::for_reader(holders, self.worker, || holders & peer != 0);
-                speed
-                    .for_access(access, self.priors.store_costs)
-                    .cold_us(bytes)
+                speed.for_access(access, miss).cold_us(bytes)
             })
             .sum::<f64>();
         cost / (columns.len() as f64 * self.streams)
@@ -57,8 +63,7 @@ fn scan_priors(options: &DistributedOptions, work: Option<(u64, f64)>) -> Priors
     if let Some((bytes, cpu)) = work
         && bytes > 0
         && cpu > 0.0
-        && options.dynamic_scans_prior_rate
-            == DistributedOptions::default().dynamic_scans_prior_rate
+        && priors.measure_rate
     {
         priors.rate = bytes as f64 / (cpu * options.scan_partitions_per_core.max(1) as f64);
     }
@@ -66,55 +71,58 @@ fn scan_priors(options: &DistributedOptions, work: Option<(u64, f64)>) -> Priors
 }
 
 impl<'a> Schedule<'a> {
-    pub(super) fn for_load(
-        planner: &'a StagePlanner<'_>,
-        shares: &[f64],
+    pub(super) fn new(
+        cluster: &'a crate::cluster::Cluster,
+        workers: &[WorkerInfo],
+        options: &DistributedOptions,
+        shares: Option<&[f64]>,
         work: Option<(u64, f64)>,
-    ) -> Option<Self> {
-        let cluster = &planner.query.cluster;
+    ) -> Self {
         let reports = cluster.routing();
         let report_for =
             |worker: &WorkerInfo| reports.get(&worker.id).map(|report| &*report.routing);
-        if !planner
-            .workers
-            .iter()
-            .zip(shares)
-            .any(|(worker, &share)| share < 1.0 && capacity(share, report_for(worker)) < 1.0)
-        {
-            return None;
-        }
-        let priors = scan_priors(planner.options, work);
-        let queues = planner
-            .workers
+        let priors = scan_priors(options, work);
+        let queues = workers
             .iter()
             .enumerate()
-            .zip(cluster.recent(planner.workers))
+            .zip(cluster.recent(workers))
             .map(|((index, worker), recent)| {
                 let report = report_for(worker);
                 let busy = report
                     .and_then(|worker| worker.cpu_demand_permille.or(worker.cpu_busy_permille))
                     .map_or(1.0, |load| f64::from(load.min(1000)) / 1000.0);
-                let streams =
-                    f64::from(worker.cores) * planner.options.scan_partitions_per_core as f64;
-                let wait = if recent.running > 0.0 && !recent.delays.is_empty() {
+                let streams = f64::from(worker.cores) * options.scan_partitions_per_core as f64;
+                let share = shares.map_or(1.0, |s| s[index]);
+                // Recent delay includes the tail of other Lakeserve queries,
+                // which may clear before this scan starts. Reserve that wait
+                // only under sustained load. Otherwise balance this stage's
+                // own queue and let steering observe stragglers in flight.
+                let wait = if share < 1.0 && recent.running > 0.0 && !recent.delays.is_empty() {
                     recent.delays.iter().sum::<f64>() / recent.delays.len() as f64
                         * recent.wait_scale()
                 } else {
                     0.0
                 };
+                let sample = report.and_then(|worker| worker.scan_timings);
+                let priors = priors.observed(sample);
+                let sample = sample.unwrap_or_default();
                 Queue {
                     worker: worker_bit(&worker.id),
-                    priors: priors.observed(report.and_then(|worker| worker.scan_timings)),
-                    streams: (streams * capacity(shares[index], report)).max(1.0),
+                    priors,
+                    fetching: priors.through_owner(sample),
+                    streams: (streams * capacity(share, report)).max(1.0),
                     busy,
                     end: wait * 1e6,
+                    serve_us_per_byte: serving_seconds(sample) * 1e6
+                        / f64::from(worker.cores.max(1)),
                 }
             })
             .collect();
-        Some(Self {
+        Self {
             locality: cluster.locality(),
             queues,
-        })
+            shared_cold: shares.is_none() && work.is_none(),
+        }
     }
 
     pub(super) fn assign(
@@ -132,6 +140,14 @@ impl<'a> Schedule<'a> {
                 split.columns.as_ref(),
             )
         }));
+        // An unobserved scan with no readers, no CPU price and no sustained
+        // queue difference draws from one shared store. Its estimated work
+        // per byte is the same everywhere. Split that work in proportion to
+        // cores, keeping the same ranges across requests. A single worker's
+        // most recent first byte would break these ties at random.
+        if self.shared_cold && readers.iter().flatten().all(|&held| held == 0) {
+            return super::assign(workers, units, None, None, 1.0);
+        }
         let mut reservations = Vec::with_capacity(units.len());
         for (unit, columns) in units.into_iter().zip(readers) {
             let split = &unit.splits[0].1;
@@ -163,27 +179,47 @@ impl<'a> Schedule<'a> {
             let mut destination = source;
             let mut best_gain = 0.0;
             let mut best_cost = cost;
+            let mut best_service = 0.0;
+            let home = &self.queues[source];
             for (index, queue) in self.queues.iter().enumerate() {
                 if queue.end >= self.queues[source].end {
                     continue;
                 }
                 let peer = if index == owner { source } else { owner };
                 let away = queue.cost(unit.splits[0].1.bytes, &columns, self.queues[peer].worker);
+                // A range moved to an existing reader needs no serving work.
+                // The transfer takes CPU on the peer and delays its other jobs.
+                let missing = columns.iter().filter(|&&c| c & queue.worker == 0).count();
+                let server = &self.queues[peer];
+                let service =
+                    server.serve_us_per_byte * unit.splits[0].1.bytes as f64 * missing as f64
+                        / columns.len() as f64;
+                let remaining = home.end - cost + if peer == source { service } else { 0.0 };
                 let gain = move_gain(
-                    self.queues[source].end,
-                    queue.end + away,
-                    away - cost * self.queues[source].streams / queue.streams,
+                    home.end,
+                    (queue.end + away)
+                        .max(remaining)
+                        .max(if peer != source && service > 0.0 {
+                            server.end + service
+                        } else {
+                            0.0
+                        })
+                        + service * server.busy,
+                    away - cost * home.streams / queue.streams,
                     queue.busy,
                 );
                 if gain > best_gain {
                     destination = index;
                     best_gain = gain;
                     best_cost = away;
+                    best_service = service;
                 }
             }
             if destination != source {
                 self.queues[source].end -= cost;
                 self.queues[destination].end += best_cost;
+                let peer = if destination == owner { source } else { owner };
+                self.queues[peer].end += best_service;
             }
             placement.push(unit, destination, owner, |unit| {
                 let split = &unit.splits[0].1;
@@ -209,18 +245,25 @@ mod tests {
     use crate::planner::split::{RANGE_BYTES, range_read};
     use crate::test::worker;
 
+    fn idle_queue(id: &str) -> Queue {
+        let priors = Priors::new(&DistributedOptions::default(), true);
+        Queue {
+            worker: worker_bit(id),
+            priors,
+            fetching: priors.store_costs,
+            streams: 4.0,
+            busy: 1.0,
+            end: 0.0,
+            serve_us_per_byte: 0.0,
+        }
+    }
+
     fn run(counts: [usize; 2], relocated: bool, adjust: impl FnOnce(&mut [Queue])) -> [usize; 2] {
         let workers = [worker("a", 1), worker("b", 1)];
         let locality = ReadLocality::default();
         let mut queues: Vec<_> = workers
             .iter()
-            .map(|worker| Queue {
-                worker: worker_bit(&worker.id),
-                priors: Priors::new(&DistributedOptions::default(), true),
-                streams: 4.0,
-                busy: 1.0,
-                end: 0.0,
-            })
+            .map(|worker| idle_queue(&worker.id))
             .collect();
         assert_ne!(queues[0].worker, queues[1].worker);
         adjust(&mut queues);
@@ -244,6 +287,7 @@ mod tests {
         let schedule = Schedule {
             locality: &locality,
             queues,
+            shared_cold: false,
         };
         let (assignments, placed) = schedule.assign(&workers, units);
         let mut result = [0; 2];
@@ -280,14 +324,27 @@ mod tests {
     }
 
     #[test]
-    fn prices_only_the_columns_missing_from_each_cache() {
-        let queue = Queue {
-            worker: worker_bit("a"),
-            priors: Priors::new(&DistributedOptions::default(), true),
-            streams: 4.0,
-            busy: 1.0,
-            end: 0.0,
+    fn an_unobserved_shared_read_splits_by_cores_despite_different_first_bytes() {
+        let workers = [worker("a", 1), worker("b", 3)];
+        let locality = ReadLocality::default();
+        let mut queues = vec![idle_queue("a"), idle_queue("b")];
+        queues[1].priors.store_costs.0 = 10_000_000.0;
+        let schedule = Schedule {
+            locality: &locality,
+            queues,
+            shared_cold: true,
         };
+        let (assignments, _) = schedule.assign(&workers, ranges(40, RANGE_BYTES));
+        let mut counts = [0; 2];
+        for task in assignments {
+            counts[task.worker] = task.splits[&0].len();
+        }
+        assert_eq!(counts, [10, 30]);
+    }
+
+    #[test]
+    fn prices_only_the_columns_missing_from_each_cache() {
+        let queue = idle_queue("a");
         let peer = worker_bit("b");
         let local = queue.cost(RANGE_BYTES, &[queue.worker], peer);
         let remote = queue.cost(RANGE_BYTES, &[peer], peer);
@@ -344,6 +401,7 @@ mod tests {
                 held_read_us: 50_000,
                 held_bytes_per_second: 32 << 20,
                 store_first_byte_us: 50_000,
+                ..Default::default()
             }));
         });
         assert_eq!(slow, [5, 3]);
@@ -352,6 +410,12 @@ mod tests {
     #[test]
     fn reuses_an_existing_reader_after_ownership_changes() {
         assert_eq!(run([4, 4], true, |_| {}), [4, 4]);
+    }
+
+    #[test]
+    fn moving_the_last_piece_does_not_help_when_serving_it_keeps_the_owner_busy() {
+        let stay = run([5, 3], false, |queues| queues[0].serve_us_per_byte = 0.01);
+        assert_eq!(stay, [5, 3]);
     }
 
     #[test]

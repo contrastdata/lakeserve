@@ -1553,6 +1553,7 @@ mod tests {
             cold_slowdown: 1.0,
             store_costs: (0.0, 1.0),
             measure: false,
+            measure_rate: false,
         };
         let broker = ScanBroker::new(
             &cluster().await,
@@ -1690,6 +1691,7 @@ mod tests {
             cold_slowdown: 1.0,
             store_costs: (0.0, 1.0),
             measure: false,
+            measure_rate: false,
         };
         let broker = ScanBroker::new(
             &cluster,
@@ -2259,6 +2261,7 @@ mod tests {
             cold_slowdown: 1.0,
             store_costs: (0.0, 1.0),
             measure: false,
+            measure_rate: false,
         };
         let broker = ScanBroker::new(
             &cluster().await,

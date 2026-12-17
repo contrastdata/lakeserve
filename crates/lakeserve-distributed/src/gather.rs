@@ -268,6 +268,9 @@ impl StageTask {
         }
         let locality = cluster.locality();
         locality.record(worker, self.reads.iter());
+        if !self.owned_ranges.is_empty() {
+            locality.opened(worker, &self.reads);
+        }
         let owners: HashMap<(&str, u64), &str> = (self.owned_ranges.iter())
             .filter(|owned| owned.owner != worker)
             .map(|owned| {

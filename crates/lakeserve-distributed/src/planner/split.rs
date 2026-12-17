@@ -178,11 +178,9 @@ pub(crate) fn owned_ranges(
     owned
 }
 
-/// The worker other than `owner` first in the range's ranking that read every one of `columns` of
-/// range `range` of the file at `location`, as `locality` recorded; `None` if none did, or if
-/// `owner` did too: an owner that read the range keeps it, and asking another worker for what it
-/// lacks of it would only delay its own fetch. What is left is a range that changed owners, as
-/// when a worker joins, which the workers that read it before still hold.
+/// A previous reader of the columns to ask on a cache miss. Even when
+/// the owner served those columns, only the reader opened the file. Ask
+/// that reader for missing slices when the owner first scans it itself.
 fn holder(
     workers: &[WorkerInfo],
     locality: &ReadLocality,
@@ -191,8 +189,18 @@ fn holder(
     columns: &[Arc<str>],
     owner: usize,
 ) -> Option<usize> {
-    let held = locality.holders([(location, range, columns)]);
-    previous_holder(workers, location, range, owner, *held.first()?)
+    let held = *locality.holders([(location, range, columns)]).first()?;
+    let bit = worker_bit(&workers[owner].id);
+    let candidates = if held & bit != 0 {
+        let opened = locality.openers(location);
+        if opened & bit != 0 {
+            return None;
+        }
+        held & opened
+    } else {
+        held
+    };
+    previous_holder(workers, location, range, owner, candidates)
 }
 
 pub(super) fn previous_holder(
@@ -586,6 +594,12 @@ mod tests {
         assert_eq!(held_by(&locality), Some(others[0]));
         // Once the owner read all of it, it holds it itself, whoever else does.
         locality.record(&workers[owner].id, &[read(&["x", "y"])]);
+        assert_eq!(held_by(&locality), None);
+        // Serving columns is different from opening the file. Only ask
+        // a reader that opened it, and only until the owner has too.
+        locality.opened(&workers[others[1]].id, &[read(&["x", "y"])]);
+        assert_eq!(held_by(&locality), Some(others[1]));
+        locality.opened(&workers[owner].id, &[read(&["x", "y"])]);
         assert_eq!(held_by(&locality), None);
     }
 

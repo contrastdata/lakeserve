@@ -968,7 +968,13 @@ fn whole_or_spread<'a>(
         };
     }
     let splits: Vec<_> = splits.collect();
-    let recent = cluster.recent(workers);
+    let mut recent = cluster.recent(workers);
+    if crate::steer::model::Priors::new(options, peer_reads).measure {
+        let reports = cluster.routing();
+        for (info, load) in workers.iter().zip(&mut recent) {
+            load.timings = reports.get(&info.id).and_then(|r| r.routing.scan_timings);
+        }
+    }
     let ranges = work_key(&splits);
     // A long scan can use the idle workers to finish sooner. Once queries
     // overlap, splitting it can leave a later short query no worker of
@@ -982,19 +988,31 @@ fn whole_or_spread<'a>(
         .and_then(|(plan, scans)| execution_key(plan, scans, ranges, decoded));
     let (previous, history) = cluster.previous_choice(ranges, work);
     let measured =
-        history.and_then(|history| history.price(cluster, decoded, workers, options, peer_reads));
+        history.and_then(|history| history.price(&recent, decoded, workers, options, peer_reads));
     // Locality is common to all users of these ranges. Savings predicted
     // for an expensive expression do not pay to move a cheaper one.
     let previous = match measured {
         Some(_) => history.map(|history| history.placement),
         None => previous,
     };
+    let distribution = if let Some(cpu) = measured
+        && peer_reads
+        && options.fanout_load_bound == 0.0
+    {
+        placement::Distribution::Timed {
+            cluster,
+            options,
+            cpu,
+        }
+    } else {
+        placement::Distribution::Bytes(split::load_bound(options.fanout_load_bound, peer_reads))
+    };
     let (choice, idle, memory) = spread::choose(
         splits,
         decoded,
         stages,
         workers,
-        split::load_bound(options.fanout_load_bound, peer_reads),
+        distribution,
         &recent,
         cluster.locality(),
         previous,

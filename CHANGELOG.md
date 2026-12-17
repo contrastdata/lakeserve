@@ -13,6 +13,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   The default `auto` mode uses statistics already read from the files.
   Set `optimizer.enable_single_distinct_to_group_by = false` to disable the rewrite.
 
+- With peer reads, large unbucketed S3 scans and smaller scans split using measured CPU
+  costs can [place ranges by estimated finish time](docs/cluster.md#placement-under-load)
+  even on an idle cluster. Set `lakeserve.distributed.fanout_load_bound` to a positive
+  value to place by bytes.
+
 - On a single server with at least 128 cores, [automatic parallelism](docs/performance-tuning.md#parallelism)
   can use fewer partitions for local reductions. It considers the input size and
   other queries running on the server. Explicit partition settings still take precedence.

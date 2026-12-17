@@ -315,6 +315,16 @@ impl Inner {
 
 impl PeerReads for PeerBlocks {
     fn read(&self, read: PeerRead) -> Option<PeerReply> {
+        self.request(read, false)
+    }
+
+    fn read_slice(&self, read: PeerRead) -> Option<PeerReply> {
+        self.request(read, true)
+    }
+}
+
+impl PeerBlocks {
+    fn request(&self, read: PeerRead, slice: bool) -> Option<PeerReply> {
         let key = format!("{}/{}", read.scope, read.location);
         let (
             Asked {
@@ -325,7 +335,22 @@ impl PeerReads for PeerBlocks {
             address,
         ) = {
             let directory = self.inner.directory();
-            let asked = directory.owner(&key, &read.range)?;
+            let asked = if slice {
+                // A previous reader opened this file and may still have its
+                // footer, even if the footer lies outside the assigned range.
+                let ranges = directory
+                    .current
+                    .get(&key)
+                    .or_else(|| directory.previous.get(&key))?;
+                let reader = ranges.iter().find(|range| range.keep)?;
+                Asked {
+                    owner: Arc::clone(&reader.owner),
+                    held_only: true,
+                    keep: true,
+                }
+            } else {
+                directory.owner(&key, &read.range)?
+            };
             if directory
                 .backoff
                 .get(&asked.owner)
@@ -369,7 +394,7 @@ impl PeerReads for PeerBlocks {
                         if !e.is::<PeerDeclined>() && !e.is::<PeerNotHeld>() {
                             inner.answered(&owner, false);
                         }
-                        if keep {
+                        if keep && !slice {
                             inner.directory().forget_holders(&key, &range);
                         }
                         Err(e)
