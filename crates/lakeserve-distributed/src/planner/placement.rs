@@ -232,11 +232,13 @@ impl StagePlanner<'_> {
                 self.options,
                 shares,
                 cpu.map(|cpu| (units.iter().map(Unit::bytes).sum(), cpu)),
+                bytes,
             ))
         } else {
             None
         };
         let shares = shares.filter(|_| !small || schedule.is_some());
+        let shed = shares.is_some() || schedule.as_ref().is_some_and(|s| s.early);
         let (mut assignments, placed) = if let Some(schedule) = schedule {
             schedule.assign(self.workers, units)
         } else {
@@ -259,7 +261,7 @@ impl StagePlanner<'_> {
             stats.placed.owner += placed.owner;
             stats.placed.other += placed.other;
             stats.stages += 1;
-            stats.shed += u64::from(shares.is_some());
+            stats.shed += u64::from(shed);
         }
         log::debug!(
             "query {}: placed {count} units of {bytes} bytes (single {single}, shares {shares:?}) \
@@ -596,6 +598,7 @@ pub(super) fn spread_owners(
                 options,
                 shares.as_deref(),
                 Some((bytes, cpu)),
+                bytes,
             )
             .assign(workers, units)
         }

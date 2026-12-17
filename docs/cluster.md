@@ -27,9 +27,25 @@ For a split stage, rendezvous hashing gives each 64 MiB file range a preferred w
 owner. For unbucketed S3 scans with peer reads, the coordinator estimates when each
 worker will finish. It uses this placement for large scans with at least four ranges
 per worker and for small scans spread using [measured CPU costs](performance-tuning.md).
-When rates are equal, all workers retain their capacity and there is no measured
-CPU price, the coordinator checks a stable split in proportion to available
-streams. A partial hit still waits for the store even if the known columns
+When rates are equal, the queues have no estimated wait and there is no
+measured CPU price, the coordinator checks a stable split. It first assigns
+ranges in proportion to cores. With load awareness on, it estimates the
+CPU left by other processes in quarter steps, with a floor of one quarter.
+It applies that estimate to workers shedding load. Before shedding starts it
+can also use it if every worker reports both CPU readings and other processes
+use a quarter of the CPU or more on a minority of workers. This lets the
+first few scans warm the readers that will keep their ranges. It changes
+neither the hold times nor exchange ownership.
+It then moves surplus ranges from workers with reduced capacity, largest
+first, to workers with room in their new shares. A move must bring the
+receiver's finish below the sender's previous finish. Reserving the
+original split first keeps the displaced ranges from moving other workers'
+ranges in turn. If the original split is fully warm, a move to a new reader
+must also justify the risk of a store miss. The coordinator compares one
+store wait with the time saved by moving the surplus, estimated from the
+projection's decoded bytes.
+
+A partial hit still waits for the store even if the known columns
 arrive from a peer during the fetch. If a previous reader holds a complete
 range and the assigned reader lacks it, the split holds only if the owner
 can supply it. Both the added transfer time and the CPU time to serve the
@@ -158,7 +174,9 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   to a report until it hears otherwise (for 500 ms at most).
 - A worker's request waits at the coordinator while pieces may still move to it. The coordinator
   answers that none come once its tail is empty and every other worker of the scan holds none that
-  could move.
+  could move. If the coordinator suggests a retry time while the worker still has
+  pieces queued, the worker asks again as soon as the queue empties or the time
+  arrives, whichever comes first.
 
 Each piece is held by one worker or the coordinator at a time; the coordinator keeps the ledger, so
 a task rerun on another worker reads what its first run held. Scans are steered only when they read

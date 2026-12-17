@@ -8,6 +8,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- [Distributed scans](docs/cluster.md#placement-under-load) can account for CPU
+  used by other processes before the load shedding hold expires. A worker that
+  runs out of queued ranges now checks for more work immediately. Repeated
+  remote reads can grow the decompressed page cache between tuning intervals
+  within its existing memory limit.
+
 - [Adaptive inserts](docs/ingest.md#writing-files-before-publishing) are on by
   default. Repeated bursts can commit sooner. Two full writers can share a
   snapshot when observed file sizes and publication costs justify it. This can

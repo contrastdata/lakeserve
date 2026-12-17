@@ -9,7 +9,7 @@
 //!
 //! The memory governor bounds what queries leave for pages ([`DecompressedPages::resize`]).
 //! Within that bound the cache adjusts to the time it saves ([`DecompressedPages::retune`]).
-//! A local scan can revisit its files several times between adjustments. Give those pages
+//! A scan can revisit its files several times between adjustments. Give those pages
 //! room as they arrive so that the next pass can hit before the first adjustment.
 
 mod curve;
@@ -90,8 +90,8 @@ pub struct DecompressedPages {
     /// What the memory governor lets the pages hold, what the sizer wants them to, and the
     /// lower of the two, which the cache holds at most.
     allowed: AtomicU64,
-    /// Weight budgeted to new local entries during this tuning interval.
-    local_fills: AtomicU64,
+    /// Weight budgeted to new entries during this tuning interval.
+    fills: AtomicU64,
     sizer: Mutex<Sizer>,
     capacity: AtomicU64,
     counters: PageCounters,
@@ -154,7 +154,7 @@ impl DecompressedPages {
             curve: Mutex::new(Curve::new(limit)),
             limit,
             allowed: AtomicU64::new(limit),
-            local_fills: AtomicU64::new(0),
+            fills: AtomicU64::new(0),
             sizer: Mutex::new(sizer),
             capacity: AtomicU64::new(capacity),
             counters: PageCounters::default(),
@@ -251,8 +251,8 @@ impl DecompressedPages {
         };
         let mut sizer = lock(&self.sizer);
         sizer.update(&signals);
-        // Give new local entries one interval to turn into measured hits.
-        sizer.allow_reuse(self.local_fills.swap(0, Ordering::Relaxed));
+        // Give new entries one interval to turn into measured hits.
+        sizer.allow_reuse(self.fills.swap(0, Ordering::Relaxed));
         self.apply_capacity(&sizer);
     }
 
@@ -273,19 +273,22 @@ impl DecompressedPages {
         }
     }
 
-    /// Bound local fills between tuning ticks. First reads may use only the first eighth
-    /// of the available page budget. Leave the rest to pages known to be reused. Even a
-    /// repeated scan larger than memory may turn over at most half the budget per tick.
-    /// Neither rule reserves memory or changes admission through the remote block cache.
-    fn admit_local(&self, weight: u64, reads: u64) -> bool {
-        let limit = self.allowed() / if reads < ADMIT_READS { 8 } else { 2 };
-        let Ok(before) =
-            self.local_fills
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.checked_add(weight).filter(|next| *next <= limit)
-                })
-        else {
+    /// Count up to half the page budget per tick towards growth. Only local
+    /// readers may fill on the first read, up to an eighth of the budget.
+    /// The turnover limit applies only to local scans. A remote page already
+    /// showed reuse and can still replace another page at the current size.
+    fn budget_fill(&self, weight: u64, reads: u64, local: bool) -> bool {
+        if !local && reads < ADMIT_READS {
             return false;
+        }
+        let limit = self.allowed() / if reads < ADMIT_READS { 8 } else { 2 };
+        let Ok(before) = self
+            .fills
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(weight).filter(|next| *next <= limit)
+            })
+        else {
+            return !local;
         };
 
         // Grow in steps, leaving room for unevenly filled shards. Only the thread
@@ -293,11 +296,7 @@ impl DecompressedPages {
         let threshold = self.capacity() / 2;
         if before < threshold && before + weight >= threshold {
             let mut sizer = lock(&self.sizer);
-            sizer.allow_reuse(
-                self.local_fills
-                    .load(Ordering::Relaxed)
-                    .max(self.capacity()),
-            );
+            sizer.allow_reuse(self.fills.load(Ordering::Relaxed).max(self.capacity()));
             self.apply_capacity(&sizer);
         }
         true
@@ -340,12 +339,7 @@ impl DecompressedPages {
         c.decompressed_bytes.fetch_add(bytes, Ordering::Relaxed);
         c.decompress_nanos.fetch_add(nanos, Ordering::Relaxed);
         let weight = page_weight(len);
-        let admit = fill
-            && if local {
-                self.admit_local(weight, miss.reads)
-            } else {
-                miss.reads >= ADMIT_READS
-            };
+        let admit = fill && self.budget_fill(weight, miss.reads, local);
         if fill {
             // Simulate the admission decision, including first reads kept locally.
             self.sample(&miss.key, bytes, nanos, admit);
@@ -467,15 +461,19 @@ impl PageCache for FilePages {
     }
 
     fn offer_owned(&self, offset: u64, buffer: Vec<u8>) -> Bytes {
-        // Keep the existing path for remote reads. An overallocated decoder
-        // buffer also needs a right-sized copy to respect the cache weight.
-        if !matches!(self.version, FileVersion::Local(_)) || buffer.capacity() != buffer.len() {
+        // An overallocated decoder buffer needs a right-sized copy to respect the cache weight.
+        if buffer.capacity() != buffer.len() {
             let page = Bytes::from(buffer);
             self.offer(offset, &page);
             return page;
         }
         if let Some(miss) = self.take_miss(offset)
-            && self.pages.admit(miss, buffer.len(), self.fill, true)
+            && self.pages.admit(
+                miss,
+                buffer.len(),
+                self.fill,
+                matches!(self.version, FileVersion::Local(_)),
+            )
         {
             // The decoder allocated the buffer in this scope. From here both
             // readers and cache hold the same server-owned allocation.
@@ -547,26 +545,45 @@ mod tests {
     }
 
     #[test]
-    fn local_fills_respect_first_read_and_turnover_limits() {
+    fn fills_respect_first_read_and_turnover_limits() {
         let pages = DecompressedPages::new(4 * FLOOR).unwrap();
         assert_eq!(pages.capacity(), FLOOR);
-        assert!(pages.admit_local(FLOOR / 2 - 1, 1));
+        assert!(pages.budget_fill(FLOOR / 2 - 1, 1, true));
         assert_eq!(pages.capacity(), FLOOR);
-        assert!(pages.admit_local(1, 1));
+        assert!(pages.budget_fill(1, 1, true));
         assert_eq!(pages.capacity(), 2 * FLOOR);
-        assert!(!pages.admit_local(1, 1));
-        assert!(pages.admit_local(3 * FLOOR / 2, 2));
-        assert!(!pages.admit_local(1, 3));
+        assert!(!pages.budget_fill(1, 1, true));
+        assert!(pages.budget_fill(3 * FLOOR / 2, 2, true));
+        assert!(!pages.budget_fill(1, 3, true));
         pages.resize(FLOOR / 4);
         assert_eq!(pages.capacity(), FLOOR / 4);
-        assert!(!pages.admit_local(1, 2));
+        assert!(!pages.budget_fill(1, 2, true));
         pages.retune(Duration::from_secs(1), 0);
         assert_eq!(pages.capacity(), FLOOR / 4);
-        assert!(pages.admit_local(FLOOR / 32, 1));
-        assert!(!pages.admit_local(1, 1));
+        assert!(pages.budget_fill(FLOOR / 32, 1, true));
+        assert!(!pages.budget_fill(1, 1, true));
         pages.resize(u64::MAX);
         assert_eq!(pages.capacity(), 4 * FLOOR);
         pages.retune(Duration::from_secs(1), 0);
+        assert_eq!(pages.capacity(), FLOOR);
+    }
+
+    #[test]
+    fn remote_reuse_gets_room_before_the_next_tick() {
+        let pages = DecompressedPages::new(4 * FLOOR).unwrap();
+        assert!(!pages.budget_fill(FLOOR, 1, false));
+        assert_eq!(pages.capacity(), FLOOR);
+        assert!(pages.budget_fill(FLOOR / 2, 2, false));
+        assert_eq!(pages.capacity(), 2 * FLOOR);
+        assert!(pages.budget_fill(FLOOR / 2, 2, false));
+        assert_eq!(pages.capacity(), 4 * FLOOR);
+        // Hitting the growth limit still permits replacement.
+        assert!(pages.budget_fill(2 * FLOOR, 2, false));
+        pages.resize(FLOOR);
+        pages.retune(Duration::from_secs(1), 0);
+        assert_eq!(pages.capacity(), FLOOR);
+        pages.retune(Duration::from_secs(1), 0);
+        pages.resize(u64::MAX);
         assert_eq!(pages.capacity(), FLOOR);
     }
 
@@ -630,6 +647,54 @@ mod tests {
             drop(first);
         });
         assert!(evicting.allocated().signed().unsigned_abs() < PAGE / 4);
+    }
+
+    #[tokio::test]
+    async fn remote_buffers_transfer_only_after_reuse_and_only_if_they_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::BlockCacheConfig {
+            disk: crate::BlockCacheDiskConfig {
+                path: Some(dir.path().display().to_string()),
+                size: 1 << 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let blocks =
+            crate::BlockCache::try_new(&config, None, tokio::runtime::Handle::current()).unwrap();
+        let pages = DecompressedPages::new(FLOOR).unwrap();
+        let reader = FilePages {
+            pages: Arc::clone(&pages),
+            version: FileVersion::Remote {
+                store: Arc::new(BlockCacheObjectStore::new(
+                    Arc::new(object_store::memory::InMemory::new()),
+                    Arc::new(blocks),
+                    "test".into(),
+                )),
+                location: Path::from("remote.parquet"),
+                known: OnceLock::from(Some(1)),
+            },
+            fill: true,
+            miss: Mutex::new(None),
+        };
+        let query = QueryMemory::new();
+        for (offset, extra) in [(0, 0), (1, PAGE)] {
+            in_scope(&query, || {
+                assert!(reader.get(offset).is_none());
+                let first = reader.offer_owned(offset, vec![1; PAGE]);
+                assert!(query.allocated().used() >= PAGE);
+                drop(first);
+                assert!(reader.get(offset).is_none());
+                let mut buffer = Vec::with_capacity(PAGE + extra);
+                buffer.resize(PAGE, 1);
+                let page = reader.offer_owned(offset, buffer);
+                let hit = reader.get(offset).unwrap();
+                assert_eq!(page.as_ptr() == hit.as_ptr(), extra == 0);
+                assert_eq!(page, hit);
+                assert_eq!(query.allocated().used() < PAGE / 4, extra == 0);
+            });
+            assert!(query.allocated().signed().unsigned_abs() < PAGE / 4);
+        }
     }
 
     #[test]
