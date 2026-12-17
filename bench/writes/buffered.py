@@ -412,7 +412,7 @@ def main():
                     help='force fanout or clustered writers (default automatic)')
     ap.add_argument('--maintained', action='store_true', help='apply file pressure without a compactor')
     ap.add_argument('--adaptive', action=argparse.BooleanOptionalAction,
-                    help='set insert.adaptive on the server (default off). Explicit table triggers take precedence.')
+                    help='override insert.adaptive (server default on). Explicit table triggers take precedence.')
     ap.add_argument('--wait-ms', type=int)
     ap.add_argument('--batch-bytes', type=int)
     ap.add_argument('--write-bytes', type=int, help='table writer threshold, 0 disables staging')
