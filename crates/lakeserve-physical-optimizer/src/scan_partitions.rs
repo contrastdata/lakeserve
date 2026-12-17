@@ -534,6 +534,9 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
         .len()
         .min(units.len())
         .min(usize::try_from(by_size).unwrap_or(usize::MAX).max(files));
+    if crate::parallelism::exp_flag("LS_EXP_CONTIG") {
+        return Some(contiguous_groups(units, count));
+    }
     // Even when the count does not decrease, align byte ranges to row groups to
     // eliminate empty ranges caused by unevenly sized row groups.
     units.sort_by_key(|(_, cost, _)| Reverse(*cost));
@@ -545,6 +548,47 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
         costs.push(Reverse((used.saturating_add(cost), index)));
     }
     Some(groups.into_iter().map(FileGroup::new).collect())
+}
+
+/// `units` in `count` groups of consecutive units, in order, whose largest cost is the least
+/// such groups can have.
+fn contiguous_groups(units: Vec<(u64, u64, PartitionedFile)>, count: usize) -> Vec<FileGroup> {
+    let costs: Vec<u64> = units.iter().map(|(_, cost, _)| *cost).collect();
+    // The groups that consecutive units of at most `limit` each take.
+    let groups_within = |limit: u64| {
+        let (mut groups, mut used) = (1usize, 0u64);
+        for &cost in &costs {
+            if used > 0 && used.saturating_add(cost) > limit {
+                groups += 1;
+                used = 0;
+            }
+            used = used.saturating_add(cost);
+        }
+        groups
+    };
+    let (mut low, mut high) = (
+        costs.iter().copied().max().unwrap_or(0),
+        costs.iter().copied().fold(0u64, u64::saturating_add),
+    );
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if groups_within(mid) <= count {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    let mut groups: Vec<Vec<PartitionedFile>> = vec![vec![]];
+    let mut used = 0u64;
+    for (_, cost, file) in units {
+        if used > 0 && used.saturating_add(cost) > low {
+            groups.push(vec![]);
+            used = 0;
+        }
+        used = used.saturating_add(cost);
+        groups.last_mut().expect("a group").push(file);
+    }
+    groups.into_iter().map(FileGroup::new).collect()
 }
 
 #[cfg(test)]
@@ -672,7 +716,10 @@ mod tests {
         assert_eq!(other.num_rows, Precision::Exact(20));
         // Equal statistics of another file are that file's own.
         let copy = Arc::new(file.as_ref().clone());
-        assert!(!Arc::ptr_eq(&first, &shared_row_group_statistics(&copy, 10)));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &shared_row_group_statistics(&copy, 10)
+        ));
     }
 
     #[test]

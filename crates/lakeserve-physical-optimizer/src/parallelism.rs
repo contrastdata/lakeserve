@@ -88,6 +88,11 @@ fn target(rows: usize, batch_size: usize) -> usize {
     (pairs.isqrt() + 1).max(min_idle())
 }
 
+// EXPERIMENT ONLY: a switch from the environment.
+pub(crate) fn exp_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v == "1")
+}
+
 // EXPERIMENT ONLY: the floor of the width, from the environment.
 fn min_idle() -> usize {
     static FLOOR: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
@@ -245,7 +250,7 @@ pub(super) fn scan_target(
             // far more time per input row than the exchange saves.
             // Look below the reduction, including its keys and arguments.
             // A function in the final projection can run on just a few rows.
-            if reduces {
+            if reduces && !exp_flag("LS_EXP_FN") {
                 return node.apply_expressions(&mut |expr| {
                     if expr.exists(|part| {
                         Ok(part.is::<ScalarFunctionExpr>()
