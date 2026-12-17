@@ -33,8 +33,10 @@ streams. A worker under sustained external CPU pressure may have fewer streams
 available. A partial hit still waits for the store even if the known columns
 arrive from a peer during the fetch.
 
-If a previous reader holds a complete range and the assigned worker does not,
-the coordinator keeps the split only if the owner can supply the range. Both
+If a previous reader holds a complete range and any worker is shedding load,
+the coordinator compares queues because serving cached bytes can keep the
+busy worker on the critical path. On balanced workers, if the assigned reader
+lacks the range, the split holds only if the owner can supply it. Both
 the added transfer time and the CPU time to serve the bytes must be less than
 the owner's time to scan the range locally.
 

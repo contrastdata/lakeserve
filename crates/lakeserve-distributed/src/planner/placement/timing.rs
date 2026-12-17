@@ -11,6 +11,7 @@ pub(super) struct Schedule<'a> {
     locality: &'a ReadLocality,
     queues: Vec<Queue>,
     uniform: bool,
+    shedding: bool,
 }
 
 struct Queue {
@@ -126,6 +127,7 @@ impl<'a> Schedule<'a> {
             locality: cluster.locality(),
             queues,
             uniform: work.is_none(),
+            shedding: shares.is_some(),
         }
     }
 
@@ -168,6 +170,12 @@ impl<'a> Schedule<'a> {
             );
             let worker = by_share(&rank, &load, &caps, split.bytes);
             let local = columns.iter().fold(u64::MAX, |all, column| all & column);
+            // A cold range still waits for the shared store. Once it
+            // can run from cache, a worker shedding load can become the
+            // bottleneck even serving its peers. Compare the queues.
+            if self.shedding && local != 0 {
+                return None;
+            }
             let reader = &self.queues[worker];
             if local != 0 && local & reader.worker == 0 {
                 let owner = &self.queues[rank[0]];
@@ -370,6 +378,7 @@ mod tests {
             locality: &locality,
             queues,
             uniform: false,
+            shedding: false,
         };
         let (assignments, placed) = schedule.assign(&workers, units);
         let mut result = [0; 2];
@@ -416,6 +425,7 @@ mod tests {
             locality: &locality,
             queues,
             uniform: true,
+            shedding: false,
         };
         let (assignments, _) = schedule.assign(&workers, ranges(40, RANGE_BYTES));
         let mut counts = [0; 2];
@@ -433,6 +443,7 @@ mod tests {
             locality: &locality,
             queues: vec![idle_queue("a"), idle_queue("b")],
             uniform: true,
+            shedding: false,
         };
         let mut units = ranges(20, RANGE_BYTES);
         sort_units(&mut units);
@@ -462,6 +473,7 @@ mod tests {
             locality: &locality,
             queues: vec![idle_queue("a"), idle_queue("b")],
             uniform: true,
+            shedding: false,
         };
         schedule.queues[1].streams = 2.0;
         let units = ranges(60, RANGE_BYTES);
@@ -474,6 +486,13 @@ mod tests {
             .iter()
             .map(|&(_, owner)| vec![schedule.queues[owner].worker])
             .collect();
+        schedule.shedding = true;
+        assert_eq!(
+            schedule.proportional(&workers, &units, &cold).as_ref(),
+            Some(&split)
+        );
+        assert_eq!(schedule.proportional(&workers, &units, &held), None);
+        schedule.shedding = false;
         assert_eq!(schedule.proportional(&workers, &units, &held), Some(split));
         for q in &mut schedule.queues {
             q.serve_us_per_byte = 0.01;
@@ -585,6 +604,7 @@ mod tests {
             locality: &locality,
             queues,
             uniform: false,
+            shedding: false,
         };
         let (assignments, _) = schedule.assign(&workers, units);
         assert_eq!(assignments[0].worker, last);
