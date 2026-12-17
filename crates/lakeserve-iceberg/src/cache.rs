@@ -131,6 +131,7 @@ impl std::fmt::Debug for IcebergMetadataCache {
 
 impl IcebergMetadataCache {
     /// Warm a refreshed catalog head through the same snapshot and manifest caches as scans.
+    /// Without the current schema ID, assume the highest schema ID is current.
     pub fn prefetch_refreshed_snapshot(
         self: &Arc<Self>,
         table_url: Url,
@@ -139,8 +140,31 @@ impl IcebergMetadataCache {
         format_version: crate::spec::FormatVersion,
         schemas: Arc<[crate::spec::Schema]>,
     ) -> Result<()> {
-        let promotions = schemas
-            .last()
+        let current = schemas.iter().map(|schema| schema.schema_id()).max();
+        self.prefetch_refreshed_snapshot_with_schema(
+            table_url,
+            store,
+            manifest_list,
+            format_version,
+            schemas,
+            current,
+        )
+    }
+
+    /// Warm a catalog head using its current schema and the full history for dropped fields.
+    /// As in the REST catalog, fall back to the last schema if the ID is absent or unknown.
+    pub fn prefetch_refreshed_snapshot_with_schema(
+        self: &Arc<Self>,
+        table_url: Url,
+        store: Arc<dyn object_store::ObjectStore>,
+        manifest_list: &str,
+        format_version: crate::spec::FormatVersion,
+        schemas: Arc<[crate::spec::Schema]>,
+        current_schema_id: Option<i32>,
+    ) -> Result<()> {
+        let promotions = current_schema_id
+            .and_then(|id| schemas.iter().find(|schema| schema.schema_id() == id))
+            .or_else(|| schemas.last())
             .map(|schema| DatePromotions::for_scan(format_version, schema, &schemas))
             .unwrap_or_default();
         let context = crate::io::StoreContext::new(store, &table_url)?

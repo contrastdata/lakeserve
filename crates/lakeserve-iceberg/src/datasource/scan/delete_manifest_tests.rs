@@ -956,9 +956,8 @@ async fn top_n_orders_dates_as_timestamps_without_changing_the_metadata_view() -
 
 #[tokio::test]
 async fn early_and_catalog_reads_warm_the_promoted_snapshot() -> Result<()> {
-    use super::snapshot_files::cached_manifest_list;
     let store = Arc::new(CountingStore::new(Duration::ZERO));
-    let (scan, _) = promoted_scan(
+    let (mut scan, mut metadata) = promoted_scan(
         &store,
         vec![
             dated_manifest("data", 1, 1, DataContentType::Data, None),
@@ -966,11 +965,25 @@ async fn early_and_catalog_reads_warm_the_promoted_snapshot() -> Result<()> {
         ],
     )
     .await?;
+    // The current schema need not be the last schema in the catalog response.
+    metadata.schemas.reverse();
+    scan.set_table_metadata(&metadata, false)?;
     let url = Url::parse(scan.table_uri()).unwrap();
     let path = scan.snapshot.as_ref().unwrap().manifest_list();
-    for catalog in [false, true] {
+    for (catalog, with_id) in [(false, false), (true, false), (true, true)] {
         let (context, cache) = session(&store, &scan);
-        if catalog {
+        if !catalog {
+            scan.load_snapshot_early(&context.state());
+        } else if with_id {
+            cache.prefetch_refreshed_snapshot_with_schema(
+                url.clone(),
+                store.clone(),
+                path,
+                scan.format_version,
+                scan.schema_history.clone(),
+                Some(metadata.current_schema_id),
+            )?;
+        } else {
             cache.prefetch_refreshed_snapshot(
                 url.clone(),
                 store.clone(),
@@ -978,8 +991,6 @@ async fn early_and_catalog_reads_warm_the_promoted_snapshot() -> Result<()> {
                 scan.format_version,
                 scan.schema_history.clone(),
             )?;
-        } else {
-            scan.load_snapshot_early(&context.state());
         }
         for _ in 0..1000 {
             cache.snapshots.run_pending_tasks().await;
@@ -989,12 +1000,10 @@ async fn early_and_catalog_reads_warm_the_promoted_snapshot() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         assert_eq!(cache.snapshot_entries(), 1);
-        assert!(
-            cached_manifest_list(&cache, &url, path, scan.date_promotions().clone())
-                .await
-                .is_some(),
-            "catalog: {catalog}"
-        );
+        let plan = scan.plan_files(&context.state(), &[], None).await?;
+        assert_eq!(plan.tasks.len(), 2);
+        cache.snapshots.run_pending_tasks().await;
+        assert_eq!(cache.snapshot_entries(), 1, "catalog: {catalog}");
     }
     Ok(())
 }

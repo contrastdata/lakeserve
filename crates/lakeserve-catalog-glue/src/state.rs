@@ -78,12 +78,13 @@ pub(crate) fn prefetch_changed_snapshot(
         .or_else(|| file_url_from_absolute_path(&metadata.location))
         .ok_or_else(|| CatalogError::InvalidArgument("invalid Iceberg table location".into()))?;
     let store = object_stores.get_store(&url)?;
-    metadata_cache.prefetch_refreshed_snapshot(
+    metadata_cache.prefetch_refreshed_snapshot_with_schema(
         url,
         store,
         list,
         metadata.format_version,
         metadata.schemas.clone().into(),
+        Some(metadata.current_schema_id),
     )?;
     Ok(())
 }

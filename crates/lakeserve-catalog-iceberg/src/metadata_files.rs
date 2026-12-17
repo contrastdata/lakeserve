@@ -89,8 +89,14 @@ impl TableMetadataFiles {
             .cloned()
             .map(Schema::try_from)
             .collect::<CatalogResult<Vec<_>>>()?;
-        self.cache
-            .prefetch_refreshed_snapshot(url, store, list, version, schemas.into())?;
+        self.cache.prefetch_refreshed_snapshot_with_schema(
+            url,
+            store,
+            list,
+            version,
+            schemas.into(),
+            metadata.current_schema_id,
+        )?;
         Ok(())
     }
 
