@@ -240,6 +240,26 @@ impl Metrics {
                 peers.served_micros,
             ),
             (
+                "lakeserve_block_cache_peer_served_cpu_nanos_total",
+                "Thread CPU nanoseconds polling cache reads for peers on Linux, excluding waiting and transport.",
+                peers.served_cpu_nanos,
+            ),
+            (
+                "lakeserve_block_cache_peer_fetching_reads_total",
+                "Reads answered by a peer that had to fetch the data.",
+                peers.fetching_reads,
+            ),
+            (
+                "lakeserve_block_cache_peer_fetching_read_bytes_total",
+                "Bytes read from peers that had to fetch the data.",
+                peers.fetching_read_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_fetching_read_micros_total",
+                "Microseconds waiting for reads answered by peers that had to fetch the data.",
+                peers.fetching_read_micros,
+            ),
+            (
                 "lakeserve_block_cache_peer_refused_total",
                 "Reads from other workers that the block cache declined: it could not serve them without waiting for its fetches, or serves as many as it may.",
                 peers.refused,

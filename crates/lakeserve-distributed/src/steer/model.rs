@@ -53,6 +53,26 @@ pub(crate) fn cold_costs(store_us: f64, store_slowdown: f64, peer_reads: bool) -
     }
 }
 
+/// Seconds per byte in the local cache. A range history identifies readers,
+/// not individual blocks still in RAM. Use the worker's measured mix of
+/// immediate reads (including the page cache) and blocking file reads.
+pub(crate) fn local_seconds(sample: ScanTimings) -> f64 {
+    let disk = f64::from(sample.disk_permille.min(1000)) / 1000.0;
+    let time = |rate: u64| if rate == 0 { 0.0 } else { 1.0 / rate as f64 };
+    (1.0 - disk) * time(sample.memory_bytes_per_second) + disk * time(sample.disk_bytes_per_second)
+}
+
+/// The owner's CPU occupied per byte. With no sample, retain the estimate
+/// for reading, encrypting and sending cached blocks on Graviton.
+pub(crate) fn serving_seconds(sample: ScanTimings) -> f64 {
+    match sample.served_bytes_per_cpu_second {
+        0 => 1.0 / 8e9,
+        // Polling excludes transport and work on blocking threads.
+        // It is a lower bound on the total cost to serve the bytes.
+        rate => (1.0 / rate as f64).max(1.0 / 8e9),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Priors {
     pub(crate) rate: f64,
@@ -60,6 +80,7 @@ pub(crate) struct Priors {
     pub(crate) cold_slowdown: f64,
     pub(crate) store_costs: (f64, f64),
     pub(crate) measure: bool,
+    pub(crate) measure_rate: bool,
 }
 
 impl Priors {
@@ -75,6 +96,7 @@ impl Priors {
             cold_us,
             cold_slowdown,
             store_costs,
+            measure_rate: options.dynamic_scans_prior_rate == defaults.dynamic_scans_prior_rate,
             measure: peers
                 && options.dynamic_scans_cold_us == defaults.dynamic_scans_cold_us
                 && options.dynamic_scans_cold_percent == defaults.dynamic_scans_cold_percent,
@@ -88,6 +110,12 @@ impl Priors {
         if sample.store_first_byte_us > 0 {
             self.store_costs.0 = STORE_ROUND_TRIPS * sample.store_first_byte_us as f64;
         }
+        // Fetch and CPU work overlap. A measured stream rate during
+        // execution already includes its reads, so only limit the prior.
+        let local = local_seconds(sample);
+        if self.measure_rate && local > 0.0 {
+            self.rate = self.rate.min(1.0 / local);
+        }
         if sample.held_read_us > 0 && sample.held_bytes_per_second > 0 {
             self.cold_us = sample.held_read_us as f64;
             self.cold_slowdown = 1.0 + self.rate / sample.held_bytes_per_second as f64;
@@ -95,6 +123,22 @@ impl Priors {
         self.cold_us = self.cold_us.min(self.store_costs.0);
         self.cold_slowdown = self.cold_slowdown.min(self.store_costs.1);
         self
+    }
+
+    /// The initial assignment can fetch through a remote owner. A later
+    /// steal asks only for held blocks and pays the direct store price on a miss.
+    pub(crate) fn through_owner(self, sample: ScanTimings) -> (f64, f64) {
+        if !self.measure || sample.fetching_read_us == 0 || sample.fetching_bytes_per_second == 0 {
+            return self.store_costs;
+        }
+        // The owner may already have a fetch in flight. Its read cannot beat
+        // a hit, and a late read races a direct store request.
+        (
+            (STORE_ROUND_TRIPS * sample.fetching_read_us as f64)
+                .clamp(self.cold_us, self.store_costs.0),
+            (1.0 + self.rate / sample.fetching_bytes_per_second as f64)
+                .clamp(self.cold_slowdown, self.store_costs.1),
+        )
     }
 
     pub(crate) fn speed(self, rate: f64) -> Speed {
@@ -745,6 +789,7 @@ mod tests {
             store_first_byte_us: 18_000,
             held_read_us: 4_000,
             held_bytes_per_second: 512 * MIB,
+            ..Default::default()
         });
         let measured = fallback.observed(timings);
         assert_eq!(measured.store_costs.0, 72_000.0);
@@ -765,6 +810,72 @@ mod tests {
         options.dynamic_scans_cold_us = 50_000;
         let manual = Priors::new(&options, true);
         assert_eq!(manual.observed(timings), manual);
+    }
+
+    #[test]
+    fn local_read_cost_is_the_byte_weighted_service_time_and_expires_with_the_report() {
+        let prior = Priors::new(&DistributedOptions::default(), true);
+        let mut sample = ScanTimings {
+            memory_bytes_per_second: 256 * MIB,
+            disk_bytes_per_second: 32 * MIB,
+            ..Default::default()
+        };
+        assert_eq!(prior.observed(Some(sample)).rate, prior.rate);
+        sample.disk_permille = 500;
+        let limited = prior.observed(Some(sample));
+        assert_eq!(limited.rate, (512 * MIB) as f64 / 9.0);
+        sample.disk_permille = 1000;
+        assert_eq!(prior.observed(Some(sample)).rate, (32 * MIB) as f64);
+        assert_eq!(prior.observed(None), prior);
+        let options = DistributedOptions {
+            dynamic_scans_prior_rate: 96 * MIB,
+            ..Default::default()
+        };
+        let explicit = Priors::new(&options, true);
+        assert_eq!(explicit.observed(Some(sample)).rate, explicit.rate);
+    }
+
+    #[test]
+    fn serving_a_block_costs_at_least_the_unmeasured_transport() {
+        let mut sample = ScanTimings::default();
+        assert_eq!(serving_seconds(sample), 1.0 / 8e9);
+        sample.served_bytes_per_cpu_second = 16_000_000_000;
+        assert_eq!(serving_seconds(sample), 1.0 / 8e9);
+        sample.served_bytes_per_cpu_second = 4_000_000_000;
+        assert_eq!(serving_seconds(sample), 1.0 / 4e9);
+    }
+
+    #[test]
+    fn a_fetch_in_progress_changes_only_the_price_through_the_owner() {
+        let prior = Priors::new(&DistributedOptions::default(), true);
+        let sample = ScanTimings {
+            store_first_byte_us: 20_000,
+            fetching_read_us: 8_000,
+            fetching_bytes_per_second: 256 * MIB,
+            ..Default::default()
+        };
+        let measured = prior.observed(Some(sample));
+        assert_eq!(measured.store_costs, (80_000.0, 2.0));
+        assert_eq!(measured.through_owner(sample), (32_000.0, 1.5));
+        assert_eq!(
+            measured.through_owner(ScanTimings::default()),
+            measured.store_costs
+        );
+        let quick = ScanTimings {
+            fetching_read_us: 10,
+            fetching_bytes_per_second: 4096 * MIB,
+            ..sample
+        };
+        assert_eq!(
+            measured.through_owner(quick),
+            (measured.cold_us, measured.cold_slowdown)
+        );
+        let late = ScanTimings {
+            fetching_read_us: 100_000,
+            fetching_bytes_per_second: MIB,
+            ..sample
+        };
+        assert_eq!(measured.through_owner(late), measured.store_costs);
     }
 
     #[test]

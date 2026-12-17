@@ -594,6 +594,12 @@ pub(super) struct BlockFiles {
     read_bytes: AtomicU64,
     /// The bytes of `read_bytes` read on blocking threads.
     blocking_read_bytes: AtomicU64,
+    memory_samples: AtomicU64,
+    memory_bytes: AtomicU64,
+    memory_nanos: AtomicU64,
+    disk_reads: AtomicU64,
+    disk_nanos: AtomicU64,
+
     write_bytes: AtomicU64,
     dropped_bytes: AtomicU64,
     /// The bytes of prefetched blocks kept for their first read, by key, with the address of the
@@ -723,6 +729,12 @@ impl BlockFiles {
             reads_without_waiting: AtomicBool::new(true),
             read_bytes: AtomicU64::new(0),
             blocking_read_bytes: AtomicU64::new(0),
+            memory_samples: AtomicU64::new(0),
+            memory_bytes: AtomicU64::new(0),
+            memory_nanos: AtomicU64::new(0),
+            disk_reads: AtomicU64::new(0),
+            disk_nanos: AtomicU64::new(0),
+
             write_bytes: AtomicU64::new(0),
             dropped_bytes: AtomicU64::new(0),
             held: Mutex::default(),
@@ -1018,12 +1030,31 @@ impl BlockFiles {
     /// without waiting for the disk to open files or read them; a miss may still start such a
     /// read, and take memory of the page cache for it, on this thread.
     pub(super) fn start_read(&self, mut read: PiecesRead) -> Result<Reading, BeyondEnd> {
+        // Sample the hot path without a shared counter or a clock read on every hit.
+        // A file satisfied by the OS page cache is also a memory read.
+        thread_local! { static HITS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+        let sample = HITS
+            .with(|n| {
+                let next = n.get().wrapping_add(1);
+                n.set(next);
+                next % 64 == 0
+            })
+            .then(Instant::now);
         if !read.copy_fetched() {
             return Err(BeyondEnd);
         }
         self.read_held(&mut read);
         Ok(match read.finish() {
-            Ok(bytes) => Reading::Read(bytes),
+            Ok(bytes) => {
+                if let Some(start) = sample {
+                    self.memory_nanos
+                        .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    self.memory_bytes
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    self.memory_samples.fetch_add(1, Ordering::Relaxed);
+                }
+                Reading::Read(bytes)
+            }
             Err(read) => Reading::Waiting(read),
         })
     }
@@ -1168,10 +1199,25 @@ impl BlockFiles {
             }
             Ok(read)
         };
-        self.runtime
+        let start = Instant::now();
+        let read = self
+            .runtime
             .spawn_blocking(finish)
             .await
-            .map_err(|e| ReadError::Failed(io::Error::other(e)))?
+            .map_err(|e| ReadError::Failed(io::Error::other(e)))??;
+        self.disk_nanos
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.disk_reads.fetch_add(1, Ordering::Relaxed);
+        Ok(read)
+    }
+
+    pub(super) fn read_stats(&self, stats: &mut super::PeerReadStats) {
+        stats.memory_samples = self.memory_samples.load(Ordering::Relaxed);
+        stats.memory_bytes = self.memory_bytes.load(Ordering::Relaxed).saturating_mul(64);
+        stats.memory_nanos = self.memory_nanos.load(Ordering::Relaxed).saturating_mul(64);
+        stats.disk_reads = self.disk_reads.load(Ordering::Relaxed);
+        stats.disk_bytes = self.blocking_read_bytes();
+        stats.disk_nanos = self.disk_nanos.load(Ordering::Relaxed);
     }
 
     /// Reads the rest of piece `at` of `read` from `open`, the file of its block `file`, waiting

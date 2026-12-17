@@ -68,8 +68,25 @@ impl ReadLocality {
 
     /// Records `worker` as a reader of what `reads` read.
     pub(crate) fn record<'a>(&self, worker: &str, reads: impl IntoIterator<Item = &'a RangeRead>) {
+        self.record_keys(worker, reads.into_iter().flat_map(read_keys).collect());
+    }
+
+    /// Workers that opened a file can have its footer even when they ran
+    /// the scan through a different worker's data cache. Serving columns
+    /// alone does not imply the owner ever opened the Parquet file.
+    pub(crate) fn opened(&self, worker: &str, reads: &[RangeRead]) {
+        self.record_keys(
+            worker,
+            reads.iter().map(|read| file_key(&read.location)).collect(),
+        );
+    }
+
+    pub(crate) fn openers(&self, location: &str) -> u64 {
+        self.generations().get(file_key(location))
+    }
+
+    fn record_keys(&self, worker: &str, keys: Vec<u64>) {
         let bit = worker_bit(worker);
-        let keys: Vec<u64> = reads.into_iter().flat_map(read_keys).collect();
         let mut generations = self.generations();
         for key in keys {
             if generations.current.len() >= GENERATION {
@@ -131,6 +148,11 @@ impl ReadLocality {
 /// The bit of a worker in the record's sets of readers.
 pub(crate) fn worker_bit(worker: &str) -> u64 {
     1 << (XxHash3_64::oneshot(worker.as_bytes()) % 64)
+}
+
+fn file_key(location: &str) -> u64 {
+    // A file range index never reaches the maximum byte offset.
+    key(location, u64::MAX, ALL_COLUMNS)
 }
 
 fn read_keys(read: &RangeRead) -> Vec<u64> {

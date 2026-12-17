@@ -171,6 +171,10 @@ Object store counters count requests to remote (S3) stores.
 | `lakeserve_block_cache_peer_served_total` | counter | | Reads of blocks this worker owns served to other workers. | Stable |
 | `lakeserve_block_cache_peer_served_bytes_total` | counter | | Bytes served to other workers. | Stable |
 | `lakeserve_block_cache_peer_served_micros_total` | counter | | Microseconds the block cache took to read what it served to other workers, from asking for it to its last byte. | Stable |
+| `lakeserve_block_cache_peer_served_cpu_nanos_total` | counter | | Thread CPU nanoseconds polling cache reads for peers on Linux, excluding waiting and transport. | Stable |
+| `lakeserve_block_cache_peer_fetching_reads_total` | counter | | Reads answered by a peer that had to fetch the data. | Stable |
+| `lakeserve_block_cache_peer_fetching_read_bytes_total` | counter | | Bytes read from peers that had to fetch the data. | Stable |
+| `lakeserve_block_cache_peer_fetching_read_micros_total` | counter | | Microseconds waiting for reads answered by peers that had to fetch the data. | Stable |
 | `lakeserve_block_cache_peer_refused_total` | counter | | Reads from other workers that the cache declined: it could not serve them without waiting for its fetches, or serves as many as it may at once. | Stable |
 | `lakeserve_block_cache_read_buffer_bytes` | gauge | | Bytes held by ranged reads until their readers release them. | Stable |
 | `lakeserve_block_cache_prefetch_held_bytes` | gauge | | Bytes of prefetched blocks kept in memory for their first reads. | Stable |

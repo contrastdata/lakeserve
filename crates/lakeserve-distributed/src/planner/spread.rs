@@ -48,11 +48,10 @@ use lakeserve_execution::options::DistributedOptions;
 use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::TaskCost;
 
-use super::placement::spread_owners;
+use super::placement::{Distribution, spread_owners};
 use super::split::{OWNER_SCORE_BUDGET, Split, owner_of, ranked_workers};
-use crate::cluster::Cluster;
 use crate::locality::{ReadLocality, worker_bit};
-use crate::steer::model::Priors;
+use crate::steer::model::{Priors, local_seconds, serving_seconds};
 use crate::task_times::Recent;
 #[cfg(doc)]
 use crate::task_times::TaskTimes;
@@ -80,12 +79,6 @@ const PEER_BYTES_PER_SECOND: f64 = 2e9;
 /// The first byte of a worker's reads from another worker's cache: owners read the blocks they
 /// held in 0.3 to 0.5 ms, before a round trip within the cluster.
 const PEER_LATENCY_SECONDS: f64 = 0.001;
-
-/// Decoded bytes a worker serves to others per second of a core from its cache: reading its
-/// files, encrypting and sending them, which takes the cores of the tasks running there. AES-GCM
-/// runs at several GB/s a core on Graviton4, and serving took under 1% of the cores of workers
-/// that served each other about 2 GB in a profiled run.
-const SERVE_BYTES_PER_CORE_SECOND: f64 = 8e9;
 
 /// What each task beyond the first adds to a query's time: its start, plan decoding and the
 /// gathering of its partial results.
@@ -145,7 +138,7 @@ impl Default for Read {
 fn distribute(
     workers: &[WorkerInfo],
     ranges: &[(&Split, Read)],
-    bound: f64,
+    distribution: Distribution<'_>,
 ) -> (Vec<usize>, Vec<Vec<usize>>) {
     #[derive(Default)]
     struct Leaf {
@@ -180,7 +173,7 @@ fn distribute(
         let mut participants = vec![partitioned.is_empty(); workers.len()];
         for (i, owner) in partitioned
             .into_iter()
-            .zip(spread_owners(workers, &splits, bound))
+            .zip(spread_owners(workers, &splits, distribution))
         {
             owners[i] = owner;
             runs[owner].push(i);
@@ -197,7 +190,7 @@ fn distribute(
 
 /// Chooses whether `splits`, which decode `decoded` bytes, run whole on one of `workers` or
 /// spread over the owners of their ranges, where spreading runs `stages` tasks on each worker
-/// and places ranges within `bound` of each worker's share. `recent` gives how busy each worker
+/// and places ranges according to `distribution`. `recent` gives how busy each worker
 /// is, and `locality` the readers of each range; with `peer_reads`, workers read the ranges they
 /// do not own from their owners' caches.
 #[expect(clippy::too_many_arguments)]
@@ -206,7 +199,7 @@ pub(super) fn choose(
     decoded: u64,
     stages: usize,
     workers: &[WorkerInfo],
-    bound: f64,
+    distribution: Distribution<'_>,
     recent: &[Recent],
     locality: &ReadLocality,
     memory: Option<Memory>,
@@ -263,7 +256,7 @@ pub(super) fn choose(
         .iter()
         .map(|shares| shares.iter().copied().fold(0.0, f64::max))
         .collect();
-    let (owners, runs) = distribute(workers, &splits, bound);
+    let (owners, runs) = distribute(workers, &splits, distribution);
     // A worker holds what it read, and is taken to hold what it owns and no worker is known to
     // have read, as owners do once a stage reads it.
     let mut held = vec![0u64; workers.len()];
@@ -330,7 +323,22 @@ pub(super) fn choose(
     let decode = measured.map_or(DECODE_BYTES_PER_CORE_SECOND, |seconds| {
         decoded.max(1) as f64 / (seconds - TASK_CORE_SECONDS)
     });
-    let cost = |shares: &[Share], stages| cost(shares, stages, workers, recent, decode);
+    // Ranges never read share the store across the cluster. Their
+    // reader does not get a shorter first byte by choosing whichever
+    // worker most recently happened to see the shortest request.
+    let mut first = recent
+        .iter()
+        .filter_map(|load| load.timings.map(|s| s.store_first_byte_us))
+        .filter(|&us| us > 0)
+        .collect::<Vec<_>>();
+    let middle = first.len() / 2;
+    let shared_start = if first.is_empty() {
+        FETCH_LATENCY_SECONDS
+    } else {
+        *first.select_nth_unstable(middle).1 as f64 / 1e6
+    };
+    let cost =
+        |shares: &[Share], stages| cost(shares, stages, workers, recent, decode, shared_start);
     // Whole, the work may run on any worker: the one that holds its ranges reads them warm, and
     // another fetches them, but may finish sooner if it waits less. Each is costed alike, and the
     // ranking puts the cheapest first, so that work that a busy worker holds goes to one less busy
@@ -438,8 +446,12 @@ pub(super) fn choose(
             regret = 0.0;
         }
     }
-    let memory = Memory { toward, regret };
     let spreads = chosen.rank.is_none();
+    let memory = Memory {
+        toward,
+        regret,
+        spreads,
+    };
     if let Some(rank) = chosen.rank {
         ranking[..=rank].rotate_right(1);
     }
@@ -483,14 +495,17 @@ enum Toward {
 pub(crate) struct Memory {
     toward: Toward,
     regret: f64,
+    spreads: bool,
 }
 
-/// Two successive whole executions must both support the extra CPU charge.
+/// Two whole executions confirm a price. Until then only the parallel
+/// portion of a first observation can pay for opening a scan elsewhere.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct History {
     at: Instant,
     last: f64,
     confirmed: f64,
+    provisional: f64,
     /// Savings toward a switch at the learned price belong only to this expression.
     pub(crate) placement: Memory,
 }
@@ -506,11 +521,21 @@ impl History {
         };
         let recent = previous.filter(|history| now.duration_since(history.at) < HISTORY_AGE);
         let confirmed = recent.map_or(0.0, |history| last.min(history.last));
+        // A cold start can include serial work opening files. Discount a full
+        // core for the duration of the task and amortize what remains over
+        // the two observations normally needed. A second, cheaper sample
+        // (including a blocked task) always supersedes this estimate.
+        let provisional = if recent.is_none() && last > 0.0 {
+            (last - sample.elapsed_us as f64 / 1e6) / 2.0
+        } else {
+            0.0
+        };
         log::debug!("whole execution {sample:?}, confirmed {confirmed:.6} core seconds");
         Self {
             at: now,
             last,
             confirmed,
+            provisional,
             placement: recent
                 .filter(|_| confirmed > 0.0)
                 .map(|history| history.placement)
@@ -527,25 +552,28 @@ impl History {
     /// enough additional CPU time to pay for opening the scan on a new worker.
     pub(super) fn price(
         self,
-        cluster: &Cluster,
+        recent: &[Recent],
         decoded: u64,
         workers: &[WorkerInfo],
         options: &DistributedOptions,
         peer_reads: bool,
     ) -> Option<f64> {
-        let seconds = self.seconds(Instant::now())?;
+        let now = Instant::now();
+        let seconds = self.seconds(now).or_else(|| {
+            (peer_reads && now.duration_since(self.at) < HISTORY_AGE && self.provisional > 0.0)
+                .then_some(self.provisional)
+        })?;
         let extra = seconds - TASK_CORE_SECONDS - decoded as f64 / DECODE_BYTES_PER_CORE_SECOND;
         if extra <= 0.0 {
             return None;
         }
-        if peer_reads {
-            let reports = cluster.routing();
+        // Once this expression spread, a change in store latency alone
+        // need not pay the opening cost again. The current locality and
+        // task costs still decide whether it should stay spread.
+        if peer_reads && !self.placement.spreads {
             let priors = Priors::new(options, true);
-            for worker in workers {
-                let timings = reports
-                    .get(&worker.id)
-                    .and_then(|report| report.routing.scan_timings);
-                let startup = priors.observed(timings).store_costs.0;
+            for (worker, load) in workers.iter().zip(recent) {
+                let startup = priors.observed(load.timings).store_costs.0;
                 if extra * 1e6 / f64::from(worker.cores.max(1)) <= startup {
                     return None;
                 }
@@ -639,6 +667,7 @@ fn cost(
     workers: &[WorkerInfo],
     recent: &[Recent],
     decode: f64,
+    shared_start: f64,
 ) -> (f64, Vec<f64>) {
     let nowhere = shares.iter().map(|share| share.nowhere).sum::<f64>() / FETCH_BYTES_PER_SECOND;
     let mut outcomes: Vec<Vec<f64>> = vec![vec![]; workers.len()];
@@ -649,22 +678,33 @@ fn cost(
         let cores = f64::from(info.cores.max(1));
         // Serving its ranges to the workers that read them takes the cores of the jobs running
         // on the owner.
-        taken += share.served / SERVE_BYTES_PER_CORE_SECOND / cores * recent.running;
+        let sample = recent.timings.unwrap_or_default();
+        taken += share.served * serving_seconds(sample) / cores * recent.running;
         if !share.tasked {
             continue;
         }
         tasks += stages;
         let core_seconds = (share.warm + share.peer + share.elsewhere + share.nowhere) / decode
             + TASK_CORE_SECONDS * stages as f64;
+        let store = match sample.store_first_byte_us {
+            0 => FETCH_LATENCY_SECONDS,
+            us => us as f64 / 1e6,
+        };
+        // Per-request rates include queueing and overlap. They price
+        // individual pieces, whereas this estimate models the aggregate
+        // throughput of a whole task with many concurrent streams.
         let time = TaskTime {
-            first: if share.elsewhere + share.nowhere > 0.0 {
-                FETCH_LATENCY_SECONDS
+            first: if share.nowhere > 0.0 {
+                shared_start
+            } else if share.elsewhere > 0.0 {
+                store
             } else if share.peer > 0.0 {
                 PEER_LATENCY_SECONDS
             } else {
                 0.0
             },
-            fetch: share.peer / PEER_BYTES_PER_SECOND
+            fetch: share.warm * local_seconds(sample) / cores
+                + share.peer / PEER_BYTES_PER_SECOND
                 + share.elsewhere / FETCH_BYTES_PER_SECOND
                 + if share.nowhere > 0.0 { nowhere } else { 0.0 },
             cpu: core_seconds / cores,
@@ -692,7 +732,7 @@ mod tests {
     use crate::test::worker;
 
     /// The default `fanout_load_bound`.
-    const BOUND: f64 = 1.25;
+    const BOUND: Distribution<'static> = Distribution::Bytes(1.25);
 
     fn splits(count: usize, bytes: u64) -> Vec<Split> {
         (0..count)
@@ -747,6 +787,7 @@ mod tests {
             },
             jobs,
             running: jobs,
+            timings: None,
         }
     }
 
@@ -854,6 +895,78 @@ mod tests {
         // The more stages spreading starts, the more it costs; past the time it saves, never.
         let staged = pick(&refs, 60 << 20, 100, &workers, &[0.0; 4], &locality, None);
         assert!(matches!(staged, Choice::Whole(_)), "{staged:?}");
+    }
+
+    #[test]
+    fn only_a_large_parallel_first_sample_can_pay_for_an_early_spread() {
+        let now = Instant::now();
+        let workers = [worker("a", 4), worker("b", 4)];
+        let options = DistributedOptions::default();
+        let price = |h: History, peers| {
+            h.price(
+                &[Recent::default(), Recent::default()],
+                1 << 20,
+                &workers,
+                &options,
+                peers,
+            )
+        };
+        let heavy = TaskCost {
+            cpu_us: 3_000_000,
+            elapsed_us: 1_000_000,
+        };
+        let first = History::observe(None, heavy, now);
+        assert_eq!(price(first, true), Some(1.0));
+        assert_eq!(price(first, false), None);
+        let expired = History {
+            at: now - HISTORY_AGE,
+            ..first
+        };
+        assert_eq!(price(expired, true), None);
+        let blocked = TaskCost {
+            cpu_us: 500_000,
+            ..heavy
+        };
+        assert_eq!(
+            price(History::observe(Some(first), blocked, now), true),
+            None
+        );
+        let serial = TaskCost {
+            elapsed_us: heavy.cpu_us,
+            ..heavy
+        };
+        assert_eq!(price(History::observe(None, serial, now), true), None);
+        assert_eq!(
+            price(History::observe(Some(first), heavy, now), true),
+            Some(3.0)
+        );
+    }
+
+    #[test]
+    fn a_warm_spread_does_not_pay_to_open_the_scan_again() {
+        let now = Instant::now();
+        let sample = TaskCost {
+            cpu_us: 200_000,
+            elapsed_us: 80_000,
+        };
+        let first = History::observe(None, sample, now);
+        let mut history = History::observe(Some(first), sample, now);
+        let workers = [worker("a", 4), worker("b", 4)];
+        let options = DistributedOptions::default();
+        let costs = |h: History| {
+            h.price(
+                &[Recent::default(), Recent::default()],
+                1 << 20,
+                &workers,
+                &options,
+                true,
+            )
+        };
+        assert_eq!(costs(history), None);
+        history.placement.spreads = true;
+        assert_eq!(costs(history), Some(0.2));
+        history.at = now - HISTORY_AGE;
+        assert_eq!(costs(history), None);
     }
 
     #[test]
@@ -1299,8 +1412,8 @@ mod tests {
         let busy: Vec<Recent> = [4.0, 0.0, 0.0, 0.0].map(loaded).to_vec();
         let idle = vec![Recent::default(); 4];
         let decode = DECODE_BYTES_PER_CORE_SECOND;
-        let (loaded_cost, _) = cost(&shares, 1, &workers, &busy, decode);
-        let (idle_cost, _) = cost(&shares, 1, &workers, &idle, decode);
+        let (loaded_cost, _) = cost(&shares, 1, &workers, &busy, decode, FETCH_LATENCY_SECONDS);
+        let (idle_cost, _) = cost(&shares, 1, &workers, &idle, decode, FETCH_LATENCY_SECONDS);
         // A second of a core of one of its eight, for each of the four jobs running there.
         assert!(
             (loaded_cost - idle_cost - 4.0 / 8.0).abs() < 1e-9,
