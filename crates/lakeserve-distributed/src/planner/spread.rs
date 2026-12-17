@@ -13,7 +13,8 @@
 //!
 //! - Where: the coordinator records the workers that read each column of each range
 //!   ([`ReadLocality`]). Of each range, the columns the work reads are warm on the workers that read
-//!   them, and cold elsewhere: a worker that other queries had read some of them on holds that part.
+//!   them. For a measured local scan on one host, the workers also share the OS page cache.
+//!   Otherwise a column is cold on a worker that has not read it, unless a peer serves it.
 //!   What no worker is known to have read is cold anywhere: spreading it is not credited with
 //!   fetching it faster, so work whose data is nowhere warm stays whole, and is warm on its worker
 //!   when it runs again. Data starts out warm on its owners when it is written through the cluster,
@@ -97,6 +98,8 @@ pub(super) enum Choice {
     Whole(Vec<(usize, u64)>),
     /// Over the owners of its ranges, as a fanned-out stage is placed.
     Spread,
+    /// Only the idle scan benefits from spreading over shared file pages.
+    SharedPages,
 }
 
 /// What a worker would do of one way of running the work, in decoded bytes.
@@ -188,11 +191,18 @@ fn distribute(
     (owners, runs)
 }
 
+/// How a worker reads a column that only another worker has read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fetch {
+    Store,
+    Peer,
+    PageCache,
+}
+
 /// Chooses whether `splits`, which decode `decoded` bytes, run whole on one of `workers` or
 /// spread over the owners of their ranges, where spreading runs `stages` tasks on each worker
 /// and places ranges according to `distribution`. `recent` gives how busy each worker
-/// is, and `locality` the readers of each range; with `peer_reads`, workers read the ranges they
-/// do not own from their owners' caches.
+/// is, and `locality` the readers of each range.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn choose(
     mut splits: Vec<(&Split, Read)>,
@@ -203,7 +213,7 @@ pub(super) fn choose(
     recent: &[Recent],
     locality: &ReadLocality,
     memory: Option<Memory>,
-    peer_reads: bool,
+    fetch: Fetch,
     measured: Option<f64>,
 ) -> (Choice, Vec<f64>, Memory) {
     // As `by_owned_bytes` bounds the rendezvous scores of a task: past the budget, the largest
@@ -270,9 +280,9 @@ pub(super) fn choose(
     // With peer reads, the owner of each range, whose cache a worker reads it from.
     let owner: Vec<Option<usize>> = splits
         .iter()
-        .map(|(split, _)| match peer_reads {
-            true => owner_of(workers, location(&split.file), split.range),
-            false => None,
+        .map(|(split, _)| match fetch {
+            Fetch::Peer => owner_of(workers, location(&split.file), split.range),
+            _ => None,
         })
         .collect();
     // What each worker would do, its ranges where they are held now or, `warmed`, once it read
@@ -369,7 +379,8 @@ pub(super) fn choose(
     };
     ranking.sort_by(|&a, &b| rank_cost(a).total_cmp(&rank_cost(b)));
     let whole = wholes[ranking[0]].0;
-    let (spread, spread_idle) = cost(&shares(None, false), stages);
+    let mut distributed = shares(None, false);
+    let (spread, spread_idle) = cost(&distributed, stages);
     log::debug!(
         "{} ranges decoding {decoded} bytes in {stages} stages ({} reads), recent {:?}: whole on {} {whole:.4} s, \
          spread {spread:.4} s",
@@ -455,7 +466,27 @@ pub(super) fn choose(
     if let Some(rank) = chosen.rank {
         ranking[..=rank].rotate_right(1);
     }
-    let read = shares(Some(ranking[0]), false)[ranking[0]];
+    // Keep accumulating savings toward the ordinary switch. Until it pays
+    // for itself, only this idle scan can borrow the other workers' file
+    // pages. Compare both placements at that price and leave unread columns
+    // cold. Once the ordinary choice spreads, record its readers as usual.
+    let mut single = shares(Some(ranking[0]), false);
+    let read = single[ranking[0]];
+    if !spreads && fetch == Fetch::PageCache {
+        for share in single.iter_mut().chain(&mut distributed) {
+            share.warm += share.elsewhere;
+            share.elsewhere = 0.0;
+        }
+        let (shared, idle) = cost(&distributed, stages);
+        let whole = cost(&single, 1).0;
+        if shared < whole {
+            log::debug!(
+                "spread over shared file pages: whole {whole:.4} s, spread {shared:.4} s, {:.0} bytes warm",
+                single[ranking[0]].warm
+            );
+            return (Choice::SharedPages, idle, memory);
+        }
+    }
     log::debug!(
         "{}: whole on {} would read {:.0} bytes warm, {:.0} from their owners' caches, {:.0} that \
          other workers hold, {:.0} that none read",
@@ -773,7 +804,7 @@ mod tests {
             &recent,
             locality,
             previous,
-            false,
+            Fetch::Store,
             None,
         )
         .0
@@ -1002,7 +1033,7 @@ mod tests {
                 recent,
                 &locality,
                 None,
-                true,
+                Fetch::Peer,
                 measured,
             );
             order(&choice)
@@ -1090,7 +1121,7 @@ mod tests {
     fn order(choice: &Choice) -> Vec<usize> {
         match choice {
             Choice::Whole(ranking) => ranking.iter().map(|&(worker, _)| worker).collect(),
-            Choice::Spread => vec![],
+            Choice::Spread | Choice::SharedPages => vec![],
         }
     }
 
@@ -1147,7 +1178,7 @@ mod tests {
             &recent,
             &locality,
             None,
-            false,
+            Fetch::Store,
             None,
         );
         assert!(idle[1] > idle[3] + 0.1, "{idle:?}");
@@ -1174,7 +1205,7 @@ mod tests {
                 recent,
                 &locality,
                 None,
-                false,
+                Fetch::Store,
                 None,
             );
             order(&chosen.0)
@@ -1248,7 +1279,7 @@ mod tests {
                 &[loaded(jobs), loaded(0.0)],
                 &locality,
                 memory,
-                false,
+                Fetch::Store,
                 None,
             );
             (order(&choice).first().copied(), kept)
@@ -1303,7 +1334,7 @@ mod tests {
                 &idle,
                 &locality,
                 memory,
-                false,
+                Fetch::Store,
                 None,
             );
             runs += 1;
@@ -1332,6 +1363,37 @@ mod tests {
     }
 
     #[test]
+    fn sharing_file_pages_leaves_unread_columns_cold() {
+        let workers = [worker("a", 4), worker("b", 4)];
+        let mut splits = splits(2, 32 << 20);
+        let locality = ReadLocality::default();
+        for split in &mut splits {
+            split.columns = ["x".into()].into();
+        }
+        locality.record("a", &split::reads(&splits)[..]);
+        for split in &mut splits {
+            split.columns = ["x".into(), "y".into()].into();
+        }
+        let refs = splits.iter().collect::<Vec<_>>();
+        let (choice, idle, _) = choose(
+            partitioned(&refs),
+            64 << 20,
+            1,
+            &workers,
+            BOUND,
+            &[Recent::default(), Recent::default()],
+            &locality,
+            None,
+            Fetch::PageCache,
+            Some(0.2),
+        );
+        assert_eq!(order(&choice)[0], 0);
+        let cold_half = FETCH_LATENCY_SECONDS + (32 << 20) as f64 / FETCH_BYTES_PER_SECOND;
+        assert!((idle[0] - cold_half).abs() < 1e-9);
+        assert!(idle[1] > cold_half);
+    }
+
+    #[test]
     fn a_busy_owner_gives_small_work_to_an_idle_worker_that_reads_its_cache() {
         let workers = workers();
         let splits = splits(1, 16 << 20);
@@ -1341,7 +1403,7 @@ mod tests {
         let mut jobs = [0.0; 4];
         jobs[owner] = 6.0;
         let recent: Vec<Recent> = jobs.map(loaded).to_vec();
-        let first = |peer_reads| {
+        let first = |fetch| {
             let chosen = choose(
                 partitioned(&refs),
                 64 << 20,
@@ -1351,15 +1413,15 @@ mod tests {
                 &recent,
                 &locality,
                 None,
-                peer_reads,
+                fetch,
                 None,
             );
             order(&chosen.0).first().copied()
         };
         // Fetched from object storage, the range costs another worker more than the owner's wait.
-        assert_eq!(first(false), Some(owner));
+        assert_eq!(first(Fetch::Store), Some(owner));
         // From the owner's cache, it costs less.
-        assert!(first(true).is_some_and(|worker| worker != owner));
+        assert!(first(Fetch::Peer).is_some_and(|worker| worker != owner));
     }
 
     #[test]
@@ -1370,7 +1432,7 @@ mod tests {
         let owner = owner_of(&workers, "t/0.parquet", 0).unwrap_or(usize::MAX);
         let locality = read_by_owners(&workers, &[&splits]);
         let idle = vec![Recent::default(); 4];
-        let times = |peer_reads| {
+        let times = |fetch| {
             let (choice, times, _) = choose(
                 partitioned(&refs),
                 64 << 20,
@@ -1380,13 +1442,13 @@ mod tests {
                 &idle,
                 &locality,
                 None,
-                peer_reads,
+                fetch,
                 None,
             );
             assert_eq!(order(&choice).first(), Some(&owner));
             times
         };
-        let (fetching, reading) = (times(false), times(true));
+        let (fetching, reading) = (times(Fetch::Store), times(Fetch::Peer));
         for (worker, (fetching, reading)) in fetching.iter().zip(&reading).enumerate() {
             match worker == owner {
                 true => assert_eq!(reading, fetching),
