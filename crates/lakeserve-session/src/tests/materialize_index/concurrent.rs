@@ -93,6 +93,7 @@ impl ObjectStore for PauseUpload {
 
 async fn overlap(sql: &str, built: usize) -> Result<Tables> {
     let tables = Tables::new()?;
+    tables.set_text_indexes(true);
     let gate = Arc::new(PauseUpload::default());
     tables
         .session
