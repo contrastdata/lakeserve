@@ -1011,6 +1011,16 @@ fn whole_or_spread<'a>(
     } else {
         placement::Distribution::Bytes(split::load_bound(options.fanout_load_bound, peer_reads))
     };
+    // Only a confirmed price for an isolated scan can use the host's page cache.
+    // Keep the ordinary locality estimate for unmeasured work and under load.
+    let fetch = if peer_reads {
+        spread::Fetch::Peer
+    } else if measured.is_some() && scan.is_some_and(|(_, scans)| scans.shares_page_cache(workers))
+    {
+        spread::Fetch::PageCache
+    } else {
+        spread::Fetch::Store
+    };
     let (choice, idle, memory) = spread::choose(
         splits,
         decoded,
@@ -1020,7 +1030,7 @@ fn whole_or_spread<'a>(
         &recent,
         cluster.locality(),
         previous,
-        peer_reads,
+        fetch,
         measured,
     );
     if weighing == Weighing::Place {
@@ -1832,6 +1842,28 @@ struct SingleWorkerScans<'a> {
 impl<'a> SingleWorkerScans<'a> {
     fn ranges(&self) -> usize {
         self.splits.iter().map(|(_, splits)| splits.len()).sum()
+    }
+
+    /// Workers on one host share the kernel page cache for local files. Use their
+    /// advertised mesh addresses as a placement hint, leaving unknown hosts out.
+    fn shares_page_cache(&self, workers: &[WorkerInfo]) -> bool {
+        if self.files.is_empty() || !self.files.iter().all(|&(url, _)| url == "file:///") {
+            return false;
+        }
+        let mut hosts = workers.iter().map(|worker| {
+            worker
+                .address
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|addr| addr.ip())
+        });
+        let Some(Some(first)) = hosts.next() else {
+            return false;
+        };
+        !first.is_unspecified()
+            && hosts.all(|host| {
+                host.is_some_and(|ip| ip == first || (first.is_loopback() && ip.is_loopback()))
+            })
     }
 
     /// The bytes placement weighs these scans by: what their joins see, the scans as their own

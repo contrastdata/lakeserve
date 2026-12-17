@@ -1106,6 +1106,86 @@ async fn learning_must_cover_the_cost_of_opening_a_scan_on_new_workers() {
 }
 
 #[tokio::test]
+async fn measured_local_scans_can_share_file_pages_without_sharing_cpu_history() {
+    let mut workers = [worker("a", 4), worker("b", 4)];
+    workers[0].address = "127.0.0.1:1".into();
+    workers[1].address = "[::1]:2".into();
+    let options = DistributedOptions::default();
+    let placer = planner(&workers, &options).await;
+    let cluster = &placer.query.cluster;
+    let scan = files_of("t", 12, 8 << 20);
+    let scans = SingleWorkerScans::of(&scan, 0).unwrap().unwrap();
+    let reads = split::reads(&scans.splits[0].1);
+    let weigh = |workers: &[WorkerInfo]| {
+        single_worker_ranking(
+            cluster,
+            &scan,
+            &scans,
+            true,
+            workers,
+            &options,
+            Weighing::Predict,
+        )
+    };
+    let key = weigh(&workers).work.unwrap();
+    let sample = lakeserve_mesh::proto::TaskCost {
+        cpu_us: 200_000,
+        elapsed_us: 60_000,
+    };
+    // A confirmed CPU price alone cannot make unseen columns cheap.
+    cluster.observe_work(key, sample);
+    assert!(weigh(&workers).measured.is_none());
+    cluster.observe_work(key, sample);
+    assert!(weigh(&workers).ranking.is_some());
+
+    // One worker has read every range. Opening half of them from object storage
+    // would cost much more than the CPU time that spreading can save.
+    cluster.locality().record("a", &reads[..]);
+    let local = weigh(&workers);
+    assert_eq!(local.measured, Some(0.2));
+    assert!(local.ranking.is_none());
+    let mut remote = workers.clone();
+    remote[1].address = "192.0.2.1:2".into();
+    assert!(weigh(&remote).ranking.is_some());
+    let different = count_of(Arc::clone(&scan));
+    assert!(
+        single_worker_ranking(
+            cluster,
+            &different,
+            &scans,
+            true,
+            &workers,
+            &options,
+            Weighing::Predict
+        )
+        .ranking
+        .is_some()
+    );
+    let _running = cluster.start_task("b");
+    assert!(weigh(&workers).ranking.is_some());
+}
+
+#[test]
+fn shared_pages_require_local_files_and_known_worker_addresses_on_one_host() {
+    let mut workers = [worker("a", 4), worker("b", 4)];
+    let scan = files_of("t", 2, 1 << 20);
+    let mut scans = SingleWorkerScans::of(&scan, 0).unwrap().unwrap();
+    assert!(!scans.shares_page_cache(&workers));
+    workers[0].address = "192.0.2.1:1".into();
+    workers[1].address = "192.0.2.1:2".into();
+    assert!(scans.shares_page_cache(&workers));
+    for other in ["", "unknown:2", "0.0.0.0:2", "192.0.2.2:2"] {
+        workers[1].address = other.into();
+        assert!(!scans.shares_page_cache(&workers));
+    }
+    workers[1].address = "192.0.2.1:2".into();
+    for store in ["s3://bucket/", "file://other/", "memory:///"] {
+        scans.files[1].0 = store;
+        assert!(!scans.shares_page_cache(&workers));
+    }
+}
+
+#[tokio::test]
 async fn only_the_measured_query_spreads_its_small_scan() {
     let workers = [
         worker("a", 4),
