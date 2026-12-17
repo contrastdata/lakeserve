@@ -277,6 +277,14 @@ impl MaterializePlan {
     }
 }
 
+/// Keep each entry in the manifest that owns it. Only the file builds run across
+/// manifest boundaries, within the group of manifests already decoded.
+struct Selected<'a> {
+    parent: &'a ManifestFile,
+    manifest: Manifest,
+    files: Vec<usize>,
+}
+
 struct Batch<'a> {
     store: &'a StoreContext,
     field: IndexedField,
@@ -343,12 +351,12 @@ impl Batch<'_> {
         selected
     }
 
-    /// Keep at most two payloads in the query pool. Hand each upload to the
-    /// commit's cleanup guard before another await can cancel the procedure.
+    /// A file per manifest is common after small appends. Fill the same two build
+    /// slots from the entire group, without increasing the number of live payloads.
+    /// Register every upload for cleanup before the next cancellation point.
     async fn build_files(
         &self,
-        manifest: &mut Manifest,
-        selected: Vec<usize>,
+        selected: &mut [Selected<'_>],
         uploads: &mut UncommittedFiles,
         results: &mut Results,
     ) -> Result<()> {
@@ -356,22 +364,27 @@ impl Batch<'_> {
             (self.store, self.field, &self.verifier, &self.writer);
         let mut receipts = vec![];
         {
-            let entries = manifest.entries();
-            let builds = stream::iter(selected)
-                .map(|i| async move {
-                    let file = &entries[i].data_file;
+            let files = selected
+                .iter()
+                .enumerate()
+                .flat_map(|(m, group)| group.files.iter().map(move |&i| (m, i)))
+                .collect::<Vec<_>>();
+            let manifests = &*selected;
+            let builds = stream::iter(files)
+                .map(|key @ (m, i)| async move {
+                    let file = &manifests[m].manifest.entries()[i].data_file;
                     if unknown(file, field.field_id)
                         && let Some(index) = verifier.check(store, file).await
                         && index.covers(field)
                     {
-                        return Ok((i, Build::Reuse(index)));
+                        return Ok((key, Build::Reuse(index)));
                     }
                     let (bytes, memory) = writer.materialize(store, file).await?;
-                    Ok::<_, DataFusionError>((i, Build::New(bytes, memory)))
+                    Ok::<_, DataFusionError>((key, Build::New(bytes, memory)))
                 })
-                .buffered(2);
+                .buffer_unordered(2);
             let mut builds = std::pin::pin!(builds);
-            while let Some((i, build)) = builds.try_next().await? {
+            while let Some((key, build)) = builds.try_next().await? {
                 let index = match build {
                     Build::Reuse(index) => {
                         results.reused += 1;
@@ -394,11 +407,12 @@ impl Batch<'_> {
                         index
                     }
                 };
-                receipts.push((i, index));
+                receipts.push((key, index));
             }
         }
-        for (i, index) in receipts {
-            Arc::make_mut(&mut manifest.entries[i]).data_file.text_index = Some(Box::new(index));
+        for ((m, i), index) in receipts {
+            let entry = &mut selected[m].manifest.entries[i];
+            Arc::make_mut(entry).data_file.text_index = Some(Box::new(index));
         }
 
         Ok(())
@@ -411,13 +425,11 @@ impl Batch<'_> {
 /// waits for that same permit to re-read or replace a selected manifest.
 fn manifest_reads<T, F: Future<Output = Result<T>>>(
     reads: impl Iterator<Item = F>,
-) -> impl Stream<Item = Result<T>> {
+) -> impl Stream<Item = Result<Vec<T>>> {
     async_stream::try_stream! {
         let mut reads = reads.peekable();
         while reads.peek().is_some() {
-            for entry in future::try_join_all(reads.by_ref().take(8)).await? {
-                yield entry;
-            }
+            yield future::try_join_all(reads.by_ref().take(8)).await?;
         }
     }
 }
@@ -487,28 +499,39 @@ pub(crate) async fn execute(
         (0..manifests.len()).map(|i| plan.read(&store, &cache, base, &manifests[i])),
     );
     let mut reads = std::pin::pin!(reads);
-    while let Some(read) = reads.try_next().await? {
-        let Some((manifest, spec, entries)) = read else {
-            continue;
-        };
-        let selected = batch.select(plan, &entries, spec, &mut results).await;
-        if plan.dry_run || selected.is_empty() {
-            if let Entries::Full(full) = entries {
-                manifest.remember_existing(&cache.manifests, full).await;
+    while let Some(group) = reads.try_next().await? {
+        let mut selected = vec![];
+        for (manifest, spec, entries) in group.into_iter().flatten() {
+            let files = batch.select(plan, &entries, spec, &mut results).await;
+            if plan.dry_run || files.is_empty() {
+                if let Entries::Full(full) = entries {
+                    manifest.remember_existing(&cache.manifests, full).await;
+                }
+                continue;
             }
-            continue;
+            let parent = &manifest.entry;
+            let manifest = entries
+                .full(&store, parent, base.format_version, &files)
+                .await?;
+            selected.push(Selected {
+                parent,
+                manifest,
+                files,
+            });
         }
-        let parent = &manifest.entry;
-        let mut full = entries
-            .full(&store, parent, base.format_version, &selected)
-            .await?;
-        let count = selected.len();
         batch
-            .build_files(&mut full, selected, &mut uploads, &mut results)
+            .build_files(&mut selected, &mut uploads, &mut results)
             .await?;
-        changes
-            .replace(&store, &url, &mut uploads, parent, full, count)
-            .await?;
+        for Selected {
+            parent,
+            manifest,
+            files,
+        } in selected
+        {
+            changes
+                .replace(&store, &url, &mut uploads, parent, manifest, files.len())
+                .await?;
+        }
     }
     if plan.dry_run || results.selected_files == 0 {
         return results.output(invocation);
@@ -548,8 +571,8 @@ mod tests {
             }
         }));
         let mut reads = std::pin::pin!(reads);
-        for i in 0..17 {
-            assert_eq!(reads.try_next().await?, Some(i));
+        for group in (0..17).collect::<Vec<_>>().chunks(8) {
+            assert_eq!(reads.try_next().await?.as_deref(), Some(group));
             assert!(pool.try_acquire().is_ok());
         }
         assert_eq!(reads.try_next().await?, None);

@@ -354,6 +354,48 @@ async fn a_changed_snapshot_or_a_reused_column_name_cannot_mislabel_rows() -> Re
 }
 
 #[tokio::test]
+async fn a_batch_preserves_file_identity_and_limits_across_manifest_groups() -> Result<()> {
+    let tables = table().await?;
+    // Separate appends with distinct row counts. One batch crosses the group
+    // of eight manifest reads and can finish the builds in any order.
+    for n in 0..10 {
+        tables
+            .sql(&format!(
+                "INSERT INTO logs SELECT {n}, 'word{n}', 'team' FROM range(0, {}, 1, 1)",
+                (n + 1) * 100
+            ))
+            .await?;
+    }
+    tables
+        .sql("CREATE INDEX words ON logs USING text (body)")
+        .await?;
+    let before = snapshots(&tables).await?.len();
+    assert_eq!(
+        report(
+            &tables,
+            "ALTER TABLE logs MATERIALIZE INDEX words LIMIT 9",
+            WORK
+        )
+        .await?,
+        ["9|9|0|1|0"]
+    );
+    let coverage = &[
+        "total_files",
+        "indexed_files",
+        "missing_files",
+        "unreadable_files",
+    ];
+    assert_eq!(report(&tables, VERIFY, coverage).await?, ["10|9|1|0"]);
+    assert_eq!(snapshots(&tables).await?.len(), before + 1);
+    assert_eq!(report(&tables, BUILD, WORK).await?, ["1|1|0|0|0"]);
+    assert_eq!(report(&tables, VERIFY, coverage).await?, ["10|10|0|0"]);
+    assert_eq!(snapshots(&tables).await?.len(), before + 2);
+    let query = "SELECT id, count(*) FROM logs WHERE has_token(body, 'word0') OR has_token(body, 'word9') GROUP BY id ORDER BY id";
+    assert_eq!(rows_of(&tables.sql(query).await?)?, ["0|100", "9|1000"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn storage_reads_follow_the_projected_columns_and_each_companion_is_checked_once()
 -> Result<()> {
     use lakeserve_storage::{CountingObjectStore, ObjectStoreCounters};
