@@ -237,6 +237,98 @@ fn identity_partition_schema(partition_type: PrimitiveType) -> IcebergSchema {
         .expect("partition schema")
 }
 
+#[tokio::test]
+async fn scans_reuse_the_first_and_next_commits_after_dropping_a_timestamp() -> Result<()> {
+    use crate::cache::with_metadata_cache;
+    use crate::datasource::IcebergScan;
+
+    let url = Url::parse("file:///tmp/commit-history/").expect("table URL");
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let ctx = StoreContext::new(Arc::clone(&store), &url)?;
+    let context = SessionContext::new_with_config(with_metadata_cache(Default::default()));
+    context.register_object_store(&url, Arc::clone(&store));
+    let cache = IcebergMetadataCache::of(context.state().config())?;
+    let part = NestedField::optional(2, "part", Type::Primitive(PrimitiveType::Int));
+    let schema = IcebergSchema::builder()
+        .with_fields([
+            NestedField::optional(1, "ts", Type::Primitive(PrimitiveType::Timestamp)).into(),
+            part.clone().into(),
+        ])
+        .build()
+        .expect("schema");
+    let spec = identity_partition_spec();
+    let bootstrap = crate::operations::bootstrap::bootstrap_empty_table_metadata(
+        &url,
+        &ctx,
+        schema,
+        spec.clone(),
+        &[("format-version".into(), "3".into())],
+        NewTableMetadataStyle::Hadoop,
+    )
+    .await?;
+    let mut metadata = bootstrap.table_metadata;
+    metadata.schemas.push(
+        IcebergSchema::builder()
+            .with_schema_id(1)
+            .with_fields([part.into()])
+            .build()
+            .expect("schema without ts"),
+    );
+    metadata.current_schema_id = 1;
+    ctx.prefixed
+        .put(
+            &Path::from(bootstrap.metadata_file),
+            metadata.to_json().expect("metadata").into(),
+        )
+        .await?;
+
+    for n in 1..=2 {
+        let file = partitioned_data_file(&format!("{url}data/{n}.parquet"), spec.spec_id(), n);
+        let actions = vec![
+            encode_add_data_files(vec![file])?,
+            encode_commit_meta(CommitMeta {
+                table_uri: url.to_string(),
+                row_count: 1,
+                ..Default::default()
+            })?,
+        ];
+        let input = MemorySourceConfig::try_new_exec(&[actions], iceberg_action_schema()?, None)?;
+        let commit =
+            IcebergCommitExec::new(input, url.clone(), None, SnapshotUpdateKind::FastAppend);
+        commit
+            .execute(0, context.task_ctx())?
+            .next()
+            .await
+            .expect("commit result")?;
+        let location = crate::table::find_latest_metadata_file(&store, &url).await?;
+        let bytes = load_metadata_file_bytes(&store, &location).await?;
+        let head = TableMetadata::from_json(&bytes).expect("metadata");
+        let snapshot = head.current_snapshot().expect("snapshot");
+        assert_eq!(snapshot.snapshot_id(), commit.snapshot_id());
+        let mut scan = IcebergScan::new(
+            &url,
+            head.current_schema().expect("schema").clone(),
+            snapshot.clone(),
+            head.partition_specs.clone(),
+            head.default_spec_id,
+        )?;
+        scan.set_table_metadata(&head, false)?;
+        for _ in 0..1000 {
+            cache.snapshots.run_pending_tasks().await;
+            if cache.snapshot_entries() >= n as u64 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(cache.snapshot_entries(), n as u64);
+        let planned = scan.plan_files(&context.state(), &[], None).await?;
+        assert_eq!(planned.tasks.len(), n as usize);
+        cache.snapshots.run_pending_tasks().await;
+        assert_eq!(cache.snapshot_entries(), n as u64, "scan after commit {n}");
+    }
+    Ok(())
+}
+
 #[test]
 fn dynamic_partition_overwrite_removes_only_touched_live_partitions() {
     let spec = identity_partition_spec();

@@ -293,7 +293,7 @@ async fn commit(
 ) -> Result<()> {
     let table_url = Url::parse(scan.table_uri()).expect("table URL");
     let objects = StoreContext::new(Arc::clone(store) as _, &table_url)?.prefixed;
-    let mut list = ManifestListWriter::new();
+    let mut entries = Vec::with_capacity(manifests.len());
     // Use each commit's sequence number as its snapshot ID.
     let sequence = manifests
         .iter()
@@ -369,7 +369,19 @@ async fn commit(
             .into_manifest_file(location(&path), manifest.sequence_number, snapshot_id)
             .expect("manifest file");
         entry.manifest_length = length;
-        if scan.format_version == FormatVersion::V3 && entry.content == ManifestContentType::Data {
+        if manifest.without_summaries {
+            entry.partitions = None;
+        }
+        entries.push(entry);
+    }
+    if scan.format_version == FormatVersion::V3 {
+        // Allocate row IDs in commit order, independently of the manifest list order.
+        let mut data = entries
+            .iter_mut()
+            .filter(|entry| entry.content == ManifestContentType::Data)
+            .collect::<Vec<_>>();
+        data.sort_by_key(|entry| entry.sequence_number);
+        for entry in data {
             entry.first_row_id = Some(next_row_id);
             let rows = entry.added_rows_count.unwrap_or(0) + entry.existing_rows_count.unwrap_or(0);
             next_row_id += rows;
@@ -377,9 +389,9 @@ async fn commit(
                 added_rows += rows;
             }
         }
-        if manifest.without_summaries {
-            entry.partitions = None;
-        }
+    }
+    let mut list = ManifestListWriter::new();
+    for entry in entries {
         list.append(entry);
     }
     let first_row_id =
@@ -820,6 +832,13 @@ async fn an_out_of_range_date_in_a_listing_is_not_a_timestamp_bound() -> Result<
         .iter()
         .find(|task| task.data_file.file_path.ends_with("/data"))
         .unwrap();
+    assert_eq!(old.data_file.first_row_id, Some(0));
+    let new = planned
+        .tasks
+        .iter()
+        .find(|task| task.data_file.file_path.ends_with("/new"))
+        .unwrap();
+    assert_eq!(new.data_file.first_row_id, Some(10));
     assert_eq!(
         list.bounds(&old.data_file, &column, &specs),
         (None, None, None)
