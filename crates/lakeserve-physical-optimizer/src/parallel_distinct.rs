@@ -6,10 +6,11 @@
 
 use std::sync::Arc;
 
+use datafusion::arrow::array::MAX_INLINE_VIEW_LEN;
 use datafusion::arrow::datatypes::{DataType, Schema};
-use datafusion::common::Result;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::{Result, Statistics};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -231,7 +232,7 @@ fn rewrite(
         encoded_size(files, index)
     };
     if filtered {
-        if !compact_groups(groups, &schema, rows, &bytes)? {
+        if !compact_groups(groups, &schema, &stats, rows, &bytes)? {
             return Ok(None);
         }
     } else {
@@ -273,13 +274,13 @@ fn rewrite(
     combine(last, partial, Arc::clone(value), rows, query_memory)
 }
 
-// A compact key suggests concentration, but a tiny column can also mean
-// sorted runs or almost no qualifying rows. Require a nontrivial amount of
-// key data as well as at most two encoded bits per input row in total.
-// Limit the pair to one string and two fixed-width words, including the ID.
+// The fused pair can have one string and two fixed-width words including
+// the ID. Long strings add out-of-line copies to the exchange. The lexical
+// bounds are two observations of length, not a bound on every string.
 fn compact_groups(
     groups: &PhysicalGroupBy,
     schema: &Schema,
+    stats: &Statistics,
     rows: usize,
     bytes: &impl Fn(&Column) -> Option<u64>,
 ) -> Result<bool> {
@@ -291,7 +292,18 @@ fn compact_groups(
             return Ok(false);
         };
         match key.data_type(schema)? {
-            DataType::Utf8View if !string => string = true,
+            DataType::Utf8View if !string => {
+                let Some(column) = stats.column_statistics.get(group.index()) else {
+                    return Ok(false);
+                };
+                for bound in [&column.min_value, &column.max_value] {
+                    let text = bound.get_value().and_then(|v| v.try_as_str().flatten());
+                    if text.is_none_or(|s| s.len() > MAX_INLINE_VIEW_LEN as usize) {
+                        return Ok(false);
+                    }
+                }
+                string = true;
+            }
             ty if ty.is_integer() && !fixed => fixed = true,
             _ => return Ok(false),
         }
@@ -300,13 +312,16 @@ fn compact_groups(
         };
         encoded = encoded.saturating_add(size);
     }
-    Ok(encoded >= MIN_GROUP_BYTES && u128::from(encoded) * 4 <= rows as u128)
+    // Price density, not the total bytes across all files. Below one bit
+    // per four rows, very long runs or rare matches can mimic skew even on
+    // large scans. Above two bits per row the keys may be widely spread.
+    let bits = u128::from(encoded) * 8;
+    Ok(bits * 4 >= rows as u128 && bits <= 2 * rows as u128)
 }
 
 // The extra hash aggregation needs large inputs and many values per group
 // to pay for itself, especially when it carries other aggregates.
 const MIN_ROWS: usize = 1 << 23;
-const MIN_GROUP_BYTES: u64 = 1 << 20;
 const MIN_ROWS_PER_GROUP: usize = 64;
 const MIN_DOMAIN: usize = 1 << 20;
 
@@ -487,7 +502,7 @@ mod tests {
     use datafusion::arrow::array::{Int16Array, Int32Array, Int64Array};
     use datafusion::arrow::datatypes::Field;
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::common::{ScalarValue, Statistics, assert_batches_sorted_eq};
+    use datafusion::common::{ScalarValue, assert_batches_sorted_eq};
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
@@ -685,6 +700,7 @@ mod tests {
         extra: Option<u64>,
         id_bytes: u64,
         mixed: bool,
+        max_label: &str,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("label", DataType::Utf8View, true),
@@ -693,6 +709,10 @@ mod tests {
         ]));
         let mut stats = Statistics::new_unknown(&schema);
         stats.num_rows = Precision::Exact(rows);
+        stats.column_statistics[0].min_value =
+            Precision::Exact(ScalarValue::Utf8View(Some("a".to_owned())));
+        stats.column_statistics[0].max_value =
+            Precision::Exact(ScalarValue::Utf8View(Some(max_label.to_owned())));
         stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::from(i64::MIN));
         stats.column_statistics[1].max_value = Precision::Exact(ScalarValue::from(i64::MAX));
         let predicate = Arc::new(BinaryExpr::new(
@@ -751,22 +771,18 @@ mod tests {
             assert_eq!(plan.schema(), optimized.schema());
             Ok(!Arc::ptr_eq(&plan, &optimized))
         };
-        let compact = filtered_scan(rows, 1 << 20, Some(1 << 20), 200 << 20, false)?;
+        let compact = filtered_scan(rows, 1 << 20, Some(1 << 20), 200 << 20, false, "zone")?;
         assert!(eligible(Arc::clone(&compact))?);
-        assert!(eligible(filtered_scan(
-            rows,
-            1 << 20,
-            None,
-            200 << 20,
-            false
-        )?)?);
+        let simple = |size, id_size, label| filtered_scan(rows, size, None, id_size, false, label);
+        assert!(eligible(simple(2 << 20, 200 << 20, "abcdefghijkl")?)?);
         for plan in [
-            filtered_scan(rows, 1 << 20, Some(64 << 20), 200 << 20, false)?,
-            filtered_scan(rows, 64 << 20, None, 200 << 20, false)?,
-            filtered_scan(rows, 1 << 20, None, 1 << 20, false)?,
-            filtered_scan(rows, 1 << 16, None, 200 << 20, false)?,
-            filtered_scan(1 << 20, 1024, None, 4 << 20, false)?,
-            filtered_scan(rows, 1 << 20, None, 200 << 20, true)?,
+            simple(2 << 20, 200 << 20, "abcdefghijklm")?,
+            simple(64 << 20, 200 << 20, "zone")?,
+            simple(2 << 20, 1 << 20, "zone")?,
+            simple(1 << 20, 200 << 20, "zone")?,
+            filtered_scan(rows, 2 << 20, Some(64 << 20), 200 << 20, false, "zone")?,
+            filtered_scan(1 << 20, 1 << 16, None, 4 << 20, false, "zone")?,
+            filtered_scan(rows, 2 << 20, None, 200 << 20, true, "zone")?,
         ] {
             assert!(!eligible(plan)?);
         }

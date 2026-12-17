@@ -842,7 +842,8 @@
     After a filter on a large local Parquet scan, a lone count of distinct 32-bit or 64-bit
     integers can also split the merge across partitions. It uses the input row count and
     encoded sizes to look for concentrated groups on an integer column, a string view or
-    both. The estimate only selects the plan. The count stays exact.
+    both. For strings, both observed bounds must fit inline in an Arrow string view.
+    The estimate only selects the plan. The count stays exact.
     Other grouped counts and mixed aggregates keep their accumulators.
     In a worker cluster, automatic mode uses the two-stage rewrite for every eligible aggregate,
     so that all workers share the deduplication by value: with the accumulators, the values of
