@@ -419,7 +419,7 @@ pub async fn plan_parquet_files(
     let (files, statistics): (Vec<_>, Vec<_>) = file_groups
         .into_iter()
         .map(|group| {
-            let statistics = group.file_statistics(None).cloned().map(Arc::new);
+            let statistics = group.statistics().cloned();
             (group.into_inner(), statistics)
         })
         .unzip();

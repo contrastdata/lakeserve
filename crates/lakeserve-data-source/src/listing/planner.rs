@@ -543,7 +543,7 @@ fn merged_statistics(
     )?;
     let group_statistics: Option<Vec<Arc<Statistics>>> = groups
         .iter()
-        .map(|group| group.file_statistics(None).cloned().map(Arc::new))
+        .map(|group| group.statistics().cloned())
         .collect();
     if let Some(group_statistics) = group_statistics {
         let mut kept = MERGED_STATISTICS
