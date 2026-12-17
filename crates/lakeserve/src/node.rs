@@ -379,7 +379,12 @@ impl Node {
                     .map(DecompressedPages::local_reader_factory),
                 // Prefetches fill the block cache, so a node without one does not. A scan larger
                 // than the cache would only evict what it holds: it reads without filling it.
-                parquet_reader_factory: disk.path.is_some().then(|| {
+                parquet_reader_factory: if disk.path.is_none() {
+                    config
+                        .iceberg
+                        .text_indexes
+                        .then(|| cache.memory_reader_factory())
+                } else {
                     let factory = |fill| -> Arc<CreateParquetReaderFactory> {
                         let cache = Arc::clone(&cache);
                         let pages = metadata.pages.clone();
@@ -394,8 +399,9 @@ impl Node {
                             )
                         })
                     };
-                    ParquetReaderFactoryProvider {
+                    Some(ParquetReaderFactoryProvider {
                         create: factory(true),
+                        manages_io: true,
                         large_scans: Some((cache.large_scan_threshold(), factory(false))),
                         bytes_in_flight: Some({
                             let cache = Arc::clone(&cache);
@@ -419,8 +425,8 @@ impl Node {
                                     .map_or(0, |served| served.cached_bytes(path, ranges))
                             })
                         }),
-                    }
-                }),
+                    })
+                },
                 iceberg_cache: metadata.iceberg,
                 file_metadata_cache: metadata.footers,
                 plan_artifacts: artifacts,

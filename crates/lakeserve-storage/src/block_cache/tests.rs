@@ -3459,7 +3459,7 @@ fn memory_only_reads_join_adjacent_pages_without_reading_across_gaps_or_hits() {
     run(async {
         let (store, data) = store_with(2 << 20, &BlockCacheConfig::default(), None).await;
         let path = Path::from("f");
-        // The default reader gives us selected pages without a selection hint.
+        // The ordinary reader has no external row selection.
         // Warm one page, then ask for two full runs, that page, and two more
         // pages separated by just one byte.
         let end = 1 << 20;

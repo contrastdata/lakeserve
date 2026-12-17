@@ -1160,9 +1160,7 @@ impl BlockCacheObjectStore {
     }
 
     /// Without a directory, join consecutive tiny misses in input order. The
-    /// limit on each cached page is independent of the limit on a GET. A
-    /// memory-only server uses the ordinary Parquet reader even for selected
-    /// rows, so it can combine adjacent pages without a selection hint.
+    /// limit on each cached page is independent of the limit on a GET.
     /// With an external row selection, also join nearby misses. Count
     /// cached pages between two misses as gap bytes. Never extend a
     /// request just for a cache hit. A gap costs at most 4 KiB per saved

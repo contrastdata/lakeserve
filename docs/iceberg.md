@@ -615,11 +615,12 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   most 8 MiB. This applies to unlimited scans and to limits up to 1,024
   rows without delete manifests. Explicit streaming still applies.
 - Without a disk cache, adjacent Parquet pages of up to 4 KiB each can
-  share a GET of up to 512 KiB. The standard server reader fetches no
-  gaps between those pages and skips pages already in memory. A reader
-  with an explicit row selection can also bridge gaps of up to 4 KiB
-  each, totaling at most half the requested payload plus 4 KiB.
-  Only the requested pages enter the cache.
+  share a GET of up to 512 KiB. An ordinary scan skips gaps and pages
+  already in memory. With text indexes enabled, a scan with an explicit
+  Parquet row selection can also bridge gaps of up to 4 KiB each,
+  totaling at most half the requested payload plus 4 KiB per GET.
+  Only the requested pages enter the cache. Both paths retain the
+  usual sharing of reads within a distributed statement.
 - The writer skips automatic Parquet Bloom filters on indexed columns.
   An explicit `write.parquet.bloom-filter-enabled.column.<name>` still
   applies. If building the companion fails, standard Parquet statistics

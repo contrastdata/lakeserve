@@ -301,24 +301,24 @@ async fn run(
             scans_in_parts(env.runtime, plan, cores, top_n_parts, largest_part).await
         }
         Step::OverlapRemoteReads => {
-            // A custom reader owns its I/O pipeline, unless it reads through a cache that tells
-            // what it holds: a partition's stream fetches a row group or so ahead of what it
-            // decodes, so the scans that fetch much of their store read in more partitions too.
+            // A reader managing its own I/O can still overlap remote reads
+            // if its cache tells us how much of the scan it holds. An
+            // ordinary reader can always overlap, including when a store
+            // combines small page misses within a single request.
             let provider = env
                 .config
                 .get_extension::<lakeserve_common_datafusion::scan::ParquetReaderFactoryProvider>(
             );
-            let cached_bytes = provider
-                .as_ref()
-                .map(|provider| provider.cached_bytes.clone());
-            let custom_reader = matches!(cached_bytes, Some(None));
-            let cached = cached_bytes.as_ref().and_then(|bytes| {
-                let bytes = bytes.as_ref()?;
+            let cached = provider.as_ref().and_then(|provider| {
                 Some(Cached {
                     runtime: env.runtime,
-                    bytes,
+                    bytes: provider.cached_bytes.as_ref()?,
                 })
             });
+            let custom_reader = cached.is_none()
+                && provider
+                    .as_ref()
+                    .is_some_and(|provider| provider.manages_io);
             let partitions_set = env
                 .config
                 .get_extension::<lakeserve_common_datafusion::session::parallelism::Parallelism>()
@@ -413,6 +413,84 @@ mod tests {
         let plan: Arc<dyn ExecutionPlan> =
             Arc::new(SortPreservingMergeExec::new(ordering, Arc::new(fetch)).with_fetch(Some(10)));
         assert_eq!(fetched_scan_width(&plan), Some(1));
+    }
+
+    #[tokio::test]
+    async fn memory_only_reader_keeps_parallel_and_repeated_reads() -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::{
+            FileGroup, FileScanConfigBuilder, ParquetSource,
+        };
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::object_store::memory::InMemory;
+        use datafusion::physical_plan::union::UnionExec;
+        use lakeserve_common_datafusion::scan::ScanTable;
+        use lakeserve_common_datafusion::session::topology::ProcessResources;
+        use lakeserve_storage::{BlockCache, BlockCacheConfig};
+
+        let cache = Arc::new(BlockCache::try_new(
+            &BlockCacheConfig::default(),
+            None,
+            tokio::runtime::Handle::current(),
+        )?);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(256 << 20)))
+            .build_arc()?;
+        let url = ObjectStoreUrl::parse("s3://bucket")?;
+        let store = cache.serve(Arc::new(InMemory::new()), url.as_ref());
+        let mut provider = cache.memory_reader_factory();
+        let factory =
+            (provider.create)(store, runtime.cache_manager.get_file_metadata_cache(), None);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let source = ParquetSource::new(schema).with_parquet_file_reader_factory(factory);
+        let file = |name: &str| {
+            PartitionedFile::new(name.to_string(), 12 << 20).with_extension(ScanTable {
+                table: "logs".into(),
+                snapshot: 7,
+                rows: Some(1000),
+            })
+        };
+        let scan = FileScanConfigBuilder::new(url, Arc::new(source))
+            .with_file_groups(vec![FileGroup::new(vec![file("a"), file("b")])])
+            .build();
+        let input: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(scan);
+        let repeated = UnionExec::try_new(vec![input.clone(), input.clone()])?;
+        // The memory reader should behave like the default. A provider
+        // that manages its own I/O keeps control of both optimizations.
+        let memory = provider.clone();
+        provider.manages_io = true;
+        for (reader, ordinary) in [(None, true), (Some(memory), true), (Some(provider), false)] {
+            let mut config = SessionConfig::new();
+            if let Some(reader) = reader {
+                config = config.with_extension(Arc::new(reader));
+            }
+            let env = PrepareEnv {
+                site: Site {
+                    role: Role::Local,
+                    process: ProcessResources::with_cores(2),
+                    processes: 1,
+                    concurrent: 1,
+                },
+                config: &config,
+                runtime: &runtime,
+                stage: None,
+            };
+            let plan = run(Step::OverlapRemoteReads, input.clone(), &env).await?;
+            assert_eq!(
+                plan.output_partitioning().partition_count(),
+                if ordinary { 2 } else { 1 }
+            );
+            let ctx = TaskContext::default()
+                .with_runtime(Arc::clone(&runtime))
+                .with_session_config(config);
+            let (_, ranges) = crate::repeated_reads::share(&ctx, repeated.clone())?;
+            assert_eq!(ranges.is_some(), ordinary);
+        }
+        Ok(())
     }
 
     #[test]
