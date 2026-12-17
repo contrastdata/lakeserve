@@ -394,14 +394,25 @@ CALL system.materialize_index(
   and the new `snapshot_id` (null for a preview or no work). Repeat while
   files are deferred. Skipped files exceed the individual budget or
   cannot be indexed, for example because of file format, encryption,
-  location or row count.
+  location, row count, Parquet columns without Iceberg field IDs or the
+  index limits. The server log names each file it skips while building.
+  The other files of the batch are still indexed. A rewrite can index a
+  skipped file.
+- A file written before its column was added holds no value for it, as
+  every Iceberg reader sees it. Its index records only nulls, so a search
+  can rule the file out without reading it.
 - The coordinator publishes one Iceberg v2 or v3 `replace` snapshot.
   It changes only affected data manifests, preserving data files, row
   IDs, sequence numbers and deletes. A new companion has a unique name
   under `metadata/`. Readers of older snapshots keep their old references.
-  If a build fails, for example on missing field IDs or a memory limit,
-  the batch fails without publishing partial coverage. Retry a smaller
-  batch, or use [a rewrite](#rewrite_data_files) to update the file layout.
+- Appends may commit while a batch runs, including between planning and
+  execution. When an append merges a manifest the batch changed, the
+  batch moves its records to the merged manifest. The snapshot summary
+  then counts these manifests in
+  `lakeserve.materialized-index-rebased-manifests`. A file removed by a
+  concurrent rewrite or delete keeps no record. A concurrent schema
+  change, index declaration or removal fails the batch, which deletes the
+  companions it wrote.
 - Successful uploads are recorded in an optional, versioned Avro
   manifest header, `lakeserve.text-index.v1`. Other Iceberg readers can
   ignore it. If another writer replaces a manifest without preserving

@@ -454,11 +454,16 @@ impl IndexWriter {
         self: &Arc<Self>,
         store: &crate::io::StoreContext,
         file: &DataFile,
-    ) -> datafusion_common::Result<(Vec<u8>, MemoryReservation)> {
-        use datafusion_common::{exec_datafusion_err, exec_err};
+    ) -> datafusion_common::Result<Result<(Vec<u8>, MemoryReservation), String>> {
+        use std::collections::HashMap;
+
+        use datafusion::arrow::array::{ArrayRef, new_null_array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatchOptions;
+        use datafusion_common::exec_datafusion_err;
         use futures::TryStreamExt;
-        use parquet::arrow::ProjectionMask;
         use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+        use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, ProjectionMask};
 
         use crate::io::parquet_reader::ObjectStoreParquetReader;
 
@@ -479,46 +484,111 @@ impl IndexWriter {
         .await?;
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
         if builder.metadata().file_metadata().num_rows() != file.record_count as i64 {
-            return exec_err!("Parquet row count differs from the Iceberg manifest for {path}");
+            return Ok(Err(format!(
+                "Parquet row count differs from the Iceberg manifest for {path}"
+            )));
         }
         // Do not guess by name. A dropped column's name can be reused by another field.
+        // A file written before its column was added holds only nulls for it, as Iceberg
+        // reads it. That needs field IDs on every column: a file without them is read
+        // through a name mapping, which this builder does not apply.
+        let fields = builder.schema().fields();
+        if fields.is_empty()
+            || fields
+                .iter()
+                .any(|f| iceberg_field_id(f).ok().flatten().is_none())
+        {
+            return Ok(Err(format!(
+                "Cannot materialize {path}: its Parquet columns lack Iceberg field IDs. Rewrite the file to index it"
+            )));
+        }
         let mut roots = vec![];
+        let mut absent = vec![];
         for field in &self.config.fields {
-            let ids = builder
-                .schema()
-                .fields()
+            let ids = fields
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| iceberg_field_id(f).ok().flatten() == Some(field.field_id))
                 .map(|(i, _)| i)
                 .collect::<Vec<_>>();
-            let [root] = ids.as_slice() else {
-                return exec_err!(
-                    "Cannot materialize field ID {} in {path}. Rewrite the file to give it the current Iceberg fields",
-                    field.field_id
-                );
-            };
-            roots.push(*root);
+            match ids.as_slice() {
+                [root] => roots.push(*root),
+                [] => absent.push(*field),
+                _ => {
+                    return Ok(Err(format!(
+                        "Cannot materialize field ID {} in {path}: it names several columns",
+                        field.field_id
+                    )));
+                }
+            }
         }
+        let nulls = |rows: usize| -> datafusion_common::Result<Vec<(Field, ArrayRef)>> {
+            absent
+                .iter()
+                .map(|field| {
+                    let data_type = match field.kind {
+                        super::Analyzer::Integer => DataType::Int64,
+                        super::Analyzer::String | super::Analyzer::Text => DataType::Utf8,
+                    };
+                    let metadata = HashMap::from([(
+                        PARQUET_FIELD_ID_META_KEY.to_string(),
+                        field.field_id.to_string(),
+                    )]);
+                    Ok((
+                        Field::new(
+                            format!("absent_{}", field.field_id),
+                            data_type.clone(),
+                            true,
+                        )
+                        .with_metadata(metadata),
+                        new_null_array(&data_type, rows),
+                    ))
+                })
+                .collect()
+        };
         let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
         let mut batches = builder
             .with_projection(mask)
             .with_batch_size(8192)
             .build()?;
         let failed = || {
-            exec_datafusion_err!(
+            format!(
                 "Cannot build a complete text index for {path}. Check index size, token and memory limits"
             )
         };
         let builder = self.file();
-        let mut group = builder.group().ok_or_else(failed)?;
-        while let Some(batch) = batches.try_next().await? {
+        let Some(mut group) = builder.group() else {
+            return Ok(Err(failed()));
+        };
+        while let Some(mut batch) = batches.try_next().await? {
+            if !absent.is_empty() {
+                let rows = batch.num_rows();
+                let (mut schema_fields, mut columns): (Vec<_>, Vec<_>) = batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.as_ref().clone())
+                    .zip(batch.columns().iter().cloned())
+                    .unzip();
+                for (field, column) in nulls(rows)? {
+                    schema_fields.push(field);
+                    columns.push(column);
+                }
+                batch = RecordBatch::try_new_with_options(
+                    Arc::new(Schema::new(schema_fields)),
+                    columns,
+                    &RecordBatchOptions::new().with_row_count(Some(rows)),
+                )?;
+            }
             if group.push(&batch) {
                 builder.append(group).await;
-                group = builder.group().ok_or_else(failed)?;
+                let Some(next) = builder.group() else {
+                    return Ok(Err(failed()));
+                };
+                group = next;
             }
         }
         builder.append(group).await;
-        builder.finish(layout).await.ok_or_else(failed)
+        Ok(builder.finish(layout).await.ok_or_else(failed))
     }
 }
