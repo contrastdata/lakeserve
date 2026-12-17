@@ -58,10 +58,12 @@ worker codec and a placement decision in [the distributed planner](cluster.md).
 
 ## A query, end to end
 
-1. **Process.** `crates/lakeserve/src/main.rs` parses the command line (`cli.rs`) and runs a
-   role: `coordinator.rs`, `worker.rs`, or `start.rs`, which is a coordinator without workers.
-   `node.rs` sets up what a node's sessions share, and the memory governor (`governor.rs`).
-2. **Request.** In `lakeserve-spark-connect`, `entrypoint::serve` serves gRPC and HTTP.
+1. **Process.** `Server::run` in `crates/lakeserve/src/lib.rs` parses the command line
+   (`cli.rs`) and dispatches the role. `coordinator.rs`, `start.rs` and `local.rs` use the same
+   engine. `worker.rs` runs the stages a coordinator sends. `node.rs` sets up shared resources
+   and the memory governor (`governor.rs`).
+2. **Request.** In `lakeserve-spark-connect`, `entrypoint::serve_with` starts Spark Connect, HTTP
+   and any extra endpoints, including PostgreSQL.
    `server::SparkConnectServer` implements the Spark Connect service. `POST /v1/query`
    (`http.rs`) calls the same server through `execute_sql`. Each execution is admitted
    (`lakeserve_execution::admission`) before it is planned.
