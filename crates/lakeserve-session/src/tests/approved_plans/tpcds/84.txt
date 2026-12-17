@@ -2,9 +2,9 @@ ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as 
   SortPreservingMergeExec: [#2@2 ASC], fetch=100
     SortExec: TopK(fetch=100), expr=[#0@0 ASC], preserve_partitioning=[true]
       ProjectionExec: expr=[c_customer_id@0 as #0, spark_concat(CASE WHEN c_last_name@2 IS NOT NULL THEN c_last_name@2 ELSE  END, , , CASE WHEN c_first_name@1 IS NOT NULL THEN c_first_name@1 ELSE  END) as #1, c_customer_id@0 as #2]
-        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cd_demo_sk@4, sr_cdemo_sk@0)], projection=[c_customer_id@0, c_first_name@2, c_last_name@3, cd_demo_sk@4, sr_cdemo_sk@5], key_summaries=off
+        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cd_demo_sk@3, sr_cdemo_sk@0)], projection=[c_customer_id@0, c_first_name@1, c_last_name@2], key_summaries=off
           CoalescePartitionsExec
-            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(c_current_cdemo_sk@1, cd_demo_sk@0)], key_summaries=off
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(c_current_cdemo_sk@1, cd_demo_sk@0)], projection=[c_customer_id@0, c_first_name@2, c_last_name@3, cd_demo_sk@4], key_summaries=off
               CoalescePartitionsExec
                 HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(c_current_hdemo_sk@2, hd_demo_sk@0)], projection=[c_customer_id@0, c_current_cdemo_sk@1, c_first_name@3, c_last_name@4], key_summaries=off
                   CoalescePartitionsExec

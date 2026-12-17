@@ -2,15 +2,15 @@ ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as 
   SortPreservingMergeExec: [#0@0 ASC, #1@1 ASC, #2@2 ASC, #3@3 ASC], fetch=100
     ProjectionExec: expr=[#4@0 as #0, #5@1 as #1, #6@2 as #2, #7@3 as #3]
       SortExec: TopK(fetch=100), expr=[#4@0 ASC, #5@1 ASC, #6@2 ASC, #7@3 ASC], preserve_partitioning=[true]
-        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@3, #4@0)], filter=CASE WHEN R0.C1@0 > 0.000000 THEN spark_decimal_divide(R3.C1@3, CASE WHEN R0.C1@0 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE R0.C1@0 END) END > CASE WHEN R1.C1@1 > 0.000000 THEN spark_decimal_divide(R2.C4@2, CASE WHEN R1.C1@1 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE R1.C1@1 END) END, projection=[#4@8, #5@9, #6@10, #7@11], key_summaries=off
+        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@1, #4@0)], filter=CASE WHEN R0.C1@0 > 0.000000 THEN spark_decimal_divide(R3.C1@3, CASE WHEN R0.C1@0 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE R0.C1@0 END) END > CASE WHEN R1.C1@1 > 0.000000 THEN spark_decimal_divide(R2.C4@2, CASE WHEN R1.C1@1 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE R1.C1@1 END) END, projection=[#4@4, #5@5, #6@6, #7@7], key_summaries=off
           CoalescePartitionsExec
-            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@4, #4@0)], filter=CASE WHEN R0.C1@0 > 0.000000 THEN spark_decimal_divide(R3.C1@1, CASE WHEN R0.C1@0 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE R0.C1@0 END) END > CASE WHEN R4.C1@2 > 0.000000 THEN spark_decimal_divide(R5.C1@3, CASE WHEN R4.C1@2 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE R4.C1@2 END) END, projection=[#4@0, #4@2, #8@3, #4@4, #8@5, #4@6, #4@8, #8@9], key_summaries=off
+            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@2, #4@0)], filter=CASE WHEN R0.C1@0 > 0.000000 THEN spark_decimal_divide(R3.C1@1, CASE WHEN R0.C1@0 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE R0.C1@0 END) END > CASE WHEN R4.C1@2 > 0.000000 THEN spark_decimal_divide(R5.C1@3, CASE WHEN R4.C1@2 = 0.000000 THEN CAST(raise_error(Division by zero) AS Decimal128(24, 6)) ELSE R4.C1@2 END) END, projection=[#8@1, #4@2, #8@3, #8@6], key_summaries=off
               CoalescePartitionsExec
-                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@4, #4@0)], key_summaries=off
+                HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@2, #4@0)], projection=[#8@0, #8@1, #4@2, #8@3, #8@5], key_summaries=off
                   CoalescePartitionsExec
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@2, #4@0)], key_summaries=off
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@1, #4@0)], projection=[#8@0, #8@2, #4@3, #8@4], key_summaries=off
                       CoalescePartitionsExec
-                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@0, #4@0)], key_summaries=off
+                        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#4@0, #4@0)], projection=[#8@1, #4@2, #8@3], key_summaries=off
                           CoalescePartitionsExec
                             ProjectionExec: expr=[#9@0 as #4, CAST(__eager_final_0@1 AS Decimal128(24, 6)) as #8]
                               FilterExec: CAST(__eager_final_0@1 AS Decimal128(24, 6)) > 0.000000

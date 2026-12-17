@@ -42,6 +42,7 @@ use crate::offset::OffsetSafeRequirements;
 pub use crate::parallel_distinct::ParallelDistinct;
 use crate::parallelism::LocalParallelism;
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
+use crate::prune_join_outputs::PruneJoinOutputs;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
 pub use crate::statistics::{statistics_registry, statistics_registry_with_history};
 
@@ -65,6 +66,7 @@ mod offset;
 mod parallel_distinct;
 pub mod parallelism;
 mod projection_pushdown;
+mod prune_join_outputs;
 mod scan_partitions;
 mod select_semi_join_build_side;
 mod semi_join_pushdown;
@@ -129,6 +131,9 @@ pub fn get_physical_optimizers(
     if let Some(join_reorder) = join_reorder {
         rules.push(Arc::new(JoinReorder::new(join_reorder)));
     }
+    // After the join reorder, whose joins keep every column of their region's output, and
+    // before the rules that link joins to the scans their dynamic filters reach.
+    rules.push(Arc::new(PruneJoinOutputs));
     rules.push(Arc::new(AggregateResultJoinKeys));
     rules.push(Arc::new(LimitedDistinctAggregation::new()));
     rules.push(Arc::new(correlation_cast::OptimizeCorrelationCasts));

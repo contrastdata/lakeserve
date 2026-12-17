@@ -4,11 +4,11 @@ SortPreservingMergeExec: [#0@0 ASC]
       AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1], aggr=[sum(CASE WHEN all_nations.#2 = BRAZIL THEN all_nations.#3 ELSE 0.0000 END) as sum(CASE WHEN all_nations.#2 = Utf8("BRAZIL") THEN all_nations.#3 WHEN Boolean(true) THEN Int32(0) END), sum(all_nations.#3)]
         RepartitionExec: partitioning=Hash([#1@0], 64), input_partitions=64
           AggregateExec: mode=Partial, gby=[#1@0 as #1], aggr=[sum(CASE WHEN all_nations.#2 = BRAZIL THEN all_nations.#3 ELSE 0.0000 END) as sum(CASE WHEN all_nations.#2 = Utf8("BRAZIL") THEN all_nations.#3 WHEN Boolean(true) THEN Int32(0) END), sum(all_nations.#3)]
-            ProjectionExec: expr=[date_part(year, o_orderdate@4) as #1, l_extendedprice@2 * (1 - l_discount@3) as #3, n_name@5 as #2]
-              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(l_suppkey@2, s_suppkey@1)], projection=[r_regionkey@0, n_regionkey@1, l_extendedprice@3, l_discount@4, o_orderdate@5, n_name@6], key_summaries=off
-                RepartitionExec: partitioning=Hash([l_suppkey@2], 64), input_partitions=64
-                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n_nationkey@1, c_nationkey@4)], projection=[r_regionkey@0, n_regionkey@2, l_suppkey@3, l_extendedprice@4, l_discount@5, o_orderdate@6], key_summaries=off
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(r_regionkey@0, n_regionkey@1)], key_summaries=off
+            ProjectionExec: expr=[date_part(year, o_orderdate@2) as #1, l_extendedprice@0 * (1 - l_discount@1) as #3, n_name@3 as #2]
+              HashJoinExec: mode=Partitioned, join_type=Inner, on=[(l_suppkey@0, s_suppkey@1)], projection=[l_extendedprice@1, l_discount@2, o_orderdate@3, n_name@4], key_summaries=off
+                RepartitionExec: partitioning=Hash([l_suppkey@0], 64), input_partitions=64
+                  HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(n_nationkey@0, c_nationkey@4)], projection=[l_suppkey@1, l_extendedprice@2, l_discount@3, o_orderdate@4], key_summaries=off
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(r_regionkey@0, n_regionkey@1)], projection=[n_nationkey@1], key_summaries=off
                       DataSourceExec: projection=[r_regionkey], file_type=parquet, predicate=r_name@1 = AMERICA, pruning_predicate=r_name_null_count@2 != row_count@3 AND r_name_min@0 <= AMERICA AND AMERICA <= r_name_max@1, required_guarantees=[r_name in (AMERICA)]
                       DataSourceExec: projection=[n_nationkey, n_regionkey], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                     HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_custkey@3, c_custkey@0)], projection=[l_suppkey@0, l_extendedprice@1, l_discount@2, o_orderdate@4, c_nationkey@6], key_summary_min_gaps=[58971]
