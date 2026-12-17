@@ -447,7 +447,7 @@ pub(crate) fn create_data_scan_with_partition_defaults(
         });
     if one_scan {
         for group in &mut config.file_groups {
-            let statistics = group.file_statistics(None).cloned().map(Arc::new);
+            let statistics = group.statistics().cloned();
             let mut files = std::mem::take(group).into_inner();
             files
                 .iter_mut()
