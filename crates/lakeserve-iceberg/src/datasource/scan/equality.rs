@@ -275,7 +275,8 @@ impl ProbeBudget {
         Self {
             deadline,
             remaining_bytes: AtomicUsize::new(RequiredRowSelection::MAX_BYTES),
-            large_decodes: Semaphore::new(4),
+            // Two permits per large decode, one for a compact count.
+            large_decodes: Semaphore::new(8),
         }
     }
 
@@ -284,6 +285,7 @@ impl ProbeBudget {
     async fn decode_permit(
         &self,
         hits: Option<usize>,
+        compact_count: bool,
     ) -> Option<Option<tokio::sync::SemaphorePermit<'_>>> {
         if hits != Some(0)
             && self.remaining_bytes.load(Ordering::Relaxed) < size_of::<RowSelector>()
@@ -291,7 +293,8 @@ impl ProbeBudget {
             return None;
         }
         if hits.is_none_or(|n| n > 1024) {
-            return Some(Some(self.large_decodes.acquire().await.ok()?));
+            let weight = if compact_count { 1 } else { 2 };
+            return Some(Some(self.large_decodes.acquire_many(weight).await.ok()?));
         }
         Some(None)
     }
@@ -704,7 +707,7 @@ impl EqualityLookup {
             {
                 return Some(Probe::Count(n));
             }
-            let _permit = budget.decode_permit(hits.decode_bound()).await?;
+            let _permit = budget.decode_permit(hits.decode_bound(), false).await?;
             return Some(Probe::Rows {
                 selection: hits.selection().await?,
                 recheck,
@@ -783,7 +786,15 @@ impl EqualityLookup {
             .flat_map(|(_, _, group)| group)
             .map(inverted::Matches::decode_bound)
             .sum();
-        let _permit = budget.decode_permit(hits).await?;
+        // Pure counts release their masks on completion. For compact
+        // inputs overlap more files, preserving short-circuits within
+        // each file. A nested expression holds all its terms at once.
+        let compact_count = count_only
+            && !recheck
+            && groups.iter().all(|(_, clause, group)| {
+                clause.nested.is_none() && group.iter().all(inverted::Matches::compact_posting)
+            });
+        let _permit = budget.decode_permit(hits, compact_count).await?;
         let mut result: Option<RowSelection> = None;
         for (_, clause, group) in groups {
             let mut selection = if let Some(formula) = &clause.nested {
@@ -819,5 +830,37 @@ impl EqualityLookup {
             selection: result?,
             recheck,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn compact_counts_share_the_existing_decode_budget() {
+        use std::time::Duration;
+
+        let budget = ProbeBudget::new(probe_deadline());
+        let mut permits = vec![];
+        for _ in 0..4 {
+            let slot = budget.decode_permit(None, false).await;
+            assert!(matches!(slot, Some(Some(_))));
+            permits.push(slot);
+        }
+        let waits = |compact| {
+            tokio::time::timeout(
+                Duration::from_millis(1),
+                budget.decode_permit(Some(2048), compact),
+            )
+        };
+        assert!(waits(true).await.is_err());
+        drop(permits.pop());
+        let half = waits(true).await;
+        assert!(matches!(half, Ok(Some(Some(_)))));
+        assert!(waits(false).await.is_err());
+        assert!(matches!(waits(true).await, Ok(Some(Some(_)))));
+        drop(half);
+        assert!(matches!(waits(false).await, Ok(Some(Some(_)))));
     }
 }

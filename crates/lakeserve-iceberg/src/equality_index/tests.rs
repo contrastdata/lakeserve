@@ -456,6 +456,7 @@ async fn a_phrase_opens_distinct_words_together_but_keeps_repeated_offsets() {
     .await
     .unwrap();
     assert!(!hits.needs_recheck);
+    assert!(!hits.compact_posting());
     let rows = tokio::time::timeout(Duration::from_millis(150), hits.selection())
         .await
         .unwrap()
@@ -583,6 +584,7 @@ async fn a_compact_dictionary_serves_cold_counts_from_one_tail_and_checks_every_
         let lookup = inverted::Lookup::string(Analyzer::Text, word).unwrap();
         let matches = reader.probe(2, &lookup).await.unwrap();
         assert_eq!(matches.count(), Some(n));
+        assert_eq!(matches.compact_posting(), n > 0);
     }
     shared.run_pending_tasks().await;
     assert!(shared.weighted_size() > 48 << 10);
@@ -697,6 +699,7 @@ async fn a_medium_prefix_reads_one_span_only_when_the_parquet_file_justifies_it(
             let hit = hit.unwrap();
             assert!(!hit.needs_recheck);
             assert_eq!(hit.decode_bound(), None);
+            assert!(!hit.compact_posting());
             let selection = hit.selection().await.unwrap();
             assert_eq!(selection.row_count(), 256 * 1536);
             assert_eq!(selection.total_row_count(), values.len());

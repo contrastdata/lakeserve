@@ -553,8 +553,10 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   Over budget, SQL verifies the phrase. These limits apply before
   rounding ranges to 16 KiB pages. The reader opens up to four distinct
   phrase words at once and shares their compressed buffers across
-  repeated words. Each scan allows four concurrent large decodes,
-  two seconds for optional probes and 2 MiB of retained selections.
+  repeated words. A scan allows four concurrent large decodes.
+  A count combining individual posting lists can use half a slot when
+  its postings and bitmap fit within half their respective limits.
+  Probes still have two seconds and 2 MiB of retained selections per scan.
 - A text column with multi-word values can store Tantivy word positions.
   For files built in runs, the first run chooses the posting format for
   the file. If it has only single-word values, later multi-word values

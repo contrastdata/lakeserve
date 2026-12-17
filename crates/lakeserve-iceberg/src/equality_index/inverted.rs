@@ -811,6 +811,16 @@ impl Matches {
         }
     }
 
+    /// An ordinary term can use half a decode slot if even the full
+    /// file bitmap and the page-rounded posting read fit in half their
+    /// respective limits. Phrase positions and prefix spans never qualify.
+    pub(crate) fn compact_posting(&self) -> bool {
+        self.rows <= super::codec::MAX_ROWS / 2
+            && matches!(&self.lists, Lists::Single(Some(hit))
+                if hit.doc_freq as usize <= MAX_POSTINGS / 2
+                    && hit.postings_range.len() <= MAX_POSTING_BYTES / 2 - 2 * PAGE)
+    }
+
     // A phrase or prefix can hold large compressed buffers even for
     // few rows. None requires a permit regardless of the row count.
     pub(crate) fn decode_bound(&self) -> Option<usize> {
