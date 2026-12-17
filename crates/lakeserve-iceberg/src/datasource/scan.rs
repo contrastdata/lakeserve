@@ -2048,6 +2048,15 @@ impl IcebergScan {
                     fully_indexed = partitioned_files
                         .iter()
                         .all(|file| file.extensions.contains::<ParquetRowSelection>());
+                    // Only shrink the prefetch when we also disable Bloom reads.
+                    // Mixed scans can still use Bloom blocks for residual filters.
+                    if fully_indexed {
+                        for file in &mut partitioned_files {
+                            if let Some(hint) = file.extensions.get::<equality::ParquetSuffix>() {
+                                file.metadata_size_hint = Some(hint.0);
+                            }
+                        }
+                    }
                     // A pre-existing selection says nothing about this filter.
                     // Streamed scans keep their residual since coverage there
                     // is unknown until execution. Mesh scans also recheck.

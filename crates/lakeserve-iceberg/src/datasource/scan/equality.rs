@@ -43,6 +43,8 @@ const MAX_TERMS: usize = 16;
 /// which clauses the current reader can answer from a companion.
 struct ManifestMatches(u64);
 
+pub(super) struct ParquetSuffix(pub(super) usize);
+
 impl ManifestMatches {
     const LIMIT: usize = u64::BITS as usize;
 
@@ -660,7 +662,7 @@ impl EqualityLookup {
     async fn read(
         &self,
         store: &Arc<dyn ObjectStore>,
-        file: &PartitionedFile,
+        file: &mut PartitionedFile,
         rows: usize,
         budget: &ProbeBudget,
         count_only: bool,
@@ -674,6 +676,9 @@ impl EqualityLookup {
             return Some(skip());
         }
         let reader = self.open(store, file, rows).await?;
+        if let Some(n) = reader.shorter_suffix(file.metadata_size_hint) {
+            file.extensions.insert(ParquetSuffix(n));
+        }
         // The common point probe needs no temporary lists.
         if self.clauses.len() == 1
             && let [needle] = first.terms.as_slice()

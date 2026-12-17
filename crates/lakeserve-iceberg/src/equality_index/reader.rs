@@ -110,6 +110,7 @@ pub(crate) enum Page {
         directory_bytes: usize,
         tail_bytes: usize,
         crc: u32,
+        parquet_suffix: Option<std::num::NonZeroU32>,
     },
 }
 

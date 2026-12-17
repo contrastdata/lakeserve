@@ -290,6 +290,96 @@ async fn inverted_puffin_round_trip_rejects_wrong_analyzer_identity_and_bad_meta
 }
 
 #[tokio::test]
+async fn materialization_can_skip_bloom_bytes_without_trusting_the_puffin_hint() {
+    use bytes::Bytes;
+    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+    let field = Field::new("message", DataType::Utf8, false).with_metadata(HashMap::from([(
+        parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(),
+        "2".to_string(),
+    )]));
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![field])),
+        vec![Arc::new(StringArray::from(vec!["hello", "other", "hello"]))],
+    )
+    .unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let context = StoreContext::new(store.clone(), &url::Url::parse("file:///").unwrap()).unwrap();
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let writer = Arc::new(IndexWriter::new(
+        IndexConfig::single(2, Analyzer::Text),
+        &pool,
+    ));
+    for bloom in [false, true] {
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_bloom_filter_max_ndv(1024)
+            .set_bloom_filter_enabled(bloom)
+            .build();
+        let mut parquet = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        parquet.write(&batch).unwrap();
+        let bytes = Bytes::from(parquet.into_inner().unwrap());
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        let column = metadata.row_group(0).column(0);
+        let size = bytes.len() as u64;
+        let suffix = (size - column.column_index_offset().unwrap() as u64) as usize;
+        let file: crate::spec::DataFile = serde_json::from_value(serde_json::json!({
+            "content": "DATA", "file_path": "historical.parquet", "file_format": "PARQUET",
+            "partition": [], "record_count": 3, "file_size_in_bytes": size,
+            "partition_spec_id": 0, "column_sizes": {"2": column.compressed_size()}
+        }))
+        .unwrap();
+        let object = immutable_object_meta(Path::from(file.file_path()), size);
+        store.put(&object.location, bytes.into()).await.unwrap();
+        let (mut index, _reservation) = writer.materialize(&context, &file).await.unwrap();
+        let attachment =
+            TextIndex::for_payload(&writer.config().fields, &index, Some(uuid::Uuid::new_v4()))
+                .unwrap()
+                .attach(&context);
+        let path = attachment.path.as_ref().unwrap();
+        let property = b"parquet-index-suffix-bytes";
+        let position = index.windows(property.len()).position(|w| w == property);
+        assert_eq!(position.is_some(), bloom);
+        for damaged in [false, true] {
+            if damaged {
+                let Some(i) = position else { break };
+                // Keep the Puffin and index directories intact but make the value unreadable.
+                index[i + property.len() + 3] = b'x';
+            }
+            store.put(path, index.clone().into()).await.unwrap();
+            let cache = cache();
+            let reader = inverted::Reader::open_index(
+                &store,
+                &ObjectStoreUrl::local_filesystem(),
+                &object,
+                3,
+                &cache,
+                Some(&attachment),
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                reader.shorter_suffix(file.parquet_index_hint()),
+                (bloom && !damaged).then_some(suffix)
+            );
+            assert_eq!(reader.shorter_suffix(None), None);
+            assert_eq!(reader.shorter_suffix(Some(suffix - 1)), None);
+            let term = inverted::Lookup::string(Analyzer::Text, "hello").unwrap();
+            assert_eq!(reader.probe(2, &term).await.unwrap().count(), Some(2));
+        }
+    }
+}
+
+#[tokio::test]
 async fn inverted_range_reads_cache_only_requested_pages_and_fail_open() {
     let meta = inverted_object();
     let path = sidecar_path(&meta.location).unwrap();

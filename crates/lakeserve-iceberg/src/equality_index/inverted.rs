@@ -28,13 +28,14 @@ use tantivy::{DocSet, Index, InvertedIndexReader, TERMINATED, Term};
 use super::codec::Layout;
 use super::reader::{Block, FieldReader, IndexCache, Key, Page};
 use super::{Analyzer, IndexedField, MAX_FIELDS};
-use crate::operations::statistics_file::{PUFFIN_MAGIC, finish_puffin};
+use crate::operations::statistics_file::{PUFFIN_MAGIC, finish_puffin, puffin_blobs};
 use crate::spec::BlobMetadata;
 
 // Version covers the embedded Quickwit SSTable format, normalization and
 // postings contract. A change to any of those needs a new version.
 const SINGLE: &[u8; 4] = b"LTI1";
 const MULTIPLE: &[u8; 4] = b"LTI2";
+const PARQUET_SUFFIX: &str = "parquet-index-suffix-bytes";
 const PAGE: usize = 16 << 10;
 const MAX_DIRECTORY: usize = 2 << 20;
 pub(super) const MAX_PAYLOAD: usize = 256 << 20;
@@ -183,7 +184,11 @@ pub(super) fn encode(
         snapshot_id: -1,
         sequence_number: -1,
         fields: fields.iter().map(|info| info.field.field_id).collect(),
-        properties: Default::default(),
+        properties: layout
+            .parquet_suffix
+            .into_iter()
+            .map(|n| (PARQUET_SUFFIX.to_owned(), n.to_string()))
+            .collect(),
     };
     let length = bytes.len() - PUFFIN_MAGIC.len();
     finish_puffin(bytes, [(&blob, length)]).ok().map(|(v, _)| v)
@@ -290,6 +295,16 @@ pub(super) fn directory_size(payload: &[u8]) -> Option<usize> {
     Some(length + after)
 }
 
+// An optional Puffin property lives outside the checksummed directory. An
+// absent or malformed property can only change how much metadata we prefetch.
+fn parquet_suffix(footer: &[u8]) -> Option<std::num::NonZeroU32> {
+    let blobs = puffin_blobs(footer).ok()?;
+    let [blob] = blobs.as_slice() else {
+        return None;
+    };
+    blob.properties.get(PARQUET_SUFFIX)?.parse().ok()
+}
+
 /// Moka coalesces the I/O and the synchronous open. Failed opens never enter
 /// the cache. Retain only the reader and its owned, size-bounded trailer.
 async fn open_reader(
@@ -297,6 +312,7 @@ async fn open_reader(
     key: &Key,
     layout: Layout,
     initial: usize,
+    materialized: bool,
 ) -> Result<Page, ()> {
     let res = key.get(GetRange::Suffix(initial as u64)).await?;
     let size = usize::try_from(res.meta.size).map_err(|_| ())?;
@@ -345,6 +361,12 @@ async fn open_reader(
         _ => return Err(()),
     }
     let tail_bytes = tail.len();
+    let parquet_suffix = if materialized {
+        // 'after' includes the directory length and checksum before the footer.
+        parquet_suffix(&tail[tail_bytes - after + 8..])
+    } else {
+        None
+    };
     let remote = Arc::new(Remote {
         key: key.clone(),
         cache: Arc::downgrade(cache),
@@ -361,6 +383,7 @@ async fn open_reader(
         fields,
         tail_bytes,
         crc,
+        parquet_suffix,
     })
 }
 
@@ -544,7 +567,7 @@ impl<'a> Reader<'a> {
         attachment: Option<&super::receipt::Attachment>,
         directory_only: bool,
     ) -> Option<Self> {
-        let (layout, path) = match attachment {
+        let (mut layout, path) = match attachment {
             Some(index) if let Some(path) = &index.path => (
                 Layout::for_field(&object.location, object.size, rows, index.receipt.marker())?,
                 path.clone(),
@@ -566,12 +589,17 @@ impl<'a> Reader<'a> {
             }
             _ => initial_read(layout),
         };
-        let open = cache.try_get_with_by_ref(&key, open_reader(cache, &key, layout, initial));
+        let materialized = attachment.is_some_and(|a| a.path.is_some());
+        let open = cache.try_get_with_by_ref(
+            &key,
+            open_reader(cache, &key, layout, initial, materialized),
+        );
         let Page::Directory {
             size,
             directory_bytes,
             fields,
             crc,
+            parquet_suffix,
             ..
         } = std::panic::AssertUnwindSafe(open)
             .catch_unwind()
@@ -581,6 +609,7 @@ impl<'a> Reader<'a> {
         else {
             return None;
         };
+        layout.parquet_suffix = parquet_suffix;
         Some(Self {
             cache,
             key,
@@ -590,6 +619,13 @@ impl<'a> Reader<'a> {
             directory_bytes,
             crc,
         })
+    }
+
+    /// Only narrow an existing bounded request. The decoder still reads the
+    /// real footer and follows its offsets even if the hint is too small.
+    pub(crate) fn shorter_suffix(&self, estimate: Option<usize>) -> Option<usize> {
+        let n = self.layout.parquet_suffix?.get() as usize;
+        (8..estimate?).contains(&n).then_some(n)
     }
 
     pub(crate) fn receipt(&self, generation: Option<uuid::Uuid>) -> super::TextIndex {

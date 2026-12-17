@@ -13,6 +13,9 @@ pub(super) struct Layout {
     pub(super) data_size: u64,
     pub(super) rows: usize,
     pub(super) field: i32,
+    /// Optional read hint learned from the actual footer during materialization.
+    /// Neither the file identity nor the index format depends on it.
+    pub(super) parquet_suffix: Option<std::num::NonZeroU32>,
 }
 
 impl Layout {
@@ -45,6 +48,7 @@ impl Layout {
             data_size: size,
             rows,
             field,
+            parquet_suffix: None,
         })
     }
 }

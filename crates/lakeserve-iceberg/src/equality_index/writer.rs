@@ -467,7 +467,7 @@ impl IndexWriter {
             [field] => field.field_id,
             _ => 0,
         };
-        let layout =
+        let mut layout =
             Layout::for_field(&path, file.file_size_in_bytes, file.record_count, marker)
                 .ok_or_else(|| exec_datafusion_err!("Invalid physical row count for {path}"))?;
         let reader = ObjectStoreParquetReader::new(
@@ -480,6 +480,18 @@ impl IndexWriter {
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
         if builder.metadata().file_metadata().num_rows() != file.record_count as i64 {
             return exec_err!("Parquet row count differs from the Iceberg manifest for {path}");
+        }
+        // The Iceberg size remainder includes Bloom filters. When the page indexes
+        // follow them, a later row selection can skip those filters in the same GET.
+        // The four-byte Parquet magic alone isn't worth recording a hint for.
+        if let Some(estimate) = file.parquet_index_hint()
+            && let Some(index) =
+                lakeserve_common_datafusion::scan::page_index_range(builder.metadata())
+            && index.end <= layout.data_size
+            && let Ok(suffix) = u32::try_from(layout.data_size - index.start)
+            && (8..estimate.saturating_sub(4)).contains(&(suffix as usize))
+        {
+            layout.parquet_suffix = std::num::NonZeroU32::new(suffix);
         }
         // Do not guess by name. A dropped column's name can be reused by another field.
         let mut roots = vec![];

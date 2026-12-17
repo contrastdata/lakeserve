@@ -466,6 +466,13 @@ deletes still apply. Streamed scans retain their SQL checks. Workers
 also keep the checks because the coordinator may omit large row
 selections when sending them work.
 
+When materializing an index, LakeServe can record the size of the Parquet
+page indexes and footer in an optional Puffin blob property. If every
+remaining file has a row selection, a planned scan can use this hint to
+avoid fetching adjacent Bloom filters. The decoder still reads the
+Parquet footer for the actual offsets. Older companions work without
+the hint, and older readers can ignore it.
+
 For `COUNT(*)`, LakeServe can use document frequencies or count combined
 positions in files with no deletes. Any remaining filters must be true
 for every row in that file. For example, a time window can use the index
