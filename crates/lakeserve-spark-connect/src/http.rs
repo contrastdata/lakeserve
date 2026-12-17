@@ -461,7 +461,7 @@ async fn respond(
             page(contrast_link),
         ),
         (&Method::POST, "/v1/query") => query(server, request).await,
-        (&Method::POST, "/v1/ingest") => ingest::ingest(server, request).await,
+        (&Method::POST | &Method::GET, "/v1/ingest") => ingest::ingest(server, request).await,
         (&Method::GET, "/v1/maintenance") => {
             crate::maintenance::status(server.maintenance().map(Arc::as_ref))
         }

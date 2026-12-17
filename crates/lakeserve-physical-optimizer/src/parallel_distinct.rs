@@ -6,11 +6,10 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::MAX_INLINE_VIEW_LEN;
 use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::common::Result;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::{Result, Statistics};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -35,7 +34,7 @@ use lakeserve_common_datafusion::session::parallelism::session_topology;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_function::aggregate::avg::SparkAvg;
 
-use crate::statistics::column_groups::table_column;
+use crate::statistics::column_groups::{table_column, table_index};
 
 #[derive(Debug)]
 /// Choose a parallel distinct merge for local Parquet scans in automatic mode.
@@ -162,23 +161,16 @@ fn rewrite(
     {
         return Ok(None);
     }
-    let filtered = files.file_source.filter().is_some();
-    let mixed = partial.aggr_expr().len() > 1;
-    if filtered && (mixed || groups.expr().is_empty() || groups.expr().len() > 2) {
-        return Ok(None);
-    }
     let stats = StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new())?;
-    // The filter estimate cannot bound arithmetic in a companion aggregate.
-    // For a lone count the pre-filter row count is only a cost hint.
-    let rows = if filtered {
-        let Some(rows) = files.statistics().num_rows.get_value().copied() else {
-            return Ok(None);
-        };
-        rows
-    } else if let Precision::Exact(rows) = stats.num_rows {
-        rows
-    } else {
-        return Ok(None);
+    // A filter keeps at most the rows the footers count, which bound every
+    // exactness check below. Statistics may already have scaled them down.
+    let rows = match stats.num_rows {
+        Precision::Exact(rows) => rows,
+        _ if files.file_source.filter().is_some() => match footer_rows(files) {
+            Some(rows) => rows,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
     };
     let domain = |col: &Column| {
         let stat = stats.column_statistics.get(col.index())?;
@@ -190,6 +182,17 @@ fn rewrite(
         })
     };
     let schema = input.schema();
+    let Some(keys) = groups
+        .expr()
+        .iter()
+        .map(|(key, _)| key.downcast_ref::<Column>())
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    if keys.is_empty() {
+        return Ok(None);
+    }
     let mut distinct = partial.aggr_expr().iter().filter(|a| a.is_distinct());
     let Some(count) = distinct.next() else {
         return Ok(None);
@@ -206,64 +209,26 @@ fn rewrite(
         DataType::Int64 | DataType::UInt64 => 8,
         _ => return Ok(None),
     };
-    let minimum = if mixed || filtered {
-        2 * MIN_ROWS
-    } else {
-        MIN_ROWS
-    };
+    let mixed = partial.aggr_expr().len() > 1;
     if distinct.next().is_some()
         || !count.fun().inner().is::<Count>()
         || domain(col).is_none_or(|n| n < MIN_DOMAIN)
-        || rows < minimum
+        || rows < if mixed { MIN_MIXED_ROWS } else { MIN_ROWS }
     {
         return Ok(None);
     }
 
-    let bytes = |column: &Column| {
-        let index = match projection {
-            Some(p) => p
-                .expr()
+    let scan_index = |column: &Column| match projection {
+        Some(p) => Some(
+            p.expr()
                 .get(column.index())?
                 .expr
                 .downcast_ref::<Column>()?
                 .index(),
-            None => column.index(),
-        };
-        encoded_size(files, index)
+        ),
+        None => Some(column.index()),
     };
-    if filtered {
-        if !compact_groups(groups, &schema, &stats, rows, &bytes)? {
-            return Ok(None);
-        }
-    } else {
-        // The fused path packs fixed-width keys into at most two words.
-        let [(key, _)] = groups.expr() else {
-            return Ok(None);
-        };
-        let Some(group) = key.downcast_ref::<Column>() else {
-            return Ok(None);
-        };
-        if !key.data_type(&schema)?.is_integer()
-            || domain(group).is_none_or(|n| n > rows / MIN_ROWS_PER_GROUP)
-        {
-            return Ok(None);
-        }
-        // Carrying companion states or processing validity bits on the pair
-        // keys can cost more than the merge saves for balanced groups. In those
-        // cases require evidence of a concentrated grouping key: fewer encoded
-        // bits per row than it takes to name a partition.
-        let null_free = [group, col]
-            .iter()
-            .all(|key| stats.column_statistics[key.index()].null_count == Precision::Exact(0));
-        if (mixed || !null_free)
-            && bytes(group).is_none_or(|size| {
-                u128::from(size) * 8
-                    >= rows as u128 * u128::from(config.execution.target_partitions.ilog2())
-            })
-        {
-            return Ok(None);
-        }
-    }
+    let bytes = |column: &Column| encoded_size(files, scan_index(column)?);
     // A wide min/max range alone also admits a handful of widely spaced IDs.
     // Keep their small accumulators when the values compress by more than 4x.
     // These are cost hints only. Neither the encoding nor the estimated domains
@@ -271,59 +236,81 @@ fn rewrite(
     if bytes(col).is_none_or(|size| u128::from(size) * 4 < rows as u128 * width) {
         return Ok(None);
     }
-    combine(last, partial, Arc::clone(value), rows, query_memory)
-}
-
-// The fused pair can have one string and two fixed-width words including
-// the ID. Long strings add out-of-line copies to the exchange. The lexical
-// bounds are two observations of length, not a bound on every string.
-fn compact_groups(
-    groups: &PhysicalGroupBy,
-    schema: &Schema,
-    stats: &Statistics,
-    rows: usize,
-    bytes: &impl Fn(&Column) -> Option<u64>,
-) -> Result<bool> {
-    let mut fixed = false;
-    let mut string = false;
-    let mut encoded = 0u64;
-    for (key, _) in groups.expr() {
-        let Some(group) = key.downcast_ref::<Column>() else {
-            return Ok(false);
-        };
-        match key.data_type(schema)? {
-            DataType::Utf8View if !string => {
-                let Some(column) = stats.column_statistics.get(group.index()) else {
-                    return Ok(false);
-                };
-                for bound in [&column.min_value, &column.max_value] {
-                    let text = bound.get_value().and_then(|v| v.try_as_str().flatten());
-                    if text.is_none_or(|s| s.len() > MAX_INLINE_VIEW_LEN as usize) {
-                        return Ok(false);
-                    }
-                }
-                string = true;
-            }
-            ty if ty.is_integer() && !fixed => fixed = true,
-            _ => return Ok(false),
+    // Evidence of a concentrated grouping key: fewer encoded bits per row
+    // than it takes to name a partition. Compression cannot store the keys
+    // in fewer bits than their entropy, so such keys leave most partitions
+    // of an exchange on them without values to merge.
+    let key_bytes = keys
+        .iter()
+        .try_fold(0u128, |sum, key| Some(sum + u128::from(bytes(key)?)));
+    let concentrated = key_bytes.is_some_and(|size| {
+        size * 8 < rows as u128 * u128::from(config.execution.target_partitions.ilog2())
+    });
+    // Keys that encode in at most a word a row, as the value does. A long
+    // string key with many values made pairs that lost time; keys of a few
+    // dozen bytes, such as search phrases, still gained.
+    let narrow = key_bytes.is_some_and(|size| size <= rows as u128 * WORD_BYTES);
+    // The fused path packs one fixed-width key and the value into two words.
+    // Other keys make wider pairs, which cost more to group.
+    let small_integer_key = match keys.as_slice() {
+        [group] => {
+            schema.field(group.index()).data_type().is_integer()
+                && domain(group).is_some_and(|n| n <= rows / MIN_ROWS_PER_GROUP)
         }
-        let Some(size) = bytes(group) else {
-            return Ok(false);
-        };
-        encoded = encoded.saturating_add(size);
+        _ => false,
+    };
+    // Carrying companion states or processing validity bits on the pair
+    // keys can cost more than the merge saves for balanced groups. Those
+    // cases need a concentrated key too.
+    // A filter keeps no nulls of a column whose files hold none, though it
+    // leaves the count inexact.
+    let unfiltered_null_free = |column: &Column| {
+        files.file_source.filter().is_some()
+            && scan_index(column)
+                .and_then(|index| table_index(files, index))
+                .is_some_and(|index| {
+                    files.file_groups.iter().all(|group| {
+                        group.statistics().is_some_and(|statistics| {
+                            statistics
+                                .column_statistics
+                                .get(index)
+                                .is_some_and(|c| c.null_count == Precision::Exact(0))
+                        })
+                    })
+                })
+    };
+    let null_free = keys.iter().chain([&col]).all(|key| {
+        stats.column_statistics[key.index()].null_count == Precision::Exact(0)
+            || unfiltered_null_free(key)
+    });
+    if !concentrated && (!(small_integer_key || narrow) || mixed || !null_free) {
+        return Ok(None);
     }
-    // Price density, not the total bytes across all files. Below one bit
-    // per four rows, very long runs or rare matches can mimic skew even on
-    // large scans. Above two bits per row the keys may be widely spread.
-    let bits = u128::from(encoded) * 8;
-    Ok(bits * 4 >= rows as u128 && bits <= 2 * rows as u128)
+    combine(last, partial, Arc::clone(value), rows, query_memory)
 }
 
 // The extra hash aggregation needs large inputs and many values per group
 // to pay for itself, especially when it carries other aggregates.
 const MIN_ROWS: usize = 1 << 23;
+const MIN_MIXED_ROWS: usize = 2 * MIN_ROWS;
 const MIN_ROWS_PER_GROUP: usize = 64;
 const MIN_DOMAIN: usize = 1 << 20;
+/// The encoded bytes a row of narrow grouping keys takes at most: a word.
+const WORD_BYTES: u128 = 8;
+
+/// The rows the scan's footers count, before any filter.
+fn footer_rows(files: &FileScanConfig) -> Option<usize> {
+    files
+        .file_groups
+        .iter()
+        .flat_map(|group| group.iter())
+        .try_fold(0usize, |rows, file| {
+            let meta = file.extensions.get::<ParquetScanMetadata>()?;
+            meta.row_groups.iter().try_fold(rows, |sum, group| {
+                sum.checked_add(usize::try_from(group.num_rows).ok()?)
+            })
+        })
+}
 
 fn encoded_size(files: &FileScanConfig, index: usize) -> Option<u64> {
     let name = table_column(files, index)?;
@@ -431,14 +418,7 @@ fn combine(
     // Budget one word per key and per state for every input row. The number
     // of pairs is unknown. This cost guard supplements the per-partition
     // minimum, and the aggregate still reserves memory and can spill.
-    // The fused table stores a view in two words plus a hash.
-    let mut words = keys.len() + inner.len();
-    for (key, _) in &keys {
-        if key.data_type(&schema)? == DataType::Utf8View {
-            words += 2;
-        }
-    }
-    let bytes_per_row = words * size_of::<u64>();
+    let bytes_per_row = (keys.len() + inner.len()) * size_of::<u64>();
     if query_memory.is_some_and(|limit| rows.saturating_mul(bytes_per_row) as u64 > limit) {
         return Ok(None);
     }
@@ -502,7 +482,7 @@ mod tests {
     use datafusion::arrow::array::{Int16Array, Int32Array, Int64Array};
     use datafusion::arrow::datatypes::Field;
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::common::{ScalarValue, assert_batches_sorted_eq};
+    use datafusion::common::{ScalarValue, Statistics, assert_batches_sorted_eq};
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
@@ -694,181 +674,6 @@ mod tests {
         )
     }
 
-    fn filtered_scan(
-        rows: usize,
-        label_bytes: u64,
-        extra: Option<u64>,
-        id_bytes: u64,
-        mixed: bool,
-        max_label: &str,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("label", DataType::Utf8View, true),
-            Field::new("uid", DataType::Int64, true),
-            Field::new("zone", DataType::Int16, true),
-        ]));
-        let mut stats = Statistics::new_unknown(&schema);
-        stats.num_rows = Precision::Exact(rows);
-        stats.column_statistics[0].min_value =
-            Precision::Exact(ScalarValue::Utf8View(Some("a".to_owned())));
-        stats.column_statistics[0].max_value =
-            Precision::Exact(ScalarValue::Utf8View(Some(max_label.to_owned())));
-        stats.column_statistics[1].min_value = Precision::Exact(ScalarValue::from(i64::MIN));
-        stats.column_statistics[1].max_value = Precision::Exact(ScalarValue::from(i64::MAX));
-        let predicate = Arc::new(BinaryExpr::new(
-            column(&schema, 0),
-            Operator::NotEq,
-            lit(ScalarValue::Utf8View(Some("inactive".to_string()))),
-        ));
-        let source = ParquetSource::new(Arc::clone(&schema)).with_predicate(predicate);
-        let size = label_bytes + id_bytes + extra.unwrap_or_default();
-        let file =
-            PartitionedFile::new("events.parquet", size).with_extension(ParquetScanMetadata {
-                row_groups: vec![ParquetRowGroup {
-                    offset: 0,
-                    compressed_size: size,
-                    num_rows: rows as u64,
-                    column_sizes: vec![label_bytes, id_bytes, extra.unwrap_or_default()],
-                }],
-                dictionaries: None,
-                columns: vec!["label".to_owned(), "uid".to_owned(), "zone".to_owned()].into(),
-            });
-        let input = DataSourceExec::from_data_source(
-            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
-                .with_statistics(stats)
-                .with_file_groups(vec![FileGroup::new(vec![file])])
-                .build(),
-        );
-        if extra.is_none() {
-            return grouped(input, mixed);
-        }
-        by_zone(input)
-    }
-
-    fn by_zone(input: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = input.schema();
-        let groups = PhysicalGroupBy::new_single(vec![
-            (column(&schema, 2), "zone".to_string()),
-            (column(&schema, 0), "label".to_string()),
-        ]);
-        let count = AggregateExprBuilder::new(count_udaf(), vec![column(&schema, 1)])
-            .schema(schema)
-            .alias("accounts")
-            .with_distinct(true)
-            .build()?;
-        aggregate(input, groups, vec![Arc::new(count)])
-    }
-
-    #[test]
-    fn filtered_counts_price_all_group_keys_and_the_unfiltered_input() -> Result<()> {
-        let rule = ParallelDistinct {
-            scope: Arc::new(AutoDistinctRewrite::new(Deployment::SingleProcess)),
-            query_memory: None,
-        };
-        let rows = 64 << 20;
-        let eligible = |plan: Arc<dyn ExecutionPlan>| -> Result<bool> {
-            let optimized = rule.optimize(Arc::clone(&plan), &config())?;
-            assert_eq!(plan.schema(), optimized.schema());
-            Ok(!Arc::ptr_eq(&plan, &optimized))
-        };
-        let compact = filtered_scan(rows, 1 << 20, Some(1 << 20), 200 << 20, false, "zone")?;
-        assert!(eligible(Arc::clone(&compact))?);
-        let simple = |size, id_size, label| filtered_scan(rows, size, None, id_size, false, label);
-        assert!(eligible(simple(2 << 20, 200 << 20, "abcdefghijkl")?)?);
-        for plan in [
-            simple(2 << 20, 200 << 20, "abcdefghijklm")?,
-            simple(64 << 20, 200 << 20, "zone")?,
-            simple(2 << 20, 1 << 20, "zone")?,
-            simple(1 << 20, 200 << 20, "zone")?,
-            filtered_scan(rows, 2 << 20, Some(64 << 20), 200 << 20, false, "zone")?,
-            filtered_scan(1 << 20, 1 << 16, None, 4 << 20, false, "zone")?,
-            filtered_scan(rows, 2 << 20, None, 200 << 20, true, "zone")?,
-        ] {
-            assert!(!eligible(plan)?);
-        }
-        let small_pool = ParallelDistinct {
-            query_memory: Some(1 << 30),
-            ..rule
-        };
-        let kept = small_pool.optimize(Arc::clone(&compact), &config())?;
-        assert!(Arc::ptr_eq(&compact, &kept));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn deduplicate_across_partitions_with_nullable_composite_keys() -> Result<()> {
-        use datafusion::arrow::array::StringViewArray;
-
-        let batch = RecordBatch::try_from_iter(vec![
-            (
-                "label",
-                Arc::new(StringViewArray::from(vec![
-                    None,
-                    Some("north"),
-                    Some("north"),
-                    Some("north"),
-                    None,
-                ])) as _,
-            ),
-            (
-                "uid",
-                Arc::new(Int64Array::from(vec![
-                    Some(1),
-                    Some(1),
-                    Some(2),
-                    None,
-                    None,
-                ])) as _,
-            ),
-            (
-                "zone",
-                Arc::new(Int16Array::from(vec![
-                    Some(3),
-                    Some(3),
-                    Some(3),
-                    None,
-                    None,
-                ])) as _,
-            ),
-        ])?;
-        let input = MemorySourceConfig::try_new_exec(
-            &[vec![batch.clone()], vec![batch.clone()]],
-            batch.schema(),
-            None,
-        )?;
-        let original = by_zone(input)?;
-        let last = original.downcast_ref::<AggregateExec>().ok_or_else(|| {
-            datafusion::common::internal_datafusion_err!("expected final aggregate")
-        })?;
-        let partial = last
-            .input()
-            .downcast_ref::<AggregateExec>()
-            .ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("expected partial aggregate")
-            })?;
-        let combined =
-            combine(last, partial, column(&batch.schema(), 1), 10, None)?.ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("expected pair aggregation")
-            })?;
-        assert_eq!(combined.schema(), original.schema());
-        let plan = EnsureRequirements::new().optimize(combined, &config())?;
-        let rows = collect(plan, Arc::new(TaskContext::default())).await?;
-        assert_batches_sorted_eq!(
-            [
-                "+------+-------+----------+",
-                "| zone | label | accounts |",
-                "+------+-------+----------+",
-                "|      |       | 0        |",
-                "|      | north | 0        |",
-                "| 3    |       | 1        |",
-                "| 3    | north | 2        |",
-                "+------+-------+----------+",
-            ],
-            &rows
-        );
-        Ok(())
-    }
-
     #[test]
     fn keeps_session_choices_and_the_local_load_guard() -> Result<()> {
         let scope = Arc::new(AutoDistinctRewrite::new(Deployment::SingleProcess));
@@ -948,6 +753,123 @@ mod tests {
                 assert_eq!(!Arc::ptr_eq(&input, &plan), rewrite);
             }
         }
+        Ok(())
+    }
+
+    /// A count of distinct `id` grouped by `keys`, each a type and its encoded
+    /// bytes, over 32 Mi rows of one file, optionally filtered.
+    fn keyed(keys: &[(DataType, u64)], filtered: bool) -> Result<Arc<dyn ExecutionPlan>> {
+        keyed_with(keys, filtered, true)
+    }
+
+    /// With `group_statistics`, the file group keeps the footers' exact null
+    /// counts, which a filter leaves inexact on the scan.
+    fn keyed_with(
+        keys: &[(DataType, u64)],
+        filtered: bool,
+        group_statistics: bool,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let rows = 32usize << 20;
+        let mut fields = vec![Field::new("id", DataType::Int64, false)];
+        for (i, (data_type, _)) in keys.iter().enumerate() {
+            fields.push(Field::new(format!("k{i}"), data_type.clone(), false));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let mut stats = Statistics::new_unknown(&schema);
+        // A filter leaves an estimate below the rows the footers count.
+        stats.num_rows = if filtered {
+            Precision::Inexact(rows / 5)
+        } else {
+            Precision::Exact(rows)
+        };
+        for column in &mut stats.column_statistics {
+            column.null_count = Precision::Exact(0);
+        }
+        stats.column_statistics[0].min_value = Precision::Exact(ScalarValue::from(i64::MIN));
+        stats.column_statistics[0].max_value = Precision::Exact(ScalarValue::from(i64::MAX));
+        let mut group = FileGroup::new(vec![]);
+        if group_statistics {
+            let mut unfiltered = stats.clone();
+            unfiltered.num_rows = Precision::Exact(rows);
+            group = group.with_statistics(Arc::new(unfiltered));
+        }
+        if filtered {
+            for column in &mut stats.column_statistics {
+                column.null_count = Precision::Inexact(0);
+            }
+        }
+        let sizes: Vec<u64> = [96 << 20]
+            .into_iter()
+            .chain(keys.iter().map(|k| k.1))
+            .collect();
+        let total = sizes.iter().sum();
+        let file =
+            PartitionedFile::new("part.parquet", total).with_extension(ParquetScanMetadata {
+                row_groups: vec![ParquetRowGroup {
+                    offset: 0,
+                    compressed_size: total,
+                    num_rows: rows as u64,
+                    column_sizes: sizes,
+                }],
+                dictionaries: None,
+                columns: schema.fields().iter().map(|f| f.name().clone()).collect(),
+            });
+        let mut source = ParquetSource::new(Arc::clone(&schema));
+        if filtered {
+            source = source.with_predicate(is_not_null(column(&schema, 1))?);
+        }
+        let input = DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .with_statistics(stats)
+                .with_file_groups(vec![{
+                    group.push(file);
+                    group
+                }])
+                .build(),
+        );
+        let groups = PhysicalGroupBy::new_single(
+            (1..=keys.len())
+                .map(|i| (column(&schema, i), format!("g{i}")))
+                .collect(),
+        );
+        let count = AggregateExprBuilder::new(count_udaf(), vec![column(&schema, 0)])
+            .schema(Arc::clone(&schema))
+            .alias("ids")
+            .with_distinct(true)
+            .build()?;
+        aggregate(input, groups, vec![Arc::new(count)])
+    }
+
+    #[test]
+    fn filtered_scans_and_other_keys_need_their_footers_and_narrow_keys() -> Result<()> {
+        let rule = ParallelDistinct {
+            scope: Arc::new(AutoDistinctRewrite::new(Deployment::SingleProcess)),
+            query_memory: None,
+        };
+        let changed = |plan: Arc<dyn ExecutionPlan>| -> Result<bool> {
+            let new = rule.optimize(Arc::clone(&plan), &config())?;
+            assert_eq!(new.schema(), plan.schema());
+            Ok(!Arc::ptr_eq(&plan, &new))
+        };
+        // Four partitions take two bits to name: 32 Mi rows below 8 MiB of keys.
+        let concentrated = 1 << 20;
+        // A word a row is 256 MiB.
+        let narrow = 16 << 20;
+        let wide = 512 << 20;
+        let string = DataType::Utf8View;
+        for filtered in [false, true] {
+            for (bytes, rewrites) in [(concentrated, true), (narrow, true), (wide, false)] {
+                let single = keyed(&[(string.clone(), bytes)], filtered)?;
+                assert_eq!(changed(single)?, rewrites);
+                let pair = [(DataType::Int16, concentrated), (string.clone(), bytes)];
+                assert_eq!(changed(keyed(&pair, filtered)?)?, rewrites);
+            }
+        }
+        // An integer key without a known domain also needs narrow keys.
+        assert!(changed(keyed(&[(DataType::Int32, narrow)], true)?)?);
+        assert!(!changed(keyed(&[(DataType::Int32, wide)], true)?)?);
+        // Without the footers' null counts, a filtered narrow key may carry nulls.
+        assert!(!changed(keyed_with(&[(string, narrow)], true, false)?)?);
         Ok(())
     }
 

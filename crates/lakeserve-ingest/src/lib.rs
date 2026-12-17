@@ -77,6 +77,9 @@ pub trait Append: Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
     type Files: Send;
+    /// Progress belonging to one statement. The publisher advances all
+    /// checkpoints atomically with the snapshot or fails the entire group.
+    type Checkpoint: Send + Sync;
 
     /// Admit work for this buffer. A writer may publish immediately on its
     /// own permit. The buffer drops the permit before waiting for more input.
@@ -100,6 +103,7 @@ pub trait Append: Send + Sync + 'static {
         table: &TableKey,
         work: &Arc<Work>,
         files: Self::Files,
+        checkpoints: Vec<Self::Checkpoint>,
     ) -> Result<i64, Self::Error>;
 
     /// Writes `batches` into `table` and commits them as one snapshot, whose id it returns.

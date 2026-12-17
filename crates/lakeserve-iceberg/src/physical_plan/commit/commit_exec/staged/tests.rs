@@ -121,7 +121,7 @@ fn rewrites_share_one_submission_with_no_other_input() -> Result<()> {
         },
         statement: CommitStatement::new(101),
     };
-    let plan = staged.into_commit()?;
+    let plan = staged.into_commit(vec![])?;
     let child = Arc::new(EmptyExec::new(iceberg_action_schema()?));
     let options = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
     let rewritten = Arc::clone(&plan).replace_children(vec![child], options)?;

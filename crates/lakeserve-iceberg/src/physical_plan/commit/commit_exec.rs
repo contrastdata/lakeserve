@@ -1145,7 +1145,7 @@ impl ExecutionPlan for IcebergCommitExec {
                 .with_metadata_cache(statement.metadata_cache().cloned());
 
             writers.collect::<false>(input_stream, &mut completions, &mut statement, &store_ctx).await?;
-            let WriterOutput { data: added_data_files, deletes: added_delete_files, meta: commit_meta, .. } = writers;
+            let WriterOutput { data: added_data_files, deletes: added_delete_files, meta: commit_meta, producers, .. } = writers;
             if permit.as_ref().is_some_and(|permit| !permit.claim()) {
                 return Err(DataFusionError::Execution("write superseded before commit".into()));
             }
@@ -1596,6 +1596,23 @@ impl ExecutionPlan for IcebergCommitExec {
                     return output_batch(commit_info.row_count, false, None);
                 }
                 let mut metadata_updates = Vec::new();
+                // Recheck after every rebase, including the first snapshot. The
+                // parent-ref requirement serializes producer advances. Never
+                // publish the files alone or silently drop a losing statement.
+                if !producers.is_empty() {
+                    let Some(updates) = crate::producer::updates(&table_meta.properties, &producers, snapshot_id)? else {
+                        if previous_outcome_unknown {
+                            return Err(commit_state_unknown_error("producer checkpoint changed during publication", None));
+                        }
+                        return Err(external_error(crate::buffered_append::CommitConflict(attempts.failed() + 1)));
+                    };
+                    // Catalog commits apply the update to their own base. Don't
+                    // clone a cached table's entire snapshot history for them.
+                    if catalog_commit_mode != IcebergCatalogCommitMode::CatalogCommit {
+                        Arc::make_mut(&mut table_meta).properties.extend(updates.clone());
+                    }
+                    metadata_updates.push(TableUpdate::SetProperties { updates });
+                }
                 if let Some(new_schema) = commit_info.schema.clone() {
                     let schema_id = new_schema.schema_id();
                     let should_add_schema = !table_meta

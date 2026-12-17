@@ -11,7 +11,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit}
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::parquet::arrow::{PARQUET_FIELD_ID_META_KEY, RowNumber};
@@ -380,8 +380,21 @@ impl PhysicalExprAdapter for SchemaEvolutionPhysicalExprAdapter {
             matching: self.matching,
             timezone_mode: self.timezone_mode,
         };
-        expr.transform(|expr| rewriter.rewrite_expr(Arc::clone(&expr)))
-            .data()
+        // For a name-based lookup, see get_field before the column becomes
+        // a cast of the entire struct. Skip the replacement's children, which
+        // already use the physical schema. Keep the original bottom-up rewrite
+        // for field IDs, where resolving a rename can change the lookup path.
+        match self.matching {
+            StructFieldMatching::Name => expr.transform_down(|expr| {
+                let mut result = rewriter.rewrite_expr(expr)?;
+                if result.transformed {
+                    result.tnr = TreeNodeRecursion::Jump;
+                }
+                Ok(result)
+            }),
+            StructFieldMatching::FieldId => expr.transform_up(|expr| rewriter.rewrite_expr(expr)),
+        }
+        .data()
     }
 }
 
@@ -399,11 +412,11 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         &self,
         expr: Arc<dyn PhysicalExpr>,
     ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-        if let Some(transformed) = self.try_rewrite_struct_field_access(&expr)? {
-            return Ok(Transformed::yes(transformed));
-        }
         if let Some(column) = expr.downcast_ref::<Column>() {
             return self.rewrite_column(Arc::clone(&expr), column);
+        }
+        if let Some(transformed) = self.try_rewrite_struct_field_access(&expr)? {
+            return Ok(Transformed::yes(transformed));
         }
         Ok(Transformed::no(expr))
     }
@@ -412,71 +425,158 @@ impl<'a> SchemaEvolutionPhysicalExprRewriter<'a> {
         &self,
         expr: &Arc<dyn PhysicalExpr>,
     ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
-        let get_field_expr =
-            match ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(expr.as_ref()) {
-                Some(expr) => expr,
-                None => return Ok(None),
+        // A chain of `get_field(.., 'name')` over a bare column. Anything else, such as an
+        // explicit cast of the struct, is left to the generic rewrite.
+        let mut names = Vec::new();
+        let mut current = expr;
+        let column = loop {
+            if let Some(column) = current.downcast_ref::<Column>() {
+                break column;
+            }
+            let Some(get_field_expr) =
+                ScalarFunctionExpr::try_downcast_func::<GetFieldFunc>(current.as_ref())
+            else {
+                return Ok(None);
             };
-
-        let source_expr = match get_field_expr.args().first() {
-            Some(expr) => expr,
-            None => return Ok(None),
-        };
-        let field_name_expr = match get_field_expr.args().get(1) {
-            Some(expr) => expr,
-            None => return Ok(None),
-        };
-
-        let lit = match field_name_expr.downcast_ref::<expressions::Literal>() {
-            Some(lit) => lit,
-            None => return Ok(None),
-        };
-        let field_name = match lit.value().try_as_str().flatten() {
-            Some(name) => name,
-            None => return Ok(None),
+            let [source_expr, field_name_expr] = get_field_expr.args() else {
+                return Ok(None);
+            };
+            let Some(field_name) = field_name_expr
+                .downcast_ref::<expressions::Literal>()
+                .and_then(|lit| lit.value().try_as_str().flatten())
+            else {
+                return Ok(None);
+            };
+            names.push(field_name);
+            current = source_expr;
         };
 
-        let column = match source_expr.downcast_ref::<Column>() {
-            Some(column) => column,
-            None => return Ok(None),
+        let Ok(logical_field_index) = self.logical_file_schema.index_of(column.name()) else {
+            return Ok(None);
         };
-
-        let logical_field_index = match self.logical_file_schema.index_of(column.name()) {
-            Ok(index) => index,
-            Err(_) => return Ok(None),
+        let Some(Some(physical_field_index)) = self.column_mapping.get(logical_field_index) else {
+            return Ok(None);
         };
-        let physical_field_index = match self.column_mapping.get(logical_field_index) {
-            Some(Some(index)) => *index,
-            _ => return Ok(None),
-        };
-        let physical_field = self.physical_file_schema.field(physical_field_index);
-        let physical_struct_fields = match physical_field.data_type() {
-            DataType::Struct(fields) => fields,
-            _ => return Ok(None),
-        };
+        let physical_field = self.physical_file_schema.field(*physical_field_index);
         let logical_field = self.logical_file_schema.field(logical_field_index);
-        let logical_struct_fields = match logical_field.data_type() {
-            DataType::Struct(fields) => fields,
-            _ => return Ok(None),
+        if self.matching == StructFieldMatching::FieldId {
+            // Field-ID semantics are not narrowed beyond a missing field of the column's own
+            // struct, which the structural cast would also fill with NULL.
+            return match names.as_slice() {
+                [name] => self.missing_field_of_struct(physical_field, logical_field, name),
+                _ => Ok(None),
+            };
+        }
+        // Only a column that would be cast as a whole is narrowed; equal types need no cast.
+        if physical_field.data_type() == logical_field.data_type()
+            || !matches!(physical_field.data_type(), DataType::Struct(_))
+            || !matches!(logical_field.data_type(), DataType::Struct(_))
+            || is_variant_arrow_field(physical_field)
+            || is_variant_arrow_field(logical_field)
+        {
+            return Ok(None);
+        }
+
+        // Follow the path in both schemas. `physical` is `None` once a field is missing.
+        let mut physical = Some(physical_field);
+        let mut logical = logical_field;
+        for name in names.into_iter().rev() {
+            let DataType::Struct(logical_children) = logical.data_type() else {
+                return Ok(None);
+            };
+            let Some(logical_child) = logical_children.iter().find(|f| f.name() == name) else {
+                return Ok(None);
+            };
+            physical = match physical {
+                None => None,
+                Some(parent) => {
+                    let DataType::Struct(physical_children) = parent.data_type() else {
+                        return Ok(None);
+                    };
+                    match find_matching_struct_field(
+                        physical_children,
+                        logical_child,
+                        self.matching,
+                    )? {
+                        Some((_, child)) => Some(child.as_ref()),
+                        None => {
+                            // The structural cast would fill this field with a default, or
+                            // reject a required one. Leave both to the cast.
+                            let has_default = field_default(logical_child)?.is_some();
+                            if !logical_child.is_nullable() || has_default {
+                                return Ok(None);
+                            }
+                            None
+                        }
+                    }
+                }
+            };
+            logical = logical_child;
+        }
+
+        // Skipping the cast also skips its conversions of the siblings and its checks of them.
+        if !struct_cast_keeps_values(physical_field, logical_field)? {
+            return Ok(None);
+        }
+
+        match physical {
+            // A null parent, or a null missing parent, makes the access NULL.
+            None => {
+                let null_value = ScalarValue::Null.cast_to(logical.data_type())?;
+                Ok(Some(Arc::new(Literal::new(null_value))))
+            }
+            Some(physical_leaf) if physical_leaf.data_type() == logical.data_type() => {
+                if column.index() == *physical_field_index && column.name() == physical_field.name()
+                {
+                    return Ok(Some(Arc::clone(expr)));
+                }
+                // Only the column can move. The other children in the chain are literals.
+                Arc::clone(expr)
+                    .transform_up(|node| {
+                        if node.is::<Column>() {
+                            return Ok(Transformed::yes(Arc::new(Column::new(
+                                physical_field.name(),
+                                *physical_field_index,
+                            ))
+                                as Arc<dyn PhysicalExpr>));
+                        }
+                        Ok(Transformed::no(node))
+                    })
+                    .data()
+                    .map(Some)
+            }
+            Some(_) => Ok(None),
+        }
+    }
+
+    /// The access `get_field(column, name)` of a field that the file's struct lacks.
+    fn missing_field_of_struct(
+        &self,
+        physical_field: &Field,
+        logical_field: &Field,
+        field_name: &str,
+    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        let (DataType::Struct(physical_struct_fields), DataType::Struct(logical_struct_fields)) =
+            (physical_field.data_type(), logical_field.data_type())
+        else {
+            return Ok(None);
         };
-        let logical_struct_field = match logical_struct_fields
+        let Some(logical_struct_field) = logical_struct_fields
             .iter()
             .find(|f| f.name() == field_name)
-        {
-            Some(field) => field,
-            None => return Ok(None),
+        else {
+            return Ok(None);
         };
         if find_matching_struct_field(physical_struct_fields, logical_struct_field, self.matching)?
             .is_some()
         {
             return Ok(None);
         }
-
         // The structural cast also preserves null parents when a child has a default.
         if field_default(logical_struct_field)?.is_some() {
             return Ok(None);
         }
-        if !logical_struct_field.is_nullable() && self.matching == StructFieldMatching::FieldId {
+        if !logical_struct_field.is_nullable() {
             return exec_err!(
                 "Required field '{}' is missing and has no default",
                 logical_struct_field.name()
@@ -711,6 +811,59 @@ pub fn file_field_of<'a>(
     find_matching_struct_field(fields, field, matching)
         .ok()
         .flatten()
+}
+
+/// Whether the schema-evolution cast of `source` to `target` changes no value and cannot fail:
+/// each target field is a source field of the same type, or a missing nullable one without a
+/// default. Lists are followed through their elements. Everything else, including variants,
+/// maps and conversions of any kind, is `false`.
+fn struct_cast_keeps_values(source: &Field, target: &Field) -> Result<bool> {
+    if is_variant_arrow_field(source)
+        || is_variant_arrow_field(target)
+        || is_variant_storage_type(source.data_type())
+        || is_variant_storage_type(target.data_type())
+    {
+        return Ok(false);
+    }
+    // The cast rejects a nullable source for a required target.
+    if source.is_nullable() && !target.is_nullable() {
+        return Ok(false);
+    }
+    if source.data_type() == target.data_type() {
+        return Ok(true);
+    }
+    match (source.data_type(), target.data_type()) {
+        (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
+            let mut overlap = false;
+            for target_field in target_fields {
+                match find_matching_struct_field(
+                    source_fields,
+                    target_field,
+                    StructFieldMatching::Name,
+                )? {
+                    Some((_, source_field)) => {
+                        overlap = true;
+                        if !struct_cast_keeps_values(source_field, target_field)? {
+                            return Ok(false);
+                        }
+                    }
+                    None => {
+                        let has_default = field_default(target_field)?.is_some();
+                        if !target_field.is_nullable() || has_default {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            // Without an overlap the cast rejects the struct by name.
+            Ok(overlap)
+        }
+        (DataType::List(source_item), DataType::List(target_item))
+        | (DataType::LargeList(source_item), DataType::LargeList(target_item)) => {
+            struct_cast_keeps_values(source_item, target_item)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Returns whether DataFusion's name-based nested cast is equivalent to Lakeserve's cast.
