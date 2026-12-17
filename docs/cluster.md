@@ -35,8 +35,11 @@ object store while it receives the cached columns from a peer.
 
 Otherwise it first reserves each range on its owner, or on a previous reader that
 holds all requested columns if the owner does not. It then considers the largest ranges
-first. A move must shorten the time until both workers finish, pay for the extra work
-and clear the same margin as a move during execution.
+first. The receiving worker and any third worker serving it must finish ahead of
+the source by the same margin used during execution, after paying for the extra
+work. The source must save that margin on the range itself. This lets several
+ranges together relieve a long queue even if no one range accounts for two
+percent of it.
 
 Each worker's estimate includes its queued ranges, available streams and the cost of
 reading the requested columns. Columns are weighted equally within a range. The

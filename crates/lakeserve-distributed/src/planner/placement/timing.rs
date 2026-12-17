@@ -252,20 +252,25 @@ impl<'a> Schedule<'a> {
                 let service =
                     server.serve_us_per_byte * unit.splits[0].1.bytes as f64 * missing as f64
                         / columns.len() as f64;
-                let remaining = home.end - cost + if peer == source { service } else { 0.0 };
-                let gain = move_gain(
-                    home.end,
-                    (queue.end + away)
-                        .max(remaining)
-                        .max(if peer != source && service > 0.0 {
-                            server.end + service
-                        } else {
-                            0.0
-                        })
-                        + service * server.busy,
-                    away - cost * home.streams / queue.streams,
+                // The destination and any third worker serving it must
+                // finish ahead of the source by the queue margin. Check
+                // the work removed from the source against the margin
+                // on this range: no single range in a long queue could
+                // otherwise save two percent of the queue by itself.
+                let finish = if peer != source && service > 0.0 {
+                    (queue.end + away).max(server.end + service)
+                } else {
+                    queue.end + away
+                };
+                let retained = if peer == source { service } else { 0.0 };
+                let extra = away - cost * home.streams / queue.streams;
+                let penalty = service * server.busy;
+                let gain = move_gain(home.end, finish + penalty, extra, queue.busy).min(move_gain(
+                    cost,
+                    retained + penalty,
+                    extra,
                     queue.busy,
-                );
+                ));
                 // When the source still finishes last, several destinations
                 // save the same time. Leave more room for the next range by
                 // choosing the one that will finish this range first.
@@ -333,7 +338,7 @@ mod tests {
         let mut remaining = counts;
         let mut expected = BTreeSet::new();
         let mut units = Vec::new();
-        for unit in ranges(100, RANGE_BYTES) {
+        for unit in ranges(4 * counts.iter().sum::<usize>() + 100, RANGE_BYTES) {
             let split = &unit.splits[0].1;
             let location = split.file.object_meta.location.to_string();
             let owner = ranked_workers(&workers, &location, split.range)[0];
@@ -549,6 +554,15 @@ mod tests {
     fn moving_the_last_piece_does_not_help_when_serving_it_keeps_the_owner_busy() {
         let stay = run([5, 3], false, |queues| queues[0].serve_us_per_byte = 0.01);
         assert_eq!(stay, [5, 3]);
+    }
+
+    #[test]
+    fn a_long_queue_can_still_give_ranges_to_an_idle_worker() {
+        // Each range saves less than the margin on the entire queue.
+        // Together they let a peer finish a substantial part of the scan.
+        let [home, away] = run([100, 0], false, |_| {});
+        assert!(away > 30 && home >= away);
+        assert_eq!(run([100, 100], false, |_| {}), [100, 100]);
     }
 
     #[test]
