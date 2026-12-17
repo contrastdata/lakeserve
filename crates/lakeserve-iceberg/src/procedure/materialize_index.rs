@@ -10,7 +10,7 @@ use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, exec_err, plan_err};
 use datafusion::execution::TaskContext;
 use educe::Educe;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use lakeserve_common::storage_credentials::store_scope;
 use lakeserve_common_datafusion::catalog::PublishDeadline;
 use lakeserve_source::datasource::SourceInfo;
@@ -405,6 +405,23 @@ impl Batch<'_> {
     }
 }
 
+/// Decoding a manifest and writing its replacement both use the manifest CPU pool.
+/// Finish each group of reads before yielding any entries. With buffered reads a
+/// pending future can reserve the last permit, then go unpolled while its consumer
+/// waits for that same permit to re-read or replace a selected manifest.
+fn manifest_reads<T, F: Future<Output = Result<T>>>(
+    reads: impl Iterator<Item = F>,
+) -> impl Stream<Item = Result<T>> {
+    async_stream::try_stream! {
+        let mut reads = reads.peekable();
+        while reads.peek().is_some() {
+            for entry in future::try_join_all(reads.by_ref().take(8)).await? {
+                yield entry;
+            }
+        }
+    }
+}
+
 pub(crate) async fn execute(
     ctx: &TaskContext,
     table: &ProcedureTable,
@@ -466,9 +483,9 @@ pub(crate) async fn execute(
     let deadline = PublishDeadline::start();
     let mut changes = commit::Changes::new(ctx);
     let manifests = files.data_manifests();
-    let reads = stream::iter(0..manifests.len())
-        .map(|i| plan.read(&store, &cache, base, &manifests[i]))
-        .buffered(8);
+    let reads = manifest_reads(
+        (0..manifests.len()).map(|i| plan.read(&store, &cache, base, &manifests[i])),
+    );
     let mut reads = std::pin::pin!(reads);
     while let Some(read) = reads.try_next().await? {
         let Some((manifest, spec, entries)) = read else {
@@ -509,4 +526,33 @@ pub(crate) async fn execute(
     .await?;
     results.snapshot_id = Some(committed.output);
     results.output(invocation)
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::TryStreamExt;
+    use tokio::sync::Semaphore;
+
+    use super::manifest_reads;
+    use crate::utils::external_error;
+
+    #[tokio::test]
+    async fn replacement_can_acquire_the_only_manifest_permit() -> datafusion::common::Result<()> {
+        let pool = Semaphore::new(1);
+        let reads = manifest_reads((0..17).map(|i| {
+            let pool = &pool;
+            async move {
+                let _decode = pool.acquire().await.map_err(external_error)?;
+                tokio::task::yield_now().await;
+                Ok(i)
+            }
+        }));
+        let mut reads = std::pin::pin!(reads);
+        for i in 0..17 {
+            assert_eq!(reads.try_next().await?, Some(i));
+            assert!(pool.try_acquire().is_ok());
+        }
+        assert_eq!(reads.try_next().await?, None);
+        Ok(())
+    }
 }
