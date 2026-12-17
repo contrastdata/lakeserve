@@ -21,12 +21,13 @@ use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{
     PagePruningAccessPlanFilter, ParquetAccessPlan, ParquetFileMetrics, ParquetRowSelection,
-    RowGroupAccess, apply_file_schema_type_coercions,
+    RowGroupAccess, RowGroupAccessPlanFilter, apply_file_schema_type_coercions,
 };
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
 };
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
@@ -38,6 +39,7 @@ use datafusion::physical_expr::utils::{collect_columns, conjunction, split_conju
 use datafusion::physical_expr_adapter::{
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory,
 };
+use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -48,14 +50,17 @@ use datafusion::physical_plan::{
 };
 use datafusion_datasource::ScanCost;
 use lakeserve_common_datafusion::scan::{
-    CachedBytes, MetadataReads, ParquetScanMetadata, ScanPart, file_metadata_cache_for,
-    parquet_scan, read_and_fetched, read_columns,
+    CachedBytes, MetadataReads, ParquetScanMetadata, ScanPart, cached_footer,
+    file_metadata_cache_for, parquet_scan, read_and_fetched, read_columns,
 };
 use lakeserve_iceberg::physical_plan::{IcebergReadFilesExec, ReadOverlap};
 pub(crate) use top_n::filtered_top_n;
 
 /// The most parts a file range is read in on fewer cores than this; on more, a part per core.
 const MAX_READ_PARTS: usize = 8;
+
+/// The cores per range, at least, of a scan whose ranges without an offset index are read in parts.
+const UNINDEXED_CORES_PER_RANGE: usize = 4;
 
 /// The fewest compressed bytes of row groups in a part: several pages of each column, since the
 /// parts on both sides of a slice's edge decode the pages there.
@@ -109,7 +114,13 @@ pub(crate) async fn scans_in_parts(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let scans = free_scans(&plan)?;
     let mut parted: Vec<_> = futures::future::join_all(scans.into_iter().map(|scan| async {
-        let parts = scan_in_parts(runtime, &scan, cores, largest_part).await?;
+        // Ranges that statistics rule out would each be opened only to be pruned, and the
+        // partitions that hold only such ranges would start and finish without rows.
+        let kept = without_pruned_ranges(runtime, &scan, cores).await;
+        let base = kept.as_ref().unwrap_or(&scan);
+        let parts = scan_in_parts(runtime, base, cores, largest_part)
+            .await
+            .or(kept)?;
         Some((scan, parts))
     }))
     .await
@@ -562,6 +573,105 @@ fn reads_in_any_order(config: &FileScanConfig) -> bool {
         && config.limit.is_none()
 }
 
+/// `scan` without the file ranges of which the statistics of the static conjuncts of its
+/// predicate rule out every row group, which its reader would prune as it opened them, in file
+/// groups without those left empty. A scan that keeps no range keeps its first, in a group of its
+/// own. `None` if it keeps every range, or cannot tell. A range with an access plan of its own,
+/// or of a file whose footer is not cached, is kept.
+async fn without_pruned_ranges(
+    runtime: &RuntimeEnv,
+    scan: &Arc<dyn ExecutionPlan>,
+    cores: usize,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let (config, source) = parquet_scan(scan)?;
+    if !reads_in_any_order(config) {
+        return None;
+    }
+    let statistics = FilePages::of_scan_static(config, source)?;
+    let files: Vec<&PartitionedFile> = config
+        .file_groups
+        .iter()
+        .flat_map(FileGroup::iter)
+        .collect();
+    if files.len() < 2 {
+        return None;
+    }
+    let (footers, of_file) = cached_footers(runtime, config, &files);
+    let kept = plan_each(footers.clone(), cores, move |footer| {
+        footer
+            .as_ref()
+            .and_then(|footer| statistics.row_groups_kept(footer))
+    })
+    .await
+    .ok()?;
+    let keeps = |file: &PartitionedFile, index: usize| {
+        let object = of_file[index];
+        let (Some(footer), Some(kept)) = (&footers[object], &kept[object]) else {
+            return true;
+        };
+        file.extensions.contains::<ParquetAccessPlan>()
+            || row_groups_in(footer.row_groups(), file.range.as_ref())
+                .into_iter()
+                .any(|group| kept[group])
+    };
+    let mut index = 0;
+    let mut first = None;
+    let mut pruned = false;
+    let mut groups = vec![];
+    for group in &config.file_groups {
+        let mut files = vec![];
+        for file in group.iter() {
+            if keeps(file, index) {
+                files.push(file.clone());
+            } else {
+                pruned = true;
+                first.get_or_insert_with(|| file.clone());
+            }
+            index += 1;
+        }
+        if files.len() == group.len() {
+            groups.push(group.clone());
+        } else if !files.is_empty() {
+            groups.push(FileGroup::new(files));
+        }
+    }
+    if !pruned {
+        return None;
+    }
+    if groups.is_empty() {
+        groups.push(FileGroup::new(vec![first?]));
+    }
+    Some(DataSourceExec::from_data_source(
+        FileScanConfigBuilder::from(config.clone())
+            .with_file_groups(groups)
+            .build(),
+    ))
+}
+
+/// The footers of the objects of `files` of `config`'s scan that the metadata cache holds, as
+/// [`footers`] has them, without reading any: a footer that is not cached is `None`.
+fn cached_footers(
+    runtime: &RuntimeEnv,
+    config: &FileScanConfig,
+    files: &[&PartitionedFile],
+) -> (Vec<Option<Arc<ParquetMetaData>>>, Vec<usize>) {
+    let cache = file_metadata_cache_for(&runtime.cache_manager, &config.object_store_url);
+    let mut objects = HashMap::new();
+    let mut unique = Vec::new();
+    let mut indices = Vec::with_capacity(files.len());
+    for &file in files {
+        let meta = &file.object_meta;
+        let key = (&meta.location, meta.size, meta.last_modified, &meta.e_tag);
+        let index = objects.entry(key).or_insert_with(|| {
+            let index = unique.len();
+            unique.push(cached_footer(cache.as_ref(), file));
+            index
+        });
+        indices.push(*index);
+    }
+    (unique, indices)
+}
+
 /// `scan` reading each of its file ranges in parts, in file groups as [`parts_of`] has them. `None`
 /// if it reads them as planned, or if a footer cannot be read, which leaves the error to the scan.
 async fn scan_in_parts(
@@ -597,6 +707,11 @@ async fn scan_in_parts(
     .await
     .ok()?;
     let pruned = files_prune_as_planned(source, &layouts);
+    // Local files are read again cheaply, which the parts of a range without an offset index do.
+    // Their parts give up reading whole chunks, which the caches of decoded pages serve: only a
+    // scan of a few ranges for its cores gains more from them.
+    let rereads = config.object_store_url == ObjectStoreUrl::local_filesystem()
+        && ranges.saturating_mul(UNINDEXED_CORES_PER_RANGE) <= cores;
     let mut planned: Vec<(&PartitionedFile, usize, ParquetAccessPlan)> = files
         .into_iter()
         .zip(of_file)
@@ -614,6 +729,7 @@ async fn scan_in_parts(
                 &layout.kept,
                 &layout.starts,
                 pruned,
+                rereads,
             )
             .into_iter()
             .map(move |plan| (file, index, plan))
@@ -852,13 +968,56 @@ impl FilePages {
         })
     }
 
-    /// The filter of the pages of the file with metadata `footer`, and the schema the file is
-    /// read as, which the filter finds a column's chunk in by the place of its name. `None` if
-    /// the predicate cannot be adapted to the file.
-    fn of_file(
-        &self,
-        footer: &ParquetMetaData,
-    ) -> Option<(PagePruningAccessPlanFilter, SchemaRef)> {
+    /// [`Self::of_scan`] with the conjuncts that hold no dynamic filter, which change as the
+    /// query runs: what the statistics of a row group rule out whatever the filters become.
+    fn of_scan_static(config: &FileScanConfig, source: &ParquetSource) -> Option<Self> {
+        let pages = Self::of_scan(config, source)?;
+        let conjuncts: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(&pages.predicate)
+            .into_iter()
+            .filter(|conjunct| {
+                matches!(
+                    conjunct.exists(|expr| Ok(expr.is::<DynamicFilterPhysicalExpr>())),
+                    Ok(false)
+                )
+            })
+            .map(Arc::clone)
+            .collect();
+        if conjuncts.is_empty() {
+            return None;
+        }
+        Some(Self {
+            predicate: conjunction(conjuncts),
+            ..pages
+        })
+    }
+
+    /// Whether the statistics of each row group of the file with metadata `footer` leave rows
+    /// that the predicate may keep; `None` if the predicate cannot be adapted to the file or
+    /// prunes nothing by statistics.
+    fn row_groups_kept(&self, footer: &ParquetMetaData) -> Option<Vec<bool>> {
+        let (predicate, file) = self.adapted(footer)?;
+        let pruning = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&file))
+            .try_build(predicate)
+            .ok()?;
+        if pruning.always_true() {
+            return None;
+        }
+        let metrics = ParquetFileMetrics::new(0, "parts", &ExecutionPlanMetricsSet::new());
+        let mut filter =
+            RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(footer.num_row_groups()));
+        filter.prune_by_statistics_with_metadata(&file, footer, &pruning, &metrics);
+        let plan = filter.build();
+        Some(
+            (0..footer.num_row_groups())
+                .map(|group| plan.should_scan(group))
+                .collect(),
+        )
+    }
+
+    /// The predicate adapted to the file with metadata `footer`, and the schema the file is read
+    /// as; `None` if it cannot be adapted.
+    fn adapted(&self, footer: &ParquetMetaData) -> Option<(Arc<dyn PhysicalExpr>, SchemaRef)> {
         let metadata = footer.file_metadata();
         let mut file =
             parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata()).ok()?;
@@ -873,6 +1032,17 @@ impl FilePages {
         let predicate = PhysicalExprSimplifier::new(&file)
             .simplify(adapter.rewrite(Arc::clone(&self.predicate)).ok()?)
             .ok()?;
+        Some((predicate, file))
+    }
+
+    /// The filter of the pages of the file with metadata `footer`, and the schema the file is
+    /// read as, which the filter finds a column's chunk in by the place of its name. `None` if
+    /// the predicate cannot be adapted to the file.
+    fn of_file(
+        &self,
+        footer: &ParquetMetaData,
+    ) -> Option<(PagePruningAccessPlanFilter, SchemaRef)> {
+        let (predicate, file) = self.adapted(footer)?;
         Some((
             PagePruningAccessPlanFilter::new(&predicate, Arc::clone(&file)),
             file,
@@ -915,9 +1085,10 @@ fn kept_rows(pages: &FilePages, footer: &ParquetMetaData) -> Option<Vec<Option<R
 /// Of the rows of the row groups whose first page is in the range, in order, up to `parts` parts
 /// read the slices of [`part_slices`]: the kept rows, and in one part the rows before and after
 /// them, which it prunes when it opens the file. Without an offset index on every column chunk, with which a
-/// reader reads some rows of a row group cheaply, one part reads the range whole. If the files
-/// prune their pages as `kept` does (`pruned`), the parts read the kept rows only, and none the
-/// others.
+/// reader reads some rows of a row group cheaply, one part reads the range whole, unless re-reading
+/// whole column chunks is cheap (`rereads`) and no column repeats; see [`slices_rows`]. If the
+/// files prune their pages as `kept` does (`pruned`), the parts read the kept rows only, and none
+/// the others.
 fn part_plans(
     groups: &[RowGroupMetaData],
     range: Option<&FileRange>,
@@ -925,8 +1096,9 @@ fn part_plans(
     kept: &[Option<RowSelection>],
     pages: &[Option<Vec<u128>>],
     pruned: bool,
+    rereads: bool,
 ) -> Vec<ParquetAccessPlan> {
-    let plans = plans_of_slices(groups, range, parts, kept, pages, pruned);
+    let plans = plans_of_slices(groups, range, parts, kept, pages, pruned, rereads);
     if !pruned {
         return plans;
     }
@@ -970,11 +1142,12 @@ fn plans_of_slices(
     kept: &[Option<RowSelection>],
     pages: &[Option<Vec<u128>>],
     pruned: bool,
+    rereads: bool,
 ) -> Vec<ParquetAccessPlan> {
     let read = row_groups_in(groups, range);
     let rows = |index: usize| u128::try_from(groups[index].num_rows()).unwrap_or(0);
     let total: u128 = read.iter().map(|&index| rows(index)).sum();
-    if !has_offset_indexes(groups, &read) || total == 0 {
+    if !slices_rows(groups, &read, rereads) || total == 0 {
         let mut plan = vec![RowGroupAccess::Skip; groups.len()];
         for &index in &read {
             plan[index] = RowGroupAccess::Scan;
@@ -1185,6 +1358,22 @@ fn row_groups_in(groups: &[RowGroupMetaData], range: Option<&FileRange>) -> Vec<
             })
         })
         .collect()
+}
+
+/// Whether parts may read slices of the rows of the row groups `read` of `groups`: with an offset
+/// index on every column chunk, a part reads only the pages of its rows. Without one, each part
+/// reads the column chunks whole, which `rereads` says is cheap, as from a local disk, and skips
+/// the pages before its rows by their headers, without decompressing them, where no column
+/// repeats: a page's values are then its rows.
+fn slices_rows(groups: &[RowGroupMetaData], read: &[usize], rereads: bool) -> bool {
+    has_offset_indexes(groups, read)
+        || rereads
+            && read.iter().all(|&index| {
+                groups[index]
+                    .columns()
+                    .iter()
+                    .all(|column| column.column_descr().max_rep_level() == 0)
+            })
 }
 
 /// Whether every column chunk of the row groups `read` of `groups` has an offset index.
