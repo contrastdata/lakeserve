@@ -472,8 +472,15 @@ async fn sparse_lookup_intersects_deletes_in_original_file_coordinates() -> Resu
 
 #[tokio::test]
 async fn small_limit_stops_only_after_exact_matches_in_file_coordinates() -> Result<()> {
+    for config in [SessionConfig::new(), mesh_session()] {
+        check_small_limit(config).await?;
+    }
+    Ok(())
+}
+
+async fn check_small_limit(config: SessionConfig) -> Result<()> {
     let scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_text_indexes(config));
     let state = context.state();
     let source = ParquetSource::new(scan.schema());
     let counted = Arc::new(HeldGetStore {
@@ -619,6 +626,13 @@ async fn residual_limit_can_keep_reading_past_a_full_file_of_rejected_hits() -> 
 
 #[tokio::test]
 async fn ordered_limit_skips_only_files_strictly_beyond_proven_matches() -> Result<()> {
+    for config in [SessionConfig::new(), mesh_session()] {
+        check_ordered_limit(config).await?;
+    }
+    Ok(())
+}
+
+async fn check_ordered_limit(config: SessionConfig) -> Result<()> {
     use crate::spec::types::values::Datum;
 
     for descending in [false, true] {
@@ -628,7 +642,7 @@ async fn ordered_limit_skips_only_files_strictly_beyond_proven_matches() -> Resu
             nulls_first: true,
             fetch: 2,
         });
-        let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+        let context = SessionContext::new_with_config(with_text_indexes(config.clone()));
         let values = [Some("x"), None, Some("x"), Some("x")];
         let mut records = vec![];
         // The first file sorts strictly later. The next two tie and overlap
@@ -1383,7 +1397,7 @@ fn mesh_session() -> SessionConfig {
 }
 
 #[tokio::test]
-async fn mesh_counts_exact_matches_but_keeps_row_filters_and_selections() -> Result<()> {
+async fn mesh_counts_exact_matches_and_marks_required_rows_after_a_limit() -> Result<()> {
     use datafusion::logical_expr::ScalarUDF;
     use lakeserve_function::scalar::string::has_token::HasToken;
 
@@ -1426,8 +1440,8 @@ async fn mesh_counts_exact_matches_but_keeps_row_filters_and_selections() -> Res
     let rows = collect(plan, state.task_ctx()).await?;
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
 
-    // Workers may receive no selection. Keep the SQL check and do not
-    // apply the local LIMIT optimization to the candidate positions.
+    // Only a mandatory selection can replace the worker filter.
+    // The coordinator can stop as soon as the limit is satisfied.
     let plan = scan
         .create_physical_plan(&state, Some(&vec![0]), &[token], Some(1), None)
         .await?;
@@ -1438,14 +1452,20 @@ async fn mesh_counts_exact_matches_but_keeps_row_filters_and_selections() -> Res
         if let Some((config, _)) = lakeserve_common_datafusion::scan::parquet_scan(node) {
             for file in config.file_groups.iter().flat_map(FileGroup::iter) {
                 if let Some(mask) = file.extensions.get::<ParquetRowSelection>() {
+                    assert!(
+                        file.extensions
+                            .contains::<lakeserve_common_datafusion::scan::RequiredRowSelection>()
+                    );
                     selected.push(mask.selection().row_count());
                 }
             }
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    assert!(filter);
-    assert_eq!(selected, [3]);
+    assert!(!filter);
+    assert_eq!(selected, [1]);
+    let batches = collect(plan, state.task_ctx()).await?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     Ok(())
 }
 

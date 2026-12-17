@@ -664,7 +664,7 @@ message WorkGrant {
   // The bytes of the files that other workers own, with their owners, whose caches the worker
   // reads them from (as StartTask's owned_ranges); none unless the workers read peers' caches.
   repeated OwnedRange owned_ranges = 6;
-  // Optional sparse ParquetRowSelections in the same file order as files.
+  // ParquetRowSelections in the same file order as files, including required selections.
   bytes row_selections = 7;
 }
 

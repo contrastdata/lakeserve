@@ -2059,13 +2059,13 @@ impl IcebergScan {
                     }
                     // A pre-existing selection says nothing about this filter.
                     // Streamed scans keep their residual since coverage there
-                    // is unknown until execution. Mesh scans also recheck.
+                    // is unknown until execution. Exact worker scans must send every selection.
                     if fully_indexed
                         && !planned
                             .files
                             .iter()
                             .any(|file| file.extensions.contains::<ParquetRowSelection>())
-                        && let Some(remaining) = lookup.direct_residual(partitioned_files.len())
+                        && let Some(remaining) = lookup.direct_residual(&mut partitioned_files)
                     {
                         pushdown_filters = remaining;
                         direct_rows = partitioned_files.iter().try_fold(0usize, |total, file| {

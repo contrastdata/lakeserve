@@ -358,6 +358,7 @@ mod functions;
 mod helpers;
 mod plan_decode;
 mod plan_encode;
+mod selections;
 
 pub struct RemoteExecutionCodec;
 

@@ -1,4 +1,4 @@
-//! Early stopping for planned local index probes. An unordered limit
+//! Early stopping for planned index probes before worker placement. An unordered limit
 //! can trim a verified selection. An ordered one keeps all possible
 //! contenders for the sort, including every tie on the leading key.
 

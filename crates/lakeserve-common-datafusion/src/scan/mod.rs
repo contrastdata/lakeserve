@@ -63,6 +63,31 @@ pub use table::{ScanTable, scan_table};
 
 use crate::schema_evolution::{StructFieldMatching, create_column_mapping};
 
+/// The scan has removed an exact predicate. Every file must reach its reader with its
+/// ParquetRowSelection, including when sent in a worker plan or a later work grant.
+/// Without this mark the selection is an optional hint and the SQL filter remains.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequiredRowSelection {
+    /// Optional size of the Parquet page indexes and footer observed at index build
+    /// time. The generic worker file encoding drops per-file metadata size hints.
+    pub parquet_suffix: Option<usize>,
+}
+
+impl RequiredRowSelection {
+    /// Limit the rows retained by one lookup and sent to any one worker. Split ranges of the
+    /// same file share their selection. Charge packed bits without materializing their runs.
+    pub const MAX_BYTES: usize = 2 << 20;
+
+    pub fn bytes(rows: &datafusion::parquet::arrow::arrow_reader::RowSelection) -> usize {
+        use datafusion::parquet::arrow::arrow_reader::RowSelector;
+
+        match rows.as_mask() {
+            Some(mask) => mask.len().div_ceil(8).next_multiple_of(64),
+            None => rows.iter().count() * size_of::<RowSelector>(),
+        }
+    }
+}
+
 /// The place of a part among the parts that a scan reads one range of a file in, each by a plan
 /// of the rows it reads: between them, the parts of a range read each row that the scan keeps of
 /// the range once, so that a scan with all of them reads the range.

@@ -1,5 +1,5 @@
 //! File-local equality pruning. Both ways of listing files probe only after manifest
-//! pruning, and before reading any Parquet metadata. Only an exact, fully covered local
+//! pruning, and before reading any Parquet metadata. Only an exact, fully covered planned
 //! scan can discharge the probed conjunct before projecting Parquet columns.
 
 mod limit;
@@ -19,6 +19,7 @@ use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::physical_plan::metrics::{Count, MetricBuilder};
 use futures::{StreamExt, stream};
+use lakeserve_common_datafusion::scan::RequiredRowSelection;
 use lakeserve_common_datafusion::session::job::JobService;
 pub(super) use limit::SMALL_LIMIT;
 use object_store::ObjectStore;
@@ -273,7 +274,7 @@ impl ProbeBudget {
     pub(super) fn new(deadline: Instant) -> Self {
         Self {
             deadline,
-            remaining_bytes: AtomicUsize::new(2 << 20),
+            remaining_bytes: AtomicUsize::new(RequiredRowSelection::MAX_BYTES),
             large_decodes: Semaphore::new(4),
         }
     }
@@ -307,9 +308,10 @@ enum Probe {
 }
 
 pub(super) struct EqualityLookup {
-    // Row scans keep the SQL filter if a probe can return false positives
-    // or the reader might not receive the entire selection.
+    // Only a probe that can return false positives needs a SQL recheck. A worker that
+    // would otherwise drop a selection gets a mandatory selection or keeps the filter.
     needs_recheck: AtomicBool,
+    has_mesh: bool,
     clauses: Vec<Clause>,
     /// Conjuncts not covered by the lookup. None disables both shortcuts.
     residual: Option<Vec<Expr>>,
@@ -446,14 +448,13 @@ impl IcebergScan {
         for needle in clauses.iter_mut().flat_map(|c| &mut c.terms) {
             needle.lookup.limit_extra(&mut remaining);
         }
-        // The mesh may omit large selections to bound the wire payload.
-        // Exact counts are resolved here before any files go to workers.
         let has_mesh = session
             .config()
             .get_extension::<JobService>()
             .is_some_and(|s| s.runner().topology().has_mesh);
         Some(EqualityLookup {
-            needs_recheck: AtomicBool::new(has_mesh),
+            needs_recheck: AtomicBool::new(false),
+            has_mesh,
             clauses,
             residual: (!self.input_file_metadata_required).then_some(residual),
             url: url.clone(),
@@ -483,9 +484,25 @@ impl EqualityLookup {
     }
 
     /// Called only by the planned scan after it has verified complete coverage.
-    pub(super) fn direct_residual(&self, files: usize) -> Option<&[Expr]> {
+    pub(super) fn direct_residual(&self, files: &mut [PartitionedFile]) -> Option<&[Expr]> {
         let residual = self.row_residual()?;
-        self.direct_files.add(files);
+        if self.has_mesh {
+            // Check again after LIMIT has trimmed the last selection, which can add a final
+            // skip run. Never remove a predicate unless the entire scan can travel.
+            let mut left = RequiredRowSelection::MAX_BYTES;
+            for file in files.iter() {
+                let rows = file.extensions.get::<ParquetRowSelection>()?.selection();
+                left = left.checked_sub(RequiredRowSelection::bytes(rows))?;
+            }
+            for file in files.iter_mut() {
+                // Send only the shorter suffix learned at build time. The generic
+                // estimate can include large, unused Bloom filters.
+                let parquet_suffix = file.extensions.get::<ParquetSuffix>().map(|hint| hint.0);
+                file.extensions
+                    .insert(RequiredRowSelection { parquet_suffix });
+            }
+        }
+        self.direct_files.add(files.len());
         Some(residual)
     }
 
@@ -614,12 +631,7 @@ impl EqualityLookup {
         } else {
             selection
         };
-        // Calling iter() on a bitmap materializes all its runs. Account
-        // for the packed buffer directly, even for alternating hits.
-        let bytes = match selection.as_mask() {
-            Some(mask) => mask.len().div_ceil(8).next_multiple_of(64),
-            None => selection.iter().count() * size_of::<RowSelector>(),
-        };
+        let bytes = RequiredRowSelection::bytes(&selection);
         if budget
             .remaining_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
