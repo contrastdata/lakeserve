@@ -48,6 +48,8 @@ pub use procedure_exec::{IcebergProcedureExec, validate_iceberg_procedure_call_i
 pub use write_context::{
     IcebergBaseWriteContext, IcebergWriteContext, prepare_iceberg_write_context,
 };
+#[cfg(test)]
+pub(crate) use write_plan_tests::ThreeWorkers;
 pub use writer_exec::IcebergWriterExec;
 pub use writer_options::{IcebergWriterExecOptions, WriteStatisticsOptions};
 

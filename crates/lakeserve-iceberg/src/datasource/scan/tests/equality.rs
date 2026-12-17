@@ -1375,13 +1375,94 @@ async fn counts_use_only_files_proven_to_pass_every_remaining_filter() -> Result
     Ok(())
 }
 
+fn mesh_session() -> SessionConfig {
+    use lakeserve_common_datafusion::session::job::JobService;
+
+    let runner = Box::new(crate::physical_plan::ThreeWorkers);
+    SessionConfig::new().with_extension(Arc::new(JobService::new(runner)))
+}
+
 #[tokio::test]
-async fn counts_scan_only_the_file_with_position_deletes() -> Result<()> {
+async fn mesh_counts_exact_matches_but_keeps_row_filters_and_selections() -> Result<()> {
     use datafusion::logical_expr::ScalarUDF;
     use lakeserve_function::scalar::string::has_token::HasToken;
 
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_text_indexes(mesh_session()));
+    let values = [None, Some(TRACE), Some(OTHER), Some("other"), Some(TRACE)];
+    let (file, bytes) = trace_file(&scan, &name(1), &values, 0)?;
+    let store = commit_data_files(
+        &mut scan,
+        &context,
+        PartitionSpec::unpartitioned_spec(),
+        vec![file.clone()],
+    )
+    .await?;
+    put_index(&store, &file, &values).await?;
+    let state = context.state();
+    let token = ScalarUDF::from(HasToken::new()).call(vec![col("trace_id"), lit("trace")]);
+    // The Parquet object is absent. Even requesting its footer would fail.
+    let plan = scan
+        .create_physical_plan(
+            &state,
+            Some(&vec![]),
+            std::slice::from_ref(&token),
+            None,
+            None,
+        )
+        .await?;
+    let rows = collect(plan, state.task_ctx()).await?;
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+
+    store
+        .prefixed
+        .put(&Path::from(file.file_path()), bytes.into())
+        .await?;
+    // Equality needs the punctuation, which the token postings cannot prove.
+    let equality = col("trace_id").eq(lit(TRACE));
+    let plan = scan
+        .create_physical_plan(&state, Some(&vec![]), &[equality], None, None)
+        .await?;
+    let rows = collect(plan, state.task_ctx()).await?;
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+
+    // Workers may receive no selection. Keep the SQL check and do not
+    // apply the local LIMIT optimization to the candidate positions.
+    let plan = scan
+        .create_physical_plan(&state, Some(&vec![0]), &[token], Some(1), None)
+        .await?;
+    let mut filter = false;
+    let mut selected = vec![];
+    plan.apply(|node| {
+        filter |= node.is::<FilterExec>();
+        if let Some((config, _)) = lakeserve_common_datafusion::scan::parquet_scan(node) {
+            for file in config.file_groups.iter().flat_map(FileGroup::iter) {
+                if let Some(mask) = file.extensions.get::<ParquetRowSelection>() {
+                    selected.push(mask.selection().row_count());
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(filter);
+    assert_eq!(selected, [3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn counts_scan_only_the_file_with_position_deletes() -> Result<()> {
+    for config in [SessionConfig::new(), mesh_session()] {
+        check_count_with_position_deletes(config).await?;
+    }
+    Ok(())
+}
+
+async fn check_count_with_position_deletes(config: SessionConfig) -> Result<()> {
+    use datafusion::logical_expr::ScalarUDF;
+    use lakeserve_function::scalar::string::has_token::HasToken;
+
+    let mut scan = traces()?.with_streamed_files(false);
+    let context = SessionContext::new_with_config(with_text_indexes(config));
     let values = [Some("green"), Some("red"), None, Some("red red")];
     let (clean, _) = trace_file(&scan, &name(1), &values, 0)?;
     let (changed, bytes) = trace_file(&scan, &name(2), &values, 10)?;

@@ -462,7 +462,9 @@ CALL system.materialize_index(
 
 With complete, exact coverage a planned local scan can skip reading a
 column used only in the indexed filter. Other conditions and Iceberg
-deletes still apply. Streamed and distributed scans retain SQL checks.
+deletes still apply. Streamed scans retain their SQL checks. Workers
+also keep the checks because the coordinator may omit large row
+selections when sending them work.
 
 For `COUNT(*)`, LakeServe can use document frequencies or count combined
 positions in files with no deletes. Any remaining filters must be true
@@ -471,9 +473,10 @@ alone for files wholly inside the window and check timestamps in files
 crossing its boundaries. Missing bounds or possible nulls may require
 reading those timestamps. This shortcut can prove conditions among the
 first 64 conjuncts. With partial coverage, it can combine exact counts
-with a scan of the files that still need verification. A missing companion
-or a position delete restricted to one file only requires scanning that
-file on this path.
+with a scan of the files that still need verification. On a cluster,
+the coordinator resolves these exact counts before distributing any
+remaining files. A missing companion or a position delete restricted to
+one file only requires scanning that file on this path.
 
 An unordered `LIMIT` of up to 1,024 rows can stop after enough exact
 matches and read just those positions. When a remaining SQL filter can

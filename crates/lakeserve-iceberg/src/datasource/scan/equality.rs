@@ -305,13 +305,12 @@ enum Probe {
 }
 
 pub(super) struct EqualityLookup {
-    // A text equality can produce candidates until the directory proves
-    // that every string is a single token. Any recheck keeps the SQL filter.
+    // Row scans keep the SQL filter if a probe can return false positives
+    // or the reader might not receive the entire selection.
     needs_recheck: AtomicBool,
     clauses: Vec<Clause>,
-    /// Every other conjunct, for a planned scan where the probe alone can
-    /// answer the chosen expression. None means SQL must check it too.
-    direct_residual: Option<Vec<Expr>>,
+    /// Conjuncts not covered by the lookup. None disables both shortcuts.
+    residual: Option<Vec<Expr>>,
     url: ObjectStoreUrl,
     cache: IndexCache,
     pruned: Count,
@@ -445,16 +444,16 @@ impl IcebergScan {
         for needle in clauses.iter_mut().flat_map(|c| &mut c.terms) {
             needle.lookup.limit_extra(&mut remaining);
         }
-        // A mesh may omit large selections to bound the wire payload.
-        let direct = !self.input_file_metadata_required
-            && session
-                .config()
-                .get_extension::<JobService>()
-                .is_none_or(|s| !s.runner().topology().has_mesh);
+        // The mesh may omit large selections to bound the wire payload.
+        // Exact counts are resolved here before any files go to workers.
+        let has_mesh = session
+            .config()
+            .get_extension::<JobService>()
+            .is_some_and(|s| s.runner().topology().has_mesh);
         Some(EqualityLookup {
-            needs_recheck: AtomicBool::new(false),
+            needs_recheck: AtomicBool::new(has_mesh),
             clauses,
-            direct_residual: direct.then_some(residual),
+            residual: (!self.input_file_metadata_required).then_some(residual),
             url: url.clone(),
             cache: self.metadata_cache(session).ok()?.text_indexes.clone()?,
             pruned: MetricBuilder::new(source.metrics())
@@ -474,12 +473,16 @@ impl IcebergScan {
 }
 
 impl EqualityLookup {
-    /// Called only by the planned scan after it has verified complete coverage.
-    pub(super) fn direct_residual(&self, files: usize) -> Option<&[Expr]> {
+    fn row_residual(&self) -> Option<&[Expr]> {
         if self.needs_recheck.load(Ordering::Relaxed) {
             return None;
         }
-        let residual = self.direct_residual.as_deref()?;
+        self.residual.as_deref()
+    }
+
+    /// Called only by the planned scan after it has verified complete coverage.
+    pub(super) fn direct_residual(&self, files: usize) -> Option<&[Expr]> {
+        let residual = self.row_residual()?;
         self.direct_files.add(files);
         Some(residual)
     }
@@ -496,7 +499,7 @@ impl EqualityLookup {
         concurrency: usize,
         deadline: Instant,
     ) -> Option<usize> {
-        let required = ManifestMatches::required(filters, self.direct_residual.as_ref()?)?;
+        let required = ManifestMatches::required(filters, self.residual.as_ref()?)?;
         let budget = &ProbeBudget::new(deadline);
         let mut counts = vec![None; files.len()];
         stream::iter(files.iter_mut().zip(&mut counts))
