@@ -51,6 +51,11 @@ use crate::utils::conversions::array_value_to_literal;
 /// filled yet as they are, not compressed, so a larger one says little about the file.
 const MIN_CALIBRATED_ROW_GROUP: u64 = 1 << 20;
 
+/// A calibrated row group can finish a file at three quarters of its target.
+pub(crate) fn file_close_threshold(target: u64) -> u64 {
+    target - target / 4
+}
+
 /// How long a writer waits for room for what its files hold before it fails: a full server frees
 /// memory as uploads finish and other operators spill. Scans read ahead while their writers
 /// wait, so a longer wait would let a stalled write grow past the server's hard limit.
@@ -536,7 +541,7 @@ impl IcebergTableWriter {
                     .end_row_group()
                     .await
                     .map_err(DataFusionError::Execution)?
-                    || writer.written_size() >= target - target / 4
+                    || writer.written_size() >= file_close_threshold(target)
             }
             _ => false,
         };

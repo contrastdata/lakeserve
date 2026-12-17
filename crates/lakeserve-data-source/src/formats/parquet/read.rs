@@ -4,6 +4,7 @@ use datafusion::arrow::datatypes::{
     DataType, Field, Fields, Metadata, Schema, SchemaRef, TimeUnit,
 };
 use datafusion::catalog::Session;
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::physical_plan::parquet::Int96Coercer;
 use datafusion::datasource::physical_plan::parquet::metadata::{
@@ -244,22 +245,35 @@ impl ReadFormat for ParquetReadFormat {
         store: &Arc<dyn ObjectStore>,
         object: &ObjectMeta,
         file_schema: SchemaRef,
-        _compression: CompressionTypeVariant,
+        parallel: bool,
     ) -> Result<ListingFileMeta> {
-        let options = self.options.clone().into_table_options()?;
         let metadata_cache = file_metadata_cache_for(&ctx.runtime_env().cache_manager, url);
-        let metadata = DFParquetMetadata::new(store, object)
-            .with_metadata_size_hint(options.global.metadata_size_hint)
-            .with_file_metadata_cache(Some(metadata_cache))
-            .fetch_metadata()
-            .await?;
-        let statistics =
-            DFParquetMetadata::statistics_from_parquet_metadata(&metadata, &file_schema)?;
-        let ordering = ordering_from_parquet_metadata(&metadata, &file_schema)?;
-        Ok(ListingFileMeta {
-            statistics,
-            ordering,
-        })
+        let metadata_size_hint = self.options.metadata_size_hint;
+        let fetch = async move |store: &dyn ObjectStore, object: &ObjectMeta| {
+            let metadata = DFParquetMetadata::new(store, object)
+                .with_metadata_size_hint(metadata_size_hint)
+                .with_file_metadata_cache(Some(metadata_cache))
+                .fetch_metadata()
+                .await?;
+            let statistics =
+                DFParquetMetadata::statistics_from_parquet_metadata(&metadata, &file_schema)?;
+            let ordering = ordering_from_parquet_metadata(&metadata, &file_schema)?;
+            Ok(ListingFileMeta {
+                statistics,
+                ordering,
+            })
+        };
+        if !parallel {
+            return fetch(store.as_ref(), object).await;
+        }
+        // Follow DataFusion ParquetFormat::infer_stats_and_ordering. Dropping
+        // the listing stream (e.g. for LIMIT) aborts its outstanding tasks.
+        let store = Arc::clone(store);
+        let object = object.clone();
+        SpawnedTask::spawn(async move { fetch(store.as_ref(), &object).await })
+            .join_unwind()
+            .await
+            .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
     }
 
     async fn scan(&self, ctx: &dyn Session, mut input: ListingScanInput) -> Result<FileScanConfig> {

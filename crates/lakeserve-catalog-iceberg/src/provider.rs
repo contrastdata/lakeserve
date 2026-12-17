@@ -958,7 +958,12 @@ impl IcebergRestCatalogProvider {
             })
             .unwrap_or_default();
 
-        let mut properties: HashMap<String, String> = properties.clone().unwrap_or_default();
+        let mut properties: HashMap<String, String> = properties
+            .iter()
+            .flatten()
+            .filter(|(k, _)| !lakeserve_iceberg::producer::is_checkpoint_property(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
 
         let comment = get_property(&properties, "comment");
 

@@ -24,29 +24,50 @@ the plan runs.
 ## Placement under load
 
 For a split stage, rendezvous hashing gives each 64 MiB file range a preferred worker, its
-owner. When no worker is shedding load, the coordinator keeps the same assignment across
-queries. Each worker takes up to its share of the stage's bytes with peer reads and up to
-1.25 times its share without them.
+owner. For unbucketed S3 scans with peer reads, the coordinator estimates when each
+worker will finish. It uses this placement for large scans with at least four ranges
+per worker and for small scans spread using [measured CPU costs](performance-tuning.md).
+When rates are equal, all workers retain their capacity and there is no measured
+CPU price, the coordinator checks a stable split in proportion to available
+streams. A partial hit still waits for the store even if the known columns
+arrive from a peer during the fetch. If a previous reader holds a complete
+range and the assigned reader lacks it, the split holds only if the owner
+can supply it. Both the added transfer time and the CPU time to serve the
+bytes must be less than
+the owner's time to scan the range locally.
 
-When a worker sheds load and other processes are using at least a quarter of its CPU,
-large unbucketed S3 scans with peer caches and at least four ranges per worker use
-estimated finish times. A burst from Lakeserve's own queries can shift from one worker
-to another while a placement is running. Without evidence of outside load, placement
-keeps its stable byte bounds to avoid moving cached data back and forth.
+Otherwise it first reserves each range on its owner, or on a previous reader that
+holds all requested columns if the owner does not. It then considers the largest ranges
+first. The receiving worker and any third worker serving it must finish ahead of
+the source by the same margin used during execution, after paying for the extra
+work. The source must save that margin on the range itself. This lets several
+ranges together relieve a long queue even if no one range accounts for two
+percent of it.
 
-The coordinator first accounts for every
-range on its owner, or on a previous reader that holds its columns if the owner does not.
-It estimates when each worker will finish from its recent delays, available scan streams
-and the cost of reading each range. It weights the requested columns equally and prices
-each where the worker can read it, locally, from the owner or from storage. It considers
-the largest ranges first and moves one
-only if the earlier finish pays for the extra work and clears the same margin as a move
-during execution. Planning uses the existing worker reports and the coordinator's record
-of reads. It sends no probes.
+Each worker's estimate includes its queued ranges, available streams and the cost of
+reading the requested columns. Columns are weighted equally within a range. The
+coordinator uses recent rates for local cache reads, transfers from a peer and reads
+through an owner fetching from S3. For a column with no recorded reader, even a
+read through an owner pays the full store cost. The coordinator charges the peer
+for CPU spent serving bytes. Among moves that save enough time on the source,
+it prefers the earliest finish after accounting for work added on busy peers.
 
-A positive `lakeserve.distributed.fanout_load_bound` always limits each worker to that
-multiple of its share of the stage's bytes. Stages that write, use scoped credentials, keep
-bucket groups together or have too few ranges also keep placement by bytes.
+When a worker sheds load and other processes consume enough CPU to reduce its
+available scan capacity, the coordinator compares recent queue delays across
+workers. A burst of LakeServe queries can trigger shedding even while the
+process has all its cores. In that case the coordinator keeps the stable
+split eligible and prices the new stage without carrying over previous waits.
+Steering can still move work during execution.
+
+The coordinator divides measured CPU work among ranges in proportion to their bytes
+and among the scan streams on each core. These samples apply only when the workers have
+no outstanding tasks and queries have not overlapped in the last five seconds. Planning
+uses existing worker reports and the coordinator's record of reads. It sends no probes.
+
+A positive `lakeserve.distributed.fanout_load_bound` requests placement by bytes, as
+a multiple of each worker's share. Writes, scoped stores, bucket groups and other
+split stages outside the model keep their default bound of one share with peer reads
+and 1.25 shares without.
 
 Every worker reports to its coordinators about once a second how busy its CPU has been
 over the last two seconds or so,

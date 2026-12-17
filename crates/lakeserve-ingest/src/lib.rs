@@ -6,9 +6,10 @@
 //! to their table, and their commit is whatever [`Append`] does.
 //!
 //! A table publishes one snapshot at a time. After idle it commits the first group immediately.
-//! Small groups observe [the server interval](BufferOptions::interval). By default one job
-//! writes and publishes each group. With [adaptive batching](BufferOptions::adaptive), two
-//! full groups can share a publication when producers overlap. Each statement stays whole.
+//! Small groups usually observe [the server interval](BufferOptions::interval).
+//! By default [adaptive batching](BufferOptions::adaptive) can shorten this wait
+//! for repeated bursts and publish two full writer jobs together when concurrent
+//! producers have already supplied enough input. Each statement stays whole.
 //! All statements in one publication receive its snapshot ID or its error.
 //!
 //! A table may instead set a [batch policy](BatchPolicy) that waits from the arrival of its
@@ -35,7 +36,7 @@ use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use async_trait::async_trait;
-pub use buffer::{Buffer, BufferStats, FittedRows};
+pub use buffer::{Buffer, BufferStats, FittedRows, Input};
 pub use lakeserve_maintenance::InsertPressure;
 pub use lakeserve_memory::Work;
 pub use policy::BatchPolicy;
@@ -60,8 +61,14 @@ impl fmt::Display for TableKey {
 /// this value until publication. Dropping it before submission abandons them.
 pub struct Staged<T> {
     pub files: T,
+    /// Number of data files in the unpublished snapshot.
     pub count: usize,
+    /// Memory retained by their descriptors and statistics.
     pub bytes: usize,
+    /// Encoded data file bytes in the snapshot, including Parquet footers.
+    pub data_bytes: u64,
+    /// The latest job's file size target, if its layout allows growth.
+    pub unfilled_file_target: Option<u64>,
 }
 
 /// Writes rows into a table and commits them.
@@ -70,6 +77,9 @@ pub trait Append: Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
 
     type Files: Send;
+    /// Progress belonging to one statement. The publisher advances all
+    /// checkpoints atomically with the snapshot or fails the entire group.
+    type Checkpoint: Send + Sync;
 
     /// Admit work for this buffer. A writer may publish immediately on its
     /// own permit. The buffer drops the permit before waiting for more input.
@@ -93,6 +103,7 @@ pub trait Append: Send + Sync + 'static {
         table: &TableKey,
         work: &Arc<Work>,
         files: Self::Files,
+        checkpoints: Vec<Self::Checkpoint>,
     ) -> Result<i64, Self::Error>;
 
     /// Writes `batches` into `table` and commits them as one snapshot, whose id it returns.
@@ -157,14 +168,15 @@ impl Reserve for Unreserved {
 /// How a buffer commits.
 #[derive(Debug, Clone, Copy)]
 pub struct BufferOptions {
-    /// Opt into automatic batching on tables without explicit flush triggers.
+    /// Adapt batching on tables without explicit flush triggers. Enabled by default.
     pub adaptive: bool,
     /// Spacing of small groups and upper bound on automatic collection of full jobs.
     pub interval: Duration,
     /// The bytes of rows waiting for a table at which its next writer starts without waiting for
     /// the interval.
     pub commit_size: usize,
-    /// The most bytes reserved for rows and prepared files across all tables.
+    /// The most bytes of input, rows and prepared files across all tables.
+    /// While converting an input the smaller representation also needs pool space.
     pub max_size: usize,
     /// How long a table with no rows keeps its place, and the identity its work is ranked by.
     pub idle: Duration,
@@ -175,7 +187,7 @@ pub struct BufferOptions {
 impl Default for BufferOptions {
     fn default() -> Self {
         Self {
-            adaptive: false,
+            adaptive: true,
             interval: Duration::from_millis(500),
             commit_size: 64 << 20,
             max_size: 256 << 20,

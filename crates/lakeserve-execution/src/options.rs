@@ -204,8 +204,9 @@ config_namespace! {
         /// How far over its share of a stage's split bytes a worker may be given the ranges that
         /// it caches before ranges go to the next worker of their ranking, at least 1. Higher
         /// keeps more ranges with the worker that caches them; lower balances the workers more
-        /// evenly. At 0, when a worker sheds load and other processes take at least a quarter
-        /// of its CPU, large unbucketed S3 scans with peer reads use estimated finish times.
+        /// evenly. At 0, unbucketed S3 scans with peer reads use estimated finish times for
+        /// large scans with at least four ranges per worker and for small scans spread
+        /// using measured CPU costs.
         /// Other split stages use a bound of 1 with peer reads and 1.25 without them.
         pub fanout_load_bound: f64, default = 0.0
         /// Whether a query that runs whole on one worker gives a worker that sheds split stages

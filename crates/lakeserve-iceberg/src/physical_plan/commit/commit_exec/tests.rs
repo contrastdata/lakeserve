@@ -220,6 +220,33 @@ fn partitioned_data_file_with_literal(
     }
 }
 
+#[test]
+fn only_distinct_small_partition_files_suggest_more_input() {
+    let mut a = partitioned_data_file("a", 3, 1);
+    let mut b = partitioned_data_file("b", 3, 2);
+    a.file_size_in_bytes = 74;
+    assert_eq!(
+        super::staged::growth_target(&[a.clone(), b.clone()], 100),
+        Some(100)
+    );
+    // A large partition can roll even when mean file size is low.
+    a.file_size_in_bytes = 75;
+    assert_eq!(
+        super::staged::growth_target(&[a.clone(), b.clone()], 100),
+        None
+    );
+    // Parallel writers can split one partition before it reaches the target.
+    a.file_size_in_bytes = 74;
+    b.partition.clone_from(&a.partition);
+    assert_eq!(
+        super::staged::growth_target(&[a.clone(), b.clone()], 100),
+        None
+    );
+    a.partition.clear();
+    b.partition.clear();
+    assert_eq!(super::staged::growth_target(&[a, b], 100), None);
+}
+
 fn identity_partition_spec() -> PartitionSpec {
     PartitionSpec::builder()
         .with_spec_id(3)

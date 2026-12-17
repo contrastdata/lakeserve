@@ -57,6 +57,10 @@ use crate::physical_plan::writer_exec::IcebergWriterExec;
 use crate::spec::Transform;
 use crate::utils::external_error;
 
+mod memory;
+use memory::MemoryWrite;
+pub(super) use memory::plan_memory_write;
+
 /// Sorted and clustered writes above this many bytes per core use every core, since sorting
 /// and splitting run once per writer.
 const PARALLEL_WRITE_BYTES_PER_CORE: u64 = 64 * 1024 * 1024;
@@ -186,23 +190,34 @@ pub async fn plan_write_exchange(
     session: &dyn Session,
     writer: IcebergWriterExec,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    plan_insert_exchange(session, writer, None).await
+}
+
+pub(super) async fn plan_insert_exchange(
+    session: &dyn Session,
+    writer: IcebergWriterExec,
+    memory: Option<MemoryWrite>,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let input = Arc::clone(writer.input());
     // Writers spread over every process that may run them, as a cluster's workers.
     let cores = spread_partitions(session.config());
     let requirements = &writer.options().requirements;
     let distributes = !matches!(requirements.distribution, WriteDistribution::Unspecified)
         || !requirements.ordering.is_empty();
-    let bytes = write_bytes(input.as_ref(), writer.compression());
-    let writers = match memory_scan_bytes(input.as_ref()) {
-        // Rows in memory cannot be sampled for ranges; each writer sorts what it gets.
-        Some(_) if distributes && writer.row_level_mode().is_none() => {
-            bytes.map_or(cores, |bytes| {
-                usize::try_from(bytes / MEMORY_WRITE_BYTES_PER_WRITER)
-                    .unwrap_or(usize::MAX)
-                    .clamp(1, cores)
-            })
+    let (bytes, writers) = match &memory {
+        Some(plan) => (Some(plan.bytes), plan.writers),
+        None => {
+            let bytes = write_bytes(input.as_ref(), writer.compression());
+            let writers = if distributes
+                && writer.row_level_mode().is_none()
+                && memory_scan_bytes(input.as_ref()).is_some()
+            {
+                bytes.map_or(cores, |bytes| memory_writers(bytes, cores))
+            } else {
+                writer_count(bytes, writer.target_file_size(), cores, distributes)
+            };
+            (bytes, writers)
         }
-        _ => writer_count(bytes, writer.target_file_size(), cores, distributes),
     };
     if writers > 1
         && !distributes
@@ -242,7 +257,10 @@ pub async fn plan_write_exchange(
         && requirements.ordering.is_empty()
         && let WriteDistribution::Clustered(keys) = &requirements.distribution
         && let Distribution::KeyPartitioned(exprs) = writer.distribution()
-        && let Some(partitions) = estimated_partitions(input.as_ref(), keys, writer.write_context())
+        && let Some(partitions) = memory
+            .as_ref()
+            .and_then(|plan| plan.partitions)
+            .or_else(|| estimated_partitions(input.as_ref(), keys, writer.write_context()))
     {
         match partition_spread(bytes, partitions, writer.target_file_size(), writers) {
             PartitionSpread::One => {}
@@ -269,9 +287,19 @@ pub async fn plan_write_exchange(
             }
         }
     }
+    let sampled = memory.is_some();
     let partitioning = match (writer.distribution(), writer.range_ordering()) {
         (_, Some(ordering)) => {
-            match sample_split_points(session, &input, ordering, writers).await? {
+            let sample = match memory.and_then(|plan| plan.range_sample) {
+                Some(rows) => {
+                    let schema = rows.schema();
+                    let source = MemorySourceConfig::try_new_exec(&[vec![rows]], schema, None)?;
+                    let input = project_write_input(source, writer.write_context(), requirements)?;
+                    Some(project_sample(input, ordering, session.config_options())?)
+                }
+                None => sample_plan(&input, ordering, session.config_options())?,
+            };
+            match sample_split_points(session, &input, ordering, writers, sample).await? {
                 Some(split_points) => Some(Partitioning::Range(RangePartitioning::try_new(
                     ordering.clone(),
                     split_points,
@@ -291,11 +319,26 @@ pub async fn plan_write_exchange(
         }
         _ => None,
     };
+    // The explicit exchange already gives a sampled insert its chosen
+    // destinations. A second key requirement lets EnsureRequirements add
+    // a hash to the session's full parallelism, even on top of a range.
+    // Keep the local ordering requirement on the writer.
+    let writer = if sampled && partitioning.is_some() {
+        writer.with_distribution(WriteDistribution::Unspecified)?
+    } else {
+        writer
+    };
     let input = match partitioning {
         Some(partitioning) => Arc::new(ExplicitRepartitionExec::new(input, partitioning)),
         None => unspecified_exchange(input, writers),
     };
     Ok(Arc::new(writer.with_input(input)?))
+}
+
+fn memory_writers(bytes: u64, cores: usize) -> usize {
+    usize::try_from(bytes / MEMORY_WRITE_BYTES_PER_WRITER)
+        .unwrap_or(usize::MAX)
+        .clamp(1, cores)
 }
 
 /// How a clustered insert sends each partition's rows to its writers.
@@ -661,8 +704,9 @@ async fn sample_split_points(
     input: &Arc<dyn ExecutionPlan>,
     ordering: &LexOrdering,
     writers: usize,
+    sample: Option<Arc<dyn ExecutionPlan>>,
 ) -> Result<Option<Vec<SplitPoint>>> {
-    let Some(sample) = sample_plan(input, ordering, session.config_options())? else {
+    let Some(sample) = sample else {
         return Ok(None);
     };
     let fields = ordering
@@ -765,15 +809,21 @@ fn sample_plan(
             Ok(Transformed::yes(DataSourceExec::from_data_source(scan)))
         })?
         .data;
+    project_sample(narrowed, ordering, config).map(Some)
+}
+
+fn project_sample(
+    narrowed: Arc<dyn ExecutionPlan>,
+    ordering: &LexOrdering,
+    config: &ConfigOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let keys = ordering
         .iter()
         .enumerate()
         .map(|(index, sort)| (Arc::clone(&sort.expr), format!("key_{index}")))
         .collect::<Vec<_>>();
     let projected: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(keys, narrowed)?);
-    ProjectionPushdown::new()
-        .optimize(projected, config)
-        .map(Some)
+    ProjectionPushdown::new().optimize(projected, config)
 }
 
 /// `file` limited to the row groups that start in its `slice`-th part.

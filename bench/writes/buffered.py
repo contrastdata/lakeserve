@@ -7,7 +7,10 @@ python bench/writes/buffered.py /path/to/lakeserve --format arrow --clients 16 -
     --rows 100000 --wait-ms 500 --batch-statements 16 --no-reader --verify-iceberg
 Compare --adaptive and --no-adaptive on the same binary without table triggers. Omit both for
 older binaries. For an independent read of the final snapshot, install pyiceberg[pyarrow] and
-pass --verify-iceberg. No external services.
+pass --verify-iceberg. Compare automatic writer layout with --fanout and --no-fanout.
+python bench/writes/buffered.py /path/to/lakeserve --format arrow --partitions 64 --clients 1 \
+    --requests 1 --rows 65536 --body-bytes 240 --ipc-batch-rows 8192 --no-reader --verify-iceberg
+No external services.
 """
 import argparse
 from collections import Counter
@@ -23,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'modes'))
 import servers  # noqa: E402
@@ -190,6 +194,8 @@ def measure(server, warehouse, args):
              'lakeserve.ingest.batch-statements': args.batch_statements,
              'lakeserve.ingest.buffer-bytes': args.buffer_bytes,
              'write.parquet.bytes-per-encoder': args.bytes_per_encoder}
+    if args.fanout is not None:
+        props['write.spark.fanout.enabled'] = str(args.fanout).lower()
     if args.maintained:
         props['lakeserve.maintenance.enabled'] = 'true'
     settings = ','.join(f"'{k}'='{v}'" for k, v in props.items() if v is not None)
@@ -211,6 +217,13 @@ def measure(server, warehouse, args):
     payloads = [encode(i, args) for i in range(count)]
     input_bytes = sum(map(len, payloads))
     headers = {'Content-Type': 'application/vnd.apache.arrow.stream' if arrow else 'application/x-ndjson'}
+
+    path = '/v1/ingest?table=events'
+    producers = []
+    if getattr(args, 'producer', False):
+        producers = [str(uuid.uuid4()) for _ in range(args.clients)]
+        table_uuid = json.loads(request(server.http, f'{path}&producer={producers[0]}'))['table_uuid']
+    last = [None] * args.clients
 
     def begin():
         nonlocal started
@@ -238,12 +251,16 @@ def measure(server, warehouse, args):
             # acknowledgement. Any free connection can take the next arrival.
             indices = (iter(arrivals.get, None) if schedule
                        else range(client, len(payloads), args.clients))
+            sequence = 0
             for index in indices:
                 payload = payloads[index]
                 if refresh_idle_connection(conn, idle_since):
                     reconnects[client] += 1
                 t = time.monotonic()
-                body = request(server.http, '/v1/ingest?table=events', payload, conn=conn, headers=headers,
+                target = path
+                if producers:
+                    target += f'&producer={producers[client]}&table_uuid={table_uuid}&sequence={sequence}'
+                body = request(server.http, target, payload, conn=conn, headers=headers,
                                count_refusals=count_refusals)
                 snapshot = None
                 if body is not None:
@@ -251,6 +268,12 @@ def measure(server, warehouse, args):
                     snapshot = result['snapshot_id']
                     if result['rows'] != args.rows or snapshot is None:
                         raise RuntimeError(result)
+                    if producers:
+                        if (result['producer'], result['table_uuid'], result['sequence']) != (
+                                producers[client], table_uuid, sequence):
+                            raise RuntimeError(result)
+                        last[client] = target, index, result
+                        sequence += 1
                 finished = time.monotonic()
                 idle_since = finished
                 samples[index] = (finished - t, snapshot, finished - started)
@@ -299,9 +322,13 @@ def measure(server, warehouse, args):
     peaks = server.peaks()
     accepted = [i for i, (_, snapshot, _) in enumerate(samples) if snapshot is not None]
     accepted_bytes = sum(len(payloads[i]) for i in accepted)
-    del payloads
     metrics = {k: round(v - before.get(k, 0), 6) for k, v in counters(server).items()
                if v != before.get(k, 0)}
+    for target, index, original in filter(None, last):
+        replay = json.loads(request(server.http, target, payloads[index], headers=headers))
+        if replay != original:
+            raise RuntimeError(f'replay returned a different acknowledgement: {original} -> {replay}')
+    del payloads
     expected = len(accepted) * args.rows
     actual = sql('SELECT count(*), count(DISTINCT id), min(id), max(id) FROM events')
     if list(map(int, actual[0][:2])) != [expected, expected]:
@@ -403,9 +430,11 @@ def main():
     paced.add_argument('--schedule', type=read_schedule, metavar='FILE',
                        help='replay a JSON array of request times in seconds from start, replacing --requests')
     ap.add_argument('--partitions', type=int, default=1)
+    ap.add_argument('--fanout', action=argparse.BooleanOptionalAction,
+                    help='force fanout or clustered writers (default automatic)')
     ap.add_argument('--maintained', action='store_true', help='apply file pressure without a compactor')
     ap.add_argument('--adaptive', action=argparse.BooleanOptionalAction,
-                    help='set insert.adaptive on the server (default off). Explicit table triggers take precedence.')
+                    help='override insert.adaptive (server default on). Explicit table triggers take precedence.')
     ap.add_argument('--wait-ms', type=int)
     ap.add_argument('--batch-bytes', type=int)
     ap.add_argument('--write-bytes', type=int, help='table writer threshold, 0 disables staging')
@@ -418,6 +447,8 @@ def main():
     ap.add_argument('--extra-metadata-files', type=int, default=0,
                     help='put N unrelated entries in the temporary metadata directory before timing')
     ap.add_argument('--verify-iceberg', action='store_true')
+    ap.add_argument('--producer', action='store_true',
+                    help='sequence each client and replay its last success after timing')
     ap.add_argument('--count-refusals', action='store_true',
                     help='count retryable HTTP 503s without retrying and verify accepted and refused IDs with Iceberg')
     args = ap.parse_args()

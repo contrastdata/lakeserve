@@ -4,7 +4,8 @@ use arrow_schema::FieldRef;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::execution::cache::TableScopedPath;
 use datafusion::execution::cache::cache_manager::CachedFileList;
-use datafusion::logical_expr::{Expr, Volatility};
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::{BinaryExpr, Expr, Operator, Volatility};
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DataFusionError, GetExt, Result, internal_datafusion_err, plan_err};
@@ -283,6 +284,93 @@ pub fn infer_partitions(files: &[ListingFileSample<'_>]) -> Result<Vec<String>> 
     Ok(inferred.unwrap_or_default())
 }
 
+/// The Hive partition fields of an inferred schema.
+///
+/// Every field is nullable because a directory named after the table's
+/// `listing_table_hive_default_partition_name` (`__HIVE_DEFAULT_PARTITION__`) is read as NULL.
+/// A non-nullable field would let the optimizer fold `x IS NULL` to an empty relation and
+/// count NULL rows as values.
+pub fn inferred_partition_fields(names: impl IntoIterator<Item = String>) -> Vec<FieldRef> {
+    names
+        .into_iter()
+        .map(|name| Arc::new(Field::new(name, DataType::Utf8, true)))
+        .collect()
+}
+
+/// Removes physical columns that a partition directory also defines.
+///
+/// Spark lets the partition value replace the stored column (`HadoopFsRelation`), and a
+/// scan has to expose each name once. The path value wins when the two disagree.
+/// Spark matches names case-insensitively unless `spark.sql.caseSensitive` is set.
+pub fn remove_partition_collisions(
+    schema: Arc<Schema>,
+    partition_names: &[String],
+    case_sensitive: bool,
+) -> Arc<Schema> {
+    let collides = |field: &Field| {
+        partition_names.iter().any(|name| {
+            if case_sensitive {
+                name == field.name()
+            } else {
+                name.eq_ignore_ascii_case(field.name())
+            }
+        })
+    };
+    if !schema.fields().iter().any(|field| collides(field)) {
+        return schema;
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .filter(|field| !collides(field))
+        .cloned()
+        .collect::<Vec<_>>();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// DataFusion uses simple equalities as directory prefixes *before* it decodes
+/// partition values. Spark may store e.g. `a:b` as `a%3Ab`, and either spelling
+/// (or both) can occur. For these equalities require the predicate to be TRUE
+/// on the decoded value, without advertising a literal path to the prefix
+/// builder. This is equivalent in a WHERE conjunction, including for NULLs.
+/// Plain leading keys can still narrow the listing. See lakehq/sail#3198.
+pub(super) fn partition_filters(columns: &[(String, DataType)], filters: &[Expr]) -> Vec<Expr> {
+    filters
+        .iter()
+        .flat_map(split_conjunction)
+        .map(|filter| {
+            if let Expr::BinaryExpr(BinaryExpr {
+                left,
+                op: Operator::Eq,
+                right,
+            }) = filter
+            {
+                let (col, value) = match (left.as_ref(), right.as_ref()) {
+                    (Expr::Column(col), Expr::Literal(value, _))
+                    | (Expr::Literal(value, _), Expr::Column(col)) => (col, value),
+                    _ => return filter.clone(),
+                };
+                // Typed columns can admit several spellings too (01 and 1).
+                let plain = columns.iter().any(|(name, ty)| {
+                    *name == col.name
+                        && matches!(
+                            ty,
+                            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                        )
+                }) && value.try_as_str().flatten().is_some_and(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                });
+                if !plain {
+                    return filter.clone().is_true();
+                }
+            }
+            filter.clone()
+        })
+        .collect()
+}
+
 pub async fn list_all_files<'a>(
     url: &'a ListingTableUrl,
     ctx: &'a dyn Session,
@@ -401,12 +489,16 @@ pub fn can_be_evaluated_for_partition_pruning(
 mod tests {
     use std::collections::HashMap;
 
+    use datafusion::datasource::listing::helpers::{
+        evaluate_partition_prefix, pruned_partition_list,
+    };
+    use datafusion::logical_expr::{col, create_udf, ident, lit};
+    use datafusion_common::ScalarValue;
+
     use super::*;
 
     #[test]
     fn test_partition_pruning_function_volatility() {
-        use datafusion::logical_expr::{col, create_udf, lit};
-
         for (volatility, expected) in [
             (Volatility::Immutable, true),
             (Volatility::Stable, true),
@@ -431,6 +523,252 @@ mod tests {
             assert!(!can_be_evaluated_for_partition_pruning(&["q"], &predicate));
             assert!(!can_be_evaluated_for_partition_pruning(&[], &predicate));
         }
+    }
+
+    fn utf8_cols(names: &[&str]) -> Vec<(String, DataType)> {
+        names
+            .iter()
+            .map(|name| (name.to_string(), DataType::Utf8))
+            .collect()
+    }
+
+    #[test]
+    fn test_inferred_partition_fields_are_nullable() {
+        let fields = inferred_partition_fields(["x".to_string(), "y".to_string()]);
+        assert_eq!(fields.len(), 2);
+        for field in fields {
+            assert!(field.is_nullable());
+            assert_eq!(field.data_type(), &DataType::Utf8);
+        }
+    }
+
+    #[test]
+    fn test_remove_partition_collisions() {
+        let schema = Arc::new(
+            Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("x", DataType::Int32, true),
+                Field::new("Y", DataType::Utf8, true),
+            ])
+            .with_metadata(HashMap::from([("k".to_string(), "v".to_string())])),
+        );
+        let names = |schema: &Schema| {
+            schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect::<Vec<_>>()
+        };
+
+        // The matching physical field is dropped; nothing else changes.
+        let result = remove_partition_collisions(Arc::clone(&schema), &["x".to_string()], true);
+        assert_eq!(names(&result), ["id", "Y"]);
+        assert_eq!(result.metadata(), schema.metadata());
+
+        // Without a collision the schema is returned untouched.
+        let result = remove_partition_collisions(Arc::clone(&schema), &["z".to_string()], false);
+        assert!(Arc::ptr_eq(&result, &schema));
+
+        // Names differing in case only collide when matching is case-insensitive.
+        let partitions = ["X".to_string(), "y".to_string()];
+        let result = remove_partition_collisions(Arc::clone(&schema), &partitions, true);
+        assert_eq!(names(&result), ["id", "x", "Y"]);
+        let result = remove_partition_collisions(Arc::clone(&schema), &partitions, false);
+        assert_eq!(names(&result), ["id"]);
+    }
+
+    #[test]
+    fn test_safe_partition_prefix() {
+        let prefix = |cols: &[(String, DataType)], filters: &[Expr]| {
+            evaluate_partition_prefix(cols, &partition_filters(cols, filters))
+                .map(|p| p.to_string())
+        };
+        let xy = utf8_cols(&["x", "y"]);
+
+        // Plain values narrow the listing, in either operand order and through AND.
+        assert_eq!(
+            prefix(&xy, &[col("x").eq(lit("dir"))]).as_deref(),
+            Some("x=dir")
+        );
+        assert_eq!(
+            prefix(&xy, &[lit("dir").eq(col("x"))]).as_deref(),
+            Some("x=dir")
+        );
+        assert_eq!(
+            prefix(
+                &xy,
+                &[col("y").eq(lit("b")).and(col("x").eq(lit("a-1_2.3")))]
+            )
+            .as_deref(),
+            Some("x=a-1_2.3/y=b")
+        );
+
+        // The prefix stops at the first column that is not a single safe value.
+        assert_eq!(
+            prefix(&xy, &[col("x").eq(lit("a")), col("y").eq(lit("b:c"))]).as_deref(),
+            Some("x=a")
+        );
+        assert_eq!(prefix(&xy, &[col("y").eq(lit("b"))]), None);
+
+        // Values with more than one spelling on disk are never listed by one spelling.
+        for value in [
+            "a:b", "a=b", "a b", "a%b", "a/b", "a?b", "a#b", "café", "a'b", "a\"b", "a*b", "a\\b",
+            "a[b", "a{b", "a^b", "a\tb", "",
+        ] {
+            assert_eq!(prefix(&xy, &[col("x").eq(lit(value))]), None, "{value:?}");
+        }
+
+        // Repeated, conflicting, null, non-string and non-equality constraints are ignored.
+        assert_eq!(
+            prefix(&xy, &[col("x").eq(lit("a")), col("x").eq(lit("a"))]),
+            None
+        );
+        assert_eq!(
+            prefix(&xy, &[col("x").eq(lit("a")), col("x").eq(lit("b"))]),
+            None
+        );
+        assert_eq!(
+            prefix(&xy, &[col("x").eq(lit(ScalarValue::Utf8(None)))]),
+            None
+        );
+        assert_eq!(prefix(&xy, &[col("x").eq(lit(1))]), None);
+        assert_eq!(prefix(&xy, &[col("x").gt(lit("a"))]), None);
+        assert_eq!(
+            prefix(&xy, &[col("x").eq(lit("a")).or(col("x").eq(lit("b")))]),
+            None
+        );
+        assert_eq!(
+            prefix(&xy, &[Expr::Not(Box::new(col("x").eq(lit("a"))))]),
+            None
+        );
+        assert_eq!(prefix(&xy, &[col("x").is_null()]), None);
+        assert_eq!(prefix(&xy, &[]), None);
+
+        // Types that parse several spellings of one value (`01` and `1`) are not prefixed.
+        let int_x = vec![("x".to_string(), DataType::Int64)];
+        assert_eq!(prefix(&int_x, &[col("x").eq(lit(1_i64))]), None);
+        assert_eq!(prefix(&int_x, &[col("x").eq(lit("1"))]), None);
+
+        // Column names are matched exactly, as the directory parser does.
+        assert_eq!(prefix(&xy, &[ident("X").eq(lit("a"))]), None);
+    }
+
+    async fn list_partitions(
+        paths: &[&str],
+        filters: &[Expr],
+        cols: &[(String, DataType)],
+    ) -> Vec<(String, Vec<ScalarValue>)> {
+        let store = object_store::memory::InMemory::new();
+        for path in paths {
+            store
+                .put(&Path::parse(path).unwrap(), "data".into())
+                .await
+                .unwrap();
+        }
+        let ctx = datafusion::prelude::SessionContext::new().state();
+        let url = ListingTableUrl::parse("file:///t/").unwrap();
+        let mut files = pruned_partition_list(
+            &ctx,
+            &store,
+            &url,
+            &partition_filters(cols, filters),
+            "",
+            cols,
+        )
+        .await
+        .unwrap()
+        .map_ok(|file| (file.object_meta.location.to_string(), file.partition_values))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+
+    fn utf8(value: &str) -> ScalarValue {
+        ScalarValue::Utf8(Some(value.to_string()))
+    }
+
+    #[tokio::test]
+    async fn test_pruned_partition_list_escaped_prefixes() {
+        let cols = utf8_cols(&["x"]);
+        let paths = [
+            "t/x=a%3Ab/raw.parquet",
+            "t/x=a:b/colon.parquet",
+            "t/x=a%3Db/equals.parquet",
+            "t/x=a=b/raw-equals.parquet",
+            "t/x=a%20b/space-escaped.parquet",
+            "t/x=a b/space-raw.parquet",
+            "t/x=plain/plain.parquet",
+            "t/x=other/other.parquet",
+        ];
+        let expected_files = [
+            ("a:b", ["t/x=a%3Ab/raw.parquet", "t/x=a:b/colon.parquet"]),
+            (
+                "a=b",
+                ["t/x=a%3Db/equals.parquet", "t/x=a=b/raw-equals.parquet"],
+            ),
+            (
+                "a b",
+                [
+                    "t/x=a%20b/space-escaped.parquet",
+                    "t/x=a b/space-raw.parquet",
+                ],
+            ),
+        ];
+
+        // Every spelling of a decoded value is found, whether it is escaped, raw or mixed.
+        for (value, expected) in expected_files {
+            let result = list_partitions(&paths, &[col("x").eq(lit(value))], &cols).await;
+            let mut actual = result.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>();
+            actual.sort_unstable();
+            let mut expected = expected.to_vec();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "{value:?}");
+            assert!(result.iter().all(|(_, v)| v.as_slice() == [utf8(value)]));
+        }
+
+        // A plain value is still pruned to its directory.
+        let result = list_partitions(&paths, &[col("x").eq(lit("plain"))], &cols).await;
+        assert_eq!(
+            result,
+            vec![("t/x=plain/plain.parquet".to_string(), vec![utf8("plain")])]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_pruned_partition_list_null_directory() {
+        let cols = utf8_cols(&["x"]);
+        let paths = [
+            "t/x=dir/a.parquet",
+            "t/x=__HIVE_DEFAULT_PARTITION__/b.parquet",
+        ];
+        let null = ScalarValue::Utf8(None);
+
+        let all = list_partitions(&paths, &[], &cols).await;
+        assert_eq!(all.len(), 2);
+        assert!(
+            all.iter()
+                .any(|(_, v)| v.as_slice() == std::slice::from_ref(&null))
+        );
+
+        let nulls = list_partitions(&paths, &[col("x").is_null()], &cols).await;
+        assert_eq!(
+            nulls,
+            vec![(
+                "t/x=__HIVE_DEFAULT_PARTITION__/b.parquet".to_string(),
+                vec![null.clone()]
+            )]
+        );
+
+        let dir = list_partitions(&paths, &[col("x").eq(lit("dir"))], &cols).await;
+        assert_eq!(
+            dir,
+            vec![("t/x=dir/a.parquet".to_string(), vec![utf8("dir")])]
+        );
+
+        let not_null = list_partitions(&paths, &[col("x").is_not_null()], &cols).await;
+        assert_eq!(not_null, dir);
     }
 
     #[test]

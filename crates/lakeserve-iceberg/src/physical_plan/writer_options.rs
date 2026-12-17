@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use datafusion_common::{DataFusionError, Result};
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::operations::write::config::VariantShreddingConfig;
 use crate::options::r#gen::IcebergWriteOptions;
+use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::write_requirements::WriteRequirements;
 
 /// The zstd level of data files whose table sets no `write.parquet.compression-level`:
@@ -49,6 +51,14 @@ pub struct VariantShreddingOptionPresence {
     variant_inference_buffer_size: bool,
 }
 
+/// Per-write overrides for the table's Parquet defaults. Only column names,
+/// never sample rows, travel with the physical plan.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SampledEncoding {
+    pub(crate) uncompressed: Vec<String>,
+    pub(crate) plain: Vec<String>,
+}
+
 /// Options for the Iceberg writer execution plan.
 /// This is a subset of `IcebergWriteOptions` containing only the fields used
 /// during physical writing. It derives serde for use in the physical plan.
@@ -65,6 +75,9 @@ pub struct IcebergWriterExecOptions {
     pub target_file_size_bytes: Option<u64>,
     pub compression_codec: Option<String>,
     pub compression_level: Option<String>,
+    /// None leaves compression decisions to individual files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_encoding: Option<SampledEncoding>,
     pub merge_schema: bool,
     pub overwrite_schema: bool,
     /// Whether the input's new columns and type changes evolve the table schema, as
@@ -132,6 +145,7 @@ impl Default for IcebergWriterExecOptions {
             target_file_size_bytes: None,
             compression_codec: None,
             compression_level: None,
+            sampled_encoding: None,
             merge_schema: false,
             overwrite_schema: false,
             evolve_schema: false,
@@ -164,6 +178,7 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
             target_file_size_bytes: options.target_file_size_bytes,
             compression_codec: options.compression_codec,
             compression_level: options.compression_level,
+            sampled_encoding: None,
             merge_schema: options.merge_schema,
             overwrite_schema: options.overwrite_schema,
             evolve_schema: false,
@@ -197,6 +212,30 @@ impl IcebergWriterExecOptions {
         writer.text_indexes =
             crate::cache::IcebergMetadataCache::text_indexes_enabled(session.config());
         writer
+    }
+
+    /// Use the pinned table properties throughout planning and execution. Only
+    /// a new table takes its properties from the write itself.
+    pub(super) fn properties<'a>(
+        &self,
+        context: &'a IcebergWriteContext,
+    ) -> Cow<'a, HashMap<String, String>> {
+        let mut properties = match &context.base_table {
+            Some(base) => Cow::Borrowed(&base.properties),
+            None => Cow::Owned(self.table_properties.iter().cloned().collect()),
+        };
+        // Ignore disabled indexes when estimating and writing Parquet pages.
+        // Keep the definitions in the table metadata for enabled servers.
+        if !self.text_indexes
+            && properties
+                .keys()
+                .any(|key| crate::equality_index::index_property(key))
+        {
+            properties
+                .to_mut()
+                .retain(|key, _| !crate::equality_index::index_property(key));
+        }
+        properties
     }
 
     pub fn target_file_size(&self, properties: &HashMap<String, String>) -> Result<u64> {

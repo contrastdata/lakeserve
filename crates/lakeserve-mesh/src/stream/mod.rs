@@ -364,6 +364,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_clean_end_delivers_a_trailer() {
+        let ((consumer, _), (_producer, mut control)) = pair().await;
+        let (mut receiver, mut sender) = start(&consumer, &mut control).await;
+        sender.send(Bytes::from_static(b"data")).await.unwrap();
+        sender
+            .finish_with(Bytes::from_static(b"cost"))
+            .await
+            .unwrap();
+        assert_eq!(receiver.next().await.unwrap().unwrap(), &b"data"[..]);
+        assert!(receiver.trailer().is_empty());
+        assert!(receiver.next().await.is_none());
+        assert_eq!(receiver.trailer(), b"cost");
+
+        let (mut receiver, sender) = start(&consumer, &mut control).await;
+        sender.finish().await.unwrap();
+        assert!(receiver.next().await.is_none());
+        assert!(receiver.trailer().is_empty());
+    }
+
+    #[tokio::test]
     async fn long_messages_arrive_whole_and_in_order_before_the_end() {
         let ((consumer, _), (_producer, mut control)) = pair().await;
         let (mut receiver, mut sender) = start(&consumer, &mut control).await;

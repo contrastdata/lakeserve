@@ -45,11 +45,13 @@ mod tests {
     mod functions;
     mod insert;
     mod insert_partition;
+    mod listing_reads;
     mod local_drop;
     mod materialize_index;
     mod merge_on_read;
     mod metadata_cleanup;
     mod plan_approval;
+    mod pruning;
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_memory;
@@ -705,6 +707,59 @@ mod tests {
             ],
             &batches
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listing_statistics_share_the_schema_but_validate_each_file() -> tables::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        let tables = tables::Tables::new()?;
+        let write = |name: &str, rows: i64| -> tables::Result<()> {
+            let path = tables.dir.path().join(name);
+            let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows));
+            let batch = RecordBatch::try_from_iter([("x", values)])?;
+            let mut writer =
+                ArrowWriter::try_new(std::fs::File::create(path)?, batch.schema(), None)?;
+            writer.write(&batch)?;
+            writer.close()?;
+            Ok(())
+        };
+        write("a.parquet", 2)?;
+        write("b.parquet", 5)?;
+        let sql = format!(
+            "SELECT count(*) FROM parquet.`{}`",
+            tables.dir.path().display()
+        );
+        assert_eq!(tables::rows_of(&tables.sql(&sql).await?)?, ["7"]);
+        let runtime = tables.session.runtime_env();
+        let cache = runtime
+            .cache_manager
+            .get_file_statistic_cache()
+            .ok_or("expected a statistics cache")?;
+        let entries = cache.list_entries();
+        let mut files = entries.values().map(|entry| &entry.value);
+        let (Some(a), Some(b), None) = (files.next(), files.next(), files.next()) else {
+            return Err("expected two file statistics entries".into());
+        };
+        assert!(Arc::ptr_eq(&a.schema_fingerprint, &b.schema_fingerprint));
+        assert_ne!(a.statistics.num_rows, b.statistics.num_rows);
+
+        write("a.parquet", 500)?;
+        // The test session caches directory listings. Refresh only the object metadata
+        // so the statistics cache must detect the changed file and still hit the other.
+        if let Some(listing) = runtime.cache_manager.get_list_files_cache() {
+            listing.clear();
+        }
+        assert_eq!(tables::rows_of(&tables.sql(&sql).await?)?, ["505"]);
+        for (key, previous) in entries {
+            let current = cache.get(&key).ok_or("missing file entry")?;
+            assert_eq!(
+                Arc::ptr_eq(&current.statistics, &previous.value.statistics),
+                key.path.filename() == Some("b.parquet")
+            );
+        }
         Ok(())
     }
 

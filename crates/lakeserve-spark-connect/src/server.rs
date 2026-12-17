@@ -275,6 +275,23 @@ impl SparkConnectServer {
         self.executions.token()
     }
 
+    /// Yield an execution place only when an upload actually has to wait.
+    /// Keep the session and shutdown tracking alive throughout the upload.
+    pub(crate) async fn receive<T, E: From<datafusion::common::DataFusionError>>(
+        &self,
+        execution: &Execution,
+        receive: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        let mut receive = std::pin::pin!(receive);
+        if let std::task::Poll::Ready(result) = futures::poll!(&mut receive) {
+            return result;
+        }
+        execution.release_admission();
+        let data = receive.await?;
+        execution.resume_admission((self.admission)(None).await?);
+        Ok(data)
+    }
+
     /// Admits an execution in a session, and gets the session's context. Admission comes first, so
     /// that a server at capacity refuses a request before it plans it; the execution keeps its
     /// place until its responses are sent. It waits for a place until `deadline` at the latest.

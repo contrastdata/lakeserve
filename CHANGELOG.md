@@ -8,6 +8,29 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- [Adaptive inserts](docs/ingest.md#writing-files-before-publishing) are on by
+  default. Repeated bursts can commit sooner. Two full writers can share a
+  snapshot when observed file sizes and publication costs justify it. This can
+  change file counts and acknowledgement times. Set `insert.adaptive = false`
+  to restore the previous behavior. Explicit table triggers are unchanged.
+
+- The server now [reserves insert memory](docs/ingest.md#upload-memory) during HTTP
+  upload, decompression and fitting. Coordinators cap the shared insert budget at a
+  quarter of execution memory. Split a request that receives HTTP `413`, including
+  when casts or decoded arrays outgrow the budget. Concurrent uploads can receive
+  `503` with `Retry-After`. An upload idle for 30 seconds receives `408` and gives
+  back its reservation.
+
+- On a single server, large local Parquet scans can split an exact integer
+  `count(DISTINCT)` across partitions even when many rows share one grouping key.
+  The default `auto` mode uses statistics already read from the files.
+  Set `optimizer.enable_single_distinct_to_group_by = false` to disable the rewrite.
+
+- With peer reads, large unbucketed S3 scans and smaller scans split using measured CPU
+  costs can [place ranges by estimated finish time](docs/cluster.md#placement-under-load)
+  even on an idle cluster. Set `lakeserve.distributed.fanout_load_bound` to a positive
+  value to place by bytes.
+
 - On a single server with at least 128 cores, [automatic parallelism](docs/performance-tuning.md#parallelism)
   can use fewer partitions for local reductions. It considers the input size and
   other queries running on the server. Explicit partition settings still take precedence.
@@ -106,6 +129,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- On a cluster, a task whose start message exceeded the mesh's 64 MiB frame limit, as one carrying
+  shared join builds of more than 64 MiB does, closed the connection to its worker without an error,
+  interrupting every query using that connection; its retry on another worker failed the same way.
+  Such a message now fails only its own query, with an error that gives its size and the limit.
 - Join pruning no longer reports files or bytes saved by a rewrite that failed the plan
   sanity check. [`EXPLAIN ANALYZE` and the counters](docs/monitoring.md#join-pruning)
   show how long probe scan checks took and when the cost cutoff kept a scan intact.
@@ -202,6 +229,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
+  reply or a restart. The table records each producer's last sequence with the Iceberg
+  commit. Ordinary requests without a producer retain their existing append semantics.
+
 - Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes) are available by default.
   Use `CREATE INDEX name ON table USING text (column)` to index new and rewritten
   files. Only declared columns are indexed. Existing declarations take effect on
@@ -228,6 +259,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   and logs when it has its space again. The cache keeps a fifth of each disk free, so on a disk
   that other files fill it shrinks to 1 GiB, and queries found little of what they read cached
   without any sign of why.
+- A single server keeps decompressed pages of immutable local Parquet files in memory across
+  queries, so repeated scans skip decompression. Files need an entity tag. The cache takes the
+  decoder's buffer without copying it, can keep a bounded share of pages on their first read and
+  shares the existing page budget with remote scans. It works with the disk block cache disabled.
+  Set `parquet.decompressed_pages.local = false` to turn it off.
 - `POST /v1/ingest?table=<name>` (Experimental) appends newline-delimited JSON or an Arrow IPC
   stream, optionally gzip-compressed, to an Iceberg table through the insert buffer, and answers
   the rows and the snapshot that holds them. Inserts into tables with
@@ -268,6 +304,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- When planning parallel Parquet scans, Lakeserve can skip files whose exact statistics
+  rule out a filter before splitting the remaining files into row groups. This saves work
+  opening ranges and starting partitions. Listings also compute the schema fingerprint
+  once per scan and still validate each file separately.
+
 - A Parquet scan under `ORDER BY ... LIMIT` can now fetch columns after the limit even
   when the scan also computes a value, such as a cast in a view. The scan still evaluates
   the expression and reads all its inputs. Repeated queries can reuse the result under
@@ -301,7 +342,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   every row group rules out the lookup. When enough files can be read in
   parallel and recent store latency makes it worthwhile, adjacent large filters
   can share a fetch. Workers still receive the individual blocks read for
-  files that remain.
+  files that remain. On lookups of up to 64 files, when Bloom probes rule
+  out a file after checking several row groups, planning can keep a small
+  page index already in the block cache with the footer. A later lookup
+  can then skip a remote read before sending the file to a worker.
 
 - For Iceberg lookups on local files, planning reads a Parquet file's Bloom filter headers
   and blocks in one batch. It weighs the ranges read to rule files out against those read

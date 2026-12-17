@@ -337,6 +337,38 @@ fn arrays_zip_generic<O: OffsetSizeTrait>(
         .map(|arr| arr.as_list::<O>())
         .collect::<Vec<_>>();
 
+    // Adapted from DataFusion's try_perfect_list_zip. Spark makes the row
+    // NULL if *any* argument is NULL. Keep the gather path when such a row
+    // hides children, or when a slice would retain values outside the span.
+    let first = lists[0];
+    let offsets = first.offsets();
+    if offsets[0] == O::zero()
+        && offsets[num_rows].as_usize() == first.values().len()
+        && lists
+            .iter()
+            .skip(1)
+            .all(|list| list.values().len() == first.values().len() && list.offsets() == offsets)
+        && validity_mask_opt.as_ref().is_none_or(|mask| {
+            mask.null_count() == 0
+                || offsets
+                    .windows(2)
+                    .enumerate()
+                    .all(|(row, span)| span[0] == span[1] || mask.is_valid(row))
+        })
+    {
+        let columns = lists
+            .iter()
+            .map(|list| Arc::clone(list.values()))
+            .collect::<Vec<_>>();
+        let values = to_struct_array(&columns, &field_names, &arg_fields)?;
+        return Ok(Arc::new(GenericListArray::<O>::try_new(
+            struct_result_field(&inner_fields, &field_names),
+            offsets.clone(),
+            values,
+            validity_mask_opt,
+        )?));
+    }
+
     let zero_offset = O::from_usize(0).ok_or_else(|| {
         DataFusionError::Execution("`arrays_zip`: zero offset should always exist".to_string())
     })?;
@@ -395,4 +427,78 @@ fn arrays_zip_generic<O: OffsetSizeTrait>(
         values,
         validity_mask_opt,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{Int32Array, ListArray};
+    use datafusion::arrow::datatypes::Int32Type;
+
+    use super::*;
+
+    fn list(offsets: &[usize], values: &[i32], nulls: Option<NullBuffer>) -> Result<ArrayRef> {
+        let field = Field::new_list_field(DataType::Int32, false).with_metadata([("tag", "child")]);
+        Ok(Arc::new(ListArray::try_new(
+            Arc::new(field),
+            OffsetBuffer::from_lengths(offsets.iter().copied()),
+            Arc::new(Int32Array::from(values.to_vec())),
+            nulls,
+        )?))
+    }
+
+    #[test]
+    fn aligned_lists_share_buffers_and_preserve_names_metadata_and_spark_nulls() -> Result<()> {
+        let a = list(
+            &[2, 0, 1],
+            &[1, 2, 3],
+            Some(NullBuffer::from(vec![true, false, true])),
+        )?;
+        let b = list(&[2, 0, 1], &[4, 5, 6], None)?;
+        let zip = arrays_zip_generic::<i32>(
+            &[Arc::clone(&a), Arc::clone(&b)],
+            &["left".into(), "right".into()],
+        )?;
+        let zip = zip.as_list::<i32>();
+        assert!(zip.is_null(1));
+        assert!(zip.offsets().ptr_eq(a.as_list::<i32>().offsets()));
+        let children = zip.values().as_struct();
+        for (index, input) in [a, b].iter().enumerate() {
+            assert!(Arc::ptr_eq(
+                children.column(index),
+                input.as_list::<i32>().values()
+            ));
+            assert_eq!(children.fields()[index].name(), ["left", "right"][index]);
+            assert_eq!(children.fields()[index].metadata()["tag"], "child");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_children_slices_and_ragged_rows_use_only_visible_values() -> Result<()> {
+        let a = list(
+            &[1, 1, 1],
+            &[1, 2, 3],
+            Some(NullBuffer::from(vec![true, false, true])),
+        )?;
+        for lengths in [[1, 1, 1], [1, 0, 2]] {
+            let b = list(&lengths, &[4, 5, 6], None)?;
+            let zip = arrays_zip_generic::<i32>(&[a.slice(1, 2), b.slice(1, 2)], &[])?;
+            let zip = zip.as_list::<i32>();
+            assert!(zip.is_null(0));
+            assert_eq!(zip.value_length(0), 0);
+            let children = zip.values().as_struct();
+            let left = children.column(0).as_primitive::<Int32Type>();
+            assert_eq!(left.value(0), 3);
+            assert_eq!(left.null_count(), lengths[2] - 1);
+            assert_eq!(
+                children
+                    .column(1)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .last(),
+                Some(&6)
+            );
+        }
+        Ok(())
+    }
 }

@@ -113,13 +113,15 @@ fn rewrites_share_one_submission_with_no_other_input() -> Result<()> {
         uuid: uuid::Uuid::nil(),
         table: target("v1"),
         layout: (7, 9),
+        data_bytes: 0,
+        unfilled_file_target: None,
         writers: WriterOutput {
             meta: Some(job("v1", 100)),
             ..Default::default()
         },
         statement: CommitStatement::new(101),
     };
-    let plan = staged.into_commit()?;
+    let plan = staged.into_commit(vec![])?;
     let child = Arc::new(EmptyExec::new(iceberg_action_schema()?));
     let options = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
     let rewritten = Arc::clone(&plan).replace_children(vec![child], options)?;

@@ -5,17 +5,22 @@ use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use bytes::Bytes;
 use datafusion::arrow::datatypes::{DataType, Field, SchemaRef};
 use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
 use datafusion::datasource::physical_plan::parquet::{
     BloomFilterStatistics, bloom_filters_rule_out_file,
 };
+use datafusion::execution::cache::cache_manager::{CachedFileMetadataEntry, FileMetadataCache};
 use datafusion::object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
+use datafusion::parquet::DecodeResult;
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
 use datafusion::parquet::basic::{ConvertedType, LogicalType, SortOrder};
 use datafusion::parquet::bloom_filter::Sbbf;
 use datafusion::parquet::errors::{ParquetError, Result as ParquetResult};
-use datafusion::parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
+use datafusion::parquet::file::metadata::{
+    ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataPushDecoder,
+};
 use datafusion::parquet::file::statistics::Statistics;
 use datafusion::parquet::schema::types::SchemaDescriptor;
 use datafusion::physical_expr::utils::{Guarantee, LiteralGuarantee};
@@ -24,15 +29,16 @@ use datafusion_pruning::PruningPredicate;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 
-use super::{MAX_PLANNED_FILES, ProbeCache};
+use super::{MAX_PLANNED_FILES, ProbeCache, page_index_range};
 
 // DataFusion's bloom_filters_rule_out_file leaves filters up to this size to the scan
 // (PROBE_ABOVE_BYTES in datasource-parquet). It also needs both offset and length.
 const PROBE_ABOVE_BYTES: i32 = 64 * 1024;
 
-/// Bound each file's extra work to one cache slice of whole filters and,
-/// if we need a subset of its row groups, as much metadata again.
-const MAX_WHOLE_BYTES: u64 = 64 * 1024;
+/// Check at most one cache slice's worth of whole filters per file.
+/// Apply the same limit separately to an index already in cache.
+const MAX_CACHED_BYTES: u64 = 64 * 1024;
+/// Limit the metadata copied for a subset of row groups or a page index.
 const MAX_METADATA_COPY: usize = 64 * 1024;
 
 /// Whole filters cost more CPU than a block. Give them a short trial, extending
@@ -87,6 +93,36 @@ fn whole_filter(bytes: &[u8]) -> Option<Sbbf> {
     let mut encoded = Vec::with_capacity(bytes.len());
     filter.write(&mut encoded).ok()?;
     (encoded == bytes).then_some(filter)
+}
+
+/// Decode the index from at most one cache slice's worth of bytes. The
+/// decoder has no reader, so missing bytes cannot cause another fetch.
+fn cached_index(
+    cache: &dyn ProbeCache,
+    meta: &ObjectMeta,
+    metadata: &ParquetMetaData,
+) -> Option<ParquetMetaData> {
+    if metadata.page_index().is_some() || metadata.memory_size() > MAX_METADATA_COPY {
+        return None;
+    }
+    let range = page_index_range(metadata)?;
+    if range.is_empty() || range.end > meta.size || range.end - range.start > MAX_CACHED_BYTES {
+        return None;
+    }
+    let bytes = cache.cached_probe(meta, &range)?;
+    if bytes.len() as u64 != range.end - range.start {
+        return None;
+    }
+    let mut decoder =
+        ParquetMetaDataPushDecoder::try_new_with_metadata(meta.size, metadata.clone()).ok()?;
+    decoder.push_range(range, bytes).ok()?;
+    let DecodeResult::Data(indexed) = decoder.try_decode().ok()? else {
+        return None;
+    };
+    // A partial index would still need a read. Stay within the budget for
+    // using a subset of the row groups on the next lookup.
+    (indexed.page_index()?.is_complete() && indexed.memory_size() <= MAX_METADATA_COPY)
+        .then_some(indexed)
 }
 
 /// An IN guarantee is necessary even when the original predicate contains OR.
@@ -204,6 +240,12 @@ impl BloomPruning {
         let ruled_out = large_absent
             && (small.is_empty() || self.small_absent(file, metadata, probing, &small));
         probing.finish(ruled_out, reader.requested);
+        // A lookup that had to test several groups may keep this file next
+        // time, even on a miss (any one filter can give a false positive).
+        let groups = metadata.num_row_groups() - skip_large.len() + small.len();
+        if ruled_out && groups > 1 {
+            probing.keep_cached_index(&file.object_meta, metadata);
+        }
         (!ruled_out).then_some(reader.read)
     }
 
@@ -276,7 +318,7 @@ impl BloomPruning {
             && metadata.memory_size() <= MAX_METADATA_COPY;
         let mut room =
             if (subset || metadata.num_row_groups() == 1) && probing.small_probe().is_some() {
-                MAX_WHOLE_BYTES
+                MAX_CACHED_BYTES
             } else {
                 0
             };
@@ -524,6 +566,8 @@ pub(super) struct Probing {
     local_files: bool,
     files_in_flight: usize,
     probe_cache: Option<Arc<dyn ProbeCache>>,
+    /// Only for lookups small enough to pass every survivor's index to the scan.
+    pub(super) index_cache: Option<Arc<FileMetadataCache>>,
     /// Kept files checked with whole cached filters, less those dropped.
     small_kept: AtomicIsize,
     taken: AtomicUsize,
@@ -546,6 +590,23 @@ impl Probing {
             files_in_flight,
             probe_cache: if local_files { None } else { probe_cache },
             ..Self::default()
+        }
+    }
+
+    /// The footer read often brought the page index into the block cache.
+    /// Keep it with the decoded footer before that slice is evicted. Otherwise
+    /// a later lookup can fetch it after probing, then have a worker fetch the
+    /// same slice for a small Bloom filter. Never fetch bytes to do this.
+    fn keep_cached_index(&self, meta: &ObjectMeta, metadata: &ParquetMetaData) {
+        let (Some(cache), Some(footers)) = (&self.probe_cache, &self.index_cache) else {
+            return;
+        };
+        if let Some(indexed) = cached_index(cache.as_ref(), meta, metadata) {
+            let footer = CachedParquetMetaData::new(Arc::new(indexed));
+            footers.put(
+                &meta.location,
+                CachedFileMetadataEntry::new(meta.clone(), Arc::new(footer)),
+            );
         }
     }
 
@@ -619,6 +680,40 @@ impl Probing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn cached_indexes_require_complete_bytes_and_small_metadata() -> datafusion_common::Result<()> {
+        use datafusion::parquet::file::metadata::ParquetMetaDataReader;
+
+        use super::super::tests::{file_with_bloom_filter, probe_cache};
+
+        let data = file_with_bloom_filter(0..201_000)?;
+        let file = PartitionedFile::new("f", data.len() as u64);
+        let meta = &file.object_meta;
+        let metadata = ParquetMetaDataReader::new().parse_and_finish(&data)?;
+        let index = page_index_range(&metadata).expect("index");
+        let bytes = data.slice(index.start as usize..index.end as usize);
+        for read in [
+            None,
+            Some(bytes.slice(1..)),
+            Some(Bytes::from(vec![0xff; bytes.len()])),
+        ] {
+            let cache = probe_cache(move |_, _| read.clone());
+            assert!(cached_index(cache.as_ref(), meta, &metadata).is_none());
+        }
+        let cache = probe_cache(move |_, _| Some(bytes.clone()));
+        let indexed = cached_index(cache.as_ref(), meta, &metadata).expect("decoded index");
+        let large = ParquetMetaData::new(
+            metadata.file_metadata().clone(),
+            vec![metadata.row_group(0).clone(); 256],
+        );
+        assert!(large.memory_size() > MAX_METADATA_COPY);
+        let cache = probe_cache(|_, _| unreachable!("already indexed or too large"));
+        assert!(cached_index(cache.as_ref(), meta, &indexed).is_none());
+        assert!(cached_index(cache.as_ref(), meta, &large).is_none());
+        Ok(())
+    }
 
     #[test]
     fn only_adjacent_missing_filter_headers_share_a_bounded_prefetch() {

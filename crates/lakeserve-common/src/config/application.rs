@@ -362,6 +362,7 @@ pub struct FileStatisticsCacheConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecompressedPagesConfig {
+    pub local: bool,
     pub enabled: bool,
     pub size_limit: u64,
 }
@@ -1180,11 +1181,11 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_insert_batching_requires_an_opt_in() {
+    fn adaptive_insert_batching_can_be_disabled() {
         let config = load_with_file("insert-default", "").unwrap();
-        assert!(!config.insert.adaptive);
-        let config = load_with_file("insert-adaptive", "insert.adaptive = true").unwrap();
         assert!(config.insert.adaptive);
+        let config = load_with_file("insert-adaptive", "insert.adaptive = false").unwrap();
+        assert!(!config.insert.adaptive);
     }
 
     #[test]

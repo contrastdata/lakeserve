@@ -4013,6 +4013,11 @@ fn blocks_a_peer_owns_are_read_from_its_cache_and_kept_when_read_again() {
             (first_reads, 0, 0)
         );
         assert_eq!(stats.admitted_bytes, 0);
+        assert_eq!(stats.fetching_reads, first_reads);
+        assert_eq!(stats.fetching_read_bytes, stats.read_bytes);
+        assert_eq!(stats.held_reads, 0);
+        #[cfg(target_os = "linux")]
+        assert!(served.served_cpu_nanos > 0);
         assert_eq!(served.served_bytes, stats.read_bytes);
         // Read from the owner again, it is kept: a third read takes nothing from the owner.
         let (again, reads) = read().await;

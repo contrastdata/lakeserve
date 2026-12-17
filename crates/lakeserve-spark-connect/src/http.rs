@@ -106,7 +106,8 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// HTTP/1 connections as Lakeserve's listeners serve them: a client that does not send its
 /// request's headers within [`HEADER_READ_TIMEOUT`], or that keeps an idle connection open that
-/// long, is disconnected. Reading a body and running a request take as long as they need.
+/// long, is disconnected. Ingest also times out idle body reads. There is no overall
+/// deadline on uploading or running a request.
 pub fn http1_builder() -> http1::Builder {
     let mut builder = http1::Builder::new();
     builder
@@ -460,7 +461,7 @@ async fn respond(
             page(contrast_link),
         ),
         (&Method::POST, "/v1/query") => query(server, request).await,
-        (&Method::POST, "/v1/ingest") => ingest::ingest(server, request).await,
+        (&Method::POST | &Method::GET, "/v1/ingest") => ingest::ingest(server, request).await,
         (&Method::GET, "/v1/maintenance") => {
             crate::maintenance::status(server.maintenance().map(Arc::as_ref))
         }

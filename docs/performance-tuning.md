@@ -117,6 +117,34 @@ those it ran on average. A task counts as having waited only as far as other tas
 A task that ran alone and took longer than estimated, such as a whole query's joins, waited for
 nothing. The coordinator also counts the core time each task takes from other tasks running there.
 
+Two queries that read the same columns can take very different amounts of CPU. For example,
+hashing strings can cost more than counting them. For a scan with several independent ranges,
+the coordinator can raise its estimate using recent executions of the same filters, projections
+and aggregates. A limit, an ordered or bucketed scan, a join or a hash exchange disqualifies
+the plan.
+
+The coordinator uses these costs when a scan can use spare workers without making short queries
+wait. It checks outstanding tasks and counts queries from placement through the end of their
+result streams. If queries overlap, it discards their samples and waits until five seconds
+after the last one ends to use learned costs again. This covers gaps in bursts even when the
+workers look idle at placement. Queries keep running with the ordinary estimates from bytes,
+locality and queues, which can still favor spreading a scan over workers holding its ranges.
+An isolated query can use several workers without starting that five-second window.
+
+When one worker runs the entire query successfully, its final message can report elapsed time
+and the time the query's tasks spent running in CPU slots. This excludes waiting for slots and
+work attributed to other queries. It estimates CPU use because a task can be descheduled while
+holding a slot. With CPU slots off, the coordinator keeps its usual estimate. It also ignores
+a sample if the worker reports work from other coordinators at the start or end of the task.
+
+After two samples the coordinator uses the lower CPU cost, provided both averaged
+at least one busy core. With peer reads, an expensive expression can justify splitting
+sooner. From the first sample it subtracts one core for the full elapsed time and counts
+half the remaining CPU time. A second whole execution supersedes this estimate. Both
+estimates expire after two minutes and apply only to the same work on the same columns
+and ranges. The extra CPU must cover opening the scan on new workers. After a split,
+the coordinator still weighs current locality, task startup, queues and fetching data.
+
 Spreading a query can save time on an idle cluster when several workers hold different parts of
 its input. On a busy cluster the extra wait can outweigh that saving. A query that runs whole goes
 to the worker where it is expected to finish first. A worker that holds its ranges is preferred
@@ -136,7 +164,11 @@ through its own cache, fetching it from object storage once if it does not hold 
 first answers whether it holds the bytes or must fetch them. The reader keeps a block only when it
 reads the same block from a peer a second time lately, so a range read once is cached once in the
 cluster, and one that a worker reads again is also cached where it is read. Both the reader and the
-owner are recorded as readers of the range. Footers and page indexes stay in each worker's cache.
+owner are recorded as readers of the range. The coordinator separately remembers which
+worker opened the file. When an owner first scans a file whose columns it served, it
+can ask that reader for cached slices such as the footer. The reader declines a miss
+immediately, so the owner can fetch it directly.
+
 An owner that would make a read wait, because it neither holds the bytes nor can start fetching
 them at once, or because it serves as many peers' reads as it may, declines it, and the worker
 fetches the bytes from object storage itself without waiting. Otherwise a read is due as soon as
@@ -148,6 +180,16 @@ of running small work on a worker that does not hold its ranges is that of readi
 owners, so a busy owner hands work to an idle worker more readily, and the owner pays for serving
 it as core time taken from its own tasks. Peer reads are costed only for files of S3 stores, when
 every worker keeps a disk cache.
+
+Workers report recent cache costs over ten seconds. Each rate needs at least eight
+observations. One in 64 immediate reads is sampled, including files served from the
+OS page cache. Blocking reads include the time waiting for a blocking thread. On
+Linux, the CPU estimate for serving a peer covers polling the cache read, excluding
+time asleep, work on other threads and network transport. The estimate includes at least
+the default serving cost of one core per 8 GB/s. A missing rate uses the prior for
+that path. A nondefault `dynamic_scans_prior_rate` takes precedence over local rates.
+A change to either `dynamic_scans_cold_us` or
+`dynamic_scans_cold_percent` keeps the configured prices.
 
 ## Common table expressions read more than once
 

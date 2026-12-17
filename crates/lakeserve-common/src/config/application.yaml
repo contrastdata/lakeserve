@@ -600,16 +600,24 @@
   type: boolean
   default: "true"
   description: |
-    (Reading) Whether scans through the block cache keep decompressed Parquet pages in memory,
-    so that a page read again is not decompressed again. A page is kept from its second recent
-    read. The cache sizes itself between 64 MiB and `size_limit`: to the size that saves most
-    of the decompression time recent reads would have saved, as measured on a sample of pages;
-    smaller while files the OS page cache dropped are read again; and it gives memory back to
-    queries that need it.
-    Pages are keyed by the location, size and entity tag of the file version the block cache
-    read, and their offset in it.
+    (Reading) Keep decompressed Parquet pages in memory. Scans through the block cache
+    admit pages on their second recent read. Local scans can keep pages earlier.
+    Entries are keyed by file identity, version and page offset. The cache starts at 64 MiB
+    or the configured limit if lower. It adapts to the decompression time saved, shrinks
+    when the OS has to reread files and gives memory back to queries.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: false
+
+- key: parquet.decompressed_pages.local
+  type: boolean
+  default: "true"
+  description: |
+    Allow a single-process server to share decompressed pages of immutable local Parquet
+    files with an entity tag. Requires parquet.decompressed_pages.enabled. Local scans can
+    retain a bounded amount of data on first read so the next scan can save decompression.
+    They share the remote page budget and work with the disk block cache disabled.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
 
 - key: parquet.decompressed_pages.size_limit
   type: number
@@ -825,8 +833,13 @@
     at least a million distinct values of a grouping column. On an idle local executor, a lone
     grouped count of other values also deduplicates (key, value) pairs when Iceberg statistics
     count fewer than a million distinct values of each grouping column: few or skewed groups would
-    otherwise leave most partitions idle. Other grouped counts and mixed aggregates keep their
-    accumulators.
+    otherwise leave most partitions idle.
+    On a large unfiltered local Parquet scan, automatic mode can also use the row count, column
+    bounds and encoded sizes from the file footers to deduplicate pairs of an integer grouping
+    key and a 32-bit or 64-bit integer value. It checks the execution memory budget. When
+    the grouping key appears concentrated, it can also handle nulls in the pair and include
+    counts and exact sums and averages of integers.
+    Other grouped counts and mixed aggregates keep their accumulators.
     In a worker cluster, automatic mode uses the two-stage rewrite for every eligible aggregate,
     so that all workers share the deduplication by value: with the accumulators, the values of
     a group meet in the one partition of the group, and a few groups leave most workers idle.
@@ -909,10 +922,10 @@
 
 - key: insert.adaptive
   type: boolean
-  default: "false"
+  default: "true"
   description: |
-    Adapt batching to each table's arrival rate and let two full writer jobs share
-    an Iceberg snapshot. By default one job writes and publishes each snapshot.
+    Group concurrent inserts using the table's write and publication costs.
+    Set to false for one job per snapshot without adaptive batching.
     Explicit table settings for batching and early writing take precedence.
   experimental: true
 
@@ -922,7 +935,7 @@
   description: |
     Milliseconds between a commit and the next group of small buffered inserts on one
     table. Also bounds the automatic window for combining full writer jobs in a snapshot.
-    The first group after idle commits at once.
+    A lone insert after idle commits at once.
   experimental: false
 
 - key: insert.commit_size
@@ -930,17 +943,18 @@
   default: "67108864"
   description: |
     The bytes of buffered rows at which a table starts writing without waiting for
-    `insert.interval_ms`. By default the same job publishes the snapshot.
+    `insert.interval_ms`. Automatic batching can combine concurrent inputs.
   experimental: false
 
 - key: insert.buffer_size
   type: number
   default: "268435456"
   description: |
-    The most bytes of buffered rows and prepared writer output across all tables,
-    reserved from query memory. A full buffer refuses inserts with a retry hint;
-    a single statement larger than the buffer commits on its own. A `POST /v1/ingest` body
-    over the limit, before or after gzip decompression, is refused with HTTP 413.
+    Maximum bytes for uploads, buffered rows and prepared writer output across tables.
+    A coordinator caps this at one quarter of execution memory to leave room for conversion
+    and writing. A full buffer refuses inserts with a retry hint. A single oversized SQL
+    statement commits directly. An HTTP upload that exceeds the limit on the wire, after
+    decompression, during Arrow decoding or after fitting receives HTTP 413.
   experimental: false
 
 - key: iceberg.manifest_prefetch

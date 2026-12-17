@@ -74,7 +74,7 @@ use self::rerun::{
     rerun_once, reset_for_rerun,
 };
 use crate::analyze::{placed_queries, placed_stages};
-use crate::cluster::Cluster;
+use crate::cluster::{Cluster, RunningQuery};
 use crate::gather::GatherExec;
 use crate::history::observed;
 use crate::options::reduce_before_shuffles;
@@ -270,12 +270,13 @@ impl DistributedJobRunner {
             .await;
         if priority == QueryPriority::Interactive {
             let grants = admitted.as_ref().map(Admitted::grants).unwrap_or_default();
+            let running = self.cluster.as_ref().map(Cluster::start_query);
             let (stream, kept) = with_grant(
                 grants,
                 self.execute_placed(ctx, plan, priority, progress.clone(), keeps),
             )
             .await?;
-            let stream = held_while(released_at_end(stream, admitted), exclusive);
+            let stream = held_while(released_at_end(stream, admitted, running), exclusive);
             return Ok((fail_when_stalled(stream, progress, stall_timeout), kept));
         }
         let hold = match exclusive {
@@ -296,13 +297,17 @@ impl DistributedJobRunner {
         let runtime = &self.background.runtime;
         let (stream, kept) = runtime
             .spawn(with_grant(grants, async move {
-                runner
+                // Cancelling the caller detaches this task. Keep the count with
+                // the work until placement fails or passes it to the stream.
+                let running = runner.cluster.as_ref().map(Cluster::start_query);
+                let (stream, kept) = runner
                     .execute_placed(&ctx, plan, priority, counted, keeps)
-                    .await
+                    .await?;
+                Ok::<_, DataFusionError>((released_at_end(stream, admitted, running), kept))
             }))
             .await
             .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
-        let stream = polled_on(runtime, released_at_end(stream, admitted), hold);
+        let stream = polled_on(runtime, stream, hold);
         Ok((fail_when_stalled(stream, progress, stall_timeout), kept))
     }
 
@@ -703,30 +708,32 @@ impl DistributedJobRunner {
     }
 }
 
-/// `stream`, holding the grants it was `admitted` with until it ends, fails or is dropped,
+/// `stream`, counted as running and holding its grants until it ends, fails or is dropped,
 /// whichever comes first: the plan it ran may be dropped long after, off the client's path. What
 /// the query held counts for its plan only if its output ended or it failed for want of memory:
 /// one dropped early, or that failed otherwise, held what it happened to.
 fn released_at_end(
     stream: SendableRecordBatchStream,
     admitted: Option<Admitted>,
+    running: Option<RunningQuery>,
 ) -> SendableRecordBatchStream {
     let schema = stream.schema();
     let stream = futures::stream::unfold(
-        (stream, admitted),
-        |(mut stream, mut admitted)| async move {
+        (stream, admitted, running),
+        |(mut stream, mut admitted, mut running)| async move {
             let batch = stream.next().await;
             let counts = match &batch {
                 Some(Ok(_)) => None,
                 Some(Err(error)) => Some(ran_out_of_memory(error)),
                 None => Some(true),
             };
-            if let Some(counts) = counts
-                && let Some(admitted) = admitted.take()
-            {
-                admitted.finished(counts);
+            if let Some(counts) = counts {
+                drop(running.take());
+                if let Some(admitted) = admitted.take() {
+                    admitted.finished(counts);
+                }
             }
-            Some((batch?, (stream, admitted)))
+            Some((batch?, (stream, admitted, running)))
         },
     );
     Box::pin(RecordBatchStreamAdapter::new(schema, stream))

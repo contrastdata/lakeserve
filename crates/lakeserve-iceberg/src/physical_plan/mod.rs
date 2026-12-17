@@ -51,7 +51,7 @@ pub use write_context::{
 #[cfg(test)]
 pub(crate) use write_plan_tests::ThreeWorkers;
 pub use writer_exec::IcebergWriterExec;
-pub use writer_options::{IcebergWriterExecOptions, WriteStatisticsOptions};
+pub use writer_options::{IcebergWriterExecOptions, SampledEncoding, WriteStatisticsOptions};
 
 pub use crate::datasource::scan::list_files::IcebergListFilesExec;
 pub use crate::datasource::scan::read_files::{IcebergReadFilesExec, ReadOverlap};

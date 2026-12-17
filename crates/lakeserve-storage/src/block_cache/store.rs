@@ -269,9 +269,27 @@ impl BlockCacheObjectStore {
         }
         let store = self.without_peers();
         let begun = std::time::Instant::now();
-        let read = store
-            .read_ranges(location, std::slice::from_ref(&range))
+        let read = store.read_ranges(location, std::slice::from_ref(&range));
+        // A future can resume on another thread. Measure each poll on its own
+        // thread, excluding time asleep waiting for a disk read or S3.
+        #[cfg(target_os = "linux")]
+        let read = {
+            use rustix::time::{ClockId, clock_gettime};
+            let mut read = std::pin::pin!(read);
+            let mut cpu = 0;
+            let result = std::future::poll_fn(|cx| {
+                let before = clock_gettime(ClockId::ThreadCPUTime);
+                let polled = read.as_mut().poll(cx);
+                let took = clock_gettime(ClockId::ThreadCPUTime) - before;
+                cpu += took.tv_sec as u64 * 1_000_000_000 + took.tv_nsec as u64;
+                polled
+            })
             .await?;
+            PeerCounters::add(&self.cache.peer.served_cpu_nanos, cpu);
+            result
+        };
+        #[cfg(not(target_os = "linux"))]
+        let read = read.await?;
         let took = begun.elapsed().as_micros() as u64;
         // The version the read found, which a read that learned the object learned.
         if !self

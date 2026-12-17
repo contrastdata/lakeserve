@@ -53,10 +53,10 @@ pub use metadata_reads::{MetadataReads, page_index_range};
 pub(crate) use metadata_reads::{footer_suffix, metadata_suffix};
 pub use planned_reads::PlannedReads;
 pub use reader::{
-    CachedBytes, CreateParquetReaderFactory, ParquetReaderFactoryProvider, ProbeCache,
-    ProbeCacheForStore, ScanBytes, file_metadata_cache_for, is_scoped_store_url,
-    large_scan_reader_factory, parquet_reader_factory, planning_files_ahead,
-    uncached_parquet_reader_factory,
+    CachedBytes, CreateParquetReaderFactory, LocalParquetReaderFactory,
+    ParquetReaderFactoryProvider, ProbeCache, ProbeCacheForStore, ScanBytes,
+    file_metadata_cache_for, is_scoped_store_url, large_scan_reader_factory,
+    parquet_reader_factory, planning_files_ahead, uncached_parquet_reader_factory,
 };
 pub use samples::{ColumnSamples, Sampling, sampled_column, sampled_columns};
 pub use table::{ScanTable, scan_table};
@@ -450,6 +450,15 @@ pub async fn plan_parquet_files(
     let files = Arc::new(files.into_iter().flatten().collect::<Vec<_>>());
     let concurrency = concurrency.get().min(files.len()).max(1);
 
+    // Bound speculative index decoding to a lookup whose survivors can
+    // all use planned reads, even if no file is eliminated.
+    let keep_indexes = files.len() <= MAX_PLANNED_FILES
+        && probe_cache.is_some()
+        && metadata_cache.cache_limit() > 0;
+    let mut probing = Probing::new(local_files, concurrency, probe_cache);
+    if keep_indexes {
+        probing.index_cache = Some(Arc::clone(metadata_cache));
+    }
     let planner = Arc::new(FilePlanner {
         store: Arc::clone(store),
         metadata_store: Arc::new(MetadataReads::new(Arc::clone(store))),
@@ -457,7 +466,7 @@ pub async fn plan_parquet_files(
         metadata_size_hint,
         footer_hint: FooterHint::new(metadata_size_hint),
         bloom_pruning: bloom_pruning.cloned(),
-        probing: Probing::new(local_files, concurrency, probe_cache),
+        probing,
         sampling,
         schema_columns: field_id_schema.as_ref().map_or_else(
             || Arc::from(Vec::new()),
