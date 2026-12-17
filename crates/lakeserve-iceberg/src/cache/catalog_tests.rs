@@ -52,7 +52,8 @@ pub async fn check_refresh(
             "sort-orders": [{"order-id": 0, "fields": []}], "default-sort-order-id": 0,
             "last-sequence-number": 1, "last-updated-ms": 1,
             "next-row-id": 0, "current-snapshot-id": 1,
-            "snapshots": [{"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 1, "schema-id": 0,
+            "snapshots": [{"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 1,
+                "schema-id": 0,
                 "manifest-list": "memory:///table/list.avro", "summary": {"operation": "append"},
                 "first-row-id": 0, "added-rows": 0}]
         });
