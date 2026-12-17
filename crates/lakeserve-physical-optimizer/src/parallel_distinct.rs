@@ -241,15 +241,18 @@ fn rewrite(
     // than it takes to name a partition. Compression cannot store the keys
     // in fewer bits than their entropy, so such keys leave most partitions
     // of an exchange on them without values to merge.
-    let concentrated = keys
+    let key_bytes = keys
         .iter()
-        .try_fold(0u128, |sum, key| Some(sum + u128::from(bytes(key)?)))
-        .is_some_and(|size| {
-            size * 8 < rows as u128 * u128::from(config.execution.target_partitions.ilog2())
-        });
+        .try_fold(0u128, |sum, key| Some(sum + u128::from(bytes(key)?)));
+    let concentrated = key_bytes.is_some_and(|size| {
+        size * 8 < rows as u128 * u128::from(config.execution.target_partitions.ilog2())
+    });
+    // Keys that encode in at most a word a row, as the value does. A long
+    // string key with many values made pairs that lost time; keys of a few
+    // dozen bytes, such as search phrases, still gained.
+    let narrow = key_bytes.is_some_and(|size| size <= rows as u128 * WORD_BYTES);
     // The fused path packs one fixed-width key and the value into two words.
-    // Other keys make wider pairs, which cost more to group. A long string key
-    // with many values lost time, so they need a concentrated key.
+    // Other keys make wider pairs, which cost more to group.
     let small_integer_key = match keys.as_slice() {
         [group] => {
             schema.field(group.index()).data_type().is_integer()
@@ -264,7 +267,7 @@ fn rewrite(
         .iter()
         .chain([&col])
         .all(|key| stats.column_statistics[key.index()].null_count == Precision::Exact(0));
-    if !concentrated && (!small_integer_key || mixed || !null_free) {
+    if !concentrated && (!(small_integer_key || narrow) || mixed || !null_free) {
         return Ok(None);
     }
     combine(last, partial, Arc::clone(value), rows, query_memory)
@@ -276,6 +279,8 @@ const MIN_ROWS: usize = 1 << 23;
 const MIN_MIXED_ROWS: usize = 2 * MIN_ROWS;
 const MIN_ROWS_PER_GROUP: usize = 64;
 const MIN_DOMAIN: usize = 1 << 20;
+/// The encoded bytes a row of narrow grouping keys takes at most: a word.
+const WORD_BYTES: u128 = 8;
 
 /// The rows the scan's footers count, before any filter.
 fn footer_rows(files: &FileScanConfig) -> Option<usize> {
@@ -796,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn filtered_scans_and_other_keys_need_their_footers_and_a_concentrated_key() -> Result<()> {
+    fn filtered_scans_and_other_keys_need_their_footers_and_narrow_keys() -> Result<()> {
         let rule = ParallelDistinct {
             scope: Arc::new(AutoDistinctRewrite::new(Deployment::SingleProcess)),
             query_memory: None,
@@ -808,25 +813,21 @@ mod tests {
         };
         // Four partitions take two bits to name: 32 Mi rows below 8 MiB of keys.
         let concentrated = 1 << 20;
-        let spread = 16 << 20;
+        // A word a row is 256 MiB.
+        let narrow = 16 << 20;
+        let wide = 512 << 20;
         let string = DataType::Utf8View;
         for filtered in [false, true] {
-            assert!(changed(keyed(
-                &[(string.clone(), concentrated)],
-                filtered
-            )?)?);
-            assert!(!changed(keyed(&[(string.clone(), spread)], filtered)?)?);
-            let pair = [
-                (DataType::Int16, concentrated),
-                (string.clone(), concentrated),
-            ];
-            assert!(changed(keyed(&pair, filtered)?)?);
-            let pair = [(DataType::Int16, concentrated), (string.clone(), spread)];
-            assert!(!changed(keyed(&pair, filtered)?)?);
+            for (bytes, rewrites) in [(concentrated, true), (narrow, true), (wide, false)] {
+                let single = keyed(&[(string.clone(), bytes)], filtered)?;
+                assert_eq!(changed(single)?, rewrites);
+                let pair = [(DataType::Int16, concentrated), (string.clone(), bytes)];
+                assert_eq!(changed(keyed(&pair, filtered)?)?, rewrites);
+            }
         }
-        // An integer key without a known domain also needs the evidence.
-        assert!(changed(keyed(&[(DataType::Int32, concentrated)], true)?)?);
-        assert!(!changed(keyed(&[(DataType::Int32, spread)], true)?)?);
+        // An integer key without a known domain also needs narrow keys.
+        assert!(changed(keyed(&[(DataType::Int32, narrow)], true)?)?);
+        assert!(!changed(keyed(&[(DataType::Int32, wide)], true)?)?);
         Ok(())
     }
 
