@@ -38,7 +38,7 @@ use datafusion::physical_expr::utils::{collect_columns, conjunction, split_conju
 use datafusion::physical_expr_adapter::{
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory,
 };
-use datafusion::physical_optimizer::pruning::PruningPredicate;
+use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -986,7 +986,10 @@ impl FilePages {
     /// prunes nothing by statistics.
     fn row_groups_kept(&self, footer: &ParquetMetaData) -> Option<Vec<bool>> {
         let (predicate, file) = self.adapted(footer)?;
-        let pruning = PruningPredicate::try_new(predicate, Arc::clone(&file)).ok()?;
+        let pruning = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&file))
+            .try_build(predicate)
+            .ok()?;
         if pruning.always_true() {
             return None;
         }
