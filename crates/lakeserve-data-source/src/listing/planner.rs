@@ -39,6 +39,7 @@ use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::table::ListingTableSource;
 use crate::listing::utils::{
     can_be_evaluated_for_partition_pruning, has_hidden_path_component, matches_path_glob_filter,
+    partition_filters,
 };
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 
@@ -368,6 +369,8 @@ async fn list_files_for_scan<'a>(
 
     let store_ref = store.as_ref();
     let partition_cols_ref = partition_cols.as_slice();
+    let filters = partition_filters(partition_cols_ref, filters);
+    let filters = filters.as_slice();
     let path_glob_filter = source.config().path_glob_filter.as_ref();
     let file_sample = source.file_sample();
     let file_list = future::try_join_all(source.config().table_paths.iter().map(

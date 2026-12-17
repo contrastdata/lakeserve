@@ -45,6 +45,7 @@ mod tests {
     mod functions;
     mod insert;
     mod insert_partition;
+    mod listing_reads;
     mod local_drop;
     mod merge_on_read;
     mod metadata_cleanup;

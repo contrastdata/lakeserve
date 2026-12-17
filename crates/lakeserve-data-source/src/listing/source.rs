@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -26,7 +26,8 @@ use url::Url;
 
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig};
 use crate::listing::utils::{
-    infer_partitions, rewrite_unsupported_fields, sample_listing_files, validate_partitions,
+    infer_partitions, inferred_partition_fields, remove_partition_collisions,
+    rewrite_unsupported_fields, sample_listing_files, validate_partitions,
 };
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 use crate::resolve_listing_urls;
@@ -257,12 +258,22 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
                     partition_by
                 };
 
+                // A column stored in the files and named by a directory is exposed once, with
+                // the directory value, as Spark does. Otherwise the table has a duplicate field.
+                let width = schema.fields().len();
+                let schema =
+                    remove_partition_collisions(schema, &partition_by, read_case_sensitive);
+                // A positional decoder would silently shift every later column.
+                if schema.fields().len() != width && !matches!(T::name(), "parquet" | "json") {
+                    return plan_err!(
+                        "{} cannot read a physical column that is also a directory partition",
+                        T::name()
+                    );
+                }
+
                 // TODO: infer concrete partition types from observed values to match
                 //   the `spark.sql.sources.partitionColumnTypeInference.enabled` option.
-                let partition_fields = partition_by
-                    .into_iter()
-                    .map(|col| Arc::new(Field::new(col, DataType::Utf8, false)))
-                    .collect();
+                let partition_fields = inferred_partition_fields(partition_by);
                 (schema, partition_fields)
             }
         };
