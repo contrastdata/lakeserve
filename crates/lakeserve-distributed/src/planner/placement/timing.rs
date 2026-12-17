@@ -28,15 +28,18 @@ struct Queue {
 impl Queue {
     fn cost(&self, bytes: u64, columns: &[u64], peer: u64) -> f64 {
         let speed = self.priors.speed(self.priors.rate);
-        let miss = if peer == 0 {
-            self.priors.store_costs
-        } else {
-            self.fetching
-        };
         let cost = columns
             .iter()
             .map(|&holders| {
                 let access = Access::for_reader(holders, self.worker, || holders & peer != 0);
+                // Only a previous read gives evidence that the owner
+                // could already be fetching the column. A first read
+                // waits for the store even if it goes through a peer.
+                let miss = if peer != 0 && holders != 0 {
+                    self.fetching
+                } else {
+                    self.priors.store_costs
+                };
                 speed.for_access(access, miss).cold_us(bytes)
             })
             .sum::<f64>();
@@ -234,6 +237,7 @@ impl<'a> Schedule<'a> {
             let mut best_gain = 0.0;
             let mut best_cost = cost;
             let mut best_service = 0.0;
+            let mut best_end = f64::INFINITY;
             let home = &self.queues[source];
             for (index, queue) in self.queues.iter().enumerate() {
                 if queue.end >= self.queues[source].end {
@@ -262,7 +266,12 @@ impl<'a> Schedule<'a> {
                     away - cost * home.streams / queue.streams,
                     queue.busy,
                 );
-                if gain > best_gain {
+                // When the source still finishes last, several destinations
+                // save the same time. Leave more room for the next range by
+                // choosing the one that will finish this range first.
+                let end = queue.end + away;
+                if gain > best_gain || (gain > 0.0 && gain == best_gain && end < best_end) {
+                    best_end = end;
                     destination = index;
                     best_gain = gain;
                     best_cost = away;
@@ -438,6 +447,17 @@ mod tests {
     }
 
     #[test]
+    fn routing_an_unread_column_through_a_peer_cannot_avoid_a_store_read() {
+        let mut queue = idle_queue("a");
+        queue.fetching = (4_000.0, 1.5);
+        let peer = worker_bit("b");
+        let cold = queue.cost(RANGE_BYTES, &[0], 0);
+        assert_eq!(queue.cost(RANGE_BYTES, &[0], peer), cold);
+        let fetching = queue.cost(RANGE_BYTES, &[worker_bit("c")], peer);
+        assert!(queue.cost(RANGE_BYTES, &[peer], peer) < fetching && fetching < cold);
+    }
+
+    #[test]
     fn scan_streams_share_the_measured_cpu_cost_unless_the_rate_is_explicit() {
         let mut options = DistributedOptions::default();
         let sample = Some((256 << 20, 2.0));
@@ -488,6 +508,36 @@ mod tests {
             }));
         });
         assert_eq!(slow, [5, 3]);
+    }
+
+    #[test]
+    fn equal_savings_favor_the_earliest_free_reader() {
+        let workers = [worker("a", 1), worker("b", 1), worker("c", 1)];
+        let locality = ReadLocality::default();
+        let mut queues = vec![idle_queue("a"), idle_queue("b"), idle_queue("c")];
+        let units = ranges(1, RANGE_BYTES);
+        let split = &units[0].splits[0].1;
+        let owner = ranked_workers(
+            &workers,
+            split.file.object_meta.location.as_ref(),
+            split.range,
+        )[0];
+        for worker in &workers {
+            locality.record(&worker.id, &[range_read(split)]);
+        }
+        // Only one range remains assignable. Either move will leave
+        // its owner finishing last with a full second already queued.
+        queues[owner].end = 1_000_000.0;
+        let first = usize::from(owner == 0);
+        let last = 3 - owner - first;
+        queues[first].end = 100_000.0;
+        let schedule = Schedule {
+            locality: &locality,
+            queues,
+            uniform: false,
+        };
+        let (assignments, _) = schedule.assign(&workers, units);
+        assert_eq!(assignments[0].worker, last);
     }
 
     #[test]

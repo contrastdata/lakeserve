@@ -41,7 +41,10 @@ and clear the same margin as a move during execution.
 Each worker's estimate includes its queued ranges, available streams and the cost of
 reading the requested columns. Columns are weighted equally within a range. The
 coordinator uses recent rates for local cache reads, transfers from a peer and reads
-through an owner fetching from S3. It charges the peer for CPU spent serving bytes.
+through an owner fetching from S3. For a column with no recorded reader, even a
+read through an owner pays the full store cost. The coordinator charges the peer
+for CPU spent serving bytes. When moves save the same time, it prefers the worker
+that finishes the range first.
 Under sustained load it also includes recent queue delays. A burst of queries can
 clear before the scan begins, so transient delays alone do not move its ranges.
 Steering can still move work during execution.
