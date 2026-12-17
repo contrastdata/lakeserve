@@ -11,6 +11,7 @@ use datafusion::arrow::array::{
     Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
 };
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReclaimer, MemoryReservation,
 };
@@ -205,16 +206,41 @@ impl Collected {
                 || self.input_bytes() + next.input_bytes() > self.run_bytes())
     }
 
-    fn add(&mut self, batch: &RecordBatch) -> Option<()> {
+    fn add(&mut self, batch: &RecordBatch, defaults: &[(i32, ScalarValue)]) -> Option<()> {
         if batch.num_rows() > MAX_ROWS - self.rows {
             return None;
         }
         let schema = batch.schema();
         for (field, entries) in &mut self.columns {
-            let index = schema
+            let Some(index) = schema
                 .fields()
                 .iter()
-                .position(|f| iceberg_field_id(f).ok().flatten() == Some(*field))?;
+                .position(|f| iceberg_field_id(f).ok().flatten() == Some(*field))
+            else {
+                // Only a backfill can supply a value for a missing physical ID.
+                // Append directly to the reserved buffer. Expanding a long
+                // default to a batch-sized Arrow array could exceed the budget.
+                let (_, value) = defaults.iter().find(|(id, _)| id == field)?;
+                let n = batch.num_rows();
+                if let Values::Numbers(values) = entries {
+                    let value = match value {
+                        ScalarValue::Int64(v) => *v,
+                        ScalarValue::Int32(v) => v.map(i64::from),
+                        _ => return None,
+                    };
+                    reserve(values, n, &self.memory, self.limit)?;
+                    values.extend(std::iter::repeat_n(value, n));
+                } else {
+                    let value = match value {
+                        ScalarValue::Utf8(v)
+                        | ScalarValue::LargeUtf8(v)
+                        | ScalarValue::Utf8View(v) => v.as_deref(),
+                        _ => return None,
+                    };
+                    entries.strings(std::iter::repeat_n(value, n), &self.memory, self.limit)?;
+                }
+                continue;
+            };
             let array = batch.column(index).as_any();
             if let Values::Numbers(values) = entries {
                 reserve(values, batch.num_rows(), &self.memory, self.limit)?;
@@ -306,15 +332,21 @@ impl GroupBuilder {
     /// A very wide input can fill an index run before its Parquet row group
     /// fills. Finish the group at this batch boundary to release its values.
     pub(crate) fn push(&mut self, batch: &RecordBatch) -> bool {
+        self.push_with_defaults(batch, &[]).unwrap_or(false)
+    }
+
+    fn push_with_defaults(
+        &mut self,
+        batch: &RecordBatch,
+        defaults: &[(i32, ScalarValue)],
+    ) -> Option<bool> {
         let mut buffer = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(runs) = &mut *buffer
-            && runs.add(batch).is_none()
-        {
+        let runs = buffer.as_mut()?;
+        if runs.add(batch, defaults).is_none() {
             *buffer = None;
+            return None;
         }
-        buffer
-            .as_ref()
-            .is_some_and(|r| r.rows >= RUN_ROWS || r.input_bytes() >= r.run_bytes())
+        Some(runs.rows >= RUN_ROWS || runs.input_bytes() >= runs.run_bytes())
     }
 }
 
@@ -480,15 +512,28 @@ impl IndexWriter {
         self: &Arc<Self>,
         store: &crate::io::StoreContext,
         file: &DataFile,
-    ) -> datafusion_common::Result<(Vec<u8>, MemoryReservation)> {
-        use datafusion_common::{exec_datafusion_err, exec_err};
+        schema: &crate::spec::Schema,
+        specs: &[crate::spec::PartitionSpec],
+    ) -> datafusion_common::Result<Option<(Vec<u8>, MemoryReservation)>> {
+        use std::collections::HashMap;
+
+        use datafusion_common::exec_datafusion_err;
         use futures::TryStreamExt;
+        use lakeserve_common_datafusion::schema_evolution::field_default;
         use parquet::arrow::ProjectionMask;
         use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 
+        use crate::datasource::partition_defaults::IdentityPartitionDefaults;
+        use crate::datasource::type_converter::iceberg_field_to_arrow;
         use crate::io::parquet_reader::ObjectStoreParquetReader;
 
         let path = store.resolve_to_absolute_path(file.file_path())?;
+        let skip = |reason: &str| {
+            log::warn!("MATERIALIZE INDEX skipped {path}: {reason}");
+            Ok(None)
+        };
+        let limited =
+            || skip("cannot build a complete index within the token, size and memory limits");
         let marker = match self.config.fields.as_slice() {
             [field] => field.field_id,
             _ => 0,
@@ -505,50 +550,79 @@ impl IndexWriter {
         .await?;
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
         if builder.metadata().file_metadata().num_rows() != file.record_count as i64 {
-            return exec_err!("Parquet row count differs from the Iceberg manifest for {path}");
+            return skip("Parquet row count differs from the Iceberg manifest");
         }
         layout.note_page_index(
             file,
             lakeserve_common_datafusion::scan::page_index_range(builder.metadata()),
         );
-        // Do not guess by name. A dropped column's name can be reused by another field.
-        let mut roots = vec![];
-        for field in &self.config.fields {
-            let ids = builder
-                .schema()
-                .fields()
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| iceberg_field_id(f).ok().flatten() == Some(field.field_id))
-                .map(|(i, _)| i)
-                .collect::<Vec<_>>();
-            let [root] = ids.as_slice() else {
-                return exec_err!(
-                    "Cannot materialize field ID {} in {path}. Rewrite the file to give it the current Iceberg fields",
-                    field.field_id
-                );
+        // A missing ID means a missing field only if all physical columns
+        // have unambiguous IDs. A reader might otherwise use a name mapping.
+        let mut physical = HashMap::new();
+        for (i, column) in builder.schema().fields().iter().enumerate() {
+            let Ok(Some(id)) = iceberg_field_id(column) else {
+                return skip("Parquet columns lack Iceberg field IDs");
             };
-            roots.push(*root);
+            if id <= 0 || physical.insert(id, i).is_some() {
+                return skip("invalid or repeated Iceberg field ID in Parquet");
+            }
+        }
+        if physical.is_empty() {
+            return skip("no physical columns in Parquet");
+        }
+        let mut roots = vec![];
+        let mut defaults = vec![];
+        let mut partition = None;
+        for field in &self.config.fields {
+            if let Some(&root) = physical.get(&field.field_id) {
+                roots.push(root);
+                continue;
+            }
+            // Follow the scan's precedence for omitted columns: identity
+            // partition value, initial default, then null. Never match by
+            // name or substitute the current write default.
+            let partition = match &partition {
+                Some(known) => known,
+                None => {
+                    partition.insert(IdentityPartitionDefaults::from_file(file, specs, schema)?)
+                }
+            };
+            let source = schema
+                .field_by_id(field.field_id)
+                .ok_or_else(|| exec_datafusion_err!("Missing indexed field {}", field.field_id))?;
+            let arrow = partition.field(&iceberg_field_to_arrow(source)?)?;
+            let value = match field_default(&arrow)? {
+                Some(value) => value,
+                None if !source.required => ScalarValue::try_new_null(arrow.data_type())?,
+                None => return skip("required field has no value or initial default"),
+            };
+            defaults.push((field.field_id, value));
         }
         let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
         let mut batches = builder
             .with_projection(mask)
             .with_batch_size(8192)
             .build()?;
-        let failed = || {
-            exec_datafusion_err!(
-                "Cannot build a complete text index for {path}. Check index size, token and memory limits"
-            )
-        };
         let builder = self.file();
-        let mut group = builder.group().ok_or_else(failed)?;
+        let Some(mut group) = builder.group() else {
+            return limited();
+        };
         while let Some(batch) = batches.try_next().await? {
-            if group.push(&batch) {
+            let Some(full) = group.push_with_defaults(&batch, &defaults) else {
+                return limited();
+            };
+            if full {
                 builder.append(group).await;
-                group = builder.group().ok_or_else(failed)?;
+                let Some(next) = builder.group() else {
+                    return limited();
+                };
+                group = next;
             }
         }
         builder.append(group).await;
-        builder.finish(layout).await.ok_or_else(failed)
+        match builder.finish(layout).await {
+            Some(index) => Ok(Some(index)),
+            None => limited(),
+        }
     }
 }

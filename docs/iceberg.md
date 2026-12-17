@@ -403,7 +403,11 @@ SHOW INDEXES EXTENDED FROM tickets;
 The `WHERE` clause and `LIMIT` are optional. The filter selects whole
 files using partitions and bounds. A file can qualify when it has no
 matching rows. Each selected file is indexed in full, in physical order,
-for the declared columns together. Older valid companions can be reused
+for the declared columns together. The procedure matches columns by
+Iceberg field ID. For a field missing from an older file, it uses the
+identity partition value, then the field's initial default, then null
+for an optional field. Reusing a dropped column's name never reuses its
+old values. Older valid companions can be reused
 after a directory read. A file with recorded coverage is skipped by
 default, even if its companion has since disappeared.
 
@@ -427,19 +431,30 @@ CALL system.materialize_index(
   without building or committing. With `verify`, the procedure rechecks
   recorded coverage and selects files with unreadable companions for
   repair. Check transient storage errors before repairing many files.
-- The result reports `selected_files`, `selected_bytes`, `built_files`,
-  `reused_files`, `written_index_bytes`, `deferred_files`, `skipped_files`
-  and the new `snapshot_id` (null for a preview or no work). Repeat while
-  files are deferred. Skipped files exceed the individual budget or
-  cannot be indexed, for example because of file format, encryption,
-  location or row count.
-- The coordinator publishes one Iceberg v2 or v3 `replace` snapshot.
+- `selected_files` and `selected_bytes` count the files chosen for this
+  batch, including any later skipped. `built_files`, `reused_files` and
+  `written_index_bytes` count only published work. `snapshot_id` is null
+  for a preview or when nothing was published.
+- `skipped_files` includes files outside the individual limits, unsupported
+  formats, encrypted files and unsupported locations. A row count mismatch,
+  ambiguous or absent Parquet field IDs, or an index that exceeds token,
+  size or memory limits skips that file and logs the reason. Other files
+  can still be indexed. A storage read or upload failure aborts the batch.
+- `deferred_files` counts eligible files that did not fit this batch.
+  Repeat while making progress. If the same skipped files use the budget
+  each time, narrow `WHERE` to other files, adjust the budget or use
+  [a rewrite](#rewrite_data_files) to update the file layout.
+- Selection uses the snapshot current when execution starts. The
+  coordinator publishes up to one Iceberg v2 or v3 `replace` snapshot.
   It changes only affected data manifests, preserving data files, row
   IDs, sequence numbers and deletes. A new companion has a unique name
   under `metadata/`. Readers of older snapshots keep their old references.
-  If a build fails, for example on missing field IDs or a memory limit,
-  the batch fails without publishing partial coverage. Retry a smaller
-  batch, or use [a rewrite](#rewrite_data_files) to update the file layout.
+- Appends can continue during a build. If manifests merge, the coordinator
+  locates the same files in the new manifests without rereading Parquet.
+  The snapshot summary records the number of such manifests rewritten in
+  `lakeserve.materialized-index-rebased-manifests`. Files removed, replaced
+  or already covered by another build count as skipped. Changes to the
+  schema or index declarations require retrying the operation.
 - Successful uploads are recorded in an optional, versioned Avro
   manifest header, `lakeserve.text-index.v1`. Other Iceberg readers can
   ignore it. If another writer replaces a manifest without preserving

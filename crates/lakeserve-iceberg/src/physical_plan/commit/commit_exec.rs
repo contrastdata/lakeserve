@@ -48,7 +48,7 @@ use url::Url;
 use crate::cache::IcebergMetadataCache;
 use crate::catalog_support::commit::{
     CatalogCommitOutcome, CatalogTableInfo, IcebergCatalogCommitCoordinator,
-    IcebergCatalogCommitMode, catalog_requirements,
+    IcebergCatalogCommitMode, catalog_requirements, is_catalog_conflict,
 };
 use crate::io::StoreContext;
 use crate::lake_source::{
@@ -2390,15 +2390,6 @@ fn classify_submission<T>(result: Result<T>, statement: &mut CommitStatement) ->
         }
         error
     })
-}
-
-/// Whether a catalog rejected a metadata location update because the location moved.
-fn is_catalog_conflict(error: &DataFusionError) -> bool {
-    matches!(
-        error,
-        DataFusionError::External(error)
-            if matches!(error.downcast_ref::<CatalogError>(), Some(CatalogError::Conflict(_)))
-    )
 }
 
 /// The error of a commit whose request failed with `failure` and whose table cannot be read to

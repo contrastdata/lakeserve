@@ -52,7 +52,6 @@ pub(crate) struct MaterializePlan {
     schema_id: i32,
     format: u8,
     definitions: BTreeMap<String, String>,
-    snapshot_id: Option<i64>,
     field_id: i32,
     max_files: i64,
     max_bytes: i64,
@@ -75,6 +74,9 @@ impl MaterializePlan {
             || metadata.format_version as u8 != self.format
             || declarations(metadata) != self.definitions
             || !metadata.encryption_keys.is_empty()
+            || metadata
+                .current_snapshot()
+                .is_some_and(|s| s.key_id.is_some())
         {
             return exec_err!(
                 "Iceberg table, schema or indexes changed during MATERIALIZE INDEX. Retry against the current table"
@@ -84,7 +86,7 @@ impl MaterializePlan {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Results {
     selected_files: i64,
     selected_bytes: i64,
@@ -179,7 +181,6 @@ pub(super) async fn plan(
         format: metadata.format_version as u8,
         definitions: declarations(metadata),
         field_id: index.field.field_id,
-        snapshot_id: metadata.current_snapshot().map(|s| s.snapshot_id()),
         max_files,
         max_bytes,
         predicate,
@@ -283,10 +284,13 @@ struct Selected<'a> {
     parent: &'a ManifestFile,
     manifest: Manifest,
     files: Vec<usize>,
+    updates: Vec<commit::Update>,
 }
 
 struct Batch<'a> {
     store: &'a StoreContext,
+    schema: &'a crate::spec::Schema,
+    specs: &'a [PartitionSpec],
     field: IndexedField,
     writer: Arc<IndexWriter>,
     verifier: Verifier,
@@ -377,18 +381,29 @@ impl Batch<'_> {
                         && let Some(index) = verifier.check(store, file).await
                         && index.covers(field)
                     {
-                        return Ok((key, Build::Reuse(index)));
+                        return Ok((key, Some(Build::Reuse(index))));
                     }
-                    let (bytes, memory) = writer.materialize(store, file).await?;
-                    Ok::<_, DataFusionError>((key, Build::New(bytes, memory)))
+                    let build = writer
+                        .materialize(store, file, self.schema, self.specs)
+                        .await?;
+                    Ok::<_, DataFusionError>((
+                        key,
+                        build.map(|(data, memory)| Build::New(data, memory)),
+                    ))
                 })
                 .buffer_unordered(2);
             let mut builds = std::pin::pin!(builds);
             while let Some((key, build)) = builds.try_next().await? {
-                let index = match build {
+                let Some(build) = build else {
+                    // Discovery may have read the entire projection. Keep the
+                    // file and bytes charged to this invocation's limits.
+                    results.skipped_files += 1;
+                    continue;
+                };
+                let (index, upload) = match build {
                     Build::Reuse(index) => {
                         results.reused += 1;
-                        index
+                        (index, None)
                     }
                     Build::New(bytes, reservation) => {
                         let id = Uuid::new_v4();
@@ -401,18 +416,21 @@ impl Batch<'_> {
                                 })?;
                         let path = store.resolve_to_absolute_path(&TextIndex::location(id))?;
                         IndexWriter::upload(&store.base, &path, bytes, reservation, false).await?;
-                        uploads.push(&store.base, path);
+                        uploads.push(&store.base, path.clone());
                         results.bytes += i64::from(index.bytes);
                         results.built += 1;
-                        index
+                        (index, Some(path))
                     }
                 };
-                receipts.push((key, index));
+                receipts.push((key, index, upload));
             }
         }
-        for ((m, i), index) in receipts {
-            let entry = &mut selected[m].manifest.entries[i];
-            Arc::make_mut(entry).data_file.text_index = Some(Box::new(index));
+        for ((m, i), index, upload) in receipts {
+            let group = &mut selected[m];
+            let entry = Arc::make_mut(&mut group.manifest.entries[i]);
+            group
+                .updates
+                .push(commit::Update::install(entry, index, upload));
         }
 
         Ok(())
@@ -454,12 +472,9 @@ pub(crate) async fn execute(
     )
     .await?;
     let base = current.metadata();
+    // Bind the meaning of the operation at planning, and the physical
+    // files and their budgets at execution. Appends can land in between.
     plan.validate(base)?;
-    if base.current_snapshot().map(|s| s.snapshot_id()) != plan.snapshot_id {
-        return exec_err!(
-            "Snapshot changed before MATERIALIZE INDEX. Retry against the current table"
-        );
-    }
     let Some(snapshot) = base.current_snapshot() else {
         return results.output(invocation);
     };
@@ -488,12 +503,16 @@ pub(crate) async fn execute(
     let batch = Batch {
         field,
         store: &store,
+        schema: base
+            .current_schema()
+            .ok_or_else(|| DataFusionError::Execution("Missing Iceberg schema".into()))?,
+        specs: &base.partition_specs,
         writer: Arc::new(IndexWriter::new(config, ctx.memory_pool())),
         verifier: Verifier::new(&url)?,
     };
     let mut uploads = UncommittedFiles::default();
     let deadline = PublishDeadline::start();
-    let mut changes = commit::Changes::new(ctx);
+    let mut changes = commit::Changes::new(ctx, &files, &store, &url);
     let manifests = files.data_manifests();
     let reads = manifest_reads(
         (0..manifests.len()).map(|i| plan.read(&store, &cache, base, &manifests[i])),
@@ -517,23 +536,19 @@ pub(crate) async fn execute(
                 parent,
                 manifest,
                 files,
+                updates: vec![],
             });
         }
         batch
             .build_files(&mut selected, &mut uploads, &mut results)
             .await?;
-        for Selected {
-            parent,
-            manifest,
-            files,
-        } in selected
-        {
-            changes
-                .replace(&store, &url, &mut uploads, parent, manifest, files.len())
-                .await?;
+        for group in selected {
+            if !group.updates.is_empty() {
+                changes.replace(&mut uploads, group).await?;
+            }
         }
     }
-    if plan.dry_run || results.selected_files == 0 {
+    if plan.dry_run || results.built + results.reused == 0 {
         return results.output(invocation);
     }
     let committed = commit_prepared_operation(
@@ -544,10 +559,20 @@ pub(crate) async fn execute(
         false,
         Some(plan.table_uuid),
         (deadline, uploads),
-        |metadata| changes.prepare(&store, &cache, &url, plan, metadata),
+        |metadata| changes.prepare(&cache, plan, metadata, results),
     )
     .await?;
-    results.snapshot_id = Some(committed.output);
+    let (results, obsolete) = committed.output;
+    // Only a confirmed commit can make a staged replacement or companion
+    // obsolete. On retries it may still be needed, and on a no-op the
+    // unsubmitted upload guard cleans up the whole batch.
+    if results.snapshot_id.is_some() && !obsolete.is_empty() {
+        let mut cleanup = UncommittedFiles::default();
+        for path in obsolete {
+            cleanup.push(&store.base, path);
+        }
+        cleanup.delete().await;
+    }
     results.output(invocation)
 }
 

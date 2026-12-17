@@ -12,7 +12,7 @@ use lakeserve_common_datafusion::catalog::{
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_source::lakesource::LakeSourceAlterTableOperation;
 
-use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
+use crate::catalog_support::commit::{IcebergCatalogCommitCoordinator, is_catalog_conflict};
 use crate::datasource::type_converter::arrow_type_to_iceberg;
 use crate::lake_source::{IcebergLakeSource, metadata_location_from_properties};
 use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy};
@@ -102,7 +102,7 @@ pub(crate) async fn alter_catalog_table(
                     .await;
                 return Ok(());
             }
-            Err(error) if is_conflict(&error) => {
+            Err(error) if is_catalog_conflict(&error) => {
                 uploads.delete().await;
                 if !attempts.retry().await {
                     return Err(error);
@@ -211,16 +211,6 @@ async fn write_altered_metadata(
 struct WrittenMetadata {
     metadata: TableMetadata,
     json: Vec<u8>,
-}
-
-/// Whether the catalog refused a pointer swap because the pointer moved.
-fn is_conflict(error: &DataFusionError) -> bool {
-    matches!(
-        error,
-        DataFusionError::External(error)
-            if matches!(error.downcast_ref::<lakeserve_catalog::error::CatalogError>(),
-                Some(lakeserve_catalog::error::CatalogError::Conflict(_)))
-    )
 }
 
 fn catalog_alter_options(

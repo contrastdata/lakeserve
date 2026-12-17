@@ -37,8 +37,12 @@ async fn check_procedure_upload(deadline: PublishDeadline, expired: bool) -> Res
         false,
         base.table_uuid,
         (deadline, uploads),
-        |_| {
-            std::future::ready(Ok(PreparedSnapshotOperation {
+        |_| async {
+            let mut attempt = UncommittedFiles::default();
+            attempt
+                .create(&store, Path::from("t/metadata/staged.avro"), vec![3].into())
+                .await?;
+            Ok(PreparedSnapshotOperation {
                 changed: true,
                 requirements: vec![],
                 updates: vec![TableUpdate::SetStatistics {
@@ -51,9 +55,10 @@ async fn check_procedure_upload(deadline: PublishDeadline, expired: bool) -> Res
                         blob_metadata: vec![],
                     },
                 }],
+                staged: attempt,
                 manifests: vec![("metadata/attempt.avro".into(), vec![2])],
                 output: (),
-            }))
+            })
         },
     )
     .await;
@@ -66,7 +71,11 @@ async fn check_procedure_upload(deadline: PublishDeadline, expired: bool) -> Res
         assert_eq!(head, "t/metadata/v2.metadata.json");
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
-    for path in [statistics, Path::from("t/metadata/attempt.avro")] {
+    for path in [
+        statistics,
+        Path::from("t/metadata/attempt.avro"),
+        Path::from("t/metadata/staged.avro"),
+    ] {
         let file = store.head(&path).await;
         if expired {
             assert!(matches!(file, Err(object_store::Error::NotFound { .. })));

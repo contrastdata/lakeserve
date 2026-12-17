@@ -58,6 +58,8 @@ const DATA_FILE: &str = "s3://bucket/table/data/a.parquet";
 enum AfterRefusal {
     /// As before, with the table's metadata location.
     Answers,
+    /// The first conditional update is definitely rejected. Accept its retry.
+    RejectOnce,
     /// With the table, but not its metadata location.
     AnswersWithoutLocation,
     /// That it cannot load tables.
@@ -107,6 +109,7 @@ impl RefusingCatalog {
         };
         let properties = match answer {
             AfterRefusal::Answers
+            | AfterRefusal::RejectOnce
             | AfterRefusal::LostPointerResponse
             | AfterRefusal::RemovedMetadata => vec![(
                 "metadata_location".to_string(),
@@ -244,10 +247,23 @@ impl CatalogProvider for RefusingCatalog {
                 parents.lock().expect("attempted parents").push(parent);
             }
         }
+        let retryable = self.after_refusal[0] == AfterRefusal::RejectOnce;
+        if retryable {
+            lakeserve_catalog::publication::preparing();
+            lakeserve_catalog::publication::submitting()?;
+            if self.attempts.load(Ordering::SeqCst) == 0 {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                lakeserve_catalog::publication::preparing_retry();
+                return Err(CatalogError::Conflict("pointer moved".to_string()));
+            }
+        }
         if let Some(published) = &self.published {
             *published.lock().expect("published pointer") = Some(location);
         }
         self.attempts.fetch_add(1, Ordering::SeqCst);
+        if retryable {
+            return Ok(());
+        }
         if self.after_refusal[0] == AfterRefusal::RemovedMetadata {
             let path = crate::table::metadata_loader::metadata_location_to_object_path(
                 &self.metadata_location,
@@ -493,6 +509,98 @@ fn lakehouse_table(
     context
 }
 
+fn catalog_session(catalog: &Arc<RefusingCatalog>) -> (SessionContext, Url) {
+    let manager = CatalogManager::try_new(CatalogManagerOptions {
+        catalogs: HashMap::from([(
+            "c".to_string(),
+            Arc::clone(catalog) as Arc<dyn CatalogProvider>,
+        )]),
+        default_catalog: "c".to_string(),
+        default_database: vec!["d".to_string()],
+        global_temporary_database: vec!["global_temp".to_string()],
+        global_temporary_views: Arc::default(),
+    })
+    .expect("catalog manager");
+    let session =
+        SessionContext::new_with_config(SessionConfig::new().with_extension(Arc::new(manager)));
+    let table_url = Url::parse(TABLE).expect("table URL");
+    session
+        .runtime_env()
+        .register_object_store(&table_url, Arc::clone(&catalog.store));
+    (session, table_url)
+}
+
+// A tracked negative response permits a new attempt. An untracked conflict
+// can be the reply to a replay after a successful first request.
+#[tokio::test]
+async fn only_a_confirmed_pointer_conflict_retries_a_procedure() {
+    use crate::operations::write::uncommitted::UncommittedFiles;
+    use crate::procedure::snapshot::{PreparedSnapshotOperation, commit_prepared_operation};
+    for answer in [AfterRefusal::RejectOnce, AfterRefusal::Answers] {
+        let fixture = table(true, 1).await;
+        let deadline = PublishDeadline::start();
+        let catalog = Arc::new(RefusingCatalog {
+            writer_deadline: deadline,
+            store: Arc::clone(&fixture.store),
+            metadata_location: fixture.metadata_location,
+            published: Some(Arc::default()),
+            update_outcome_unknown: false,
+            initializes: false,
+            after_refusal: [answer; 2],
+            reads_after_refusal: AtomicUsize::new(0),
+            attempts: AtomicUsize::new(0),
+            parents: None,
+        });
+        let (session, url) = catalog_session(&catalog);
+        let context = lakehouse_table(
+            MetadataPointerAuthority::CatalogPropertyCas,
+            CommitAuthority::IcebergMetadataLocationCas,
+        );
+        let mut uploads = UncommittedFiles::default();
+        let input = Path::from("table/metadata/input.puffin");
+        let attempt = Path::from("table/metadata/attempt.avro");
+        uploads
+            .create(&fixture.store, input.clone(), vec![1].into())
+            .await
+            .expect("input");
+        let result = commit_prepared_operation(
+            &session.task_ctx(),
+            &url,
+            &fixture.properties,
+            Some(&context),
+            false,
+            fixture.metadata.table_uuid,
+            (deadline, uploads),
+            |_| async {
+                let mut uploads = UncommittedFiles::default();
+                fixture.store.head(&input).await?;
+                // A second create at this path requires the first attempt's cleanup.
+                uploads
+                    .create(&fixture.store, attempt.clone(), vec![2].into())
+                    .await?;
+                Ok(PreparedSnapshotOperation {
+                    changed: true,
+                    requirements: vec![],
+                    updates: vec![],
+                    staged: uploads,
+                    manifests: vec![],
+                    output: (),
+                })
+            },
+        )
+        .await;
+        let retry = answer == AfterRefusal::RejectOnce;
+        assert_eq!(result.is_ok(), retry, "{:?}", result.err());
+        assert_eq!(
+            catalog.attempts.load(Ordering::SeqCst),
+            if retry { 2 } else { 1 }
+        );
+        for path in [input, attempt] {
+            assert!(fixture.store.head(&path).await.is_ok());
+        }
+    }
+}
+
 /// Writes the data file to the fixture's table through a catalog that refuses the commit, as a
 /// staged create if `staged`, and returns whether the data file is still there afterwards, with
 /// the error of the write and the number of catalog commit calls.
@@ -522,23 +630,7 @@ async fn refused_write(
         attempts: AtomicUsize::new(0),
         parents: fixture.parents,
     });
-    let manager = CatalogManager::try_new(CatalogManagerOptions {
-        catalogs: HashMap::from([(
-            "c".to_string(),
-            Arc::clone(&catalog) as Arc<dyn CatalogProvider>,
-        )]),
-        default_catalog: "c".to_string(),
-        default_database: vec!["d".to_string()],
-        global_temporary_database: vec!["global_temp".to_string()],
-        global_temporary_views: Arc::default(),
-    })
-    .expect("catalog manager");
-    let session =
-        SessionContext::new_with_config(SessionConfig::new().with_extension(Arc::new(manager)));
-    let table_url = Url::parse(TABLE).expect("table URL");
-    session
-        .runtime_env()
-        .register_object_store(&table_url, Arc::clone(&fixture.store));
+    let (session, table_url) = catalog_session(&catalog);
 
     let action_schema = iceberg_action_schema().expect("action schema");
     let actions = datafusion::arrow::compute::concat_batches(

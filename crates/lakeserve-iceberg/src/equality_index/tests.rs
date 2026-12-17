@@ -338,6 +338,186 @@ async fn inverted_puffin_round_trip_rejects_wrong_analyzer_identity_and_bad_meta
     }
 }
 
+/// Historical files may contain columns with the same name as today's fields, but
+/// different IDs. Use only the physical IDs when building the projection.
+async fn historical(store: &Arc<dyn ObjectStore>, ids: &[Option<i32>]) -> crate::spec::DataFile {
+    use datafusion::arrow::array::{ArrayRef, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use parquet::arrow::ArrowWriter;
+
+    let fields = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut field = Field::new(format!("body{i}"), DataType::Utf8, false);
+            if let Some(id) = id {
+                field.set_metadata(HashMap::from([(
+                    parquet::arrow::PARQUET_FIELD_ID_META_KEY.into(),
+                    id.to_string(),
+                )]));
+            }
+            field
+        })
+        .collect::<Vec<_>>();
+    let values: ArrayRef = Arc::new(StringArray::from(vec!["retired"; 3]));
+    let batch =
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), vec![values; ids.len()]).unwrap();
+    let mut parquet = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+    parquet.write(&batch).unwrap();
+    let bytes = parquet.into_inner().unwrap();
+    let size = bytes.len();
+    let path = format!("{}.parquet", uuid::Uuid::new_v4());
+    store
+        .put(&Path::from(path.as_str()), bytes.into())
+        .await
+        .unwrap();
+    serde_json::from_value(serde_json::json!({
+        "content": "DATA", "file_path": path, "file_format": "PARQUET",
+        "partition": [], "record_count": 3, "file_size_in_bytes": size,
+        "partition_spec_id": 0
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn materialization_uses_read_defaults_even_with_no_physical_index_columns() {
+    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+
+    use crate::spec::{Literal, NestedField, PartitionSpec, PrimitiveLiteral, Transform};
+
+    let string = Type::Primitive(PrimitiveType::String);
+    let text = |value: &str| Literal::Primitive(PrimitiveLiteral::String(value.into()));
+    let schema = Schema::builder()
+        .with_fields([
+            Arc::new(
+                NestedField::optional(2, "body0", string.clone())
+                    .with_initial_default(text("original"))
+                    .with_write_default(text("later")),
+            ),
+            Arc::new(
+                NestedField::optional(3, "team", string.clone())
+                    .with_initial_default(text("elsewhere")),
+            ),
+            Arc::new(
+                NestedField::required(4, "number", Type::Primitive(PrimitiveType::Int))
+                    .with_initial_default(Literal::Primitive(PrimitiveLiteral::Int(-7))),
+            ),
+            Arc::new(NestedField::optional(5, "new", string)),
+        ])
+        .build()
+        .unwrap();
+    let specs = [PartitionSpec::builder()
+        .add_field(3, "team", Transform::Identity)
+        .build()];
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let context = StoreContext::new(store.clone(), &url::Url::parse("file:///").unwrap()).unwrap();
+    let mut file = historical(&store, &[Some(1)]).await;
+    file.partition = vec![Some(text("west"))];
+    let fields = (2..=5)
+        .map(|field_id| IndexedField {
+            field_id,
+            kind: if field_id == 4 {
+                Analyzer::Integer
+            } else {
+                Analyzer::Text
+            },
+        })
+        .collect();
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let writer = Arc::new(IndexWriter::new(IndexConfig { fields }, &pool));
+    let (index, _memory) = writer
+        .materialize(&context, &file, &schema, &specs)
+        .await
+        .unwrap()
+        .unwrap();
+    let attachment =
+        TextIndex::for_payload(&writer.config().fields, &index, Some(uuid::Uuid::new_v4()))
+            .unwrap()
+            .attach(&context);
+    store
+        .put(attachment.path.as_ref().unwrap(), index.into())
+        .await
+        .unwrap();
+    let object = immutable_object_meta(Path::from(file.file_path()), file.file_size_in_bytes);
+    let cache = cache();
+    let url = ObjectStoreUrl::local_filesystem();
+    let reader =
+        inverted::Reader::open_index(&store, &url, &object, 3, &cache, Some(&attachment), false)
+            .await
+            .unwrap();
+    let token = |word| inverted::Lookup::string(Analyzer::Text, word).unwrap();
+    for (field, term, count) in [
+        (2, token("original"), 3),
+        (2, token("retired"), 0),
+        (2, token("later"), 0),
+        (3, token("west"), 3),
+        (3, token("elsewhere"), 0),
+        (4, inverted::Lookup::integer(-7), 3),
+        (5, token("retired"), 0),
+    ] {
+        assert_eq!(
+            reader.probe(field, &term).await.unwrap().count(),
+            Some(count)
+        );
+    }
+}
+
+#[tokio::test]
+async fn materialization_rejects_ambiguous_ids_required_omissions_and_bad_row_counts() {
+    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+
+    use crate::spec::{NestedField, PartitionSpec};
+    let schema = Schema::builder()
+        .with_fields([Arc::new(NestedField::required(
+            2,
+            "body0",
+            Type::Primitive(PrimitiveType::String),
+        ))])
+        .build()
+        .unwrap();
+    let specs = [PartitionSpec::unpartitioned_spec()];
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let context = StoreContext::new(store.clone(), &url::Url::parse("file:///").unwrap()).unwrap();
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let writer = Arc::new(IndexWriter::new(
+        IndexConfig::single(2, Analyzer::Text),
+        &pool,
+    ));
+    for ids in [
+        vec![None],
+        vec![Some(2), Some(2)],
+        vec![Some(1)],
+        vec![Some(2), None],
+    ] {
+        let file = historical(&store, &ids).await;
+        assert!(
+            writer
+                .materialize(&context, &file, &schema, &specs)
+                .await
+                .unwrap()
+                .is_none(),
+            "{ids:?}"
+        );
+    }
+    let mut file = historical(&store, &[Some(2)]).await;
+    file.record_count += 1;
+    assert!(
+        writer
+            .materialize(&context, &file, &schema, &specs)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store.delete(&Path::from(file.file_path())).await.unwrap();
+    assert!(
+        writer
+            .materialize(&context, &file, &schema, &specs)
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn materialization_can_skip_bloom_bytes_without_trusting_the_puffin_hint() {
     use bytes::Bytes;
@@ -388,7 +568,13 @@ async fn materialization_can_skip_bloom_bytes_without_trusting_the_puffin_hint()
         .unwrap();
         let object = immutable_object_meta(Path::from(file.file_path()), size);
         store.put(&object.location, bytes.into()).await.unwrap();
-        let (mut index, _reservation) = writer.materialize(&context, &file).await.unwrap();
+        let schema =
+            crate::datasource::type_converter::arrow_schema_to_iceberg(&batch.schema()).unwrap();
+        let (mut index, _reservation) = writer
+            .materialize(&context, &file, &schema, &[])
+            .await
+            .unwrap()
+            .unwrap();
         let attachment =
             TextIndex::for_payload(&writer.config().fields, &index, Some(uuid::Uuid::new_v4()))
                 .unwrap()

@@ -85,7 +85,7 @@ impl IdentityPartitionDefaults {
         Ok(Self(defaults))
     }
 
-    fn field(&self, field: &Field) -> Result<Field> {
+    pub(crate) fn field(&self, field: &Field) -> Result<Field> {
         let mut field = field.clone();
         if let DataType::Struct(fields) = field.data_type() {
             let fields = fields

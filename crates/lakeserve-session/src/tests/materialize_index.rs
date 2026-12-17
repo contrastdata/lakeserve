@@ -9,6 +9,8 @@ use lakeserve_plan::config::PlanConfig;
 
 use super::tables::{Result, Tables, rows_of};
 
+mod concurrent;
+
 async fn table() -> Result<Tables> {
     let tables = Tables::new()?;
     tables.set_text_indexes(true);
@@ -19,8 +21,15 @@ async fn table() -> Result<Tables> {
 }
 
 async fn report(tables: &Tables, sql: &str, columns: &[&str]) -> Result<Vec<String>> {
+    report_batches(&tables.sql(sql).await?, columns)
+}
+
+fn report_batches(
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+    columns: &[&str],
+) -> Result<Vec<String>> {
     let mut rows = vec![];
-    for batch in tables.sql(sql).await? {
+    for batch in batches {
         let indices = columns
             .iter()
             .map(|name| batch.schema().index_of(name))
@@ -322,11 +331,14 @@ async fn a_changed_snapshot_or_a_reused_column_name_cannot_mislabel_rows() -> Re
     tables
         .sql("CREATE INDEX words ON logs USING text (body)")
         .await?;
-    let stale = tables.dataframe(BUILD, PlanConfig::default()).await?;
+    // An append between planning and execution is routine on an ingesting table.
+    let planned = tables.dataframe(BUILD, PlanConfig::default()).await?;
     tables
         .sql("INSERT INTO logs VALUES (2, 'current', 'y')")
         .await?;
-    assert!(stale.collect().await.is_err());
+    let work = planned.collect().await?;
+    assert_eq!(report_batches(&work, WORK)?, ["1|1|0|0|0"]);
+    assert_eq!(report(&tables, SHOW, FILES).await?, ["words|body|2|2|0|0"]);
     tables.sql("ALTER TABLE logs DROP COLUMN body").await?;
     tables
         .sql("ALTER TABLE logs ADD COLUMN body STRING")
@@ -334,22 +346,98 @@ async fn a_changed_snapshot_or_a_reused_column_name_cannot_mislabel_rows() -> Re
     tables
         .sql("CREATE INDEX words ON logs USING text (body)")
         .await?;
-    let before = snapshots(&tables).await?;
-    let Err(error) = tables.sql(BUILD).await else {
-        return Err("missing physical field was indexed".into());
-    };
-    assert!(error.to_string().contains("field ID"), "{error}");
-    assert_eq!(snapshots(&tables).await?, before);
-    assert!(materialized_files(&tables)?.is_empty());
-    assert_eq!(report(&tables, SHOW, FILES).await?, ["words|body|2|0|2|0"]);
-    assert!(
+    // A second indexed field is physically present in both old files.
+    tables
+        .sql("CREATE INDEX teams ON logs USING text (team)")
+        .await?;
+    // The old files hold another field under the reused name. Iceberg reads the new
+    // field as null there, and so does the index: neither file can match.
+    assert_eq!(
+        report(&tables, SHOW, FILES).await?,
+        ["teams|team|2|0|2|0", "words|body|2|0|2|0"]
+    );
+    assert_eq!(report(&tables, BUILD, WORK).await?, ["2|2|0|0|0"]);
+    assert_eq!(
+        report(&tables, VERIFY, FILES).await?,
+        ["teams|team|2|2|0|0", "words|body|2|2|0|0"]
+    );
+    assert_eq!(
+        rows_of(
+            &tables
+                .sql("SELECT id FROM logs WHERE has_token(team, 'x')")
+                .await?
+        )?,
+        ["1"]
+    );
+    tables
+        .sql("INSERT INTO logs VALUES (3, 'y', 'old again')")
+        .await?;
+    assert_eq!(
         rows_of(
             &tables
                 .sql("SELECT id FROM logs WHERE has_token(body, 'old')")
                 .await?
-        )?
-        .is_empty()
+        )?,
+        ["3"]
     );
+    assert_eq!(
+        rows_of(
+            &tables
+                .sql("SELECT count(*) FROM logs WHERE body IS NULL")
+                .await?
+        )?,
+        ["2"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_that_exceeds_index_limits_still_counts_toward_the_batch() -> Result<()> {
+    let tables = table().await?;
+    tables
+        .sql(&format!(
+            "INSERT INTO logs VALUES (1, '{} needle', 'a')",
+            "x".repeat(100_000)
+        ))
+        .await?;
+    tables
+        .sql("INSERT INTO logs VALUES (2, 'good needle', 'b')")
+        .await?;
+    tables
+        .sql("CREATE INDEX words ON logs USING text (body)")
+        .await?;
+
+    let before = snapshots(&tables).await?;
+    let one = "ALTER TABLE logs MATERIALIZE INDEX words WHERE id = 1 LIMIT 1";
+    assert_eq!(
+        report(
+            &tables,
+            one,
+            &[
+                "selected_files",
+                "built_files",
+                "skipped_files",
+                "written_index_bytes",
+                "snapshot_id"
+            ]
+        )
+        .await?,
+        ["1|0|1|0|"]
+    );
+    assert_eq!(snapshots(&tables).await?, before);
+    assert!(materialized_files(&tables)?.is_empty());
+    assert_eq!(report(&tables, BUILD, WORK).await?, ["2|1|0|0|1"]);
+    assert_eq!(
+        report(&tables, VERIFY, FILES).await?,
+        ["words|body|2|1|1|0"]
+    );
+    assert_eq!(materialized_files(&tables)?.len(), 1);
+    let after = snapshots(&tables).await?;
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(report(&tables, BUILD, WORK).await?, ["1|0|0|0|1"]);
+    assert_eq!(snapshots(&tables).await?, after);
+    let hits = "SELECT id FROM logs WHERE has_token(body, 'needle') ORDER BY id";
+    assert_eq!(rows_of(&tables.sql(hits).await?)?, ["1", "2"]);
     Ok(())
 }
 
