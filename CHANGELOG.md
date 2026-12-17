@@ -276,6 +276,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- When planning parallel Parquet scans, Lakeserve can skip files whose exact statistics
+  rule out a filter before splitting the remaining files into row groups. This saves work
+  opening ranges and starting partitions. Listings also compute the schema fingerprint
+  once per scan and still validate each file separately.
+
 - A Parquet scan under `ORDER BY ... LIMIT` can now fetch columns after the limit even
   when the scan also computes a value, such as a cast in a view. The scan still evaluates
   the expression and reads all its inputs. Repeated queries can reuse the result under

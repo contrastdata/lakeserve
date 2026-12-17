@@ -708,6 +708,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listing_statistics_share_the_schema_but_validate_each_file() -> tables::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        let tables = tables::Tables::new()?;
+        let write = |name: &str, rows: i64| -> tables::Result<()> {
+            let path = tables.dir.path().join(name);
+            let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows));
+            let batch = RecordBatch::try_from_iter([("x", values)])?;
+            let mut writer =
+                ArrowWriter::try_new(std::fs::File::create(path)?, batch.schema(), None)?;
+            writer.write(&batch)?;
+            writer.close()?;
+            Ok(())
+        };
+        write("a.parquet", 2)?;
+        write("b.parquet", 5)?;
+        let sql = format!(
+            "SELECT count(*) FROM parquet.`{}`",
+            tables.dir.path().display()
+        );
+        assert_eq!(tables::rows_of(&tables.sql(&sql).await?)?, ["7"]);
+        let cache = tables
+            .session
+            .runtime_env()
+            .cache_manager
+            .get_file_statistic_cache()
+            .ok_or("expected a statistics cache")?;
+        let entries = cache.list_entries();
+        let mut files = entries.values().map(|entry| &entry.value);
+        let (Some(a), Some(b), None) = (files.next(), files.next(), files.next()) else {
+            return Err("expected two file statistics entries".into());
+        };
+        assert!(Arc::ptr_eq(&a.schema_fingerprint, &b.schema_fingerprint));
+        assert_ne!(a.statistics.num_rows, b.statistics.num_rows);
+
+        // Only one entry is stale. A fresh listing must still hit the other one.
+        write("a.parquet", 500)?;
+        assert_eq!(tables::rows_of(&tables.sql(&sql).await?)?, ["505"]);
+        for (key, previous) in entries {
+            let current = cache.get(&key).ok_or("missing file entry")?;
+            assert_eq!(
+                Arc::ptr_eq(&current.statistics, &previous.value.statistics),
+                key.path.filename() == Some("b.parquet")
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_parquet_listing_scan_reads_adaptive_row_filters_from_the_session()
     -> Result<(), Box<dyn std::error::Error>> {
         use datafusion::arrow::array::{Int64Array, RecordBatch};
