@@ -17,7 +17,7 @@ use tantivy::schema::{
 };
 use tantivy::store::StoreWriter;
 use tantivy::tokenizer::{MAX_TOKEN_LEN, SimpleTokenizer, TokenizerManager};
-use tantivy::{Index, TantivyDocument};
+use tantivy::{HasLen, Index, TantivyDocument};
 
 use super::codec::Layout;
 use super::writer::reserve;
@@ -228,6 +228,7 @@ pub(super) fn encode(
 pub(super) struct Run {
     index: Index,
     fields: Vec<inverted::FieldInfo>,
+    largest_component: usize,
     pub(super) rows: usize,
     pub(super) memory: MemoryReservation,
 }
@@ -256,27 +257,38 @@ impl Run {
         // Include reader and segment metadata alongside the compressed data.
         let retained = dir.total_mem_usage() + (64 << 10);
         charge(&work, retained, available)?;
+        // These are in-memory file lengths. No component is copied or decoded.
+        let mut largest_component = 0;
+        for path in index.directory().list_managed_files() {
+            largest_component = largest_component.max(dir.open_read(&path).ok()?.len());
+        }
         Some(Self {
             index,
             fields,
+            largest_component,
             rows,
             memory: work.split(retained),
         })
     }
 }
 
-/// Keep each input charged until the merged segment is complete. Allow
-/// for one reader per run, the growing output and a copy during growth.
-/// Scratch is at least three times the compressed input and at most 1/8
-/// of a finite pool, so the combined peak is at most 1/6 of that pool.
+/// Keep inputs charged until the merged segment is complete. Allow a
+/// reader per run and twice the compressed size for growing output buffers.
+/// The serializer grows one component at a time, so only that buffer needs
+/// space for its old allocation as well. Sum the largest component of
+/// each run even when different components dominate different runs.
 fn reserve_merge(
     work: &MemoryReservation,
     inputs: usize,
     retained: usize,
+    overlap: usize,
     limit: usize,
 ) -> Option<()> {
-    let available = limit.min(MAX_MERGE_BYTES.checked_sub(retained)?);
-    let scratch = (4 << 20) + (inputs << 20) + retained * 3;
+    // Scratch still has at most 1/8 of the pool. Enforce the combined
+    // 1/6 ceiling independently of the distribution of component sizes.
+    let combined = MAX_MERGE_BYTES.min(limit.saturating_add(limit / 3));
+    let available = limit.min(combined.checked_sub(retained)?);
+    let scratch = (4 << 20) + (inputs << 20) + retained * 2 + overlap;
     charge(work, scratch, available)
 }
 
@@ -307,7 +319,8 @@ pub(super) fn merge(
     if rows != layout.rows {
         return None;
     }
-    reserve_merge(&work, runs.len(), bytes, limit)?;
+    let overlap = runs.iter().map(|run| run.largest_component).sum();
+    reserve_merge(&work, runs.len(), bytes, overlap, limit)?;
     let dir = RamDirectory::create();
     let mut frequent = inverted::Frequent::default();
     let index = stack::merge(&runs, &dir, &mut frequent)?;
@@ -895,7 +908,7 @@ mod tests {
         let input = MemoryConsumer::new("compressed runs").register(&pool);
         input.try_grow(retained).unwrap();
         let scratch = input.new_empty();
-        let reserve = |budget| reserve_merge(&scratch, 9, retained, budget);
+        let reserve = |budget| reserve_merge(&scratch, 9, retained, retained, budget);
         reserve(limit).unwrap();
         let required = scratch.size();
         assert_eq!(pool.reserved(), required + retained);
@@ -904,13 +917,31 @@ mod tests {
         scratch.free();
         assert!(reserve(required - 1).is_none());
         // Even an unlimited pool must respect the combined ceiling.
-        assert!(reserve_merge(&scratch, 64, MAX_MERGE_BYTES / 4, usize::MAX).is_none());
+        let large = MAX_MERGE_BYTES / 4;
+        assert!(reserve_merge(&scratch, 64, large, large, usize::MAX).is_none());
         let busy = input.new_empty();
         busy.try_grow(capacity - retained - required + 1).unwrap();
         assert!(reserve(limit).is_none());
         assert_eq!(scratch.size(), 0);
         drop((input, busy));
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn only_one_tantivy_component_can_grow_at_once() {
+        let scratch = reservation();
+        let limit = 200 << 20;
+        let retained = 65 << 20;
+        // Six compressed runs with dictionary, positions and postings.
+        // Counting all three old buffers rejects this otherwise viable merge.
+        assert!(reserve_merge(&scratch, 6, retained, retained, limit).is_none());
+        reserve_merge(&scratch, 6, retained, 28 << 20, limit).unwrap();
+        assert_eq!(scratch.size(), 168 << 20);
+        scratch.free();
+        // Scratch fits on its own, but compressed inputs would put this
+        // merge over the combined limit.
+        assert!(reserve_merge(&scratch, 6, 80 << 20, 20 << 20, limit).is_none());
+        assert_eq!(scratch.size(), 0);
     }
 
     fn rows(index: &Index, term: Term) -> Vec<u32> {
