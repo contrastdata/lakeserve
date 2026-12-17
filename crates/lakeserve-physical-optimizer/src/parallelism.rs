@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Weak};
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinType, NullEquality};
@@ -149,6 +150,13 @@ fn simple_aggregate(aggregate: &AggregateExec) -> bool {
         })
 }
 
+/// Whether values of `data_type` are made a row at a time as strings or bytes, or hold them.
+fn makes_strings(data_type: &DataType) -> bool {
+    !(data_type.is_numeric()
+        || data_type.is_temporal()
+        || matches!(data_type, DataType::Boolean | DataType::Null))
+}
+
 /// Accept only reductions over bounded inputs. A semi or anti join cannot
 /// multiply its probe rows. Both sides must qualify and receive the same
 /// target. A general join, a full sort, an explicit repartition, a writer
@@ -230,14 +238,18 @@ pub(super) fn scan_target(
             {
                 return Ok(TreeNodeRecursion::Stop);
             }
-            // A scalar function, formatting or a time conversion can spend
-            // far more time per input row than the exchange saves.
+            // Formatting a value as a string, or parsing one, can spend far
+            // more time per input row than the exchange saves. Functions that
+            // return numbers or times, such as a date part or a length, cost
+            // less than the contention of a wider aggregation.
             // Look below the reduction, including its keys and arguments.
             // A function in the final projection can run on just a few rows.
             if reduces {
                 return node.apply_expressions(&mut |expr| {
                     if expr.exists(|part| {
-                        Ok(part.is::<ScalarFunctionExpr>()
+                        Ok(part
+                            .downcast_ref::<ScalarFunctionExpr>()
+                            .is_some_and(|function| makes_strings(function.return_type()))
                             || part.is::<TryCastExpr>()
                             || part
                                 .downcast_ref::<CastExpr>()
@@ -656,14 +668,18 @@ mod tests {
     }
 
     #[test]
-    fn scalar_functions_on_input_rows_keep_their_cpu_budget() -> Result<()> {
+    fn string_functions_on_input_rows_keep_their_cpu_budget() -> Result<()> {
         use datafusion::functions::math::abs;
+        use datafusion::functions::string::to_hex;
+        use datafusion::logical_expr::ScalarUDF;
         use datafusion::physical_expr::PhysicalExpr;
 
-        let project = |plan: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+        let project = |function: Arc<ScalarUDF>,
+                       plan: Arc<dyn ExecutionPlan>|
+         -> Result<Arc<dyn ExecutionPlan>> {
             let schema = plan.schema();
             let f = ScalarFunctionExpr::try_new(
-                abs(),
+                function,
                 vec![col("id", &schema)?],
                 &schema,
                 Arc::new(config()),
@@ -675,9 +691,11 @@ mod tests {
         };
         let input =
             DataSourceExec::from_data_source(scan(Precision::Exact(100_000_000), 100).build());
-        let expensive = grouped_input(project(input.clone())?)?;
-        assert_eq!(scan_target(&expensive, &config(), false), None);
-        let output = project(grouped_input(input)?)?;
+        let formatting = grouped_input(project(to_hex(), input.clone())?)?;
+        assert_eq!(scan_target(&formatting, &config(), false), None);
+        let numeric = grouped_input(project(abs(), input.clone())?)?;
+        assert_eq!(scan_target(&numeric, &config(), false), Some(64));
+        let output = project(to_hex(), grouped_input(input)?)?;
         assert_eq!(scan_target(&output, &config(), false), Some(64));
         Ok(())
     }
