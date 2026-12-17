@@ -103,6 +103,33 @@ impl BatchPolicy {
         }
     }
 
+    /// How much fitted input would fill files at the observed compression
+    /// and fanout? Only chase files below Iceberg's usual rewrite threshold.
+    /// The configured trigger is the floor. At most double it and never spend
+    /// the half-buffer kept for concurrent producers.
+    pub(crate) fn writer_target(
+        self,
+        input: usize,
+        files: usize,
+        encoded: u64,
+        unfilled_target: Option<u64>,
+    ) -> usize {
+        let base = self.write_threshold();
+        let Some(target) = unfilled_target else {
+            return base;
+        };
+        let cap = base.saturating_mul(2).min(self.buffer_bytes / 2);
+        if self.write_bytes.is_some() || cap <= base || files == 0 || encoded == 0 {
+            return base;
+        }
+        let mean = encoded.div_ceil(files as u64);
+        if mean >= target - target / 4 {
+            return base;
+        }
+        let estimated = (input as u128 * u128::from(target)).div_ceil(u128::from(mean));
+        estimated.clamp(base as u128, cap as u128) as usize
+    }
+
     /// Which clock to run while this group fills. Time spent behind another commit counts
     /// towards the table's wait. Compaction pressure can extend either clock.
     pub(crate) fn deadline(
@@ -136,6 +163,7 @@ pub(crate) struct Cadence {
 }
 
 impl Cadence {
+    pub(crate) const MAX_BURST: Duration = Duration::from_millis(20);
     pub(crate) const MIN_WINDOW: Duration = Duration::from_millis(50);
 
     pub(crate) fn new(interval: Duration) -> Self {
@@ -157,9 +185,12 @@ impl Cadence {
     /// When clients wake up together after a reply, give their requests a
     /// chance to form one file. Stop at the first quiet gap or a fixed cap
     /// measured from the previous commit. Never spend more than that commit cost.
-    pub(crate) fn burst_end(&self, latest: Instant) -> Option<Instant> {
+    pub(crate) fn burst_end(&self, latest: Instant, quiet: Option<Instant>) -> Option<Instant> {
         let last = self.last_commit?;
-        Some((latest.max(last) + Duration::from_millis(2)).min(last + self.burst))
+        let end = latest.max(last) + Duration::from_millis(2);
+        // A slow stream would spend the entire burst waiting for a gap.
+        let quiet = quiet.filter(|at| *at <= latest + self.burst);
+        Some(quiet.unwrap_or(end).max(end).min(last + self.burst))
     }
 
     pub(crate) fn observe(
@@ -183,9 +214,7 @@ impl Cadence {
             }
         }
         self.last_commit = Some(end);
-        self.burst = (end - started)
-            .min(Duration::from_millis(20))
-            .min(self.interval);
+        self.burst = (end - started).min(Self::MAX_BURST).min(self.interval);
     }
 }
 

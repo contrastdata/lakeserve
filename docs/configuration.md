@@ -283,7 +283,7 @@ How a server buffers small inserts and commits them together. See [inserting row
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `insert.adaptive` | `false` | Adapt to bursts and let two full writer jobs share a snapshot on busy tables. [Explicit table settings](ingest.md#writing-files-before-publishing) take precedence. | Experimental |
+| `insert.adaptive` | `false` | Use arrival rates and observed file sizes to batch busy tables and let two full writer jobs share a snapshot. [Explicit table settings](ingest.md#writing-files-before-publishing) take precedence. | Experimental |
 | `insert.interval_ms` | `500` | Spacing for small buffered inserts and maximum automatic collection window per table. The first group after idle commits at once. | Experimental |
 | `insert.commit_size` | `67108864` (64 MiB) | Fitted Arrow bytes that start a writer before the interval ends. By default the same job publishes the snapshot. | Experimental |
 | `insert.buffer_size` | `268435456` (256 MiB) | Maximum bytes for uploads, buffered rows and prepared writer output across tables. A coordinator caps this at one quarter of execution memory. See [upload memory](ingest.md#upload-memory) for temporary space, HTTP size limits and retry behaviour. | Experimental |

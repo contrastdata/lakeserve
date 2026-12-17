@@ -104,6 +104,8 @@ Present on a server that buffers inserts (see [inserting rows](ingest.md)).
 | `lakeserve_insert_backlog_total` | counter | | Refusals due to a table's small files, included in refused inserts. | Experimental |
 | `lakeserve_insert_writer_jobs_total` | counter | | Successful writer jobs that prepared files ahead of publication. | Experimental |
 | `lakeserve_insert_staged_files_total` | counter | | Data files prepared by those jobs, including files whose publication later fails. | Experimental |
+| `lakeserve_insert_staged_input_bytes_total` | counter | | Fitted Arrow bytes consumed by completed staged writer jobs. | Experimental |
+| `lakeserve_insert_staged_data_bytes_total` | counter | | Encoded data file bytes from those jobs, including Parquet footers. | Experimental |
 | `lakeserve_insert_staged_commits_total` | counter | | Snapshots published separately from their writer jobs. | Experimental |
 | `lakeserve_insert_combined_commits_total` | counter | | Successful snapshots that combined at least two writer jobs. | Experimental |
 | `lakeserve_insert_writer_seconds_total` | counter | | Time in separate writer jobs, including admission and failures. | Experimental |
@@ -128,6 +130,13 @@ If few staged commits combine jobs but collection time is high, producers may be
 waiting for replies. Compare a shorter window or more concurrent requests. On a
 run without failures, divide the publication time rate by the staged commit rate
 to measure the average cost of publishing prepared files.
+
+Divide the rate of `lakeserve_insert_staged_data_bytes_total` by the rate of
+`lakeserve_insert_staged_files_total` to get the mean size of a staged file.
+Dividing the staged input byte rate by the data byte rate instead estimates how
+many fitted bytes are needed per encoded byte. Both ratios cover completed writer
+jobs across the coordinator, including jobs whose publication later fails.
+Single-job appends that write and publish together contribute to neither ratio.
 
 ### Object storage and block cache
 

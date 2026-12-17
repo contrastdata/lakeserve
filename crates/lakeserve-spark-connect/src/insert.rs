@@ -665,6 +665,8 @@ impl Append for SessionAppend {
         Ok(Staged {
             count: files.file_count(),
             bytes: files.bytes(),
+            data_bytes: files.data_bytes(),
+            unfilled_file_target: files.unfilled_file_target(),
             files,
         })
     }

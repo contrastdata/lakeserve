@@ -154,6 +154,27 @@ With `insert.adaptive = true`, each table without explicit flush triggers has it
   server interval, or at the interval if shorter. A backlog that has already
   reached twice the writer threshold uses a single job.
 
+When a staged writer finishes, the coordinator compares its mean data file size
+with the writer's Iceberg target (`write.target-file-size-bytes`, normally 512 MiB).
+If the mean is below 75% of the target and no file reached the target, it
+estimates the fitted input needed to fill files at the observed encoding ratio
+and file count. This avoids treating a short final file after a full one as a
+reason to wait. For example, if 32 MiB of input produced two 10 MiB files,
+the estimate for a 16 MiB target is about 51 MiB of input.
+The coordinator can aim for up to twice `insert.commit_size`, subject to the
+half-buffer checks. Partition skew, changes in compression and file rolling can
+all change the result.
+
+- A second full job can collect more rows if recent arrivals could reach that
+  size in time. Extra collection ends at the first quiet gap and uses at most
+  20 ms or the time the first writer took, whichever is shorter. It leaves
+  room for another write of that duration within the original window.
+- After successful publication, only a compatible group already queued behind
+  it can use the last writer's estimate. If three average arrival gaps fit in
+  the burst limit, the group can wait that long instead of the usual 2 ms of
+  silence. The same burst limit still applies. The estimate expires with the
+  group. No history is read from the catalog.
+
 Table settings take precedence even when `insert.adaptive = false`.
 To choose a cadence for a continuous feed, set a positive `write-bytes` and a wait.
 For example, this table starts a writer at 32 MiB of input, publishes after up to two
@@ -473,7 +494,7 @@ A transport error alone still leaves the [outcome uncertain](#failures-and-resta
 
 | Key | Default | Meaning |
 |---|---|---|
-| `insert.adaptive` | `false` | Adapt to bursts and combine full jobs on busy tables without explicit flush triggers. |
+| `insert.adaptive` | `false` | Adapt to bursts and observed file sizes on busy tables without explicit flush triggers. |
 | `insert.interval_ms` | `500` | Spacing for small groups and maximum automatic collection window. |
 | `insert.commit_size` | `64 MiB` | Input bytes that start a writer before the interval ends. |
 | `insert.buffer_size` | `256 MiB` | Upper bound for [insert reservations](#upload-memory) across all tables, including HTTP uploads and prepared files. |
