@@ -211,7 +211,7 @@ A hit still reads the compressed file data.
 | `lakeserve_parquet_decompressed_pages_declined_total` | counter | | Pages skipped on first read, when the page cannot fit or when the scan bypasses admission. | Stable |
 | `lakeserve_parquet_decompressed_pages_bytes` | gauge | | Bytes of decompressed pages held. | Stable |
 | `lakeserve_parquet_decompressed_pages_capacity_bytes` | gauge | | Current capacity: the lower of the target and what queries leave. | Stable |
-| `lakeserve_parquet_decompressed_pages_target_bytes` | gauge | | Target based on measured savings and recent local page reuse. | Stable |
+| `lakeserve_parquet_decompressed_pages_target_bytes` | gauge | | Target based on measured savings and recent page fills. | Stable |
 
 #### History statistics
 
@@ -239,7 +239,7 @@ Present on coordinators started with `--mesh-secret-file`.
 | `lakeserve_query_placements_total` | counter | `placement`: `workers_full`, `workers_partial`, `coordinator`; with `coordinator`, `reason`: `no_workers`, `scoped_store`, `small_write`, `no_files`, `not_staged` | Queries by where they ran. `workers_full`: the coordinator only gathers and finishes. `workers_partial`: the coordinator runs more. `coordinator` reasons, in order: no live worker runs its build, it reads with its own storage credentials, a write that reads no more than one worker would, no table files, nothing can run on workers. | Stable |
 | `lakeserve_stripped_dynamic_filters_total` | counter | | Dynamic filters lost on workers because the filter's producer and its scan ran in different plan pieces. | Stable |
 | `lakeserve_fanout_placed_bytes_total` | counter | `worker`: `owner`, `other` | File bytes of the stages whose scans the workers split, by whether each range went to the worker that caches it when no worker is loaded (`owner`) or elsewhere (`other`): past its worker's bound, or away from a loaded worker. A rising `other` share means more reads miss the block cache. | Stable |
-| `lakeserve_fanout_stages_total` | counter | `placement`: `shed`, `cores` | Stages whose scans the workers split, by whether a worker whose CPU stayed much busier than the others' took a smaller share of them (`shed`, see `lakeserve.distributed.fanout_load_aware`) or cores alone placed them (`cores`). | Stable |
+| `lakeserve_fanout_stages_total` | counter | `placement`: `shed`, `cores` | Stages whose scans the workers split, by whether placement took sustained CPU load or early external pressure into account (`shed`, see `lakeserve.distributed.fanout_load_aware`) or cores alone placed them (`cores`). | Stable |
 
 ### Table maintenance
 

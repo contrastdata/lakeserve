@@ -6,7 +6,7 @@
 //! that halves while rereading files the OS page cache dropped (file refaults) costs more than
 //! the pages save, and recovers step by step otherwise. The compressed data remains available
 //! in the local file or disk block cache. Like InnoDB, trade decompression CPU against I/O.
-//! Local second reads can temporarily raise the target within the same ceiling.
+//! New entries can temporarily raise the target within the same ceiling.
 
 use std::time::Duration;
 

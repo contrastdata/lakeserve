@@ -20,6 +20,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   change file counts and acknowledgement times. Set `insert.adaptive = false`
   to restore the previous behavior. Explicit table triggers are unchanged.
 
+- [Distributed scans](docs/cluster.md#placement-under-load) can account for CPU
+  used by other processes before the load shedding hold expires. A worker that
+  runs out of queued ranges now checks for more work immediately. Repeated
+  remote reads can grow the decompressed page cache between tuning intervals
+  within its existing memory limit. The cache now targets 98% of the best
+  simulated decompression savings, up from 90%, which can use more memory.
+
 - The server now [reserves insert memory](docs/ingest.md#upload-memory) during HTTP
   upload, decompression and fitting. Coordinators cap the shared insert budget at a
   quarter of execution memory. Split a request that receives HTTP `413`, including
