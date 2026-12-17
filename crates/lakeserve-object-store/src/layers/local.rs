@@ -3,9 +3,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::BoxStream;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
@@ -31,6 +34,75 @@ const READ_IN_PLACE: u64 = 1 << 20;
 #[derive(Debug, Default)]
 pub struct LocalFiles {
     inner: LocalFileSystem,
+    reads: Reads,
+}
+
+/// The bytes of ranges of a file, or `None` if they could not all be read.
+type DiskRead = Shared<BoxFuture<'static, Option<Arc<Vec<Bytes>>>>>;
+
+/// A file and ranges of it.
+type ReadKey = (PathBuf, Vec<Range<u64>>);
+
+/// The reads from disk in progress, by file and ranges, which a read of the same ranges of the
+/// same file joins: the parts of a range of row groups read the same column chunks at once.
+/// Reading them once copies them once, and the disk serves them in large requests rather than
+/// the small ones that readers of the same uncached pages at once split them into.
+#[derive(Default)]
+struct Reads(Mutex<std::collections::HashMap<ReadKey, DiskRead>>);
+
+impl fmt::Debug for Reads {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reads").finish_non_exhaustive()
+    }
+}
+
+/// Forgets a read when the last of its readers is done with it or gives it up.
+struct Joined<'a> {
+    reads: &'a Reads,
+    key: ReadKey,
+    read: DiskRead,
+}
+
+impl Drop for Joined<'_> {
+    fn drop(&mut self) {
+        let mut reads = self.reads.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // The map and this reader hold the read: no other reader is waiting for it.
+        if reads
+            .get(&self.key)
+            .is_some_and(|read| read.ptr_eq(&self.read))
+            && self.read.strong_count() == Some(2)
+        {
+            reads.remove(&self.key);
+        }
+    }
+}
+
+impl Reads {
+    /// Reads `ranges` of the file at `path` from disk, or joins a read of them in progress.
+    async fn read(&self, path: PathBuf, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+        let key = (path, ranges.to_vec());
+        let read = {
+            let mut reads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            reads
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    let (path, ranges) = key.clone();
+                    tokio::task::spawn_blocking(move || read_ranges(&path, &ranges, true))
+                        .map(|read| read.ok().flatten().map(Arc::new))
+                        .boxed()
+                        .shared()
+                })
+                .clone()
+        };
+        let joined = Joined {
+            reads: self,
+            key,
+            read,
+        };
+        let bytes = joined.read.clone().await;
+        drop(joined);
+        bytes.map(|bytes| bytes.as_ref().clone())
+    }
 }
 
 impl LocalFiles {
@@ -192,17 +264,13 @@ impl ObjectStore for LocalFiles {
         {
             return Ok(bytes);
         }
-        // One that waits for the disk asks for all of its ranges first. The kernel then reads
-        // them in large requests, which readers of the same ranges at once, such as the parts of
-        // a range of row groups, wait for rather than split into small ones.
+        // One that waits for the disk is made once for the readers of the same ranges at once,
+        // and asks the kernel for all of its ranges first, which it then reads in large requests.
         if size > READ_IN_PLACE
             && let Ok(path) = self.inner.path_to_filesystem(location)
+            && let Some(bytes) = self.reads.read(path, ranges).await
         {
-            let owned = ranges.to_vec();
-            let read = tokio::task::spawn_blocking(move || read_ranges(&path, &owned, true)).await;
-            if let Ok(Some(bytes)) = read {
-                return Ok(bytes);
-            }
+            return Ok(bytes);
         }
         self.inner.get_ranges(location, ranges).await
     }
@@ -551,6 +619,35 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_of_the_same_ranges_at_once_share_one_read_and_are_then_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = (0..=255).cycle().take(4 << 20).collect::<Vec<u8>>();
+        let location = file(dir.path(), &content);
+        let files = Arc::new(LocalFiles::new());
+        let path = files.inner.path_to_filesystem(&location).unwrap();
+        let ranges = vec![7..(2 << 20), (3 << 20)..(4 << 20)];
+        let reads = (0..16).map(|_| {
+            let (files, path, ranges) = (Arc::clone(&files), path.clone(), ranges.clone());
+            tokio::spawn(async move { files.reads.read(path, &ranges).await })
+        });
+        for read in futures::future::join_all(reads).await {
+            let read = read.unwrap().unwrap();
+            assert_eq!(read[0].as_ref(), &content[7..(2 << 20)]);
+            assert_eq!(read[1].as_ref(), &content[(3 << 20)..]);
+        }
+        assert!(files.reads.0.lock().unwrap().is_empty());
+        // A range past the end is not read, and is forgotten too.
+        assert!(
+            files
+                .reads
+                .read(path, &[(4 << 20) - 1..(4 << 20) + 1])
+                .await
+                .is_none()
+        );
+        assert!(files.reads.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
