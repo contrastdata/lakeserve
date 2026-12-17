@@ -1,12 +1,15 @@
 use std::sync::Arc;
 
 use datafusion::common::Result;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::{
     ConfigOnlyContext, PhysicalOptimizerContext, PhysicalOptimizerRule,
 };
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::filter_pushdown::{ChildPushdownResult, FilterPushdownPhase};
 
 #[derive(Debug)]
 pub struct PostFilterPushdown;
@@ -25,11 +28,12 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
         plan: Arc<dyn ExecutionPlan>,
         context: &dyn PhysicalOptimizerContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Multi-aggregate dynamic filters stay enabled. The pinned DataFusion
-        // (apache/datafusion#25579) never lets a NULL partition reset a shared bound, builds no
-        // predicate until every aggregate has a non-NULL bound, and has a two-partition recovery
-        // test, so the race in apache/datafusion#25147 no longer applies.
         let config = context.config_options();
+        let plan = if config.optimizer.enable_aggregate_dynamic_filter_pushdown {
+            suppress_multi_aggregate_filters(plan, config)?
+        } else {
+            plan
+        };
         let plan = FilterPushdown::new_post_optimization().optimize(plan, config)?;
         let plan = crate::mixed_numeric::specialize(plan, config)?;
         // Once the dynamic filters reach their scans: which joins' key summaries prune them, and
@@ -48,6 +52,40 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
     }
 }
 
+/// Keep single-bound pruning independent of other aggregates in the plan.
+///
+/// DataFusion fixed the NULL-bound race (apache/datafusion#25579), but maintaining
+/// several shared bounds and evaluating their disjunction can still cost more than
+/// the scan saves, especially with many partitions or missing file statistics.
+/// Decline that producer before pushdown, using AggregateExec's own cleanup for
+/// a child that took no filters. The normal post pass still visits the whole plan.
+fn suppress_multi_aggregate_filters(
+    plan: Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(|node| {
+        let Some(aggregate) = node.downcast_ref::<AggregateExec>() else {
+            return Ok(Transformed::no(node));
+        };
+        if aggregate.aggr_expr().len() <= 1 || aggregate.dynamic_expressions_produced().is_empty() {
+            return Ok(Transformed::no(node));
+        }
+        let result = aggregate.handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![],
+                self_filters: vec![vec![]],
+            },
+            config,
+        )?;
+        Ok(match result.updated_node {
+            Some(updated) => Transformed::yes(updated),
+            None => Transformed::no(node),
+        })
+    })
+    .data()
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -57,7 +95,7 @@ mod tests {
     use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_expr::expressions::col;
-    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+    use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
 
     use super::*;
 
@@ -93,17 +131,17 @@ mod tests {
     }
 
     #[test]
-    fn multi_aggregate_filters_are_pushed_down() -> Result<()> {
+    fn multi_aggregate_filters_are_not_pushed_down() -> Result<()> {
         let plan = PostFilterPushdown.optimize(aggregate_plan(true)?, &ConfigOptions::default())?;
-        assert_eq!(plan.dynamic_expressions_produced().len(), 1);
+        assert!(plan.dynamic_expressions_produced().is_empty());
         Ok(())
     }
 
     #[test]
-    fn explicit_disable_is_respected_for_multi_aggregates() -> Result<()> {
+    fn explicit_disable_is_respected_for_single_aggregates() -> Result<()> {
         let mut config = ConfigOptions::default();
         config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
-        let plan = PostFilterPushdown.optimize(aggregate_plan(true)?, &config)?;
+        let plan = PostFilterPushdown.optimize(aggregate_plan(false)?, &config)?;
         assert!(plan.dynamic_expressions_produced().is_empty());
         Ok(())
     }

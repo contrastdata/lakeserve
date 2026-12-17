@@ -1,4 +1,4 @@
-//! SQL regression for the NULL-bound race in apache/datafusion#25147.
+//! A multi-bound aggregate must not disable pruning in an independent scan.
 
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use lakeserve_plan::config::PlanConfig;
 use super::tables::{Result, Tables, rows_of};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_extremum_survives_missing_and_null_only_partitions() -> Result<()> {
+async fn a_single_bound_survives_a_sibling_with_multiple_nullable_bounds() -> Result<()> {
     let tables = Tables::new()?;
     let root = tables.dir.path();
     // An early partition can establish both bounds for a while b has none.
@@ -39,12 +39,28 @@ async fn every_extremum_survives_missing_and_null_only_partitions() -> Result<()
     let frame = tables.dataframe(&sql, PlanConfig::default()).await?;
     let plan = frame.create_physical_plan().await?;
     let text = displayable(plan.as_ref()).indent(false).to_string();
-    assert!(
-        text.lines()
-            .any(|line| line.contains("DataSourceExec") && line.contains("DynamicFilter")),
-        "{text}"
-    );
+    assert!(!text.contains("DynamicFilter"), "{text}");
     let batches = collect(plan, tables.session.task_ctx()).await?;
     assert_eq!(rows_of(&batches)?, ["1|8|5|7"]);
+    let sql = format!(
+        "SELECT min(a) AS x FROM parquet.`{0}` WHERE a % 3 > 0 \
+         UNION ALL \
+         SELECT min(a)+max(a)+min(b)+max(b) AS x FROM parquet.`{0}` WHERE a % 10 > 0",
+        root.display()
+    );
+    let frame = tables.dataframe(&sql, PlanConfig::default()).await?;
+    let plan = frame.create_physical_plan().await?;
+    let text = displayable(plan.as_ref()).indent(false).to_string();
+    let scans = text
+        .lines()
+        .filter(|line| line.contains("DataSourceExec"))
+        .collect::<Vec<_>>();
+    assert_eq!(scans.len(), 2, "{text}");
+    assert!(scans[0].contains("DynamicFilter"), "{text}");
+    assert!(!scans[1].contains("DynamicFilter"), "{text}");
+    let batches = collect(plan, tables.session.task_ctx()).await?;
+    let mut rows = rows_of(&batches)?;
+    rows.sort();
+    assert_eq!(rows, ["1", "21"]);
     Ok(())
 }
