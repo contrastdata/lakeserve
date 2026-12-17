@@ -29,7 +29,11 @@ worker will finish. It uses this placement for large scans with at least four ra
 per worker and for small scans spread using [measured CPU costs](performance-tuning.md).
 When rates are equal, the queues have no estimated wait and there is no
 measured CPU price, the coordinator checks a stable split. It first assigns
-ranges in proportion to cores. With load awareness on, it estimates the
+ranges in proportion to cores. Adjusting this split for load requires at
+least one piece per configured scan stream across the workers. With fewer
+pieces, a single slow read can dominate the stage, so under sustained
+pressure the coordinator prices pieces individually.
+With load awareness on and enough pieces, it estimates the
 CPU left by other processes in quarter steps (eighths below half capacity), with a floor of one quarter.
 It applies that estimate to workers shedding load. Before shedding starts it
 can also use it if every worker reports both CPU readings and other processes

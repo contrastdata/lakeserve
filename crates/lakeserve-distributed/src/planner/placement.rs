@@ -233,6 +233,7 @@ impl StagePlanner<'_> {
                 shares,
                 cpu.map(|cpu| (units.iter().map(Unit::bytes).sum(), cpu)),
                 bytes,
+                count,
             ))
         } else {
             None
@@ -599,6 +600,7 @@ pub(super) fn spread_owners(
                 shares.as_deref(),
                 Some((bytes, cpu)),
                 bytes,
+                splits.len(),
             )
             .assign(workers, units)
         }

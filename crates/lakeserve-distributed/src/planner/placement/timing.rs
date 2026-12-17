@@ -126,6 +126,14 @@ fn scan_priors(options: &DistributedOptions, work: Option<(u64, f64)>) -> Priors
     priors
 }
 
+// With less than one piece per scan stream, a split by total bytes
+// cannot count on parallel reads evening out the cost of a large piece.
+// Keep pricing those pieces individually under sustained pressure.
+fn fills_streams(workers: &[WorkerInfo], per_core: usize, pieces: usize) -> bool {
+    let cores: usize = workers.iter().map(|w| w.cores as usize).sum();
+    pieces >= cores.saturating_mul(per_core)
+}
+
 impl<'a> Schedule<'a> {
     pub(super) fn new(
         cluster: &'a crate::cluster::Cluster,
@@ -134,15 +142,18 @@ impl<'a> Schedule<'a> {
         shares: Option<&[f64]>,
         work: Option<(u64, f64)>,
         projected: u64,
+        pieces: usize,
     ) -> Self {
         let reports = cluster.routing();
         let report_for =
             |worker: &WorkerInfo| reports.get(&worker.id).map(|report| &*report.routing);
         let constrained = capacity_reduced(workers, shares, report_for);
+        let splittable = work.is_none()
+            && options.fanout_load_aware
+            && fills_streams(workers, options.scan_partitions_per_core, pieces);
         // Check even during another worker's release hold. The external
         // load may have moved before the old worker gets its share back.
-        let early =
-            work.is_none() && options.fanout_load_aware && external_pressure(workers, report_for);
+        let early = splittable && external_pressure(workers, report_for);
         let priors = scan_priors(options, work);
         let queues = workers
             .iter()
@@ -161,7 +172,7 @@ impl<'a> Schedule<'a> {
                 } else {
                     0.0
                 };
-                let available = if work.is_none() {
+                let available = if splittable {
                     scan_share(early || share < 1.0, report)
                 } else {
                     capacity(share, report)
@@ -184,7 +195,7 @@ impl<'a> Schedule<'a> {
         Self {
             locality: cluster.locality(),
             queues,
-            uniform: work.is_none(),
+            uniform: work.is_none() && (!constrained || splittable),
             projected,
             early,
         }
@@ -676,6 +687,15 @@ mod tests {
         } else {
             reports(w)
         }));
+    }
+
+    #[test]
+    fn a_weighted_split_needs_enough_pieces_for_the_scan_streams() {
+        let workers = [worker("a", 2), worker("b", 4), worker("c", 3)];
+        assert!(!fills_streams(&workers, 4, 35));
+        assert!(fills_streams(&workers, 4, 36));
+        assert!(fills_streams(&workers, 1, 9));
+        assert!(!fills_streams(&workers, usize::MAX, 36));
     }
 
     #[test]
