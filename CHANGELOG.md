@@ -23,7 +23,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - On a single server, large local Parquet scans can split an exact integer
   `count(DISTINCT)` across partitions even when many rows share one grouping key.
-  The default `auto` mode uses statistics already read from the files.
+  This includes filtered scans grouped by an integer, a string or both when the
+  count is the only aggregate. The default `auto` mode uses statistics already
+  read from the files.
   Set `optimizer.enable_single_distinct_to_group_by = false` to disable the rewrite.
 
 - With peer reads, large unbucketed S3 scans and smaller scans split using measured CPU
