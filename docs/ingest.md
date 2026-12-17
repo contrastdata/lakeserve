@@ -521,7 +521,10 @@ curl -sS "$batch" -H 'Content-Type: application/x-ndjson' --data-binary @batch.j
   Never silently rebind a pending request to a replacement table. Missing or repeated
   fields give `400`. Older servers reject the extra query parameters.
 
-The checkpoint and files commit in the same Iceberg update. Each producer uses one
+The checkpoint and files commit in the same Iceberg update. A producer follows
+the table's ordinary batching policy. For a single job the coordinator includes
+the checkpoint in the existing commit. For a shared snapshot it advances all
+checkpoints together. Each producer uses one
 reserved `__lakeserve.producer.v1.*` table property, overwritten on each advance.
 Up to 1,024 producers can write to a table over its lifetime. Reuse them across
 batches. The server refuses new producers at capacity and never evicts a checkpoint.

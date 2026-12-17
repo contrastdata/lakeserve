@@ -443,7 +443,7 @@ fn table_properties(retries: u32) -> Vec<(String, String)> {
     ]
 }
 
-fn data_file() -> DataFile {
+pub(super) fn data_file() -> DataFile {
     DataFile {
         content: DataContentType::Data,
         file_path: DATA_FILE.to_string(),

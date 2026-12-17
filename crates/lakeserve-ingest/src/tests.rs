@@ -127,9 +127,9 @@ impl Append for Fake {
         table: &TableKey,
         work: &Arc<Work>,
         files: Self::Files,
-        _: Vec<Self::Checkpoint>,
+        checkpoints: Vec<Self::Checkpoint>,
     ) -> Result<i64, Failed> {
-        self.append(table, work, files).await
+        self.append(table, work, files, checkpoints).await
     }
 
     async fn append(
@@ -137,6 +137,7 @@ impl Append for Fake {
         table: &TableKey,
         _work: &Arc<Work>,
         batches: Vec<RecordBatch>,
+        _checkpoints: Vec<Self::Checkpoint>,
     ) -> Result<i64, Failed> {
         let started = Instant::now();
         self.gate.acquire().await.unwrap().forget();
@@ -821,9 +822,9 @@ async fn losing_a_writer_after_publication_never_strands_or_replays_rows() {
             table: &TableKey,
             work: &Arc<Work>,
             files: Self::Files,
-            _: Vec<Self::Checkpoint>,
+            checkpoints: Vec<Self::Checkpoint>,
         ) -> Result<i64, Failed> {
-            self.append(table, work, files).await
+            self.append(table, work, files, checkpoints).await
         }
 
         async fn append(
@@ -831,8 +832,9 @@ async fn losing_a_writer_after_publication_never_strands_or_replays_rows() {
             table: &TableKey,
             work: &Arc<Work>,
             batches: Vec<RecordBatch>,
+            checkpoints: Vec<Self::Checkpoint>,
         ) -> Result<i64, Failed> {
-            let id = self.0.append(table, work, batches).await?;
+            let id = self.0.append(table, work, batches, checkpoints).await?;
             if id == 1 {
                 panic!("lost the first reply after publishing the snapshot");
             }

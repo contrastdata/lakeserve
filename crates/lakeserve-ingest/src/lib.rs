@@ -107,6 +107,7 @@ pub trait Append: Send + Sync + 'static {
     ) -> Result<i64, Self::Error>;
 
     /// Writes `batches` into `table` and commits them as one snapshot, whose id it returns.
+    /// Advance the same checkpoints as [`Self::publish`] in that commit.
     /// The work runs as queries of `work`, the table's, so that it is ranked by what the
     /// table's inserts did before. It fails as if the table were not found if the table no
     /// longer has its UUID.
@@ -115,6 +116,7 @@ pub trait Append: Send + Sync + 'static {
         table: &TableKey,
         work: &Arc<Work>,
         batches: Vec<RecordBatch>,
+        checkpoints: Vec<Self::Checkpoint>,
     ) -> Result<i64, Self::Error>;
 }
 
