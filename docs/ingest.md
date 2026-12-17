@@ -278,7 +278,8 @@ The benchmark prebuilds the requests and times the writes through the last reply
 `--wide` uses a random 96-byte string and a random integer key. Omit it for a short
 string derived from the row ID. `--body-bytes` chooses the length of the Arrow string,
 using 64 log templates with a unique suffix or random text with `--wide`. Pass
-`--no-reader` to isolate inserts.
+`--no-reader` to isolate inserts. Add `--producer` to use one producer per client
+and replay each client's last successful request outside the timing interval.
 
 For a paced load, this example schedules 64 requests per second. Each has 4 MiB
 of uncompressed column values and string offsets. Allow about 2.25 GiB of client
@@ -397,13 +398,15 @@ accepted can still commit. Memory limits apply independently of maintenance.
 ## Failures and restarts
 
 The server does not journal waiting rows. If the connection is lost before the answer arrives,
-the statement may already have committed, or may still commit. Retrying can duplicate its rows.
+the statement may already have committed, or may still commit. Retrying can duplicate its
+rows unless you used [producer retries](#producer-retries) on the original HTTP request.
+With a producer, resend the pending batch unchanged even after an unknown outcome.
 
 - **Concurrent metadata updates** can exhaust the table's Iceberg `commit.retry.*`
   budget. When the server confirms the buffered snapshot was never published, it
   reports a serialization failure (PostgreSQL `40001`, HTTP `503` with `Retry-After`,
   Spark Connect `UNAVAILABLE`). A client may retry those statements after the delay.
-  A lost response or unknown outcome does not establish that a retry is safe.
+  Without a producer, a lost response or unknown outcome does not establish that a retry is safe.
 - **A failed commit** fails every statement in it with the same error, and none of their rows are
   in the table. A commit whose state is unknown fails them all with `commit state unknown` (see
   [consistency](consistency.md#failed-writes)).
@@ -459,6 +462,7 @@ curl -sS 'http://127.0.0.1:15080/v1/ingest?table=default.events' \
 | `400` | The `table` parameter is missing or not a table name, the body does not decode, or its rows do not fit the table. |
 | `404` | The table does not exist, or was dropped or replaced before the rows committed. |
 | `408` | No body data arrived for 30 seconds. The request did not enter the queue. |
+| `409` | The [producer](#producer-retries) named another table UUID, skipped or reused a sequence, or changed the body of a retry. |
 | `413` | One representation of the insert exceeds the server budget. Split the request. |
 | `415` | The body's `Content-Type` or `Content-Encoding` is not one of those above. |
 | `503` | The insert was refused (see [above](#when-an-insert-is-refused)), or admission refused the request. When the server names a delay, the response has `retry_after_ms` and `Retry-After`. |
@@ -467,6 +471,65 @@ Other errors have the shape of [`POST /v1/query`](http-api.md#status-codes)'s, w
 `null`: all requests run in one session of the server's own, with the default settings, which
 counts once against `spark.max_sessions`. The request passes the same host, origin and
 password checks.
+
+### Producer retries
+
+For a feed that needs to survive lost replies, give each ordered stream a stable UUID.
+A stream can be a source partition or a worker with a durable input queue. Keep one
+batch outstanding per stream. Use separate streams for concurrency. The server supports
+this by default. An ordinary POST without a producer still appends on every success.
+
+First look up the table identity and the last committed batch for this stream. Use
+a fresh producer for this example. Keep its UUID across reconnects and restarts.
+
+```sh
+url='http://127.0.0.1:15080/v1/ingest?table=default.events'
+producer=$(uuidgen)
+stream="$url&producer=$producer"
+curl -fsS "$stream"
+```
+
+```json
+{"table_uuid":"3cc3fd33-a5e4-4829-979a-17ec872ba644","producer":"f837f9b4-35f1-48c9-bb55-fdd196f13d82","checkpoint":null}
+```
+
+Save the returned table UUID with the producer, sequence, body and source position
+**before** sending. Start at zero. Here `table_uuid` is the value from the example.
+
+```sh
+table_uuid=3cc3fd33-a5e4-4829-979a-17ec872ba644
+batch="$stream&table_uuid=$table_uuid&sequence=0"
+printf '%s\n' '{"id":1,"kind":"click"}' > batch.jsonl
+curl -sS "$batch" -H 'Content-Type: application/x-ndjson' --data-binary @batch.jsonl
+```
+
+- A successful POST includes `table_uuid`, `producer` and `sequence` alongside
+  `rows` and `snapshot_id`. After success, durably advance the input position and
+  increment the unsigned 64-bit sequence by one. Sending identical rows under
+  the next sequence appends them again. Batches must contain at least one row.
+- On a disconnect, timeout, `503` or unknown commit state, retry **the same POST**.
+  Respect `Retry-After` and back off with jitter. Preserve the body bytes (including
+  compression), format and content encoding. HTTP chunk boundaries can change.
+  A matching retry of the latest committed sequence returns its original row count
+  and snapshot ID without writing files. An overlapping attempt may receive `503`.
+- GET now returns a `checkpoint` with `sequence`, `rows` and `snapshot_id`. It shows
+  committed progress only. An earlier attempt may still publish after the lookup.
+  Recover an outstanding request by replaying it. Never infer failure from a missing
+  checkpoint, skip an uncertain batch or switch producer IDs to get past an error.
+- Stop and reconcile on `409`. Older sequences, gaps and reuse of the latest sequence
+  with different input are rejected. Dropping and recreating a table changes its UUID.
+  Never silently rebind a pending request to a replacement table. Missing or repeated
+  fields give `400`. Older servers reject the extra query parameters.
+
+The checkpoint and files commit in the same Iceberg update. Each producer uses one
+reserved `__lakeserve.producer.v1.*` table property, overwritten on each advance.
+Up to 1,024 producers can write to a table over its lifetime. Reuse them across
+batches. The server refuses new producers at capacity and never evicts a checkpoint.
+Snapshot expiration and compaction
+leave progress intact, so the original snapshot ID can outlive the snapshot.
+Deleting or overwriting rows does not reset progress. Writers must preserve these
+properties. Restoring older metadata can rewind progress and requires reconciliation.
+This protocol does not deduplicate across producers, sequences or tables.
 
 ### Upload memory
 

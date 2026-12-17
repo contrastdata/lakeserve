@@ -565,6 +565,14 @@ pub(crate) fn prepare_empty_table_replacement(
     replacement_metadata.default_spec_id = partition_spec.spec_id();
     replacement_metadata.last_partition_id = last_partition_id;
     replacement_metadata.properties = table_properties;
+    // Replacement preserves the UUID, so it must also preserve the retry fence.
+    replacement_metadata.properties.extend(
+        previous_metadata
+            .properties
+            .iter()
+            .filter(|(k, _)| crate::producer::is_checkpoint_property(k))
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
     replacement_metadata.current_snapshot_id = Some(-1);
     replacement_metadata.next_row_id = next_row_id;
     replacement_metadata.metadata_log.push(previous_entry);

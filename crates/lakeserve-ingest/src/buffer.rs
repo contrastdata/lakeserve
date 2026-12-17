@@ -286,6 +286,7 @@ impl<A: Append> Table<A> {
 }
 
 struct Statement<A: Append> {
+    checkpoint: Option<Box<A::Checkpoint>>,
     batches: Vec<RecordBatch>,
     reservation: Reservation<A>,
     answer: oneshot::Sender<Result<i64, InsertError<A::Error>>>,
@@ -667,10 +668,22 @@ impl<A: Append> Input<A> {
     /// Convert the input credit into the fitted rows' reservation. Check the
     /// current policy again in case it changed while the statement arrived.
     pub async fn insert(
+        self,
+        policy: BatchPolicy,
+        fitted: FittedRows,
+        rows: u64,
+    ) -> Result<Committed, InsertError<A::Error>> {
+        self.insert_with_checkpoint(policy, fitted, rows, None)
+            .await
+    }
+
+    /// Keep progress with the rows until their publication, even on disconnect.
+    pub async fn insert_with_checkpoint(
         mut self,
         policy: BatchPolicy,
         fitted: FittedRows,
         rows: u64,
+        checkpoint: Option<A::Checkpoint>,
     ) -> Result<Committed, InsertError<A::Error>> {
         self.resize(fitted.bytes, 0)?;
         if fitted.bytes > policy.buffer_bytes
@@ -707,6 +720,7 @@ impl<A: Append> Input<A> {
             table,
             policy,
             Statement {
+                checkpoint: checkpoint.map(Box::new),
                 batches,
                 reservation,
                 answer,
@@ -954,6 +968,15 @@ impl<A: Append> Inner<A> {
         mut group: Group<A>,
         deadline: Option<Instant>,
     ) -> bool {
+        // A single job with checkpoints also needs the one-shot publisher.
+        // Never extend the collection window for it.
+        let deadline = deadline.or_else(|| {
+            group
+                .statements
+                .iter()
+                .any(|s| s.checkpoint.is_some())
+                .then(Instant::now)
+        });
         let result = match deadline {
             Some(until) => self.staged(table, &mut group, until).await,
             None => {
@@ -1122,8 +1145,15 @@ impl<A: Append> Inner<A> {
                 Some(permit) => permit,
                 None => self.append.admit().await?,
             };
+            let checkpoints = statements
+                .iter_mut()
+                .filter_map(|s| s.checkpoint.take().map(|c| *c))
+                .collect();
             let started = Instant::now();
-            let result = self.append.publish(key, &table.work, files).await;
+            let result = self
+                .append
+                .publish(key, &table.work, files, checkpoints)
+                .await;
             published_in = started.elapsed();
             result
         }

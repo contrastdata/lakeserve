@@ -10,6 +10,7 @@
 //! commit has ended. Spark Connect, PostgreSQL and HTTP statements all come here, through
 //! [`buffered`], and `POST /v1/ingest` through [`buffered_rows`].
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,7 @@ use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_iceberg::buffered_append::{CommitConflict, bufferable_append, buffered_append};
 use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_iceberg::physical_plan::commit::commit_exec::StagedAppend;
+use lakeserve_iceberg::producer::ProducerBatch;
 pub use lakeserve_ingest::BufferStats;
 use lakeserve_ingest::{
     Append, BatchPolicy, Buffer, BufferOptions, Committed, FittedRows, InsertError, InsertPressure,
@@ -50,6 +52,7 @@ use lakeserve_memory::Tracked;
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_plan::{NamedPlan, plan_replannable};
 use lakeserve_session::session_manager::SessionManager;
+use uuid::Uuid;
 
 use crate::entrypoint::AdmissionControl;
 use crate::error::SparkResult;
@@ -86,6 +89,7 @@ struct Started {
 /// The server's buffer of inserted rows, which every session reaches as a session extension.
 pub struct AsyncInserts {
     buffer: Buffer<SessionAppend>,
+    producers: Mutex<HashSet<(Uuid, Uuid)>>,
     /// The commits' session, once the server's sessions exist.
     sessions: Arc<Mutex<Option<Started>>>,
 }
@@ -114,6 +118,7 @@ impl AsyncInserts {
             MemoryConsumer::new("buffered inserts").register(memory_pool),
         ));
         Arc::new(Self {
+            producers: Mutex::default(),
             buffer: Buffer::new(append, Box::new(pressure), memory, options),
             sessions,
         })
@@ -158,6 +163,36 @@ impl AsyncInserts {
         self.buffer.options().max_size
     }
 
+    /// Avoid mixing two attempts for one producer into the same writer. This
+    /// is only admission control. After disconnects or across coordinators the
+    /// Iceberg commit still checks every sequence independently.
+    pub(crate) fn claim(&self, table: Uuid, producer: Uuid) -> Result<impl Drop + '_> {
+        struct Claim<'a>(&'a AsyncInserts, (Uuid, Uuid));
+        impl Drop for Claim<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .producers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&self.1);
+            }
+        }
+        let key = (table, producer);
+        if !self
+            .producers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key)
+        {
+            return Err(DataFusionError::External(Box::new(UnavailableError {
+                message: "producer has an insert in flight".into(),
+                admission_reason: Some("INSERT_REFUSED"),
+                retry_after: Some(self.buffer.options().retry_after),
+            })));
+        }
+        Ok(Claim(self, key))
+    }
+
     /// Hold the target's place before receiving any data. Its policy is
     /// resolved again when fitting, along with the schema and table identity.
     pub(crate) fn upload(
@@ -179,7 +214,11 @@ impl AsyncInserts {
             .buffer
             .begin_input(key, policy, bytes)
             .map_err(insert_error)?;
-        Ok(Upload { input, limit })
+        Ok(Upload {
+            input,
+            limit,
+            batch: None,
+        })
     }
 
     pub(crate) async fn closing(&self) -> DataFusionError {
@@ -205,6 +244,7 @@ impl From<UploadTooLarge> for DataFusionError {
 }
 
 pub(crate) struct Upload {
+    pub(crate) batch: Option<ProducerBatch>,
     input: lakeserve_ingest::Input<SessionAppend>,
     limit: usize,
 }
@@ -493,6 +533,15 @@ impl Prepared {
         };
         let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
         let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
+        let mut checkpoint = upload.as_mut().and_then(|u| u.batch.take());
+        if let Some(batch) = &mut checkpoint {
+            if rows == 0 {
+                return Err(DataFusionError::Plan(
+                    "a producer batch must have at least one row".into(),
+                ));
+            }
+            batch.rows = rows;
+        }
         if rows == 0 {
             return Ok((0, None));
         }
@@ -507,16 +556,27 @@ impl Prepared {
                 .check_direct_insert(&key)
                 .await
                 .map_err(insert_error)?;
-            let snapshot_id = commit_rows(&with_work(ctx, &work), &key, fitted.into_batches())
-                .await
-                .map_err(report)?;
+            let ctx = with_work(ctx, &work);
+            let result = match checkpoint {
+                None => commit_rows(&ctx, &key, fitted.into_batches()).await,
+                Some(batch) => {
+                    let files = stage_rows(&ctx, &key, fitted.into_batches(), None).await?;
+                    publish_rows(&ctx, files, vec![batch]).await
+                }
+            };
+            let snapshot_id = result.map_err(report)?;
             return Ok((rows, Some(Committed { snapshot_id })));
         }
         if let Some(execution) = execution.upgrade() {
             execution.release_admission();
         }
         let committed = match upload {
-            Some(upload) => upload.input.insert(policy, fitted, rows).await,
+            Some(upload) => {
+                upload
+                    .input
+                    .insert_with_checkpoint(policy, fitted, rows, checkpoint)
+                    .await
+            }
             None => {
                 inserts
                     .buffer
@@ -643,6 +703,7 @@ impl SessionAppend {
 impl Append for SessionAppend {
     type Error = DataFusionError;
     type Files = StagedAppend;
+    type Checkpoint = ProducerBatch;
 
     async fn admit(&self) -> Result<Box<dyn Send + Sync>> {
         (self.admission)(None).await
@@ -656,12 +717,7 @@ impl Append for SessionAppend {
         previous: Option<Self::Files>,
     ) -> Result<Staged<Self::Files>> {
         let ctx = with_work(&self.session().await?, work);
-        let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
-        let plan = append_plan(&ctx, table, batches, previous.as_ref()).await?;
-        let (physical, ..) = plan_replannable(&ctx, NamedPlan { plan, fields: None })
-            .await
-            .map_err(plan_error)?;
-        let files = StagedAppend::write(previous, &ctx, physical, rows).await?;
+        let files = stage_rows(&ctx, table, batches, previous).await?;
         Ok(Staged {
             count: files.file_count(),
             bytes: files.bytes(),
@@ -676,14 +732,10 @@ impl Append for SessionAppend {
         _table: &TableKey,
         work: &Arc<Work>,
         files: Self::Files,
+        checkpoints: Vec<ProducerBatch>,
     ) -> Result<i64> {
         let ctx = with_work(&self.session().await?, work);
-        let stream = ctx
-            .extension::<JobService>()?
-            .runner()
-            .execute(&ctx, files.into_commit()?)
-            .await?;
-        committed_snapshot(&collect(stream).await?)
+        publish_rows(&ctx, files, checkpoints).await
     }
 
     async fn append(
@@ -695,6 +747,33 @@ impl Append for SessionAppend {
         let ctx = with_work(&self.session().await?, work);
         commit_rows(&ctx, table, batches).await
     }
+}
+
+async fn stage_rows(
+    ctx: &SessionContext,
+    table: &TableKey,
+    batches: Vec<RecordBatch>,
+    previous: Option<StagedAppend>,
+) -> Result<StagedAppend> {
+    let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
+    let plan = append_plan(ctx, table, batches, previous.as_ref()).await?;
+    let (physical, ..) = plan_replannable(ctx, NamedPlan { plan, fields: None })
+        .await
+        .map_err(plan_error)?;
+    StagedAppend::write(previous, ctx, physical, rows).await
+}
+
+async fn publish_rows(
+    ctx: &SessionContext,
+    files: StagedAppend,
+    checkpoints: Vec<ProducerBatch>,
+) -> Result<i64> {
+    let stream = ctx
+        .extension::<JobService>()?
+        .runner()
+        .execute(ctx, files.into_commit(checkpoints)?)
+        .await?;
+    committed_snapshot(&collect(stream).await?)
 }
 
 /// Commits `batches` to `table` in the session of `ctx` with an ordinary insert plan, provided

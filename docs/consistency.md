@@ -27,6 +27,11 @@ What a statement can rely on, and what a client must do when one fails.
   (PostgreSQL `40001`). A lost answer leaves the outcome uncertain. A server that stops
   drains its buffer. A crash loses uncommitted rows.
 
+- **Producer retries.** An HTTP insert with a [producer and sequence](ingest.md#producer-retries)
+  records its progress in the same atomic update as its snapshot. Resending the same
+  pending batch is safe even after an unknown outcome. A retry cannot append that
+  sequence again. This requires a stable table UUID and preserved producer properties.
+
 ## Failed writes
 
 A failed write did not commit, unless its error says `commit state unknown`. Then a catalog or
