@@ -422,6 +422,52 @@ async fn inverted_range_reads_cache_only_requested_pages_and_fail_open() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_phrase_opens_distinct_words_together_but_keeps_repeated_offsets() {
+    use std::time::Duration;
+
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    let store: Arc<dyn ObjectStore> = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_get_per_call: Duration::from_millis(100),
+            ..Default::default()
+        },
+    ));
+    let meta = inverted_object();
+    let path = sidecar_path(&meta.location).unwrap();
+    let values = [Some("a b c a d"), Some("a c b a d")].repeat(32_768);
+    let bytes = inverted_index(&meta, 2, Analyzer::Text, &values);
+    assert!(bytes.len() > 32 << 10);
+    store.put(&path, bytes.into()).await.unwrap();
+    // A zero-sized cache must not hide a second read of 'a'. Each request
+    // takes 100 ms on the paused clock, so only one wave fits.
+    let cache = index_cache(0);
+    let hits = probe(
+        &store,
+        &ObjectStoreUrl::local_filesystem(),
+        &meta,
+        values.len() as u64,
+        2,
+        &inverted::Lookup::phrase("a b c a d", 16).unwrap(),
+        &cache,
+    )
+    .await
+    .unwrap();
+    assert!(!hits.needs_recheck);
+    let rows = tokio::time::timeout(Duration::from_millis(150), hits.selection())
+        .await
+        .unwrap()
+        .unwrap();
+    let mask = rows.as_mask().unwrap();
+    assert!(
+        mask.iter()
+            .enumerate()
+            .all(|(i, bit)| bit == i.is_multiple_of(2))
+    );
+}
+
 #[tokio::test]
 async fn phrases_keep_order_and_require_complete_positions() {
     use super::inverted::Lookup;
