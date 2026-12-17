@@ -68,12 +68,17 @@ pub(crate) fn leaf_group_statistics(
 
 /// The name in the table's schema of the column that output column `index` of a scan reads.
 pub(crate) fn table_column(config: &FileScanConfig, index: usize) -> Option<String> {
-    let index = match config.file_source.projection() {
-        Some(projection) => column_of(&projection.iter().nth(index)?.expr)?.index(),
-        None => index,
-    };
+    let index = table_index(config, index)?;
     let schema = config.file_source.table_schema().table_schema();
     (index < schema.fields().len()).then(|| schema.field(index).name().clone())
+}
+
+/// The table schema index of the scan's output column `index`.
+pub(crate) fn table_index(config: &FileScanConfig, index: usize) -> Option<usize> {
+    match config.file_source.projection() {
+        Some(projection) => Some(column_of(&projection.iter().nth(index)?.expr)?.index()),
+        None => Some(index),
+    }
 }
 
 /// A table's columns, sorted and distinct, with their distinct values.

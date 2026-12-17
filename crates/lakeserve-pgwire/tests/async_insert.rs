@@ -2511,3 +2511,56 @@ fn expansion_is_bounded_across_representations_and_never_enqueues_partial_rows()
         })
     });
 }
+
+#[test]
+fn staged_producers_and_an_ordinary_statement_share_one_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::ZERO, 16 << 20);
+    let path = dir.path().to_path_buf();
+    run(&config, || {
+        with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
+            let client = connect(at.pg).await;
+            client
+                .batch_execute(
+                    "CREATE TABLE events (id BIGINT) USING iceberg TBLPROPERTIES (\
+                 'lakeserve.ingest.write-bytes'='1',\
+                 'lakeserve.ingest.batch-wait-ms'='30000',\
+                 'lakeserve.ingest.batch-statements'='3')",
+                )
+                .await
+                .unwrap();
+            let meta = latest_metadata(&path, "events");
+            let uuid = meta["table-uuid"].as_str().unwrap();
+            let query = |p| {
+                format!(
+                    "events&table_uuid={uuid}&producer=9a1d3000-b8b3-49a7-9566-6fb3af3629a{p}&sequence=0"
+                )
+            };
+            let a = query(1);
+            let b = query(2);
+            let body = br#"{"id":1}"#;
+            let send = a.clone();
+            let first = tokio::spawn(async move { ingest(at.http, &send, &[NDJSON], body).await });
+            while inserts.stats().writer_jobs == 0 {
+                assert!(!first.is_finished());
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(ingest(at.http, &a, &[NDJSON], body).await.0, 503);
+            assert!(snapshots(&path, "events").is_empty());
+            let (second, ordinary) = tokio::join!(
+                ingest(at.http, &b, &[NDJSON], body),
+                affected(&client, "INSERT INTO events VALUES (2)"),
+            );
+            let first = first.await.unwrap();
+            assert_eq!(ordinary.unwrap(), 1);
+            assert_eq!((first.0, second.0), (200, 200));
+            assert_eq!(first.1["snapshot_id"], second.1["snapshot_id"]);
+            assert_eq!(ingest(at.http, &a, &[NDJSON], body).await, first);
+            assert_eq!(ingest(at.http, &b, &[NDJSON], body).await, second);
+            assert_eq!(value(&client, "SELECT count(*) FROM events").await, "3");
+            assert_eq!(snapshots(&path, "events").len(), 1);
+            assert_eq!(inserts.stats().statements, 3);
+            assert_eq!(inserts.stats().buffered_bytes, 0);
+        })
+    });
+}

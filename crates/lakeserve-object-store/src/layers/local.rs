@@ -3,9 +3,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use bytes::Bytes;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::BoxStream;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
@@ -19,8 +22,9 @@ use object_store::{
 /// small from the page cache takes less than handing it to another thread and back.
 const READ_IN_PLACE: u64 = 1 << 20;
 
-/// Local files, read in place by calls that read at most [`READ_IN_PLACE`] bytes of ranges.
-/// A read in place that fails is made again by the local file system, for its error.
+/// Local files, read in place by calls that read at most [`READ_IN_PLACE`] bytes of ranges, or
+/// more that the page cache holds. A read in place that fails is made again by the local file
+/// system, for its error.
 ///
 /// A write is durable when it returns: a put syncs its bytes before they take the object's name
 /// and then the directory that names it, and a multipart upload syncs its file and directory when
@@ -30,6 +34,75 @@ const READ_IN_PLACE: u64 = 1 << 20;
 #[derive(Debug, Default)]
 pub struct LocalFiles {
     inner: LocalFileSystem,
+    reads: Reads,
+}
+
+/// The bytes of ranges of a file, or `None` if they could not all be read.
+type DiskRead = Shared<BoxFuture<'static, Option<Arc<Vec<Bytes>>>>>;
+
+/// A file and ranges of it.
+type ReadKey = (PathBuf, Vec<Range<u64>>);
+
+/// The reads from disk in progress, by file and ranges, which a read of the same ranges of the
+/// same file joins: the parts of a range of row groups read the same column chunks at once.
+/// Reading them once copies them once, and the disk serves them in large requests rather than
+/// the small ones that readers of the same uncached pages at once split them into.
+#[derive(Default)]
+struct Reads(Mutex<std::collections::HashMap<ReadKey, DiskRead>>);
+
+impl fmt::Debug for Reads {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reads").finish_non_exhaustive()
+    }
+}
+
+/// Forgets a read when the last of its readers is done with it or gives it up.
+struct Joined<'a> {
+    reads: &'a Reads,
+    key: ReadKey,
+    read: DiskRead,
+}
+
+impl Drop for Joined<'_> {
+    fn drop(&mut self) {
+        let mut reads = self.reads.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // The map and this reader hold the read: no other reader is waiting for it.
+        if reads
+            .get(&self.key)
+            .is_some_and(|read| read.ptr_eq(&self.read))
+            && self.read.strong_count() == Some(2)
+        {
+            reads.remove(&self.key);
+        }
+    }
+}
+
+impl Reads {
+    /// Reads `ranges` of the file at `path` from disk, or joins a read of them in progress.
+    async fn read(&self, path: PathBuf, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+        let key = (path, ranges.to_vec());
+        let read = {
+            let mut reads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            reads
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    let (path, ranges) = key.clone();
+                    tokio::task::spawn_blocking(move || read_ranges(&path, &ranges, true))
+                        .map(|read| read.ok().flatten().map(Arc::new))
+                        .boxed()
+                        .shared()
+                })
+                .clone()
+        };
+        let joined = Joined {
+            reads: self,
+            key,
+            read,
+        };
+        let bytes = joined.read.clone().await;
+        drop(joined);
+        bytes.map(|bytes| bytes.as_ref().clone())
+    }
 }
 
 impl LocalFiles {
@@ -39,18 +112,92 @@ impl LocalFiles {
 
     /// The bytes of `ranges` of the file at `location`, or `None` if they could not all be read.
     fn read_in_place(&self, location: &Path, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
-        let mut file = File::open(self.inner.path_to_filesystem(location).ok()?).ok()?;
+        read_ranges(
+            &self.inner.path_to_filesystem(location).ok()?,
+            ranges,
+            false,
+        )
+    }
+
+    /// The bytes of `ranges` of the file at `location` if the page cache holds them all, read
+    /// without waiting for the disk; `None` if any is not cached, or cannot be read so.
+    #[cfg(target_os = "linux")]
+    fn read_cached(&self, location: &Path, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+        use std::os::fd::AsRawFd;
+        let file = File::open(self.inner.path_to_filesystem(location).ok()?).ok()?;
+        let fd = file.as_raw_fd();
         ranges
             .iter()
             .map(|range| {
-                let mut bytes = vec![0; usize::try_from(range.end.checked_sub(range.start)?).ok()?];
-                file.seek(SeekFrom::Start(range.start)).ok()?;
-                file.read_exact(&mut bytes).ok()?;
+                let len = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
+                let mut bytes = Vec::<u8>::with_capacity(len);
+                let mut read = 0;
+                while read < len {
+                    let iov = libc::iovec {
+                        // SAFETY: `read < len`, within the capacity of `bytes`.
+                        iov_base: unsafe { bytes.as_mut_ptr().add(read) }.cast(),
+                        iov_len: len - read,
+                    };
+                    let offset = libc::off_t::try_from(range.start + read as u64).ok()?;
+                    // SAFETY: `iov` addresses the spare capacity of `bytes`, which outlives the
+                    // call. `RWF_NOWAIT` fails with `EAGAIN` rather than wait for the disk.
+                    let n = unsafe { libc::preadv2(fd, &iov, 1, offset, libc::RWF_NOWAIT) };
+                    // Not cached, the end of the file, or an error: the caller reads again.
+                    if n <= 0 {
+                        return None;
+                    }
+                    read += usize::try_from(n).ok()?;
+                }
+                // SAFETY: the reads above initialized all `len` bytes.
+                unsafe { bytes.set_len(len) };
                 Some(Bytes::from(bytes))
             })
             .collect()
     }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_cached(&self, _location: &Path, _ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+        None
+    }
 }
+
+/// The bytes of `ranges` of the file at `path`, or `None` if they could not all be read. With
+/// `ahead`, the kernel is asked for every range before the first is read.
+fn read_ranges(path: &std::path::Path, ranges: &[Range<u64>], ahead: bool) -> Option<Vec<Bytes>> {
+    let mut file = File::open(path).ok()?;
+    if ahead {
+        read_ahead(&file, ranges);
+    }
+    ranges
+        .iter()
+        .map(|range| {
+            let mut bytes = vec![0; usize::try_from(range.end.checked_sub(range.start)?).ok()?];
+            file.seek(SeekFrom::Start(range.start)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+            Some(Bytes::from(bytes))
+        })
+        .collect()
+}
+
+/// Starts reading `ranges` of `file` into the page cache, which a read of them then waits for.
+#[cfg(target_os = "linux")]
+fn read_ahead(file: &File, ranges: &[Range<u64>]) {
+    use std::os::fd::AsRawFd;
+    for range in ranges {
+        let (Ok(offset), Ok(len)) = (
+            libc::off_t::try_from(range.start),
+            libc::off_t::try_from(range.end.saturating_sub(range.start)),
+        ) else {
+            continue;
+        };
+        // SAFETY: `posix_fadvise` reads only the descriptor, which `file` keeps open. Advice is
+        // a hint: a failure leaves the read that follows to read as it would have.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_WILLNEED) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_ahead(_file: &File, _ranges: &[Range<u64>]) {}
 
 impl fmt::Display for LocalFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -107,6 +254,21 @@ impl ObjectStore for LocalFiles {
             .sum::<u64>();
         if size <= READ_IN_PLACE
             && let Some(bytes) = self.read_in_place(location, ranges)
+        {
+            return Ok(bytes);
+        }
+        // A larger read that the page cache holds is a copy, which takes less than handing it
+        // to a blocking thread and back; one that would wait for the disk goes to such a thread.
+        if size > READ_IN_PLACE
+            && let Some(bytes) = self.read_cached(location, ranges)
+        {
+            return Ok(bytes);
+        }
+        // One that waits for the disk is made once for the readers of the same ranges at once,
+        // and asks the kernel for all of its ranges first, which it then reads in large requests.
+        if size > READ_IN_PLACE
+            && let Ok(path) = self.inner.path_to_filesystem(location)
+            && let Some(bytes) = self.reads.read(path, ranges).await
         {
             return Ok(bytes);
         }
@@ -444,6 +606,48 @@ mod tests {
             );
         }
         assert!(files.read_in_place(&location, &[0..10]).is_some());
+        // The file was just written: the page cache holds it, and a large read copies it from
+        // there. A range past the end is not read so, and goes to the local file system.
+        if cfg!(target_os = "linux") {
+            let cached = files.read_cached(&location, &[(1 << 20)..(3 << 20) + 7]);
+            if let Some(cached) = cached {
+                assert_eq!(cached[0].as_ref(), &content[(1 << 20)..(3 << 20) + 7]);
+            }
+            assert!(
+                files
+                    .read_cached(&location, &[(4 << 20) - 1..(4 << 20) + 1])
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reads_of_the_same_ranges_at_once_share_one_read_and_are_then_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = (0..=255).cycle().take(4 << 20).collect::<Vec<u8>>();
+        let location = file(dir.path(), &content);
+        let files = Arc::new(LocalFiles::new());
+        let path = files.inner.path_to_filesystem(&location).unwrap();
+        let ranges = vec![7..(2 << 20), (3 << 20)..(4 << 20)];
+        let reads = (0..16).map(|_| {
+            let (files, path, ranges) = (Arc::clone(&files), path.clone(), ranges.clone());
+            tokio::spawn(async move { files.reads.read(path, &ranges).await })
+        });
+        for read in futures::future::join_all(reads).await {
+            let read = read.unwrap().unwrap();
+            assert_eq!(read[0].as_ref(), &content[7..(2 << 20)]);
+            assert_eq!(read[1].as_ref(), &content[(3 << 20)..]);
+        }
+        assert!(files.reads.0.lock().unwrap().is_empty());
+        // A range past the end is not read, and is forgotten too.
+        assert!(
+            files
+                .reads
+                .read(path, &[(4 << 20) - 1..(4 << 20) + 1])
+                .await
+                .is_none()
+        );
+        assert!(files.reads.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

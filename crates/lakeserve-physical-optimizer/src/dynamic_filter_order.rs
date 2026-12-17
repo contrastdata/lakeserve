@@ -124,10 +124,24 @@ fn ordered(
     if dynamic.len() < 2 {
         return None;
     }
-    let sizes = ColumnSizes::of(config);
-    let costs = dynamic
+    let read: Vec<Vec<String>> = dynamic
         .iter()
-        .map(|&position| sizes.bytes_per_row(conjuncts[position]))
+        .map(|&position| {
+            let mut names: Vec<String> = collect_columns(conjuncts[position])
+                .iter()
+                .map(|column| column.name().to_owned())
+                .collect();
+            names.sort_unstable();
+            names
+        })
+        .collect();
+    let mut wanted: Vec<&str> = read.iter().flatten().map(String::as_str).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let sizes = ColumnSizes::of(config, &wanted);
+    let costs = read
+        .iter()
+        .map(|names| sizes.bytes_per_row(names))
         .collect::<Option<Vec<_>>>()?;
     let order = cheap_first(&costs, |index| {
         conjuncts[dynamic[index]]
@@ -200,20 +214,23 @@ fn lists_few_keys(
             .is_none_or(|probed| values as f64 <= probed as f64 * MAX_KEPT)
 }
 
-/// The compressed bytes and rows of the top-level columns of the row groups that a scan reads,
-/// by column name, as planning read them from its files' footers.
-struct ColumnSizes {
-    /// Compressed bytes of each column, by name.
-    bytes: HashMap<String, u64>,
+/// The compressed bytes and rows of some top-level columns of the row groups that a scan reads,
+/// as planning read them from its files' footers.
+struct ColumnSizes<'a> {
+    /// Compressed bytes of each column, by name, in the order of the names; `None` for a column
+    /// that no row group read holds.
+    bytes: Vec<(&'a str, Option<u64>)>,
     rows: u64,
     /// Whether every unit of the scan had its row groups planned.
     complete: bool,
 }
 
-impl ColumnSizes {
-    fn of(config: &FileScanConfig) -> Self {
+impl<'a> ColumnSizes<'a> {
+    /// The sizes of the columns named `wanted`, sorted: a table can have hundreds of columns, of
+    /// which the filters read a few.
+    fn of(config: &FileScanConfig, wanted: &[&'a str]) -> Self {
         let mut sizes = Self {
-            bytes: HashMap::new(),
+            bytes: wanted.iter().map(|&name| (name, None)).collect(),
             rows: 0,
             complete: true,
         };
@@ -222,6 +239,10 @@ impl ColumnSizes {
                 sizes.complete = false;
                 continue;
             };
+            let positions: Vec<Option<usize>> = wanted
+                .iter()
+                .map(|name| metadata.columns.iter().position(|column| column == name))
+                .collect();
             // A unit cut from a file reads the row groups that start within its range.
             for group in metadata.row_groups.iter().filter(|group| {
                 unit.range
@@ -229,26 +250,30 @@ impl ColumnSizes {
                     .is_none_or(|range| range.contains(group.offset))
             }) {
                 sizes.rows += group.num_rows;
-                for (column, size) in metadata.columns.iter().zip(&group.column_sizes) {
-                    *sizes.bytes.entry(column.clone()).or_default() += size;
+                for ((_, bytes), position) in sizes.bytes.iter_mut().zip(&positions) {
+                    if let Some(size) = position.and_then(|p| group.column_sizes.get(p)) {
+                        *bytes = Some(bytes.unwrap_or(0) + size);
+                    }
                 }
             }
         }
         sizes
     }
 
-    /// The compressed bytes a row of the columns that `filter` reads takes; `None` if unknown.
-    fn bytes_per_row(&self, filter: &Arc<dyn PhysicalExpr>) -> Option<f64> {
-        if !self.complete || self.rows == 0 {
+    /// The compressed bytes a row of the columns `names` takes; `None` if unknown.
+    fn bytes_per_row(&self, names: &[String]) -> Option<f64> {
+        if !self.complete || self.rows == 0 || names.is_empty() {
             return None;
         }
-        let columns = collect_columns(filter);
-        if columns.is_empty() {
-            return None;
-        }
-        let bytes = columns
+        let bytes = names
             .iter()
-            .map(|column| self.bytes.get(column.name()).copied())
+            .map(|name| {
+                let found = self
+                    .bytes
+                    .binary_search_by(|(column, _)| (*column).cmp(name.as_str()))
+                    .ok()?;
+                self.bytes[found].1
+            })
             .sum::<Option<u64>>()?;
         Some(bytes as f64 / self.rows as f64)
     }

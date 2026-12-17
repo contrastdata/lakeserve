@@ -40,6 +40,7 @@ pub mod options;
 pub mod physical;
 pub mod physical_plan;
 mod procedure;
+pub mod producer;
 pub(crate) mod properties;
 pub(crate) mod row_level_metadata;
 mod row_lineage;

@@ -18,11 +18,11 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, LargeListArray, ListArray, OffsetBufferBuilder,
-    OffsetSizeTrait, new_empty_array,
+    Array, ArrayRef, AsArray, BooleanArray, LargeListArray, ListArray, OffsetSizeTrait,
+    new_empty_array,
 };
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::compute::filter as arrow_filter;
+use datafusion::arrow::compute::{filter as arrow_filter, prep_null_mask_filter};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::utils::adjust_offsets_for_slice;
 use datafusion_common::{Result, ScalarValue, exec_err};
@@ -219,35 +219,41 @@ pub(crate) fn filter_list_values<O: OffsetSizeTrait>(
     predicate: &BooleanArray,
     offsets: &OffsetBuffer<O>,
 ) -> Result<(ArrayRef, OffsetBuffer<O>)> {
-    let num_sublists = offsets.len().saturating_sub(1);
-    let mut builder = OffsetBufferBuilder::<O>::new(num_sublists);
+    // Callers have already removed children of NULL lists and rebased the
+    // offsets. Use the same bitmap for counting and filtering, including when
+    // the predicate itself is a slice with NULLs.
+    let normalized;
+    let predicate = if predicate.null_count() == 0 {
+        predicate
+    } else {
+        normalized = prep_null_mask_filter(predicate);
+        &normalized
+    };
 
-    let has_nulls = predicate.null_count() > 0;
-    for i in 0..num_sublists {
-        let start = offsets[i].as_usize();
-        let end = offsets[i + 1].as_usize();
-        let count = if has_nulls {
-            (start..end)
-                .filter(|&j| predicate.is_valid(j) && predicate.value(j))
-                .count()
-        } else {
-            predicate
-                .values()
-                .slice(start, end - start)
-                .count_set_bits()
-        };
-        builder.push_length(count);
+    // Adapted from DataFusion's prepare_list_filter (apache/datafusion#25754).
+    // Count each complete word once, then mask its prefix at each row end.
+    let chunks = predicate.values().bit_chunks();
+    let mut words = chunks.iter_padded();
+    let mut word = words.next().unwrap_or(0);
+    let mut start = 0;
+    let mut count = 0;
+    let mut ends = Vec::with_capacity(offsets.len());
+    for end in offsets.iter() {
+        let end = end.as_usize();
+        while end - start >= 64 {
+            count += word.count_ones() as usize;
+            start += 64;
+            word = words.next().unwrap_or(0);
+        }
+        let prefix = word & ((1u64 << (end - start)) - 1);
+        ends.push(O::usize_as(count + prefix.count_ones() as usize));
     }
-
-    let new_offsets = builder.finish();
-
-    if new_offsets.last() == offsets.last() {
+    if ends.last() == Some(&offsets.last()) {
         return Ok((Arc::clone(values), offsets.clone()));
     }
 
-    // arrow_filter treats null predicate values as false
     let filtered_values = arrow_filter(values.as_ref(), predicate)?;
-    Ok((filtered_values, new_offsets))
+    Ok((filtered_values, OffsetBuffer::new(ends.into())))
 }
 
 #[cfg(test)]
@@ -331,6 +337,25 @@ mod tests {
 
     fn keep_greater_than_two(list: impl Array + Clone + 'static) -> Result<ArrayRef> {
         eval_filter_on_i32_list(list, &["v"], v().gt(lit(2i32)))
+    }
+
+    #[test]
+    fn sliced_nullable_predicate_crosses_word_and_row_boundaries() -> Result<()> {
+        let flags = BooleanArray::from_iter((0..207).map(|i| (i % 3 != 0).then_some(i % 2 == 0)));
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..200));
+        let lengths = [0, 1, 62, 1, 0, 64, 70, 2, 0];
+        let offsets = OffsetBuffer::<i64>::from_lengths(lengths);
+        for shift in 0..=7 {
+            let pred = flags.slice(shift, 200);
+            let (filtered, result) = filter_list_values(&values, &pred, &offsets)?;
+            let keep = |i: &usize| pred.is_valid(*i) && pred.value(*i);
+            let expected = (0..200).filter(keep).map(|i| i as i32).collect::<Vec<_>>();
+            assert_eq!(filtered.as_ref(), &Int32Array::from(expected));
+            for (&end, &actual) in offsets.iter().zip(result.iter()) {
+                assert_eq!(actual, (0..end as usize).filter(keep).count() as i64);
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -46,9 +46,12 @@ distinct counts), sums, averages, and numeric or temporal minima and maxima.
 Other aggregates keep the original target. Comparing and retaining long
 strings can be expensive, and sketches can grow much larger in fewer
 partitions. The planner also skips ordered aggregates, null-safe joins and
-joins with residual conditions. A scalar function, a cast to a nonnumeric
-type or `TRY_CAST` on incoming rows keeps the original target. A function
-applied only to the final output does not block sizing.
+joins with residual conditions. On incoming rows, a scalar function that
+returns anything but a number, a time or a boolean, or a cast or `TRY_CAST`
+from or to such a type, keeps the original target: formatting and parsing
+strings can cost more per row than the exchange saves. Functions and casts
+that make numbers or times, such as a date part or a length, do not. A
+function applied only to the final output does not block sizing.
 
 Scalar-only aggregates, full sorts, general joins, explicit repartitions,
 ordered or limited sources, unknown input sizes, remote reads and plans that

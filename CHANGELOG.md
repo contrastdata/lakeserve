@@ -8,10 +8,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
-- With [adaptive inserts](docs/ingest.md#writing-files-before-publishing) enabled,
-  a busy table producing small Parquet files can collect more rows per writer.
-  This can increase acknowledgement latency. Adaptive inserts remain off by
-  default. Explicit table triggers keep their existing timing.
+- On a single server, the split `count(DISTINCT)` of large local Parquet scans also
+  applies to filtered scans, and to grouping keys of several columns or of strings
+  whose encoded keys take at most 8 bytes a row. A filtered scan relies on the row and
+  null counts in its files' footers. Set `optimizer.enable_single_distinct_to_group_by
+  = false` to disable the rewrite.
+
+- [Adaptive inserts](docs/ingest.md#writing-files-before-publishing) are on by
+  default. Repeated bursts can commit sooner. Two full writers can share a
+  snapshot when observed file sizes and publication costs justify it. This can
+  change file counts and acknowledgement times. Set `insert.adaptive = false`
+  to restore the previous behavior. Explicit table triggers are unchanged.
 
 - The server now [reserves insert memory](docs/ingest.md#upload-memory) during HTTP
   upload, decompression and fitting. Coordinators cap the shared insert budget at a
@@ -228,6 +235,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
+  reply or a restart. The table records each producer's last sequence with the Iceberg
+  commit. Ordinary requests without a producer retain their existing append semantics.
+
 - Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes), off by default.
   Set `iceberg.text_indexes = true` and use `CREATE INDEX name ON table USING text (column)`
   to index new and rewritten files. `has_token`, `has_token_prefix` and `has_phrase`
@@ -289,6 +300,22 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reattach a path that has since been garbage-collected.
 
 ### Faster
+
+- Planning a query over unchanged local Parquet files whose footers are cached reuses what
+  it derived from each footer, the schema it inferred, the statistics it merged and each
+  file's row-group statistics, instead of deriving them for every query. With the changes
+  below, warm ClickBench queries over its 105-column table on a 192-core server took 24%
+  less time by geometric mean, and the shortest about a third less.
+
+- On a single server reading local Parquet files, a scan leaves out file ranges whose row
+  groups its filters rule out by statistics before opening them. Large reads that the page
+  cache already holds are copied without a thread hop, and concurrent reads of the same
+  uncached ranges share one read that asks the disk for all of them at once.
+
+- [Automatic parallelism](docs/performance-tuning.md#parallelism) keeps resizing an
+  aggregation whose functions or casts make numbers or times, such as a date part or a
+  length. Functions and casts that make or read strings or other types keep the original
+  target.
 
 - When planning parallel Parquet scans, Lakeserve can skip files whose exact statistics
   rule out a filter before splitting the remaining files into row groups. This saves work

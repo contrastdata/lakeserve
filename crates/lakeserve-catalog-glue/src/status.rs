@@ -109,9 +109,10 @@ pub fn table_status(
     let mut properties: BTreeMap<String, String> = metadata
         .properties
         .iter()
+        .chain(&glue.parameters)
+        .filter(|(k, _)| !lakeserve_iceberg::producer::is_checkpoint_property(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    properties.extend(glue.parameters.iter().map(|(k, v)| (k.clone(), v.clone())));
     properties.insert(
         METADATA_LOCATION_KEY.to_string(),
         metadata_location.to_string(),

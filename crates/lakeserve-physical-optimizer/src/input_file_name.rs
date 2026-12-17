@@ -17,7 +17,9 @@ use datafusion::physical_plan::joins::{
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::unnest::UnnestExec;
-use datafusion::physical_plan::{ExecutionPlan, Partitioning, PhysicalExpr};
+use datafusion::physical_plan::{
+    ExecutionPlan, Partitioning, PhysicalExpr, replace_children_if_necessary,
+};
 use lakeserve_common_datafusion::input_file::{
     InputFileMetadata, InputFileMetadataSource, expression_references_input_file_metadata,
     is_input_file_metadata_function, projection_references_input_file_metadata,
@@ -47,32 +49,7 @@ impl PhysicalOptimizerRule for WrapInputFileMetadataSource {
             return Ok(plan);
         }
 
-        plan.transform_up(|plan| {
-            let Some(scan) = plan.downcast_ref::<DataSourceExec>() else {
-                return Ok(Transformed::no(plan));
-            };
-            let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
-                return Ok(Transformed::no(plan));
-            };
-            if config.file_source.is::<InputFileMetadataSource>() {
-                return Ok(Transformed::no(plan));
-            }
-
-            let source = Arc::new(InputFileMetadataSource::try_new(Arc::clone(
-                &config.file_source,
-            ))?) as Arc<dyn FileSource>;
-            let statistics = Statistics::new_unknown(source.table_schema().table_schema());
-            let mut config = FileScanConfigBuilder::from(config.clone())
-                .with_source(source)
-                .with_statistics(statistics)
-                .with_output_ordering(Vec::new())
-                .with_output_partitioning(None)
-                .build();
-            config.constraints = Constraints::default();
-            let scan = scan.clone().with_data_source(Arc::new(config));
-            Ok(Transformed::yes(Arc::new(scan) as Arc<dyn ExecutionPlan>))
-        })
-        .map(|result| result.data)
+        wrap_file_sources(plan, false)
     }
 
     fn name(&self) -> &str {
@@ -82,6 +59,71 @@ impl PhysicalOptimizerRule for WrapInputFileMetadataSource {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// Wraps the file scans below `plan`, except those of a `UnionExec` input that provably cannot
+/// observe the metadata of its siblings.
+///
+/// A function reads the metadata of the scan that its expression is evaluated above. An input of
+/// a union is unrelated to its siblings' functions when no operator above the union has an
+/// expression that reads the metadata (such an expression applies to every input), and neither
+/// the input nor anything below it does. Every other scan is wrapped, as it always was:
+/// `in_metadata_context` records that an operator above already reads the metadata.
+fn wrap_file_sources(
+    plan: Arc<dyn ExecutionPlan>,
+    in_metadata_context: bool,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
+        let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else {
+            return Ok(plan);
+        };
+        if config.file_source.is::<InputFileMetadataSource>() {
+            return Ok(plan);
+        }
+
+        let source = Arc::new(InputFileMetadataSource::try_new(Arc::clone(
+            &config.file_source,
+        ))?) as Arc<dyn FileSource>;
+        let statistics = Statistics::new_unknown(source.table_schema().table_schema());
+        let mut config = FileScanConfigBuilder::from(config.clone())
+            .with_source(source)
+            .with_statistics(statistics)
+            .with_output_ordering(Vec::new())
+            .with_output_partitioning(None)
+            .build();
+        config.constraints = Constraints::default();
+        let scan = scan.clone().with_data_source(Arc::new(config));
+        return Ok(Arc::new(scan));
+    }
+
+    let in_metadata_context = in_metadata_context || node_references_input_file_metadata(&plan)?;
+    let children = plan.children();
+    if children.is_empty() {
+        return Ok(plan);
+    }
+    // Stay conservative at joins. Only a union with a related input and
+    // no metadata above it can conclusively exclude a sibling.
+    let related = if plan.is::<UnionExec>() && !in_metadata_context {
+        let flags = children
+            .iter()
+            .map(|child| plan_references_input_file_metadata(child))
+            .collect::<Result<Vec<_>>>()?;
+        flags.iter().any(|flag| *flag).then_some(flags)
+    } else {
+        None
+    };
+    let inputs = children
+        .into_iter()
+        .enumerate()
+        .map(|(index, child)| {
+            if related.as_ref().is_some_and(|flags| !flags[index]) {
+                Ok(Arc::clone(child))
+            } else {
+                wrap_file_sources(Arc::clone(child), in_metadata_context)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    replace_children_if_necessary(plan, inputs)
 }
 
 /// Pushes scan-metadata projections through operators before repartitioning is enforced.
@@ -559,17 +601,24 @@ fn push_late_metadata_through_file_context(
     push_metadata_through_file_context(plan)
 }
 
+/// Whether an expression of this operator alone reads scan metadata.
+fn node_references_input_file_metadata(node: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+    let mut found = false;
+    node.apply_expressions(&mut |expression| {
+        if expression_references_input_file_metadata(expression) {
+            found = true;
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    })?;
+    Ok(found)
+}
+
 fn plan_references_input_file_metadata(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     let mut found = false;
     plan.apply(|node| {
-        node.apply_expressions(&mut |expression| {
-            if expression_references_input_file_metadata(expression) {
-                found = true;
-                Ok(TreeNodeRecursion::Stop)
-            } else {
-                Ok(TreeNodeRecursion::Continue)
-            }
-        })?;
+        found = node_references_input_file_metadata(node)?;
         Ok(if found {
             TreeNodeRecursion::Stop
         } else {
@@ -1238,6 +1287,104 @@ mod tests {
             })
             .unwrap();
         assert_eq!(scans, 2);
+    }
+
+    fn file_scan() -> Arc<dyn ExecutionPlan> {
+        let scan = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(ParquetSource::new(columns("r").schema())),
+        )
+        .build();
+        DataSourceExec::from_data_source(scan)
+    }
+
+    /// For each file scan of the plan, whether it was wrapped.
+    fn wrapped_scans(plan: &Arc<dyn ExecutionPlan>) -> Vec<bool> {
+        let mut wrapped = Vec::new();
+        plan.apply(|plan| {
+            if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
+                let config = scan.data_source().downcast_ref::<FileScanConfig>().unwrap();
+                wrapped.push(config.file_source.is::<InputFileMetadataSource>());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        wrapped
+    }
+
+    fn wrap(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        WrapInputFileMetadataSource::new()
+            .optimize(plan, &ConfigOptions::default())
+            .unwrap()
+    }
+
+    /// One string column, read from the metadata of the scan below it.
+    fn related_input() -> Arc<dyn ExecutionPlan> {
+        let expression = metadata_expressions().into_iter().next().unwrap().expr;
+        Arc::new(
+            ProjectionExec::try_new(vec![ProjectionExpr::new(expression, "m")], file_scan())
+                .unwrap(),
+        )
+    }
+
+    /// One string column, from a scan that no metadata reaches.
+    fn plain_input() -> Arc<dyn ExecutionPlan> {
+        let expression = Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new()))));
+        Arc::new(
+            ProjectionExec::try_new(vec![ProjectionExpr::new(expression, "m")], file_scan())
+                .unwrap(),
+        )
+    }
+
+    fn union(inputs: Vec<Arc<dyn ExecutionPlan>>) -> Arc<dyn ExecutionPlan> {
+        UnionExec::try_new(inputs).unwrap()
+    }
+
+    /// A projection of the metadata over `input`, which reads no column of it.
+    fn read_metadata_above(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        let expression = metadata_expressions().into_iter().next().unwrap().expr;
+        Arc::new(
+            ProjectionExec::try_new(vec![ProjectionExpr::new(expression, "m")], input).unwrap(),
+        )
+    }
+
+    #[test]
+    fn unrelated_union_inputs_keep_their_scans() {
+        let plan = union(vec![related_input(), plain_input()]);
+        assert_eq!(wrapped_scans(&wrap(plan)), vec![true, false]);
+
+        // A union nested in an unrelated input is unrelated as a whole.
+        let nested = union(vec![plain_input(), plain_input()]);
+        let plan = union(vec![related_input(), nested]);
+        assert_eq!(wrapped_scans(&wrap(plan)), vec![true, false, false]);
+    }
+
+    #[test]
+    fn metadata_above_a_union_reaches_every_input() {
+        let plan = read_metadata_above(union(vec![plain_input(), plain_input()]));
+        assert_eq!(wrapped_scans(&wrap(plan)), vec![true, true]);
+
+        // Unions below the expression are under it as well, even with a related input.
+        let inner = union(vec![related_input(), plain_input()]);
+        let plan = read_metadata_above(union(vec![inner, plain_input()]));
+        assert_eq!(wrapped_scans(&wrap(plan)), vec![true, true, true]);
+    }
+
+    #[test]
+    fn a_union_without_related_inputs_is_wrapped_whole() {
+        // Metadata elsewhere in the plan, as above a join, may still read these scans.
+        let plain = union(vec![plain_input(), plain_input()]);
+        let join = CrossJoinExec::new(plain, related_input());
+        assert_eq!(wrapped_scans(&wrap(Arc::new(join))), vec![true, true, true]);
+    }
+
+    #[test]
+    fn only_unions_leave_inputs_alone() {
+        // The scan beside a related input of a join stays wrapped, as it always was.
+        let related = CrossJoinExec::new(related_input(), plain_input());
+        let unrelated = CrossJoinExec::new(plain_input(), plain_input());
+        let plan = union(vec![Arc::new(related), Arc::new(unrelated)]);
+        assert_eq!(wrapped_scans(&wrap(plan)), vec![true, true, false, false]);
     }
 
     #[test]

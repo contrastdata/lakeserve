@@ -5,6 +5,9 @@
 //! `Content-Encoding: gzip`. The answer comes once the rows are committed:
 //! `{"table": ..., "rows": N, "snapshot_id": S}`.
 //!
+//! An optional producer, table UUID and sequence identify a retryable batch.
+//! GET returns committed progress. Conflicting retries receive 409.
+//!
 //! Errors have the shape of `/v1/query`'s: 400 for a body or rows that do not fit the table, 404
 //! for a table that does not exist, 408 for an idle upload, 413 for an oversized insert, 415 for a body in
 //! a form the endpoint does not read, and 503 with `Retry-After` while the server buffers as
@@ -24,9 +27,11 @@ use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_iceberg::producer::{Checkpoint, ProducerBatch, checkpoint};
 use lakeserve_plan::resolver::PlanResolver;
 use serde_json::json;
 use tonic::Status;
+use uuid::Uuid;
 
 use super::{error, failed, json_response};
 use crate::error::SparkError;
@@ -52,7 +57,7 @@ pub(super) async fn ingest(
     // Admission can refuse an insert before reading its body. HTTP/1 cannot
     // safely reuse that stream for the next request. Tell the client before
     // it puts the connection back in its pool.
-    if !response.status().is_success() && !request.body().is_end_stream() {
+    if !request.body().is_end_stream() {
         response
             .headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
@@ -64,23 +69,24 @@ async fn handle(
     server: &SparkConnectServer,
     request: &mut Request<Incoming>,
 ) -> Response<Full<Bytes>> {
-    let table = match table_name(request.uri().query()) {
-        Ok(table) => table,
+    let (table, operation) = match parameters(
+        request.uri().query(),
+        request.method() == hyper::Method::GET,
+    ) {
+        Ok(target) => target,
         Err(message) => return error(StatusCode::BAD_REQUEST, None, &message),
     };
-    let body = match Body::of(request.headers()) {
-        Ok(body) => body,
-        Err(message) => return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, None, &message),
-    };
-    match append(server, &table, body, request.body_mut()).await {
-        Ok((rows, snapshot_id)) => json_response(
-            StatusCode::OK,
-            json!({
-                "table": table.join("."),
-                "rows": rows,
-                "snapshot_id": snapshot_id,
-            }),
-        ),
+    match execute(server, &table, operation, request).await {
+        Ok(result) => {
+            let mut response = json_response(StatusCode::OK, result);
+            if request.method() == hyper::Method::GET {
+                response.headers_mut().insert(
+                    hyper::header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                );
+            }
+            response
+        }
         Err(Refused::Status(status)) if is_not_found(&status) => {
             error(StatusCode::NOT_FOUND, None, status.message())
         }
@@ -117,12 +123,18 @@ fn bad(message: impl std::fmt::Display) -> Refused {
     Refused::Request(StatusCode::BAD_REQUEST, message.to_string())
 }
 
-async fn append(
+fn conflict(message: &str) -> Refused {
+    Refused::Request(StatusCode::CONFLICT, message.into())
+}
+
+async fn execute(
     server: &SparkConnectServer,
     table: &[String],
-    body: Body,
-    incoming: &mut Incoming,
-) -> Result<(u64, Option<i64>), Refused> {
+    operation: Operation,
+    request: &mut Request<Incoming>,
+) -> Result<serde_json::Value, Refused> {
+    let body = Body::of(request.headers())
+        .map_err(|message| Refused::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message))?;
     let (ctx, _metadata, execution) = server
         .start_execution(
             server.ingest_session.context(),
@@ -153,6 +165,46 @@ async fn append(
         .await
         .map_err(SparkError::from)?
         .ok_or_else(ineligible)?;
+    let uuid = target.version.0;
+    let id = match operation {
+        Operation::Status(producer) => {
+            let last = checkpoint(&ctx, table, uuid, &target.properties, producer).await?;
+            return Ok(json!({
+                "table_uuid": uuid, "producer": producer,
+                "checkpoint": last.map(|c| json!({"sequence": c.sequence, "rows": c.rows, "snapshot_id": c.snapshot_id})),
+            }));
+        }
+        Operation::Append(id) => id,
+    };
+    let incoming = request.body_mut();
+    let _claim = id.map(|id| inserts.claim(uuid, id.producer)).transpose()?;
+    let mut replay = None;
+    if let Some(id) = id {
+        if id.table_uuid != uuid {
+            return Err(conflict("table UUID does not match producer target"));
+        }
+        let last = checkpoint(&ctx, table, uuid, &target.properties, id.producer).await?;
+        match last {
+            Some(c) if id.sequence == c.sequence => replay = Some(c),
+            Some(c) if c.sequence.checked_add(1) == Some(id.sequence) => {}
+            None if id.sequence == 0 => {}
+            _ => {
+                return Err(conflict(
+                    "expected the next sequence or a retry of the last committed sequence",
+                ));
+            }
+        }
+    }
+    let answer = |rows: u64, snapshot_id: Option<i64>| {
+        let mut result =
+            json!({"table": table.join("."), "rows": rows, "snapshot_id": snapshot_id});
+        if let Some(id) = id {
+            result["table_uuid"] = json!(uuid);
+            result["producer"] = json!(id.producer);
+            result["sequence"] = json!(id.sequence);
+        }
+        result
+    };
     let (key, work) = table_work(&ctx, &inserts, table, target.version)?;
     let declared = incoming
         .size_hint()
@@ -169,14 +221,46 @@ async fn append(
     let decode_schema = Arc::clone(&schema);
     // The task owns the reservation as long as it owns the bytes, even
     // when its caller disconnects during a synchronous decode.
-    let (batches, upload) = run_as_work(&work, size, move || {
+    enum Decoded {
+        Append(Vec<RecordBatch>),
+        Replay(Checkpoint),
+    }
+    let (decoded, upload) = run_as_work(&work, size, move || {
         let data = data.contiguous(&mut upload)?;
+        if let Some(id) = id {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&[
+                u8::from(body.format == Format::ArrowStream),
+                u8::from(body.gzip),
+            ]);
+            let digest = hasher.update(&data).finalize().to_hex().to_string();
+            if let Some(c) = replay {
+                if c.digest != digest {
+                    return Err(conflict(
+                        "producer sequence was committed with a different payload",
+                    ));
+                }
+                // No schema conversion or new writer for a replay. The table
+                // may have evolved since the acknowledged snapshot.
+                return Ok((Decoded::Replay(c), upload));
+            }
+            upload.batch = Some(ProducerBatch {
+                producer: id.producer,
+                sequence: id.sequence,
+                digest,
+                rows: 0,
+            });
+        }
         let batches = body.decode_reserved(&decode_schema, data, limit, |bytes, live| {
             upload.resize(bytes, live).map_err(Refused::from)
         })?;
-        Ok::<_, Refused>((batches, upload))
+        Ok::<_, Refused>((Decoded::Append(batches), upload))
     })
     .await??;
+    let batches = match decoded {
+        Decoded::Append(batches) => batches,
+        Decoded::Replay(c) => return Ok(answer(c.rows, Some(c.snapshot_id))),
+    };
     // Even an empty body must validate the target and its policy. Resolve again after
     // the upload, pinned to the table that supplied the schema before the upload.
     let schema = batches.first().map(RecordBatch::schema).unwrap_or(schema);
@@ -191,7 +275,7 @@ async fn append(
     )
     .await?
     {
-        Some((rows, committed)) => Ok((rows, committed.map(|c| c.snapshot_id))),
+        Some((rows, committed)) => Ok(answer(rows, committed.map(|c| c.snapshot_id))),
         None => Err(ineligible()),
     }
 }
@@ -297,19 +381,58 @@ fn is_not_found(status: &Status) -> bool {
     status.message().contains("[TABLE_OR_VIEW_NOT_FOUND]")
 }
 
-/// The table that the `table` parameter names: its parts, separated by dots, each in backticks
-/// if it has dots or backticks of its own, as in SQL.
-fn table_name(query: Option<&str>) -> Result<Vec<String>, String> {
-    let mut table = None;
+#[derive(Debug, Clone, Copy)]
+struct BatchId {
+    producer: Uuid,
+    table_uuid: Uuid,
+    sequence: u64,
+}
+
+#[derive(Debug)]
+enum Operation {
+    Append(Option<BatchId>),
+    Status(Uuid),
+}
+
+// Query parameters are deliberate. Servers predating this protocol reject
+// unknown parameters instead of accepting the rows without a retry fence.
+fn parameters(query: Option<&str>, status: bool) -> Result<(Vec<String>, Operation), String> {
+    let (mut table, mut producer, mut sequence, mut table_uuid) = (None, None, None, None);
     for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
         match key.as_ref() {
-            "table" => table = Some(value.into_owned()),
-            other => return Err(format!("unknown query parameter {other:?}")),
+            "table" if table.is_none() => table = Some(value.into_owned()),
+            "producer" if producer.is_none() => {
+                producer = Some(value.parse().map_err(|_| "invalid producer UUID")?)
+            }
+            "table_uuid" if table_uuid.is_none() => {
+                table_uuid = Some(value.parse().map_err(|_| "invalid table UUID")?)
+            }
+            "sequence" if sequence.is_none() => {
+                sequence = Some(value.parse().map_err(|_| "invalid producer sequence")?)
+            }
+            other => return Err(format!("unknown or repeated query parameter {other:?}")),
         }
     }
-    let Some(table) = table else {
-        return Err("the table parameter is missing: POST /v1/ingest?table=<name>".to_string());
+    let operation = match (status, producer, table_uuid, sequence) {
+        (true, Some(p), None, None) => Operation::Status(p),
+        (true, ..) => return Err("GET requires table and producer".into()),
+        (false, None, None, None) => Operation::Append(None),
+        (false, Some(producer), Some(table_uuid), Some(sequence)) => {
+            Operation::Append(Some(BatchId {
+                producer,
+                table_uuid,
+                sequence,
+            }))
+        }
+        _ => return Err("supply producer, table_uuid and sequence together".into()),
     };
+    let table = table.ok_or("the table parameter is missing: POST /v1/ingest?table=<name>")?;
+    Ok((table_name(&table)?, operation))
+}
+
+/// The table that the `table` parameter names: its parts, separated by dots, each in backticks
+/// if it has dots or backticks of its own, as in SQL.
+fn table_name(table: &str) -> Result<Vec<String>, String> {
     let invalid = || format!("{table:?} is not a table name");
     let mut parts = Vec::new();
     let mut chars = table.chars().peekable();
@@ -532,7 +655,7 @@ mod tests {
 
     #[test]
     fn table_names_are_parts_with_quoting_as_in_sql() {
-        let name = |query: &str| table_name(Some(query));
+        let name = |query: &str| parameters(Some(query), false).map(|(name, _)| name);
         assert_eq!(name("table=a.b.c").unwrap(), ["a", "b", "c"]);
         assert_eq!(name("table=%60a.b%60.c").unwrap(), ["a.b", "c"]);
         assert_eq!(name("table=%60a%60%60b%60").unwrap(), ["a`b"]);
