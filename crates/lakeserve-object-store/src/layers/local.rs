@@ -40,16 +40,11 @@ impl LocalFiles {
 
     /// The bytes of `ranges` of the file at `location`, or `None` if they could not all be read.
     fn read_in_place(&self, location: &Path, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
-        let mut file = File::open(self.inner.path_to_filesystem(location).ok()?).ok()?;
-        ranges
-            .iter()
-            .map(|range| {
-                let mut bytes = vec![0; usize::try_from(range.end.checked_sub(range.start)?).ok()?];
-                file.seek(SeekFrom::Start(range.start)).ok()?;
-                file.read_exact(&mut bytes).ok()?;
-                Some(Bytes::from(bytes))
-            })
-            .collect()
+        read_ranges(
+            &self.inner.path_to_filesystem(location).ok()?,
+            ranges,
+            false,
+        )
     }
 
     /// The bytes of `ranges` of the file at `location` if the page cache holds them all, read
@@ -93,6 +88,44 @@ impl LocalFiles {
         None
     }
 }
+
+/// The bytes of `ranges` of the file at `path`, or `None` if they could not all be read. With
+/// `ahead`, the kernel is asked for every range before the first is read.
+fn read_ranges(path: &std::path::Path, ranges: &[Range<u64>], ahead: bool) -> Option<Vec<Bytes>> {
+    let mut file = File::open(path).ok()?;
+    if ahead {
+        read_ahead(&file, ranges);
+    }
+    ranges
+        .iter()
+        .map(|range| {
+            let mut bytes = vec![0; usize::try_from(range.end.checked_sub(range.start)?).ok()?];
+            file.seek(SeekFrom::Start(range.start)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+            Some(Bytes::from(bytes))
+        })
+        .collect()
+}
+
+/// Starts reading `ranges` of `file` into the page cache, which a read of them then waits for.
+#[cfg(target_os = "linux")]
+fn read_ahead(file: &File, ranges: &[Range<u64>]) {
+    use std::os::fd::AsRawFd;
+    for range in ranges {
+        let (Ok(offset), Ok(len)) = (
+            libc::off_t::try_from(range.start),
+            libc::off_t::try_from(range.end.saturating_sub(range.start)),
+        ) else {
+            continue;
+        };
+        // SAFETY: `posix_fadvise` reads only the descriptor, which `file` keeps open. Advice is
+        // a hint: a failure leaves the read that follows to read as it would have.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_WILLNEED) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_ahead(_file: &File, _ranges: &[Range<u64>]) {}
 
 impl fmt::Display for LocalFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -158,6 +191,18 @@ impl ObjectStore for LocalFiles {
             && let Some(bytes) = self.read_cached(location, ranges)
         {
             return Ok(bytes);
+        }
+        // One that waits for the disk asks for all of its ranges first. The kernel then reads
+        // them in large requests, which readers of the same ranges at once, such as the parts of
+        // a range of row groups, wait for rather than split into small ones.
+        if size > READ_IN_PLACE
+            && let Ok(path) = self.inner.path_to_filesystem(location)
+        {
+            let owned = ranges.to_vec();
+            let read = tokio::task::spawn_blocking(move || read_ranges(&path, &owned, true)).await;
+            if let Ok(Some(bytes)) = read {
+                return Ok(bytes);
+            }
         }
         self.inner.get_ranges(location, ranges).await
     }
