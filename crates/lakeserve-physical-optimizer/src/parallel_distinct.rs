@@ -252,7 +252,7 @@ fn rewrite(
     // with many values lost time, so they need a concentrated key.
     let small_integer_key = match keys.as_slice() {
         [group] => {
-            group.data_type(&schema)?.is_integer()
+            schema.field(group.index()).data_type().is_integer()
                 && domain(group).is_some_and(|n| n <= rows / MIN_ROWS_PER_GROUP)
         }
         _ => false,
