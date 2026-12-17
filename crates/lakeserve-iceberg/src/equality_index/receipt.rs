@@ -94,6 +94,11 @@ impl TextIndex {
         self.bytes != 0 && self.fields.contains(&tag(field))
     }
 
+    /// Whether `other` records every field and analyzer of this receipt.
+    pub(crate) fn fields_subset_of(&self, other: &Self) -> bool {
+        self.fields.iter().all(|field| other.fields.contains(field))
+    }
+
     pub(crate) fn marker(&self) -> i32 {
         match self.fields.as_slice() {
             [(id, _)] => *id,

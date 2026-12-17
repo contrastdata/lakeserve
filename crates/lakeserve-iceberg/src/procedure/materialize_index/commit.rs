@@ -2,7 +2,7 @@
 //! Copy only touched manifests. Every live entry becomes EXISTING with its original
 //! sequence numbers, snapshot ID and row lineage, so the same deletes keep applying.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -15,6 +15,7 @@ use uuid::Uuid;
 use super::MaterializePlan;
 use crate::cache::IcebergMetadataCache;
 use crate::datasource::scan::snapshot_files::SnapshotFiles;
+use crate::equality_index::{TextIndex, receipt};
 use crate::io::{
     StoreContext, absolute_location, manifest_cpu, read_scan_manifest, remember_written,
 };
@@ -23,9 +24,10 @@ use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::operations::{SnapshotProducer, Transaction};
 use crate::procedure::snapshot::PreparedSnapshotOperation;
 use crate::spec::{
-    FormatVersion, MAIN_BRANCH, Manifest, ManifestFile, ManifestListWriteContext,
-    ManifestListWriter, ManifestStatus, ManifestWriter, Operation, SnapshotBuilder,
-    SnapshotReference, SnapshotRetention, TableMetadata, TableRequirement, TableUpdate,
+    FormatVersion, MAIN_BRANCH, Manifest, ManifestContentType, ManifestFile,
+    ManifestListWriteContext, ManifestListWriter, ManifestStatus, ManifestWriter, Operation,
+    SnapshotBuilder, SnapshotReference, SnapshotRetention, TableMetadata, TableRequirement,
+    TableUpdate,
 };
 use crate::utils::snapshot_id::generate_session_snapshot_id;
 use crate::utils::timestamp::monotonic_timestamp_ms;
@@ -62,19 +64,72 @@ pub(super) async fn existing(
     .await
 }
 
+/// Write `entries` as a replacement for `parent`, keeping its row lineage. Stamp the
+/// manifest's own sequence number only once the commit knows it.
+async fn write_replacement(
+    url: &Url,
+    snapshot_id: i64,
+    parent: &ManifestFile,
+    entries: Manifest,
+) -> Result<(String, ManifestFile, Bytes)> {
+    let relative = format!("metadata/{}-m0.avro", Uuid::new_v4());
+    let path = absolute_location(url, &relative);
+    let (mut replacement, bytes) = manifest_cpu(move || {
+        let (entries, metadata) = entries.into_parts();
+        let mut writer = ManifestWriter::new(Some(snapshot_id), None, metadata);
+        for entry in entries {
+            writer
+                .add_existing_entry(Arc::unwrap_or_clone(entry))
+                .map_err(DataFusionError::Execution)?;
+        }
+        let bytes = writer
+            .to_avro_bytes_v2()
+            .map_err(DataFusionError::Execution)?;
+        // Every entry has an explicit sequence number.
+        let file = writer
+            .into_manifest_file(path, 0, snapshot_id)
+            .map_err(DataFusionError::Execution)?;
+        Ok((file, Bytes::from(bytes)))
+    })
+    .await?;
+    replacement.manifest_length = bytes.len() as i64;
+    replacement.first_row_id = parent.first_row_id;
+    Ok((relative, replacement, bytes))
+}
+
+/// One replaced manifest and the receipts it carries, keyed by data file identity.
+struct Replacement {
+    original: ManifestFile,
+    replacement: ManifestFile,
+    receipts: HashMap<u64, TextIndex>,
+}
+
 pub(super) struct Changes {
     snapshot_id: i64,
     updated: usize,
-    replacements: HashMap<String, (ManifestFile, ManifestFile)>,
+    /// Every manifest of the snapshot the batch read. A manifest outside this set was
+    /// written by a concurrent commit since then.
+    known: HashSet<String>,
+    replacements: HashMap<String, Replacement>,
 }
 
 impl Changes {
-    pub(super) fn new(ctx: &TaskContext) -> Self {
+    pub(super) fn new(ctx: &TaskContext, read: &SnapshotFiles) -> Self {
         Self {
             snapshot_id: generate_session_snapshot_id(ctx.session_config()),
             updated: 0,
+            known: read
+                .manifest_list()
+                .entries()
+                .iter()
+                .map(|file| file.manifest_path.clone())
+                .collect(),
             replacements: HashMap::new(),
         }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.replacements.is_empty()
     }
 
     pub(super) async fn replace(
@@ -86,30 +141,16 @@ impl Changes {
         entries: Manifest,
         count: usize,
     ) -> Result<()> {
-        let id = self.snapshot_id;
-        let relative = format!("metadata/{}-m0.avro", Uuid::new_v4());
-        let path = absolute_location(url, &relative);
-        let (mut replacement, bytes) = manifest_cpu(move || {
-            let (entries, metadata) = entries.into_parts();
-            let mut writer = ManifestWriter::new(Some(id), None, metadata);
-            for entry in entries {
-                writer
-                    .add_existing_entry(Arc::unwrap_or_clone(entry))
-                    .map_err(DataFusionError::Execution)?;
-            }
-            let bytes = writer
-                .to_avro_bytes_v2()
-                .map_err(DataFusionError::Execution)?;
-            // Every entry has an explicit sequence number. Stamp the manifest itself
-            // only once the next sequence number is known.
-            let file = writer
-                .into_manifest_file(path, 0, id)
-                .map_err(DataFusionError::Execution)?;
-            Ok((file, Bytes::from(bytes)))
-        })
-        .await?;
-        replacement.manifest_length = bytes.len() as i64;
-        replacement.first_row_id = parent.first_row_id;
+        let receipts = entries
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                let file = &entry.data_file;
+                Some((receipt::key(file), file.text_index.as_deref()?.clone()))
+            })
+            .collect();
+        let (relative, replacement, bytes) =
+            write_replacement(url, self.snapshot_id, parent, entries).await?;
         uploads
             .create(
                 &store.base,
@@ -119,9 +160,64 @@ impl Changes {
             .await?;
         remember_written(store, &Path::from(relative), &bytes);
         self.updated += count;
-        self.replacements
-            .insert(parent.manifest_path.clone(), (parent.clone(), replacement));
+        self.replacements.insert(
+            parent.manifest_path.clone(),
+            Replacement {
+                original: parent.clone(),
+                replacement,
+                receipts,
+            },
+        );
         Ok(())
+    }
+
+    /// A concurrent append can merge a replaced manifest into a new one, carrying the same
+    /// files. Attach the receipts to those files where they live now. A file that a
+    /// concurrent commit removed keeps no receipt, so this never restores a removed file.
+    async fn rebase(
+        &self,
+        store: &StoreContext,
+        url: &Url,
+        current: &[ManifestFile],
+        version: FormatVersion,
+        moved: HashMap<u64, &TextIndex>,
+    ) -> Result<(HashMap<String, ManifestFile>, Vec<(String, Vec<u8>)>)> {
+        let mut swapped = HashMap::new();
+        let mut written = vec![];
+        if moved.is_empty() {
+            return Ok((swapped, written));
+        }
+        for file in current.iter().filter(|file| {
+            file.content == ManifestContentType::Data
+                && !self.known.contains(&file.manifest_path)
+                && file.existing_files_count.unwrap_or(1) + file.added_files_count.unwrap_or(1) > 0
+        }) {
+            let mut entries = existing(store, file, version).await?;
+            let mut attached = false;
+            for entry in &mut entries.entries {
+                let data = &entry.data_file;
+                let Some(index) = moved.get(&receipt::key(data)) else {
+                    continue;
+                };
+                // Another materialization may already have covered the file.
+                if data
+                    .text_index
+                    .as_deref()
+                    .is_some_and(|old| old.bytes != 0 && index.fields_subset_of(old))
+                {
+                    continue;
+                }
+                Arc::make_mut(entry).data_file.text_index = Some(Box::new((*index).clone()));
+                attached = true;
+            }
+            if attached {
+                let (relative, replacement, bytes) =
+                    write_replacement(url, self.snapshot_id, file, entries).await?;
+                swapped.insert(file.manifest_path.clone(), replacement);
+                written.push((relative, bytes.to_vec()));
+            }
+        }
+        Ok((swapped, written))
     }
 
     pub(super) async fn prepare(
@@ -131,7 +227,7 @@ impl Changes {
         url: &Url,
         plan: &MaterializePlan,
         metadata: TableMetadata,
-    ) -> Result<PreparedSnapshotOperation<i64>> {
+    ) -> Result<PreparedSnapshotOperation<Option<i64>>> {
         plan.validate(&metadata)?;
         let Some(parent) = metadata.current_snapshot() else {
             return exec_err!("No current snapshot during MATERIALIZE INDEX");
@@ -153,25 +249,48 @@ impl Changes {
         .next_sequence_number(version)
         .map_err(DataFusionError::Execution)?;
         let files = SnapshotFiles::load(cache, url, store, parent.manifest_list(), version).await?;
+        let current = files.manifest_list().entries();
+        let present: HashSet<&str> = current.iter().map(|f| f.manifest_path.as_str()).collect();
+        // Receipts whose manifest a concurrent commit rewrote or merged.
+        let moved = self
+            .replacements
+            .values()
+            .filter(|r| !present.contains(r.original.manifest_path.as_str()))
+            .flat_map(|r| r.receipts.iter().map(|(key, index)| (*key, index)))
+            .collect::<HashMap<_, _>>();
+        let (swapped, manifests) = self.rebase(store, url, current, version, moved).await?;
         let mut writer = ManifestListWriter::new();
         let mut replaced = 0;
-        for file in files.manifest_list().entries() {
-            match self.replacements.get(&file.manifest_path) {
-                Some((original, new)) if file == original => {
+        for file in current {
+            let new = match self.replacements.get(&file.manifest_path) {
+                Some(r) if *file == r.original => Some(&r.replacement),
+                // The same path names the same immutable manifest.
+                Some(_) => {
+                    return exec_err!(
+                        "Selected manifests changed during MATERIALIZE INDEX. Retry against the current table"
+                    );
+                }
+                None => swapped.get(&file.manifest_path),
+            };
+            match new {
+                Some(new) => {
                     let mut new = new.clone();
                     new.sequence_number = sequence_number;
                     writer.append(new);
                     replaced += 1;
                 }
-                _ => writer.append(file.clone()),
+                None => writer.append(file.clone()),
             }
         }
-        // Concurrent appends or new delete files are safe. Never restore an old file over
-        // a concurrent compaction, another materialization, or a changed manifest.
-        if replaced != self.replacements.len() {
-            return exec_err!(
-                "Selected manifests changed during MATERIALIZE INDEX. Retry against the current table"
-            );
+        if replaced == 0 {
+            // Every selected file was removed concurrently. Nothing is left to record.
+            return Ok(PreparedSnapshotOperation {
+                requirements: vec![],
+                updates: vec![],
+                manifests: vec![],
+                changed: false,
+                output: None,
+            });
         }
         let first_row_id = metadata
             .next_row_id
@@ -190,6 +309,15 @@ impl Changes {
         let summary = SnapshotMetrics::default()
             .summary(Operation::Replace, Some(parent.summary()))
             .with_property("lakeserve.materialized-index-files", self.updated);
+        // Manifests that a concurrent commit merged, to which this commit moved receipts.
+        let summary = if swapped.is_empty() {
+            summary
+        } else {
+            summary.with_property(
+                "lakeserve.materialized-index-rebased-manifests",
+                swapped.len(),
+            )
+        };
         let mut builder = SnapshotBuilder::new()
             .with_snapshot_id(snapshot_id)
             .with_parent_snapshot_id(parent_id)
@@ -232,9 +360,9 @@ impl Changes {
                     },
                 },
             ],
-            manifests: vec![(list, bytes)],
+            manifests: manifests.into_iter().chain([(list, bytes)]).collect(),
             changed: true,
-            output: snapshot_id,
+            output: Some(snapshot_id),
         })
     }
 }

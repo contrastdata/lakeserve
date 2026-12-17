@@ -241,6 +241,8 @@ impl Entries {
 
 enum Build {
     Reuse(TextIndex),
+    /// This file cannot be indexed as it is. Leave it to a rewrite and continue.
+    Skip(String),
     New(
         Vec<u8>,
         datafusion::execution::memory_pool::MemoryReservation,
@@ -351,7 +353,7 @@ impl Batch<'_> {
         selected: Vec<usize>,
         uploads: &mut UncommittedFiles,
         results: &mut Results,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let (store, field, verifier, writer) =
             (self.store, self.field, &self.verifier, &self.writer);
         let mut receipts = vec![];
@@ -366,13 +368,23 @@ impl Batch<'_> {
                     {
                         return Ok((i, Build::Reuse(index)));
                     }
-                    let (bytes, memory) = writer.materialize(store, file).await?;
-                    Ok::<_, DataFusionError>((i, Build::New(bytes, memory)))
+                    Ok::<_, DataFusionError>(match writer.materialize(store, file).await? {
+                        Ok((bytes, memory)) => (i, Build::New(bytes, memory)),
+                        Err(reason) => (i, Build::Skip(reason)),
+                    })
                 })
                 .buffered(2);
             let mut builds = std::pin::pin!(builds);
             while let Some((i, build)) = builds.try_next().await? {
                 let index = match build {
+                    Build::Skip(reason) => {
+                        log::warn!("MATERIALIZE INDEX skipped a file: {reason}");
+                        let size = entries[i].data_file.file_size_in_bytes as i64;
+                        results.selected_files -= 1;
+                        results.selected_bytes -= size;
+                        results.skipped_files += 1;
+                        continue;
+                    }
                     Build::Reuse(index) => {
                         results.reused += 1;
                         index
@@ -397,11 +409,11 @@ impl Batch<'_> {
                 receipts.push((i, index));
             }
         }
+        let count = receipts.len();
         for (i, index) in receipts {
             Arc::make_mut(&mut manifest.entries[i]).data_file.text_index = Some(Box::new(index));
         }
-
-        Ok(())
+        Ok(count)
     }
 }
 
@@ -442,12 +454,9 @@ pub(crate) async fn execute(
     )
     .await?;
     let base = current.metadata();
+    // Appends between planning and execution are expected on an ingesting table. The
+    // batch reads the current snapshot, under the same schema and declarations.
     plan.validate(base)?;
-    if base.current_snapshot().map(|s| s.snapshot_id()) != plan.snapshot_id {
-        return exec_err!(
-            "Snapshot changed before MATERIALIZE INDEX. Retry against the current table"
-        );
-    }
     let Some(snapshot) = base.current_snapshot() else {
         return results.output(invocation);
     };
@@ -481,7 +490,7 @@ pub(crate) async fn execute(
     };
     let mut uploads = UncommittedFiles::default();
     let deadline = PublishDeadline::start();
-    let mut changes = commit::Changes::new(ctx);
+    let mut changes = commit::Changes::new(ctx, &files);
     let manifests = files.data_manifests();
     let reads = manifest_reads(
         (0..manifests.len()).map(|i| plan.read(&store, &cache, base, &manifests[i])),
@@ -502,15 +511,17 @@ pub(crate) async fn execute(
         let mut full = entries
             .full(&store, parent, base.format_version, &selected)
             .await?;
-        let count = selected.len();
-        batch
+        let count = batch
             .build_files(&mut full, selected, &mut uploads, &mut results)
             .await?;
+        if count == 0 {
+            continue;
+        }
         changes
             .replace(&store, &url, &mut uploads, parent, full, count)
             .await?;
     }
-    if plan.dry_run || results.selected_files == 0 {
+    if plan.dry_run || changes.is_empty() {
         return results.output(invocation);
     }
     let committed = commit_prepared_operation(
@@ -524,7 +535,7 @@ pub(crate) async fn execute(
         |metadata| changes.prepare(&store, &cache, &url, plan, metadata),
     )
     .await?;
-    results.snapshot_id = Some(committed.output);
+    results.snapshot_id = committed.output;
     results.output(invocation)
 }
 

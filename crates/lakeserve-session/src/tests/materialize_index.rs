@@ -19,8 +19,15 @@ async fn table() -> Result<Tables> {
 }
 
 async fn report(tables: &Tables, sql: &str, columns: &[&str]) -> Result<Vec<String>> {
+    report_batches(&tables.sql(sql).await?, columns)
+}
+
+fn report_batches(
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+    columns: &[&str],
+) -> Result<Vec<String>> {
     let mut rows = vec![];
-    for batch in tables.sql(sql).await? {
+    for batch in batches {
         let indices = columns
             .iter()
             .map(|name| batch.schema().index_of(name))
@@ -322,11 +329,14 @@ async fn a_changed_snapshot_or_a_reused_column_name_cannot_mislabel_rows() -> Re
     tables
         .sql("CREATE INDEX words ON logs USING text (body)")
         .await?;
-    let stale = tables.dataframe(BUILD, PlanConfig::default()).await?;
+    // An append between planning and execution is routine on an ingesting table.
+    let planned = tables.dataframe(BUILD, PlanConfig::default()).await?;
     tables
         .sql("INSERT INTO logs VALUES (2, 'current', 'y')")
         .await?;
-    assert!(stale.collect().await.is_err());
+    let work = planned.collect().await?;
+    assert_eq!(report_batches(&work, WORK)?, ["1|1|0|0|0"]);
+    assert_eq!(report(&tables, SHOW, FILES).await?, ["words|body|2|2|0|0"]);
     tables.sql("ALTER TABLE logs DROP COLUMN body").await?;
     tables
         .sql("ALTER TABLE logs ADD COLUMN body STRING")
@@ -334,21 +344,99 @@ async fn a_changed_snapshot_or_a_reused_column_name_cannot_mislabel_rows() -> Re
     tables
         .sql("CREATE INDEX words ON logs USING text (body)")
         .await?;
-    let before = snapshots(&tables).await?;
-    let Err(error) = tables.sql(BUILD).await else {
-        return Err("missing physical field was indexed".into());
-    };
-    assert!(error.to_string().contains("field ID"), "{error}");
-    assert_eq!(snapshots(&tables).await?, before);
-    assert!(materialized_files(&tables)?.is_empty());
+    // The old files hold another field under the reused name. Iceberg reads the new
+    // field as null there, and so does the index: neither file can match.
     assert_eq!(report(&tables, SHOW, FILES).await?, ["words|body|2|0|2|0"]);
-    assert!(
+    assert_eq!(report(&tables, BUILD, WORK).await?, ["2|2|0|0|0"]);
+    assert_eq!(
+        report(&tables, VERIFY, FILES).await?,
+        ["words|body|2|2|0|0"]
+    );
+    tables
+        .sql("INSERT INTO logs VALUES (3, 'y', 'old again')")
+        .await?;
+    assert_eq!(
         rows_of(
             &tables
                 .sql("SELECT id FROM logs WHERE has_token(body, 'old')")
                 .await?
-        )?
-        .is_empty()
+        )?,
+        ["3"]
+    );
+    assert_eq!(
+        rows_of(
+            &tables
+                .sql("SELECT count(*) FROM logs WHERE body IS NULL")
+                .await?
+        )?,
+        ["2"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn materializing_while_appends_merge_its_manifests_keeps_every_receipt() -> Result<()> {
+    let tables = table().await?;
+    // Every append merges the existing manifests into one.
+    tables
+        .sql("ALTER TABLE logs SET TBLPROPERTIES ('commit.manifest.min-count-to-merge' = '2')")
+        .await?;
+    for id in 0..12 {
+        tables
+            .sql(&format!(
+                "INSERT INTO logs VALUES ({id}, 'old row {id}', 'team{}')",
+                id % 3
+            ))
+            .await?;
+    }
+    tables
+        .sql("CREATE INDEX words ON logs USING text (body)")
+        .await?;
+    let appends = async {
+        for id in 100..112 {
+            tables
+                .sql(&format!(
+                    "INSERT INTO logs VALUES ({id}, 'new row {id}', 'team{}')",
+                    id % 3
+                ))
+                .await?;
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (built, appended) = tokio::join!(report(&tables, BUILD, WORK), appends);
+    appended?;
+    assert_eq!(built?, ["12|12|0|0|0"]);
+    // Whether an append merged the batch's manifest first depends on timing. Either way
+    // every receipt must land on its file exactly once.
+    let rebased = rows_of(
+        &tables
+            .sql(
+                "SELECT coalesce(summary['lakeserve.materialized-index-rebased-manifests'], '0') \
+                 FROM logs.snapshots WHERE operation = 'replace'",
+            )
+            .await?,
+    )?;
+    eprintln!("manifests rebased by MATERIALIZE INDEX: {rebased:?}");
+    assert_eq!(
+        report(&tables, VERIFY, FILES).await?,
+        ["words|body|24|24|0|0"]
+    );
+    assert_eq!(
+        rows_of(
+            &tables
+                .sql("SELECT count(*) FROM logs WHERE has_token(body, 'old')")
+                .await?
+        )?,
+        ["12"]
+    );
+    assert_eq!(
+        rows_of(
+            &tables
+                .sql("SELECT id FROM logs WHERE has_token(body, '7') OR has_token(body, '107') ORDER BY id")
+                .await?
+        )?,
+        ["7", "107"]
     );
     Ok(())
 }
