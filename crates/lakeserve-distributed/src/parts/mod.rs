@@ -59,6 +59,9 @@ pub(crate) use top_n::filtered_top_n;
 /// The most parts a file range is read in on fewer cores than this; on more, a part per core.
 const MAX_READ_PARTS: usize = 8;
 
+/// The cores per range, at least, of a scan whose ranges without an offset index are read in parts.
+const UNINDEXED_CORES_PER_RANGE: usize = 4;
+
 /// The fewest compressed bytes of row groups in a part: several pages of each column, since the
 /// parts on both sides of a slice's edge decode the pages there.
 const MIN_PART_BYTES: u128 = 8 << 20;
@@ -705,7 +708,10 @@ async fn scan_in_parts(
     .ok()?;
     let pruned = files_prune_as_planned(source, &layouts);
     // Local files are read again cheaply, which the parts of a range without an offset index do.
-    let rereads = config.object_store_url == ObjectStoreUrl::local_filesystem();
+    // Their parts give up reading whole chunks, which the caches of decoded pages serve: only a
+    // scan of a few ranges for its cores gains more from them.
+    let rereads = config.object_store_url == ObjectStoreUrl::local_filesystem()
+        && ranges.saturating_mul(UNINDEXED_CORES_PER_RANGE) <= cores;
     let mut planned: Vec<(&PartitionedFile, usize, ParquetAccessPlan)> = files
         .into_iter()
         .zip(of_file)
