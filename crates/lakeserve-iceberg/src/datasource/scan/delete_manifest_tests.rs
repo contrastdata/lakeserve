@@ -504,7 +504,7 @@ fn dropped_date_columns_use_the_last_known_type_unless_the_scan_reads_them() {
     use crate::datasource::date_promotions::DatePromotions;
 
     let date = date_schema(0, PrimitiveType::Date);
-    let history = [date.clone(), date_schema(1, PrimitiveType::TimestampNs)];
+    let history = [date_schema(1, PrimitiveType::TimestampNs), date.clone()];
     let dropped = Schema::builder().with_schema_id(2).build().expect("schema");
     let promotions = DatePromotions::for_scan(FormatVersion::V3, &dropped, &history);
     assert_eq!(
@@ -512,8 +512,8 @@ fn dropped_date_columns_use_the_last_known_type_unless_the_scan_reads_them() {
         [(1, &PrimitiveType::TimestampNs)]
     );
     assert!(DatePromotions::for_scan(FormatVersion::V3, &date, &history).is_empty());
-    assert!(promotions.dates_in(&history[1]).next().is_none());
-    assert!(DatePromotions::for_scan(FormatVersion::V2, &history[1], &history).is_empty());
+    assert!(promotions.dates_in(&history[0]).next().is_none());
+    assert!(DatePromotions::for_scan(FormatVersion::V2, &history[0], &history).is_empty());
 }
 
 #[test]
@@ -637,6 +637,7 @@ async fn a_promoted_date_keeps_deletes_written_before_and_after_promotion() -> R
     metadata.default_spec_id = 0;
     metadata.current_schema_id = 2;
     metadata.schemas.push(schema.clone());
+    metadata.schemas.swap(0, 1);
     let mut dropped = IcebergScan::new(
         scan.table_uri(),
         schema,
@@ -645,6 +646,12 @@ async fn a_promoted_date_keeps_deletes_written_before_and_after_promotion() -> R
         0,
     )?;
     dropped.set_table_metadata(&metadata, false)?;
+    let restored = crate::equality_schema::equality_read_schema(
+        &dropped.schema,
+        &dropped.schema_history,
+        [1],
+    )?;
+    assert_eq!(restored.fields(), scan.schema.fields());
     for (scan, filters) in [(&scan, std::slice::from_ref(&filter)), (&dropped, &[])] {
         let (planned, all) = planned_and_expected(scan, &context, &cache, filters).await?;
         assert_eq!(
@@ -957,7 +964,7 @@ async fn top_n_orders_dates_as_timestamps_without_changing_the_metadata_view() -
 #[tokio::test]
 async fn early_and_catalog_reads_warm_the_promoted_snapshot() -> Result<()> {
     let store = Arc::new(CountingStore::new(Duration::ZERO));
-    let (mut scan, mut metadata) = promoted_scan(
+    let (scan, mut metadata) = promoted_scan(
         &store,
         vec![
             dated_manifest("data", 1, 1, DataContentType::Data, None),
@@ -967,29 +974,19 @@ async fn early_and_catalog_reads_warm_the_promoted_snapshot() -> Result<()> {
     .await?;
     // The current schema need not be the last schema in the catalog response.
     metadata.schemas.reverse();
-    scan.set_table_metadata(&metadata, false)?;
     let url = Url::parse(scan.table_uri()).unwrap();
     let path = scan.snapshot.as_ref().unwrap().manifest_list();
-    for (catalog, with_id) in [(false, false), (true, false), (true, true)] {
+    for catalog in [false, true] {
         let (context, cache) = session(&store, &scan);
         if !catalog {
             scan.load_snapshot_early(&context.state());
-        } else if with_id {
-            cache.prefetch_refreshed_snapshot_with_schema(
-                url.clone(),
-                store.clone(),
-                path,
-                scan.format_version,
-                scan.schema_history.clone(),
-                Some(metadata.current_schema_id),
-            )?;
         } else {
             cache.prefetch_refreshed_snapshot(
                 url.clone(),
                 store.clone(),
                 path,
                 scan.format_version,
-                scan.schema_history.clone(),
+                metadata.schemas.clone().into(),
             )?;
         }
         for _ in 0..1000 {

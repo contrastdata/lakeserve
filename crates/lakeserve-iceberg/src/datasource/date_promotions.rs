@@ -23,7 +23,7 @@ impl DatePromotions {
         // Equality deletes can also use dropped fields. Resolve them as equality_read_schema
         // does: the scan's schema first, then history from the most recent schema back.
         let mut fields = BTreeMap::new();
-        for source in history.iter().chain(std::iter::once(schema)) {
+        let mut visit = |source: &Schema| {
             for field in source.all_fields() {
                 match field.field_type.as_ref() {
                     Type::Primitive(
@@ -37,7 +37,17 @@ impl DatePromotions {
                     _ => {}
                 }
             }
+        };
+        // A scan already orders its history for delete pruning. Catalog refreshes and
+        // commits can receive the same schemas in any order.
+        if history.is_sorted_by_key(Schema::schema_id) {
+            history.iter().for_each(&mut visit);
+        } else {
+            let mut ordered = history.iter().collect::<Vec<_>>();
+            ordered.sort_unstable_by_key(|schema| schema.schema_id());
+            ordered.into_iter().for_each(&mut visit);
         }
+        visit(schema);
         Self((!fields.is_empty()).then(|| fields.into_iter().collect()))
     }
 

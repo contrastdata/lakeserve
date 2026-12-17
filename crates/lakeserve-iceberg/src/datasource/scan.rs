@@ -478,7 +478,13 @@ impl IcebergScan {
         } else {
             None
         };
-        self.schema_history = metadata.schemas.clone().into();
+        // Equality reads and delete manifest pruning look up dropped fields in reverse
+        // history order. A catalog need not list the schemas in schema ID order.
+        let mut history = metadata.schemas.clone();
+        if metadata.format_version == crate::spec::FormatVersion::V3 {
+            history.sort_unstable_by_key(Schema::schema_id);
+        }
+        self.schema_history = history.into();
         self.date_promotions.take();
         self.format_version = metadata.format_version;
         if let Some(uuid) = metadata.table_uuid

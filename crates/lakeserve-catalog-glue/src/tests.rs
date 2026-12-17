@@ -1548,3 +1548,24 @@ async fn a_glue_table_pointing_at_a_missing_metadata_file_is_reported() {
     assert!(error.to_string().contains("does not exist"), "{error}");
     assert!(error.to_string().contains("00009-gone"), "{error}");
 }
+
+#[path = "../../lakeserve-iceberg/src/cache/catalog_tests.rs"]
+mod catalog_tests;
+
+#[tokio::test]
+async fn refresh_uses_the_current_schema_for_the_next_scan() {
+    use crate::state::{HeldTable, prefetch_changed_snapshot};
+    catalog_tests::check_refresh(|stores, cache, metadata| {
+        let held = |metadata| HeldTable {
+            glue: Default::default(),
+            location: String::new(),
+            metadata: Arc::new(metadata),
+        };
+        let next = held(serde_json::from_value(metadata).unwrap());
+        let mut previous = (*next.metadata).clone();
+        previous.current_snapshot_id = None;
+        previous.snapshots.clear();
+        prefetch_changed_snapshot(&stores, &cache, &held(previous), &next).unwrap();
+    })
+    .await;
+}
