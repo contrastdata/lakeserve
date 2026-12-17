@@ -507,12 +507,15 @@ when work moves to another worker. If coverage is incomplete, verification
 is needed or the selections exceed the 2 MiB budget, the planner keeps
 the SQL filter. Streamed scans also keep their SQL checks.
 
-When materializing an index, LakeServe can record the size of the Parquet
-page indexes and footer in an optional Puffin blob property. If every
-remaining file has a row selection, a planned scan can use this hint to
-avoid fetching adjacent Bloom filters. The decoder still reads the
-Parquet footer for the actual offsets. Older companions work without
-the hint, and older readers can ignore it.
+On writes, compaction and backfill, LakeServe can record the size of the
+Parquet page indexes and footer in an optional Puffin blob property.
+When every remaining file has a row selection, a planned scan can use
+this hint to shrink a bounded read and skip adjacent Bloom filters.
+For exact selections without this hint, a coordinator that reads the
+footer can pass its length to workers. This saves a request for the
+length while workers can still read just the page indexes they need.
+The decoder always uses the offsets in the Parquet footer. Older
+companions work without the hint, and older readers can ignore it.
 
 For `COUNT(*)`, LakeServe can use document frequencies or count combined
 positions in files with no deletes. Any remaining filters must be true
@@ -605,8 +608,10 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   term it appends the postings in run order, adding the number of rows
   in earlier runs to each row ID. This needs one row offset per run.
   Only the final merge can reserve additional memory alongside the
-  compressed input. New merge scratch is limited to one
-  eighth of the pool. Together the input and scratch can consume at
+  compressed input. The serializer grows one component at a time.
+  To allow for old and new buffers overlapping, the reservation includes
+  the largest compressed component of each run. Merge scratch is limited
+  to one eighth of the pool. Together the input and scratch can consume at
   most one sixth of the pool or 1.25 GiB, whichever is smaller.
   If a reservation fails, the data write can continue without that
   file's index.

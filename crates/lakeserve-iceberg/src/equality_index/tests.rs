@@ -146,7 +146,7 @@ async fn small_pools_seal_runs_before_two_input_buffers_crowd_out_the_postings()
         "partition": [], "record_count": 12288, "file_size_in_bytes": 12345,
         "partition_spec_id": 0
     })).unwrap();
-    file.publish(&store, &data).await.unwrap();
+    file.publish(&store, &data, None).await.unwrap();
     assert_eq!(pool.reserved(), 0);
     let found = inverted_lookup(&store, &cache(), 12288, Analyzer::Text, "needle")
         .await
@@ -199,7 +199,7 @@ async fn a_stalled_store_releases_the_upload_and_disables_more_index_puts() {
         "partition_spec_id": 0
     })).unwrap();
     assert!(pool.reserved() > 0);
-    let result = tokio::time::timeout(Duration::from_secs(11), file.publish(&store, &data))
+    let result = tokio::time::timeout(Duration::from_secs(11), file.publish(&store, &data, None))
         .await
         .unwrap();
     assert!(result.is_none());

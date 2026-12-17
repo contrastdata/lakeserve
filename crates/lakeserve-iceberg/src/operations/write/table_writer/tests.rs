@@ -134,6 +134,65 @@ fn index_names(writer: IcebergTableWriter, pool: &Arc<dyn MemoryPool>) -> Iceber
 }
 
 #[tokio::test]
+async fn native_companions_skip_only_bloom_bytes_before_page_indexes() {
+    use parquet::file::properties::EnabledStatistics;
+
+    for (pages, bloom) in [(true, true), (true, false), (false, true)] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let statistics = if pages {
+            EnabledStatistics::Page
+        } else {
+            EnabledStatistics::Chunk
+        };
+        let properties = WriterProperties::builder()
+            .set_statistics_enabled(statistics)
+            .set_offset_index_disabled(!pages)
+            .set_bloom_filter_max_ndv(1024)
+            .set_bloom_filter_enabled(bloom)
+            .set_max_row_group_row_count(Some(1024))
+            .build();
+        let mut writer = writer_in(Arc::clone(&pool), properties, u64::MAX, false, false);
+        writer = index_names(writer, &pool);
+        let store = Arc::clone(&writer.store);
+        writer.write(&batch(0..2500, |_| 0)).await.unwrap();
+        let (files, stats) = writer.close().await.unwrap();
+        assert_eq!(stats.equality_indexes_written, 1);
+        let file = &files[0];
+        let path =
+            crate::utils::url_to_object_path(&Url::parse(file.file_path()).unwrap()).unwrap();
+        let object = store.head(&path).await.unwrap();
+        let data = store.get(&path).await.unwrap().bytes().await.unwrap();
+        let parquet = ParquetRecordBatchReaderBuilder::try_new(data).unwrap();
+        let range = lakeserve_common_datafusion::scan::page_index_range(parquet.metadata());
+        assert_eq!(range.is_some(), pages);
+        let expected = range
+            .filter(|_| bloom)
+            .map(|r| (object.size - r.start) as usize);
+        let cache = crate::equality_index::index_cache(64 << 20);
+        let url = ObjectStoreUrl::parse("memory://").unwrap();
+        let reader = inverted::Reader::open(&store, &url, &object, file.record_count(), &cache)
+            .await
+            .unwrap();
+        assert_eq!(reader.shorter_suffix(file.parquet_index_hint()), expected);
+        assert_eq!(reader.shorter_suffix(expected), None);
+        assert_eq!(reader.shorter_suffix(None), None);
+        let term =
+            inverted::Lookup::string(crate::equality_index::Analyzer::String, "name 2025").unwrap();
+        let hits = reader.probe(2, &term).await.unwrap();
+        let mut batches = parquet
+            .with_row_selection(hits.selection().await.unwrap())
+            .build()
+            .unwrap();
+        let selected = batches.next().unwrap().unwrap();
+        assert_eq!(
+            selected.column(0).as_primitive::<Int64Type>().values(),
+            &[2025]
+        );
+        assert!(batches.next().is_none());
+    }
+}
+
+#[tokio::test]
 async fn indexed_positions_follow_physical_rows_across_splits_fanout_and_parallel_encoders() {
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let properties = WriterProperties::builder()

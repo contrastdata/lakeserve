@@ -14,6 +14,7 @@ mod reader;
 mod samples;
 mod table;
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -68,8 +69,8 @@ use crate::schema_evolution::{StructFieldMatching, create_column_mapping};
 /// Without this mark the selection is an optional hint and the SQL filter remains.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RequiredRowSelection {
-    /// Optional size of the Parquet page indexes and footer observed at index build
-    /// time. The generic worker file encoding drops per-file metadata size hints.
+    /// How many bytes to read for the Parquet footer, optionally including the
+    /// page indexes. The generic worker encoding drops per-file size hints.
     pub parquet_suffix: Option<usize>,
 }
 
@@ -564,6 +565,7 @@ fn planned_file(
         metadata,
         field_ids,
         suffix,
+        worker_footer,
         ..
     } = plan
     else {
@@ -571,7 +573,18 @@ fn planned_file(
     };
     // Its scan reads its footer and page index in one request.
     if let Some(suffix) = suffix {
-        file.metadata_size_hint = Some(suffix);
+        file.metadata_size_hint = Some(suffix.get());
+    }
+    // A worker without a per-file hint reads eight bytes for the length,
+    // then the footer. Give it the length we learned while planning, without
+    // making a narrow projection prefetch every column's page index.
+    if let Some(footer) = worker_footer
+        && let Some(required) = file.extensions.get::<RequiredRowSelection>()
+        && required.parquet_suffix.is_none()
+    {
+        file.extensions.insert(RequiredRowSelection {
+            parquet_suffix: Some(footer.get()),
+        });
     }
     if let Some(metadata) = metadata {
         file.extensions.insert(metadata);
@@ -629,7 +642,9 @@ enum FilePlan {
         metadata: Option<ParquetScanMetadata>,
         field_ids: FileFieldIds,
         /// The bytes at the end of the file that hold its footer and page index.
-        suffix: Option<usize>,
+        suffix: Option<NonZeroUsize>,
+        /// The footer alone for a worker that has no page index hint.
+        worker_footer: Option<NonZeroUsize>,
         /// What probing its Bloom filters read, if they were probed.
         probed: Option<Vec<(Range<u64>, Bytes)>>,
     },
@@ -849,7 +864,7 @@ impl FilePlanner {
         // Failure to read an optional index still permits planning.
         let indexed = self.page_index
             || (self.index_hints == IndexHints::Read && file.metadata_size_hint.is_some());
-        let metadata = if indexed {
+        let (metadata, footer) = if indexed {
             match self.metadata(file, PageIndexPolicy::Optional).await {
                 Ok(metadata) => metadata,
                 Err(_) => self.metadata(file, PageIndexPolicy::Skip).await?,
@@ -879,7 +894,15 @@ impl FilePlanner {
             ),
             field_ids: FileFieldIds::of(&metadata),
             suffix: metadata_suffix(&metadata, size)
-                .and_then(|suffix| usize::try_from(suffix).ok()),
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(NonZeroUsize::new),
+            worker_footer: footer
+                .zip(self.metadata_size_hint)
+                .filter(|(n, limit)| {
+                    (8..=datafusion::object_store::OBJECT_STORE_COALESCE_DEFAULT).contains(n)
+                        && *n <= *limit as u64
+                })
+                .and_then(|(n, _)| NonZeroUsize::new(n as usize)),
             probed,
         })
     }
@@ -908,7 +931,7 @@ impl FilePlanner {
         }
         let read = futures::stream::iter(probed)
             .map(|(index, reads)| async move {
-                let metadata = self
+                let (metadata, _) = self
                     .metadata(&files[index], PageIndexPolicy::Optional)
                     .await
                     .ok()?;
@@ -950,7 +973,7 @@ impl FilePlanner {
                     .readers
                     .create_reader(0, file.clone(), self.metadata_size_hint, &metrics)
                     .ok()?;
-                let metadata = self.metadata(file, PageIndexPolicy::Skip).await.ok()?;
+                let (metadata, _) = self.metadata(file, PageIndexPolicy::Skip).await.ok()?;
                 // Samples keep the logical name for the statistics provider, while both
                 // dictionary and row reads must address the column present in this file.
                 let columns = if let Some(logical) = &self.field_id_schema {
@@ -981,7 +1004,8 @@ impl FilePlanner {
                         .ok()?;
                 // Columns without a dictionary are sampled by rows, which takes the page index.
                 if !without.is_empty() {
-                    let metadata = self.metadata(file, PageIndexPolicy::Optional).await.ok()?;
+                    let (metadata, _) =
+                        self.metadata(file, PageIndexPolicy::Optional).await.ok()?;
                     let rows = samples::sample_rows(reader, file, metadata, &without)
                         .await
                         .ok()?;
@@ -1000,7 +1024,7 @@ impl FilePlanner {
         &self,
         file: &PartitionedFile,
         page_index: PageIndexPolicy,
-    ) -> Result<Arc<ParquetMetaData>> {
+    ) -> Result<(Arc<ParquetMetaData>, Option<u64>)> {
         let file_hint = match self.index_hints {
             IndexHints::Defer => None,
             IndexHints::Absent | IndexHints::Read => file.metadata_size_hint,
@@ -1011,10 +1035,11 @@ impl FilePlanner {
             .with_page_index_policy(Some(page_index))
             .fetch_metadata()
             .await?;
-        if let Some(footer) = footer_suffix(&metadata, file.object_meta.size) {
+        let footer = footer_suffix(&metadata, file.object_meta.size);
+        if let Some(footer) = footer {
             self.footer_hint.saw(footer);
         }
-        Ok(metadata)
+        Ok((metadata, footer))
     }
 }
 

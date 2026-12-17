@@ -676,7 +676,7 @@ message ParquetFileRows {
   uint32 bitmap_rows = 4;
   // Another range of the same file can reuse an earlier selection.
   optional uint64 reuse_file = 5;
-  // Optional estimate of the Parquet page indexes and footer, in bytes.
+  // Optional size of the Parquet footer, possibly including page indexes, in bytes.
   uint32 parquet_suffix = 6;
 }
 

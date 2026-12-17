@@ -2,6 +2,7 @@
 //! Never publish a prefix: a failed allocation, missing field or count mismatch
 //! discards the whole index for this file. Indexing cannot reject a data write.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -322,6 +323,23 @@ pub(crate) struct FileBuilder {
     runs: Arc<Buffer>,
 }
 
+impl Layout {
+    /// The Iceberg size remainder includes Bloom filters. When the page indexes
+    /// follow them, a later row selection can skip those filters in the same GET.
+    /// Keep only hints that narrow a bounded read by more than the Parquet magic.
+    fn note_page_index(&mut self, file: &DataFile, index: Option<Range<u64>>) {
+        if let Some(index) = index
+            && index.start < index.end
+            && index.end <= self.data_size
+            && let Some(estimate) = file.parquet_index_hint()
+            && let Ok(suffix) = u32::try_from(self.data_size - index.start)
+            && (8..estimate.saturating_sub(4)).contains(&(suffix as usize))
+        {
+            self.parquet_suffix = std::num::NonZeroU32::new(suffix);
+        }
+    }
+}
+
 impl FileBuilder {
     pub(crate) fn group(&self) -> Option<GroupBuilder> {
         // Once coverage has been lost we cannot publish this file. Avoid any
@@ -400,9 +418,11 @@ impl FileBuilder {
         self: Arc<Self>,
         store: &Arc<dyn ObjectStore>,
         file: &DataFile,
+        page_index: Option<Range<u64>>,
     ) -> Option<super::TextIndex> {
         let path = url_to_object_path(&parse_absolute_url(file.file_path())?).ok()?;
-        let layout = Layout::new(&path, file.file_size_in_bytes(), file.record_count())?;
+        let mut layout = Layout::new(&path, file.file_size_in_bytes(), file.record_count())?;
+        layout.note_page_index(file, page_index);
         let index = sidecar_path(&path)?;
         let (bytes, memory) = self.finish(layout).await?;
         let receipt = super::TextIndex::for_payload(&self.owner.config.fields, &bytes, None)?;
@@ -487,18 +507,10 @@ impl IndexWriter {
         if builder.metadata().file_metadata().num_rows() != file.record_count as i64 {
             return exec_err!("Parquet row count differs from the Iceberg manifest for {path}");
         }
-        // The Iceberg size remainder includes Bloom filters. When the page indexes
-        // follow them, a later row selection can skip those filters in the same GET.
-        // The four-byte Parquet magic alone isn't worth recording a hint for.
-        if let Some(estimate) = file.parquet_index_hint()
-            && let Some(index) =
-                lakeserve_common_datafusion::scan::page_index_range(builder.metadata())
-            && index.end <= layout.data_size
-            && let Ok(suffix) = u32::try_from(layout.data_size - index.start)
-            && (8..estimate.saturating_sub(4)).contains(&(suffix as usize))
-        {
-            layout.parquet_suffix = std::num::NonZeroU32::new(suffix);
-        }
+        layout.note_page_index(
+            file,
+            lakeserve_common_datafusion::scan::page_index_range(builder.metadata()),
+        );
         // Do not guess by name. A dropped column's name can be reused by another field.
         let mut roots = vec![];
         for field in &self.config.fields {

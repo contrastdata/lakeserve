@@ -298,6 +298,13 @@ pub(super) fn directory_size(payload: &[u8]) -> Option<usize> {
 // An optional Puffin property lives outside the checksummed directory. An
 // absent or malformed property can only change how much metadata we prefetch.
 fn parquet_suffix(footer: &[u8]) -> Option<std::num::NonZeroU32> {
+    // Most companions have no hint. Skip decoding their Puffin JSON.
+    if !footer
+        .windows(PARQUET_SUFFIX.len())
+        .any(|s| s == PARQUET_SUFFIX.as_bytes())
+    {
+        return None;
+    }
     let blobs = puffin_blobs(footer).ok()?;
     let [blob] = blobs.as_slice() else {
         return None;
@@ -312,7 +319,6 @@ async fn open_reader(
     key: &Key,
     layout: Layout,
     initial: usize,
-    materialized: bool,
 ) -> Result<Page, ()> {
     let res = key.get(GetRange::Suffix(initial as u64)).await?;
     let size = usize::try_from(res.meta.size).map_err(|_| ())?;
@@ -361,12 +367,8 @@ async fn open_reader(
         _ => return Err(()),
     }
     let tail_bytes = tail.len();
-    let parquet_suffix = if materialized {
-        // 'after' includes the directory length and checksum before the footer.
-        parquet_suffix(&tail[tail_bytes - after + 8..])
-    } else {
-        None
-    };
+    // 'after' includes the directory length and checksum before the footer.
+    let parquet_suffix = parquet_suffix(&tail[tail_bytes - after + 8..]);
     let remote = Arc::new(Remote {
         key: key.clone(),
         cache: Arc::downgrade(cache),
@@ -590,11 +592,7 @@ impl<'a> Reader<'a> {
             }
             _ => default,
         };
-        let materialized = attachment.is_some_and(|a| a.path.is_some());
-        let open = cache.try_get_with_by_ref(
-            &key,
-            open_reader(cache, &key, layout, initial, materialized),
-        );
+        let open = cache.try_get_with_by_ref(&key, open_reader(cache, &key, layout, initial));
         let Page::Directory {
             size,
             directory_bytes,
