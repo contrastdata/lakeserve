@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- With [adaptive inserts](docs/ingest.md#writing-files-before-publishing) enabled,
+  a busy table producing small Parquet files can collect more rows per writer.
+  This can increase acknowledgement latency. Adaptive inserts remain off by
+  default. Explicit table triggers keep their existing timing.
+
 - The server now [reserves insert memory](docs/ingest.md#upload-memory) during HTTP
   upload, decompression and fitting. Coordinators cap the shared insert budget at a
   quarter of execution memory. Split a request that receives HTTP `413`, including

@@ -49,6 +49,8 @@ struct Fake {
     write_delay: Duration,
     fail_writer: Option<usize>,
     descriptor_bytes: usize,
+    file_size: u64,
+    file_target: u64,
     next: Arc<AtomicI64>,
 }
 
@@ -64,6 +66,8 @@ impl Fake {
             write_delay: Duration::ZERO,
             fail_writer: None,
             descriptor_bytes: 1,
+            file_size: 0,
+            file_target: 0,
             next: Arc::new(AtomicI64::new(1)),
         }
     }
@@ -111,6 +115,8 @@ impl Append for Fake {
         Ok(crate::Staged {
             count: files.len(),
             bytes: files.len() * self.descriptor_bytes,
+            data_bytes: files.len() as u64 * self.file_size,
+            unfilled_file_target: (self.file_size < self.file_target).then_some(self.file_target),
             files,
         })
     }
@@ -1944,4 +1950,163 @@ async fn slow_inputs_observe_table_shares_and_policy_changes_before_enqueue() {
     drop(second);
     assert_eq!(buffer.stats().buffered_bytes, 0);
     buffer.close().await;
+}
+
+#[test]
+fn writer_target_accounts_for_compression_fanout_and_headroom() {
+    let mut policy = BufferOptions {
+        adaptive: true,
+        commit_size: 100,
+        max_size: 800,
+        ..options()
+    }
+    .default_policy();
+    // At the same encoded size a single file is healthy, two are small.
+    assert_eq!(policy.writer_target(100, 1, 120, Some(100)), 100);
+    assert_eq!(policy.writer_target(100, 2, 120, Some(100)), 167);
+    // A full file followed by a short tail can have the same mean.
+    assert_eq!(policy.writer_target(100, 2, 120, None), 100);
+    assert_eq!(early_writer(500).writer_target(100, 2, 120, Some(100)), 1);
+    assert_eq!(policy.writer_target(100, 2, 150, Some(100)), 100);
+    assert_eq!(policy.writer_target(100, 1, 1, Some(100)), 200);
+    assert_eq!(
+        policy.writer_target(usize::MAX, usize::MAX, 1, Some(u64::MAX)),
+        200
+    );
+    for (files, size, target) in [(0, 1, 100), (1, 0, 100), (1, 1, 0)] {
+        assert_eq!(policy.writer_target(100, files, size, Some(target)), 100);
+    }
+    policy.buffer_bytes = 320;
+    assert_eq!(policy.writer_target(100, 2, 120, Some(100)), 160);
+    policy.buffer_bytes = 150;
+    assert_eq!(policy.writer_target(100, 2, 120, Some(100)), 100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn small_files_can_grow_a_full_second_writer_without_holding_a_permit() {
+    let one = FittedRows::new(rows(100)).bytes();
+    let ms = Duration::from_millis;
+    // One successful extension, one stalled burst, and three reasons to
+    // proceed immediately: healthy files, a short window or a live upload.
+    for (file_size, interval, upload, more, delay) in [
+        (10, 500, false, true, 3),
+        (10, 500, false, false, 5),
+        (75, 500, false, false, 0),
+        (10, 50, false, false, 0),
+        (10, 500, true, false, 0),
+    ] {
+        let fake = Fake {
+            slots: Arc::new(Semaphore::new(1)),
+            write_delay: ms(20),
+            file_size,
+            file_target: 100,
+            ..Fake::new()
+        };
+        let opts = BufferOptions {
+            adaptive: true,
+            commit_size: 2 * one,
+            interval: ms(interval),
+            ..options()
+        };
+        let mut policy = opts.default_policy();
+        policy.buffer_bytes = 10 * one;
+        let buffer = buffer(&fake, opts);
+        let table = key("events");
+        let first = queue(&buffer, &table, policy, 250);
+        settle().await;
+        let full = queue(&buffer, &table, policy, 250);
+        first.await.unwrap().unwrap();
+        settle().await;
+        let start = Instant::now();
+        let held = upload.then(|| buffer.begin_input(&table, policy, 3 * one).unwrap());
+        let mut tail = Vec::new();
+        // Two producers fill the base trigger just before the first writer
+        // finishes. A short window only has time for the write itself.
+        for at in [17, 19] {
+            tokio::time::sleep_until(start + ms(at)).await;
+            tail.push(queue(&buffer, &table, policy, 100));
+            settle().await;
+        }
+        tokio::time::sleep_until(start + ms(20)).await;
+        settle().await;
+        assert_eq!(fake.slots.available_permits(), usize::from(delay > 0));
+        if more {
+            for at in [21, 23] {
+                tokio::time::sleep_until(start + ms(at)).await;
+                tail.push(queue(&buffer, &table, policy, 100));
+                settle().await;
+            }
+            assert_eq!(fake.slots.available_permits(), 0);
+        }
+        let expected = tail.len();
+        assert_eq!(full.await.unwrap().unwrap().snapshot_id, 2);
+        assert_eq!(start.elapsed(), ms(50 + delay));
+        for request in tail {
+            assert_eq!(request.await.unwrap().unwrap().snapshot_id, 2);
+        }
+        drop(held);
+        let stats = buffer.stats();
+        assert_eq!(stats.combined_commits, 1);
+        assert_eq!(stats.staged_files, 1 + expected as u64);
+        assert_eq!(stats.staged_data_bytes, file_size * stats.staged_files);
+        assert_eq!(
+            stats.staged_input_bytes,
+            (FittedRows::new(rows(250)).bytes() + expected * one) as u64
+        );
+        assert_eq!(stats.buffered_bytes, 0);
+        buffer.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_successful_publication_can_advise_its_compatible_successor() {
+    let ms = Duration::from_millis;
+    for (fail, new_schema, gap, wait) in [
+        (false, false, 4, 11),
+        (true, false, 4, 2),
+        (false, true, 4, 2),
+        (false, false, 7, 2),
+    ] {
+        let fake = Fake {
+            write_delay: ms(10),
+            file_size: 10,
+            file_target: 100,
+            ..Fake::new()
+        };
+        let opts = BufferOptions {
+            adaptive: true,
+            commit_size: 2 * FittedRows::new(rows(100)).bytes(),
+            ..options()
+        };
+        let policy = opts.default_policy();
+        let buffer = buffer(&fake, opts);
+        let mut table = key("events");
+        let first = queue(&buffer, &table, policy, 250);
+        settle().await;
+        let full = queue(&buffer, &table, policy, 250);
+        first.await.unwrap().unwrap();
+        settle().await;
+        let start = Instant::now();
+        if fail {
+            *fake.fail.lock().unwrap() = Some("publication failed".into());
+        }
+        if new_schema {
+            table.schema_id += 1;
+        }
+        // Both arrivals overlap publication. Three 4 ms gaps fit in the
+        // 20 ms burst, three 7 ms gaps do not. One ms has already elapsed.
+        tokio::time::sleep_until(start + ms(19 - gap)).await;
+        let a = queue(&buffer, &table, policy, 100);
+        settle().await;
+        tokio::time::sleep_until(start + ms(19)).await;
+        let b = queue(&buffer, &table, policy, 100);
+        settle().await;
+        assert_eq!(full.await.unwrap().is_err(), fail);
+        *fake.fail.lock().unwrap() = None;
+        assert_eq!(a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
+        let seen = fake.seen();
+        assert_eq!(seen[2].started - seen[1].ended, ms(wait) + fake.write_delay);
+        assert_eq!(buffer.stats().buffered_bytes, 0);
+        buffer.close().await;
+    }
 }

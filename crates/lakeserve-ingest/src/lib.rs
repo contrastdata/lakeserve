@@ -60,8 +60,14 @@ impl fmt::Display for TableKey {
 /// this value until publication. Dropping it before submission abandons them.
 pub struct Staged<T> {
     pub files: T,
+    /// Number of data files in the unpublished snapshot.
     pub count: usize,
+    /// Memory retained by their descriptors and statistics.
     pub bytes: usize,
+    /// Encoded data file bytes in the snapshot, including Parquet footers.
+    pub data_bytes: u64,
+    /// The latest job's file size target, if its layout allows growth.
+    pub unfilled_file_target: Option<u64>,
 }
 
 /// Writes rows into a table and commits them.

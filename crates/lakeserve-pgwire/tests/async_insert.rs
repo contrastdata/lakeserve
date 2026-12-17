@@ -2115,6 +2115,14 @@ fn prepared_files_are_invisible_and_one_snapshot_answers_all_clients() {
             let stats = inserts.stats();
             assert_eq!(stats.writer_jobs, 3);
             assert_eq!(stats.combined_commits, 1);
+            let metadata = latest_metadata(&path, "events");
+            let summary = &metadata["snapshots"][0]["summary"];
+            assert_eq!(stats.staged_files, 4);
+            assert!(stats.staged_input_bytes > 0 && stats.staged_data_bytes > 0);
+            assert_eq!(
+                summary["added-files-size"],
+                stats.staged_data_bytes.to_string()
+            );
             assert_eq!(stats.buffered_bytes, 0);
         })
     });

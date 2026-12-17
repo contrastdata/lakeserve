@@ -1040,6 +1040,16 @@ fn render_inserts(out: &mut String, stats: &BufferStats) {
             stats.staged_files,
         ),
         (
+            "lakeserve_insert_staged_input_bytes_total",
+            "Fitted Arrow bytes consumed by completed staged writer jobs.",
+            stats.staged_input_bytes,
+        ),
+        (
+            "lakeserve_insert_staged_data_bytes_total",
+            "Encoded data file bytes produced by completed staged writer jobs.",
+            stats.staged_data_bytes,
+        ),
+        (
             "lakeserve_insert_staged_commits_total",
             "Snapshots published separately from their writer jobs.",
             stats.staged_commits,
