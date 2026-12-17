@@ -137,22 +137,18 @@ arbitrary table properties. When enabling write-audit-publish, drain writers
 first to avoid racing a submission already in progress.
 
 Each table without explicit flush triggers has its own clock. Adaptive batching
-keeps the first commit after idle immediate. With an interval over 100 ms, two
-patterns can shorten the wait for a partial group.
+keeps the first commit after idle immediate. With an interval over 100 ms, a
+group of clients sending more work together after each reply can finish sooner.
 
-- Several clients can be waiting for replies before sending their next rows.
-  If a successful partial group had multiple statements arriving within 50 ms
-  after the preceding commit, the server looks for a repeat. A matching group
-  arriving within the same window can commit after 50 ms of silence once it
-  reaches the earlier statement count and fitted byte count.
-- A partial group already queued behind a successful staged publication can
-  finish after three quarters of an interval of silence, measured from the
-  later of that commit and the latest arrival. It must reach at least half
-  the writer threshold. Its original deadline still applies.
-
-Both shortcuts require no other outstanding input for this table, less than
-half of both buffer budgets in use and no maintenance delay. A later arrival
-can fall into the next snapshot. Check file counts as well as latency.
+The coordinator looks for two consecutive partial groups on the same table,
+schema and policy. In each group, the first statement must arrive within
+10 ms of the preceding commit and the last within 50 ms. The earlier group
+must contain multiple statements and commit successfully. Once the repeat
+reaches the earlier statement count and fitted byte count, the coordinator
+can commit after 50 ms of silence. This requires no other outstanding input
+for this table, less than half of both buffer budgets in use and no maintenance
+delay. A later arrival can fall into the next snapshot. Check file counts
+as well as latency.
 
 **Full writers never wait for more input in automatic mode.** If rows arrived
 during the previous commit and less than half the publication window has

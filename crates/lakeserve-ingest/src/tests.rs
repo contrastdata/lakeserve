@@ -1702,46 +1702,23 @@ async fn a_repeated_burst_checks_headroom_again_before_committing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_quiet_tail_uses_only_its_original_interval() {
-    let ms = Duration::from_millis;
-    for (size, delay, held, wait) in [
-        (100, None, false, 500),
-        (300, None, false, 375),
-        (300, Some(50), false, 425),
-        (300, Some(250), false, 500),
-        (300, None, true, 500),
-    ] {
-        let fake = Fake {
-            write_delay: ms(5),
-            ..Fake::new()
-        };
-        let opts = BufferOptions {
-            commit_size: FittedRows::new(rows(500)).bytes(),
-            ..options()
-        };
+async fn periodic_arrivals_close_to_the_interval_keep_the_regular_cadence() {
+    for (before, after, expected) in [(10, 10, 60), (11, 0, 500), (0, 11, 500)] {
+        let ms = Duration::from_millis;
+        let fake = Fake::new();
+        let opts = options();
         let policy = opts.default_policy();
         let buffer = buffer(&fake, opts);
         let table = key("events");
-        let first = queue(&buffer, &table, policy, 500);
-        settle().await;
-        let full = queue(&buffer, &table, policy, 500);
-        first.await.unwrap().unwrap();
-        settle().await;
-        let _upload = held.then(|| buffer.begin_input(&table, policy, 1).unwrap());
-        let tail = queue(&buffer, &table, policy, size);
-        full.await.unwrap().unwrap();
-        let start = Instant::now();
-        let next = if let Some(after) = delay {
-            tokio::time::sleep(ms(after)).await;
-            Some(queue(&buffer, &table, policy, 25))
-        } else {
-            None
-        };
-        let reply = tail.await.unwrap().unwrap();
-        if let Some(next) = next {
-            assert_eq!(reply, next.await.unwrap().unwrap());
+        queue(&buffer, &table, policy, 100).await.unwrap().unwrap();
+        for (delay, wait) in [(before, 500), (after, expected)] {
+            let start = Instant::now();
+            tokio::time::sleep(ms(delay)).await;
+            let a = queue(&buffer, &table, policy, 100);
+            let b = queue(&buffer, &table, policy, 100);
+            assert_eq!(a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
+            assert_eq!(start.elapsed(), ms(wait) + fake.took);
         }
-        assert_eq!(fake.seen()[2].started, start + ms(wait));
         buffer.close().await;
     }
 }

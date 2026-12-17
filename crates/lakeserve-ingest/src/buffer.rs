@@ -148,37 +148,22 @@ impl<A: Append> Group<A> {
                 self.publishable()
             };
         if !ready
-            && self.policy.write_bytes.is_none()
             && extra.is_zero()
             && cadence.interval > Cadence::MIN_WINDOW * 2
+            && let Some(burst) = previous
+            && self.key == burst.key
+            && self.policy == burst.policy
             && let Some(last) = cadence.last_commit
+            && self.follows_reply(last)
         {
-            // A sizable tail already queued behind a successful full writer
-            // can finish after a quiet period. Each arrival moves that check
-            // out, never beyond the ordinary deadline.
-            if !self.publish_cost.is_zero()
-                && self.bytes >= self.policy.write_threshold().div_ceil(2)
-                && drained
-            {
-                let quiet = cadence.interval - cadence.interval / 4;
-                return Some((self.last.max(last) + quiet).min(last + cadence.interval));
-            }
             // A producer waiting for a reply cannot send more work. Observe
             // the whole arrival window before comparing two bursts.
-            if let Some(burst) = previous
-                && self.key == burst.key
-                && self.policy == burst.policy
-                && self.first >= last
-                && self.last <= last + Cadence::MIN_WINDOW
-            {
-                let observed = last + Cadence::MIN_WINDOW;
-                if Instant::now() < observed {
-                    return Some(observed);
-                }
-                if drained && self.statements.len() >= burst.statements && self.bytes >= burst.bytes
-                {
-                    return Some(self.last + Cadence::MIN_WINDOW);
-                }
+            let observed = last + Cadence::MIN_WINDOW;
+            if Instant::now() < observed {
+                return Some(observed);
+            }
+            if drained && self.statements.len() >= burst.statements && self.bytes >= burst.bytes {
+                return Some(self.last + Cadence::MIN_WINDOW);
             }
         }
         self.policy.deadline(
@@ -194,19 +179,27 @@ impl<A: Append> Group<A> {
         (self.last - self.first).checked_div((self.statements.len() - 1) as u32)
     }
 
+    /// A periodic feed near the commit interval can look like a burst.
+    /// Require a prompt first response as well as a compact group. Late
+    /// clients keep the regular cadence.
+    fn follows_reply(&self, last: Instant) -> bool {
+        const REPLY_WINDOW: Duration = Duration::from_millis(10);
+        self.first >= last
+            && self.first <= last + REPLY_WINDOW
+            && self.last <= last + Cadence::MIN_WINDOW
+    }
+
     fn burst(&self, cadence: &Cadence) -> Option<Burst> {
-        let last = cadence.last_commit?;
         (self.policy.write_bytes.is_none()
             && !self.full()
             && self.statements.len() > 1
-            && self.first >= last
-            && self.last <= last + Cadence::MIN_WINDOW)
-            .then(|| Burst {
-                key: self.key.clone(),
-                policy: self.policy,
-                statements: self.statements.len(),
-                bytes: self.bytes,
-            })
+            && self.follows_reply(cadence.last_commit?))
+        .then(|| Burst {
+            key: self.key.clone(),
+            policy: self.policy,
+            statements: self.statements.len(),
+            bytes: self.bytes,
+        })
     }
 
     /// Only a full writer group can start a separate publication window.
@@ -851,7 +844,7 @@ impl<A: Append> Inner<A> {
                 let due = {
                     let pending = lock(&table.pending);
                     pending.front().and_then(|group| {
-                        let drained = group.policy.write_bytes.is_none()
+                        let drained = previous.is_some()
                             && group.bytes < group.policy.buffer_bytes / 2
                             && table.buffered.load(Ordering::Relaxed) == group.bytes
                             && self.buffered.load(Ordering::Relaxed) < self.options.max_size / 2;
