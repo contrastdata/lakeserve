@@ -2,10 +2,11 @@
 // specifically the `TableProvider::scan_with_args` trait method.
 // [CREDIT]: https://github.com/apache/datafusion/blob/53.1.0/datafusion/catalog-listing/src/table.rs
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::helpers::pruned_partition_list;
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
@@ -455,7 +456,7 @@ async fn list_files_for_scan<'a>(
             )
         };
 
-    let (file_groups, stats) = datafusion_datasource::compute_all_files_statistics(
+    let (file_groups, stats) = merged_statistics(
         file_groups,
         source.config().schema.table_schema().clone(),
         source.config().collect_stat,
@@ -468,6 +469,98 @@ async fn list_files_for_scan<'a>(
         grouped_by_partition,
         partition_split_points,
     })
+}
+
+/// What [`datafusion_datasource::compute_all_files_statistics`] made of the statistics of the
+/// files of a scan, kept for later scans of the same files in the same groups: the statistics of
+/// each file come from the statistics cache, so a scan of a table that has not changed finds the
+/// same ones, and merging every column of every file again costs each query's planning.
+struct MergedStatistics {
+    schema: SchemaRef,
+    inexact: bool,
+    /// The statistics of each file of each group, held so that their addresses name them.
+    files: Vec<Vec<Arc<Statistics>>>,
+    groups: Vec<Arc<Statistics>>,
+    merged: Statistics,
+}
+
+impl MergedStatistics {
+    fn matches(&self, schema: &SchemaRef, inexact: bool, files: &[Vec<Arc<Statistics>>]) -> bool {
+        self.inexact == inexact
+            && self.files.len() == files.len()
+            && self.files.iter().zip(files).all(|(kept, given)| {
+                kept.len() == given.len() && kept.iter().zip(given).all(|(a, b)| Arc::ptr_eq(a, b))
+            })
+            && self.schema == *schema
+    }
+}
+
+/// The merged statistics kept: a few tables' recent scans.
+const MERGED_STATISTICS_KEPT: usize = 16;
+
+static MERGED_STATISTICS: LazyLock<Mutex<VecDeque<Arc<MergedStatistics>>>> =
+    LazyLock::new(Mutex::default);
+
+/// [`datafusion_datasource::compute_all_files_statistics`] of `file_groups`, from what an earlier
+/// scan of the same files' statistics merged if one did.
+fn merged_statistics(
+    file_groups: Vec<FileGroup>,
+    schema: SchemaRef,
+    collect: bool,
+    inexact: bool,
+) -> datafusion_common::Result<(Vec<FileGroup>, Statistics)> {
+    let files: Option<Vec<Vec<Arc<Statistics>>>> = file_groups
+        .iter()
+        .map(|group| group.iter().map(|file| file.statistics.clone()).collect())
+        .collect();
+    let Some(files) = files.filter(|_| collect) else {
+        return datafusion_datasource::compute_all_files_statistics(
+            file_groups,
+            schema,
+            collect,
+            inexact,
+        );
+    };
+    let kept = MERGED_STATISTICS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|kept| kept.matches(&schema, inexact, &files))
+        .cloned();
+    if let Some(kept) = kept {
+        let groups = file_groups
+            .into_iter()
+            .zip(&kept.groups)
+            .map(|(group, statistics)| group.with_statistics(Arc::clone(statistics)))
+            .collect();
+        return Ok((groups, kept.merged.clone()));
+    }
+    let (groups, merged) = datafusion_datasource::compute_all_files_statistics(
+        file_groups,
+        Arc::clone(&schema),
+        collect,
+        inexact,
+    )?;
+    let group_statistics: Option<Vec<Arc<Statistics>>> = groups
+        .iter()
+        .map(|group| group.file_statistics(None).cloned().map(Arc::new))
+        .collect();
+    if let Some(group_statistics) = group_statistics {
+        let mut kept = MERGED_STATISTICS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if kept.len() == MERGED_STATISTICS_KEPT {
+            kept.pop_back();
+        }
+        kept.push_front(Arc::new(MergedStatistics {
+            schema,
+            inexact,
+            files,
+            groups: group_statistics,
+            merged: merged.clone(),
+        }));
+    }
+    Ok((groups, merged))
 }
 
 async fn do_collect_statistics_and_ordering(
