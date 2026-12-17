@@ -1141,8 +1141,11 @@ impl BlockCacheObjectStore {
         fetches
     }
 
-    /// Without a directory, join contiguous misses up to one tiny read.
-    /// With an external row selection, join nearby misses in input order. Count
+    /// Without a directory, join consecutive tiny misses in input order. The
+    /// limit on each cached page is independent of the limit on a GET. A
+    /// memory-only server uses the ordinary Parquet reader even for selected
+    /// rows, so it can combine adjacent pages without a selection hint.
+    /// With an external row selection, also join nearby misses. Count
     /// cached pages between two misses as gap bytes. Never extend a
     /// request just for a cache hit. A gap costs at most 4 KiB per saved
     /// GET and total extra bytes are at most half the misses plus 4 KiB.
@@ -1171,11 +1174,11 @@ impl BlockCacheObjectStore {
                 let (first, last) = (&ranges[run.start], &ranges[run.end - 1]);
                 let gap = range.start - last.end;
                 let span = range.end - first.start;
-                if (gap == 0 && span <= TINY_READ_BYTES)
-                    || (self.selective
-                        && gap <= TINY_READ_BYTES
-                        && span <= TINY_RUN_BYTES
-                        && gaps + gap <= TINY_READ_BYTES + (span - gaps - gap) / 2)
+                if span <= TINY_RUN_BYTES
+                    && (gap == 0
+                        || (self.selective
+                            && gap <= TINY_READ_BYTES
+                            && gaps + gap <= TINY_READ_BYTES + (span - gaps - gap) / 2))
                 {
                     run.end = i + 1;
                     runs.truncate(index + 1);

@@ -3447,10 +3447,38 @@ fn contiguous_tiny_pages_share_reads_and_remain_independently_cached() {
             assert_eq!(&got[..], &data[range.start as usize..range.end as usize]);
         }
         assert_eq!(store.requests(), before);
-        // The existing per-read byte limit bounds each joined request.
+        // A contiguous request can be larger than any one cache entry.
         let ranges = [1000..3000, 3000..5000, 5000..7000];
         store.get_ranges(&path, &ranges).await.unwrap();
-        assert_eq!(store.requests() - before, 2);
+        assert_eq!(store.requests() - before, 1);
+    })
+}
+
+#[test]
+fn memory_only_reads_join_adjacent_pages_without_reading_across_gaps_or_hits() {
+    run(async {
+        let (store, data) = store_with(2 << 20, &BlockCacheConfig::default(), None).await;
+        let path = Path::from("f");
+        // The default reader gives us selected pages without a selection hint.
+        // Warm one page, then ask for two full runs, that page, and two more
+        // pages separated by just one byte.
+        let end = 1 << 20;
+        store.get_range(&path, end..end + 4096).await.unwrap();
+        let ranges = (0_u64..257)
+            .map(|i| i * 4096..(i + 1) * 4096)
+            .chain([end + 4096..end + 8192, end + 8193..end + 9000])
+            .collect::<Vec<_>>();
+        let before = store.counters.snapshot();
+        let got = store.get_ranges(&path, &ranges).await.unwrap();
+        assert_eq!(got.len(), ranges.len());
+        for (part, range) in got.iter().zip(&ranges) {
+            assert_eq!(&part[..], &data[range.start as usize..range.end as usize]);
+        }
+        let after = store.counters.snapshot();
+        assert_eq!(after.get_requests - before.get_requests, 4);
+        assert_eq!(after.get_bytes - before.get_bytes, end + 9000 - 4096 - 1);
+        assert_eq!(store.get_ranges(&path, &ranges).await.unwrap(), got);
+        assert_eq!(store.requests(), after.get_requests);
     })
 }
 
