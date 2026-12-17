@@ -6,6 +6,7 @@ mod buckets;
 mod column_groups;
 mod fetched;
 mod filter_sample;
+mod footer_facts;
 mod frequencies;
 mod groups_memo;
 mod metadata_reads;
@@ -46,6 +47,7 @@ pub use fetched::{cached_footer, chunk_ranges, read_and_fetched};
 pub use filter_sample::{
     FilterSample, FilterSampler, SampledColumn, is_sampled_type, position, scan_filter_sample,
 };
+use footer_facts::footer_facts;
 pub use frequencies::{ColumnFrequencies, FileRows, ValueFrequencies};
 use futures::StreamExt;
 pub(crate) use groups_memo::GroupsMemo;
@@ -322,7 +324,7 @@ pub fn without_statistics_bounds(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dy
 }
 
 /// The row groups of a file, attached by planning so that splits follow row-group boundaries.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParquetScanMetadata {
     pub row_groups: Vec<ParquetRowGroup>,
     /// If every column chunk of the file has an offset index, by which a read of a few rows
@@ -366,7 +368,7 @@ impl ParquetScanMetadata {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParquetRowGroup {
     /// The first column's dictionary/data page offset, as used by Parquet range pruning.
     pub offset: i64,
@@ -443,7 +445,7 @@ pub async fn plan_parquet_files(
     let (files, statistics): (Vec<_>, Vec<_>) = file_groups
         .into_iter()
         .map(|group| {
-            let statistics = group.file_statistics(None).cloned().map(Arc::new);
+            let statistics = group.statistics().cloned();
             (group.into_inner(), statistics)
         })
         .unzip();
@@ -864,7 +866,7 @@ impl FilePlanner {
         // Failure to read an optional index still permits planning.
         let indexed = self.page_index
             || (self.index_hints == IndexHints::Read && file.metadata_size_hint.is_some());
-        let (metadata, footer) = if indexed {
+        let metadata = if indexed {
             match self.metadata(file, PageIndexPolicy::Optional).await {
                 Ok(metadata) => metadata,
                 Err(_) => self.metadata(file, PageIndexPolicy::Skip).await?,
@@ -884,19 +886,20 @@ impl FilePlanner {
             };
             probed = Some(reads);
         }
-        let size = file.object_meta.size;
+        let facts = footer_facts(&metadata, file.object_meta.size);
+        let metadata = match self.field_id_schema.as_deref() {
+            Some(schema) => scan_metadata(&metadata, Some((schema, &self.schema_columns))),
+            None => facts.scan_metadata.clone(),
+        };
         Ok(FilePlan::Kept {
-            metadata: scan_metadata(
-                &metadata,
-                self.field_id_schema
-                    .as_deref()
-                    .map(|schema| (schema, &self.schema_columns)),
-            ),
-            field_ids: FileFieldIds::of(&metadata),
-            suffix: metadata_suffix(&metadata, size)
-                .and_then(|n| usize::try_from(n).ok())
+            metadata,
+            field_ids: facts.field_ids.clone(),
+            suffix: facts
+                .metadata_suffix
+                .and_then(|suffix| usize::try_from(suffix).ok())
                 .and_then(NonZeroUsize::new),
-            worker_footer: footer
+            worker_footer: facts
+                .footer_suffix
                 .zip(self.metadata_size_hint)
                 .filter(|(n, limit)| {
                     (8..=datafusion::object_store::OBJECT_STORE_COALESCE_DEFAULT).contains(n)
@@ -931,7 +934,7 @@ impl FilePlanner {
         }
         let read = futures::stream::iter(probed)
             .map(|(index, reads)| async move {
-                let (metadata, _) = self
+                let metadata = self
                     .metadata(&files[index], PageIndexPolicy::Optional)
                     .await
                     .ok()?;
@@ -973,7 +976,7 @@ impl FilePlanner {
                     .readers
                     .create_reader(0, file.clone(), self.metadata_size_hint, &metrics)
                     .ok()?;
-                let (metadata, _) = self.metadata(file, PageIndexPolicy::Skip).await.ok()?;
+                let metadata = self.metadata(file, PageIndexPolicy::Skip).await.ok()?;
                 // Samples keep the logical name for the statistics provider, while both
                 // dictionary and row reads must address the column present in this file.
                 let columns = if let Some(logical) = &self.field_id_schema {
@@ -1004,8 +1007,7 @@ impl FilePlanner {
                         .ok()?;
                 // Columns without a dictionary are sampled by rows, which takes the page index.
                 if !without.is_empty() {
-                    let (metadata, _) =
-                        self.metadata(file, PageIndexPolicy::Optional).await.ok()?;
+                    let metadata = self.metadata(file, PageIndexPolicy::Optional).await.ok()?;
                     let rows = samples::sample_rows(reader, file, metadata, &without)
                         .await
                         .ok()?;
@@ -1024,7 +1026,7 @@ impl FilePlanner {
         &self,
         file: &PartitionedFile,
         page_index: PageIndexPolicy,
-    ) -> Result<(Arc<ParquetMetaData>, Option<u64>)> {
+    ) -> Result<Arc<ParquetMetaData>> {
         let file_hint = match self.index_hints {
             IndexHints::Defer => None,
             IndexHints::Absent | IndexHints::Read => file.metadata_size_hint,
@@ -1035,11 +1037,10 @@ impl FilePlanner {
             .with_page_index_policy(Some(page_index))
             .fetch_metadata()
             .await?;
-        let footer = footer_suffix(&metadata, file.object_meta.size);
-        if let Some(footer) = footer {
+        if let Some(footer) = footer_facts(&metadata, file.object_meta.size).footer_suffix {
             self.footer_hint.saw(footer);
         }
-        Ok((metadata, footer))
+        Ok(metadata)
     }
 }
 

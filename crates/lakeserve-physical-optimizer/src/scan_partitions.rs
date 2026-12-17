@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
-use std::sync::Arc;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use datafusion::common::pruning::PrunableStatistics;
 use datafusion::common::stats::Precision;
@@ -381,6 +381,46 @@ fn scan_partition_count(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
         .then_some(plan.output_partitioning().partition_count())
 }
 
+/// The files whose row groups' statistics [`shared_row_group_statistics`] keeps, at most.
+const ROW_GROUP_STATISTICS_FILES: usize = 512;
+
+/// The row groups' statistics of files, by the address of the files' statistics, each with the
+/// statistics whose address it is, then by rows.
+type RowGroupStatisticsMemo = HashMap<usize, (Weak<Statistics>, HashMap<u64, Arc<Statistics>>)>;
+
+static ROW_GROUP_STATISTICS: LazyLock<Mutex<RowGroupStatisticsMemo>> =
+    LazyLock::new(Default::default);
+
+/// [`row_group_statistics`], made once for the cached statistics of a file: a wide table's
+/// bounds are otherwise copied for every row group of every scan.
+fn shared_row_group_statistics(file: &Arc<Statistics>, rows: u64) -> Arc<Statistics> {
+    let key = Arc::as_ptr(file) as usize;
+    let mut memo = ROW_GROUP_STATISTICS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // Statistics dropped since may have left their address to these.
+    if memo
+        .get(&key)
+        .is_some_and(|(held, _)| !held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, file)))
+    {
+        memo.remove(&key);
+    }
+    if memo.len() >= ROW_GROUP_STATISTICS_FILES && !memo.contains_key(&key) {
+        memo.retain(|_, (held, _)| held.strong_count() > 0);
+        if memo.len() >= ROW_GROUP_STATISTICS_FILES {
+            memo.clear();
+        }
+    }
+    let (_, groups) = memo
+        .entry(key)
+        .or_insert_with(|| (Arc::downgrade(file), HashMap::new()));
+    Arc::clone(
+        groups
+            .entry(rows)
+            .or_insert_with(|| Arc::new(row_group_statistics(file, rows))),
+    )
+}
+
 /// The statistics of a row group of `rows` rows of a file of `file` statistics: its rows, and
 /// the file's bounds as inexact bounds of its columns.
 fn row_group_statistics(file: &Statistics, rows: u64) -> Statistics {
@@ -505,8 +545,8 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
             // which the reader would prune them again by the bounds planning pruned the file by.
             // The scan's aggregate statistics remain unchanged.
             unit.statistics = None;
-            if let Some(statistics) = file.statistics.as_deref() {
-                let statistics = Arc::new(row_group_statistics(statistics, group.num_rows));
+            if let Some(statistics) = &file.statistics {
+                let statistics = shared_row_group_statistics(statistics, group.num_rows);
                 if bounds {
                     unit.statistics = Some(Arc::clone(&statistics));
                     unit.extensions.insert(StatisticsForBounds);
@@ -656,6 +696,35 @@ mod tests {
             row_groups,
             columns: vec!["a".to_string(), "b".to_string()].into(),
         })
+    }
+
+    #[test]
+    fn row_group_statistics_are_made_once_per_file_and_rows() {
+        use datafusion::common::stats::Precision;
+        use datafusion::common::{ScalarValue, Statistics};
+
+        use super::shared_row_group_statistics;
+
+        let schema = Schema::new(vec![Field::new("a", DataType::Int64, true)]);
+        let mut file = Statistics::new_unknown(&schema);
+        file.num_rows = Precision::Exact(30);
+        file.column_statistics[0].max_value = Precision::Exact(ScalarValue::from(7i64));
+        let file = Arc::new(file);
+        let first = shared_row_group_statistics(&file, 10);
+        assert!(Arc::ptr_eq(&first, &shared_row_group_statistics(&file, 10)));
+        assert_eq!(first.num_rows, Precision::Exact(10));
+        assert_eq!(
+            first.column_statistics[0].max_value,
+            Precision::Inexact(ScalarValue::from(7i64))
+        );
+        let other = shared_row_group_statistics(&file, 20);
+        assert_eq!(other.num_rows, Precision::Exact(20));
+        // Equal statistics of another file are that file's own.
+        let copy = Arc::new(file.as_ref().clone());
+        assert!(!Arc::ptr_eq(
+            &first,
+            &shared_row_group_statistics(&copy, 10)
+        ));
     }
 
     #[test]

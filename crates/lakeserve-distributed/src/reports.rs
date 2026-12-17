@@ -131,7 +131,7 @@ pub(crate) fn attach_file_tables(
         let mut config = config.clone();
         let mut attached = false;
         for group in &mut config.file_groups {
-            let statistics = group.file_statistics(None).cloned().map(Arc::new);
+            let statistics = group.statistics().cloned();
             let mut files = group.files().to_vec();
             for file in &mut files {
                 if let Some(entry) = tables.get(&(

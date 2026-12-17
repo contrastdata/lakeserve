@@ -37,7 +37,7 @@ dashmap = { workspace = true }
 fastrace = { workspace = true }
 fastrace-futures = { workspace = true }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
+[target.'cfg(any(target_vendor = "apple", target_os = "linux"))'.dependencies]
 libc = { workspace = true }
 
 [dev-dependencies]

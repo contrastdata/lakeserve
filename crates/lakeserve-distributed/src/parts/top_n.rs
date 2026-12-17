@@ -570,6 +570,7 @@ impl FileParts {
             &layout.kept,
             &layout.starts,
             false,
+            false,
         )
         .into_iter()
         .filter(|plan| plan.row_group_index_iter().next().is_some())

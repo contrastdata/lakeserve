@@ -294,6 +294,13 @@ impl<'a> BinaryTypeCoercer<'a> {
                 };
                 return Ok(Signature { lhs, rhs, ret });
             }
+            Plus | Minus | Multiply | Divide | Modulo
+                if let Some(numeric) = plain_numeric_coercion(lhs, rhs) =>
+            {
+                // Integers and floats need neither the temporal nor the decimal rules, and the
+                // Arrow probe below only accepts equal types, which the common type covers.
+                Ok(Signature::uniform(numeric))
+            }
             Plus | Minus | Multiply | Divide | Modulo => {
                 // Spark subtracts the wall-clock times of TIMESTAMP_NTZ mixed with TIMESTAMP,
                 // reading the TIMESTAMP operand in the session time zone. Type coercion casts it
@@ -1304,6 +1311,16 @@ fn mathematics_numerical_coercion(lhs_type: &DataType, rhs_type: &DataType) -> O
     }
 }
 
+/// Returns the common type of two integer or floating point operands, which is also the type an
+/// arithmetic operation on them returns.
+fn plain_numeric_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    let plain = |t: &DataType| t.is_integer() || t.is_floating();
+    if !plain(lhs_type) || !plain(rhs_type) {
+        return None;
+    }
+    numerical_coercion(lhs_type, rhs_type)
+}
+
 /// A common set of numerical coercions that are applied for mathematical and binary ops
 /// to `lhs_type` and `rhs_type`.
 fn numerical_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
@@ -1880,5 +1897,50 @@ fn null_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Integer and float arithmetic skips the Arrow probe, so check it agrees with what the
+    /// probe and the numeric fallback return.
+    #[test]
+    fn plain_numeric_arithmetic_matches_the_arrow_probe() -> Result<()> {
+        use DataType::*;
+        let types = [
+            Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, Float32, Float64,
+        ];
+        let ops = [
+            Operator::Plus,
+            Operator::Minus,
+            Operator::Multiply,
+            Operator::Divide,
+            Operator::Modulo,
+        ];
+        for op in &ops {
+            for lhs in &types {
+                for rhs in &types {
+                    let coercer = BinaryTypeCoercer::new(lhs, op, rhs);
+                    let expected = match coercer.get_result(lhs, rhs) {
+                        Ok(ret) => (lhs.clone(), rhs.clone(), ret),
+                        Err(_) => {
+                            let Some(numeric) = mathematics_numerical_coercion(lhs, rhs) else {
+                                return plan_err!("no common type for {lhs} {op} {rhs}");
+                            };
+                            (numeric.clone(), numeric.clone(), numeric)
+                        }
+                    };
+                    let actual = coercer.signature()?;
+                    assert_eq!(
+                        (actual.lhs, actual.rhs, actual.ret),
+                        expected,
+                        "{lhs} {op} {rhs}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
