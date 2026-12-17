@@ -777,18 +777,12 @@ impl MemoryPool for QueryMemoryPool {
     }
 
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-        if additional == 0 {
-            return;
-        }
         self.server.grow(reservation, additional);
         let held = self.reserved.fetch_add(additional, Ordering::Relaxed) + additional;
         self.hold(additional, held);
     }
 
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
-        if shrink == 0 {
-            return;
-        }
         self.server.shrink(reservation, shrink);
         self.release(shrink);
     }
@@ -807,9 +801,6 @@ impl MemoryPool for QueryMemoryPool {
     /// optimization it can skip.
     fn try_grow_optional(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
         self.memory.check().map_err(cancelled)?;
-        if additional == 0 {
-            return Ok(());
-        }
         self.try_grow_once(reservation, additional, false, true)
     }
 
@@ -861,12 +852,6 @@ impl QueryMemoryPool {
         ahead: bool,
     ) -> Result<()> {
         self.memory.check().map_err(cancelled)?;
-        // Operators report what each batch added, most often nothing: growing by nothing changes
-        // no count, and would only contend for the counters that every partition of the query
-        // and every query of the server share.
-        if additional == 0 {
-            return Ok(());
-        }
         let refused = match self.try_grow_once(reservation, additional, ahead, false) {
             Ok(()) => return Ok(()),
             Err(e) => e,
