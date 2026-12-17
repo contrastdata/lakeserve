@@ -85,7 +85,18 @@ const BATCHES_PER_PAIR: usize = 3;
 fn target(rows: usize, batch_size: usize) -> usize {
     // ceil(sqrt(rows / (batch_size * BATCHES_PER_PAIR))) without overflow.
     let pairs = rows.saturating_sub(1) / batch_size / BATCHES_PER_PAIR;
-    (pairs.isqrt() + 1).max(MIN_IDLE_PARTITIONS)
+    (pairs.isqrt() + 1).max(min_idle())
+}
+
+// EXPERIMENT ONLY: the floor of the width, from the environment.
+fn min_idle() -> usize {
+    static FLOOR: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("LS_EXP_MIN_IDLE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MIN_IDLE_PARTITIONS)
+    });
+    *FLOOR
 }
 
 /// Look at the work read, before estimated filter selectivity. Only use
