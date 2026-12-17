@@ -494,13 +494,14 @@ impl EqualityLookup {
                 let rows = file.extensions.get::<ParquetRowSelection>()?.selection();
                 left = left.checked_sub(RequiredRowSelection::bytes(rows))?;
             }
-            for file in files.iter_mut() {
-                // Send only the shorter suffix learned at build time. The generic
-                // estimate can include large, unused Bloom filters.
-                let parquet_suffix = file.extensions.get::<ParquetSuffix>().map(|hint| hint.0);
-                file.extensions
-                    .insert(RequiredRowSelection { parquet_suffix });
-            }
+        }
+        // Local and worker scans both need these rows once the filter is gone.
+        // Send only the shorter suffix learned at build time. The generic
+        // estimate can include large, unused Bloom filters.
+        for file in files.iter_mut() {
+            let parquet_suffix = file.extensions.get::<ParquetSuffix>().map(|hint| hint.0);
+            file.extensions
+                .insert(RequiredRowSelection { parquet_suffix });
         }
         self.direct_files.add(files.len());
         Some(residual)

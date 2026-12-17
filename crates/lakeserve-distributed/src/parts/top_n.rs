@@ -33,7 +33,9 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use lakeserve_common_datafusion::scan::{FileBounds, ScanPart, parquet_scan, read_columns};
+use lakeserve_common_datafusion::scan::{
+    FileBounds, RequiredRowSelection, ScanPart, parquet_scan, read_columns, steered,
+};
 use lakeserve_common_datafusion::schema_evolution::{file_field_of, widens_exactly};
 
 use super::{
@@ -81,12 +83,29 @@ fn local_top_n(node: &Arc<dyn ExecutionPlan>) -> Option<(&SortExec, usize)> {
         .then_some((sort, limit))
 }
 
-/// The directly filtered scan of a small top-N, its leading file column and direction.
+/// The directly filtered scan of a small top-N.
+pub(crate) struct FilteredTopN<'a> {
+    pub(crate) config: &'a FileScanConfig,
+    /// Leading sort key in the file schema.
+    pub(crate) column: usize,
+    pub(crate) descending: bool,
+    pub(crate) fetch: usize,
+    /// Every file has exact candidate rows and bounds for the leading key.
+    pub(crate) indexed: bool,
+}
+
+const MAX_INDEX_FETCH: usize = 1024;
+
+/// Workers use these bounds to schedule a filtered top-N, independently of joins.
+pub(crate) fn uses_index_bounds(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    filtered_top_n(plan, MAX_INDEX_FETCH).is_some_and(|scan| scan.indexed)
+}
+
 /// The execution queue is installed on one scan, so only descend a unary path.
 pub(crate) fn filtered_top_n(
     mut node: &Arc<dyn ExecutionPlan>,
     batch: usize,
-) -> Option<(&FileScanConfig, usize, bool)> {
+) -> Option<FilteredTopN<'_>> {
     loop {
         if let Some((sort, limit)) = local_top_n(node) {
             if limit == 0 || limit > batch {
@@ -109,23 +128,44 @@ pub(crate) fn filtered_top_n(
                 return None;
             }
             let scan = TopNScan::of(node, sort, limit)?;
-            // Parts with bounds are already scheduled by the sort key. Leave
-            // their queue alone before cloning files or decoding footer statistics.
-            if config
-                .file_groups
-                .iter()
-                .flat_map(FileGroup::iter)
-                .any(|file| {
-                    scan.bound(file).is_some()
-                        || file
-                            .extensions
-                            .get::<ScanPart>()
-                            .is_some_and(|part| part.of > 1)
-                })
+            let column = scan.ordered_by[0];
+            let key = config.file_schema().field(column).data_type();
+            if (!key.is_integer() && !key.is_temporal())
+                || !reads_in_any_order(config)
+                || steered(config).is_some()
             {
                 return None;
             }
-            return Some((config, scan.ordered_by[0], scan.descending));
+            let mut files = config
+                .file_groups
+                .iter()
+                .flat_map(FileGroup::iter)
+                .peekable();
+            let indexed = files.peek()?.extensions.contains::<RequiredRowSelection>();
+            if indexed && limit > MAX_INDEX_FETCH {
+                return None;
+            }
+            // Already ordered parts keep their queue. Reconsider bounded files
+            // only if we know the candidates and both endpoints for each one.
+            for file in files {
+                if file
+                    .extensions
+                    .get::<ScanPart>()
+                    .is_some_and(|part| part.of > 1)
+                    || file.extensions.contains::<RequiredRowSelection>() != indexed
+                    || scan.bound(file).is_some() != indexed
+                    || (indexed && bound(file, column, !scan.descending).is_none())
+                {
+                    return None;
+                }
+            }
+            return Some(FilteredTopN {
+                config,
+                column,
+                descending: scan.descending,
+                fetch: limit,
+                indexed,
+            });
         }
         let children = node.children();
         let [input] = children.as_slice() else {

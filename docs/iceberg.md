@@ -503,6 +503,12 @@ on an integer, date or timestamp, bounds can prove that a file sorts
 strictly after enough verified hits in another file. Ties, overlapping
 ranges and missing bounds remain eligible. Deletes disable these shortcuts.
 
+With an additional SQL filter, an exact hit can still be rejected. For
+a small ordered result on well-separated files with many hits, a reader
+can start with the most promising ranges. As soon as one finishes, even
+with no matches, the remaining ranges can run in parallel. Only the
+sort's filter on rows already found can rule out later ranges.
+
 `EXPLAIN ANALYZE` retains the existing counter names. Look for
 `equality_index_files_pruned`, `equality_index_files_matched`,
 `equality_index_files_fallback`, `equality_index_files_direct` and

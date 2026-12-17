@@ -667,6 +667,11 @@ fn shared_build_reference(plan: &Arc<dyn ExecutionPlan>) -> bool {
 pub(crate) fn without_key_summary_scans(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    // A small indexed top-N has a single scan whose dynamic filter and
+    // reader queue can use the same bounds even in the absence of joins.
+    if crate::parts::uses_index_bounds(&plan) {
+        return Ok(plan);
+    }
     plan.transform_up(|node| {
         Ok(match without_statistics_bounds(&node) {
             Some(scan) => Transformed::yes(scan),
