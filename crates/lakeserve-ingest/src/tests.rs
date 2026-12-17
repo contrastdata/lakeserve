@@ -88,6 +88,7 @@ impl Fake {
 impl Append for Fake {
     type Error = Failed;
     type Files = Vec<RecordBatch>;
+    type Checkpoint = ();
 
     async fn admit(&self) -> Result<Box<dyn Send + Sync>, Failed> {
         let permit = Arc::clone(&self.slots)
@@ -126,6 +127,7 @@ impl Append for Fake {
         table: &TableKey,
         work: &Arc<Work>,
         files: Self::Files,
+        _: Vec<Self::Checkpoint>,
     ) -> Result<i64, Failed> {
         self.append(table, work, files).await
     }
@@ -802,6 +804,7 @@ async fn losing_a_writer_after_publication_never_strands_or_replays_rows() {
     impl Append for LoseReply {
         type Error = Failed;
         type Files = Vec<RecordBatch>;
+        type Checkpoint = ();
 
         async fn write(
             &self,
@@ -818,6 +821,7 @@ async fn losing_a_writer_after_publication_never_strands_or_replays_rows() {
             table: &TableKey,
             work: &Arc<Work>,
             files: Self::Files,
+            _: Vec<Self::Checkpoint>,
         ) -> Result<i64, Failed> {
             self.append(table, work, files).await
         }

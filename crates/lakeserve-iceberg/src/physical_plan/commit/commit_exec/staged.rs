@@ -24,6 +24,7 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct WriterOutput {
+    pub(super) producers: Vec<crate::producer::ProducerBatch>,
     pub(super) data: Vec<DataFile>,
     pub(super) deletes: Vec<DataFile>,
     pub(super) meta: Option<CommitMeta>,
@@ -310,7 +311,11 @@ impl StagedAppend {
 
     /// No writer plan is reachable from the submission. A second execution
     /// cannot take the same files or generate a second snapshot.
-    pub fn into_commit(mut self) -> Result<Arc<dyn ExecutionPlan>> {
+    pub fn into_commit(
+        mut self,
+        producers: Vec<crate::producer::ProducerBatch>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.writers.producers = producers;
         if let Some(meta) = self.writers.meta.as_mut() {
             meta.requirements.extend([
                 TableRequirement::DefaultSpecIdMatch {

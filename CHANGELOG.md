@@ -229,6 +229,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
+  reply or a restart. The table records each producer's last sequence with the Iceberg
+  commit. Ordinary requests without a producer retain their existing append semantics.
+
 - Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes), off by default.
   Set `iceberg.text_indexes = true` and use `CREATE INDEX name ON table USING text (column)`
   to index new and rewritten files. `has_token`, `has_token_prefix` and `has_phrase`
