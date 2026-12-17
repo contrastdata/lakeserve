@@ -74,3 +74,72 @@ Suites: `tpch:DATABASE` (the queries of `bench/tpch`), `tpcds:DATABASE` (DataFus
 `TPCDS_QUERIES` names their directory), `json:FILE` (a list of `[name, sql]`). Environment:
 `MODES_WAREHOUSE` (the local Iceberg warehouse that holds the databases), `MODES_LOCK` (a file every
 benchmark on the host locks, so that only one runs at a time).
+
+## Trying a different function layout on Linux
+
+`layout.py` builds a second executable for an A/B test. It samples the server processes
+during a training workload, lists the sampled functions in their original address order and
+asks LLVM lld to place their sections together. The idea is to reduce the number of code pages
+needed on common paths, as with [Chromium order files](https://chromium.googlesource.com/chromium/src/+/main/docs/orderfile.md).
+The compiler runs once. The regular build, release and scoreboard are unchanged.
+
+Use Linux ELF, Python 3.11+, GCC, GNU binutils, the Rust toolchain's ld.lld, and `perf` with
+permission to record user CPU samples on the servers. Use a private directory with space for
+the linker inputs and several copies of the binary. Only extract and replay a trusted local
+build. A response file is a linker command and the archive can contain private build inputs.
+Use trusted read-only training queries on a benchmark warehouse.
+
+From the repository root, set `MODES_WAREHOUSE` to an absolute path as above. The example
+training workload uses `tpch_sf1`. Supply a representative `--suite` for your target, keeping
+the queries used for evaluation separate. Both local and cluster servers run by default, with
+result reuse disabled. Pass `--mode local` or `--mode cluster` to train on just one.
+
+```sh
+set -eu
+work=$(mktemp -d)
+export CARGO_INCREMENTAL=0
+export LLD="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/gcc-ld/ld.lld"
+cargo rustc --locked --profile fast-release -p lakeserve --bin lakeserve -- \
+    -C "link-arg=-B$(dirname "$LLD")" -C link-arg=-fuse-ld=lld \
+    -C "link-arg=-Wl,--reproduce=$work/link.tar"
+cp "${CARGO_TARGET_DIR:-target}/fast-release/lakeserve" "$work/base"
+tar -xf "$work/link.tar" -C "$work"
+python3 bench/modes/layout.py --binary "$work/base" --repro "$work/link" --lld "$LLD" \
+    --suite json:bench/modes/layout-training.json --passes 100 --out "$work/cand"
+```
+
+The control link must reproduce the input byte for byte. Each executable must have the same
+`.text` address, size and contents as its own unstripped counterpart. The tool requires 10,000
+samples from the executable with at least 95% matched to text symbols. Increase `--passes`
+if the sample is too small. It rejects a layout that loses a sampled name or fails to reduce
+the number of pages spanned by the matched functions. lld can warn about shared or discarded
+definitions of a name that also occurs in the executable. The report counts the spans of
+matching symbols in the linked images, including duplicate local names. These are static
+spans. A reduction does not establish a speedup or a change in cache misses.
+
+The new directory contains `lakeserve`, `functions.order` and `layout.json` with hashes,
+sample coverage and page counts. Regenerate the order for each build and target. Compare
+the binaries with the same inputs, including the longer suites and the short queries with
+reuse on and off. The following short test uses `tpch_sf1` and `tpch_sf10` in the warehouse.
+
+```sh
+for mode in local cluster; do
+    for label in base cand; do
+        binary="$work/base"
+        if [ "$label" = cand ]; then binary="$work/cand/lakeserve"; fi
+        python3 bench/modes/plans.py dump "$binary" "$mode" json:bench/modes/small.json "$work/plans-$label"
+    done
+done
+python3 bench/modes/plans.py diff "$work/plans-base" "$work/plans-cand"
+for reuse in true false; do
+    python3 bench/modes/run.py --binary "base=$work/base" --binary "cand=$work/cand/lakeserve" \
+        --suite json:bench/modes/small.json --rounds 4 --passes 12 \
+        --session "lakeserve.reuse.enabled=$reuse" --out "$work/results-$reuse"
+    python3 bench/modes/compare.py "$work/results-$reuse" --p90
+done
+```
+
+The client starts a new process for each query in `run.py`. Also measure HTTP latency with
+the [scoreboard](../scoreboard) before drawing conclusions about server latency. Keep the
+original for comparison and fallback. To test the linker checks without recording a profile,
+run `python3 bench/modes/test_layout.py` with `LLD` set as above.

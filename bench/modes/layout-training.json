@@ -1,0 +1,13 @@
+[
+ ["expression", "SELECT (5 * 9) + 7 AS arithmetic, UPPER('orchid') AS flower"],
+ ["values", "SELECT i, reverse(label) FROM (VALUES (1, 'ant'), (2, 'bat'), (3, 'cat')) AS t(i,label) WHERE i > 1 ORDER BY i"],
+ ["buckets", "SELECT id % 7 AS bucket, avg(id) FROM range(300) GROUP BY 1 ORDER BY 1"],
+ ["databases", "SHOW DATABASES"],
+ ["columns", "DESCRIBE tpch_sf1.customer"],
+ ["customer_range", "SELECT min(c_custkey), max(c_custkey) FROM tpch_sf1.customer"],
+ ["lookup", "SELECT c_name FROM tpch_sf1.customer WHERE c_custkey IN (13, 71, 833) ORDER BY c_name"],
+ ["segment", "SELECT c_mktsegment, count(*), min(c_acctbal) FROM tpch_sf1.customer WHERE c_nationkey > 3 GROUP BY c_mktsegment ORDER BY 1"],
+ ["balances", "SELECT s_nationkey, sum(s_acctbal) FROM tpch_sf1.supplier WHERE s_suppkey BETWEEN 75 AND 1300 GROUP BY s_nationkey ORDER BY 1"],
+ ["brands", "SELECT p_brand FROM tpch_sf1.part WHERE p_partkey > 2300 ORDER BY 1 LIMIT 3"],
+ ["join", "SELECT s_nationkey, count(*) FROM tpch_sf1.supplier JOIN tpch_sf1.customer ON c_custkey = s_suppkey WHERE s_suppkey < 1000 GROUP BY 1 ORDER BY 1"]
+]
