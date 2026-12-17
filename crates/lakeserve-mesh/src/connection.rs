@@ -461,6 +461,7 @@ async fn write_frames(
 /// sent, and what is queued after waits in the connection's queues, where a meter counts it and a
 /// control frame overtakes it, rather than in the socket. Enough to keep a link of tens of
 /// gigabits busy between two writes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const METERED_UNSENT: u32 = 512 << 10;
 
 /// Keeps the socket's unsent bytes to [`METERED_UNSENT`], where the system can.
