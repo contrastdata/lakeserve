@@ -922,10 +922,10 @@
 
 - key: insert.adaptive
   type: boolean
-  default: "false"
+  default: "true"
   description: |
-    Adapt batching to each table's arrival rate and let two full writer jobs share
-    an Iceberg snapshot. By default one job writes and publishes each snapshot.
+    Group concurrent inserts using the table's write and publication costs.
+    Set to false for one job per snapshot without adaptive batching.
     Explicit table settings for batching and early writing take precedence.
   experimental: true
 
@@ -935,7 +935,7 @@
   description: |
     Milliseconds between a commit and the next group of small buffered inserts on one
     table. Also bounds the automatic window for combining full writer jobs in a snapshot.
-    The first group after idle commits at once.
+    A lone insert after idle commits at once.
   experimental: false
 
 - key: insert.commit_size
@@ -943,7 +943,7 @@
   default: "67108864"
   description: |
     The bytes of buffered rows at which a table starts writing without waiting for
-    `insert.interval_ms`. By default the same job publishes the snapshot.
+    `insert.interval_ms`. Automatic batching can combine concurrent inputs.
   experimental: false
 
 - key: insert.buffer_size

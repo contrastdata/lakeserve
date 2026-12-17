@@ -1413,9 +1413,10 @@ fn explicit_batch_controls_preserve_their_existing_flush_behavior() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn overlapping_full_groups_keep_single_job_commits_by_default_and_with_a_table_opt_out() {
+async fn overlapping_full_groups_respect_server_and_table_opt_outs() {
     let opts = BufferOptions {
         commit_size: FittedRows::new(rows(500)).bytes(),
+        adaptive: false,
         ..BufferOptions::default()
     };
     let enabled = BufferOptions {
@@ -1450,42 +1451,131 @@ async fn overlapping_full_groups_keep_single_job_commits_by_default_and_with_a_t
 }
 
 #[tokio::test(start_paused = true)]
-async fn automatic_staging_combines_overlapping_writes_but_never_waits_for_an_empty_queue() {
-    let fake = Fake {
-        write_delay: Duration::from_millis(25),
-        ..Fake::new()
-    };
-    let opts = BufferOptions {
-        adaptive: true,
-        commit_size: FittedRows::new(rows(500)).bytes(),
-        ..options()
-    };
-    let policy = opts.default_policy();
-    let buffer = buffer(&fake, opts);
-    let table = key("events");
-    let first = queue(&buffer, &table, policy, 1024);
-    settle().await;
-    let a = queue(&buffer, &table, policy, 500);
-    assert_eq!(first.await.unwrap().unwrap().snapshot_id, 1);
-    settle().await;
-    let start = Instant::now();
-    let b = queue(&buffer, &table, policy, 600);
-    assert_eq!(a.await.unwrap().unwrap().snapshot_id, 2);
-    assert_eq!(b.await.unwrap().unwrap().snapshot_id, 2);
-    assert_eq!(start.elapsed(), fake.write_delay * 2 + fake.took);
-    assert_eq!(fake.seen()[1].rows, vec![500, 600]);
-    assert_eq!(buffer.stats().writer_jobs, 2);
-    assert_eq!(buffer.stats().combined_commits, 1);
-    // No independent work arrived during the publication. The next full
-    // insert can commit immediately without even a second admission.
-    tokio::time::advance(Duration::from_millis(1)).await;
-    let start = Instant::now();
-    let c = queue(&buffer, &table, policy, 512);
-    assert_eq!(c.await.unwrap().unwrap().snapshot_id, 3);
-    assert_eq!(start.elapsed(), fake.took);
-    assert_eq!(buffer.stats().writer_jobs, 2);
-    assert_eq!(buffer.stats().buffered_bytes, 0);
-    buffer.close().await;
+async fn automatic_staging_uses_ready_input_and_the_last_successful_publication_cost() {
+    let ms = Duration::from_millis;
+    let one = FittedRows::new(rows(500)).bytes();
+    // One group fits the trigger. A small file needs two groups of the same
+    // size. Both must already be ready and fit the time and memory budgets.
+    for (size, delay, clients, pressure, combine) in [
+        (10, 4, 1, false, false),
+        (10, 4, 2, false, true),
+        (10, 6, 2, false, false),
+        (10, 4, 2, true, false),
+        (80, 4, 1, false, true),
+        (80, 11, 1, false, false),
+    ] {
+        let fake = Fake {
+            slots: Arc::new(Semaphore::new(1)),
+            write_delay: ms(delay),
+            file_size: size,
+            file_target: 100,
+            ..Fake::new()
+        };
+        let opts = BufferOptions {
+            commit_size: one,
+            ..options()
+        };
+        let mut policy = opts.default_policy();
+        policy.buffer_bytes = 8 * one;
+        let buffer = buffer(&fake, opts);
+        let table = key("events");
+        let first = queue(&buffer, &table, policy, 500);
+        settle().await;
+        let sample = queue(&buffer, &table, policy, 500);
+        first.await.unwrap().unwrap();
+        settle().await;
+        let measured = queue(&buffer, &table, policy, 500);
+        assert_eq!(sample.await.unwrap().unwrap().snapshot_id, 2);
+        settle().await;
+        let held = pressure.then(|| buffer.begin_input(&table, policy, 5 * one).unwrap());
+        let start = Instant::now();
+        let waiting = (0..clients)
+            .map(|_| queue(&buffer, &table, policy, 500))
+            .collect::<Vec<_>>();
+        settle().await;
+        assert_eq!(measured.await.unwrap().unwrap().snapshot_id, 3);
+        assert_eq!(
+            start.elapsed(),
+            fake.took + fake.write_delay * (1 + u32::from(combine))
+        );
+        for request in waiting {
+            assert_eq!(
+                request.await.unwrap().unwrap().snapshot_id,
+                if combine { 3 } else { 4 }
+            );
+        }
+        drop(held);
+        let stats = buffer.stats();
+        assert_eq!(stats.combined_commits, u64::from(combine));
+        assert!(stats.collection_time.is_zero());
+        assert_eq!(stats.staged_data_bytes, stats.staged_files * size);
+        assert_eq!(stats.staged_input_bytes, stats.staged_files * one as u64);
+        assert_eq!(stats.buffered_bytes, 0);
+        assert_eq!(fake.slots.available_permits(), 1);
+        // No independent input overlapped the last publication.
+        let start = Instant::now();
+        queue(&buffer, &table, policy, 500).await.unwrap().unwrap();
+        assert_eq!(start.elapsed(), fake.took);
+        buffer.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_of_small_statements_keeps_its_publication_boundary() {
+    let one = FittedRows::new(rows(500)).bytes();
+    // Each group as a whole is large enough. A small final insert in
+    // either group keeps the two publications separate.
+    let full = &[500][..];
+    for (first_job, second_job, combine) in [
+        (&[300, 300][..], full, false),
+        (full, &[300, 300][..], false),
+        (full, &[500, 100][..], false),
+        (full, &[100, 500][..], true),
+    ] {
+        let fake = Fake {
+            write_delay: Duration::from_millis(2),
+            file_size: 80,
+            file_target: 100,
+            ..Fake::new()
+        };
+        let opts = BufferOptions {
+            commit_size: one,
+            ..options()
+        };
+        let policy = opts.default_policy();
+        let buffer = buffer(&fake, opts);
+        let table = key("events");
+        let first = queue(&buffer, &table, policy, 500);
+        settle().await;
+        let sample = queue(&buffer, &table, policy, 500);
+        first.await.unwrap().unwrap();
+        settle().await;
+
+        let send = |sizes: &[usize]| {
+            sizes
+                .iter()
+                .map(|&n| queue(&buffer, &table, policy, n))
+                .collect::<Vec<_>>()
+        };
+        let third = send(first_job);
+        assert_eq!(sample.await.unwrap().unwrap().snapshot_id, 2);
+        settle().await;
+        let fourth = send(second_job);
+        for statement in third {
+            assert_eq!(statement.await.unwrap().unwrap().snapshot_id, 3);
+        }
+        for statement in fourth {
+            assert_eq!(
+                statement.await.unwrap().unwrap().snapshot_id,
+                if combine { 3 } else { 4 }
+            );
+        }
+        let stats = buffer.stats();
+        assert_eq!(stats.combined_commits, u64::from(combine));
+        assert_eq!(stats.writer_jobs, 2 + u64::from(combine));
+        assert_eq!(stats.buffered_bytes, 0);
+        buffer.close().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1523,10 +1613,10 @@ async fn failed_second_writer_aborts_its_predecessor_but_leaves_the_table_usable
 }
 
 #[test]
-fn tables_can_opt_into_early_writing_with_the_default_server_settings() {
+fn a_table_can_override_the_default_adaptive_policy() {
     let opts = BufferOptions::default();
-    assert!(!opts.adaptive);
-    assert_eq!(opts.for_table(&[]).unwrap().write_bytes, Some(0));
+    assert!(opts.adaptive);
+    assert_eq!(opts.for_table(&[]).unwrap().write_bytes, None);
     let policy = opts
         .for_table(&[
             ("lakeserve.ingest.write-bytes".into(), "2048".into()),
@@ -1568,14 +1658,8 @@ async fn a_stalled_tail_cannot_hold_up_a_full_automatic_writer() {
             settle().await;
         }
         assert_eq!(full.await.unwrap().unwrap().snapshot_id, 2);
-        // With two arrivals, at 10 and 20 ms, the quiet gap expires
-        // at 50 ms. With one or none the writer publishes as soon as it finishes.
-        let wait = if count == 2 {
-            Duration::from_millis(50)
-        } else {
-            fake.write_delay
-        };
-        assert_eq!(start.elapsed(), wait + fake.took);
+        assert_eq!(start.elapsed(), fake.write_delay + fake.took);
+        assert!(buffer.stats().collection_time.is_zero());
         let published = Instant::now();
         for request in tail {
             assert_eq!(request.await.unwrap().unwrap().snapshot_id, 3);
@@ -1589,158 +1673,111 @@ async fn a_stalled_tail_cannot_hold_up_a_full_automatic_writer() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_shorter_quiet_gap_can_end_collection_before_the_first_alarm() {
-    let fake = Fake {
-        write_delay: Duration::from_millis(25),
-        ..Fake::new()
-    };
-    let opts = BufferOptions {
-        adaptive: true,
-        commit_size: FittedRows::new(rows(500)).bytes(),
-        ..options()
-    };
-    let policy = opts.default_policy();
-    let buffer = buffer(&fake, opts);
-    let table = key("events");
-    let first = queue(&buffer, &table, policy, 500);
-    settle().await;
-    let full = queue(&buffer, &table, policy, 500);
-    first.await.unwrap().unwrap();
-    settle().await;
-    let start = Instant::now();
-    // At writer completion (25 ms) the first two arrivals, 20 ms apart,
-    // suggest a quiet deadline of 72 ms. A burst at 26 ms shortens the
-    // mean gap to 4 ms. The full job should publish at 38 ms.
-    let mut tail = Vec::new();
-    for pause in [2, 20, 4, 0, 0, 0, 0] {
-        tokio::time::advance(Duration::from_millis(pause)).await;
-        tail.push(queue(&buffer, &table, policy, 10));
-        settle().await;
-    }
-    assert_eq!(full.await.unwrap().unwrap().snapshot_id, 2);
-    assert_eq!(fake.seen()[1].started, start + Duration::from_millis(38));
-    buffer.close().await;
-    for request in tail {
-        assert_eq!(request.await.unwrap().unwrap().snapshot_id, 3);
-    }
-    assert_eq!(buffer.stats().buffered_bytes, 0);
-}
-
-#[tokio::test(start_paused = true)]
-async fn continued_arrivals_cannot_move_the_automatic_deadline() {
-    let fake = Fake {
-        write_delay: Duration::from_millis(25),
-        ..Fake::new()
-    };
-    let opts = BufferOptions {
-        adaptive: true,
-        interval: Duration::from_millis(120),
-        commit_size: FittedRows::new(rows(500)).bytes(),
-        ..options()
-    };
-    let buffer = buffer(&fake, opts);
-    let policy = opts.default_policy();
-    let table = key("events");
-    let first = queue(&buffer, &table, policy, 500);
-    settle().await;
-    let start = Instant::now();
-    let full = queue(&buffer, &table, policy, 500);
-    first.await.unwrap().unwrap();
-    settle().await;
-    let mut tail = Vec::new();
-    for _ in 0..4 {
-        tokio::time::advance(Duration::from_millis(10)).await;
-        tail.push(queue(&buffer, &table, policy, 10));
-        settle().await;
-        assert!(!full.is_finished());
-    }
-    // The last insert arrived at 50 ms. The quiet gap would allow waiting
-    // until 80 ms, but the clock started before the first commit finished.
-    assert_eq!(full.await.unwrap().unwrap().snapshot_id, 2);
-    assert_eq!(fake.seen()[1].started, start + Duration::from_millis(60));
-    assert_eq!(fake.seen()[1].rows, vec![500]);
-    for request in tail {
-        assert_eq!(request.await.unwrap().unwrap().snapshot_id, 3);
-    }
-    assert_eq!(fake.seen()[2].rows, vec![10; 4]);
-    assert_eq!(buffer.stats().writer_jobs, 1);
-    assert_eq!(buffer.stats().buffered_bytes, 0);
-    buffer.close().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_burst_stops_coalescing_at_half_the_table_limit() {
+async fn even_an_upload_in_flight_cannot_delay_an_idle_table() {
     let fake = Fake::new();
-    let one = FittedRows::new(rows(100)).bytes();
-    let opts = BufferOptions {
-        adaptive: true,
-        commit_size: 2 * one,
-        max_size: 16 * one,
-        ..options()
-    };
-    let mut policy = opts.default_policy();
-    policy.buffer_bytes = 8 * one;
-    let table = key("t");
+    let opts = options();
+    let policy = opts.default_policy();
     let buffer = buffer(&fake, opts);
-    queue(&buffer, &table, policy, 10).await.unwrap().unwrap();
+    let table = key("events");
+    let _upload = buffer.begin_input(&table, policy, 1024).unwrap();
     let start = Instant::now();
-    let mut clients = vec![];
-    for _ in 0..4 {
-        clients.push(queue(&buffer, &table, policy, 100));
-        settle().await;
-    }
-    for request in clients {
-        assert_eq!(request.await.unwrap().unwrap().snapshot_id, 2);
-    }
-    assert_eq!(fake.seen()[1].started, start);
-    assert_eq!(fake.seen()[1].rows, vec![100; 4]);
-    assert_eq!(buffer.stats().writer_jobs, 0);
+    queue(&buffer, &table, policy, 100).await.unwrap().unwrap();
+    assert_eq!(fake.seen()[0].started, start);
     buffer.close().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_burst_checks_the_space_left_by_other_tables() {
-    for occupied in [false, true] {
+async fn only_a_repeated_successful_burst_can_shorten_the_interval() {
+    let ms = Duration::from_millis;
+    for (fail, schema, rows, spread, wait) in [
+        (false, false, 100, 5, 55),
+        (true, false, 100, 5, 500),
+        (false, true, 100, 5, 500),
+        (false, false, 50, 5, 500),
+        (false, false, 100, 55, 500),
+    ] {
         let fake = Fake::new();
-        let one = FittedRows::new(rows(100)).bytes();
-        let opts = BufferOptions {
-            adaptive: true,
-            commit_size: 2 * one,
-            max_size: 8 * one,
-            ..options()
-        };
-        let buffer = buffer(&fake, opts);
-        let table = key("events");
+        let opts = options();
         let policy = opts.default_policy();
-        queue(&buffer, &table, policy, 10).await.unwrap().unwrap();
-        let mut waiting = Vec::new();
-        if occupied {
-            let other = key("other");
-            let slow = opts
-                .for_table(&[
-                    ("lakeserve.ingest.batch-wait-ms".into(), "1000".into()),
-                    ("lakeserve.ingest.batch-bytes".into(), (4 * one).to_string()),
-                ])
-                .unwrap();
-            waiting.push(queue(&buffer, &other, slow, 100));
-            waiting.push(queue(&buffer, &other, slow, 100));
-            settle().await;
-            assert_eq!(buffer.stats().buffered_bytes, 2 * one);
+        let buffer = buffer(&fake, opts);
+        let mut table = key("events");
+        queue(&buffer, &table, policy, 100).await.unwrap().unwrap();
+        let initial = Instant::now();
+        if fail {
+            *fake.fail.lock().unwrap() = Some("failed".into());
         }
-        let start = Instant::now();
         let a = queue(&buffer, &table, policy, 100);
         let b = queue(&buffer, &table, policy, 100);
-        for request in [a, b] {
-            assert_eq!(request.await.unwrap().unwrap().snapshot_id, 2);
+        assert_eq!(a.await.unwrap().is_err(), fail);
+        assert_eq!(b.await.unwrap().is_err(), fail);
+        assert_eq!(initial.elapsed(), opts.interval + fake.took);
+        *fake.fail.lock().unwrap() = None;
+        if schema {
+            table.schema_id += 1;
         }
-        let delay = if occupied { 0 } else { 2 };
-        assert_eq!(fake.seen()[1].started, start + Duration::from_millis(delay));
-        assert!(waiting.iter().all(|request| !request.is_finished()));
+        let start = Instant::now();
+        let c = queue(&buffer, &table, policy, 100);
+        settle().await;
+        tokio::time::sleep(ms(spread)).await;
+        let d = queue(&buffer, &table, policy, rows);
+        assert_eq!(c.await.unwrap().unwrap(), d.await.unwrap().unwrap());
+        assert_eq!(fake.seen()[2].started, start + ms(wait));
         buffer.close().await;
-        for request in waiting {
-            assert_eq!(request.await.unwrap().unwrap().snapshot_id, 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_burst_checks_headroom_again_before_committing() {
+    let ms = Duration::from_millis;
+    for other_table in [true, false] {
+        let fake = Fake::new();
+        let opts = options();
+        let policy = opts.default_policy();
+        let buffer = buffer(&fake, opts);
+        let table = key("events");
+        queue(&buffer, &table, policy, 100).await.unwrap().unwrap();
+        let first = queue(&buffer, &table, policy, 100);
+        let second = queue(&buffer, &table, policy, 100);
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        let start = Instant::now();
+        let a = queue(&buffer, &table, policy, 100);
+        tokio::time::sleep(ms(10)).await;
+        let b = queue(&buffer, &table, policy, 100);
+        // The observation window closed at 50 ms, but the quiet period
+        // doesn't end until 60 ms. An upload starts between the two.
+        tokio::time::sleep(ms(45)).await;
+        let _upload = if other_table {
+            buffer.begin_input(&key("other"), policy, opts.max_size / 2)
+        } else {
+            buffer.begin_input(&table, policy, 1)
         }
-        assert_eq!(buffer.stats().buffered_bytes, 0);
+        .unwrap();
+        assert_eq!(a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
+        assert_eq!(fake.seen()[2].started, start + opts.interval);
+        buffer.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn periodic_arrivals_close_to_the_interval_keep_the_regular_cadence() {
+    for (before, after, expected) in [(10, 10, 60), (11, 0, 500), (0, 11, 500)] {
+        let ms = Duration::from_millis;
+        let fake = Fake::new();
+        let opts = options();
+        let policy = opts.default_policy();
+        let buffer = buffer(&fake, opts);
+        let table = key("events");
+        queue(&buffer, &table, policy, 100).await.unwrap().unwrap();
+        for (delay, wait) in [(before, 500), (after, expected)] {
+            let start = Instant::now();
+            tokio::time::sleep(ms(delay)).await;
+            let a = queue(&buffer, &table, policy, 100);
+            let b = queue(&buffer, &table, policy, 100);
+            assert_eq!(a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
+            assert_eq!(start.elapsed(), ms(wait) + fake.took);
+        }
+        buffer.close().await;
     }
 }
 
@@ -1983,129 +2020,39 @@ fn writer_target_accounts_for_compression_fanout_and_headroom() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn small_files_can_grow_a_full_second_writer_without_holding_a_permit() {
-    let one = FittedRows::new(rows(100)).bytes();
+async fn failed_or_incompatible_publication_does_not_set_a_write_budget() {
     let ms = Duration::from_millis;
-    // One successful extension, one stalled burst, and three reasons to
-    // proceed immediately: healthy files, a short window or a live upload.
-    for (file_size, interval, upload, more, delay) in [
-        (10, 500, false, true, 3),
-        (10, 500, false, false, 5),
-        (75, 500, false, false, 0),
-        (10, 50, false, false, 0),
-        (10, 500, true, false, 0),
-    ] {
+    for fail in [false, true] {
         let fake = Fake {
-            slots: Arc::new(Semaphore::new(1)),
-            write_delay: ms(20),
-            file_size,
+            write_delay: ms(2),
+            file_size: 80,
             file_target: 100,
             ..Fake::new()
         };
         let opts = BufferOptions {
-            adaptive: true,
-            commit_size: 2 * one,
-            interval: ms(interval),
-            ..options()
-        };
-        let mut policy = opts.default_policy();
-        policy.buffer_bytes = 10 * one;
-        let buffer = buffer(&fake, opts);
-        let table = key("events");
-        let first = queue(&buffer, &table, policy, 250);
-        settle().await;
-        let full = queue(&buffer, &table, policy, 250);
-        first.await.unwrap().unwrap();
-        settle().await;
-        let start = Instant::now();
-        let held = upload.then(|| buffer.begin_input(&table, policy, 3 * one).unwrap());
-        let mut tail = Vec::new();
-        // Two producers fill the base trigger just before the first writer
-        // finishes. A short window only has time for the write itself.
-        for at in [17, 19] {
-            tokio::time::sleep_until(start + ms(at)).await;
-            tail.push(queue(&buffer, &table, policy, 100));
-            settle().await;
-        }
-        tokio::time::sleep_until(start + ms(20)).await;
-        settle().await;
-        assert_eq!(fake.slots.available_permits(), usize::from(delay > 0));
-        if more {
-            for at in [21, 23] {
-                tokio::time::sleep_until(start + ms(at)).await;
-                tail.push(queue(&buffer, &table, policy, 100));
-                settle().await;
-            }
-            assert_eq!(fake.slots.available_permits(), 0);
-        }
-        let expected = tail.len();
-        assert_eq!(full.await.unwrap().unwrap().snapshot_id, 2);
-        assert_eq!(start.elapsed(), ms(50 + delay));
-        for request in tail {
-            assert_eq!(request.await.unwrap().unwrap().snapshot_id, 2);
-        }
-        drop(held);
-        let stats = buffer.stats();
-        assert_eq!(stats.combined_commits, 1);
-        assert_eq!(stats.staged_files, 1 + expected as u64);
-        assert_eq!(stats.staged_data_bytes, file_size * stats.staged_files);
-        assert_eq!(
-            stats.staged_input_bytes,
-            (FittedRows::new(rows(250)).bytes() + expected * one) as u64
-        );
-        assert_eq!(stats.buffered_bytes, 0);
-        buffer.close().await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn only_a_successful_publication_can_advise_its_compatible_successor() {
-    let ms = Duration::from_millis;
-    for (fail, new_schema, gap, wait) in [
-        (false, false, 4, 11),
-        (true, false, 4, 2),
-        (false, true, 4, 2),
-        (false, false, 7, 2),
-    ] {
-        let fake = Fake {
-            write_delay: ms(10),
-            file_size: 10,
-            file_target: 100,
-            ..Fake::new()
-        };
-        let opts = BufferOptions {
-            adaptive: true,
-            commit_size: 2 * FittedRows::new(rows(100)).bytes(),
+            commit_size: FittedRows::new(rows(100)).bytes(),
             ..options()
         };
         let policy = opts.default_policy();
         let buffer = buffer(&fake, opts);
         let mut table = key("events");
-        let first = queue(&buffer, &table, policy, 250);
+        let first = queue(&buffer, &table, policy, 100);
         settle().await;
-        let full = queue(&buffer, &table, policy, 250);
+        let sample = queue(&buffer, &table, policy, 100);
         first.await.unwrap().unwrap();
         settle().await;
-        let start = Instant::now();
         if fail {
             *fake.fail.lock().unwrap() = Some("publication failed".into());
-        }
-        if new_schema {
+        } else {
             table.schema_id += 1;
         }
-        // Both arrivals overlap publication. Three 4 ms gaps fit in the
-        // 20 ms burst, three 7 ms gaps do not. One ms has already elapsed.
-        tokio::time::sleep_until(start + ms(19 - gap)).await;
-        let a = queue(&buffer, &table, policy, 100);
-        settle().await;
-        tokio::time::sleep_until(start + ms(19)).await;
-        let b = queue(&buffer, &table, policy, 100);
-        settle().await;
-        assert_eq!(full.await.unwrap().is_err(), fail);
+        let next = queue(&buffer, &table, policy, 100);
+        assert_eq!(sample.await.unwrap().is_err(), fail);
         *fake.fail.lock().unwrap() = None;
-        assert_eq!(a.await.unwrap().unwrap(), b.await.unwrap().unwrap());
-        let seen = fake.seen();
-        assert_eq!(seen[2].started - seen[1].ended, ms(wait) + fake.write_delay);
+        settle().await;
+        let last = queue(&buffer, &table, policy, 100);
+        assert_ne!(next.await.unwrap().unwrap(), last.await.unwrap().unwrap());
+        assert_eq!(buffer.stats().combined_commits, 0);
         assert_eq!(buffer.stats().buffered_bytes, 0);
         buffer.close().await;
     }

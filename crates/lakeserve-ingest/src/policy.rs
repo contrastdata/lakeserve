@@ -159,11 +159,9 @@ pub(crate) struct Cadence {
     pub(crate) last_commit: Option<Instant>,
     pub(crate) interval: Duration,
     window: Duration,
-    burst: Duration,
 }
 
 impl Cadence {
-    pub(crate) const MAX_BURST: Duration = Duration::from_millis(20);
     pub(crate) const MIN_WINDOW: Duration = Duration::from_millis(50);
 
     pub(crate) fn new(interval: Duration) -> Self {
@@ -171,35 +169,17 @@ impl Cadence {
             last_commit: None,
             interval,
             window: (interval / 2).max(Self::MIN_WINDOW.min(interval)),
-            burst: Duration::ZERO,
         }
     }
 
-    /// Require evidence of independent producers and time for a second
-    /// writer to fill at the rate of the first.
+    /// Only consider overlapping groups that still have at least half
+    /// their window for writing and publication.
     pub(crate) fn publication_deadline(&self, first: Instant) -> Option<Instant> {
         (first < self.last_commit? && first.elapsed() < self.window / 2)
             .then(|| first + self.window)
     }
 
-    /// When clients wake up together after a reply, give their requests a
-    /// chance to form one file. Stop at the first quiet gap or a fixed cap
-    /// measured from the previous commit. Never spend more than that commit cost.
-    pub(crate) fn burst_end(&self, latest: Instant, quiet: Option<Instant>) -> Option<Instant> {
-        let last = self.last_commit?;
-        let end = latest.max(last) + Duration::from_millis(2);
-        // A slow stream would spend the entire burst waiting for a gap.
-        let quiet = quiet.filter(|at| *at <= latest + self.burst);
-        Some(quiet.unwrap_or(end).max(end).min(last + self.burst))
-    }
-
-    pub(crate) fn observe(
-        &mut self,
-        first: Instant,
-        started: Instant,
-        end: Instant,
-        gap: Option<Duration>,
-    ) {
+    pub(crate) fn observe(&mut self, first: Instant, end: Instant, gap: Option<Duration>) {
         let minimum = Self::MIN_WINDOW.min(self.interval);
         if let Some(last) = self.last_commit {
             let gap = gap.unwrap_or_else(|| first.saturating_duration_since(last));
@@ -214,7 +194,6 @@ impl Cadence {
             }
         }
         self.last_commit = Some(end);
-        self.burst = (end - started).min(Self::MAX_BURST).min(self.interval);
     }
 }
 
@@ -231,15 +210,15 @@ mod tests {
             let min = Cadence::MIN_WINDOW.min(limit);
             assert_eq!(cadence.window, (limit / 2).max(min));
             for _ in 0..10 {
-                cadence.observe(now, now, now, Some(Duration::ZERO));
+                cadence.observe(now, now, Some(Duration::ZERO));
             }
             assert_eq!(cadence.window, limit);
             // A gap between arrivals alone cannot lower the window.
-            cadence.observe(now, now, now, Some(limit));
+            cadence.observe(now, now, Some(limit));
             assert_eq!(cadence.window, limit);
             for _ in 0..10 {
                 now += limit;
-                cadence.observe(now, now, now, None);
+                cadence.observe(now, now, None);
             }
             assert_eq!(cadence.window, min);
         }
