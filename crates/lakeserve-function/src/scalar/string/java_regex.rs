@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fmt::Write;
 use std::iter::Peekable;
 use std::str::Chars;
@@ -17,6 +18,34 @@ struct Flags {
 /// Compiles a Java regular expression. An invalid pattern is Spark's
 /// `INVALID_PARAMETER_VALUE.PATTERN` error.
 pub fn compile(pattern: &str) -> Result<Regex> {
+    if let Some(regex) = RECENT.with_borrow(|recent| {
+        recent
+            .iter()
+            .find(|(recent, _)| recent == pattern)
+            .map(|(_, regex)| regex.clone())
+    }) {
+        return Ok(regex);
+    }
+    let regex = compile_uncached(pattern)?;
+    RECENT.with_borrow_mut(|recent| {
+        if recent.len() == RECENT_PATTERNS {
+            recent.remove(0);
+        }
+        recent.push((pattern.to_owned(), regex.clone()));
+    });
+    Ok(regex)
+}
+
+/// The most patterns [`compile`] keeps compiled on each thread.
+const RECENT_PATTERNS: usize = 8;
+
+thread_local! {
+    /// The patterns a thread compiled last. A function compiles its constant
+    /// pattern for each batch it evaluates, which then happens once per thread.
+    static RECENT: RefCell<Vec<(String, Regex)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn compile_uncached(pattern: &str) -> Result<Regex> {
     let invalid = |error: &dyn std::fmt::Display| {
         exec_datafusion_err!(
             "[INVALID_PARAMETER_VALUE.PATTERN] The value of parameter(s) `regexp` is invalid: {error}"

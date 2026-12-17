@@ -144,15 +144,27 @@ impl ScalarUDFImpl for SparkRegex {
 
 /// Java's `.` and `$` treat `\r`, `\u{85}`, `\u{2028}` and `\u{2029}` as line terminators
 /// besides `\n`, so only values without them may take the Rust regex extraction path.
+///
+/// Looks for the first byte of each in one pass of 16 bytes at a time, which the compiler
+/// vectorizes, and checks the bytes after a lead byte only in a chunk that has one.
 fn has_terminator(s: &str) -> bool {
     let bytes = s.as_bytes();
-    memchr::memchr2(b'\n', b'\r', bytes).is_some()
-        || memchr::memchr2_iter(0xc2, 0xe2, bytes).any(|i| {
-            matches!(
-                &bytes[i..],
-                [0xc2, 0x85, ..] | [0xe2, 0x80, 0xa8 | 0xa9, ..]
-            )
-        })
+    let lead = |byte: u8| matches!(byte, b'\n' | b'\r' | 0xc2 | 0xe2);
+    let terminator_at = |i: usize| {
+        matches!(
+            &bytes[i..],
+            [b'\n' | b'\r', ..] | [0xc2, 0x85, ..] | [0xe2, 0x80, 0xa8 | 0xa9, ..]
+        )
+    };
+    let (chunks, _) = bytes.as_chunks::<16>();
+    for (index, chunk) in chunks.iter().enumerate() {
+        if chunk.iter().fold(false, |any, &byte| any | lead(byte))
+            && (index * 16..index * 16 + 16).any(terminator_at)
+        {
+            return true;
+        }
+    }
+    (chunks.len() * 16..bytes.len()).any(terminator_at)
 }
 
 fn can_extract(args: &[ColumnarValue]) -> Result<bool> {
@@ -498,6 +510,34 @@ mod tests {
                 .any(|out| { buffers.iter().any(|input| out.as_ptr() == input.as_ptr()) })
         );
         Ok(())
+    }
+
+    #[test]
+    fn terminators_are_found_at_every_offset() {
+        // Lead bytes without a terminator after them, at the end of a value, or
+        // cut by the end of a 16-byte chunk.
+        let decoys = [
+            "\u{80}", "\u{a0}", "\u{2000}", "\u{2027}", "\u{202a}", "€", "—",
+        ];
+        for length in 0..40 {
+            for at in 0..=length {
+                let mut value = "a".repeat(at);
+                for decoy in decoys {
+                    let mut decoyed = value.clone();
+                    decoyed.push_str(decoy);
+                    decoyed.push_str(&"b".repeat(length - at));
+                    assert!(!has_terminator(&decoyed), "{decoyed:?}");
+                }
+                for terminator in ["\n", "\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+                    let mut terminated = value.clone();
+                    terminated.push_str(terminator);
+                    terminated.push_str(&"b".repeat(length - at));
+                    assert!(has_terminator(&terminated), "{terminated:?}");
+                }
+                value.push_str(&"b".repeat(length - at));
+                assert!(!has_terminator(&value));
+            }
+        }
     }
 
     #[test]
