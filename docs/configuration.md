@@ -272,7 +272,7 @@ How a server buffers small inserts and commits them together. See [inserting row
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `iceberg.text_indexes` | `false` | Allow `CREATE INDEX ... USING text`, `MATERIALIZE INDEX`, verification and use of [text indexes](iceberg.md#text-indexes) on declared columns. With this off, scans use Parquet and writes skip indexes. | Experimental |
+| `iceberg.text_indexes` | `true` | Allow `CREATE INDEX ... USING text`, `MATERIALIZE INDEX`, verification and use of [text indexes](iceberg.md#text-indexes) on declared columns. No columns are selected or backfilled automatically. With this off, scans use Parquet and writes skip indexes. | Experimental |
 | `iceberg.statistics_on_write` | `true` | Whether writes keep table statistics: overwrites and writes into empty tables compute them, appends merge into the latest, and row-level writes and partition overwrites keep the parent's. | Stable |
 | `iceberg.statistics_max_column_groups` | `8` | Most column groups that `compute_table_stats` without `column_groups`, or `ANALYZE TABLE ... FOR ALL COLUMNS`, adds from those planning asked for; `0` adds none. | Stable |
 | `iceberg.manifest_cache.size_limit` | `0` | Most bytes of decoded manifests a coordinator keeps; `0` for 1/16 of the server's memory. Workers keep none. Not set aside from queries. | Stable |

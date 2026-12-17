@@ -2214,46 +2214,49 @@ fn texts(values: &[&str]) -> Vec<Option<String>> {
 }
 
 #[test]
-fn text_indexes_default_off_and_explain_how_to_opt_in() {
-    with_client(|client| async move {
-        client
-            .batch_execute("CREATE TABLE tickets (message TEXT)")
-            .await
-            .unwrap();
-        let error = client
-            .batch_execute("CREATE INDEX words ON tickets (message)")
-            .await
-            .unwrap_err();
-        assert_eq!(code(&error), SqlState::SYNTAX_ERROR, "{error:?}");
-        assert!(
-            error
-                .as_db_error()
-                .unwrap()
-                .message()
-                .contains("USING text (message)")
-        );
-        let error = client
-            .batch_execute("CREATE INDEX words ON tickets USING text (message)")
-            .await
-            .unwrap_err();
-        assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
-        let message = error.as_db_error().unwrap().message();
-        assert!(
-            message.contains("LAKESERVE_ICEBERG__TEXT_INDEXES=true"),
-            "{message}"
-        );
-        assert!(
-            simple_rows(&client, "SHOW INDEXES FROM tickets")
+fn explicitly_disabled_text_indexes_explain_how_to_opt_in() {
+    with_client_config(
+        |config| config.iceberg.text_indexes = false,
+        |client| async move {
+            client
+                .batch_execute("CREATE TABLE tickets (message TEXT)")
                 .await
-                .is_empty()
-        );
-    });
+                .unwrap();
+            let error = client
+                .batch_execute("CREATE INDEX words ON tickets (message)")
+                .await
+                .unwrap_err();
+            assert_eq!(code(&error), SqlState::SYNTAX_ERROR, "{error:?}");
+            assert!(
+                error
+                    .as_db_error()
+                    .unwrap()
+                    .message()
+                    .contains("USING text (message)")
+            );
+            let error = client
+                .batch_execute("CREATE INDEX words ON tickets USING text (message)")
+                .await
+                .unwrap_err();
+            assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
+            let message = error.as_db_error().unwrap().message();
+            assert!(
+                message.contains("LAKESERVE_ICEBERG__TEXT_INDEXES=true"),
+                "{message}"
+            );
+            assert!(
+                simple_rows(&client, "SHOW INDEXES FROM tickets")
+                    .await
+                    .is_empty()
+            );
+        },
+    );
 }
 
 #[test]
 fn create_index_reports_the_required_type_and_a_working_statement() {
     with_client_config(
-        |config| config.iceberg.text_indexes = true,
+        |config| assert!(config.iceberg.text_indexes),
         |client| async move {
             client
                 .batch_execute("CREATE TABLE tickets (message TEXT)")
@@ -2304,7 +2307,7 @@ fn create_index_reports_the_required_type_and_a_working_statement() {
 #[test]
 fn preparing_index_maintenance_does_no_work_and_executing_it_requires_a_write() {
     with_client_config(
-        |config| config.iceberg.text_indexes = true,
+        |config| assert!(config.iceberg.text_indexes),
         |client| async move {
             for sql in [
                 "CREATE TABLE tickets (message TEXT)",

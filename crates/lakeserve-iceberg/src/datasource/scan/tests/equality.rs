@@ -19,15 +19,6 @@ use crate::spec::manifest::DataContentType;
 const TRACE: &str = "trace-20127";
 const OTHER: &str = "trace.20127";
 
-fn with_text_indexes(config: SessionConfig) -> SessionConfig {
-    config.with_extension(Arc::new(IcebergMetadataCache::new(
-        &IcebergMetadataCacheOptions {
-            text_indexes: true,
-            ..Default::default()
-        },
-    )))
-}
-
 fn name(sequence: usize) -> String {
     format!("part-234fb029-644d-4635-9ba5-bb01fc84b8ee-{sequence:020}.ls-iv-2.parquet")
 }
@@ -109,7 +100,7 @@ async fn put_index(store: &StoreContext, file: &DataFile, values: &[Option<&str>
 async fn planned_and_streamed_lookups_skip_footers_and_keep_residuals() -> Result<()> {
     for streamed in [false, true] {
         let mut scan = traces()?.with_streamed_files(streamed);
-        let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+        let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
         let values = [Some(TRACE), None, Some(OTHER), Some("a"), Some(TRACE)];
         let (hit, bytes) = trace_file(&scan, &name(1), &values, 0)?;
         let (miss, _) = trace_file(&scan, &name(2), &[Some("other")], 20)?;
@@ -215,7 +206,7 @@ async fn streamed_lookups_have_a_fresh_selection_budget_on_reset() -> Result<()>
     use datafusion::physical_plan::execution_plan::reset_plan_states;
 
     let mut scan = traces()?.with_streamed_files(true);
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     // Alternating positions force a packed mask in each file. Both
     // executions must attach these independently of Parquet condition caching.
     let values = [Some(TRACE), None].repeat(4096);
@@ -292,7 +283,7 @@ async fn adding_a_field_preserves_covered_conjuncts_and_rechecks_the_rest() -> R
                 },
             ],
         });
-        let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+        let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
         // Written before the ID index was added, with only trace_id indexed.
         let values = [Some("red"), Some("blue"), Some("red"), None];
         let (file, data) = trace_file(&scan, &name(1), &values, 0)?;
@@ -347,7 +338,7 @@ async fn adding_a_field_preserves_covered_conjuncts_and_rechecks_the_rest() -> R
 #[tokio::test]
 async fn missing_corrupt_and_legacy_indexes_fall_back_per_file() -> Result<()> {
     let mut scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let values = [Some(TRACE), Some("other")];
     let mut files = vec![];
     let mut objects = vec![];
@@ -395,7 +386,7 @@ async fn missing_corrupt_and_legacy_indexes_fall_back_per_file() -> Result<()> {
 async fn sparse_lookup_intersects_deletes_in_original_file_coordinates() -> Result<()> {
     for with_deletes in [false, true] {
         let mut scan = traces()?;
-        let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+        let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
         // The first row group is ruled out entirely. Row 3 is in the
         // second group at group-relative position 1, file-relative position 3.
         let values = [None, Some("other"), Some(TRACE), Some(TRACE), Some(TRACE)];
@@ -480,7 +471,7 @@ async fn small_limit_stops_only_after_exact_matches_in_file_coordinates() -> Res
 
 async fn check_small_limit(config: SessionConfig) -> Result<()> {
     let scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(config));
+    let context = SessionContext::new_with_config(with_metadata_cache(config));
     let state = context.state();
     let source = ParquetSource::new(scan.schema());
     let counted = Arc::new(HeldGetStore {
@@ -574,7 +565,7 @@ async fn check_small_limit(config: SessionConfig) -> Result<()> {
 #[tokio::test]
 async fn residual_limit_can_keep_reading_past_a_full_file_of_rejected_hits() -> Result<()> {
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_text_indexes(
+    let context = SessionContext::new_with_config(with_metadata_cache(
         SessionConfig::new().with_target_partitions(4),
     ));
     let values = [Some("x"); 4];
@@ -642,7 +633,7 @@ async fn check_ordered_limit(config: SessionConfig) -> Result<()> {
             nulls_first: true,
             fetch: 2,
         });
-        let context = SessionContext::new_with_config(with_text_indexes(config.clone()));
+        let context = SessionContext::new_with_config(with_metadata_cache(config.clone()));
         let values = [Some("x"), None, Some("x"), Some("x")];
         let mut records = vec![];
         // The first file sorts strictly later. The next two tie and overlap
@@ -723,7 +714,7 @@ async fn check_ordered_limit(config: SessionConfig) -> Result<()> {
 #[tokio::test]
 async fn expired_or_wrong_field_probes_leave_the_file_untouched() -> Result<()> {
     let scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let state = context.state();
     let source = ParquetSource::new(scan.schema());
     let lookup = scan
@@ -773,7 +764,8 @@ async fn tantivy_token_and_exact_filters_skip_an_unreadable_parquet_file_only_on
         for kind in [Analyzer::String, Analyzer::Text] {
             let mut scan = traces()?.with_streamed_files(streamed);
             scan.index_config = Some(IndexConfig::single(2, kind));
-            let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+            let context =
+                SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
             let values = [
                 Some("first"),
                 None,
@@ -843,7 +835,7 @@ async fn exact_token_projection_intersects_live_rows_and_counts_once() -> Result
         let mut scan = traces()?;
         let kind = Analyzer::Text;
         scan.index_config = Some(IndexConfig::single(2, kind));
-        let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+        let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
         let values: Vec<_> = (0..33_013)
             .map(|i| match i % 4 {
                 0 => Some("blue blue"),
@@ -1017,7 +1009,7 @@ async fn combinations_of_tokens_count_each_row_once_without_parquet() -> Result<
     use lakeserve_function::scalar::string::has_token::HasToken;
 
     let mut scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let words = ["a", "b", "c", "d"];
     let messages: Vec<_> = (0..16)
         .map(|mask| {
@@ -1087,7 +1079,7 @@ async fn broad_prefix_and_unproven_string_prefix_keep_sql_semantics() -> Result<
     use lakeserve_function::scalar::string::has_token::HasToken;
 
     let mut scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let words: Vec<String> = (0..600).map(|i| format!("event{i}")).collect();
     let mut values: Vec<_> = words.iter().map(|s| Some(s.as_str())).collect();
     values.extend([None, Some("some event0 event1"), Some("different")]);
@@ -1164,7 +1156,7 @@ async fn a_missing_conjunct_avoids_even_the_first_terms_postings() -> Result<()>
     let mut scan = traces()?;
     let kind = Analyzer::Text;
     scan.index_config = Some(IndexConfig::single(2, kind));
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     // "aaa" sorts first. Distinct tokens keep the first posting page
     // outside the resident tail of the companion.
     let messages: Vec<_> = (0..32768)
@@ -1211,7 +1203,7 @@ async fn distinct_scalar_alternatives_need_only_dictionary_counts() -> Result<()
     let mut scan = traces()?;
     let kind = Analyzer::String;
     scan.index_config = Some(IndexConfig::single(2, kind));
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let values = [Some("aa"), None, Some("a"), Some("a"), Some("b")];
     let (file, _) = trace_file(&scan, &name(1), &values, 0)?;
     let store = commit_data_files(
@@ -1250,7 +1242,7 @@ async fn mixed_counts_only_open_parquet_for_unresolved_files() -> Result<()> {
     use lakeserve_function::scalar::string::has_token::HasToken;
 
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let whole = [Some("red"), Some("blue"), Some("red"), None];
     let text = [Some("red team"), Some("red"), Some("red blue"), None];
     let old = [Some("blue"), Some("red blue"), Some("red"), None];
@@ -1324,7 +1316,7 @@ async fn counts_use_only_files_proven_to_pass_every_remaining_filter() -> Result
     use crate::spec::types::values::Datum;
 
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let values = [Some("red"), None, Some("red"), Some("red")];
     let mut records = vec![];
     for (i, first) in [0, 10, 11].into_iter().enumerate() {
@@ -1402,7 +1394,7 @@ async fn mesh_counts_exact_matches_and_marks_required_rows_after_a_limit() -> Re
     use lakeserve_function::scalar::string::has_token::HasToken;
 
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_text_indexes(mesh_session()));
+    let context = SessionContext::new_with_config(with_metadata_cache(mesh_session()));
     let values = [None, Some(TRACE), Some(OTHER), Some("other"), Some(TRACE)];
     let (file, bytes) = trace_file(&scan, &name(1), &values, 0)?;
     let store = commit_data_files(
@@ -1482,7 +1474,7 @@ async fn check_count_with_position_deletes(config: SessionConfig) -> Result<()> 
     use lakeserve_function::scalar::string::has_token::HasToken;
 
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_text_indexes(config));
+    let context = SessionContext::new_with_config(with_metadata_cache(config));
     let values = [Some("green"), Some("red"), None, Some("red red")];
     let (clean, _) = trace_file(&scan, &name(1), &values, 0)?;
     let (changed, bytes) = trace_file(&scan, &name(2), &values, 10)?;
@@ -1558,7 +1550,7 @@ async fn unindexed_file_preserves_exact_sql_predicate_and_count() -> Result<()> 
     let mut scan = traces()?;
     let kind = Analyzer::String;
     scan.index_config = Some(IndexConfig::single(2, kind));
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let values = [Some("aa"), None, Some("a"), Some("a")];
     let (file, data) = trace_file(&scan, &name(1), &values, 0)?;
     let (old, old_data) = trace_file(&scan, "old.parquet", &values, 10)?;
@@ -1615,7 +1607,7 @@ async fn cold_planning_needs_an_exact_conjunct_and_a_bounded_file_list() -> Resu
     use super::super::listed::files_fit_one_wave;
 
     let mut scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let values = [Some("x"), Some("y")];
     let (a, _) = trace_file(&scan, &name(1), &values, 0)?;
     let (b, _) = trace_file(&scan, &name(2), &values, 2)?;

@@ -14,6 +14,9 @@ use crate::huge_pages::HugePages;
 
 /// Decoded Iceberg manifests take at most this share of a coordinator's memory unless configured.
 const MANIFEST_SHARE: f64 = 1.0 / 16.0;
+/// Checked ranges and postings share one cache on a coordinator. Its size follows the
+/// manifest setting, at most 64 MiB and a sixty-fourth of what the other caches leave.
+const TEXT_INDEX_MAX: usize = 64 << 20;
 /// Decoded Parquet footers take at most this share of a node's memory unless configured.
 const FOOTER_SHARE: f64 = 1.0 / 64.0;
 /// Decoded Iceberg position deletes take at most this share of a node's memory unless configured.
@@ -124,9 +127,10 @@ pub(crate) struct MemoryBudget {
     pub memory: usize,
     /// All the memory the server uses.
     pub server: usize,
-    /// The most decoded Iceberg manifests, position deletes and Parquet footers hold. The
-    /// governor counts what they hold with the memory nothing accounts for.
+    /// Limits on Iceberg manifests, text index pages, position deletes, table metadata
+    /// and Parquet footers. The governor observes the memory they actually hold.
     pub iceberg_manifests: usize,
+    pub iceberg_text_indexes: usize,
     pub iceberg_position_deletes: usize,
     pub iceberg_table_metadata: usize,
     pub parquet_footers: usize,
@@ -205,6 +209,14 @@ impl MemoryBudget {
             memory: memory as usize,
             server: server as usize,
             iceberg_manifests: iceberg_manifests as usize,
+            // No reservation. As with other metadata the governor observes actual use.
+            iceberg_text_indexes: if app.iceberg.text_indexes {
+                TEXT_INDEX_MAX
+                    .min(iceberg_manifests as usize / 4)
+                    .min((server - metadata) as usize / 64)
+            } else {
+                0
+            },
             iceberg_position_deletes: iceberg_position_deletes as usize,
             iceberg_table_metadata: iceberg_table_metadata as usize,
             parquet_footers: parquet_footers as usize,
@@ -241,6 +253,7 @@ impl MemoryBudget {
             position_delete_size_limit: self.iceberg_position_deletes as u64,
             written_size_limit: self.iceberg_written(),
             statistics_size_limit: self.iceberg_written(),
+            text_index_size_limit: self.iceberg_text_indexes as u64,
             text_indexes: iceberg.text_indexes,
             statistics_on_write: iceberg.statistics_on_write,
             statistics_max_column_groups: iceberg.statistics_max_column_groups,
@@ -295,6 +308,28 @@ mod tests {
         assert_eq!(worker.iceberg_manifests, 0);
         // Operators that cannot spill stop an eighth short of the node's memory.
         assert_eq!(budget.governor().hard_limit, 8960 * MIB);
+    }
+
+    #[test]
+    fn text_index_reads_share_a_bounded_cache_only_on_the_coordinator() {
+        let mut config = crate::config::tests::load();
+        let budget = |config: &Config, memory| {
+            MemoryBudget::new(config, memory, NodeRole::Coordinator).unwrap()
+        };
+        let large = budget(&config, 10 << 30);
+        assert_eq!(large.iceberg_text_indexes, 64 << 20);
+        let small = budget(&config, 3 << 30);
+        assert!((32 << 20..small.server / 64).contains(&small.iceberg_text_indexes));
+        let worker = MemoryBudget::new(&config, 3 << 30, NodeRole::Worker).unwrap();
+        assert_eq!(worker.iceberg_text_indexes, 0);
+        config.app.iceberg.manifest_cache.size_limit = Some(16 << 20);
+        assert_eq!(budget(&config, 3 << 30).iceberg_text_indexes, 4 << 20);
+        config.app.iceberg.manifest_cache.size_limit = None;
+        config.app.iceberg.text_indexes = false;
+        let disabled = budget(&config, 3 << 30);
+        assert_eq!(disabled.iceberg_text_indexes, 0);
+        assert_eq!(disabled.execution, small.execution);
+        assert_eq!(disabled.iceberg_manifests, small.iceberg_manifests);
     }
 
     #[test]

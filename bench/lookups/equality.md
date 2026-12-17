@@ -5,9 +5,9 @@ variant. Both read the same generated Parquet files and materialize query result
 loopback HTTP. The script checks every answer against the generated event IDs and bodies,
 including the absence of duplicate rows.
 
-These scripts set `LAKESERVE_ICEBERG__TEXT_INDEXES=true` on the Lakeserve
-processes they launch. The [experimental feature](../../docs/iceberg.md#text-indexes)
-is off by default. Only the indexed variants declare indexes.
+These scripts set `LAKESERVE_ICEBERG__TEXT_INDEXES=true` explicitly so that
+older versions can run the same comparison. [Text indexes](../../docs/iceberg.md#text-indexes)
+are experimental and enabled by default. Only the indexed variants declare them.
 
 ## Run
 

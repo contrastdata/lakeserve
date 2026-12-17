@@ -140,7 +140,7 @@ impl Table {
             store_ctx,
             metadata_location,
             metadata,
-            text_indexes: cache.text_indexes.is_some(),
+            text_indexes: cache.text_index_limit.is_some(),
         })
     }
 

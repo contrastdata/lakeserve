@@ -221,19 +221,23 @@ are unaffected.
 
 ### Text indexes
 
-**Experimental, off by default.** Set `iceberg.text_indexes = true` in the
-[server configuration](configuration.md#iceberg) or start Lakeserve with
-`LAKESERVE_ICEBERG__TEXT_INDEXES=true`. Restart after changing the setting.
-On a cluster use the same version and setting on every node. The coordinator
-sends its write setting to workers with the plan.
-
-Enabling the setting alone indexes no columns. Use `CREATE INDEX ... USING text`
-on each Iceberg column you search often. You must specify the index type.
+**Experimental, enabled by default.** Only columns you name in
+`CREATE INDEX ... USING text` get an index. A table with no declarations
+uses the ordinary Parquet layout and does no index I/O. The index type
+is required. No background job backfills historical files.
 Currently only `text` is supported, with a fixed tokenizer. The definition
 applies to new files. You can [index older files](#materializing-an-index)
 in batches or let normal compaction cover them over time.
 
-With the setting off, `CREATE INDEX` explains how to opt in. Scans skip
+To disable index use and construction, set `iceberg.text_indexes = false`
+in the [server configuration](configuration.md#iceberg) or start Lakeserve
+with `LAKESERVE_ICEBERG__TEXT_INDEXES=false`. Restart after changing it.
+On upgrade, existing declarations take effect unless you disable them.
+Use the same version and setting on all nodes. Exact selections require
+the updated worker protocol. Upgrade the coordinator and workers together.
+The coordinator sends its write setting with the plan.
+
+With the setting off, `CREATE INDEX` explains how to enable it. Scans skip
 index files and writes use the ordinary Parquet defaults. Existing
 definitions are preserved. You can still use `SHOW INDEXES`, `DROP INDEX`
 and the token and phrase functions. Turning the setting back on lets
@@ -381,8 +385,10 @@ CALL system.materialize_index(
 
 - `max_files` defaults to 32, from 1 to 1,024. `LIMIT` sets this value.
   `max_bytes` is a positive budget on the sum of selected Parquet file
-  sizes, default 1 GiB. The builder projects indexed columns. These
-  limits do not bound metadata reads or the optional checks of existing
+  sizes, default 1 GiB. The builder projects indexed columns. It selects
+  files in manifest order and builds at most two files at a time, even
+  when those files belong to different manifests. These limits do
+  not bound metadata reads or the optional checks of existing
   companions in the filter's scope. Narrow `where` to a date or partition
   when repairing a large table.
 - `dry_run` and `verify` default to false. A dry run reports the selection
@@ -460,11 +466,14 @@ CALL system.materialize_index(
   cover only `message` can use it for `message AND team` filters after
   a `team` index is added. The SQL filter checks both columns.
 
-With complete, exact coverage a planned local scan can skip reading a
-column used only in the indexed filter. Other conditions and Iceberg
-deletes still apply. Streamed scans retain their SQL checks. Workers
-also keep the checks because the coordinator may omit large row
-selections when sending them work.
+With complete, exact coverage a planned scan can skip reading a column
+used only in the indexed filter. Other conditions and Iceberg deletes
+still apply. On a cluster the coordinator sends the exact row positions
+as runs or packed bits. Ranges of a file in one task share the same
+selection. The worker must receive every required selection, including
+when work moves to another worker. If coverage is incomplete, verification
+is needed or the selections exceed the 2 MiB budget, the planner keeps
+the SQL filter. Streamed scans also keep their SQL checks.
 
 When materializing an index, LakeServe can record the size of the Parquet
 page indexes and footer in an optional Puffin blob property. If every
@@ -486,7 +495,8 @@ remaining files. A missing companion or a position delete restricted to
 one file only requires scanning that file on this path.
 
 An unordered `LIMIT` of up to 1,024 rows can stop after enough exact
-matches and read just those positions. When a remaining SQL filter can
+matches and read just those positions. These decisions happen before
+files go to workers. When a remaining SQL filter can
 reject matches, the reader keeps all candidates and can open fewer files
 at once. An ordered query keeps the full selections. For a small top-N
 on an integer, date or timestamp, bounds can prove that a file sorts
@@ -515,6 +525,10 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   decoded selection for a frequent word if a bitmap fits in 16 KiB or
   twice the size of its compressed postings. Otherwise it reuses the
   compressed bytes. Index requests bypass scan-cache block rounding.
+  The coordinator starts the cache on the first eligible lookup. Its
+  limit is the smallest of 64 MiB, a quarter of the manifest allowance
+  and 1/64 of the server memory left after other metadata limits.
+  It reserves no space up front. Workers retain no index pages.
 - One lookup budgets 16 search terms per file, including up to four
   required words per string equality. One can be a prefix. It reads a
   dictionary interval of at most 256 KiB and combines at most 512
@@ -531,9 +545,10 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   and position bytes for one phrase are limited to 1/32 of the Parquet
   file size, with a minimum allowance of 2 MiB and a maximum of 12 MiB.
   Over budget, SQL verifies the phrase. These limits apply before
-  rounding ranges to 16 KiB pages. Each scan allows four concurrent
-  large decodes, two seconds for optional probes and 2 MiB of retained
-  selections.
+  rounding ranges to 16 KiB pages. The reader opens up to four distinct
+  phrase words at once and shares their compressed buffers across
+  repeated words. Each scan allows four concurrent large decodes,
+  two seconds for optional probes and 2 MiB of retained selections.
 - A text column with multi-word values can store Tantivy word positions.
   For files built in runs, the first run chooses the posting format for
   the file. If it has only single-word values, later multi-word values

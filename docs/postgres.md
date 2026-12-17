@@ -155,10 +155,9 @@ is `text`. A statement can name parameters `$1` to `$65535` (`42P02` otherwise),
 parentheses and brackets 256 deep; deeper statements fail with `54001`. A statement of more than
 4,000,000 tokens fails with `54000`; split such a bulk `INSERT`.
 
-Experimental [text indexes](iceberg.md#text-indexes) are off by default.
-Set `iceberg.text_indexes = true` on the server to allow
-`CREATE INDEX name ON table USING text (column)` on Iceberg tables.
-With the setting off, that statement returns `0A000` and explains how to
+Experimental [text indexes](iceberg.md#text-indexes) are available by default.
+Use `CREATE INDEX name ON table USING text (column)` on Iceberg tables.
+With `iceberg.text_indexes = false`, that statement returns `0A000` and explains how to
 enable the feature. The index type is required.
 Omitting it returns `42601`. An unsupported type such as `btree` returns `0A000`.
 Both errors suggest a corrected statement. `SHOW INDEXES FROM table` returns

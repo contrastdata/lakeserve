@@ -223,7 +223,7 @@ async fn materialization_checks_the_setting_limits_and_definition_at_execution()
     );
     for sql in [BUILD, VERIFY] {
         let Err(error) = tables.sql(sql).await else {
-            return Err(format!("{sql} should require opt-in").into());
+            return Err(format!("{sql} should fail with indexing disabled").into());
         };
         assert!(
             error.to_string().contains("iceberg.text_indexes = true"),
@@ -398,11 +398,18 @@ async fn a_batch_preserves_file_identity_and_limits_across_manifest_groups() -> 
 #[tokio::test]
 async fn storage_reads_follow_the_projected_columns_and_each_companion_is_checked_once()
 -> Result<()> {
+    use lakeserve_iceberg::cache::IcebergMetadataCache;
     use lakeserve_storage::{CountingObjectStore, ObjectStoreCounters};
     use object_store::memory::InMemory;
 
     let tables = Tables::new()?;
-    tables.set_text_indexes(true);
+    let cache = Arc::new(IcebergMetadataCache::new(&Default::default()));
+    tables
+        .session
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::clone(&cache));
     let counters = Arc::new(ObjectStoreCounters::default());
     let store = CountingObjectStore::new(Arc::new(InMemory::new()), Arc::clone(&counters));
     tables
@@ -421,6 +428,7 @@ async fn storage_reads_follow_the_projected_columns_and_each_companion_is_checke
         .sql("CREATE INDEX teams ON logs USING text (team)")
         .await?;
 
+    assert_eq!(cache.text_index_memory(), (0, 0));
     let before = counters.snapshot();
     let summary = report(&tables, BUILD, &["selected_bytes", "built_files"]).await?;
     let (size, built) = summary[0].split_once('|').ok_or("missing build totals")?;
@@ -452,6 +460,13 @@ async fn storage_reads_follow_the_projected_columns_and_each_companion_is_checke
     assert!(
         noop.get_requests - checked.get_requests <= 2 * (cheap.get_requests - before.get_requests)
     );
+    // Backfill and verification use independent reads and do not warm the query cache.
+    assert_eq!(cache.text_index_memory(), (0, 0));
+    let rows = tables
+        .sql("SELECT count(*) FROM logs WHERE has_token(body, 'alpha')")
+        .await?;
+    assert_eq!(rows_of(&rows)?, ["16384"]);
+    assert!(cache.text_index_memory().0 > 0);
     Ok(())
 }
 

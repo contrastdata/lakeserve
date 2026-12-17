@@ -458,7 +458,7 @@ impl IcebergScan {
             clauses,
             residual: (!self.input_file_metadata_required).then_some(residual),
             url: url.clone(),
-            cache: self.metadata_cache(session).ok()?.text_indexes.clone()?,
+            cache: self.metadata_cache(session).ok()?.text_index_cache()?,
             pruned: MetricBuilder::new(source.metrics())
                 .global_counter("equality_index_files_pruned"),
             matched: MetricBuilder::new(source.metrics())

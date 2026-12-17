@@ -973,10 +973,11 @@
 
 - key: iceberg.text_indexes
   type: boolean
-  default: "false"
+  default: "true"
   description: |
-    Enable experimental Iceberg text indexes. Use `CREATE INDEX ... USING text` to
-    choose columns. When disabled, reads use Parquet and writes skip index construction.
+    Allow experimental Iceberg text indexes on explicitly declared columns. Use
+    `CREATE INDEX ... USING text` to choose a column. No backfill runs automatically.
+    When disabled, reads use Parquet and writes skip index construction.
     Existing definitions remain available to `SHOW INDEXES` and `DROP INDEX`.
   experimental: true
 
