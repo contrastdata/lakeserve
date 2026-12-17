@@ -7,6 +7,8 @@ use parquet_variant_compute::{VariantType, json_to_variant, shred_variant, varia
 
 use super::*;
 
+mod nested_field_access;
+
 #[test]
 fn columns_are_matched_by_field_id_whatever_their_order_and_names() -> Result<()> {
     let logical = Schema::new(vec![

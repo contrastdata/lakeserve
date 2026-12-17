@@ -1,14 +1,12 @@
 use std::sync::Arc;
 
 use datafusion::common::Result;
-use datafusion::common::tree_node::TreeNode;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::{
     ConfigOnlyContext, PhysicalOptimizerContext, PhysicalOptimizerRule,
 };
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::aggregates::AggregateExec;
 
 #[derive(Debug)]
 pub struct PostFilterPushdown;
@@ -27,28 +25,18 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
         plan: Arc<dyn ExecutionPlan>,
         context: &dyn PhysicalOptimizerContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut config = context.config_options().clone();
-        if plan.exists(|node| {
-            Ok(node
-                .downcast_ref::<AggregateExec>()
-                .is_some_and(|aggregate| {
-                    aggregate.aggr_expr().len() > 1
-                        && !aggregate.dynamic_expressions_produced().is_empty()
-                }))
-        })? {
-            // A NULL-only partition can reset DataFusion's shared MIN bound to NULL.
-            // Omitting that bound from a multi-aggregate filter can prune unread minima.
-            // TODO: When upgrading to DataFusion 56, verify whether this issue is fixed before
-            // removing the workaround: https://github.com/apache/datafusion/issues/25147
-            config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
-        }
-        let plan = FilterPushdown::new_post_optimization().optimize(plan, &config)?;
-        let plan = crate::mixed_numeric::specialize(plan, &config)?;
+        // Multi-aggregate dynamic filters stay enabled. The pinned DataFusion
+        // (apache/datafusion#25579) never lets a NULL partition reset a shared bound, builds no
+        // predicate until every aggregate has a non-NULL bound, and has a two-partition recovery
+        // test, so the race in apache/datafusion#25147 no longer applies.
+        let config = context.config_options();
+        let plan = FilterPushdown::new_post_optimization().optimize(plan, config)?;
+        let plan = crate::mixed_numeric::specialize(plan, config)?;
         // Once the dynamic filters reach their scans: which joins' key summaries prune them, and
         // the order in which each scan measures them.
-        let plan = crate::key_summaries::keep_pruning_summaries(plan, &config)?;
+        let plan = crate::key_summaries::keep_pruning_summaries(plan, config)?;
         let statistics = crate::statistics::session_statistics(context);
-        crate::dynamic_filter_order::order_dynamic_filters(plan, &statistics, &config)
+        crate::dynamic_filter_order::order_dynamic_filters(plan, &statistics, config)
     }
 
     fn name(&self) -> &str {
@@ -69,7 +57,7 @@ mod tests {
     use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_expr::expressions::col;
-    use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
+    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 
     use super::*;
 
@@ -105,8 +93,17 @@ mod tests {
     }
 
     #[test]
-    fn multi_aggregate_filters_are_not_pushed_down() -> Result<()> {
+    fn multi_aggregate_filters_are_pushed_down() -> Result<()> {
         let plan = PostFilterPushdown.optimize(aggregate_plan(true)?, &ConfigOptions::default())?;
+        assert_eq!(plan.dynamic_expressions_produced().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_disable_is_respected_for_multi_aggregates() -> Result<()> {
+        let mut config = ConfigOptions::default();
+        config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
+        let plan = PostFilterPushdown.optimize(aggregate_plan(true)?, &config)?;
         assert!(plan.dynamic_expressions_produced().is_empty());
         Ok(())
     }

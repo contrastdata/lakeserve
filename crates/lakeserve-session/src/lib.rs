@@ -49,6 +49,7 @@ mod tests {
     mod merge_on_read;
     mod metadata_cleanup;
     mod plan_approval;
+    mod pruning;
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_memory;
