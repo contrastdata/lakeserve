@@ -145,12 +145,13 @@ estimates expire after two minutes and apply only to the same work on the same c
 and ranges. The extra CPU must cover opening the scan on new workers. After a split,
 the coordinator still weighs current locality, task startup, queues and fetching data.
 
-For a local filesystem scan with two confirming CPU samples, workers on the same host can
-read the same file pages from the operating system's page cache. When all workers advertise
-the same IP address or all use loopback, the coordinator prices the largest fraction of
-each range's columns read by one worker as local reads on all of them. It still tracks
-each worker's reads separately and charges for unread data, starting tasks and gathering
-results. Object stores and workers on different hosts keep the usual fetch costs.
+Workers on one host can share local file pages through the operating system's page cache.
+After two confirming CPU samples, the coordinator can use this estimate when the scan has
+more independent ranges than any one worker has cores. Otherwise one worker may already
+start all ranges at once. If all workers advertise the same IP address or all use loopback,
+the coordinator prices the largest fraction of each range's columns read by one worker as
+local reads on all of them. It still tracks each worker's reads separately and charges for
+unread data, starting tasks and gathering results. Other stores keep the usual fetch costs.
 
 Spreading a query can save time on an idle cluster when several workers hold different parts of
 its input. On a busy cluster the extra wait can outweigh that saving. A query that runs whole goes

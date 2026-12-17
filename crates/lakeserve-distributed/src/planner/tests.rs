@@ -1144,6 +1144,12 @@ async fn measured_local_scans_can_share_file_pages_without_sharing_cpu_history()
     let local = weigh(&workers);
     assert_eq!(local.measured, Some(0.2));
     assert!(local.ranking.is_none());
+    // A single worker with a core per range needs no extra scan slots.
+    let mut wide = workers.clone();
+    for worker in &mut wide {
+        worker.cores = 12;
+    }
+    assert!(weigh(&wide).ranking.is_some());
     let mut remote = workers.clone();
     remote[1].address = "192.0.2.1:2".into();
     assert!(weigh(&remote).ranking.is_some());

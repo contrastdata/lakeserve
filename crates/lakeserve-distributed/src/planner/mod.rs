@@ -1015,7 +1015,12 @@ fn whole_or_spread<'a>(
     // Keep the ordinary locality estimate for unmeasured work and under load.
     let fetch = if peer_reads {
         spread::Fetch::Peer
-    } else if measured.is_some() && scan.is_some_and(|(_, scans)| scans.shares_page_cache(workers))
+    } else if measured.is_some()
+        // If even one worker can start every range at once, the extra tasks
+        // may duplicate setup without adding any scan parallelism. Leave the
+        // ordinary switching cost in place for those scans.
+        && workers.iter().all(|worker| splits.len() > worker.cores as usize)
+        && scan.is_some_and(|(_, scans)| scans.shares_page_cache(workers))
     {
         spread::Fetch::PageCache
     } else {
