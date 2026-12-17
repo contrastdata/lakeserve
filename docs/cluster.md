@@ -27,17 +27,13 @@ For a split stage, rendezvous hashing gives each 64 MiB file range a preferred w
 owner. For unbucketed S3 scans with peer reads, the coordinator estimates when each
 worker will finish. It uses this placement for large scans with at least four ranges
 per worker and for small scans spread using [measured CPU costs](performance-tuning.md).
-When rates are equal, queues have no predicted delay and there is no measured
+When rates are equal, no worker is shedding load and there is no measured
 CPU price, the coordinator checks a stable split in proportion to available
-streams. A worker under sustained external CPU pressure may have fewer streams
-available. A partial hit still waits for the store even if the known columns
-arrive from a peer during the fetch.
-
-If a previous reader holds a complete range and any worker is shedding load,
-the coordinator compares queues because serving cached bytes can keep the
-busy worker on the critical path. On balanced workers, if the assigned reader
-lacks the range, the split holds only if the owner can supply it. Both
-the added transfer time and the CPU time to serve the bytes must be less than
+streams. A partial hit still waits for the store even if the known columns
+arrive from a peer during the fetch. If a previous reader holds a complete
+range and the assigned reader lacks it, the split holds only if the owner
+can supply it. Both the added transfer time and the CPU time to serve the
+bytes must be less than
 the owner's time to scan the range locally.
 
 Otherwise it first reserves each range on its owner, or on a previous reader that
@@ -53,8 +49,8 @@ reading the requested columns. Columns are weighted equally within a range. The
 coordinator uses recent rates for local cache reads, transfers from a peer and reads
 through an owner fetching from S3. For a column with no recorded reader, even a
 read through an owner pays the full store cost. The coordinator charges the peer
-for CPU spent serving bytes. When moves save the same time, it prefers the worker
-that finishes the range first.
+for CPU spent serving bytes. Among moves that save enough time on the source,
+it prefers the earliest finish after accounting for work added on busy peers.
 
 Under sustained load it compares recent queue delays on all workers. A burst of queries can
 clear before the scan begins, so transient delays alone do not move its ranges.

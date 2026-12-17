@@ -11,7 +11,6 @@ pub(super) struct Schedule<'a> {
     locality: &'a ReadLocality,
     queues: Vec<Queue>,
     uniform: bool,
-    shedding: bool,
 }
 
 struct Queue {
@@ -126,8 +125,10 @@ impl<'a> Schedule<'a> {
         Self {
             locality: cluster.locality(),
             queues,
-            uniform: work.is_none(),
-            shedding: shares.is_some(),
+            // Use the same queue comparison on every projection of a
+            // scan under sustained load. Alternating between layouts
+            // as columns warm up strands reads on a busy peer.
+            uniform: work.is_none() && shares.is_none(),
         }
     }
 
@@ -170,12 +171,6 @@ impl<'a> Schedule<'a> {
             );
             let worker = by_share(&rank, &load, &caps, split.bytes);
             let local = columns.iter().fold(u64::MAX, |all, column| all & column);
-            // A cold range still waits for the shared store. Once it
-            // can run from cache, a worker shedding load can become the
-            // bottleneck even serving its peers. Compare the queues.
-            if self.shedding && local != 0 {
-                return None;
-            }
             let reader = &self.queues[worker];
             if local != 0 && local & reader.worker == 0 {
                 let owner = &self.queues[rank[0]];
@@ -259,7 +254,6 @@ impl<'a> Schedule<'a> {
             let mut best_gain = 0.0;
             let mut best_cost = cost;
             let mut best_service = 0.0;
-            let mut best_end = f64::INFINITY;
             let home = &self.queues[source];
             for (index, queue) in self.queues.iter().enumerate() {
                 if queue.end >= self.queues[source].end {
@@ -287,18 +281,15 @@ impl<'a> Schedule<'a> {
                 let retained = if peer == source { service } else { 0.0 };
                 let extra = away - cost * home.streams / queue.streams;
                 let penalty = service * server.busy;
-                let gain = move_gain(home.end, finish + penalty, extra, queue.busy).min(move_gain(
-                    cost,
-                    retained + penalty,
-                    extra,
-                    queue.busy,
-                ));
-                // When the source still finishes last, several destinations
-                // save the same time. Leave more room for the next range by
-                // choosing the one that will finish this range first.
-                let end = queue.end + away;
-                if gain > best_gain || (gain > 0.0 && gain == best_gain && end < best_end) {
-                    best_end = end;
+                if move_gain(cost, retained + penalty, extra, queue.busy) <= 0.0 {
+                    continue;
+                }
+                // Once the move pays for itself on the source, prefer
+                // the earliest net finish elsewhere. Capping the gain
+                // at one range's cost would tie the destinations of a
+                // long queue and ignore the work they add to busy peers.
+                let gain = move_gain(home.end, finish + penalty, extra, queue.busy);
+                if gain > best_gain {
                     destination = index;
                     best_gain = gain;
                     best_cost = away;
@@ -378,7 +369,6 @@ mod tests {
             locality: &locality,
             queues,
             uniform: false,
-            shedding: false,
         };
         let (assignments, placed) = schedule.assign(&workers, units);
         let mut result = [0; 2];
@@ -425,7 +415,6 @@ mod tests {
             locality: &locality,
             queues,
             uniform: true,
-            shedding: false,
         };
         let (assignments, _) = schedule.assign(&workers, ranges(40, RANGE_BYTES));
         let mut counts = [0; 2];
@@ -443,7 +432,6 @@ mod tests {
             locality: &locality,
             queues: vec![idle_queue("a"), idle_queue("b")],
             uniform: true,
-            shedding: false,
         };
         let mut units = ranges(20, RANGE_BYTES);
         sort_units(&mut units);
@@ -466,14 +454,13 @@ mod tests {
     }
 
     #[test]
-    fn affordable_owner_hits_keep_a_split_stable_as_streams_change() -> Result<(), &'static str> {
+    fn affordable_owner_hits_keep_a_split_stable_across_projections() -> Result<(), &'static str> {
         let workers = [worker("a", 1), worker("b", 1)];
         let locality = ReadLocality::default();
         let mut schedule = Schedule {
             locality: &locality,
             queues: vec![idle_queue("a"), idle_queue("b")],
             uniform: true,
-            shedding: false,
         };
         schedule.queues[1].streams = 2.0;
         let units = ranges(60, RANGE_BYTES);
@@ -486,14 +473,11 @@ mod tests {
             .iter()
             .map(|&(_, owner)| vec![schedule.queues[owner].worker])
             .collect();
-        schedule.shedding = true;
-        assert_eq!(
-            schedule.proportional(&workers, &units, &cold).as_ref(),
-            Some(&split)
-        );
-        assert_eq!(schedule.proportional(&workers, &units, &held), None);
-        schedule.shedding = false;
         assert_eq!(schedule.proportional(&workers, &units, &held), Some(split));
+        schedule.uniform = false;
+        assert_eq!(schedule.proportional(&workers, &units, &cold), None);
+        assert_eq!(schedule.proportional(&workers, &units, &held), None);
+        schedule.uniform = true;
         for q in &mut schedule.queues {
             q.serve_us_per_byte = 0.01;
         }
@@ -604,7 +588,6 @@ mod tests {
             locality: &locality,
             queues,
             uniform: false,
-            shedding: false,
         };
         let (assignments, _) = schedule.assign(&workers, units);
         assert_eq!(assignments[0].worker, last);
