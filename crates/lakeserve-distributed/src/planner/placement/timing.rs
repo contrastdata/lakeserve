@@ -2,9 +2,7 @@ use lakeserve_execution::options::DistributedOptions;
 use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::WorkerRouting;
 
-use super::{
-    Assignment, PlacedBytes, Placement, Unit, by_share, load_caps, ranked_workers, sort_units,
-};
+use super::{Assignment, PlacedBytes, Placement, Unit, by_share, ranked_workers, sort_units};
 use crate::locality::{ReadLocality, worker_bit};
 use crate::planner::split::{owner_of, previous_holder};
 use crate::steer::model::{Access, Priors, move_gain, serving_seconds};
@@ -102,7 +100,8 @@ impl<'a> Schedule<'a> {
                 // which may clear before this scan starts. Reserve that wait
                 // only under sustained load. Otherwise balance this stage's
                 // own queue and let steering observe stragglers in flight.
-                let wait = if share < 1.0 && recent.running > 0.0 && !recent.delays.is_empty() {
+                let wait = if shares.is_some() && recent.running > 0.0 && !recent.delays.is_empty()
+                {
                     recent.delays.iter().sum::<f64>() / recent.delays.len() as f64
                         * recent.wait_scale()
                 } else {
@@ -126,15 +125,15 @@ impl<'a> Schedule<'a> {
         Self {
             locality: cluster.locality(),
             queues,
-            uniform: shares.is_none() && work.is_none(),
+            uniform: work.is_none(),
         }
     }
 
-    /// Keep the same split by cores when work per byte is uniform and
-    /// no other reader can avoid opening a cold range. A partial hit
-    /// still waits for the store. Its known columns can arrive from
-    /// the owner in parallel with that fetch. Only a reader with all
-    /// the columns can eliminate the first byte for the range.
+    /// Equal work per byte and empty queues have an equal finish time
+    /// when split in proportion to available streams. Keep that layout
+    /// across projections unless a different reader can avoid a store
+    /// request, or serving a cached range would cost the owner as much
+    /// CPU as scanning the range itself.
     fn proportional(
         &self,
         workers: &[WorkerInfo],
@@ -142,6 +141,7 @@ impl<'a> Schedule<'a> {
         readers: &[Vec<u64>],
     ) -> Option<Vec<(usize, usize)>> {
         if !self.uniform
+            || self.queues.iter().any(|q| q.end > 0.0)
             || self
                 .queues
                 .windows(2)
@@ -149,14 +149,14 @@ impl<'a> Schedule<'a> {
         {
             return None;
         }
-        let total = units.iter().map(Unit::bytes).sum();
-        let caps = load_caps(
-            workers,
-            None,
-            1.0,
-            total,
-            units.first().map_or(0, Unit::bytes),
-        );
+        let total: u64 = units.iter().map(Unit::bytes).sum();
+        let streams: f64 = self.queues.iter().map(|q| q.streams).sum();
+        let largest = units.first().map_or(0, Unit::bytes);
+        let caps: Vec<_> = self
+            .queues
+            .iter()
+            .map(|q| ((total as f64 * q.streams / streams) as u64).max(largest))
+            .collect();
         let mut load = vec![0; workers.len()];
         let mut stable = Vec::with_capacity(units.len());
         for (unit, columns) in units.iter().zip(readers) {
@@ -168,8 +168,22 @@ impl<'a> Schedule<'a> {
             );
             let worker = by_share(&rank, &load, &caps, split.bytes);
             let local = columns.iter().fold(u64::MAX, |all, column| all & column);
-            if local != 0 && local & self.queues[worker].worker == 0 {
-                return None;
+            let reader = &self.queues[worker];
+            if local != 0 && local & reader.worker == 0 {
+                let owner = &self.queues[rank[0]];
+                // The owner's blocks are available to the reader too.
+                // A slow transfer or a costly serving thread can still
+                // justify changing the layout of the stage.
+                if local & owner.worker == 0 {
+                    return None;
+                }
+                let scan = owner.cost(split.bytes, columns, 0);
+                let serve = owner.serve_us_per_byte * split.bytes as f64;
+                let transfer = reader.cost(split.bytes, columns, owner.worker)
+                    - reader.priors.speed(reader.priors.rate).warm_us(split.bytes) / reader.streams;
+                if serve.max(transfer) >= scan {
+                    return None;
+                }
             }
             load[worker] += split.bytes;
             stable.push((worker, rank[0]));
@@ -396,6 +410,7 @@ mod tests {
         let workers = [worker("a", 1), worker("b", 3)];
         let locality = ReadLocality::default();
         let mut queues = vec![idle_queue("a"), idle_queue("b")];
+        queues[1].streams = 12.0;
         queues[1].priors.store_costs.0 = 10_000_000.0;
         let schedule = Schedule {
             locality: &locality,
@@ -436,6 +451,36 @@ mod tests {
         assert_eq!(schedule.proportional(&workers, &units, &warm), Some(split));
         schedule.queues[1].priors.rate /= 2.0;
         assert_eq!(schedule.proportional(&workers, &units, &warm), None);
+        Ok(())
+    }
+
+    #[test]
+    fn affordable_owner_hits_keep_a_split_stable_as_streams_change() -> Result<(), &'static str> {
+        let workers = [worker("a", 1), worker("b", 1)];
+        let locality = ReadLocality::default();
+        let mut schedule = Schedule {
+            locality: &locality,
+            queues: vec![idle_queue("a"), idle_queue("b")],
+            uniform: true,
+        };
+        schedule.queues[1].streams = 2.0;
+        let units = ranges(60, RANGE_BYTES);
+        let cold = vec![vec![0]; units.len()];
+        let split = schedule
+            .proportional(&workers, &units, &cold)
+            .ok_or("cold split missing")?;
+        assert_eq!(split.iter().filter(|(w, _)| *w == 1).count(), 20);
+        let held: Vec<_> = split
+            .iter()
+            .map(|&(_, owner)| vec![schedule.queues[owner].worker])
+            .collect();
+        assert_eq!(schedule.proportional(&workers, &units, &held), Some(split));
+        for q in &mut schedule.queues {
+            q.serve_us_per_byte = 0.01;
+        }
+        assert_eq!(schedule.proportional(&workers, &units, &held), None);
+        schedule.queues[0].end = 100_000.0;
+        assert_eq!(schedule.proportional(&workers, &units, &cold), None);
         Ok(())
     }
 

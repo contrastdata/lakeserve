@@ -27,11 +27,16 @@ For a split stage, rendezvous hashing gives each 64 MiB file range a preferred w
 owner. For unbucketed S3 scans with peer reads, the coordinator estimates when each
 worker will finish. It uses this placement for large scans with at least four ranges
 per worker and for small scans spread using [measured CPU costs](performance-tuning.md).
-When workers have equal rates, no measured CPU price and no sustained load
-difference, the coordinator checks a stable split in proportion to cores. It uses
-that split unless another worker can supply a complete range locally where the
-assigned worker cannot. A partial hit can still leave the scan waiting for the
-object store while it receives the cached columns from a peer.
+When rates are equal, queues have no predicted delay and there is no measured
+CPU price, the coordinator checks a stable split in proportion to available
+streams. A worker under sustained external CPU pressure may have fewer streams
+available. A partial hit still waits for the store even if the known columns
+arrive from a peer during the fetch.
+
+If a previous reader holds a complete range and the assigned worker does not,
+the coordinator keeps the split only if the owner can supply the range. Both
+the added transfer time and the CPU time to serve the bytes must be less than
+the owner's time to scan the range locally.
 
 Otherwise it first reserves each range on its owner, or on a previous reader that
 holds all requested columns if the owner does not. It then considers the largest ranges
@@ -48,7 +53,8 @@ through an owner fetching from S3. For a column with no recorded reader, even a
 read through an owner pays the full store cost. The coordinator charges the peer
 for CPU spent serving bytes. When moves save the same time, it prefers the worker
 that finishes the range first.
-Under sustained load it also includes recent queue delays. A burst of queries can
+
+Under sustained load it compares recent queue delays on all workers. A burst of queries can
 clear before the scan begins, so transient delays alone do not move its ranges.
 Steering can still move work during execution.
 
