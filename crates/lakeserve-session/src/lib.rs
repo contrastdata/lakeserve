@@ -730,9 +730,8 @@ mod tests {
             tables.dir.path().display()
         );
         assert_eq!(tables::rows_of(&tables.sql(&sql).await?)?, ["7"]);
-        let cache = tables
-            .session
-            .runtime_env()
+        let runtime = tables.session.runtime_env();
+        let cache = runtime
             .cache_manager
             .get_file_statistic_cache()
             .ok_or("expected a statistics cache")?;
@@ -744,8 +743,12 @@ mod tests {
         assert!(Arc::ptr_eq(&a.schema_fingerprint, &b.schema_fingerprint));
         assert_ne!(a.statistics.num_rows, b.statistics.num_rows);
 
-        // Only one entry is stale. A fresh listing must still hit the other one.
         write("a.parquet", 500)?;
+        // The test session caches directory listings. Refresh only the object metadata
+        // so the statistics cache must detect the changed file and still hit the other.
+        if let Some(listing) = runtime.cache_manager.get_list_files_cache() {
+            listing.clear();
+        }
         assert_eq!(tables::rows_of(&tables.sql(&sql).await?)?, ["505"]);
         for (key, previous) in entries {
             let current = cache.get(&key).ok_or("missing file entry")?;
