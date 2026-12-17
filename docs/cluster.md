@@ -30,7 +30,7 @@ per worker and for small scans spread using [measured CPU costs](performance-tun
 When rates are equal, the queues have no estimated wait and there is no
 measured CPU price, the coordinator checks a stable split. It first assigns
 ranges in proportion to cores. With load awareness on, it estimates the
-CPU left by other processes in quarter steps, with a floor of one quarter.
+CPU left by other processes in quarter steps (eighths below half capacity), with a floor of one quarter.
 It applies that estimate to workers shedding load. Before shedding starts it
 can also use it if every worker reports both CPU readings and other processes
 use a quarter of the CPU or more on a minority of workers. This lets the

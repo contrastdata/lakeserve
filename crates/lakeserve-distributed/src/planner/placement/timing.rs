@@ -83,11 +83,14 @@ fn external_pressure<'a>(
 }
 
 // Keep the same layout when the demand lead changes with our own work
-// but other processes keep the same share of the CPU. Use quarter steps
-// and a floor of one quarter, as for shedding.
+// but other processes keep the same share of the CPU. Below half
+// capacity, a quarter step can double a worker's load. Halve the
+// step there, keeping the same floor as shedding.
 fn scan_share(constrained: bool, report: Option<&WorkerRouting>) -> f64 {
     if constrained {
-        (capacity(0.25, report) * 4.0).round() / 4.0
+        let free = capacity(0.25, report);
+        let steps = if free < 0.5 { 8.0 } else { 4.0 };
+        (free * steps).round() / steps
     } else {
         1.0
     }
@@ -136,10 +139,10 @@ impl<'a> Schedule<'a> {
         let report_for =
             |worker: &WorkerInfo| reports.get(&worker.id).map(|report| &*report.routing);
         let constrained = capacity_reduced(workers, shares, report_for);
-        let early = shares.is_none()
-            && work.is_none()
-            && options.fanout_load_aware
-            && external_pressure(workers, report_for);
+        // Check even during another worker's release hold. The external
+        // load may have moved before the old worker gets its share back.
+        let early =
+            work.is_none() && options.fanout_load_aware && external_pressure(workers, report_for);
         let priors = scan_priors(options, work);
         let queues = workers
             .iter()
@@ -685,9 +688,12 @@ mod tests {
         assert_eq!(scan_share(false, Some(&report(800))), 1.0);
         assert_eq!(scan_share(true, None), 1.0);
         assert_eq!(scan_share(true, Some(&report(300))), 1.0);
+        assert_eq!(scan_share(true, Some(&report(710))), 0.5);
         assert_eq!(scan_share(true, Some(&report(780))), 0.5);
         assert_eq!(scan_share(true, Some(&report(820))), 0.5);
         assert_eq!(scan_share(true, Some(&report(600))), 0.75);
+        assert_eq!(scan_share(true, Some(&report(910))), 0.375);
+        assert_eq!(scan_share(true, Some(&report(940))), 0.375);
         assert_eq!(scan_share(true, Some(&report(1000))), 0.25);
     }
 

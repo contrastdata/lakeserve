@@ -50,7 +50,7 @@ const FLOOR: u64 = 64 << 20;
 const SHARDS: usize = 8;
 /// The target saves this share of what the best simulated size does: past it, memory saves
 /// little.
-const KNEE_SHARE: f64 = 0.9;
+const KNEE_SHARE: f64 = 0.98;
 /// Decompression time per byte until the cache has measured it, about zstd's.
 const DEFAULT_NANOS_PER_BYTE: f64 = 1.0;
 

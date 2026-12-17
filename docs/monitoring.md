@@ -211,7 +211,7 @@ A hit still reads the compressed file data.
 | `lakeserve_parquet_decompressed_pages_declined_total` | counter | | Pages skipped on first read, when the page cannot fit or when the scan bypasses admission. | Stable |
 | `lakeserve_parquet_decompressed_pages_bytes` | gauge | | Bytes of decompressed pages held. | Stable |
 | `lakeserve_parquet_decompressed_pages_capacity_bytes` | gauge | | Current capacity: the lower of the target and what queries leave. | Stable |
-| `lakeserve_parquet_decompressed_pages_target_bytes` | gauge | | Target based on measured savings and recent local page reuse. | Stable |
+| `lakeserve_parquet_decompressed_pages_target_bytes` | gauge | | Target based on measured savings and recent page fills. | Stable |
 
 #### History statistics
 

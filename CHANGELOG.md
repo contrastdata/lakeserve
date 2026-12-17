@@ -12,7 +12,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   used by other processes before the load shedding hold expires. A worker that
   runs out of queued ranges now checks for more work immediately. Repeated
   remote reads can grow the decompressed page cache between tuning intervals
-  within its existing memory limit.
+  within its existing memory limit. The cache now targets 98% of the best
+  simulated decompression savings, up from 90%, which can use more memory.
 
 - [Adaptive inserts](docs/ingest.md#writing-files-before-publishing) are on by
   default. Repeated bursts can commit sooner. Two full writers can share a
