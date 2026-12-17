@@ -9,6 +9,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
 use crate::error::{MeshError, MeshResult};
+use crate::meter::Charge;
 
 pub(crate) const HEADER_LEN: usize = 16;
 
@@ -108,6 +109,8 @@ pub struct Frame {
     pub(crate) flags: u8,
     pub(crate) stream: u64,
     pub(crate) payload: Bytes,
+    /// The meter that counts the payload until it is written; local, not sent.
+    pub(crate) charge: Charge,
 }
 
 impl Frame {
@@ -117,6 +120,7 @@ impl Frame {
             flags: 0,
             stream,
             payload: payload.into(),
+            charge: Charge::default(),
         }
     }
 
@@ -202,6 +206,7 @@ impl Decoder for FrameCodec {
             flags,
             stream,
             payload,
+            charge: Charge::default(),
         }))
     }
 }

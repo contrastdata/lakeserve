@@ -319,12 +319,15 @@ impl BlockCacheObjectStore {
         if start >= end {
             return None;
         }
+        // The time the read waits for bytes the peer holds, as in `fetch_from_peer`.
+        let budget = peers::store_time(self.cache.io.first_byte_quantile(0.5), end - start);
         peers.read(PeerRead {
             scope: self.scope_arc(),
             location: location.clone(),
             size,
             e_tag: object.meta.e_tag.clone(),
             range: start..end,
+            budget: Some(budget),
         })
     }
 

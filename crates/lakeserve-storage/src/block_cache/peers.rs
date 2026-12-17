@@ -14,8 +14,9 @@
 //! asked, or answers later than the store would. A slow owner then costs a request to the store,
 //! made alongside the one to the owner (a hedged request; Dean and Barroso, "The Tail at Scale",
 //! 2013), not a wait. An owner that would make a read wait, because it neither holds the bytes nor
-//! has room to fetch them at once, declines it, and the reader fetches the bytes itself without
-//! waiting, as a sibling cache answers a miss (the Internet Cache Protocol, RFC 2186; Wessels and
+//! has room to fetch them at once, or because the bytes it is sending that reader already would
+//! hold them past the time the reader waits for them, declines it, and the reader fetches the
+//! bytes itself without waiting, as a sibling cache answers a miss (the Internet Cache Protocol, RFC 2186; Wessels and
 //! Claffy, 1998). Footers, page indexes and other small reads stay in each server's own cache:
 //! every server reads them.
 
@@ -44,6 +45,9 @@ pub struct PeerRead {
     pub e_tag: Option<String>,
     /// The bytes to read, within the object.
     pub range: Range<u64>,
+    /// How long the reader waits for bytes the peer holds before it asks the store as well, if
+    /// it does: a peer that could not send them by then declines the read.
+    pub budget: Option<Duration>,
 }
 
 /// How an owner answers a read of blocks at once: with the bytes its cache holds, by fetching
@@ -199,6 +203,9 @@ pub(super) struct PeerCounters {
     /// Peers' reads declined: those it could serve only after the reads it serves, or fetches,
     /// make room.
     pub(super) refused: AtomicU64,
+    /// Of those, reads of blocks it held that it declined because the bytes it sends that peer
+    /// already would hold them past the reader's budget.
+    pub(super) refused_late: AtomicU64,
     /// Reads of blocks their peer held, answered in time: their bytes, and the microseconds from
     /// asking to the last byte.
     pub(super) held_reads: AtomicU64,
@@ -226,6 +233,7 @@ pub struct PeerReadStats {
     pub served_bytes: u64,
     pub served_micros: u64,
     pub refused: u64,
+    pub refused_late: u64,
     pub held_reads: u64,
     pub held_read_bytes: u64,
     pub held_read_micros: u64,
@@ -246,6 +254,7 @@ impl PeerCounters {
             served_bytes: get(&self.served_bytes),
             served_micros: get(&self.served_micros),
             refused: get(&self.refused),
+            refused_late: get(&self.refused_late),
             held_reads: get(&self.held_reads),
             held_read_bytes: get(&self.held_read_bytes),
             held_read_micros: get(&self.held_read_micros),

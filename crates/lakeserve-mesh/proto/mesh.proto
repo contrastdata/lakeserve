@@ -205,6 +205,9 @@ message BlockRead {
   uint64 end = 6;
   // The reader takes only blocks the worker holds: one it would fetch first, it declines.
   bool held_only = 7;
+  // How long after asking the reader waits for the bytes of a read the worker holds before it asks
+  // the store as well; 0 if it did not say. A worker that could not send them by then declines.
+  uint64 budget_micros = 8;
 }
 
 // How a query runs, wherever its operators run: the coordinator's QueryPolicy.

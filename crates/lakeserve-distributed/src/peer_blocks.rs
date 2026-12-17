@@ -11,8 +11,9 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::net::IpAddr;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::FutureExt;
 use lakeserve_common::storage_credentials::store_scope;
 use lakeserve_mesh::proto::{BlockRead, ErrorMessage, OwnedRange, Peer};
-use lakeserve_mesh::{Frame, FrameKind, MeshResult, StreamSender};
+use lakeserve_mesh::{Frame, FrameKind, MeshResult, SendMeter, StreamSender};
 use lakeserve_storage::{
     BlockCache, BlockCacheObjectStore, PeerAnswer, PeerDeclined, PeerNotHeld, PeerRead,
     PeerReadError, PeerReads, PeerReply, PeerStatus,
@@ -271,6 +272,9 @@ impl Inner {
             start: read.range.start,
             end: read.range.end,
             held_only,
+            budget_micros: read
+                .budget
+                .map_or(0, |budget| (budget.as_micros() as u64).max(1)),
         };
         // Reads take the connections kept to the owner in turn. An owner sends the bytes of the
         // reads on one connection in order, so a burst of reads on one would queue each behind the
@@ -409,6 +413,76 @@ pub(crate) struct BlockServer {
     cache: Arc<BlockCache>,
     env: Arc<RuntimeEnv>,
     runtime: Handle,
+    /// What it sends each reader, by the reader's address.
+    links: Arc<Mutex<HashMap<IpAddr, Arc<Link>>>>,
+}
+
+/// The share of the rate a link was measured to drain at that admission counts on. Too low a
+/// rate declines reads that would have come in time, which the reader then fetches from the store
+/// at once; too high a rate admits reads that come late, which cost the reader both its wait and a
+/// request to the store, and hold up the reads behind them. Ten percent below the measured rate
+/// gave the fewest late reads and requests to the store on a saturated link.
+const DRAIN_SHARE: f64 = 0.9;
+
+/// The most links kept before those not in use are forgotten.
+const MAX_LINKS: usize = 1024;
+
+/// The bytes a worker sends one reader: those queued on its connections and not yet sent, and
+/// those of reads admitted and not yet queued.
+#[derive(Debug, Default)]
+struct Link {
+    meter: Arc<SendMeter>,
+    reserved: AtomicU64,
+    /// Held while a read is admitted, so that reads admitted at once see each other.
+    admitting: Mutex<()>,
+}
+
+/// The bytes of an admitted read until they are queued, where the link's meter counts them.
+struct Reserved {
+    link: Arc<Link>,
+    bytes: u64,
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.link.reserved.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+impl Link {
+    /// Admits a read of `bytes` that the reader waits `budget` for, unless the bytes it waits
+    /// behind, at the rate the link drains them, would hold its bytes past that: a read that would
+    /// come late costs the reader both its wait and a request to the store, and holds up the reads
+    /// behind it, while one declined at once costs only the request. A read with nothing ahead of
+    /// it, or before the link's rate is known, is admitted.
+    fn admit(self: &Arc<Self>, bytes: u64, budget: Duration, now: Instant) -> Option<Reserved> {
+        let _admitting = lock(&self.admitting);
+        let ahead = self.meter.backlog() + self.reserved.load(Ordering::Relaxed);
+        if late(ahead, bytes, self.meter.drain_rate(now), budget) {
+            return None;
+        }
+        self.reserved.fetch_add(bytes, Ordering::Relaxed);
+        Some(Reserved {
+            link: Arc::clone(self),
+            bytes,
+        })
+    }
+}
+
+/// Whether `bytes` queued behind `ahead` would be sent past `budget` on a link measured to drain
+/// at `rate` bytes a second: never for a read with nothing ahead of it, which declining would not
+/// speed up, nor without a budget or a rate.
+fn late(ahead: u64, bytes: u64, rate: Option<f64>, budget: Duration) -> bool {
+    match rate {
+        Some(rate) if ahead > 0 && !budget.is_zero() && rate > 0.0 => {
+            (ahead + bytes) as f64 / (rate * DRAIN_SHARE) > budget.as_secs_f64()
+        }
+        _ => false,
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl BlockServer {
@@ -418,7 +492,17 @@ impl BlockServer {
             cache,
             env,
             runtime,
+            links: Arc::default(),
         }
+    }
+
+    /// What this worker sends the reader at `peer`, over all its connections to it.
+    fn link(&self, peer: IpAddr) -> Arc<Link> {
+        let mut links = lock(&self.links);
+        if !links.contains_key(&peer) && links.len() >= MAX_LINKS {
+            links.retain(|_, link| Arc::strong_count(link) > 1 || link.meter.backlog() > 0);
+        }
+        Arc::clone(links.entry(peer).or_default())
     }
 
     /// Serves `read` on `stream`, without waiting for it, on the cache's serving runtime: its
@@ -464,7 +548,9 @@ impl BlockServer {
         let range = read.start..read.end;
         // The read holds its serving room until its bytes are sent.
         let (status, serving) = store.peer_status(&location, &range);
-        let byte = match (status, &serving) {
+        let link = self.link(stream.peer().ip());
+        stream.meter(&link.meter);
+        let mut byte = match (status, &serving) {
             (PeerStatus::Held, Some(_)) => HELD,
             // A read of only what this worker holds, as of a piece steering moved off it or of a
             // range it held before it changed owners: the reader fetches the rest from the store
@@ -479,9 +565,29 @@ impl BlockServer {
                 return;
             }
         };
-        // A declined read gives back its serving room at once.
-        let serving = serving.filter(|_| byte != BUSY && byte != NOT_HELD);
-        let sent = match (stream.send(Bytes::copy_from_slice(&[byte])).await, serving) {
+        // Bytes it holds go out behind those it sends the reader already.
+        let budget = Duration::from_micros(read.budget_micros);
+        let reserved = match byte {
+            HELD => {
+                let admitted = link.admit(range.end - range.start, budget, Instant::now());
+                if admitted.is_none() {
+                    self.cache.count_refused_late();
+                    byte = BUSY;
+                }
+                admitted
+            }
+            _ => None,
+        };
+        // A declined read gives back its serving room at once, and says so ahead of the bytes
+        // the reader waits for of other reads: it asks the store at once.
+        let declined = byte == BUSY || byte == NOT_HELD;
+        let serving = serving.filter(|_| !declined);
+        let answer = Bytes::copy_from_slice(&[byte]);
+        let answered = match declined {
+            true => stream.send_ahead(answer).await,
+            false => stream.send(answer).await,
+        };
+        let sent = match (answered, serving) {
             (Err(e), _) => Err(e),
             (Ok(()), None) => {
                 self.cache.count_refused();
@@ -508,7 +614,9 @@ impl BlockServer {
                     range,
                     &serving,
                 );
-                send_bytes(held.await, stream).await
+                let sent = send_bytes(held.await, stream).await;
+                drop(reserved);
+                sent
             }
         };
         if let Err(e) = sent {
@@ -581,6 +689,33 @@ mod tests {
         PeerBlocks::new("a".into(), Arc::new(peers))
     }
 
+    #[test]
+    fn a_read_is_late_only_behind_bytes_that_would_hold_it_past_its_budget() {
+        let budget = Duration::from_millis(50);
+        // 100 MB/s, of which admission counts on 90: 4.5 MB in 50 ms.
+        let rate = Some(100e6);
+        assert!(!late(2_000_000, 2_000_000, rate, budget));
+        assert!(late(3_000_000, 2_000_000, rate, budget));
+        // Nothing ahead: declining would not speed it up.
+        assert!(!late(0, 8_000_000, rate, budget));
+        // No rate measured lately, or no budget given.
+        assert!(!late(3_000_000, 2_000_000, None, budget));
+        assert!(!late(3_000_000, 2_000_000, rate, Duration::ZERO));
+    }
+
+    #[test]
+    fn an_admitted_read_counts_ahead_of_the_next_until_its_bytes_are_queued() {
+        let link = Arc::new(Link::default());
+        let now = Instant::now();
+        let budget = Duration::from_millis(50);
+        let first = link.admit(1_000, budget, now);
+        let second = link.admit(2_000, budget, now);
+        assert!(first.is_some() && second.is_some());
+        assert_eq!(link.reserved.load(Ordering::Relaxed), 3_000);
+        drop((first, second));
+        assert_eq!(link.reserved.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn a_read_goes_to_the_owner_of_the_range_it_falls_in() {
         let blocks = blocks();
@@ -641,6 +776,7 @@ mod tests {
             size: 100,
             e_tag: Some("e".into()),
             range: 0..50,
+            budget: None,
         };
         assert!(blocks.read(read()).is_some());
         blocks.inner.answered(&Arc::from("b"), false);

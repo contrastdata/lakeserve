@@ -162,6 +162,7 @@ Object store counters count requests to remote (S3) stores.
 | `lakeserve_block_cache_peer_served_bytes_total` | counter | | Bytes served to other workers. | Stable |
 | `lakeserve_block_cache_peer_served_micros_total` | counter | | Microseconds the block cache took to read what it served to other workers, from asking for it to its last byte. | Stable |
 | `lakeserve_block_cache_peer_refused_total` | counter | | Reads from other workers that the cache declined: it could not serve them without waiting for its fetches, or serves as many as it may at once. | Stable |
+| `lakeserve_block_cache_peer_refused_late_total` | counter | | Of those, reads of blocks the cache held whose bytes, behind those it was already sending that worker, would have arrived after the worker asked object storage as well. The worker reads them from object storage at once. | Experimental |
 | `lakeserve_block_cache_read_buffer_bytes` | gauge | | Bytes held by ranged reads until their readers release them. | Stable |
 | `lakeserve_block_cache_prefetch_held_bytes` | gauge | | Bytes of prefetched blocks kept in memory for their first reads. | Stable |
 

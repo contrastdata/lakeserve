@@ -332,6 +332,7 @@ fn peer_read_bench() {
             size: file_bytes,
             e_tag: Some(e_tag.clone()),
             range: start..start + bytes,
+            budget: None,
         }
     };
     // Waits until the owner answers that it holds what it read, then opens every connection to

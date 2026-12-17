@@ -13,6 +13,7 @@ mod connection;
 mod error;
 mod frame;
 mod membership;
+mod meter;
 mod runtime;
 mod stream;
 
@@ -28,5 +29,6 @@ pub use membership::{
     Coordinator, Membership, Registration, ReportSink, RequestSink, RoutingReport, WorkerInfo,
     register,
 };
+pub use meter::SendMeter;
 pub use runtime::bind_listener;
 pub use stream::{ControlFrame, Mux, StreamReceiver, StreamSender};
