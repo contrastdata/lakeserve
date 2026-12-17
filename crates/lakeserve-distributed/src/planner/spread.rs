@@ -98,6 +98,8 @@ pub(super) enum Choice {
     Whole(Vec<(usize, u64)>),
     /// Over the owners of its ranges, as a fanned-out stage is placed.
     Spread,
+    /// Only the idle scan benefits from spreading over shared file pages.
+    SharedPages,
 }
 
 /// What a worker would do of one way of running the work, in decoded bytes.
@@ -298,9 +300,6 @@ pub(super) fn choose(
             let owner = owner[i].filter(|&owner| owner != worker);
             let (warm, peer, elsewhere) = match (owner, warmed) {
                 (_, true) => (1.0, 0.0, 0.0),
-                // Share only the known fraction for pricing. Ownership, recorded
-                // readers and the locality tie break still use each worker's own reads.
-                (None, false) if fetch == Fetch::PageCache => (most[i], 0.0, 0.0),
                 (None, false) => (own, 0.0, most[i] - own),
                 (Some(owner), false) => {
                     let peer = (read[i][owner] - own).max(0.0);
@@ -380,7 +379,8 @@ pub(super) fn choose(
     };
     ranking.sort_by(|&a, &b| rank_cost(a).total_cmp(&rank_cost(b)));
     let whole = wholes[ranking[0]].0;
-    let (spread, spread_idle) = cost(&shares(None, false), stages);
+    let mut distributed = shares(None, false);
+    let (spread, spread_idle) = cost(&distributed, stages);
     log::debug!(
         "{} ranges decoding {decoded} bytes in {stages} stages ({} reads), recent {:?}: whole on {} {whole:.4} s, \
          spread {spread:.4} s",
@@ -466,7 +466,27 @@ pub(super) fn choose(
     if let Some(rank) = chosen.rank {
         ranking[..=rank].rotate_right(1);
     }
-    let read = shares(Some(ranking[0]), false)[ranking[0]];
+    // Keep accumulating savings toward the ordinary switch. Until it pays
+    // for itself, only this idle scan can borrow the other workers' file
+    // pages. Compare both placements at that price and leave unread columns
+    // cold. Once the ordinary choice spreads, record its readers as usual.
+    let mut single = shares(Some(ranking[0]), false);
+    let read = single[ranking[0]];
+    if !spreads && fetch == Fetch::PageCache {
+        for share in single.iter_mut().chain(&mut distributed) {
+            share.warm += share.elsewhere;
+            share.elsewhere = 0.0;
+        }
+        let (shared, idle) = cost(&distributed, stages);
+        let whole = cost(&single, 1).0;
+        if shared < whole {
+            log::debug!(
+                "spread over shared file pages: whole {whole:.4} s, spread {shared:.4} s, {:.0} bytes warm",
+                single[ranking[0]].warm
+            );
+            return (Choice::SharedPages, idle, memory);
+        }
+    }
     log::debug!(
         "{}: whole on {} would read {:.0} bytes warm, {:.0} from their owners' caches, {:.0} that \
          other workers hold, {:.0} that none read",
@@ -1101,7 +1121,7 @@ mod tests {
     fn order(choice: &Choice) -> Vec<usize> {
         match choice {
             Choice::Whole(ranking) => ranking.iter().map(|&(worker, _)| worker).collect(),
-            Choice::Spread => vec![],
+            Choice::Spread | Choice::SharedPages => vec![],
         }
     }
 
@@ -1369,9 +1389,8 @@ mod tests {
         );
         assert_eq!(order(&choice)[0], 0);
         let cold_half = FETCH_LATENCY_SECONDS + (32 << 20) as f64 / FETCH_BYTES_PER_SECOND;
-        for seconds in idle {
-            assert!((seconds - cold_half).abs() < 1e-9);
-        }
+        assert!((idle[0] - cold_half).abs() < 1e-9);
+        assert!(idle[1] > cold_half);
     }
 
     #[test]

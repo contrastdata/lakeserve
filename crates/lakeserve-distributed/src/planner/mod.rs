@@ -842,6 +842,8 @@ struct Weighed {
     work: Option<u64>,
     /// Confirmed core seconds of the complete scan, when used instead of the decode rate.
     measured: Option<f64>,
+    /// This decision relies on shared file pages, not worker block caches.
+    shared_pages: bool,
 }
 
 /// The stages that `plan` runs in on every worker if it is spread over them: one, and one more
@@ -1041,13 +1043,15 @@ fn whole_or_spread<'a>(
     if weighing == Weighing::Place {
         cluster.remember_choice(ranges, measured.and(work), memory);
     }
-    let ranking = match choice {
-        spread::Choice::Whole(ranking) => Some(ranking),
-        spread::Choice::Spread => None,
+    let (ranking, shared_pages) = match choice {
+        spread::Choice::Whole(ranking) => (Some(ranking), false),
+        spread::Choice::Spread => (None, false),
+        spread::Choice::SharedPages => (None, true),
     };
     Weighed {
         work,
         measured,
+        shared_pages,
         ranking,
         idle,
         scan_node: None,

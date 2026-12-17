@@ -157,6 +157,7 @@ impl StagePlanner<'_> {
                 steering.marks[index].insert(scan.node, tag);
                 tasks.push((index, task));
             }
+            let shared_pages = self.shared_pages(scan.node);
             let locality = self.query.cluster.locality();
             let holders =
                 locality.holders(reads.iter().map(|(_, read, _)| {
@@ -179,7 +180,7 @@ impl StagePlanner<'_> {
                     (
                         key,
                         PieceRange {
-                            read,
+                            read: (!shared_pages).then_some(read),
                             owned: owned.map(|(_, range)| range),
                             previous,
                             holders,

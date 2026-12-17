@@ -1111,14 +1111,14 @@ async fn measured_local_scans_can_share_file_pages_without_sharing_cpu_history()
     workers[0].address = "127.0.0.1:1".into();
     workers[1].address = "[::1]:2".into();
     let options = DistributedOptions::default();
-    let placer = planner(&workers, &options).await;
-    let cluster = &placer.query.cluster;
+    let mut placer = planner(&workers, &options).await;
+    let cluster = placer.query.cluster.clone();
     let scan = files_of("t", 12, 8 << 20);
     let scans = SingleWorkerScans::of(&scan, 0).unwrap().unwrap();
     let reads = split::reads(&scans.splits[0].1);
     let weigh = |workers: &[WorkerInfo]| {
         single_worker_ranking(
-            cluster,
+            &cluster,
             &scan,
             &scans,
             true,
@@ -1144,19 +1144,34 @@ async fn measured_local_scans_can_share_file_pages_without_sharing_cpu_history()
     let local = weigh(&workers);
     assert_eq!(local.measured, Some(0.2));
     assert!(local.ranking.is_none());
+    assert!(local.shared_pages);
     // A single worker with a core per range needs no extra scan slots.
     let mut wide = workers.clone();
     for worker in &mut wide {
         worker.cores = 12;
     }
     assert!(weigh(&wide).ranking.is_some());
+    // The adaptive split must not advertise new worker-local cache hits
+    // to cheaper expressions or to scans placed under load.
+    assert!(placer.single_worker_plan(&scan).unwrap().is_none());
+    let Some(StagePlan::Leaf { partitioned, .. }) = placer.stage_plan(&scan).unwrap() else {
+        panic!("expected a leaf scan");
+    };
+    let gather = placer
+        .leaf_gather(&scan, &partitioned, GatherMode::Union { fetch: None })
+        .unwrap()
+        .unwrap();
+    let tasks = gather.downcast_ref::<GatherExec>().unwrap().tasks();
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|task| task.reads.is_empty()));
+
     let mut remote = workers.clone();
     remote[1].address = "192.0.2.1:2".into();
     assert!(weigh(&remote).ranking.is_some());
     let different = count_of(Arc::clone(&scan));
     assert!(
         single_worker_ranking(
-            cluster,
+            &cluster,
             &different,
             &scans,
             true,
@@ -1167,6 +1182,22 @@ async fn measured_local_scans_can_share_file_pages_without_sharing_cpu_history()
         .ranking
         .is_some()
     );
+    // Ordinary switching continues to accrue the same savings. Once
+    // spreading pays for itself, it can again establish worker affinity.
+    let switched = (0..64).any(|_| {
+        let next = single_worker_ranking(
+            &cluster,
+            &scan,
+            &scans,
+            true,
+            &workers,
+            &options,
+            Weighing::Place,
+        );
+        assert!(next.ranking.is_none());
+        !next.shared_pages
+    });
+    assert!(switched);
     let _running = cluster.start_task("b");
     assert!(weigh(&workers).ranking.is_some());
 }
