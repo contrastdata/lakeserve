@@ -12,6 +12,7 @@ use datafusion::datasource::listing::helpers::pruned_partition_list;
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
 use datafusion::execution::cache::cache_manager::{CachedFileMetadata, FileStatisticsCache};
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
@@ -405,17 +406,36 @@ async fn list_files_for_scan<'a>(
     } else {
         None
     };
+    // Local footer decoding is CPU-bound. The hundreds of concurrent requests
+    // useful for a remote store just contend for the cache and runtime here.
+    // Bound speculative work too, since a LIMIT may only need the first files.
+    let parallel = source.config().collect_stat
+        && object_store_url == ObjectStoreUrl::local_filesystem()
+        && meta_fetch_concurrency > 1
+        && tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+            runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                && runtime.metrics().num_workers() > 1
+        });
+    let slots = if parallel {
+        meta_fetch_concurrency.min(8)
+    } else {
+        meta_fetch_concurrency
+    };
+    let (url, store, cache) = (&object_store_url, &store, statistics_cache.as_ref());
     let files = file_list
-        .map(|part_file| async {
+        .enumerate()
+        .map(|(index, part_file)| async move {
             let part_file = part_file?;
             let (statistics, ordering) = if source.config().collect_stat {
                 do_collect_statistics_and_ordering(
                     source,
                     ctx,
-                    &object_store_url,
-                    &store,
+                    url,
+                    store,
                     &part_file,
-                    statistics_cache.as_ref(),
+                    cache,
+                    // Keep a singleton inline without waiting for a second file.
+                    parallel && index > 0,
                 )
                 .await?
             } else {
@@ -431,7 +451,7 @@ async fn list_files_for_scan<'a>(
                 .with_ordering(ordering))
         })
         .boxed()
-        .buffer_unordered(meta_fetch_concurrency);
+        .buffer_unordered(slots);
 
     let (file_group, inexact_stats) =
         get_files_with_limit(files, limit, source.config().collect_stat).await?;
@@ -478,10 +498,11 @@ async fn list_files_for_scan<'a>(
 async fn do_collect_statistics_and_ordering(
     source: &ListingTableSource,
     ctx: &dyn Session,
-    url: &datafusion::execution::object_store::ObjectStoreUrl,
+    url: &ObjectStoreUrl,
     store: &Arc<dyn ObjectStore>,
     part_file: &datafusion_datasource::PartitionedFile,
     cache: Option<&ScanStatisticsCache>,
+    parallel: bool,
 ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
     let meta = &part_file.object_meta;
     let file_schema = source.config().schema.file_schema();
@@ -497,14 +518,7 @@ async fn do_collect_statistics_and_ordering(
     let file_meta = source
         .config()
         .read_format
-        .infer_file_meta(
-            ctx,
-            url,
-            store,
-            meta,
-            source.config().schema.file_schema().clone(),
-            source.config().compression,
-        )
+        .infer_file_meta(ctx, url, store, meta, Arc::clone(file_schema), parallel)
         .await?;
     let statistics = Arc::new(file_meta.statistics);
 

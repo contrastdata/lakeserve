@@ -66,7 +66,8 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
     ) -> Result<SchemaRef>;
 
     /// Infer file-level metadata needed for planning.
-    /// The metadata includes statistics and ordering.
+    /// The metadata includes statistics and ordering. The listing planner
+    /// sets `parallel` when a bounded task on this runtime may do the work.
     async fn infer_file_meta(
         &self,
         ctx: &dyn Session,
@@ -74,9 +75,9 @@ pub trait ReadFormat: Debug + Send + Sync + 'static {
         store: &Arc<dyn ObjectStore>,
         object: &ObjectMeta,
         file_schema: SchemaRef,
-        compression: CompressionTypeVariant,
+        parallel: bool,
     ) -> Result<ListingFileMeta> {
-        let _ = (ctx, url, store, object, compression);
+        let _ = (ctx, url, store, object, parallel);
         Ok(ListingFileMeta {
             statistics: Statistics::new_unknown(&file_schema),
             ordering: None,
