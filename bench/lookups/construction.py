@@ -1,8 +1,10 @@
-"""Compare synchronous inserts, adding definitions and merging all input files into one."""
+"""Compare synchronous inserts, compaction and materializing indexes on existing files."""
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -12,7 +14,7 @@ import equality as engine
 import text
 
 # Use identical source rows and pinned Parquet settings within each comparison.
-VARIANTS = (
+MERGE = (
     "ls_plain_small",
     "ls_text_small",
     "ls_text_pair",
@@ -22,6 +24,7 @@ VARIANTS = (
     "ch_text_pair",
     "ch_add_pair",
 )
+MATERIALIZE = ("ls_materialize_pair", "ch_materialize_pair")
 
 
 def add_indexes(client):
@@ -34,12 +37,47 @@ def add_indexes(client):
             client.query(f"CREATE INDEX {name} ON tickets USING text ({column})")
 
 
-def compact(client, root, variant, before, pid):
-    add = variant.endswith("_add_pair")
+def parquet_hashes(data):
+    return {p: hashlib.sha256(p.read_bytes()).digest() for p in data.rglob("*.parquet")}
+
+
+def check_materialization(client, data, hashes, before, status):
+    if parquet_hashes(data) != hashes:
+        raise RuntimeError("Materialization changed the Parquet paths or contents")
+    companions = list(data.rglob("ls-index-*.puffin"))
+    indexes = engine.verify_puffins(companions, [2, 3])
+    files, size = before["files"], before["bytes"]
+    written = indexes["sidecar_bytes"]
+    expected = [files, size, files, 0, written, 0, 0]
+    if (
+        len(companions) != files
+        or list(map(int, status[0][:-1])) != expected
+        or status[0][-1] is None
+    ):
+        raise RuntimeError(f"Unexpected materialization counters: {status}")
+    # Both declarations share the same companion. Each must cover all original rows.
+    report = client.query("SHOW INDEXES EXTENDED VERIFY FROM tickets", named=True)
+    if sorted(row["index_name"] for row in report) != ["by_message", "by_team"] or any(
+        int(row["indexed_files"]) != files
+        or int(row["indexed_rows"]) != before["rows"]
+        or int(row["index_bytes"]) != written
+        or int(row["unreadable_files"]) != 0
+        or row["snapshot_id"] != status[0][-1]
+        for row in report
+    ):
+        raise RuntimeError(f"Unexpected verified coverage: {report}")
+    repeat = client.query("ALTER TABLE tickets MATERIALIZE INDEX by_team")
+    if list(map(int, repeat[0][:-1])) != [0] * 7 or repeat[0][-1] is not None:
+        raise RuntimeError(f"Expected no remaining work: {repeat}")
+    return {"files": files, "rows": before["rows"], "bytes": size + written, **indexes}
+
+
+def maintain(client, root, variant, before, pid):
+    materialize = variant in MATERIALIZE
     data = root / "warehouse"
     original = set(data.rglob("*.parquet")) if not client.ch else set()
     result = {}
-    if add:
+    if materialize or variant.endswith("_add_pair"):
         start = time.perf_counter()
         add_indexes(client)
         result["ddl_ms"] = (time.perf_counter() - start) * 1000
@@ -49,12 +87,33 @@ def compact(client, root, variant, before, pid):
         elif set(data.rglob("*.parquet")) != original or any(data.rglob("*.puffin")):
             raise RuntimeError("Adding definitions rewrote data or built a companion")
 
+    if materialize:
+        if client.ch:
+            # Mutations need the merge scheduler. Exclude ordinary merges from this arm.
+            client.query(
+                "ALTER TABLE tickets MODIFY SETTING max_bytes_to_merge_at_max_space_in_pool=1, "
+                "max_bytes_to_merge_at_min_space_in_pool=1"
+            )
+        else:
+            hashes = parquet_hashes(data)
+
     with engine.cpu_seconds(pid) as cpu:
         start = time.perf_counter()
         if client.ch:
             # Include the interval in which an automatic merge could start.
             client.query("SYSTEM START MERGES tickets")
-            client.query("OPTIMIZE TABLE tickets FINAL")
+            if materialize:
+                client.query(
+                    "ALTER TABLE tickets MATERIALIZE INDEX by_message, "
+                    "MATERIALIZE INDEX by_team SETTINGS mutations_sync=1"
+                )
+            else:
+                client.query("OPTIMIZE TABLE tickets FINAL")
+        elif materialize:
+            status = client.query(
+                "CALL system.materialize_index('tickets', 'by_message', "
+                f"max_files => {before['files']}, max_bytes => {before['bytes']})"
+            )
         else:
             status = client.query(
                 "CALL system.rewrite_data_files(table => 'tickets', options => map('rewrite-all','true'))"
@@ -64,16 +123,26 @@ def compact(client, root, variant, before, pid):
     if client.ch:
         after = text.active_parts(client)
         if bool(after["index_bytes"]) != (variant != "ch_plain"):
-            raise RuntimeError(
-                f"Unexpected secondary index coverage after merge: {after}"
+            raise RuntimeError(f"Unexpected secondary index coverage: {after}")
+        if materialize:
+            indexed = client.query(
+                "SELECT name FROM system.data_skipping_indices WHERE table='tickets' "
+                "AND data_compressed_bytes > 0 ORDER BY name"
             )
+            if indexed != [["by_message"], ["by_team"]]:
+                raise RuntimeError(
+                    f"Expected both indexes after materialization: {indexed}"
+                )
+    elif materialize:
+        after = check_materialization(client, data, hashes, before, status)
     else:
         paths = set(data.rglob("*.parquet")) - original
         if list(map(int, status[0][:2])) != [len(original), len(paths)]:
             raise RuntimeError(f"Unexpected rewrite counters: {status}")
         after = text.parquet_layout(paths, variant)
-    if after["files"] != 1 or after["rows"] != before["rows"]:
-        raise RuntimeError(f"Expected a single output with all input rows: {after}")
+    expected = before["files"] if materialize else 1
+    if after["files"] != expected or after["rows"] != before["rows"]:
+        raise RuntimeError(f"Expected {expected} outputs with all input rows: {after}")
     result.update(
         output=after,
         seconds=elapsed,
@@ -85,14 +154,15 @@ def compact(client, root, variant, before, pid):
 
 def benchmark(variant, binary, inputs, root, data, args):
     ch = variant.startswith("ch_")
+    action = "materialize" if variant in MATERIALIZE else "merge"
     load_variant = variant
-    if variant.endswith("_add_pair"):
+    if variant in MATERIALIZE or variant.endswith("_add_pair"):
         load_variant = "ch_plain" if ch else "ls_plain_small"
     with engine.server(root, binary, ch, inputs) as (port, pid):
         writer = engine.Client(port, ch)
         try:
             before = text.load(writer, load_variant, inputs, root, args, pid)
-            merge = compact(writer, root, variant, before, pid)
+            maintenance = maintain(writer, root, variant, before, pid)
         finally:
             writer.conn.close()
         reader = engine.Client(port, ch)
@@ -118,20 +188,22 @@ def benchmark(variant, binary, inputs, root, data, args):
                             f"Expected index-only count in {kind}: {plan}"
                         )
                 elif data[-1][kind][0] and (
-                    "equality_index_files_direct=1" not in plan or "has_token(" in plan
+                    not re.search(r"equality_index_files_direct=[1-9]\d*\b", plan)
+                    or "equality_index_files_fallback=0" not in plan
+                    or "has_token(" in plan
                 ):
                     raise RuntimeError(
-                        f"Expected direct read after rewrite in {kind}: {plan}"
+                        f"Expected direct read after {action} in {kind}: {plan}"
                     )
         finally:
             reader.conn.close()
     print(
         f"{variant}  insert {before['rows_per_second']:,.0f} rows/s  "
-        f"merge {merge['rows_per_second']:,.0f} rows/s  "
-        f"{before['files']} inputs -> {merge['output']['files']} output",
+        f"{action} {maintenance['rows_per_second']:,.0f} rows/s  "
+        f"files {before['files']} -> {maintenance['output']['files']}",
         flush=True,
     )
-    result = {"load": before, "merge": merge, "plans": plans}
+    result = {"load": before, action: maintenance, "plans": plans}
     if args.verify_iceberg and not ch:
         result["duckdb"] = engine.verify_iceberg(
             inputs, root, args, "tickets", rewritten=True
@@ -143,7 +215,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lakeserve", default="lakeserve")
     parser.add_argument("--clickhouse", default="clickhouse")
-    parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=VARIANTS)
+    parser.add_argument(
+        "--variants", nargs="+", choices=MERGE + MATERIALIZE, default=MERGE
+    )
     parser.add_argument("--rows", type=int, default=65536, help="Rows per file")
     parser.add_argument("--parts", type=int, default=8)
     parser.add_argument("--seed", type=int, default=2026)
@@ -152,6 +226,8 @@ def main():
     args = parser.parse_args()
     if len(set(args.variants)) != len(args.variants):
         parser.error("Choose each variant at most once")
+    if "ls_materialize_pair" in args.variants and args.parts > 1024:
+        parser.error("A single Lakeserve materialization can select at most 1024 files")
     if (
         args.parts < 2
         or args.rows < 16
