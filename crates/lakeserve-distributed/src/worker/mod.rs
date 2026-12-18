@@ -35,8 +35,8 @@ use tokio_util::sync::CancellationToken;
 use self::cpu::CpuWatch;
 use self::grants::WorkerGrants;
 use self::task::run_task;
+use crate::ExecutionCodecs;
 use crate::error::fail_stream;
-use crate::fingerprint::build_fingerprint;
 use crate::ipc::BatchEncoder;
 use crate::load::WorkerLoad;
 use crate::peer_blocks::{BlockServer, PeerBlocks};
@@ -143,7 +143,11 @@ pub async fn run_worker_until(
         id: options.id,
         address: SocketAddr::new(host, listener.local_addr()?.port()).to_string(),
         cores: resources.cores as u32,
-        build_fingerprint: build_fingerprint(),
+        build_fingerprint: state
+            .config()
+            .get_extension::<ExecutionCodecs>()
+            .unwrap_or_default()
+            .fingerprint(),
         coordinators: resources.coordinators,
         memory_limit: resources.query_memory,
         spill_bytes: resources.spill_bytes,

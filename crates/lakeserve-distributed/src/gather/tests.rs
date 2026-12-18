@@ -202,14 +202,16 @@ async fn retry_discards_unpublished_action_files() {
         Coordinator::bind("127.0.0.1:0", secret.clone(), Handle::current())
             .await
             .unwrap();
-    let _registration = lakeserve_mesh::register(
-        address,
-        &secret,
-        crate::test::worker("replacement", 1),
-        &Handle::current(),
-    )
-    .await
-    .unwrap();
+    let mut replacement = crate::test::worker("replacement", 1);
+    replacement.build_fingerprint = crate::fingerprint::build_fingerprint();
+    let mut stale = crate::test::worker("stale", 1);
+    stale.build_fingerprint = replacement.build_fingerprint.wrapping_add(1);
+    let _stale = lakeserve_mesh::register(address, &secret, stale, &Handle::current())
+        .await
+        .unwrap();
+    let _registration = lakeserve_mesh::register(address, &secret, replacement, &Handle::current())
+        .await
+        .unwrap();
     task.query = Arc::new(Query {
         id: "retry".into(),
         cluster: Cluster::new(coordinator),
@@ -221,7 +223,7 @@ async fn retry_discards_unpublished_action_files() {
         Role::WorkerStage,
         Placement::Fixed {
             worker: "test".into(),
-            fallbacks: vec!["replacement".into()],
+            fallbacks: vec!["stale".into(), "replacement".into()],
         },
         vec![],
     )]);

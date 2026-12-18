@@ -6,6 +6,7 @@ mod analyze;
 mod cluster;
 mod codec;
 mod error;
+mod extension;
 mod fingerprint;
 mod gather;
 mod history;
@@ -50,6 +51,9 @@ mod write_input;
 mod write_output;
 
 pub use cluster::Cluster;
+pub use extension::{
+    DistributedScan, ExecutionCodec, ExecutionCodecs, ExecutionPlacement, ScanUnit,
+};
 pub use options::CLUSTERED_SESSION_DEFAULTS;
 pub use placements::{PlacementCounts, Placements, Unplaced};
 pub use planner::join_distribution::CostedJoinDistribution;

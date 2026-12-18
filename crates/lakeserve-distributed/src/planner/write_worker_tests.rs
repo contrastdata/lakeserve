@@ -33,7 +33,7 @@ use tokio::task::JoinSet;
 
 use super::write_tests::{commit, writer, writer_with_options};
 use super::*;
-use crate::codec::StageCodec;
+use crate::extension::BUILTINS;
 use crate::fingerprint::build_fingerprint;
 use crate::ipc::BatchEncoder;
 use crate::proto::decode_remote_physical_plan;
@@ -321,8 +321,7 @@ async fn retry_writer(buffered: bool) {
                 {
                     with_policy.fetch_add(1, Ordering::SeqCst);
                 }
-                let plan =
-                    decode_remote_physical_plan(&context, &StageCodec, &request.plan).unwrap();
+                let plan = decode_remote_physical_plan(&context, &BUILTINS, &request.plan).unwrap();
                 let plan = if buffered {
                     assert!(request.input_bytes > 1 << 20);
                     assert!(request.plan.len() < 32 << 10);

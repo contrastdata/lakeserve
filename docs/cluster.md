@@ -220,21 +220,68 @@ files are of even size. The scans under an exchange are steered like any other.
 
 ## Operator portability
 
-`lakeserve-distributed/src/planner/portability.rs` has one entry per physical operator, recording:
+`lakeserve-distributed/src/planner/portability.rs` has one entry per built-in physical operator, recording:
 
 - how the operator runs in a stage split between workers
 - its effects
 - whether two processes running it over the same rows return the same rows
 - whether it computes
 
-A new operator needs an entry; the coverage test there fails, naming it, until it has one. A
-subtree that every worker of a stage runs whole must be repeatable.
+The coverage test names any missing built-in operator. A subtree that every worker of a
+stage runs whole must be repeatable.
+
+### Extension operators
+
+A server embedding Lakeserve can register one `ExecutionCodec` per physical operator through
+`Server::with_execution_codec`. A single process still executes the original DataFusion plan.
+On a cluster, the coordinator sends tasks only to workers with the same set of operator names
+and versions. Registration order is immaterial. Change the version when the encoding or its
+meaning changes. Duplicate names and built-in names are rejected at startup.
+
+The codec checks each plan instance in `placement`. Return `None` to keep that instance on
+the coordinator. For a read-only operator that can safely be retried, it can return either of
+the following.
+
+- `Scan` exposes one `ScanUnit` per DataFusion output partition. Put every fragment needed
+  together in the same unit. For example, a unit can cover a range of keys with the complete
+  ordered history of each key. A locality key only hints where to run a unit. Two units with
+  the same hint can run on different workers. The planner balances estimated bytes, breaking
+  ties by estimated rows.
+- `PerPartition` processes each input partition independently. It must tolerate the worker
+  renumbering partitions and must preserve their count. A sequence operator can use this when
+  its input already groups and orders each key's rows.
+
+The planner can place the whole query on one worker or split a leaf stage at the scan's unit
+boundaries. The latter accepts one partitioned extension scan and can feed a hash exchange.
+The scan's `with_units` rebuilds the assigned subset at the original snapshot, with the same
+schema and per-partition ordering. Report the actual partitioning and order in DataFusion's
+`PlanProperties`. Global order still requires a merge. File-range steering does not split these
+units.
+
+Encode only the operator's own portable state, such as a snapshot ID and ranges. Lakeserve
+carries the children separately. Resolve stores and credentials on the worker. A stage that
+cannot be encoded stays on the coordinator. See the
+[ordered scan and sequence operator test](../crates/lakeserve-distributed/tests/topology_parity/extensions.rs).
 
 ## Preparation steps
 
 `lakeserve-distributed/src/prepare.rs` lists, in order, the steps a piece of a plan goes through
 before it runs (scans in parts, spilling joins, ...). For each step and `Role` it records whether
 the step applies, and why not when it does not. Add a new step there, not to one role's code path.
+
+The coordinator identifies repeated subplans before encoding so each shared producer still
+runs once. Encoding leaves shared producers alone and runs after placement so a dictionary
+belongs to one process and one attempt. The column walk in
+`lakeserve-execution/src/optimizer/columns.rs` also drives late materialization. It tracks aliases
+and marks columns whose values an operator reads. Unknown operators end the walk.
+A hash join can carry integer IDs for build labels used only as grouping keys. The build
+must be small relative to the probe input and, when known, the estimated join output. Each stage
+restores strings before its groups leave the process. A whole plan can also keep IDs through
+the local exchange and final grouping when no parent needs the original hash partitioning.
+For a top-N ordered by an eligible integer aggregate, DataFusion can discard completed
+groups before decoding. The sort still uses the original strings to break ties.
+The history of scan and join row counts follows the original column identities through both
+endpoints. `EXPLAIN ANALYZE` shows the endpoints and the affected columns.
 
 ## Query policy
 

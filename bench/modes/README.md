@@ -60,6 +60,11 @@ fails (non-zero exit) when:
 commands, point lookups, small joins and previews. Run it with many passes (`--passes 10`) and
 `compare.py --p90`. A change that helps large queries must not cost these.
 
+`grouping.json` groups TPC-H SF1 sales by dimension labels. It covers one label, a large
+combination of labels, a rollup across two joins and a selective fact filter where carrying
+codes may cost more than it saves. Check the answers as well as the times. Use
+`EXPLAIN ANALYZE` to see where `DictionaryEncodeExec` and `DictionaryDecodeExec` ran.
+
 `repeated-scans.json` compares aggregates on the same TPC-DS SF10 columns with different CPU
 costs. Use `--passes 7` and inspect the individual runs as well as the median. On a cluster, the
 first executions can teach the coordinator to spread later ones. The first spread may need

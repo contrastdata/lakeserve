@@ -21,7 +21,7 @@ use lakeserve_physical_plan::repartition::ExplicitRepartitionExec;
 
 use super::placement::Assignment;
 use super::qualify::is_writer;
-use super::{SingleWorkerScans, encode_stage, qualify, replace_children};
+use super::{SingleWorkerScans, StagePlanner, qualify, replace_children};
 use crate::cluster::Cluster;
 use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
 use crate::query::Query;
@@ -139,7 +139,9 @@ impl<'a> Buffered<'a> {
             })?
             .data;
         let mode = GatherMode::Union { fetch: None };
-        let Some(encoded) = encode_stage(mode.on_worker(stage), None)? else {
+        let planner = StagePlanner::new(Arc::clone(&query), workers, options);
+        let Some(encoded) = planner.encode_stage(mode.on_worker(stage), &Default::default())?
+        else {
             return Ok(None);
         };
         // No file affinity. Prefer the least loaded worker per core, breaking

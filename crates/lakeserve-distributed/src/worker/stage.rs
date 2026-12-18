@@ -18,7 +18,7 @@ use lakeserve_mesh::proto::PlannedFile;
 use lakeserve_storage::BlockCache;
 use tokio_util::sync::CancellationToken;
 
-use crate::codec::StageCodec;
+use crate::ExecutionCodecs;
 use crate::prepare::{PrepareEnv, StageBinding, prepare};
 use crate::proto::decode_remote_physical_plan;
 use crate::proto::subquery_values::{self, SubqueryValues};
@@ -44,8 +44,10 @@ pub(super) async fn prepare_stage(
     input: Option<lakeserve_mesh::StreamReceiver>,
 ) -> Result<(Arc<dyn ExecutionPlan>, SubqueryValues)> {
     let ctx = binding.ctx;
+    let codecs = ctx.session_config().get_extension::<ExecutionCodecs>();
+    let codecs = codecs.as_deref().unwrap_or(&crate::extension::BUILTINS);
     let (plan, subqueries) =
-        subquery_values::collecting(|| decode_remote_physical_plan(ctx, &StageCodec, plan));
+        subquery_values::collecting(|| decode_remote_physical_plan(ctx, codecs, plan));
     let plan = match input {
         Some(input) => crate::write_input::bind(plan?, input)?,
         None => plan?,

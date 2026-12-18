@@ -76,23 +76,24 @@ fn a_build_run_whole_by_every_worker_returns_the_same_rows_on_each() {
 fn plans_that_read_no_table_files_stay_here_by_design() {
     let options = DistributedOptions::default();
     let workers = [worker("a", 4), worker("b", 4)];
+    let codecs = &crate::extension::BUILTINS;
     let values: Arc<dyn ExecutionPlan> = Arc::new(
         datafusion::physical_plan::empty::EmptyExec::new(Arc::new(Schema::empty())),
     );
     assert_eq!(
-        kept_here(&workers, &values, &options).unwrap(),
+        kept_here(&workers, &values, &options, codecs).unwrap(),
         Some(Unplaced::NoFiles)
     );
     // A scan whose table has no files reads none either.
     let empty_table = parquet_scan_of(vec![], None);
     assert_eq!(
-        kept_here(&workers, &empty_table, &options).unwrap(),
+        kept_here(&workers, &empty_table, &options, codecs).unwrap(),
         Some(Unplaced::NoFiles)
     );
     let scan = parquet_scan_of(files(&["t.parquet"]), None);
-    assert_eq!(kept_here(&workers, &scan, &options).unwrap(), None);
+    assert_eq!(kept_here(&workers, &scan, &options, codecs).unwrap(), None);
     assert_eq!(
-        kept_here(&[], &scan, &options).unwrap(),
+        kept_here(&[], &scan, &options, codecs).unwrap(),
         Some(Unplaced::NoWorkers)
     );
 }
