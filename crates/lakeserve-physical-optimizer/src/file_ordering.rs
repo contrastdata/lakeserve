@@ -31,6 +31,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -62,19 +63,7 @@ impl PhysicalOptimizerRule for DeclareFileOrdering {
         if !config.optimizer.enable_sort_pushdown {
             return Ok(plan);
         }
-        plan.transform_up(|plan| {
-            let ordered = match plan.downcast_ref::<SortExec>() {
-                Some(sort) if sort.fetch().is_some() => {
-                    ordered_input(sort.input(), &LexRequirement::from(sort.expr().clone()))?
-                }
-                _ => None,
-            };
-            match ordered {
-                Some(input) => Ok(Transformed::yes(with_child(plan, input)?)),
-                None => Ok(Transformed::no(plan)),
-            }
-        })
-        .data()
+        declare(plan, false).data()
     }
 
     fn name(&self) -> &str {
@@ -84,6 +73,28 @@ impl PhysicalOptimizerRule for DeclareFileOrdering {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// `plan` with the orderings of the scans below its limited sorts declared. `limited` says that a
+/// limit above `plan` reaches it, through operators that pass each row on: a sort below a `LIMIT`
+/// in a subquery gets the limit as its fetch only when DataFusion pushes limits down, after the
+/// enforcement of sorting.
+fn declare(
+    plan: Arc<dyn ExecutionPlan>,
+    limited: bool,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if let Some(sort) = plan.downcast_ref::<SortExec>()
+        && (limited || sort.fetch().is_some())
+        && let Some(input) =
+            ordered_input(sort.input(), &LexRequirement::from(sort.expr().clone()))?
+    {
+        return Ok(Transformed::yes(with_child(plan, input)?));
+    }
+    let limits =
+        (plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>()) && plan.fetch().is_some();
+    let passes_limit =
+        limits || limited && (plan.is::<ProjectionExec>() || plan.is::<CooperativeExec>());
+    plan.map_children(|child| declare(child, passes_limit))
 }
 
 /// Runs after the enforcement of distribution and sorting, on the scans whose ordering
@@ -545,7 +556,26 @@ mod tests {
             ascending(false),
             scan(vec![vec![file("a", 0, 9), file("b", 10, 19)]]),
         ));
-        assert!(declare(unlimited).output_ordering.is_empty());
+        assert!(declare(Arc::clone(&unlimited)).output_ordering.is_empty());
+        // Unless a limit reaches it through operators that pass each row on, as from a
+        // subquery's `LIMIT` before DataFusion pushes the limit into the sort.
+        let projected = ProjectionExec::try_new(
+            vec![(Arc::new(Column::new("k", 0)) as _, "key".to_string())],
+            Arc::clone(&unlimited),
+        )
+        .unwrap();
+        let limited = Arc::new(GlobalLimitExec::new(Arc::new(projected), 0, Some(10)));
+        assert!(!declare(limited).output_ordering.is_empty());
+        // But not through an operator that changes the rows.
+        let filtered = FilterExec::try_new(
+            Arc::new(datafusion::physical_expr::expressions::Literal::new(
+                ScalarValue::Boolean(Some(true)),
+            )),
+            unlimited,
+        )
+        .unwrap();
+        let limited = Arc::new(GlobalLimitExec::new(Arc::new(filtered), 0, Some(10)));
+        assert!(declare(limited).output_ordering.is_empty());
     }
 
     #[test]

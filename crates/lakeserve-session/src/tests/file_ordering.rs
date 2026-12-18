@@ -103,6 +103,12 @@ async fn a_limited_sort_by_the_order_of_sorted_row_groups_is_dropped() -> Result
     assert!(!sorts(&plan), "{plan}");
     assert_eq!(rows, numbers(0..100));
 
+    // A subquery's limit reaches its sort.
+    let sql = format!("SELECT sum(v), count(*) FROM (SELECT v FROM {table} ORDER BY k LIMIT 30)");
+    let (plan, rows) = run(&tables, &sql).await?;
+    assert!(!sorts(&plan), "{plan}");
+    assert_eq!(rows, ["4350|30"]);
+
     // A sort without a limit reads every row: it keeps its sort, and the scan its parallelism.
     let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k")).await?;
     assert!(sorts(&plan), "{plan}");
