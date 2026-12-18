@@ -57,6 +57,8 @@ pub struct VariantShreddingOptionPresence {
 pub struct SampledEncoding {
     pub(crate) uncompressed: Vec<String>,
     pub(crate) plain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fast_zstd: Vec<String>,
 }
 
 /// Options for the Iceberg writer execution plan.
@@ -296,6 +298,18 @@ impl IcebergWriterExecOptions {
             .unwrap_or("zstd")
     }
 
+    /// The explicit write or table level. Only an implicit default may be tuned.
+    pub(super) fn compression_level<'a>(
+        &'a self,
+        properties: &'a HashMap<String, String>,
+    ) -> Option<&'a str> {
+        self.compression_level.as_deref().or_else(|| {
+            properties
+                .get("write.parquet.compression-level")
+                .map(String::as_str)
+        })
+    }
+
     /// The Parquet writer properties of the table's data files, with Bloom filters for the
     /// columns the table names and for `default_columns` ([`default_bloom_filter_columns`]).
     pub fn parquet_properties(
@@ -304,11 +318,7 @@ impl IcebergWriterExecOptions {
         default_bloom_filter_columns: &[String],
     ) -> Result<WriterProperties> {
         let codec = self.compression_codec(properties);
-        let level = self.compression_level.as_deref().or_else(|| {
-            properties
-                .get("write.parquet.compression-level")
-                .map(String::as_str)
-        });
+        let level = self.compression_level(properties);
         let invalid = |error: String| {
             DataFusionError::Plan(format!(
                 "Invalid Iceberg Parquet compression {codec}: {error}"

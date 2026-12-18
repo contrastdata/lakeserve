@@ -36,6 +36,11 @@ use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 
+/// Maximum relative increase in sample size to trade for a faster Zstd level.
+const MAX_LEVEL_OVERHEAD: f64 = 0.02;
+/// Less than two full Zstd blocks gives a poor estimate of the relative
+/// compression of longer runs. Skip the extra trial on such small columns.
+const MIN_LEVEL_TRIAL_BYTES: usize = 2 * 128 * 1024;
 /// Rows of the first batch the choice compresses, bounding its cost per file.
 const SAMPLE_ROWS: usize = 1 << 16;
 /// The share of a column's bytes its codec must save to be kept.
@@ -53,51 +58,76 @@ pub(crate) fn column_compressions(
         return props;
     }
     let sample = sample.slice(0, sample.num_rows().min(SAMPLE_ROWS));
-    let (columns, _) = measure(&props, &sample);
-    leave_uncompressed(props, &columns)
+    let sample = measure(&props, &sample, false);
+    apply_compression(props, &sample.uncompressed, &sample.fast_zstd)
 }
 
-pub(crate) fn leave_uncompressed(props: WriterProperties, columns: &[String]) -> WriterProperties {
-    if columns.is_empty() {
+/// Arrow's default Zstd level (1).
+fn fast_zstd() -> Compression {
+    Compression::ZSTD(Default::default())
+}
+
+pub(crate) fn apply_compression(
+    props: WriterProperties,
+    uncompressed: &[String],
+    fast: &[String],
+) -> WriterProperties {
+    if uncompressed.is_empty() && fast.is_empty() {
         return props;
     }
-    columns
-        .iter()
-        .fold(props.into_builder(), |builder, name| {
-            builder.set_column_compression(
-                ColumnPath::new(vec![name.clone()]),
-                Compression::UNCOMPRESSED,
-            )
-        })
-        .build()
+    let mut builder = props.into_builder();
+    for (names, codec) in [
+        (uncompressed, Compression::UNCOMPRESSED),
+        (fast, fast_zstd()),
+    ] {
+        for name in names {
+            builder = builder.set_column_compression(ColumnPath::new(vec![name.clone()]), codec);
+        }
+    }
+    builder.build()
 }
 
-/// The columns to leave uncompressed and the bytes the sample wrote. Missing or
-/// unsupported columns retain their codec and rule out a size estimate.
+#[derive(Default)]
+pub(crate) struct Measurement {
+    pub uncompressed: Vec<String>,
+    pub fast_zstd: Vec<String>,
+    /// Available only when the trial covered every column.
+    pub bytes: Option<usize>,
+}
+
+/// Use the same trials for compression choices and the size estimate.
 pub(crate) fn measure(
     props: &WriterProperties,
     sample: &RecordBatch,
-) -> (Vec<String>, Option<usize>) {
-    let mut uncompressed = vec![];
+    default_level: bool,
+) -> Measurement {
+    let mut result = Measurement::default();
     let mut bytes = 0;
     let mut measured = 0;
-    for (path, skip, size) in trials(props, sample) {
+    for (name, choice, size) in trials(props, sample, default_level) {
         measured += 1;
         bytes += size;
-        if skip {
-            uncompressed.push(path.parts()[0].clone());
+        match choice {
+            Choice::Uncompressed => result.uncompressed.push(name),
+            Choice::FastZstd => result.fast_zstd.push(name),
+            Choice::Keep => {}
         }
     }
-    (
-        uncompressed,
-        (measured == sample.num_columns()).then_some(bytes),
-    )
+    result.bytes = (measured == sample.num_columns()).then_some(bytes);
+    result
+}
+
+enum Choice {
+    Keep,
+    Uncompressed,
+    FastZstd,
 }
 
 fn trials<'a>(
     props: &'a WriterProperties,
     sample: &'a RecordBatch,
-) -> impl Iterator<Item = (ColumnPath, bool, usize)> + 'a {
+    default_level: bool,
+) -> impl Iterator<Item = (String, Choice, usize)> + 'a {
     let schema = sample.schema();
     sample
         .columns()
@@ -127,12 +157,30 @@ fn trials<'a>(
                 if plain_values {
                     builder = builder.set_column_dictionary_enabled(path.clone(), false);
                 }
-                written_size(builder.build(), &column)
+                builder.build()
             };
-            let plain = with_codec(Compression::UNCOMPRESSED)?;
-            let compressed = with_codec(codec)?;
-            let skip = compressed as f64 > plain as f64 * (1.0 - MIN_SAVING);
-            Some((path, skip, if skip { plain } else { compressed }))
+            let (compressed, plain) = trial_sizes(with_codec(codec), &column)?;
+            let limit = plain as f64 * (1.0 - MIN_SAVING);
+            // PLAIN interleaves four-byte lengths with the values. Zstd 3
+            // can spend most of its time matching these words. Compare sizes:
+            // width and cardinality miss repeated substrings inside values.
+            // Keep the level on highly compressible columns where page and
+            // dictionary boundaries have more influence than a short trial.
+            let (choice, size) = if compressed as f64 > limit {
+                (Choice::Uncompressed, plain)
+            } else if default_level
+                && matches!(codec, Compression::ZSTD(_))
+                && is_byte_array(field.data_type())
+                && plain >= MIN_LEVEL_TRIAL_BYTES
+                && compressed >= plain.div_ceil(2)
+                && let Some(fast) = written_size(with_codec(fast_zstd()), &column)
+                && fast as f64 <= limit.min(compressed as f64 * (1.0 + MAX_LEVEL_OVERHEAD))
+            {
+                (Choice::FastZstd, fast)
+            } else {
+                (Choice::Keep, compressed)
+            };
+            Some((field.name().clone(), choice, size))
         })
 }
 
@@ -152,9 +200,24 @@ fn is_byte_array(data_type: &DataType) -> bool {
 
 /// The bytes of a Parquet file of `column` written with `props`.
 pub(crate) fn written_size(props: WriterProperties, column: &RecordBatch) -> Option<usize> {
-    let mut writer = ArrowWriter::try_new(Vec::new(), column.schema(), Some(props)).ok()?;
+    trial_sizes(props, column).map(|(size, _)| size)
+}
+
+/// Count the complete file including indexes, filters and metadata. The
+/// row groups also report the sizes of the same pages before compression.
+/// Reuse file overhead for the uncompressed estimate. Only page sizes change.
+fn trial_sizes(props: WriterProperties, column: &RecordBatch) -> Option<(usize, usize)> {
+    let mut writer = ArrowWriter::try_new(std::io::sink(), column.schema(), Some(props)).ok()?;
     writer.write(column).ok()?;
-    Some(writer.into_inner().ok()?.len())
+    let metadata = writer.finish().ok()?;
+    let compressed = writer.bytes_written();
+    let mut plain = compressed;
+    for group in metadata.row_groups() {
+        plain = plain
+            .checked_sub(usize::try_from(group.compressed_size()).ok()?)?
+            .checked_add(usize::try_from(group.total_byte_size()).ok()?)?;
+    }
+    Some((compressed, plain))
 }
 
 #[cfg(test)]
@@ -165,6 +228,78 @@ mod tests {
     use parquet::basic::ZstdLevel;
 
     use super::*;
+
+    #[test]
+    fn trial_counts_file_overhead_once_across_row_groups() {
+        let batch = binary_column(8192, 8192, 64, false, 64);
+        let props = |codec| {
+            WriterProperties::builder()
+                .set_compression(codec)
+                .set_max_row_group_row_count(Some(2048))
+                .build()
+        };
+        let actual = |codec| {
+            let mut writer =
+                ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props(codec))).unwrap();
+            writer.write(&batch).unwrap();
+            writer.into_inner().unwrap().len()
+        };
+        let (compressed, plain) = trial_sizes(props(zstd()), &batch).unwrap();
+        assert_eq!(compressed, actual(zstd()));
+        // Encoded offsets in the footer can change by a few bytes.
+        assert!(plain.abs_diff(actual(Compression::UNCOMPRESSED)) < 128);
+        assert!(compressed < plain);
+    }
+
+    #[test]
+    fn fast_zstd_requires_a_small_size_difference_and_the_default_level() {
+        assert_eq!(
+            fast_zstd(),
+            Compression::ZSTD(ZstdLevel::try_new(1).unwrap())
+        );
+        let configured = zstd();
+        let props = WriterProperties::builder()
+            .set_compression(configured)
+            .build();
+        let trial = |rows: u64, bytes: usize, default_level: bool| {
+            let values = BinaryArray::from_iter_values((0..rows).map(|id| {
+                random_value(id, bytes)
+                    .into_iter()
+                    .map(|x| x & 63)
+                    .collect::<Vec<_>>()
+            }));
+            let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Binary, false)]));
+            let batch = RecordBatch::try_new(schema, vec![Arc::new(values)]).unwrap();
+            let measured = measure(&props, &batch, default_level);
+            assert!(measured.bytes.is_some());
+            apply_compression(props.clone(), &measured.uncompressed, &measured.fast_zstd)
+                .compression(&ColumnPath::from("v"))
+        };
+        assert_eq!(trial(4096, 256, true), fast_zstd());
+        assert_eq!(trial(4096, 256, false), configured);
+        assert_eq!(trial(4096, 48, true), configured);
+        assert_eq!(trial(8192, 32, true), configured);
+
+        // A high cardinality column with shared terms still benefits
+        // substantially from the larger match window.
+        let terms = (0..16384).map(|i| random_value(i, 16)).collect::<Vec<_>>();
+        let phrases = BinaryArray::from_iter_values((0..8192).map(|id| {
+            (0..16)
+                .flat_map(|i| terms[(mix(id * 16 + i) % 16384) as usize].iter().copied())
+                .collect::<Vec<_>>()
+        }));
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Binary, false)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(phrases)]).unwrap();
+        let measured = measure(&props, &batch, true);
+        assert!(measured.fast_zstd.is_empty() && measured.uncompressed.is_empty());
+        let events = binary_column(8192, 8192, 32, false, 256);
+        let sample = measure(&props, &events, true);
+        assert!(sample.uncompressed.is_empty() && sample.fast_zstd.is_empty());
+        let binary = binary_column(8192, 8192, 100_000_000, false, 256);
+        let sample = measure(&props, &binary, true);
+        assert_eq!(sample.uncompressed, ["v"]);
+        assert!(sample.fast_zstd.is_empty());
+    }
 
     fn hashed_keys(n: u64) -> Int64Array {
         Int64Array::from_iter_values((0..n).map(|i| {
