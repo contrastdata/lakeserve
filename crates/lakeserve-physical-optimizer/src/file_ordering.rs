@@ -29,6 +29,7 @@ use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, LexRequirement, PhysicalSortExpr,
 };
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -93,8 +94,11 @@ fn declare(
     }
     let limits =
         (plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>()) && plan.fetch().is_some();
-    let passes_limit =
-        limits || limited && (plan.is::<ProjectionExec>() || plan.is::<CooperativeExec>());
+    let passes_limit = limits
+        || limited
+            && (plan.is::<ProjectionExec>()
+                || plan.is::<CooperativeExec>()
+                || plan.is::<OutputRequirementExec>());
     plan.map_children(|child| declare(child, passes_limit))
 }
 
@@ -576,16 +580,22 @@ mod tests {
         let config = declare(scan(vec![vec![file("a", 0, 9)]]));
         assert!(config.output_ordering.is_empty());
         // A sort without a limit, which reads every row.
-        let unlimited = Arc::new(SortExec::new(
+        let unlimited: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(
             ascending(false),
             scan(vec![vec![file("a", 0, 9), file("b", 10, 19)]]),
         ));
         assert!(declare(Arc::clone(&unlimited)).output_ordering.is_empty());
         // Unless a limit reaches it through operators that pass each row on, as from a
         // subquery's `LIMIT` before DataFusion pushes the limit into the sort.
+        let required = OutputRequirementExec::new(
+            Arc::clone(&unlimited),
+            None,
+            datafusion::physical_plan::Distribution::SinglePartition,
+            None,
+        );
         let projected = ProjectionExec::try_new(
             vec![(Arc::new(Column::new("k", 0)) as _, "key".to_string())],
-            Arc::clone(&unlimited),
+            Arc::new(required),
         )
         .unwrap();
         let limited = Arc::new(GlobalLimitExec::new(Arc::new(projected), 0, Some(10)));
