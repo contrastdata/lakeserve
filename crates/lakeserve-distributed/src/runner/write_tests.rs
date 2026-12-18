@@ -253,13 +253,14 @@ impl ExecutionPlan for Commit {
 #[test]
 fn an_unregistered_operator_above_a_portable_input_stays_on_the_coordinator() -> Result<()> {
     let input = sum();
-    assert!(!crate::planner::runs_in_process(&input)?);
+    let codecs = &crate::extension::BUILTINS;
+    assert!(!crate::planner::runs_in_process(&input, codecs)?);
     let custom: Arc<dyn ExecutionPlan> = Arc::new(Commit {
         name: "ExternalOperator",
         input,
         executions: Arc::default(),
     });
-    assert!(crate::planner::runs_in_process(&custom)?);
+    assert!(crate::planner::runs_in_process(&custom, codecs)?);
     Ok(())
 }
 

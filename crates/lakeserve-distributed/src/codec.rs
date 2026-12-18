@@ -1,5 +1,5 @@
 //! The codec of the stages that workers run: the remote plan codec of [`crate::proto`], and the
-//! operators of the execution crate.
+//! operators of the execution crate and the embedding server.
 
 use std::sync::Arc;
 
@@ -31,16 +31,13 @@ use lakeserve_mesh::proto::{
 };
 use prost::Message;
 
+use crate::ExecutionCodecs;
 use crate::proto::{
     RemoteExecutionCodec, decode_remote_physical_plan, encode_remote_physical_plan,
 };
 use crate::shared_build::SharedBuildExec;
 
-/// Encodes the plan nodes of Lakeserve's operators, and everything else as the remote codec does.
-#[derive(Debug)]
-pub(crate) struct StageCodec;
-
-impl PhysicalExtensionCodec for StageCodec {
+impl PhysicalExtensionCodec for ExecutionCodecs {
     fn try_decode(
         &self,
         buf: &[u8],
@@ -51,6 +48,7 @@ impl PhysicalExtensionCodec for StageCodec {
         let node = StageNode::decode(buf)
             .map_err(|e| plan_datafusion_err!("failed to decode a stage node: {e}"))?;
         match node.kind {
+            Some(Kind::Extension(node)) => self.decode_extension(node, inputs, ctx),
             Some(Kind::Remote(node)) => {
                 RemoteExecutionCodec.try_decode(&node, inputs, ctx, proto_converter)
             }
@@ -150,6 +148,8 @@ impl PhysicalExtensionCodec for StageCodec {
             Kind::WindowGroupLimit(self.encode_window_group_limit(limit, proto_converter)?)
         } else if let Some(limit) = node.downcast_ref::<GroupLimitExec>() {
             Kind::GroupLimit(self.encode_group_limit(limit, proto_converter)?)
+        } else if let Some(extension) = self.encode_extension(node.as_ref())? {
+            Kind::Extension(extension)
         } else {
             let mut remote = vec![];
             RemoteExecutionCodec.try_encode(node, &mut remote, proto_converter)?;
@@ -219,7 +219,7 @@ impl PhysicalExtensionCodec for StageCodec {
     }
 }
 
-impl StageCodec {
+impl ExecutionCodecs {
     /// A group limit. One that admits the groups its partitions see does so in the process that
     /// runs them, which a plan that runs whole on one worker is shipped to only: the planner
     /// leaves it out of the stages of several (see `distribute`).
@@ -373,6 +373,7 @@ mod tests {
     use lakeserve_common_datafusion::scan::parquet_scan;
 
     use super::*;
+    use crate::extension::BUILTINS;
     use crate::test::{fetched_schema, files, parquet_scan_of, scan_with_row_id};
 
     #[test]
@@ -409,9 +410,9 @@ mod tests {
                 )
                 .unwrap(),
             );
-            let bytes = encode_remote_physical_plan(&StageCodec, Arc::clone(&limit)).unwrap();
+            let bytes = encode_remote_physical_plan(&BUILTINS, Arc::clone(&limit)).unwrap();
             let decoded =
-                decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &bytes).unwrap();
+                decode_remote_physical_plan(&TaskContext::default(), &BUILTINS, &bytes).unwrap();
             let decoded = decoded.downcast_ref::<WindowGroupLimitExec>().unwrap();
             assert_eq!(decoded.partition_by(), [Arc::clone(&a)]);
             assert_eq!(decoded.order_by(), &order_by);
@@ -440,9 +441,9 @@ mod tests {
         .unwrap();
         let dynamic = Arc::new(GroupLimitExec::new(Arc::clone(&scan), groups.clone(), 2).unwrap());
         let admitted: Arc<dyn ExecutionPlan> = Arc::new(dynamic.admit(keys.clone()).unwrap());
-        let bytes = encode_remote_physical_plan(&StageCodec, Arc::clone(&admitted)).unwrap();
+        let bytes = encode_remote_physical_plan(&BUILTINS, Arc::clone(&admitted)).unwrap();
         let decoded =
-            decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &bytes).unwrap();
+            decode_remote_physical_plan(&TaskContext::default(), &BUILTINS, &bytes).unwrap();
         let decoded = decoded.downcast_ref::<GroupLimitExec>().unwrap();
         assert_eq!(decoded.groups(), groups.as_slice());
         assert_eq!(decoded.limit(), 2);
@@ -453,9 +454,9 @@ mod tests {
             displayable(admitted.as_ref()).one_line().to_string()
         );
         let later: Arc<dyn ExecutionPlan> = Arc::new(dynamic.admitted_later());
-        let bytes = encode_remote_physical_plan(&StageCodec, later).unwrap();
+        let bytes = encode_remote_physical_plan(&BUILTINS, later).unwrap();
         let decoded =
-            decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &bytes).unwrap();
+            decode_remote_physical_plan(&TaskContext::default(), &BUILTINS, &bytes).unwrap();
         let decoded = decoded.downcast_ref::<GroupLimitExec>().unwrap();
         assert_eq!((decoded.limit(), decoded.keys()), (2, None));
         assert!(!decoded.admits_as_seen());
@@ -480,9 +481,9 @@ mod tests {
         let scan = parquet_scan_of(files(&["t.parquet"]), Some(Arc::clone(&filters[0])));
         let limit: Arc<dyn ExecutionPlan> =
             Arc::new(GroupLimitExec::with_scan_filters(scan, groups.clone(), 1, filters).unwrap());
-        let bytes = encode_remote_physical_plan(&StageCodec, limit).unwrap();
+        let bytes = encode_remote_physical_plan(&BUILTINS, limit).unwrap();
         let decoded =
-            decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &bytes).unwrap();
+            decode_remote_physical_plan(&TaskContext::default(), &BUILTINS, &bytes).unwrap();
         let decoded = decoded.downcast_ref::<GroupLimitExec>().unwrap();
         assert!(decoded.admits_as_seen());
         assert_eq!(decoded.limit(), 1);
@@ -517,9 +518,9 @@ mod tests {
             )
             .unwrap(),
         );
-        let bytes = encode_remote_physical_plan(&StageCodec, Arc::clone(&fetch)).unwrap();
+        let bytes = encode_remote_physical_plan(&BUILTINS, Arc::clone(&fetch)).unwrap();
         let decoded =
-            decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &bytes).unwrap();
+            decode_remote_physical_plan(&TaskContext::default(), &BUILTINS, &bytes).unwrap();
         let decoded = decoded.downcast_ref::<RowFetchExec>().unwrap();
         assert_eq!(decoded.schema(), fetch.schema());
         assert_eq!(decoded.fills(), [(1, 0)]);
@@ -532,9 +533,9 @@ mod tests {
 
         // A plan without Lakeserve's operators decodes to what the remote codec would give.
         let scan = parquet_scan_of(files(&["t.parquet"]), None);
-        let bytes = encode_remote_physical_plan(&StageCodec, Arc::clone(&scan)).unwrap();
+        let bytes = encode_remote_physical_plan(&BUILTINS, Arc::clone(&scan)).unwrap();
         let decoded =
-            decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &bytes).unwrap();
+            decode_remote_physical_plan(&TaskContext::default(), &BUILTINS, &bytes).unwrap();
         assert!(
             decoded
                 .exists(|node| Ok(parquet_scan(node).is_some()))

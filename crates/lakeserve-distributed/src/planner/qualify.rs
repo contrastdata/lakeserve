@@ -40,6 +40,7 @@ use lakeserve_execution::row_fetch::RowFetchExec;
 
 use super::portability::{Split, entry, split};
 use crate::proto::scalar_subquery_value;
+use crate::{DistributedScan, ExecutionCodecs, ExecutionPlacement};
 
 pub(super) fn scan_files(config: &FileScanConfig) -> Vec<&PartitionedFile> {
     config.file_groups.iter().flat_map(|g| g.iter()).collect()
@@ -189,6 +190,9 @@ impl std::fmt::Display for WhyNot {
 /// What a candidate stage reads, borrowed from its plan.
 #[derive(Default, Clone)]
 pub(super) struct StageInputs<'a> {
+    /// The registry of the cluster making the placement decision, if any.
+    pub(super) codecs: Option<Arc<ExecutionCodecs>>,
+    pub(super) extension: Option<ExtensionScan<'a>>,
     /// The most bytes of rows held in memory that the stage's plan may carry to every worker
     /// (`replicated_rows_inline_max_size`), all told; none by default.
     pub(super) rows_inline_max: u64,
@@ -238,6 +242,13 @@ impl StageInputs<'_> {
             .iter()
             .any(|scan| scan.config.file_groups.iter().any(|g| !g.is_empty()))
     }
+}
+
+/// An extension owns one indivisible unit per original output partition.
+#[derive(Clone, Copy)]
+pub(super) struct ExtensionScan<'a> {
+    pub(super) node: &'a Arc<dyn ExecutionPlan>,
+    pub(super) scan: &'a dyn DistributedScan,
 }
 
 /// A Parquet scan whose files a leaf stage splits between workers.
@@ -411,7 +422,18 @@ pub(super) fn leaf_qualifies<'a>(
         Split::CollectsBuild => return collected_join_qualifies(plan, inputs, leaf_qualifies),
         Split::PerPartition | Split::LeafPerPartition => true,
         Split::KeyPartitioned | Split::Exchange | Split::ByRequirement => reads_key_groups(plan),
-        Split::InProcess => return inputs.refuse(Reason::Operator, plan),
+        Split::InProcess => match inputs
+            .codecs
+            .as_ref()
+            .and_then(|c| c.placement(plan.as_ref()))
+        {
+            Some(ExecutionPlacement::Scan(scan)) if inputs.extension.is_none() => {
+                inputs.extension = Some(ExtensionScan { node: plan, scan });
+                return true;
+            }
+            Some(ExecutionPlacement::PerPartition) => true,
+            _ => return inputs.refuse(Reason::Operator, plan),
+        },
     };
     if !local {
         return inputs.refuse(Reason::Operator, plan);
@@ -466,7 +488,13 @@ pub(super) fn intermediate_qualifies<'a>(
         Split::LeafPerPartition | Split::FileScan | Split::ByRequirement => {
             reads_key_partitions(plan)
         }
-        Split::InProcess => return inputs.refuse(Reason::Operator, plan),
+        Split::InProcess => matches!(
+            inputs
+                .codecs
+                .as_ref()
+                .and_then(|c| c.placement(plan.as_ref())),
+            Some(ExecutionPlacement::PerPartition)
+        ),
     };
     if !local {
         return inputs.refuse(Reason::Operator, plan);
@@ -770,8 +798,13 @@ pub(crate) fn uses_scalar_subquery(plan: &Arc<dyn ExecutionPlan>) -> Result<bool
 
 /// Whether a node of `plan` runs only in the process that runs another (see
 /// [`Split::InProcess`]): no worker runs the plan whole.
-pub(crate) fn runs_in_process(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
-    plan.exists(|node| Ok(split(node.as_ref()) == Split::InProcess))
+pub(crate) fn runs_in_process(
+    plan: &Arc<dyn ExecutionPlan>,
+    codecs: &ExecutionCodecs,
+) -> Result<bool> {
+    plan.exists(|node| {
+        Ok(split(node.as_ref()) == Split::InProcess && codecs.placement(node.as_ref()).is_none())
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

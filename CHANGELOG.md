@@ -245,6 +245,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Servers embedding Lakeserve can [run custom scans and partition-local operators on
+  workers](docs/cluster.md#extension-operators). A scan defines the units of work that
+  the planner must keep together.
+
 - [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.

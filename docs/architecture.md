@@ -50,11 +50,11 @@ fn main() -> std::process::ExitCode {
 - `with_endpoint` runs alongside the listeners of `start` and `coordinator`. Use the supplied
   server to execute statements, enforce the supplied authenticator when present, stop accepting
   requests on `stopping` and close connections on `closing`.
+- `with_execution_codec` lets a custom scan or partition-local operator
+  [run on workers](cluster.md#extension-operators). Use the same binary and registrations on
+  every node. A planner that produces only built-in operators needs no additional codecs.
 
-Use the same binary on every node. The coordinator can place supported physical plans on
-workers even when a custom planner produces them. Give custom operators unique names.
-Unrecognized operators stay on the coordinator. Running a new operator on workers requires a
-worker codec and a placement decision in [the distributed planner](cluster.md).
+Unregistered custom operators stay on the coordinator. Give each custom operator a unique name.
 
 ## A query, end to end
 
