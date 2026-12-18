@@ -108,7 +108,10 @@ fn reuse(outer: &Aggregate) -> Option<LogicalPlan> {
         return None;
     }
     let (groups @ LogicalPlan::Filter(having), projection) =
-        column_projection(&query.subquery.subquery)?;
+        column_projection(&query.subquery.subquery)?
+    else {
+        return None;
+    };
     let LogicalPlan::Aggregate(inner) = having.input.as_ref() else {
         return None;
     };
