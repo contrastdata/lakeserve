@@ -56,8 +56,15 @@ impl Default for FileCounts {
 #[derive(Default)]
 struct Entry {
     /// Serializes the refreshes of the table, so that one reads what another just read only once.
-    refresh: tokio::sync::Mutex<Option<(Instant, String)>>,
+    refresh: tokio::sync::Mutex<Option<Confirmed>>,
     latest: Mutex<Option<Arc<TableFileCounts>>>,
+}
+
+struct Confirmed {
+    at: Instant,
+    location: String,
+    // Two sessions can read the same metadata with different writer defaults.
+    text_indexes: bool,
 }
 
 impl Entry {
@@ -112,9 +119,10 @@ impl FileCounts {
             let uuid = table_uuid(&head);
             let entry = self.tables.get_with(uuid, Arc::default);
             let mut confirmed = entry.refresh.lock().await;
-            if confirmed.as_ref().is_some_and(|(at, location)| {
-                *at >= started && location != head.metadata_location()
-            }) {
+            if confirmed
+                .as_ref()
+                .is_some_and(|last| last.at >= started && last.location != head.metadata_location())
+            {
                 loaded = load().await?;
                 match loaded {
                     Some(current) if table_uuid(&current) == uuid => head = current,
@@ -122,15 +130,20 @@ impl FileCounts {
                 }
             }
             let previous = entry.latest();
-            if let Some((at, location)) = confirmed.as_mut()
-                && location == head.metadata_location()
+            if let Some(last) = confirmed.as_mut()
+                && last.location == head.metadata_location()
+                && last.text_indexes == head.text_indexes_enabled()
                 && previous.as_ref().is_some_and(|counts| counts.name == table)
             {
-                *at = Instant::now();
+                last.at = Instant::now();
                 return Ok(previous);
             }
             let counts = Arc::new(count(&head, table, uuid, previous.as_deref()).await?);
-            *confirmed = Some((Instant::now(), head.metadata_location().to_owned()));
+            *confirmed = Some(Confirmed {
+                at: Instant::now(),
+                location: head.metadata_location().to_owned(),
+                text_indexes: head.text_indexes_enabled(),
+            });
             *entry.latest.lock().unwrap_or_else(PoisonError::into_inner) =
                 Some(Arc::clone(&counts));
             return Ok(Some(counts));
@@ -183,8 +196,10 @@ async fn count(
     previous: Option<&TableFileCounts>,
 ) -> Result<TableFileCounts> {
     let metadata = table.metadata();
-    let policy = Policy::for_table(&metadata.properties);
+    let properties = table.maintenance_properties().into_owned();
+    let policy = Policy::for_table(&properties);
     let mut counts = TableFileCounts {
+        properties,
         min_file_size: policy.min_file_size,
         ..Default::default()
     };
@@ -243,7 +258,6 @@ fn describe(
     let current = metadata.current_snapshot();
     counts.name = name.to_vec();
     counts.uuid = Some(uuid.to_string());
-    counts.properties = metadata.properties.clone();
     counts.maintained = is_maintained(&metadata.properties);
     counts.min_file_size = policy.min_file_size;
     counts.snapshot_id = current.map(|snapshot| snapshot.snapshot_id());

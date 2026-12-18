@@ -15,6 +15,7 @@ mod reader;
 mod samples;
 mod table;
 
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,6 +65,31 @@ pub use samples::{ColumnSamples, Sampling, sampled_column, sampled_columns};
 pub use table::{ScanTable, scan_table};
 
 use crate::schema_evolution::{StructFieldMatching, create_column_mapping};
+
+/// The scan has removed an exact predicate. Every file must reach its reader with its
+/// ParquetRowSelection, including when sent in a worker plan or a later work grant.
+/// Without this mark the selection is an optional hint and the SQL filter remains.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RequiredRowSelection {
+    /// How many bytes to read for the Parquet footer, optionally including the
+    /// page indexes. The generic worker encoding drops per-file size hints.
+    pub parquet_suffix: Option<usize>,
+}
+
+impl RequiredRowSelection {
+    /// Limit the rows retained by one lookup and sent to any one worker. Split ranges of the
+    /// same file share their selection. Charge packed bits without materializing their runs.
+    pub const MAX_BYTES: usize = 2 << 20;
+
+    pub fn bytes(rows: &datafusion::parquet::arrow::arrow_reader::RowSelection) -> usize {
+        use datafusion::parquet::arrow::arrow_reader::RowSelector;
+
+        match rows.as_mask() {
+            Some(mask) => mask.len().div_ceil(8).next_multiple_of(64),
+            None => rows.iter().count() * size_of::<RowSelector>(),
+        }
+    }
+}
 
 /// The place of a part among the parts that a scan reads one range of a file in, each by a plan
 /// of the rows it reads: between them, the parts of a range read each row that the scan keeps of
@@ -541,6 +567,7 @@ fn planned_file(
         metadata,
         field_ids,
         suffix,
+        worker_footer,
         ..
     } = plan
     else {
@@ -548,7 +575,18 @@ fn planned_file(
     };
     // Its scan reads its footer and page index in one request.
     if let Some(suffix) = suffix {
-        file.metadata_size_hint = Some(suffix);
+        file.metadata_size_hint = Some(suffix.get());
+    }
+    // A worker without a per-file hint reads eight bytes for the length,
+    // then the footer. Give it the length we learned while planning, without
+    // making a narrow projection prefetch every column's page index.
+    if let Some(footer) = worker_footer
+        && let Some(required) = file.extensions.get::<RequiredRowSelection>()
+        && required.parquet_suffix.is_none()
+    {
+        file.extensions.insert(RequiredRowSelection {
+            parquet_suffix: Some(footer.get()),
+        });
     }
     if let Some(metadata) = metadata {
         file.extensions.insert(metadata);
@@ -606,7 +644,9 @@ enum FilePlan {
         metadata: Option<ParquetScanMetadata>,
         field_ids: FileFieldIds,
         /// The bytes at the end of the file that hold its footer and page index.
-        suffix: Option<usize>,
+        suffix: Option<NonZeroUsize>,
+        /// The footer alone for a worker that has no page index hint.
+        worker_footer: Option<NonZeroUsize>,
         /// What probing its Bloom filters read, if they were probed.
         probed: Option<Vec<(Range<u64>, Bytes)>>,
     },
@@ -856,7 +896,16 @@ impl FilePlanner {
             field_ids: facts.field_ids.clone(),
             suffix: facts
                 .metadata_suffix
-                .and_then(|suffix| usize::try_from(suffix).ok()),
+                .and_then(|suffix| usize::try_from(suffix).ok())
+                .and_then(NonZeroUsize::new),
+            worker_footer: facts
+                .footer_suffix
+                .zip(self.metadata_size_hint)
+                .filter(|(n, limit)| {
+                    (8..=datafusion::object_store::OBJECT_STORE_COALESCE_DEFAULT).contains(n)
+                        && *n <= *limit as u64
+                })
+                .and_then(|(n, _)| NonZeroUsize::new(n as usize)),
             probed,
         })
     }

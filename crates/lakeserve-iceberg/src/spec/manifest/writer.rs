@@ -360,6 +360,12 @@ impl ManifestWriter {
         let mut writer = create_avro_writer(&encoding_schema, Vec::new())
             .map_err(|error| format!("Avro writer creation error: {error}"))?;
 
+        use crate::equality_index::receipt;
+        if let Some(receipts) = receipt::encode(&self.entries) {
+            writer
+                .add_user_metadata(receipt::HEADER.to_string(), receipts)
+                .map_err(|e| format!("Avro add_user_metadata error: {e}"))?;
+        }
         // Add user metadata per Iceberg spec
         let schema_json = serde_json::to_vec(&self.metadata.schema)
             .map_err(|e| format!("Fail to serialize table schema: {e}"))?;
@@ -462,7 +468,41 @@ mod tests {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            text_index: None,
         }
+    }
+
+    #[test]
+    fn text_index_receipts_are_optional_path_bound_and_utf8() {
+        use crate::equality_index::{Analyzer, IndexConfig, TextIndex, receipt};
+        use crate::spec::{ManifestEntry, ManifestStatus};
+        let mut file = partitioned_file("a.parquet", vec![]);
+        file.content = DataContentType::Data;
+        let mut entry = ManifestEntry::new(ManifestStatus::Added, Some(1), None, None, file);
+        assert!(receipt::encode(&[Arc::new(entry.clone())]).is_none());
+        let fields = IndexConfig::single(2, Analyzer::Text).fields;
+        let index = TextIndex::new(&fields, 12345, 123, Some(uuid::Uuid::new_v4()));
+        entry.data_file.text_index = Some(Box::new(index.clone()));
+        let key = receipt::key(&entry.data_file);
+        let mut failed = entry.clone();
+        failed.data_file.file_path = "b.parquet".into();
+        failed.data_file.text_index = Some(Box::new(TextIndex::new(&fields, 0, 0, None)));
+        let other = receipt::key(&failed.data_file);
+        let mut bytes =
+            receipt::encode(&[Arc::new(entry.clone()), Arc::new(failed)]).expect("header");
+        assert!(std::str::from_utf8(&bytes).is_ok());
+        let receipts = receipt::decode(&bytes).expect("valid receipts");
+        assert_eq!(receipts[&key], index);
+        assert!(!receipts[&other].covers(fields[0]));
+        entry.data_file.record_count += 1;
+        assert!(!receipts.contains_key(&receipt::key(&entry.data_file)));
+        for n in 0..bytes.len() {
+            assert!(receipt::decode(&bytes[..n]).is_none());
+        }
+        bytes[7] = if bytes[7] == b'A' { b'B' } else { b'A' };
+        assert!(receipt::decode(&bytes).is_none());
+        bytes[0] = 0xff;
+        assert!(receipt::decode(&bytes).is_none());
     }
 
     #[test]

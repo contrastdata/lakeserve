@@ -683,6 +683,12 @@ impl BlockCache {
         peers::PeerCounters::add(&self.peer.refused, 1);
     }
 
+    /// Counts a peer's read of blocks this cache held that it declined, as [`PeerStatus::Busy`],
+    /// because the bytes queued to that peer would have held them past the reader's budget.
+    pub fn count_refused_late(&self) {
+        peers::PeerCounters::add(&self.peer.refused_late, 1);
+    }
+
     /// The store at `url` (its scheme and authority) whose reads this cache serves, if one is.
     pub fn served_scope(&self, scope: &str) -> Option<Arc<BlockCacheObjectStore>> {
         lock(&self.stores)

@@ -12,15 +12,19 @@ use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::optimizer::OptimizerRule;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_planner::ExtensionPlanner;
 use datafusion_common::Result;
+use lakeserve_catalog::provider::CatalogProvider;
 use lakeserve_common::config::{AppConfig, CacheType, TemporaryFilesMaxSize};
 use lakeserve_common::runtime::RuntimeHandle;
 use lakeserve_common_datafusion::history::CardinalityHistory;
+use lakeserve_common_datafusion::logical_rewriter::LogicalRewriter;
 use lakeserve_common_datafusion::scan::{LocalParquetReaderFactory, ParquetReaderFactoryProvider};
 use lakeserve_execution::options::default_session_options;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
 use lakeserve_object_store::{DynamicObjectStoreRegistry, ObjectStoreLayers};
+use lakeserve_source::datasource::DataSource;
 use lakeserve_storage::file_listing_cache::MokaFileListingCache;
 use lakeserve_storage::file_metadata_cache::MokaFileMetadataCache;
 use lakeserve_storage::file_statistics_cache::MokaFileStatisticsCache;
@@ -29,6 +33,26 @@ use log::debug;
 /// The most disk that temporary files take when the configuration leaves it at `auto` and no
 /// server has chosen it from the disk.
 pub const DEFAULT_MAX_TEMPORARY_FILES_BYTES: u64 = 64 << 30;
+
+/// Additional providers and planning rules shared by all sessions on a coordinator.
+#[derive(Clone, Default)]
+pub struct SessionExtensions {
+    pub sources: Vec<Arc<dyn DataSource>>,
+    pub catalogs: Vec<Arc<dyn CatalogProvider>>,
+    pub rewriters: Vec<Arc<dyn LogicalRewriter>>,
+    pub planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>>,
+    /// Further logical optimizer rules, for the server that composes the sessions: they run
+    /// after the defaults and [`server_optimizer_rules`](crate::optimizer::server_optimizer_rules).
+    pub optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
+    /// Further physical optimizer rules that run before the filter pushdown that hands scans
+    /// their dynamic filters, after
+    /// [`server_physical_optimizer_rules`](crate::optimizer::server_physical_optimizer_rules).
+    pub physical_optimizer_rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
+    /// Further physical optimizer rules that run once joins have their modes, before the
+    /// enforcement of distribution, after
+    /// [`server_partitioning_rules`](crate::optimizer::server_partitioning_rules).
+    pub partitioning_rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
+}
 
 /// What every session of a server shares with the rest of the process.
 #[derive(Clone)]
@@ -56,17 +80,7 @@ pub struct ServerResources {
     /// The options every session starts with, before the configuration's settings. The rules of
     /// every server session read Lakeserve's among them, which the default has.
     pub session_options: ConfigOptions,
-    /// Further logical optimizer rules, for the server that composes the sessions: they run
-    /// after the defaults and [`server_optimizer_rules`](crate::optimizer::server_optimizer_rules).
-    pub optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
-    /// Further physical optimizer rules that run before the filter pushdown that hands scans
-    /// their dynamic filters, after
-    /// [`server_physical_optimizer_rules`](crate::optimizer::server_physical_optimizer_rules).
-    pub physical_optimizer_rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
-    /// Further physical optimizer rules that run once joins have their modes, before the
-    /// enforcement of distribution, after
-    /// [`server_partitioning_rules`](crate::optimizer::server_partitioning_rules).
-    pub partitioning_rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
+    pub extensions: SessionExtensions,
     /// Creates the catalogs of the types that the server's composition supplies.
     pub catalog_factories: Vec<Arc<dyn crate::catalog::CatalogProviderFactory>>,
     /// The temporary files of every session, if the server made them (see [`disk_manager`]),
@@ -90,9 +104,7 @@ impl Default for ServerResources {
             plan_artifacts: None,
             cardinality_history: None,
             session_options: default_session_options(),
-            optimizer_rules: vec![],
-            physical_optimizer_rules: vec![],
-            partitioning_rules: vec![],
+            extensions: SessionExtensions::default(),
             catalog_factories: vec![],
             disk_manager: None,
         }

@@ -131,6 +131,8 @@ pub struct AddFileAction {
     pub referenced_data_file: Option<String>,
     pub content_offset: Option<i64>,
     pub content_size_in_bytes: Option<i64>,
+    #[serde(default)]
+    pub text_index_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -459,6 +461,12 @@ impl TryFrom<DataFile> for AddFileAction {
             referenced_data_file: df.referenced_data_file,
             content_offset: df.content_offset,
             content_size_in_bytes: df.content_size_in_bytes,
+            text_index_json: df
+                .text_index
+                .as_deref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(external_error)?,
         })
     }
 }
@@ -523,6 +531,12 @@ impl TryFrom<AddFileAction> for DataFile {
             referenced_data_file: a.referenced_data_file,
             content_offset: a.content_offset,
             content_size_in_bytes: a.content_size_in_bytes,
+            text_index: a
+                .text_index_json
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(external_error)?,
         })
     }
 }
@@ -835,6 +849,7 @@ mod tests {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            text_index: None,
         };
 
         let meta = CommitMeta {

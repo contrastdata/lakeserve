@@ -28,7 +28,12 @@ use crate::start;
 /// The table that statements read standard input as.
 const STDIN_TABLE: &str = "stdin";
 
-pub(crate) fn run(file: Option<&Path>, memory: u64, args: LocalArgs) -> Result<(), Box<dyn Error>> {
+pub(crate) fn run(
+    file: Option<&Path>,
+    memory: u64,
+    args: LocalArgs,
+    extensions: lakeserve_session::runtime::SessionExtensions,
+) -> Result<(), Box<dyn Error>> {
     quiet_logs();
     let statements = match (&args.query, &args.file) {
         (Some(query), _) => Some(query.clone()),
@@ -68,6 +73,7 @@ pub(crate) fn run(file: Option<&Path>, memory: u64, args: LocalArgs) -> Result<(
     // The engine of a coordinator without workers, as `lakeserve start` runs, but for its
     // endpoints: the statements run in its own session.
     let options = EngineOptions {
+        extensions,
         metrics_address: None,
         mesh: None,
         cleanups: CleanupWait::Running,

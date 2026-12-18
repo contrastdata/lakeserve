@@ -109,7 +109,7 @@ commits a write, and an invalid value is an error.
 | `write.delete.isolation-level` | `serializable` | `serializable` or `snapshot`: which concurrent commits make a `DELETE` fail at commit. | Experimental |
 | `write.update.isolation-level` | `serializable` | The same for `UPDATE`. | Experimental |
 | `write.merge.isolation-level` | `serializable` | The same for `MERGE`. | Experimental |
-| `write.target-file-size-bytes` | `512 MiB` (536870912) | Size at which a writer closes a data file and starts another. | Stable |
+| `write.target-file-size-bytes` | `512 MiB` (536870912), `128 MiB` (134217728) when building [text indexes](#text-indexes) | Size at which a writer closes a data file and starts another. | Stable |
 | `write.delete.target-file-size-bytes` | `64 MiB` (67108864) | Size at which a position delete file is closed. | Experimental |
 | `write.delete.granularity` | `file` | Version 2 position deletes: `file` writes one file per data file, `partition` one per partition. Version 3 always uses one deletion vector per data file. | Stable |
 | `write.distribution-mode` | see below | How insert rows are spread over writers: `none`, `hash` (by partition) or `range` (by sort order). Unset: `range` if sorted, `hash` if partitioned, else `none`. | Stable |
@@ -245,18 +245,23 @@ commit validation and acknowledgement unchanged.
 
 ### Text indexes
 
-**Experimental, off by default.** Set `iceberg.text_indexes = true` in the
-[server configuration](configuration.md#iceberg) or start Lakeserve with
-`LAKESERVE_ICEBERG__TEXT_INDEXES=true`. Restart after changing the setting.
-On a cluster use the same version and setting on every node. The coordinator
-sends its write setting to workers with the plan.
-
-Enabling the setting alone indexes no columns. Use `CREATE INDEX ... USING text`
-on each Iceberg column you search often. You must specify the index type.
+**Experimental, enabled by default.** Only columns you name in
+`CREATE INDEX ... USING text` get an index. A table with no declarations
+uses the ordinary Parquet layout and does no index I/O. The index type
+is required. No background job backfills historical files.
 Currently only `text` is supported, with a fixed tokenizer. The definition
-applies to new files. Existing files gain coverage when rewritten.
+applies to new files. You can [index older files](#materializing-an-index)
+in batches or let normal compaction cover them over time.
 
-With the setting off, `CREATE INDEX` explains how to opt in. Scans skip
+To disable index use and construction, set `iceberg.text_indexes = false`
+in the [server configuration](configuration.md#iceberg) or start Lakeserve
+with `LAKESERVE_ICEBERG__TEXT_INDEXES=false`. Restart after changing it.
+On upgrade, existing declarations take effect unless you disable them.
+Use the same version and setting on all nodes. Exact selections require
+the updated worker protocol. Upgrade the coordinator and workers together.
+The coordinator sends its write setting with the plan.
+
+With the setting off, `CREATE INDEX` explains how to enable it. Scans skip
 index files and writes use the ordinary Parquet defaults. Existing
 definitions are preserved. You can still use `SHOW INDEXES`, `DROP INDEX`
 and the token and phrase functions. Turning the setting back on lets
@@ -301,6 +306,32 @@ inspect the data or index files. Ask about the table itself. A temporary
 view over an indexed table has no declarations of its own.
 `SHOW TBLPROPERTIES` still includes the underlying properties.
 
+#### Checking coverage
+
+```sql
+SHOW INDEXES EXTENDED FROM tickets;
+SHOW INDEXES EXTENDED VERIFY FROM tickets;
+```
+
+`EXTENDED` reads the current snapshot's data manifests. It opens no
+Parquet, delete or index files. Each declaration gets these extra columns.
+
+| Columns | Meaning |
+|---|---|
+| `snapshot_id`, `enabled` | Snapshot inspected (null before the first write) and whether this session can use text indexes. |
+| `total_files`, `indexed_files`, `missing_files`, `unknown_files` | Live data files, files with recorded coverage of this field and analyzer, files without coverage and older marked files whose coverage is uncertain. The last three counts sum to the first. |
+| `total_rows`, `indexed_rows` | Physical rows in all files and covered files, including rows hidden by deletes. |
+| `data_bytes`, `indexed_data_bytes`, `coverage_pct` | Physical bytes of all files and covered files, and the covered share as a percentage. The share is null for zero bytes. |
+| `index_bytes` | Bytes of companions covering this field. A companion shared by two columns counts toward both. |
+| `unreadable_files` | Null without `VERIFY`. With verification, the number of missing files whose expected companion could not be opened, included in `missing_files`. |
+
+Use `VERIFY` to check storage after a suspected failure. This requires
+`iceberg.text_indexes = true` and can issue a range request or more per
+companion. It checks the directory, checksum, data file identity and
+analyzer without using previously cached successes. It reports the
+coverage it found and leaves the table unchanged. A later read still
+checks the postings it needs. A timeout can look like a missing object.
+
 To check whether a search used the index, run the query with
 `EXPLAIN ANALYZE`. Compare a count with a query that returns a column
 from the matching rows.
@@ -329,6 +360,12 @@ across the coordinator and all workers. Check both the first query with
 empty caches and a repeated query. A warm scan can need fewer requests
 than looking up an index for the first time.
 
+Compare `index_bytes` with `indexed_data_bytes` in `SHOW INDEXES EXTENDED`
+before indexing the rest of a large table. Unique terms and consecutive
+integer IDs can produce a larger index than the compressed Parquet data.
+Test a representative partition first, especially for narrow tables.
+Count a shared companion only once when estimating storage.
+
 #### Building and removing an index
 
 Creating an index commits a definition to the table metadata. It leaves
@@ -341,21 +378,93 @@ is the corresponding Parquet row number, including rows with nulls.
 Compaction rebuilds from the output rows, so sorting and deletes get
 the new positions automatically.
 
-To cover old files, wait for normal rewrites or explicitly rewrite the
-table. The following [procedure](#rewrite_data_files) rewrites every
-eligible file, which can be expensive on a large table.
-
-```sql
-CALL system.rewrite_data_files(
-    table => 'tickets', options => map('rewrite-all', 'true'));
-```
-
 A column rename follows its Iceberg field ID. Dropping the column clears
 its definition. `DROP INDEX IF EXISTS routing ON tickets` stops building
 and probing that column and preserves the other definitions. Existing
 companions stay with the files that own them, including files retained
 by old snapshots. Keep the same access controls and retention as the
 data files. An index can expose words and values from those files.
+
+#### Materializing an index
+
+Use `MATERIALIZE INDEX` to cover existing Parquet files without rewriting
+them. This requires the experimental setting and an existing declaration.
+No job starts automatically. Preview a batch, run it and check the result.
+
+```sql
+CALL system.materialize_index(
+    table => 'tickets', index_name => 'words',
+    where => 'id >= 1000', max_files => 8, dry_run => true);
+
+ALTER TABLE tickets MATERIALIZE INDEX words WHERE id >= 1000 LIMIT 8;
+SHOW INDEXES EXTENDED FROM tickets;
+```
+
+The `WHERE` clause and `LIMIT` are optional. The filter selects whole
+files using partitions and bounds. A file can qualify when it has no
+matching rows. Each selected file is indexed in full, in physical order,
+for the declared columns together. The procedure matches columns by
+Iceberg field ID. For a field missing from an older file, it uses the
+identity partition value, then the field's initial default, then null
+for an optional field. Reusing a dropped column's name never reuses its
+old values. Older valid companions can be reused
+after a directory read. A file with recorded coverage is skipped by
+default, even if its companion has since disappeared.
+
+```sql
+CALL system.materialize_index(
+    table => 'tickets', index_name => 'words',
+    max_files => 4, max_bytes => 536870912, verify => true);
+```
+
+- `max_files` defaults to 32, from 1 to 1,024. `LIMIT` sets this value.
+  `max_bytes` is a positive budget on the sum of selected Parquet file
+  sizes, default 1 GiB. The builder projects indexed columns. It selects
+  files in manifest order and builds at most two files at a time, even
+  when those files belong to different manifests. These limits do
+  not bound metadata reads or the optional checks of existing
+  companions in the filter's scope. Narrow `where` to a date or partition
+  when repairing a large table. Reuse the same server for consecutive
+  batches so it can reuse cached manifests. Each successful batch adds
+  a snapshot and can require new metadata reads.
+- `dry_run` and `verify` default to false. A dry run reports the selection
+  without building or committing. With `verify`, the procedure rechecks
+  recorded coverage and selects files with unreadable companions for
+  repair. Check transient storage errors before repairing many files.
+- `selected_files` and `selected_bytes` count the files chosen for this
+  batch, including any later skipped. `built_files`, `reused_files` and
+  `written_index_bytes` count only published work. `snapshot_id` is null
+  for a preview or when nothing was published.
+- `skipped_files` includes files outside the individual limits, unsupported
+  formats, encrypted files and unsupported locations. A row count mismatch,
+  ambiguous or absent Parquet field IDs, or an index that exceeds token,
+  size or memory limits skips that file and logs the reason. Other files
+  can still be indexed. A storage read or upload failure aborts the batch.
+- `deferred_files` counts eligible files that did not fit this batch.
+  Repeat while making progress. If the same skipped files use the budget
+  each time, narrow `WHERE` to other files, adjust the budget or use
+  [a rewrite](#rewrite_data_files) to update the file layout.
+- Selection uses the snapshot current when execution starts. The
+  coordinator publishes up to one Iceberg v2 or v3 `replace` snapshot.
+  It changes only affected data manifests, preserving data files, row
+  IDs, sequence numbers and deletes. A new companion has a unique name
+  under `metadata/`. Readers of older snapshots keep their old references.
+- Appends can continue during a build. If manifests merge, the coordinator
+  locates the same files in the new manifests without rereading Parquet.
+  The snapshot summary records the number of such manifests rewritten in
+  `lakeserve.materialized-index-rebased-manifests`. Files removed, replaced
+  or already covered by another build count as skipped. Changes to the
+  schema or index declarations require retrying the operation.
+- Successful uploads are recorded in an optional, versioned Avro
+  manifest header, `lakeserve.text-index.v1`. Other Iceberg readers can
+  ignore it. If another writer replaces a manifest without preserving
+  the header, readers can still discover original filename-marked
+  companions. Run the coverage check again after external maintenance.
+  Lakeserve keeps companions reachable from retained snapshots during
+  expiry and orphan cleanup, even with indexing disabled. Older versions
+  and other engines may treat materialized companions as orphans. Run
+  cleanup with a version that understands them. If an index goes missing,
+  queries can still scan Parquet and `verify => true` can repair it.
 
 #### Queries
 
@@ -404,9 +513,24 @@ data files. An index can expose words and values from those files.
   cover only `message` can use it for `message AND team` filters after
   a `team` index is added. The SQL filter checks both columns.
 
-With complete, exact coverage a planned local scan can skip reading a
-column used only in the indexed filter. Other conditions and Iceberg
-deletes still apply. Streamed and distributed scans retain SQL checks.
+With complete, exact coverage a planned scan can skip reading a column
+used only in the indexed filter. Other conditions and Iceberg deletes
+still apply. On a cluster the coordinator sends the exact row positions
+as runs or packed bits. Ranges of a file in one task share the same
+selection. The worker must receive every required selection, including
+when work moves to another worker. If coverage is incomplete, verification
+is needed or the selections exceed the 2 MiB budget, the planner keeps
+the SQL filter. Streamed scans also keep their SQL checks.
+
+On writes, compaction and backfill, LakeServe can record the size of the
+Parquet page indexes and footer in an optional Puffin blob property.
+When every remaining file has a row selection, a planned scan can use
+this hint to shrink a bounded read and skip adjacent Bloom filters.
+For exact selections without this hint, a coordinator that reads the
+footer can pass its length to workers. This saves a request for the
+length while workers can still read just the page indexes they need.
+The decoder always uses the offsets in the Parquet footer. Older
+companions work without the hint, and older readers can ignore it.
 
 For `COUNT(*)`, LakeServe can use document frequencies or count combined
 positions in files with no deletes. Any remaining filters must be true
@@ -415,17 +539,25 @@ alone for files wholly inside the window and check timestamps in files
 crossing its boundaries. Missing bounds or possible nulls may require
 reading those timestamps. This shortcut can prove conditions among the
 first 64 conjuncts. With partial coverage, it can combine exact counts
-with a scan of the files that still need verification. A missing companion
-or a position delete restricted to one file only requires scanning that
-file on this path.
+with a scan of the files that still need verification. On a cluster,
+the coordinator resolves these exact counts before distributing any
+remaining files. A missing companion or a position delete restricted to
+one file only requires scanning that file on this path.
 
 An unordered `LIMIT` of up to 1,024 rows can stop after enough exact
-matches and read just those positions. When a remaining SQL filter can
+matches and read just those positions. These decisions happen before
+files go to workers. When a remaining SQL filter can
 reject matches, the reader keeps all candidates and can open fewer files
 at once. An ordered query keeps the full selections. For a small top-N
 on an integer, date or timestamp, bounds can prove that a file sorts
 strictly after enough verified hits in another file. Ties, overlapping
 ranges and missing bounds remain eligible. Deletes disable these shortcuts.
+
+With an additional SQL filter, an exact hit can still be rejected. For
+a small ordered result on well-separated files with many hits, a reader
+can start with the most promising ranges. As soon as one finishes, even
+with no matches, the remaining ranges can run in parallel. Only the
+sort's filter on rows already found can rule out later ranges.
 
 `EXPLAIN ANALYZE` retains the existing counter names. Look for
 `equality_index_files_pruned`, `equality_index_files_matched`,
@@ -441,7 +573,10 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
 - Each lookup still checks files left after normal Iceberg pruning.
   Partition filters and compaction matter. The reader starts with a
   32 KiB suffix, reduced to 16 KiB for a single indexed column when the
-  Parquet file is at most 32 KiB. It fetches checksummed directory,
+  Parquet file is at most 32 KiB. When a manifest records a larger
+  directory, the first request includes it in full. Without that hint,
+  the reader can fetch the remaining bytes in a second request.
+  It fetches checksummed directory,
   dictionary and posting ranges as needed. Only multi-word phrase
   probes request position lists. A bounded cache shares readers and
   compressed ranges before applying deletes. Sparse positions use runs
@@ -449,6 +584,10 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   decoded selection for a frequent word if a bitmap fits in 16 KiB or
   twice the size of its compressed postings. Otherwise it reuses the
   compressed bytes. Index requests bypass scan-cache block rounding.
+  The coordinator starts the cache on the first eligible lookup. Its
+  limit is the smallest of 64 MiB, a quarter of the manifest allowance
+  and 1/64 of the server memory left after other metadata limits.
+  It reserves no space up front. Workers retain no index pages.
 - One lookup budgets 16 search terms per file, including up to four
   required words per string equality. One can be a prefix. It reads a
   dictionary interval of at most 256 KiB and combines at most 512
@@ -465,20 +604,29 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   and position bytes for one phrase are limited to 1/32 of the Parquet
   file size, with a minimum allowance of 2 MiB and a maximum of 12 MiB.
   Over budget, SQL verifies the phrase. These limits apply before
-  rounding ranges to 16 KiB pages. Each scan allows four concurrent
-  large decodes, two seconds for optional probes and 2 MiB of retained
-  selections.
+  rounding ranges to 16 KiB pages. The reader opens up to four distinct
+  phrase words at once and shares their compressed buffers across
+  repeated words. A scan allows four concurrent large decodes.
+  A count combining individual posting lists can use half a slot when
+  its postings and bitmap fit within half their respective limits.
+  Probes still have two seconds and 2 MiB of retained selections per scan.
 - A text column with multi-word values can store Tantivy word positions.
   For files built in runs, the first run chooses the posting format for
   the file. If it has only single-word values, later multi-word values
   still contribute every word, and phrase queries on that file use SQL
-  to check adjacency. The run builder targets 96 MiB of uncompressed
-  values or 2,097,152 rows at a row group boundary. It keeps at most
-  64 compressed runs. A file can reserve up to one eighth of a finite
-  query memory pool, with a 768 MiB ceiling for building runs. Only
-  the final merge of compressed runs can reserve additional memory
-  alongside the compressed input. New merge scratch is limited to one
-  eighth of the pool. Together the input and scratch can consume at
+  to check adjacency. A file can reserve up to one eighth of a finite
+  query memory pool, with a 768 MiB ceiling for building runs. Each
+  run targets the smaller of 96 MiB of uncompressed values and one
+  sixth of the file's allowance, or 2,097,152 rows. Runs end at row
+  group boundaries. The builder keeps at most 64 compressed runs.
+  At file close it merges the dictionaries in term order. For each
+  term it appends the postings in run order, adding the number of rows
+  in earlier runs to each row ID. This needs one row offset per run.
+  Only the final merge can reserve additional memory alongside the
+  compressed input. The serializer grows one component at a time.
+  To allow for old and new buffers overlapping, the reservation includes
+  the largest compressed component of each run. Merge scratch is limited
+  to one eighth of the pool. Together the input and scratch can consume at
   most one sixth of the pool or 1.25 GiB, whichever is smaller.
   If a reservation fails, the data write can continue without that
   file's index.
@@ -486,14 +634,25 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   listing fits one round of requests and the data manifests total at
   most 8 MiB. This applies to unlimited scans and to limits up to 1,024
   rows without delete manifests. Explicit streaming still applies.
-- For memory-only caching of rows selected by an index, nearby Parquet ranges of up to 4 KiB each can
-  share a GET of up to 512 KiB. Each gap costs at most 4 KiB. All gaps
-  combined can add at most half the requested payload plus 4 KiB.
-  Only the requested ranges enter the cache.
+- Without a disk cache, adjacent Parquet pages of up to 4 KiB each can
+  share a GET of up to 512 KiB. An ordinary scan skips gaps and pages
+  already in memory. With text indexes enabled, a scan with an explicit
+  Parquet row selection can also bridge gaps of up to 4 KiB each,
+  totaling at most half the requested payload plus 4 KiB per GET.
+  Only the requested pages enter the cache. Both paths retain the
+  usual sharing of reads within a distributed statement.
 - The writer skips automatic Parquet Bloom filters on indexed columns.
   An explicit `write.parquet.bloom-filter-enabled.column.<name>` still
   applies. If building the companion fails, standard Parquet statistics
   and SQL checks remain available.
+- While building text indexes, writes and compaction target 128 MiB
+  data files by default. Smaller files leave room to merge each file's
+  compressed index in memory. More files can mean more object requests.
+  `write.target-file-size-bytes` and explicit write or rewrite options
+  still take precedence. The default stays out of table metadata.
+  Dropping the last index or disabling indexing restores the ordinary
+  512 MiB default for future writes. Existing data files keep their size.
+  Materializing an index never splits a file.
 - New indexed files default to 64 KiB pages with up to 1,024 rows each
   **on every column**. Smaller pages let sparse matches read less of a
   projected column, but can make the Parquet file larger. To measure the
@@ -501,7 +660,8 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   the same rows written without an index. Indexed strings use a 32 KiB
   dictionary limit unless an initial sample indicates enough repetition
   to keep the usual 2 MiB. Explicit Parquet page and dictionary settings
-  take precedence. File and row group targets stay the same.
+  take precedence. The Parquet row group target stays the same, though
+  the writer can finish a group earlier at an index run boundary.
 - The index is optional. Memory pressure, oversized tokens, more than
   16,777,216 rows in one file, a compressed payload above 256 MiB or a
   failed upload can leave a file unindexed.
@@ -652,6 +812,7 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `fast_forward` | `table`, `branch`, `to` | Moves `branch` to the head of `to`, which must descend from it. Returns `branch_updated`, `previous_ref`, `updated_ref`. | Stable |
 | `ancestors_of` | `table`, `snapshot_id` (optional) | Lists the snapshot (default current) and its ancestors. Returns `snapshot_id`, `timestamp` (milliseconds). | Stable |
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
+| `materialize_index` | `table`, `index_name`, `where`, `max_files`, `max_bytes`, `dry_run`, `verify` (first two required) | [Builds missing text indexes](#materializing-an-index) for a bounded batch of Parquet files. | Experimental |
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
 | `expire_snapshots` | `table`, `older_than`, `retain_last`, `max_concurrent_deletes`, `stream_results`, `snapshot_ids`, `clean_expired_metadata` (all but `table` optional) | Removes snapshots by Iceberg's retention rules, then deletes the files that only they reached. See [Snapshot expiry](#snapshot-expiry). Returns `deleted_data_files_count`, `deleted_position_delete_files_count`, `deleted_equality_delete_files_count`, `deleted_manifest_files_count`, `deleted_manifest_lists_count`, `deleted_statistics_files_count`. | Experimental |
 | `remove_orphan_files` | `table`, `older_than`, `location`, `dry_run`, `equal_schemes`, `equal_authorities`, `prefix_mismatch_mode` (all but `table` optional) | Lists or deletes old files that no snapshot names. See [orphan file safety](#remove_orphan_files). | Experimental |

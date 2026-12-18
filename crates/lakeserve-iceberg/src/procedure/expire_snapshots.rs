@@ -315,6 +315,7 @@ impl ExpireSnapshots {
             requirements,
             changed: !updates.is_empty(),
             updates,
+            staged: Default::default(),
             manifests: vec![],
             output: selection.snapshot_ids,
         })

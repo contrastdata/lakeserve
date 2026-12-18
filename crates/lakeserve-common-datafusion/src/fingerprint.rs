@@ -210,6 +210,8 @@ fn file_extensions(
         extensions.contains::<RowGroupStatistics>(),
         extensions.contains::<StatisticsForBounds>(),
         extensions.contains::<FileBounds>(),
+        // The row positions themselves enter the fingerprint below.
+        extensions.contains::<crate::scan::RequiredRowSelection>(),
         extensions.contains::<FileFieldIds>(),
         extensions.contains::<ColumnGroupStatistics>(),
         extensions.contains::<ValueFrequencies>(),

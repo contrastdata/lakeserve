@@ -1,7 +1,7 @@
 [package]
 name = "lakeserve"
 version = { workspace = true }
-description = "The Lakeserve server binary: coordinator, worker, local database and client"
+description = "The Lakeserve server and CLI: coordinator, worker, local database and client"
 edition = { workspace = true }
 rust-version = { workspace = true }
 license = { workspace = true }
@@ -20,6 +20,8 @@ mimalloc = ["lakeserve-memory/mimalloc"]
 default = ["mimalloc"]
 
 [dependencies]
+lakeserve-catalog = { path = "../lakeserve-catalog" }
+lakeserve-source = { path = "../lakeserve-source" }
 lakeserve-common = { path = "../lakeserve-common" }
 lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 lakeserve-maintenance-service = { path = "../lakeserve-maintenance-service" }
@@ -58,6 +60,7 @@ uuid = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+lakeserve-catalog-memory = { path = "../lakeserve-catalog-memory" }
 figment = { workspace = true, features = ["test"] }
 futures = { workspace = true }
 tokio-postgres = { workspace = true }

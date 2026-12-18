@@ -294,6 +294,7 @@ mod tests {
         let large = factory(Arc::clone(&store));
         let provider = ParquetReaderFactoryProvider {
             create: Arc::new(move |store, _, _| factory(store)),
+            manages_io: true,
             large_scans: Some((
                 100,
                 Arc::new({

@@ -548,6 +548,7 @@ mod block_read_tests {
             size: meta.size,
             e_tag: e_tag.map(str::to_owned),
             range,
+            budget: None,
         };
         let e_tag = meta.e_tag.as_deref();
         assert!(e_tag.is_some());
@@ -641,6 +642,7 @@ mod block_read_tests {
             size: meta.size,
             e_tag: meta.e_tag.clone(),
             range: range.clone(),
+            budget: None,
         };
         // A piece steering may move to `a`: `b`, its owner, which holds nothing yet, declines
         // rather than fetch, and is asked again next time.
@@ -741,6 +743,7 @@ mod block_read_tests {
             size: meta.size,
             e_tag: meta.e_tag.clone(),
             range: 0..(2 << 20),
+            budget: None,
         };
         let failed = blocks.read(read()).unwrap().answer.await;
         assert!(failed.is_err_and(|e| !e.is::<lakeserve_storage::PeerDeclined>()));

@@ -183,6 +183,7 @@ mod tests {
                 shared.runtime_env().cache_manager.get_file_metadata_cache(),
             ));
         let provider = ParquetReaderFactoryProvider {
+            manages_io: true,
             create: Arc::new({
                 let large = Arc::clone(&large);
                 move |_, _, _| Arc::clone(&large)

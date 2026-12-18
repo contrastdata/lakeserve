@@ -63,11 +63,12 @@ type SharedPlan = (Arc<dyn ExecutionPlan>, Option<Arc<Ranges>>);
     reason = "a stage shares its reads within the process that runs it"
 )]
 pub(super) fn share(ctx: &TaskContext, plan: Arc<dyn ExecutionPlan>) -> Result<SharedPlan> {
-    // A configured disk reader already shares these reads. Preserve its admission policy.
+    // A disk reader already shares these reads. The memory-only reader can
+    // combine small pages within one read but still needs statement sharing.
     if ctx
         .session_config()
         .get_extension::<ParquetReaderFactoryProvider>()
-        .is_some()
+        .is_some_and(|provider| provider.manages_io)
     {
         return Ok((plan, None));
     }

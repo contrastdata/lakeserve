@@ -2,6 +2,7 @@
 //! Never publish a prefix: a failed allocation, missing field or count mismatch
 //! discards the whole index for this file. Indexing cannot reject a data write.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -10,6 +11,7 @@ use datafusion::arrow::array::{
     Int32Array, Int64Array, LargeStringArray, StringArray, StringViewArray,
 };
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReclaimer, MemoryReservation,
 };
@@ -25,9 +27,7 @@ use crate::utils::{parse_absolute_url, url_to_object_path};
 
 type Buffer = Mutex<Option<Collected>>;
 
-// Leave room for the term table, the compressed runs and the next row
-// group. The actual reservations and the hard per-file limits still apply.
-const RUN_BYTES: usize = 96 << 20;
+const MAX_RUN_BYTES: usize = 96 << 20;
 const RUN_ROWS: usize = 2 << 20;
 const MAX_RUNS: usize = 64;
 
@@ -192,22 +192,55 @@ impl Collected {
         self.columns.iter().map(|(_, c)| c.input_bytes()).sum()
     }
 
+    // While sealing a run we also hold the next row group. Each input
+    // buffer can have up to twice its used capacity. Leave another two
+    // shares for postings, the term table and previously compressed runs.
+    // The reservations still enforce the actual limit for every file.
+    fn run_bytes(&self) -> usize {
+        MAX_RUN_BYTES.min(self.limit / 6)
+    }
+
     fn needs_run(&self, next: &Self) -> bool {
         self.rows > 0
             && (self.rows + next.rows > RUN_ROWS
-                || self.input_bytes() + next.input_bytes() > RUN_BYTES)
+                || self.input_bytes() + next.input_bytes() > self.run_bytes())
     }
 
-    fn add(&mut self, batch: &RecordBatch) -> Option<()> {
+    fn add(&mut self, batch: &RecordBatch, defaults: &[(i32, ScalarValue)]) -> Option<()> {
         if batch.num_rows() > MAX_ROWS - self.rows {
             return None;
         }
         let schema = batch.schema();
         for (field, entries) in &mut self.columns {
-            let index = schema
+            let Some(index) = schema
                 .fields()
                 .iter()
-                .position(|f| iceberg_field_id(f).ok().flatten() == Some(*field))?;
+                .position(|f| iceberg_field_id(f).ok().flatten() == Some(*field))
+            else {
+                // Only a backfill can supply a value for a missing physical ID.
+                // Append directly to the reserved buffer. Expanding a long
+                // default to a batch-sized Arrow array could exceed the budget.
+                let (_, value) = defaults.iter().find(|(id, _)| id == field)?;
+                let n = batch.num_rows();
+                if let Values::Numbers(values) = entries {
+                    let value = match value {
+                        ScalarValue::Int64(v) => *v,
+                        ScalarValue::Int32(v) => v.map(i64::from),
+                        _ => return None,
+                    };
+                    reserve(values, n, &self.memory, self.limit)?;
+                    values.extend(std::iter::repeat_n(value, n));
+                } else {
+                    let value = match value {
+                        ScalarValue::Utf8(v)
+                        | ScalarValue::LargeUtf8(v)
+                        | ScalarValue::Utf8View(v) => v.as_deref(),
+                        _ => return None,
+                    };
+                    entries.strings(std::iter::repeat_n(value, n), &self.memory, self.limit)?;
+                }
+                continue;
+            };
             let array = batch.column(index).as_any();
             if let Values::Numbers(values) = entries {
                 reserve(values, batch.num_rows(), &self.memory, self.limit)?;
@@ -299,21 +332,44 @@ impl GroupBuilder {
     /// A very wide input can fill an index run before its Parquet row group
     /// fills. Finish the group at this batch boundary to release its values.
     pub(crate) fn push(&mut self, batch: &RecordBatch) -> bool {
+        self.push_with_defaults(batch, &[]).unwrap_or(false)
+    }
+
+    fn push_with_defaults(
+        &mut self,
+        batch: &RecordBatch,
+        defaults: &[(i32, ScalarValue)],
+    ) -> Option<bool> {
         let mut buffer = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(runs) = &mut *buffer
-            && runs.add(batch).is_none()
-        {
+        let runs = buffer.as_mut()?;
+        if runs.add(batch, defaults).is_none() {
             *buffer = None;
+            return None;
         }
-        buffer
-            .as_ref()
-            .is_some_and(|r| r.rows >= RUN_ROWS || r.input_bytes() >= RUN_BYTES)
+        Some(runs.rows >= RUN_ROWS || runs.input_bytes() >= runs.run_bytes())
     }
 }
 
 pub(crate) struct FileBuilder {
     owner: Arc<IndexWriter>,
     runs: Arc<Buffer>,
+}
+
+impl Layout {
+    /// The Iceberg size remainder includes Bloom filters. When the page indexes
+    /// follow them, a later row selection can skip those filters in the same GET.
+    /// Keep only hints that narrow a bounded read by more than the Parquet magic.
+    fn note_page_index(&mut self, file: &DataFile, index: Option<Range<u64>>) {
+        if let Some(index) = index
+            && index.start < index.end
+            && index.end <= self.data_size
+            && let Some(estimate) = file.parquet_index_hint()
+            && let Ok(suffix) = u32::try_from(self.data_size - index.start)
+            && (8..estimate.saturating_sub(4)).contains(&(suffix as usize))
+        {
+            self.parquet_suffix = std::num::NonZeroU32::new(suffix);
+        }
+    }
 }
 
 impl FileBuilder {
@@ -366,12 +422,7 @@ impl FileBuilder {
         }
     }
 
-    pub(crate) async fn publish(
-        self: Arc<Self>,
-        store: &Arc<dyn ObjectStore>,
-        file: &DataFile,
-    ) -> Option<usize> {
-        let path = url_to_object_path(&parse_absolute_url(file.file_path())?).ok()?;
+    async fn finish(&self, layout: Layout) -> Option<(Vec<u8>, MemoryReservation)> {
         if !self.owner.enabled() {
             return None;
         }
@@ -380,52 +431,198 @@ impl FileBuilder {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()?;
-        if runs.total_rows() as u64 != file.record_count() {
+        if runs.total_rows() != layout.rows {
             return None;
         }
         let field = match runs.columns.as_slice() {
             [(id, _)] => *id,
             _ => 0,
         };
-        let layout = Layout::new(&path, file.file_size_in_bytes(), file.record_count())?;
         if field != layout.field {
             return None;
         }
-        let index = sidecar_path(&path)?;
-        let (bytes, memory) = tokio::task::spawn_blocking(move || runs.encode(layout))
+        tokio::task::spawn_blocking(move || runs.encode(layout))
             .await
-            .ok()??;
-        let length = bytes.len();
-        // The same uncommitted-file guard owns the data file and its companion.
-        // A slow or unsupported optional PUT must not stall ingestion indefinitely.
-        // Hold the reservation inside the upload task. It may still own the
-        // payload after cancellation, until the store finishes the request.
+            .ok()?
+    }
+
+    pub(crate) async fn publish(
+        self: Arc<Self>,
+        store: &Arc<dyn ObjectStore>,
+        file: &DataFile,
+        page_index: Option<Range<u64>>,
+    ) -> Option<super::TextIndex> {
+        let path = url_to_object_path(&parse_absolute_url(file.file_path())?).ok()?;
+        let mut layout = Layout::new(&path, file.file_size_in_bytes(), file.record_count())?;
+        layout.note_page_index(file, page_index);
+        let index = sidecar_path(&path)?;
+        let (bytes, memory) = self.finish(layout).await?;
+        let receipt = super::TextIndex::for_payload(&self.owner.config.fields, &bytes, None)?;
+        if IndexWriter::upload(store, &index, bytes, memory, true)
+            .await
+            .is_err()
+        {
+            // Avoid multiplying a store failure by the number of partitions.
+            self.owner.disabled.store(true, Ordering::Relaxed);
+            self.owner.discard();
+            return None;
+        }
+        Some(receipt)
+    }
+}
+
+impl IndexWriter {
+    /// Hold the reservation in the upload task even if the caller is cancelled.
+    /// Index reads use their own range cache. Staging the same bytes on disk would
+    /// pay for a HEAD on every PUT and populate blocks no lookup will ever use.
+    pub(crate) async fn upload(
+        store: &Arc<dyn ObjectStore>,
+        path: &object_store::path::Path,
+        bytes: Vec<u8>,
+        memory: MemoryReservation,
+        optional: bool,
+    ) -> object_store::Result<()> {
         let target = Arc::clone(store);
-        let key = index.clone();
-        let put = UncommittedFiles::upload(store, &index, true, async move {
+        let key = path.clone();
+        UncommittedFiles::upload(store, path, true, async move {
             let _memory = memory;
-            let write = target.put_opts(
-                &key,
-                bytes.into(),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            );
-            // Bound the PUT itself, including when its caller is cancelled.
+            let mut options = PutOptions::from(PutMode::Create);
+            options
+                .extensions
+                .insert(lakeserve_object_store::CacheFill::Bypass);
+            let write = target.put_opts(&key, bytes.into(), options);
+            if !optional {
+                return write.await;
+            }
+            // A stalled optional upload must not block ingestion indefinitely.
             tokio::time::timeout(Duration::from_secs(10), write)
                 .await
                 .map_err(|error| object_store::Error::Generic {
                     store: "Iceberg text index",
                     source: Box::new(error),
                 })?
-        });
-        if put.await.is_err() {
-            // Avoid multiplying a store failure by the number of partitions.
-            self.owner.disabled.store(true, Ordering::Relaxed);
-            self.owner.discard();
-            return None;
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Build from all physical rows, including rows hidden by deletes. Never use a logical
+    /// query scan here: its row order, filtering and delete application would change doc IDs.
+    pub(crate) async fn materialize(
+        self: &Arc<Self>,
+        store: &crate::io::StoreContext,
+        file: &DataFile,
+        schema: &crate::spec::Schema,
+        specs: &[crate::spec::PartitionSpec],
+    ) -> datafusion_common::Result<Option<(Vec<u8>, MemoryReservation)>> {
+        use std::collections::HashMap;
+
+        use datafusion_common::exec_datafusion_err;
+        use futures::TryStreamExt;
+        use lakeserve_common_datafusion::schema_evolution::field_default;
+        use parquet::arrow::ProjectionMask;
+        use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+
+        use crate::datasource::partition_defaults::IdentityPartitionDefaults;
+        use crate::datasource::type_converter::iceberg_field_to_arrow;
+        use crate::io::parquet_reader::ObjectStoreParquetReader;
+
+        let path = store.resolve_to_absolute_path(file.file_path())?;
+        let skip = |reason: &str| {
+            log::warn!("MATERIALIZE INDEX skipped {path}: {reason}");
+            Ok(None)
+        };
+        let limited =
+            || skip("cannot build a complete index within the token, size and memory limits");
+        let marker = match self.config.fields.as_slice() {
+            [field] => field.field_id,
+            _ => 0,
+        };
+        let mut layout =
+            Layout::for_field(&path, file.file_size_in_bytes, file.record_count, marker)
+                .ok_or_else(|| exec_datafusion_err!("Invalid physical row count for {path}"))?;
+        let reader = ObjectStoreParquetReader::new(
+            Arc::clone(&store.base),
+            path.clone(),
+            file.file_size_in_bytes,
+        )
+        .for_projection()
+        .await?;
+        let builder = ParquetRecordBatchStreamBuilder::new(reader).await?;
+        if builder.metadata().file_metadata().num_rows() != file.record_count as i64 {
+            return skip("Parquet row count differs from the Iceberg manifest");
         }
-        Some(length)
+        layout.note_page_index(
+            file,
+            lakeserve_common_datafusion::scan::page_index_range(builder.metadata()),
+        );
+        // A missing ID means a missing field only if all physical columns
+        // have unambiguous IDs. A reader might otherwise use a name mapping.
+        let mut physical = HashMap::new();
+        for (i, column) in builder.schema().fields().iter().enumerate() {
+            let Ok(Some(id)) = iceberg_field_id(column) else {
+                return skip("Parquet columns lack Iceberg field IDs");
+            };
+            if id <= 0 || physical.insert(id, i).is_some() {
+                return skip("invalid or repeated Iceberg field ID in Parquet");
+            }
+        }
+        if physical.is_empty() {
+            return skip("no physical columns in Parquet");
+        }
+        let mut roots = vec![];
+        let mut defaults = vec![];
+        let mut partition = None;
+        for field in &self.config.fields {
+            if let Some(&root) = physical.get(&field.field_id) {
+                roots.push(root);
+                continue;
+            }
+            // Follow the scan's precedence for omitted columns: identity
+            // partition value, initial default, then null. Never match by
+            // name or substitute the current write default.
+            let partition = match &partition {
+                Some(known) => known,
+                None => {
+                    partition.insert(IdentityPartitionDefaults::from_file(file, specs, schema)?)
+                }
+            };
+            let source = schema
+                .field_by_id(field.field_id)
+                .ok_or_else(|| exec_datafusion_err!("Missing indexed field {}", field.field_id))?;
+            let arrow = partition.field(&iceberg_field_to_arrow(source)?)?;
+            let value = match field_default(&arrow)? {
+                Some(value) => value,
+                None if !source.required => ScalarValue::try_new_null(arrow.data_type())?,
+                None => return skip("required field has no value or initial default"),
+            };
+            defaults.push((field.field_id, value));
+        }
+        let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+        let mut batches = builder
+            .with_projection(mask)
+            .with_batch_size(8192)
+            .build()?;
+        let builder = self.file();
+        let Some(mut group) = builder.group() else {
+            return limited();
+        };
+        while let Some(batch) = batches.try_next().await? {
+            let Some(full) = group.push_with_defaults(&batch, &defaults) else {
+                return limited();
+            };
+            if full {
+                builder.append(group).await;
+                let Some(next) = builder.group() else {
+                    return limited();
+                };
+                group = next;
+            }
+        }
+        builder.append(group).await;
+        match builder.finish(layout).await {
+            Some(index) => Ok(Some(index)),
+            None => limited(),
+        }
     }
 }

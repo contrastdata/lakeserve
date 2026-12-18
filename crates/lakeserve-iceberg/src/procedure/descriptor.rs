@@ -18,6 +18,8 @@ pub(super) enum IcebergProcedureType {
     CherrypickSnapshot,
     /// Reorganizes data files, commonly compacting small files or sorting table data.
     RewriteDataFiles,
+    /// Builds the missing physical text indexes for a bounded set of data files.
+    MaterializeIndex,
     /// Rewrites and clusters manifests to reduce metadata and scan-planning cost.
     RewriteManifests,
     /// Finds and optionally deletes files that are not referenced by table metadata.
@@ -60,6 +62,7 @@ impl IcebergProcedureType {
         Self::SetCurrentSnapshot,
         Self::CherrypickSnapshot,
         Self::RewriteDataFiles,
+        Self::MaterializeIndex,
         Self::RewriteManifests,
         Self::RemoveOrphanFiles,
         Self::ExpireSnapshots,
@@ -91,6 +94,7 @@ impl IcebergProcedureType {
             Self::SetCurrentSnapshot => "set_current_snapshot",
             Self::CherrypickSnapshot => "cherrypick_snapshot",
             Self::RewriteDataFiles => "rewrite_data_files",
+            Self::MaterializeIndex => "materialize_index",
             Self::RewriteManifests => "rewrite_manifests",
             Self::RemoveOrphanFiles => "remove_orphan_files",
             Self::ExpireSnapshots => "expire_snapshots",
@@ -175,6 +179,29 @@ impl IcebergProcedureType {
                     ),
                 ],
                 vec![LakeProcedureField::new("statistics_file", string, false)],
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::MaterializeIndex => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("index_name", string),
+                    LakeProcedureParameter::optional("where", LakeProcedureDataType::SqlPredicate),
+                    LakeProcedureParameter::optional("max_files", long),
+                    LakeProcedureParameter::optional("max_bytes", long),
+                    LakeProcedureParameter::optional("dry_run", LakeProcedureDataType::Boolean),
+                    LakeProcedureParameter::optional("verify", LakeProcedureDataType::Boolean),
+                ],
+                lakeserve_common_datafusion::command::materialize_index_schema()
+                    .fields()
+                    .iter()
+                    .map(|field| {
+                        LakeProcedureField::new(
+                            field.name(),
+                            field.data_type().clone(),
+                            field.is_nullable(),
+                        )
+                    })
+                    .collect(),
                 LakeProcedureAccess::MetadataCommit,
             ),
             Self::RewriteDataFiles => (

@@ -24,7 +24,7 @@ pub mod snapshot;
 pub mod staged;
 pub mod statement;
 pub mod statistics_file;
-mod summary;
+pub(crate) mod summary;
 pub mod write;
 
 pub use action::*;

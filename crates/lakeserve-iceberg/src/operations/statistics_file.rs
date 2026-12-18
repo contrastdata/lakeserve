@@ -740,7 +740,7 @@ pub(crate) async fn read_puffin_footer(
 
 /// The blobs that a Puffin footer, magic to magic, lists. A compressed footer lists none that
 /// are read.
-fn puffin_blobs(footer: &[u8]) -> Result<Vec<PuffinBlob>> {
+pub(crate) fn puffin_blobs(footer: &[u8]) -> Result<Vec<PuffinBlob>> {
     let invalid = || DataFusionError::Execution("invalid Puffin footer".to_string());
     let length = footer.len();
     if length < 16 || &footer[..4] != PUFFIN_MAGIC || &footer[length - 4..] != PUFFIN_MAGIC {
