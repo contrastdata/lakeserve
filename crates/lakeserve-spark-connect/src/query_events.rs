@@ -171,6 +171,11 @@ impl Execution {
         drop(admitted);
     }
 
+    /// Resume work after yielding a place while waiting for input.
+    pub(crate) fn resume_admission(&self, permit: Box<dyn Send + Sync>) {
+        *self.admitted.lock().unwrap_or_else(PoisonError::into_inner) = Some(permit);
+    }
+
     /// The execution, counted as `operation` of its session while it lasts.
     pub(crate) fn with_operation(mut self, operation: Option<RunningOperation>) -> Self {
         self._operation = operation;

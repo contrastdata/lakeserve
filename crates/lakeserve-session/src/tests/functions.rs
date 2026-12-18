@@ -20,7 +20,7 @@ const REVIEWED: &str = include_str!("reviewed_functions.txt");
 
 /// Calls of the scalar functions that plans can name and that a session does not list, which
 /// have no examples of their own.
-const UNLISTED: [(&str, &str); 18] = [
+const UNLISTED: [(&str, &str); 21] = [
     (
         "approx_top_k_estimate",
         "SELECT approx_top_k_estimate(approx_top_k_accumulate(v)) FROM VALUES (1), (2) AS t(v)",
@@ -34,6 +34,12 @@ const UNLISTED: [(&str, &str); 18] = [
     ),
     ("bitwise_not", "SELECT bitwise_not(1)"),
     ("deep_size", "SELECT deep_size(array(1))"),
+    ("has_token", "SELECT has_token('paid-in-full', 'paid')"),
+    ("has_phrase", "SELECT has_phrase('paid-in-full', 'paid in')"),
+    (
+        "has_token_prefix",
+        "SELECT has_token_prefix('paid-in-full', 'pa')",
+    ),
     ("random_poisson", "SELECT random_poisson(1.0D)"),
     ("sum", "SELECT sum(v) FROM VALUES (1L), (2L) AS t(v)"),
     ("strpos", "SELECT strpos('abc', 'b')"),
@@ -239,6 +245,376 @@ async fn the_immutable_functions_that_plans_call_are_those_reviewed() -> Result<
          immutable: remove\n\n{}",
         gone.join("\n")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn has_token_on_an_unindexed_relation() -> Result<()> {
+    let tables = Tables::new()?;
+    let query = "SELECT id, has_token(message, 'paid'), has_token(message, word) FROM VALUES \
+                 (1, 'paid-in-full', 'full'), (2, 'unpaid', 'paid'), (3, 'Paid', 'Paid') \
+                 AS t(id, message, word) ORDER BY id";
+    assert_eq!(
+        rows_of(&tables.sql(query).await?)?,
+        ["1|true|true", "2|false|false", "3|false|true"]
+    );
+    let query = "SELECT has_token(NULL, 'paid') IS NULL AS null_message, \
+                 has_token('paid', NULL) IS NULL AS null_word";
+    assert_eq!(rows_of(&tables.sql(query).await?)?, ["true|true"]);
+    let query = "SELECT id, has_token_prefix(message, 'pa'), has_token_prefix(message, word) FROM VALUES \
+                 (1, 'fully-paid', 'full'), (2, 'unpaid', 'pa'), (3, 'Paid', 'Pa'), \
+                 (4, 'α_猫咪', '猫'), (5, 'ab cd', 'ab c'), (6, 'ok', '') \
+                 AS t(id, message, word) ORDER BY id";
+    assert_eq!(
+        rows_of(&tables.sql(query).await?)?,
+        [
+            "1|true|true",
+            "2|false|false",
+            "3|false|true",
+            "4|false|true",
+            "5|false|false",
+            "6|false|false",
+        ]
+    );
+    let query = "SELECT has_token_prefix(NULL, 'pa') IS NULL AS null_message, \
+                 has_token_prefix('paid', NULL) IS NULL AS null_word";
+    assert_eq!(rows_of(&tables.sql(query).await?)?, ["true|true"]);
+    let query = "SELECT has_phrase(NULL, 'a b') IS NULL AS no_text, \
+                 has_phrase('a b', NULL) IS NULL AS no_phrase, \
+                 has_phrase('abc_abc/abc-猫', 'abc abc 猫') AS repeated";
+    assert_eq!(rows_of(&tables.sql(query).await?)?, ["true|true|true"]);
+    let query = "SELECT id, has_phrase(msg, phrase) FROM VALUES \
+                 (1, 'unpaid-in-full', 'paid in'), (2, 'a b c', 'a c'), \
+                 (3, 'red/猫', 'red 猫'), (4, 'abc', '___') AS t(id, msg, phrase) ORDER BY id";
+    assert_eq!(
+        rows_of(&tables.sql(query).await?)?,
+        ["1|false", "2|false", "3|true", "4|false"]
+    );
+    Ok(())
+}
+
+fn indexed_tables() -> Result<Tables> {
+    let tables = Tables::new()?;
+    tables.set_text_indexes(true);
+    Ok(tables)
+}
+
+#[tokio::test]
+async fn disabling_text_indexes_preserves_definitions_and_reads_mixed_files() -> Result<()> {
+    let tables = Tables::new()?;
+    tables.set_text_indexes(false);
+    tables
+        .create("logs", "id INT, message STRING", "iceberg")
+        .await?;
+    let location = tables.dir.path().join("other");
+    let plain = format!(
+        "CREATE TABLE other (message STRING) USING iceberg LOCATION '{}' \
+        TBLPROPERTIES ('lakeserve.indexes.words' = 'message')",
+        location.display()
+    );
+    let ctas = format!(
+        "CREATE TABLE other USING iceberg LOCATION '{}' \
+        TBLPROPERTIES ('lakeserve.indexes.words' = 'message') AS SELECT 'disk' AS message",
+        location.display()
+    );
+    let create = "CREATE INDEX words ON logs USING text (message)";
+    for sql in [
+        plain.as_str(),
+        ctas.as_str(),
+        create,
+        "CREATE INDEX IF NOT EXISTS words ON logs USING text (message)",
+        "ALTER TABLE logs SET TBLPROPERTIES ('lakeserve.indexes.words' = 'message')",
+        "ALTER TABLE logs SET TBLPROPERTIES ('lakeserve.index.text.column' = 'message')",
+        "ALTER TABLE logs SET TBLPROPERTIES ('lakeserve.index.inverted.column' = 'id')",
+        "ALTER TABLE logs SET TBLPROPERTIES ('lakeserve.index.equality.column' = 'message')",
+    ] {
+        let Err(error) = tables.sql(sql).await else {
+            return Err(format!("{sql} succeeded with text indexes off").into());
+        };
+        assert!(
+            error.to_string().contains("iceberg.text_indexes = true"),
+            "{error}"
+        );
+    }
+    assert!(rows_of(&tables.sql("SHOW INDEXES FROM logs").await?)?.is_empty());
+    let dir = tables.dir.path().join("logs").join("data");
+    let companions = || -> Result<usize> {
+        let files = std::fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        Ok(files
+            .iter()
+            .filter(|f| f.path().extension().is_some_and(|s| s == "puffin"))
+            .count())
+    };
+
+    tables.set_text_indexes(true);
+    tables.sql(create).await?;
+    tables
+        .sql("INSERT INTO logs VALUES (1, 'disk full'), (2, 'ok')")
+        .await?;
+    assert_eq!(companions()?, 1);
+
+    tables.set_text_indexes(false);
+    tables
+        .sql("INSERT INTO logs VALUES (3, 'disk error')")
+        .await?;
+    assert_eq!(companions()?, 1);
+    assert_eq!(
+        rows_of(&tables.sql("SHOW INDEXES FROM logs").await?)?,
+        ["words|text|message"]
+    );
+    let sql = "SELECT id FROM logs WHERE has_token(message, 'disk') ORDER BY id";
+    let plan = tables
+        .dataframe(sql, PlanConfig::default())
+        .await?
+        .create_physical_plan()
+        .await?;
+    let rows =
+        datafusion::physical_plan::collect(Arc::clone(&plan), tables.session.task_ctx()).await?;
+    assert_eq!(rows_of(&rows)?, ["1", "3"]);
+    plan.apply(|node| {
+        if let Some(metrics) = node.metrics() {
+            assert!(
+                metrics
+                    .sum_by_name("equality_index_candidate_rows")
+                    .is_none()
+            );
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+
+    tables.set_text_indexes(true);
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["1", "3"]);
+    tables.sql("INSERT INTO logs VALUES (4, 'disk')").await?;
+    assert_eq!(companions()?, 2);
+    tables.set_text_indexes(false);
+    tables.sql("DROP INDEX words ON logs").await?;
+    assert!(rows_of(&tables.sql("SHOW INDEXES FROM logs").await?)?.is_empty());
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["1", "3", "4"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn inverted_index_signed_keys_preserve_duplicate_rows_and_nulls() -> Result<()> {
+    let tables = indexed_tables()?;
+    tables
+        .create("orders", "id INT, customer_id BIGINT", "iceberg")
+        .await?;
+    tables
+        .sql("CREATE INDEX by_customer ON orders USING text (customer_id)")
+        .await?;
+    tables.sql("INSERT INTO orders VALUES (1, -42), (2, NULL), (3, 42), (4, -42), (5, 9223372036854775807)").await?;
+    let plan = tables
+        .dataframe(
+            "SELECT id FROM orders WHERE customer_id = -42 ORDER BY id",
+            PlanConfig::default(),
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let rows =
+        datafusion::physical_plan::collect(Arc::clone(&plan), tables.session.task_ctx()).await?;
+    assert_eq!(rows_of(&rows)?, ["1", "4"]);
+    let mut candidates = 0;
+    plan.apply(|node| {
+        if let Some(metrics) = node.metrics()
+            && let Some(count) = metrics.sum_by_name("equality_index_candidate_rows")
+        {
+            candidates += count.as_usize();
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(candidates, 2);
+    let query = "SELECT id FROM orders WHERE customer_id = 9223372036854775807";
+    assert_eq!(rows_of(&tables.sql(query).await?)?, ["5"]);
+    let query = "SELECT id FROM orders WHERE customer_id IS NULL";
+    assert_eq!(rows_of(&tables.sql(query).await?)?, ["2"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn has_token_uses_iceberg_text_index_and_keeps_residual_filters() -> Result<()> {
+    let tables = indexed_tables()?;
+    tables
+        .create("t", "id INT, message STRING", "iceberg")
+        .await?;
+    tables
+        .sql("CREATE INDEX words ON t USING text (message)")
+        .await?;
+    tables
+        .sql(
+            "INSERT INTO t VALUES (1, 'unpaid'), (2, 'paid twice paid'), \
+              (3, NULL), (4, 'paid-in-full'), (5, 'Paid')",
+        )
+        .await?;
+
+    // Two distinct physical rows contain the token. The ordinary SQL predicate
+    // must still discard the first one, and a full scan would have no candidates metric.
+    let plan = tables
+        .dataframe(
+            "SELECT id FROM t WHERE has_token(message, 'paid') AND id % 3 = 1",
+            PlanConfig::default(),
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let rows =
+        datafusion::physical_plan::collect(Arc::clone(&plan), tables.session.task_ctx()).await?;
+    assert_eq!(rows_of(&rows)?, ["4"]);
+    let mut candidates = 0;
+    plan.apply(|node| {
+        if let Some(metrics) = node.metrics()
+            && let Some(count) = metrics.sum_by_name("equality_index_candidate_rows")
+        {
+            candidates += count.as_usize();
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(candidates, 2);
+
+    // The other branch of OR must be able to return a row outside the postings.
+    let query = "SELECT id FROM t WHERE has_token(message, 'paid') OR id = 1 ORDER BY id";
+    assert_eq!(rows_of(&tables.sql(query).await?)?, ["1", "2", "4"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_index_requires_a_supported_type_even_if_the_index_exists() -> Result<()> {
+    let tables = indexed_tables()?;
+    tables
+        .create("tickets", "message STRING", "iceberg")
+        .await?;
+
+    for guard in ["", "IF NOT EXISTS "] {
+        let prefix = format!("CREATE INDEX {guard}words ON tickets");
+        for (clause, reason) in [
+            ("", "requires an index type"),
+            (" USING", "requires an index type"),
+            (" USING btree", "Unknown index type 'btree'"),
+            (" USING fingerprint", "Unknown index type 'fingerprint'"),
+        ] {
+            let sql = format!("{prefix}{clause} (message)");
+            let Err(error) = tables.sql(&sql).await else {
+                return Err(format!("{sql} succeeded").into());
+            };
+            let message = error.to_string();
+            assert!(message.contains(reason), "{message}");
+            assert!(message.contains("Only text is supported"), "{message}");
+            assert!(
+                message.contains(&format!("{prefix} USING text (message)")),
+                "{message}"
+            );
+        }
+        // The failed statements must leave the name available on the first pass.
+        tables
+            .sql(&format!("{prefix} USING TeXt (message)"))
+            .await?;
+    }
+    tables.sql("DROP INDEX words ON tickets").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn text_index_ddl_is_table_local_and_never_changes_exact_equality() -> Result<()> {
+    let tables = indexed_tables()?;
+    tables
+        .create(
+            "logs",
+            "n INT, trace STRING, message STRING, cost DOUBLE",
+            "iceberg",
+        )
+        .await?;
+    tables.create("flat", "message STRING", "parquet").await?;
+    for sql in [
+        "CREATE INDEX trace_key ON logs USING text (trace)",
+        "CREATE INDEX words ON logs USING text (message)",
+        "CREATE INDEX IF NOT EXISTS words ON logs USING text (trace)",
+        "DROP INDEX IF EXISTS missing ON logs",
+    ] {
+        tables.sql(sql).await?;
+    }
+    for sql in [
+        "CREATE INDEX words ON logs USING text (n)",
+        "CREATE INDEX other ON logs USING text (message)",
+        "CREATE INDEX bad ON flat USING text (message)",
+        "CREATE INDEX bad ON logs USING text (missing)",
+        "CREATE INDEX bad ON logs USING text (cost)",
+        "CREATE INDEX bad ON logs USING text (n, message)",
+        "CREATE INDEX bad ON logs USING text (n) OPTIONS ('tokenizer' = 'raw')",
+        "CREATE INDEX bad ON logs USING text (n OPTIONS ('key' = 'value'))",
+        "DROP INDEX missing ON logs",
+    ] {
+        assert!(tables.sql(sql).await.is_err(), "{sql}");
+    }
+    tables
+        .sql("CREATE INDEX by_id ON logs USING text (n)")
+        .await?;
+    assert_eq!(
+        rows_of(&tables.sql("SHOW INDEXES FROM logs").await?)?,
+        ["by_id|text|n", "trace_key|text|trace", "words|text|message"]
+    );
+    assert!(rows_of(&tables.sql("SHOW INDEXES FROM flat").await?)?.is_empty());
+    tables
+        .sql(
+            "INSERT INTO logs VALUES (1, 'abc', 'timeout', 1.5), \
+        (2, 'abc', 'timeout timeout', 1.5), (3, 'def', 'timeout!', 1.5), \
+        (4, NULL, NULL, 1.5), (5, 'ghi', '!!!', 1.5), (6, 'ghi', '', 1.5)",
+        )
+        .await?;
+    for (condition, count) in [
+        ("message = 'timeout'", "1"),
+        ("message = 'timeout!'", "1"),
+        ("message = '!!!'", "1"),
+        ("message = ''", "1"),
+        ("trace = 'abc!'", "0"),
+        ("trace IN ('abc', 'abc', 'def')", "3"),
+        ("message IN ('timeout', 'timeout!', 'timeout!')", "2"),
+        ("has_token(message, 'timeout') AND trace = 'abc'", "2"),
+        ("has_token(message, 'timeout') OR trace = 'abc'", "3"),
+        (
+            "has_token_prefix(message, 'time') AND NOT has_token(message, 'out')",
+            "3",
+        ),
+        (
+            "has_token_prefix(trace, 'a') OR has_token(message, 'timeout')",
+            "3",
+        ),
+        ("trace LIKE 'ab%'", "2"),
+        ("n = 4 AND NOT has_token(message, 'timeout')", "0"),
+        ("n = 4 AND NOT has_token_prefix(message, 'time')", "0"),
+        (
+            "has_token(message, 'timeout') AND NOT (message = 'timeout')",
+            "2",
+        ),
+        ("NOT has_token(message, 'timeout')", "2"),
+        (
+            "(n = 2 OR trace = 'def') AND has_token(message, 'timeout')",
+            "2",
+        ),
+        ("trace = 'def' OR message = 'timeout'", "2"),
+        ("message = 'timeout!' AND has_token(trace, 'abc')", "0"),
+    ] {
+        let sql = format!("SELECT count(*) FROM logs WHERE {condition}");
+        assert_eq!(rows_of(&tables.sql(&sql).await?)?, [count], "{condition}");
+    }
+    tables
+        .sql("ALTER TABLE logs RENAME COLUMN trace TO renamed")
+        .await?;
+    tables.sql("DROP INDEX words ON logs").await?;
+    tables.sql("DROP INDEX IF EXISTS words ON logs").await?;
+    assert_eq!(
+        rows_of(&tables.sql("SHOW INDEXES ON logs").await?)?,
+        ["by_id|text|n", "trace_key|text|renamed"]
+    );
+    tables
+        .sql("INSERT INTO logs VALUES (7, 'abc', 'timeout', 0.5)")
+        .await?;
+    let query =
+        "SELECT n FROM logs WHERE renamed = 'abc' AND has_token(message, 'timeout') ORDER BY n";
+    assert_eq!(rows_of(&tables.sql(query).await?)?, ["1", "2", "7"]);
+    tables.sql("DROP INDEX trace_key ON logs").await?;
+    tables.sql("ALTER TABLE logs DROP COLUMN n").await?;
+    assert!(tables.sql("DROP INDEX by_id ON logs").await.is_err());
+    assert!(rows_of(&tables.sql("SHOW INDEXES FROM logs").await?)?.is_empty());
     Ok(())
 }
 

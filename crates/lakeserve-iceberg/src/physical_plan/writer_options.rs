@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use datafusion_common::{DataFusionError, Result};
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::operations::write::config::VariantShreddingConfig;
 use crate::options::r#gen::IcebergWriteOptions;
+use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::write_requirements::WriteRequirements;
 
 /// The zstd level of data files whose table sets no `write.parquet.compression-level`:
@@ -49,6 +51,14 @@ pub struct VariantShreddingOptionPresence {
     variant_inference_buffer_size: bool,
 }
 
+/// Per-write overrides for the table's Parquet defaults. Only column names,
+/// never sample rows, travel with the physical plan.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SampledEncoding {
+    pub(crate) uncompressed: Vec<String>,
+    pub(crate) plain: Vec<String>,
+}
+
 /// Options for the Iceberg writer execution plan.
 /// This is a subset of `IcebergWriteOptions` containing only the fields used
 /// during physical writing. It derives serde for use in the physical plan.
@@ -65,6 +75,9 @@ pub struct IcebergWriterExecOptions {
     pub target_file_size_bytes: Option<u64>,
     pub compression_codec: Option<String>,
     pub compression_level: Option<String>,
+    /// None leaves compression decisions to individual files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_encoding: Option<SampledEncoding>,
     pub merge_schema: bool,
     pub overwrite_schema: bool,
     /// Whether the input's new columns and type changes evolve the table schema, as
@@ -84,6 +97,9 @@ pub struct IcebergWriterExecOptions {
     /// write commits, and how.
     #[serde(default)]
     pub statistics: Option<WriteStatisticsOptions>,
+    /// The coordinator's opt-in, carried to writers with the physical plan.
+    #[serde(default)]
+    pub text_indexes: bool,
     /// Whether the input carries the row lineage columns of the rows it rewrites, which a
     /// format version 3 table keeps: `rewrite_data_files` moves rows without changing them.
     #[serde(default)]
@@ -129,6 +145,7 @@ impl Default for IcebergWriterExecOptions {
             target_file_size_bytes: None,
             compression_codec: None,
             compression_level: None,
+            sampled_encoding: None,
             merge_schema: false,
             overwrite_schema: false,
             evolve_schema: false,
@@ -142,6 +159,7 @@ impl Default for IcebergWriterExecOptions {
             variant_inference_buffer_size_explicit: false,
             target_file_size: 134_217_728,
             statistics: None,
+            text_indexes: false,
             rewrite_lineage: false,
             max_rows: None,
             batch_rows: None,
@@ -160,6 +178,7 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
             target_file_size_bytes: options.target_file_size_bytes,
             compression_codec: options.compression_codec,
             compression_level: options.compression_level,
+            sampled_encoding: None,
             merge_schema: options.merge_schema,
             overwrite_schema: options.overwrite_schema,
             evolve_schema: false,
@@ -173,6 +192,7 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
             variant_inference_buffer_size_explicit: false,
             target_file_size: 134_217_728,
             statistics: None,
+            text_indexes: false,
             rewrite_lineage: false,
             max_rows: None,
             batch_rows: None,
@@ -182,6 +202,42 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
 }
 
 impl IcebergWriterExecOptions {
+    pub(crate) fn for_session(
+        session: &dyn datafusion::catalog::Session,
+        options: IcebergWriteOptions,
+        presence: VariantShreddingOptionPresence,
+    ) -> Self {
+        let mut writer = Self::from(options);
+        writer.apply_variant_shredding_option_presence(presence);
+        writer.text_indexes =
+            crate::cache::IcebergMetadataCache::text_indexes_enabled(session.config());
+        writer
+    }
+
+    /// Use the pinned table properties throughout planning and execution. Only
+    /// a new table takes its properties from the write itself.
+    pub(super) fn properties<'a>(
+        &self,
+        context: &'a IcebergWriteContext,
+    ) -> Cow<'a, HashMap<String, String>> {
+        let mut properties = match &context.base_table {
+            Some(base) => Cow::Borrowed(&base.properties),
+            None => Cow::Owned(self.table_properties.iter().cloned().collect()),
+        };
+        // Ignore disabled indexes when estimating and writing Parquet pages.
+        // Keep the definitions in the table metadata for enabled servers.
+        if !self.text_indexes
+            && properties
+                .keys()
+                .any(|key| crate::equality_index::index_property(key))
+        {
+            properties
+                .to_mut()
+                .retain(|key, _| !crate::equality_index::index_property(key));
+        }
+        properties
+    }
+
     pub fn target_file_size(&self, properties: &HashMap<String, String>) -> Result<u64> {
         let size = self.target_file_size_bytes.map(Ok).unwrap_or_else(|| {
             properties
@@ -286,6 +342,17 @@ impl IcebergWriterExecOptions {
             }
             Ok(value)
         };
+        // Sparse hits still read whole data pages in projected columns.
+        // Keep dictionary sizing independent: repeated dimensions can share
+        // one dictionary across many such pages.
+        let (page_bytes, page_rows) = if crate::equality_index::configured_columns(properties)
+            .next()
+            .is_some()
+        {
+            (64 * 1024, 1024)
+        } else {
+            (1024 * 1024, 20_000)
+        };
         // Lists and maps take the Parquet spec's level names (`element`, `key_value`), as
         // Iceberg Java writes them.
         // Bloom filters follow the last row group, before the footer, as Iceberg Java's writer
@@ -301,8 +368,8 @@ impl IcebergWriterExecOptions {
                 "write.parquet.row-group-size-bytes",
                 128 * 1024 * 1024,
             )?))
-            .set_data_page_size_limit(positive("write.parquet.page-size-bytes", 1024 * 1024)?)
-            .set_data_page_row_count_limit(positive("write.parquet.page-row-limit", 20_000)?)
+            .set_data_page_size_limit(positive("write.parquet.page-size-bytes", page_bytes)?)
+            .set_data_page_row_count_limit(positive("write.parquet.page-row-limit", page_rows)?)
             .set_dictionary_page_size_limit(positive(
                 "write.parquet.dict-size-bytes",
                 DEFAULT_DICTIONARY_PAGE_BYTES,
@@ -397,6 +464,19 @@ impl IcebergWriterExecOptions {
     }
 }
 
+/// An optional second trigger for starting another encoder on unordered data.
+pub(crate) fn bytes_per_encoder(properties: &HashMap<String, String>) -> Result<Option<usize>> {
+    const KEY: &str = "write.parquet.bytes-per-encoder";
+    let Some(value) = properties.get(KEY) else {
+        return Ok(None);
+    };
+    let bytes = parse_usize_property(KEY, value)?;
+    if bytes == 0 {
+        return datafusion_common::plan_err!("Iceberg {KEY} must be positive");
+    }
+    Ok(Some(bytes))
+}
+
 /// Whether a table's data files leave uncompressed the columns their codec barely shrinks,
 /// `write.parquet.adaptive-compression.enabled`.
 pub(crate) fn adaptive_compression(properties: &HashMap<String, String>) -> Result<bool> {
@@ -449,8 +529,8 @@ const MAX_DEFAULT_BLOOM_FILTER_COLUMNS: usize = 32;
 /// unless `write.parquet.bloom-filter-enabled.default` is false, the first
 /// [`MAX_DEFAULT_BLOOM_FILTER_COLUMNS`] top-level columns of the types that point lookups filter
 /// on by equality (integers, strings, UUIDs and binaries), other than those the table already
-/// prunes on without one: the leading column of its sort order, which file bounds narrow, and
-/// the sources of identity partitions, constant in each file. A column that
+/// prunes on without one. Skip the leading sort column, identity partition sources
+/// and columns covered by a file-local text index. A column that
 /// `write.parquet.bloom-filter-enabled.column.<name>` names keeps the table's setting.
 ///
 /// With enough history, an opted-in table filters only its recurring eligible lookup columns.
@@ -490,10 +570,14 @@ pub(crate) fn default_bloom_filter_columns(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let indexed = crate::equality_index::configured_columns(properties)
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>();
     let eligible = schema
         .fields()
         .iter()
         .filter(|field| Some(field.id) != leading && !constant.contains(&field.id))
+        .filter(|field| !indexed.contains(&field.name.as_str()))
         .filter(|field| {
             matches!(
                 field.field_type.as_ref(),
@@ -585,6 +669,20 @@ mod tests {
     use parquet::schema::types::ColumnPath;
 
     use super::*;
+
+    #[test]
+    fn encoder_byte_threshold_is_opt_in_and_must_be_positive() -> Result<()> {
+        let mut props = HashMap::new();
+        assert_eq!(bytes_per_encoder(&props)?, None);
+        let key = "write.parquet.bytes-per-encoder";
+        for value in ["0", "-1", "2MiB", "18446744073709551616"] {
+            props.insert(key.to_string(), value.to_string());
+            assert!(bytes_per_encoder(&props).is_err());
+        }
+        props.insert(key.to_string(), "2097152".to_string());
+        assert_eq!(bytes_per_encoder(&props)?, Some(2 << 20));
+        Ok(())
+    }
 
     #[test]
     #[expect(clippy::unwrap_used)]
@@ -768,6 +866,57 @@ mod tests {
     }
 
     #[test]
+    fn point_lookup_pages_respect_explicit_iceberg_settings() -> Result<()> {
+        let options = IcebergWriterExecOptions::default();
+        let mut table = HashMap::from([(
+            crate::equality_index::COLUMN.to_string(),
+            "trace_id".to_string(),
+        )]);
+        let indexed = options.parquet_properties(&table, &[])?;
+        assert_eq!(indexed.data_page_size_limit(), 64 * 1024);
+        assert_eq!(indexed.data_page_row_count_limit(), 1024);
+        assert_eq!(
+            indexed.dictionary_page_size_limit(),
+            DEFAULT_DICTIONARY_PAGE_BYTES
+        );
+        assert_eq!(indexed.max_row_group_bytes(), Some(128 * 1024 * 1024));
+        table.insert("write.parquet.page-size-bytes".into(), "262144".into());
+        table.insert("write.parquet.page-row-limit".into(), "4096".into());
+        table.insert("write.parquet.dict-size-bytes".into(), "131072".into());
+        let custom = options.parquet_properties(&table, &[])?;
+        assert_eq!(custom.data_page_size_limit(), 262144);
+        assert_eq!(custom.data_page_row_count_limit(), 4096);
+        assert_eq!(custom.dictionary_page_size_limit(), 131072);
+        let disabled = HashMap::from([(crate::equality_index::COLUMN.to_string(), String::new())]);
+        let standard = options.parquet_properties(&disabled, &[])?;
+        assert_eq!(standard.data_page_size_limit(), 1024 * 1024);
+        assert_eq!(standard.data_page_row_count_limit(), 20_000);
+        assert_eq!(
+            standard.dictionary_page_size_limit(),
+            DEFAULT_DICTIONARY_PAGE_BYTES
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inverted_indexes_keep_dictionaries_across_small_pages() -> Result<()> {
+        use crate::equality_index::{INVERTED_COLUMN, TEXT_COLUMN};
+
+        let options = IcebergWriterExecOptions::default();
+        for key in [INVERTED_COLUMN, TEXT_COLUMN] {
+            let table = HashMap::from([(key.to_string(), "value".to_string())]);
+            let settings = options.parquet_properties(&table, &[])?;
+            assert_eq!(settings.data_page_size_limit(), 64 * 1024);
+            assert_eq!(settings.data_page_row_count_limit(), 1024);
+            assert_eq!(
+                settings.dictionary_page_size_limit(),
+                DEFAULT_DICTIONARY_PAGE_BYTES
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tables_can_turn_the_delta_encodings_off() -> Result<()> {
         let options = IcebergWriterExecOptions::default();
         let column = ColumnPath::from("c");
@@ -892,6 +1041,38 @@ mod tests {
                 "{column}"
             );
         }
+        // An inverted index displaces the automatic filter, even for a
+        // preferred lookup field. Explicit Parquet requests still apply.
+        let mut indexed = properties.clone();
+        indexed.insert("lakeserve.indexes.lookup".into(), "session".into());
+        indexed.insert("lakeserve.indexes.by_user".into(), "user_id".into());
+        let defaults = |properties: &HashMap<String, String>| {
+            default_bloom_filter_columns(
+                properties,
+                &schema,
+                &SortOrder::unsorted_order(),
+                None,
+                &[2, 3, 4],
+            )
+        };
+        assert_eq!(defaults(&indexed)?, ["region"]);
+        indexed.insert(
+            format!("{BLOOM_FILTER_ENABLED_PREFIX}session"),
+            "true".into(),
+        );
+        let props = IcebergWriterExecOptions::default()
+            .parquet_properties(&indexed, &defaults(&indexed)?)?;
+        assert!(
+            props
+                .bloom_filter_properties(&ColumnPath::from("session"))
+                .is_some()
+        );
+        assert!(
+            props
+                .bloom_filter_properties(&ColumnPath::from("user_id"))
+                .is_none()
+        );
+
         // A table turns the default off, keeping the columns it names.
         properties.insert(BLOOM_FILTER_DEFAULT.to_string(), "false".to_string());
         let columns = default_bloom_filter_columns(

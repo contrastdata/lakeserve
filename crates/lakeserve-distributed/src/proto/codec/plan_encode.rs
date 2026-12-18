@@ -337,6 +337,9 @@ impl RemoteExecutionCodec {
                         .transpose()?;
                     let (struct_field_matching, timezone_mode) =
                         Self::parquet_schema_evolution_modes(file_scan)?;
+                    let (position_deletes, row_selections) = Self::try_encode_file_selections(
+                        file_scan.file_groups.iter().flat_map(FileGroup::iter),
+                    )?;
                     NodeKind::Parquet(r#gen::ParquetExecNode {
                         base_config,
                         options,
@@ -354,7 +357,8 @@ impl RemoteExecutionCodec {
                             .iter()
                             .map(try_encode_field_ref)
                             .collect::<Result<Vec<_>>>()?,
-                        position_deletes: Self::try_encode_position_deletes(file_scan)?,
+                        position_deletes,
+                        row_selections,
                         statistics_bounds: parquet_source.statistics_bounds(),
                         steered: lakeserve_common_datafusion::scan::steered(file_scan).map(
                             |steered| r#gen::SteeredScanTag {
@@ -585,6 +589,11 @@ impl RemoteExecutionCodec {
                 write_context_json,
             })
         } else if let Some(iceberg_commit_exec) = node.downcast_ref::<IcebergCommitExec>() {
+            if iceberg_commit_exec.has_buffered_state() {
+                return plan_err!(
+                    "only the coordinator may publish buffered files or producer checkpoints"
+                );
+            }
             let input = try_encode_physical_plan_with_converter(
                 self,
                 proto_converter,

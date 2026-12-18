@@ -7,8 +7,9 @@ use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_source::datasource::{DataSourceRegistry, is_lakehouse_format};
 use lakeserve_source::lakesource::{
-    LakeSourceCreateTableColumn, LakeSourceCreateTableInfo, LakeSourceCreateTableResult,
-    LakeSourcePurgeTableInfo, StagedTableMetadata, delete_files,
+    IndexOperation, LakeSourceCreateTableColumn, LakeSourceCreateTableInfo,
+    LakeSourceCreateTableResult, LakeSourcePurgeTableInfo, StagedTableMetadata, delete_files,
+    is_text_index_property,
 };
 use serde::{Deserialize, Serialize};
 
@@ -522,6 +523,16 @@ impl CatalogCommand {
                     }
                     _ => (None, None),
                 };
+                if matches!(options, AlterTableOptions::Index(_))
+                    && (location.is_none()
+                        || !format
+                            .as_deref()
+                            .is_some_and(|f| f.eq_ignore_ascii_case("iceberg")))
+                {
+                    return Err(CatalogError::NotSupported(
+                        "[UNSUPPORTED_FEATURE.TABLE_OPERATION] Indexes require an Iceberg table with a location".into(),
+                    ));
+                }
                 if matches!(options, AlterTableOptions::AlterSnapshotReference { .. })
                     && (location.is_none()
                         || !format
@@ -599,6 +610,18 @@ impl CatalogCommand {
                             "unknown lake source '{format}' for storage-backed ALTER TABLE: {e}"
                         ))
                     })?;
+                    // Local and REST catalogs can commit an alteration directly. Check
+                    // before dispatch, leaving DROP, UNSET and schema changes available.
+                    if matches!(
+                        &options,
+                        AlterTableOptions::Index(IndexOperation::Create { .. })
+                    ) || matches!(&options, AlterTableOptions::SetTableProperties { properties }
+                            if properties.iter().any(|(key, _)| is_text_index_property(key)))
+                    {
+                        lake_source
+                            .validate_text_index(ctx.session_config())
+                            .map_err(|e| CatalogError::NotSupported(e.to_string()))?;
+                    }
                     let storage_operation = (&options).into();
                     let lakehouse_table = manager
                         .resolve_lakehouse_table_status(
@@ -1123,6 +1146,18 @@ async fn prepare_create_table_storage_metadata<C: SessionExtensionAccessor>(
         }
         Err(CatalogError::NotFound(_, _)) => {}
         Err(err) => return Err(err),
+    }
+
+    if is_lakehouse_format(&options.format)
+        && options
+            .properties
+            .iter()
+            .any(|(key, _)| is_text_index_property(key))
+    {
+        ctx.extension::<DataSourceRegistry>()?
+            .get_lake_source(&options.format)?
+            .validate_text_index(&ctx.session_config())
+            .map_err(|e| CatalogError::NotSupported(e.to_string()))?;
     }
 
     let create_plan = manager

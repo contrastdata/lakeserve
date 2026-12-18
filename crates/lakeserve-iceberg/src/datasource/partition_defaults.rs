@@ -5,7 +5,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::{
-    DefaultParquetFileReaderFactory, DeferredParquetRowSelection,
+    DefaultParquetFileReaderFactory, DeferredParquetRowSelection, ParquetRowSelection,
 };
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource,
@@ -18,13 +18,15 @@ use datafusion::physical_expr::utils::Guarantee;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+use datafusion_common::parquet_config::RowGroupRangeAssignment;
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err, plan_datafusion_err};
+use datafusion_datasource::FileRange;
 use datafusion_datasource::file::FileSource;
 use datafusion_pruning::PruningPredicateBuilder;
 use lakeserve_common_datafusion::scan::{
     BloomPruning, ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds,
-    IndexHints, ParquetPlanning, ParquetScanMetadata, PlannedReads, Sampling, ScanTable,
-    ValueFrequencies, plan_parquet_files,
+    IndexHints, ParquetPlanning, ParquetReaderFactoryProvider, ParquetScanMetadata, PlannedReads,
+    Sampling, ScanTable, ValueFrequencies, is_scoped_store_url, plan_parquet_files,
 };
 use lakeserve_common_datafusion::schema_evolution::{
     FIELD_DEFAULT_METADATA_KEY, SchemaEvolutionCastColumnExpr, StructFieldMatching,
@@ -166,6 +168,18 @@ pub(super) async fn create_data_scan(
         });
         let field_id_schema = Some(Arc::clone(config.file_schema()));
         let store_url: &url::Url = config.object_store_url.as_ref();
+        let local_files = store_url.scheme() == "file";
+        let probe_cache = if pruning.is_some()
+            && !local_files
+            && !is_scoped_store_url(&config.object_store_url)
+        {
+            session
+                .config()
+                .get_extension::<ParquetReaderFactoryProvider>()
+                .and_then(|provider| provider.probe_cache.as_ref()?(&store))
+        } else {
+            None
+        };
         repeatable = pruning.is_none() && sampling.is_none() && !limited;
         config.file_groups = plan_parquet_files(
             config.file_groups,
@@ -175,7 +189,8 @@ pub(super) async fn create_data_scan(
             session.config_options().execution.meta_fetch_concurrency,
             ParquetPlanning {
                 bloom_pruning: pruning.as_ref(),
-                local_files: store_url.scheme() == "file",
+                local_files,
+                probe_cache,
                 sampling,
                 field_id_schema,
                 index_hints,
@@ -282,11 +297,56 @@ fn bloom_filter_can_test(value: &ScalarValue) -> bool {
     }
 }
 
+/// Bound scheduling by the first and last candidate row groups. The Parquet reader
+/// intersects the range with the full, file-relative selection, including any gaps.
+fn candidate_range(
+    candidates: &ParquetRowSelection,
+    metadata: &ParquetScanMetadata,
+    file_size: u64,
+) -> Option<FileRange> {
+    let groups = &metadata.row_groups;
+    if groups.len() < 2 || candidates.selection().as_mask().is_some() {
+        return None;
+    }
+    let mut first = None;
+    let (mut last, mut rows) = (0, 0u64);
+    for run in candidates.selection().iter() {
+        if !run.skip {
+            first.get_or_insert(rows);
+        }
+        rows = rows.checked_add(run.row_count as u64)?;
+        if !run.skip {
+            last = rows;
+        }
+    }
+    let first = first?;
+    let size = i64::try_from(file_size).ok()?;
+    let (mut start, mut end) = (0, size);
+    let (mut position, mut previous) = (0u64, -1);
+    for group in groups {
+        if group.offset <= previous || group.offset >= size {
+            return None;
+        }
+        previous = group.offset;
+        if position <= first {
+            start = group.offset;
+        }
+        if position >= last {
+            end = end.min(group.offset);
+        }
+        position = position.checked_add(group.num_rows)?;
+    }
+    if position != rows || start >= end || (start == groups.first()?.offset && end == size) {
+        return None;
+    }
+    Some(FileRange { start, end })
+}
+
 /// Drops the partition defaults consumed here, keeping what later planning and the scan read:
 /// the row groups that splits follow, the reads that tasks ship to workers, the samples and value
 /// frequencies that filter estimates read, the rows that the file's deletes leave, the buckets
 /// that a scan may be read in, and the bounds by which a join's keys may rule the file out.
-fn retain_planning_extensions(file: &mut PartitionedFile) {
+fn retain_planning_extensions(file: &mut PartitionedFile, by_start: bool) {
     let buckets = file.extensions.get_arc::<FileBuckets>();
     let bounds = file.extensions.get_arc::<FileBounds>();
     let metadata = file.extensions.get_arc::<ParquetScanMetadata>();
@@ -294,6 +354,13 @@ fn retain_planning_extensions(file: &mut PartitionedFile) {
     let samples = file.extensions.get_arc::<ColumnSamples>();
     let frequencies = file.extensions.get_arc::<ValueFrequencies>();
     let groups = file.extensions.get_arc::<ColumnGroupStatistics>();
+    let candidates = file.extensions.get_arc::<ParquetRowSelection>();
+    if let (Some(candidates), Some(metadata)) = (&candidates, &metadata)
+        && by_start
+        && file.range.is_none()
+    {
+        file.range = candidate_range(candidates, metadata, file.object_meta.size);
+    }
     let selection = file.extensions.get_arc::<DeferredParquetRowSelection>();
     let table = file.extensions.get_arc::<ScanTable>();
     file.extensions = Default::default();
@@ -311,6 +378,9 @@ fn retain_planning_extensions(file: &mut PartitionedFile) {
     }
     if let Some(frequencies) = frequencies {
         file.extensions.insert_arc(frequencies);
+    }
+    if let Some(candidates) = candidates {
+        file.extensions.insert_arc(candidates);
     }
     if let Some(selection) = selection {
         file.extensions.insert_arc(selection);
@@ -338,11 +408,15 @@ pub(crate) fn create_data_scan_with_partition_defaults(
             fields.iter().for_each(|field| field_ids(field, ids));
         }
     }
-    let filtered = config
-        .file_source
-        .downcast_ref::<ParquetSource>()
-        .and_then(|source| source.filter())
-        .is_some();
+    let source = config.file_source.downcast_ref::<ParquetSource>();
+    let filtered = source.and_then(|source| source.filter()).is_some();
+    let by_start = source.is_some_and(|source| {
+        source
+            .table_parquet_options()
+            .global
+            .row_group_range_assignment
+            == RowGroupRangeAssignment::StartOffset
+    });
     // The fields whose defaults the scan reads: all of a filtered scan's, as its filter may test
     // any column, and else those it projects.
     let mut projected = HashSet::new();
@@ -373,9 +447,11 @@ pub(crate) fn create_data_scan_with_partition_defaults(
         });
     if one_scan {
         for group in &mut config.file_groups {
-            let statistics = group.file_statistics(None).cloned().map(Arc::new);
+            let statistics = group.statistics().cloned();
             let mut files = std::mem::take(group).into_inner();
-            files.iter_mut().for_each(retain_planning_extensions);
+            files
+                .iter_mut()
+                .for_each(|file| retain_planning_extensions(file, by_start));
             let mut cleaned = FileGroup::from(files);
             if let Some(statistics) = statistics {
                 cleaned = cleaned.with_statistics(statistics);
@@ -397,7 +473,7 @@ pub(crate) fn create_data_scan_with_partition_defaults(
             if let Some(ids) = file.extensions.get::<FileFieldIds>() {
                 defaults.0.retain(|id, _| !ids.contains(*id));
             }
-            retain_planning_extensions(&mut file);
+            retain_planning_extensions(&mut file, by_start);
             files.entry(defaults).or_default().push(file);
         }
         for (defaults, files) in files {
@@ -714,7 +790,7 @@ mod tests {
             .with_extension(FileBounds(Arc::new(
                 datafusion_common::Statistics::default(),
             )));
-        retain_planning_extensions(&mut file);
+        retain_planning_extensions(&mut file, true);
         assert!(file.extensions.get::<IdentityPartitionDefaults>().is_none());
         assert!(file.extensions.get::<ParquetScanMetadata>().is_some());
         assert!(file.extensions.get::<PlannedReads>().is_some());
@@ -775,7 +851,7 @@ mod tests {
         };
         file.extensions.insert(table.clone());
         file.extensions.insert(IdentityPartitionDefaults::default());
-        retain_planning_extensions(&mut file);
+        retain_planning_extensions(&mut file, true);
         assert_eq!(file.extensions.get::<ScanTable>(), Some(&table));
     }
 }

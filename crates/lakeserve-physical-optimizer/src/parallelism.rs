@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Weak};
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinType, NullEquality};
@@ -16,8 +17,8 @@ use datafusion::functions_aggregate::average::Avg;
 use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::min_max::{Max, Min};
 use datafusion::functions_aggregate::sum::Sum;
-use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{CastExpr, TryCastExpr};
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -149,11 +150,18 @@ fn simple_aggregate(aggregate: &AggregateExec) -> bool {
         })
 }
 
+/// Whether values of `data_type` are made a row at a time as strings or bytes, or hold them.
+fn makes_strings(data_type: &DataType) -> bool {
+    !(data_type.is_numeric()
+        || data_type.is_temporal()
+        || matches!(data_type, DataType::Boolean | DataType::Null))
+}
+
 /// Accept only reductions over bounded inputs. A semi or anti join cannot
 /// multiply its probe rows. Both sides must qualify and receive the same
 /// target. A general join, a full sort, an explicit repartition, a writer
 /// or an unfamiliar operator leaves the whole plan unchanged.
-fn scan_target(
+pub(super) fn scan_target(
     plan: &Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
     prepared: bool,
@@ -230,18 +238,33 @@ fn scan_target(
             {
                 return Ok(TreeNodeRecursion::Stop);
             }
-            // A scalar function, formatting or a time conversion can spend
-            // far more time per input row than the exchange saves.
+            // Formatting a value as a string, or parsing one, can spend far
+            // more time per input row than the exchange saves. Functions and
+            // conversions that make numbers or times, such as a date part, a
+            // length or a time from seconds, cost less than the contention of
+            // a wider aggregation.
             // Look below the reduction, including its keys and arguments.
             // A function in the final projection can run on just a few rows.
             if reduces {
+                let input = node.children().first().map(|child| child.schema());
+                let converts_strings = |from: &Arc<dyn PhysicalExpr>, to: &DataType| {
+                    makes_strings(to)
+                        || input.as_ref().is_none_or(|schema| {
+                            from.data_type(schema)
+                                .is_ok_and(|from| makes_strings(&from))
+                        })
+                };
                 return node.apply_expressions(&mut |expr| {
                     if expr.exists(|part| {
-                        Ok(part.is::<ScalarFunctionExpr>()
-                            || part.is::<TryCastExpr>()
-                            || part
-                                .downcast_ref::<CastExpr>()
-                                .is_some_and(|cast| !cast.cast_type().is_numeric()))
+                        Ok(part
+                            .downcast_ref::<ScalarFunctionExpr>()
+                            .is_some_and(|function| makes_strings(function.return_type()))
+                            || part.downcast_ref::<TryCastExpr>().is_some_and(|cast| {
+                                converts_strings(cast.expr(), cast.cast_type())
+                            })
+                            || part.downcast_ref::<CastExpr>().is_some_and(|cast| {
+                                converts_strings(cast.expr(), cast.cast_type())
+                            }))
                     })? {
                         Ok(TreeNodeRecursion::Stop)
                     } else {
@@ -626,13 +649,15 @@ mod tests {
     }
 
     #[test]
-    fn formatting_and_time_conversions_keep_the_input_width() -> Result<()> {
-        use datafusion::physical_expr::PhysicalExpr;
+    fn formatting_and_parsing_keep_the_input_width() -> Result<()> {
+        use datafusion::arrow::datatypes::TimeUnit;
+        use datafusion::physical_expr::expressions::lit;
 
         let input =
             DataSourceExec::from_data_source(scan(Precision::Exact(100_000_000), 100).build());
         let id = col("id", &input.schema())?;
-        let expressions: [(Arc<dyn PhysicalExpr>, bool); 4] = [
+        let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let expressions: [(Arc<dyn PhysicalExpr>, bool); 6] = [
             (
                 Arc::new(CastExpr::new(id.clone(), DataType::Utf8, None)),
                 false,
@@ -642,9 +667,14 @@ mod tests {
                 false,
             ),
             (
-                Arc::new(CastExpr::new(id.clone(), DataType::Date64, None)),
+                Arc::new(CastExpr::new(lit("2013-07-01"), timestamp.clone(), None)),
                 false,
             ),
+            (
+                Arc::new(CastExpr::new(id.clone(), DataType::Date64, None)),
+                true,
+            ),
+            (Arc::new(TryCastExpr::new(id.clone(), timestamp)), true),
             (Arc::new(CastExpr::new(id, DataType::Float64, None)), true),
         ];
         for (expr, eligible) in expressions {
@@ -656,14 +686,17 @@ mod tests {
     }
 
     #[test]
-    fn scalar_functions_on_input_rows_keep_their_cpu_budget() -> Result<()> {
+    fn string_functions_on_input_rows_keep_their_cpu_budget() -> Result<()> {
         use datafusion::functions::math::abs;
-        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::functions::string::to_hex;
+        use datafusion::logical_expr::ScalarUDF;
 
-        let project = |plan: Arc<dyn ExecutionPlan>| -> Result<Arc<dyn ExecutionPlan>> {
+        let project = |function: Arc<ScalarUDF>,
+                       plan: Arc<dyn ExecutionPlan>|
+         -> Result<Arc<dyn ExecutionPlan>> {
             let schema = plan.schema();
             let f = ScalarFunctionExpr::try_new(
-                abs(),
+                function,
                 vec![col("id", &schema)?],
                 &schema,
                 Arc::new(config()),
@@ -675,9 +708,11 @@ mod tests {
         };
         let input =
             DataSourceExec::from_data_source(scan(Precision::Exact(100_000_000), 100).build());
-        let expensive = grouped_input(project(input.clone())?)?;
-        assert_eq!(scan_target(&expensive, &config(), false), None);
-        let output = project(grouped_input(input)?)?;
+        let formatting = grouped_input(project(to_hex(), input.clone())?)?;
+        assert_eq!(scan_target(&formatting, &config(), false), None);
+        let numeric = grouped_input(project(abs(), input.clone())?)?;
+        assert_eq!(scan_target(&numeric, &config(), false), Some(64));
+        let output = project(to_hex(), grouped_input(input)?)?;
         assert_eq!(scan_target(&output, &config(), false), Some(64));
         Ok(())
     }

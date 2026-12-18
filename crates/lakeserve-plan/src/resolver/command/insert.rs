@@ -18,11 +18,11 @@ use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 
 use crate::error::{PlanError, PlanResult};
-use crate::resolver::PlanResolver;
 use crate::resolver::command::write::{
     TableInfo, WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget, quote_table_name,
 };
 use crate::resolver::state::PlanResolverState;
+use crate::resolver::{AppendSchema, PlanResolver};
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_command_insert_overwrite_directory(
@@ -144,11 +144,8 @@ impl PlanResolver<'_> {
         self.resolve_write_with_builder(input, builder, state).await
     }
 
-    /// Pins the Iceberg table that supplied the schema for decoding a request's rows.
-    pub async fn bind_append_schema(
-        self,
-        table: &[String],
-    ) -> PlanResult<Option<(Self, SchemaRef)>> {
+    /// The schema to decode a request against and the identity to pin on its append.
+    pub async fn append_schema(&self, table: &[String]) -> PlanResult<Option<AppendSchema>> {
         let table = spec::ObjectName::from(table.iter().map(String::as_str));
         let Some(info) = self.resolve_table_info(&table).await? else {
             return Err(PlanError::analysis(format!(
@@ -167,10 +164,11 @@ impl PlanResolver<'_> {
             .iter()
             .map(|c| c.field().with_nullable(true))
             .collect::<Vec<_>>();
-        Ok(Some((
-            self.with_buffered_target(version),
-            Arc::new(Schema::new(fields)),
-        )))
+        Ok(Some(AppendSchema {
+            version,
+            schema: Arc::new(Schema::new(fields)),
+            properties: info.properties,
+        }))
     }
 
     /// The plan that appends `batches`, rows of `schema`, to `table`, matching the table's

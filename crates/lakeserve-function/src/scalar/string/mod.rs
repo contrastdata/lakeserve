@@ -1,5 +1,6 @@
 pub mod decimal_format;
 pub mod format_number;
+pub mod has_token;
 pub mod java_regex;
 pub mod levenshtein;
 pub mod make_valid_utf8;

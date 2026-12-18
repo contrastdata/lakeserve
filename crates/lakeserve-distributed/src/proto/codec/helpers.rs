@@ -1,7 +1,38 @@
 //! Encoding and decoding of the parts that plan nodes and expressions share: projections,
 //! orderings, equivalences, partitioning, compression and table metadata.
 
+use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
+use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+
 use super::*;
+
+// Cap both the expansion of a single selection and the extra size of a whole
+// scan task or work grant. A sparse lookup costs just a few varints per hit.
+const MAX_FILE_RUNS: usize = 8_192;
+const MAX_SCAN_RUNS: usize = 65_536;
+
+fn decode_runs(runs: &[u64]) -> Result<ParquetRowSelection> {
+    if !(2..=MAX_FILE_RUNS).contains(&runs.len()) {
+        return plan_err!("invalid Parquet selection run count");
+    }
+    let mut rows = 0usize;
+    let mut selectors = Vec::with_capacity(runs.len());
+    for (index, &count) in runs.iter().enumerate() {
+        let count = usize::try_from(count)
+            .map_err(|_| plan_datafusion_err!("Parquet selection run too large"))?;
+        rows = rows
+            .checked_add(count)
+            .ok_or_else(|| plan_datafusion_err!("Parquet selection length overflow"))?;
+        if index != 0 && count == 0 {
+            return plan_err!("empty Parquet selection run");
+        }
+        selectors.push(RowSelector {
+            skip: index % 2 == 0,
+            row_count: count,
+        });
+    }
+    Ok(ParquetRowSelection::new(RowSelection::from(selectors)))
+}
 
 impl RemoteExecutionCodec {
     #[expect(clippy::type_complexity)]
@@ -110,48 +141,85 @@ impl RemoteExecutionCodec {
         }) as i32
     }
 
-    /// The position deletes of the files of `file_scan`, which are files of one Iceberg table.
-    pub(super) fn try_encode_position_deletes(
-        file_scan: &FileScanConfig,
-    ) -> Result<Option<r#gen::IcebergPositionDeletes>> {
-        Self::try_encode_files_position_deletes(
-            file_scan.file_groups.iter().flat_map(FileGroup::iter),
-        )
-    }
-
-    /// The position deletes of `scanned`, files of one Iceberg table, by their position.
-    pub(crate) fn try_encode_files_position_deletes<'a>(
+    /// Static candidate rows and deferred position deletes both address the original rows of
+    /// the file. Ship them separately so losing an optional hint never drops a delete.
+    pub(crate) fn try_encode_file_selections<'a>(
         scanned: impl Iterator<Item = &'a datafusion::datasource::listing::PartitionedFile>,
-    ) -> Result<Option<r#gen::IcebergPositionDeletes>> {
+    ) -> Result<(
+        Option<r#gen::IcebergPositionDeletes>,
+        Option<r#gen::ParquetRowSelections>,
+    )> {
         let mut table_url = None;
         let mut files = vec![];
+        let mut selected = vec![];
+        let mut budget = MAX_SCAN_RUNS;
         for (index, file) in scanned.enumerate() {
-            let Some(deletes) = PositionDeletes::of(file) else {
+            if let Some(deletes) = PositionDeletes::of(file) {
+                table_url.get_or_insert_with(|| deletes.table_url().to_string());
+                files.push(r#gen::IcebergFilePositionDeletes {
+                    file: index as u64,
+                    data_file_path: deletes.data_file_path().to_string(),
+                    delete_files_json: deletes.encode_delete_files()?,
+                });
+            }
+            let Some(hint) = file.extensions.get::<ParquetRowSelection>() else {
                 continue;
             };
-            table_url.get_or_insert_with(|| deletes.table_url().to_string());
-            files.push(r#gen::IcebergFilePositionDeletes {
-                file: index as u64,
-                data_file_path: deletes.data_file_path().to_string(),
-                delete_files_json: deletes.encode_delete_files()?,
-            });
+            // Dense masks can expand to one run per row. Only sparse runs travel.
+            if budget < 2 || hint.selection().as_mask().is_some() {
+                continue;
+            }
+            let mut runs = vec![];
+            let limit = budget.min(MAX_FILE_RUNS);
+            for selector in hint.selection().iter() {
+                if runs.is_empty() && !selector.skip {
+                    runs.push(0);
+                }
+                runs.push(selector.row_count as u64);
+                if runs.len() > limit {
+                    break;
+                }
+            }
+            if (2..=limit).contains(&runs.len()) {
+                budget -= runs.len();
+                selected.push(r#gen::ParquetFileRows {
+                    file: index as u64,
+                    runs,
+                });
+            }
         }
-        Ok(table_url.map(|table_url| r#gen::IcebergPositionDeletes { table_url, files }))
+        Ok((
+            table_url.map(|table_url| r#gen::IcebergPositionDeletes { table_url, files }),
+            (!selected.is_empty()).then_some(r#gen::ParquetRowSelections { files: selected }),
+        ))
     }
 
-    /// `file_groups` with `position_deletes` attached to the files they belong to.
-    pub(crate) fn try_decode_position_deletes(
+    pub(crate) fn try_decode_file_selections(
         ctx: &TaskContext,
         file_groups: Vec<FileGroup>,
-        position_deletes: r#gen::IcebergPositionDeletes,
+        position_deletes: Option<r#gen::IcebergPositionDeletes>,
+        row_selections: Option<r#gen::ParquetRowSelections>,
     ) -> Result<Vec<FileGroup>> {
-        let reader = PositionDeleteReader::try_new(
-            ctx.runtime_env().as_ref(),
-            ctx.session_config(),
-            &position_deletes.table_url,
-        )?;
-        let mut deletes = position_deletes.files.into_iter().peekable();
+        if position_deletes.is_none() && row_selections.is_none() {
+            return Ok(file_groups);
+        }
+        let reader = position_deletes
+            .as_ref()
+            .map(|deletes| {
+                PositionDeleteReader::try_new(
+                    ctx.runtime_env().as_ref(),
+                    ctx.session_config(),
+                    &deletes.table_url,
+                )
+            })
+            .transpose()?;
+        let mut deletes = position_deletes
+            .into_iter()
+            .flat_map(|p| p.files)
+            .peekable();
+        let mut selections = row_selections.into_iter().flat_map(|s| s.files).peekable();
         let mut index = 0;
+        let mut budget = MAX_SCAN_RUNS;
         let file_groups = file_groups
             .into_iter()
             .map(|group| {
@@ -160,13 +228,21 @@ impl RemoteExecutionCodec {
                     .into_inner()
                     .into_iter()
                     .map(|mut file| {
-                        if let Some(deletes) = deletes.next_if(|deletes| deletes.file == index) {
+                        if let Some(reader) = &reader
+                            && let Some(deletes) = deletes.next_if(|deletes| deletes.file == index)
+                        {
                             let deletes = PositionDeletes::try_decode(
                                 reader.clone(),
                                 deletes.data_file_path,
                                 &deletes.delete_files_json,
                             )?;
                             file.extensions.insert(deletes.into_extension());
+                        }
+                        if let Some(rows) = selections.next_if(|rows| rows.file == index) {
+                            budget = budget.checked_sub(rows.runs.len()).ok_or_else(|| {
+                                plan_datafusion_err!("too many Parquet selection runs")
+                            })?;
+                            file.extensions.insert(decode_runs(&rows.runs)?);
                         }
                         index += 1;
                         Ok(file)
@@ -179,8 +255,8 @@ impl RemoteExecutionCodec {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        if deletes.next().is_some() {
-            return plan_err!("position deletes of files that the scan does not read");
+        if deletes.next().is_some() || selections.next().is_some() {
+            return plan_err!("row selections of files that the scan does not read");
         }
         Ok(file_groups)
     }
@@ -980,5 +1056,39 @@ impl RemoteExecutionCodec {
 
     pub(super) fn try_encode_scalar_value(&self, value: &ScalarValue) -> Result<Vec<u8>> {
         try_encode_message::<gen_datafusion_common::ScalarValue>(value.try_into()?)
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use datafusion::datasource::listing::PartitionedFile;
+
+    use super::*;
+
+    #[test]
+    fn invalid_runs_are_rejected() {
+        assert!(decode_runs(&[1]).is_err());
+        assert!(decode_runs(&[1, 0]).is_err());
+        assert!(decode_runs(&[1, u64::MAX]).is_err());
+        assert!(decode_runs(&vec![1; MAX_FILE_RUNS + 1]).is_err());
+    }
+
+    #[test]
+    fn fragmented_hints_are_omitted_without_displacing_other_files() -> Result<()> {
+        let fragmented = RowSelection::from_consecutive_ranges(
+            (1..=MAX_FILE_RUNS).step_by(2).map(|n| n..n + 1),
+            MAX_FILE_RUNS + 1,
+        );
+        let files = [
+            PartitionedFile::new("a", 1).with_extension(ParquetRowSelection::new(fragmented)),
+            PartitionedFile::new("b", 2).with_extension(decode_runs(&[1, 2, 3])?),
+        ];
+        let (deletes, rows) = RemoteExecutionCodec::try_encode_file_selections(files.iter())?;
+        assert!(deletes.is_none());
+        let rows = rows.ok_or_else(|| plan_datafusion_err!("missing rows"))?;
+        assert_eq!(rows.files.len(), 1);
+        assert_eq!(rows.files[0].file, 1);
+        assert_eq!(rows.files[0].runs, [1, 2, 3]);
+        Ok(())
     }
 }

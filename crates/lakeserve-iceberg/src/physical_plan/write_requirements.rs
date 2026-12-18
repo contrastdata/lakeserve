@@ -36,7 +36,7 @@ const WRITE_DISTRIBUTION_MODE: &str = "write.distribution-mode";
 const DELETE_DISTRIBUTION_MODE: &str = "write.delete.distribution-mode";
 const UPDATE_DISTRIBUTION_MODE: &str = "write.update.distribution-mode";
 const MERGE_DISTRIBUTION_MODE: &str = "write.merge.distribution-mode";
-const FANOUT_ENABLED: &str = "write.spark.fanout.enabled";
+pub(super) const FANOUT_ENABLED: &str = "write.spark.fanout.enabled";
 
 /// How rows are spread across writers (`write.distribution-mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,21 +441,13 @@ pub fn table_write_requirements(
     options: &IcebergWriterExecOptions,
 ) -> Result<WriteRequirements> {
     let unpartitioned = PartitionSpec::unpartitioned_spec();
-    let table_properties;
-    let properties = match &context.base_table {
-        Some(base) => &base.properties,
-        None => {
-            table_properties = options.table_properties.iter().cloned().collect();
-            &table_properties
-        }
-    };
     let layout = WriteLayout {
         spec: context
             .writer_partition_spec
             .as_ref()
             .unwrap_or(&unpartitioned),
         sort_order: &context.sort_order,
-        properties,
+        properties: &options.properties(context),
         distribution_mode: options.distribution_mode.as_deref(),
         fanout_enabled: options.fanout_enabled,
         deletion_vectors: context

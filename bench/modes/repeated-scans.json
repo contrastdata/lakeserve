@@ -1,0 +1,9 @@
+[
+ ["quantity", "SELECT sum(ws_quantity) FROM tpcds_sf10.web_sales"],
+ ["quantity_cast", "SELECT sum(length(cast(ws_quantity AS string))) FROM tpcds_sf10.web_sales"],
+ ["quantity_hash", "SELECT min(sha2(cast(ws_quantity AS string), 256)) FROM tpcds_sf10.web_sales"],
+ ["quantity_filter", "SELECT count(*) FROM tpcds_sf10.web_sales WHERE ws_quantity BETWEEN 44 AND 55"],
+ ["item_normalization", "SELECT sum(length(regexp_replace(cast(ws_item_sk AS string), '[0-9]{2}', '!'))) FROM tpcds_sf10.web_sales"],
+ ["catalog_quantity", "SELECT sum(cs_quantity) FROM tpcds_sf10.catalog_sales"],
+ ["catalog_normalization", "SELECT sum(length(regexp_replace(cast(cs_quantity AS string), '[01]', '_'))) FROM tpcds_sf10.catalog_sales"]
+]

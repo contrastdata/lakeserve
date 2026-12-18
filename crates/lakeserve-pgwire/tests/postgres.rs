@@ -18,9 +18,11 @@ use lakeserve_distributed::{
     WorkerOptions, run_worker,
 };
 use lakeserve_execution::job_runner::LocalJobRunner;
+use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
 use lakeserve_mesh::{Coordinator, MeshCompression, Secret};
 use lakeserve_pgwire::{PasswordAuth, PgEndpoint, endpoint};
 use lakeserve_session::error::SessionResult;
+use lakeserve_session::runtime::ServerResources;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
 use lakeserve_spark_connect::auth::{
     Password, read_password_files, scram_file, write_password_files,
@@ -82,7 +84,13 @@ async fn with_server<F, Fut>(
     let address = pg_listener.local_addr().unwrap();
     let services = ServerServices {
         runtime: RuntimeHandle::new(Handle::current(), Handle::current()),
-        resources: Default::default(),
+        resources: ServerResources {
+            iceberg_cache: Arc::new(IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
+                text_indexes: config.iceberg.text_indexes,
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
         job_runners,
         admission: Arc::new(|_| Box::pin(async { Ok(Box::new(()) as Box<dyn Send + Sync>) })),
         queries: Arc::default(),
@@ -1514,16 +1522,12 @@ fn a_stopping_server_lets_postgresql_statements_run_for_its_grace_period() {
     let config = config_with(dir.path(), |config| {
         config.spark.shutdown_grace_secs = grace.as_secs();
     });
-    let outcome = Arc::new(std::sync::Mutex::new(None));
-    let stopped_at = Arc::new(std::sync::Mutex::new(None));
-    let late = Arc::new(std::sync::Mutex::new(None));
+    let (outcome_tx, outcome) = std::sync::mpsc::channel();
+    let (late_tx, late) = std::sync::mpsc::channel();
+    let mut stopped_at = None;
     let started = std::time::Instant::now();
     run(&config, {
-        let (outcome, stopped_at, late) = (
-            Arc::clone(&outcome),
-            Arc::clone(&stopped_at),
-            Arc::clone(&late),
-        );
+        let stopped_at = &mut stopped_at;
         with_server(
             Arc::clone(&config),
             Box::new(LocalJobs),
@@ -1536,7 +1540,9 @@ fn a_stopping_server_lets_postgresql_statements_run_for_its_grace_period() {
                         .simple_query("SELECT sum(id) FROM range(1000000000000)")
                         .await;
                     let failed = result.err().map(|error| code(&error));
-                    *outcome.lock().unwrap() = Some((std::time::Instant::now(), failed));
+                    outcome_tx
+                        .send((std::time::Instant::now(), failed))
+                        .unwrap();
                 });
                 // A client that connects once the server stops is refused.
                 tokio::spawn(async move {
@@ -1550,17 +1556,20 @@ fn a_stopping_server_lets_postgresql_statements_run_for_its_grace_period() {
                         NoTls,
                     )
                     .await;
-                    *late.lock().unwrap() = Some(connected.is_ok());
+                    late_tx.send(connected.is_ok()).unwrap();
                 });
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                *stopped_at.lock().unwrap() = Some(std::time::Instant::now());
+                *stopped_at = Some(std::time::Instant::now());
             },
         )
     });
     let finished = std::time::Instant::now();
-    let stopped_at = stopped_at.lock().unwrap().unwrap();
-    // The statement ran on for the grace period, and was then interrupted.
-    let (ended, failed) = outcome.lock().unwrap().take().unwrap();
+    let stopped_at = stopped_at.unwrap();
+    // The server can finish before the drivers consume the last messages.
+    // Record shutdown first, then wait for both clients within the same deadline.
+    let deadline = started + Duration::from_secs(30);
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    let (ended, failed) = outcome.recv_timeout(remaining()).unwrap();
     assert_eq!(failed, Some(SqlState::QUERY_CANCELED));
     assert!(
         ended >= stopped_at + grace - Duration::from_millis(200),
@@ -1568,8 +1577,8 @@ fn a_stopping_server_lets_postgresql_statements_run_for_its_grace_period() {
         ended - stopped_at
     );
     assert!(finished >= stopped_at + grace - Duration::from_millis(200));
-    assert!(finished - started < Duration::from_secs(30));
-    assert_eq!(*late.lock().unwrap(), Some(false));
+    assert!(finished < deadline);
+    assert!(!late.recv_timeout(remaining()).unwrap());
 }
 
 /// A client that speaks the protocol by hand, for what drivers do not send.
@@ -2178,8 +2187,16 @@ where
     F: FnOnce(Client) -> Fut,
     Fut: Future<Output = ()>,
 {
+    with_client_config(|_| {}, test);
+}
+
+fn with_client_config<F, Fut>(change: impl FnOnce(&mut AppConfig), test: F)
+where
+    F: FnOnce(Client) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let dir = tempfile::tempdir().unwrap();
-    let config = config(dir.path(), &[]);
+    let config = config_with(dir.path(), change);
     run(
         &config,
         with_server(
@@ -2194,6 +2211,94 @@ where
 
 fn texts(values: &[&str]) -> Vec<Option<String>> {
     values.iter().map(|v| Some((*v).to_string())).collect()
+}
+
+#[test]
+fn text_indexes_default_off_and_explain_how_to_opt_in() {
+    with_client(|client| async move {
+        client
+            .batch_execute("CREATE TABLE tickets (message TEXT)")
+            .await
+            .unwrap();
+        let error = client
+            .batch_execute("CREATE INDEX words ON tickets (message)")
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), SqlState::SYNTAX_ERROR, "{error:?}");
+        assert!(
+            error
+                .as_db_error()
+                .unwrap()
+                .message()
+                .contains("USING text (message)")
+        );
+        let error = client
+            .batch_execute("CREATE INDEX words ON tickets USING text (message)")
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
+        let message = error.as_db_error().unwrap().message();
+        assert!(
+            message.contains("LAKESERVE_ICEBERG__TEXT_INDEXES=true"),
+            "{message}"
+        );
+        assert!(
+            simple_rows(&client, "SHOW INDEXES FROM tickets")
+                .await
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn create_index_reports_the_required_type_and_a_working_statement() {
+    with_client_config(
+        |config| config.iceberg.text_indexes = true,
+        |client| async move {
+            client
+                .batch_execute("CREATE TABLE tickets (message TEXT)")
+                .await
+                .unwrap();
+            let create = "CREATE INDEX words ON tickets USING text (message)";
+            let error = client
+                .batch_execute("CREATE INDEX words ON tickets (message)")
+                .await
+                .unwrap_err();
+            assert_eq!(code(&error), SqlState::SYNTAX_ERROR, "{error:?}");
+            let message = error.as_db_error().unwrap().message();
+            assert!(message.contains("requires an index type"), "{message}");
+            assert!(message.contains(create), "{message}");
+            client.batch_execute(create).await.unwrap();
+            let row = client
+                .query_one("SHOW INDEXES FROM tickets", &[])
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, String>("index_name"), "words");
+            assert_eq!(row.get::<_, String>("index_type"), "text");
+            assert_eq!(row.get::<_, String>("column_name"), "message");
+
+            let error = client
+                .execute(
+                    "CREATE INDEX IF NOT EXISTS words ON tickets USING btree (message)",
+                    &[],
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
+            let message = error.as_db_error().unwrap().message();
+            assert!(message.contains("Unknown index type 'btree'"), "{message}");
+            assert!(message.contains("USING text (message)"), "{message}");
+            client
+                .batch_execute("DROP INDEX words ON tickets")
+                .await
+                .unwrap();
+            assert!(
+                simple_rows(&client, "SHOW INDEXES FROM tickets")
+                    .await
+                    .is_empty()
+            );
+        },
+    );
 }
 
 #[test]

@@ -400,6 +400,7 @@ impl FilesReuse {
             key.write_hash(filters);
             key.write_hash(&limit);
             key.write_hash(&scan.top_n);
+            key.write_hash(&scan.index_config);
             key.write_bool(scan.input_file_metadata_required);
             // The counts of groups of columns from the table's statistics files, which the files
             // of a scan carry for its estimates and which a statistics file listed later changes.

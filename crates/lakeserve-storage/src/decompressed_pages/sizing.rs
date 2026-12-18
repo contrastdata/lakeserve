@@ -4,9 +4,9 @@
 //! The target is the knee of the curve of the decompression time each size would save, as
 //! miniature simulations of the cache measure it (see [`super::curve`]). It stays below a ceiling
 //! that halves while rereading files the OS page cache dropped (file refaults) costs more than
-//! the pages save, and recovers step by step otherwise. An evicted page is only demoted, as its
-//! compressed bytes stay in the block cache, so halving is cheap. This is InnoDB's choice between
-//! keeping pages compressed or uncompressed, as I/O or CPU bounds the system.
+//! the pages save, and recovers step by step otherwise. The compressed data remains available
+//! in the local file or disk block cache. Like InnoDB, trade decompression CPU against I/O.
+//! New entries can temporarily raise the target within the same ceiling.
 
 use std::time::Duration;
 
@@ -55,6 +55,12 @@ impl Sizer {
         self.target
     }
 
+    /// Let newly reused pages fill up to half the target. This leaves room for uneven
+    /// shard occupancy and pages already hot. A refault ceiling still takes precedence.
+    pub(super) fn allow_reuse(&mut self, bytes: u64) {
+        self.target = self.target.max(bytes.saturating_mul(2).min(self.ceiling));
+    }
+
     /// The target after an interval with `signals`.
     pub(super) fn update(&mut self, signals: &Signals) -> u64 {
         let noise = signals.interval.as_nanos() as f64 * MIN_SHARE_OF_CORE;
@@ -88,6 +94,16 @@ mod tests {
             refault_bytes,
             capacity,
         }
+    }
+
+    #[test]
+    fn local_growth_respects_the_refault_ceiling() {
+        let mut sizer = Sizer::new(64 * MIB, 1024 * MIB);
+        sizer.allow_reuse(u64::MAX);
+        assert_eq!(sizer.target(), 1024 * MIB);
+        sizer.update(&second(0.0, 0, 100 * MIB, 512 * MIB));
+        sizer.allow_reuse(512 * MIB);
+        assert_eq!(sizer.target(), 256 * MIB);
     }
 
     #[test]

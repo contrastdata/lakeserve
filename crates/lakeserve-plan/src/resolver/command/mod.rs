@@ -3,8 +3,9 @@ use std::sync::Arc;
 use async_recursion::async_recursion;
 use datafusion_expr::{Extension, LogicalPlan};
 use lakeserve_catalog::command::CatalogCommand;
-use lakeserve_catalog::provider::{DropDatabaseOptions, DropTableOptions};
+use lakeserve_catalog::provider::{AlterTableOptions, DropDatabaseOptions, DropTableOptions};
 use lakeserve_common::spec;
+use lakeserve_source::lakesource::IndexOperation;
 
 use crate::catalog::CatalogCommandNode;
 use crate::error::{PlanError, PlanResult};
@@ -73,7 +74,15 @@ impl PlanResolver<'_> {
                 })
             }
             CommandNode::ShowTableProperties { table, property } => {
-                self.resolve_show_table_properties(table, property).await
+                self.resolve_show_table_properties(
+                    table,
+                    table_properties::View::Properties(property),
+                )
+                .await
+            }
+            CommandNode::ShowIndexes { table } => {
+                self.resolve_show_table_properties(table, table_properties::View::Indexes)
+                    .await
             }
             CommandNode::ShowTables { database, pattern } => {
                 self.resolve_catalog_command(CatalogCommand::ShowTables {
@@ -215,9 +224,44 @@ impl PlanResolver<'_> {
                 })
             }
             CommandNode::RefreshByPath { .. } => Err(PlanError::todo("PlanNode::RefreshByPath")),
-            // No table format here has indexes, so Spark's answer for its own tables applies.
-            CommandNode::CreateIndex { table, .. } => Err(index_not_supported(&table, "CREATE")),
-            CommandNode::DropIndex { table, .. } => Err(index_not_supported(&table, "DROP")),
+            CommandNode::CreateIndex {
+                table,
+                index,
+                columns,
+                if_not_exists,
+            } => {
+                let [column] = columns.as_slice() else {
+                    return Err(PlanError::unsupported(
+                        "CREATE INDEX requires one column per index",
+                    ));
+                };
+                let [column] = column.parts() else {
+                    return Err(PlanError::unsupported("Indexes require a top-level column"));
+                };
+                self.resolve_catalog_command(CatalogCommand::AlterTable {
+                    table: table.into(),
+                    if_exists: false,
+                    options: AlterTableOptions::Index(IndexOperation::Create {
+                        name: index.into(),
+                        column: column.as_ref().to_owned(),
+                        if_not_exists,
+                        case_sensitive: self.config.case_sensitive,
+                    }),
+                })
+            }
+            CommandNode::DropIndex {
+                table,
+                index,
+                if_exists,
+            } => self.resolve_catalog_command(CatalogCommand::AlterTable {
+                table: table.into(),
+                if_exists: false,
+                options: AlterTableOptions::Index(IndexOperation::Drop {
+                    name: index.into(),
+                    if_exists,
+                    case_sensitive: self.config.case_sensitive,
+                }),
+            }),
             CommandNode::CurrentCatalog => {
                 self.resolve_catalog_command(CatalogCommand::CurrentCatalog)
             }
@@ -409,16 +453,4 @@ impl PlanResolver<'_> {
             node: Arc::new(CatalogCommandNode::try_new(self.ctx, command)?),
         }))
     }
-}
-
-fn index_not_supported(table: &spec::ObjectName, operation: &str) -> PlanError {
-    let table = table
-        .parts()
-        .iter()
-        .map(|part| format!("`{}`", part.as_ref()))
-        .collect::<Vec<_>>()
-        .join(".");
-    PlanError::unsupported(format!(
-        "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table {table} does not support {operation} INDEX."
-    ))
 }

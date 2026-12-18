@@ -128,6 +128,7 @@ impl MemoryCatalogProvider {
                     ..
                 } => match options {
                     AlterTableOptions::AlterSnapshotReference { .. }
+                    | AlterTableOptions::Index(_)
                     | AlterTableOptions::AlterIdentifierFields { .. }
                     | AlterTableOptions::AlterPartitionSpec { .. } => Ok(()),
                     AlterTableOptions::SetPartitioning {

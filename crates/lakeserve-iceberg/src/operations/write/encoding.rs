@@ -32,7 +32,7 @@ use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, Int64Type, S
 use datafusion::arrow::record_batch::RecordBatch;
 use parquet::basic::{Compression, Encoding, Type as PhysicalType};
 use parquet::file::properties::WriterProperties;
-use parquet::schema::types::SchemaDescriptor;
+use parquet::schema::types::{ColumnPath, SchemaDescriptor};
 
 use crate::operations::write::compression::written_size;
 
@@ -158,6 +158,63 @@ fn bloom_filter_bytes(ndv: u64, fpp: f64) -> usize {
         .next_power_of_two()
 }
 
+/// A point lookup pays for a column's dictionary even when it reads one
+/// page. Limit the key's dictionary when the sample keeps introducing new
+/// keys. Reuse across halves distinguishes a shuffled dimension from many
+/// consecutive runs of unrelated keys. Hashes only affect encoding cost.
+pub(crate) fn lookup_dictionary(
+    props: WriterProperties,
+    name: &str,
+    sample: Option<&RecordBatch>,
+) -> WriterProperties {
+    // Estimate the uncompressed dictionary from the fraction of distinct
+    // keys in the second half seen in the first. Count each key only once,
+    // so one popular key cannot hide millions of one-off values. Adjacent
+    // duplicates that never recur across pages give no evidence for reuse.
+    fn fits<'a>(mut values: impl ExactSizeIterator<Item = Option<&'a str>>, limit: usize) -> bool {
+        let half = values.len().min(TRIAL_ROWS) / 2;
+        if half < 256 {
+            return false;
+        }
+        let hash = |s: &str| twox_hash::XxHash64::oneshot(0, s.as_bytes());
+        let mut first = HashSet::with_capacity(half);
+        let mut bytes = 0usize;
+        for s in values.by_ref().take(half).flatten() {
+            if first.insert(hash(s)) {
+                bytes = bytes.saturating_add(4 + s.len());
+                if bytes > limit {
+                    return false;
+                }
+            }
+        }
+        let mut second = HashSet::with_capacity(half);
+        let mut shared = 0;
+        for key in values.take(half).flatten().map(hash) {
+            if second.insert(key) && first.contains(&key) {
+                shared += 1;
+            }
+        }
+        shared >= 8 && bytes.saturating_mul(second.len()) <= limit.saturating_mul(shared)
+    }
+    let limit = props.dictionary_page_size_limit();
+    let repeats = sample
+        .and_then(|s| s.column_by_name(name))
+        .is_some_and(|a| match a.data_type() {
+            DataType::Utf8 => fits(a.as_string::<i32>().iter(), limit),
+            DataType::LargeUtf8 => fits(a.as_string::<i64>().iter(), limit),
+            DataType::Utf8View => fits(a.as_string_view().iter(), limit),
+            _ => false,
+        });
+    if repeats {
+        return props;
+    }
+    let limit = limit.min(32 << 10);
+    props
+        .into_builder()
+        .set_column_dictionary_page_size_limit(ColumnPath::new(vec![name.to_owned()]), limit)
+        .build()
+}
+
 /// `props` without a dictionary for each top-level byte array column of `schema` whose first
 /// [`TRIAL_ROWS`] values in `sample` are no larger plain than dictionary-encoded, before
 /// compression.
@@ -166,10 +223,22 @@ pub(crate) fn byte_array_dictionaries(
     schema: &SchemaDescriptor,
     sample: Option<&RecordBatch>,
 ) -> WriterProperties {
+    let plain = plain_columns(&props, schema, sample);
+    leave_plain(props, &plain)
+}
+
+/// The same trial can run before partitioning splits a batch into short runs.
+/// Only negative dictionary decisions travel to the writer. A file can still
+/// drop a dictionary when its local distribution differs from the sample.
+pub(crate) fn plain_columns(
+    props: &WriterProperties,
+    schema: &SchemaDescriptor,
+    sample: Option<&RecordBatch>,
+) -> Vec<String> {
     let Some(sample) = sample.filter(|batch| batch.num_rows() >= MIN_TRIAL_ROWS) else {
-        return props;
+        return vec![];
     };
-    let plain = schema
+    schema
         .columns()
         .iter()
         .filter(|column| {
@@ -193,16 +262,19 @@ pub(crate) fn byte_array_dictionaries(
                     .build();
                 written_size(props, &trial)
             };
-            (size(true)? >= size(false)?).then(|| path.clone())
+            (size(true)? >= size(false)?).then(|| name.clone())
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+pub(crate) fn leave_plain(props: WriterProperties, plain: &[String]) -> WriterProperties {
     if plain.is_empty() {
         return props;
     }
     plain
-        .into_iter()
-        .fold(props.into_builder(), |builder, path| {
-            builder.set_column_dictionary_enabled(path, false)
+        .iter()
+        .fold(props.into_builder(), |builder, name| {
+            builder.set_column_dictionary_enabled(ColumnPath::new(vec![name.clone()]), false)
         })
         .build()
 }
@@ -407,6 +479,32 @@ mod tests {
         assert_eq!(
             props.encoding(&ColumnPath::from("c")),
             Some(Encoding::PLAIN)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lookup_dictionary_only_shrinks_a_changing_key() -> Result<()> {
+        let key = ColumnPath::new(vec!["external.id".to_string()]);
+        let other = ColumnPath::from("status");
+        let props = WriterProperties::builder()
+            .set_dictionary_page_size_limit(2 << 20)
+            .build();
+        for (labels, limit) in [(1024, 2 << 20), (8192, 32 << 10)] {
+            let values =
+                StringArray::from_iter_values((0..8192).map(|i| format!("k{}", i % labels)));
+            let sample =
+                RecordBatch::try_from_iter([("external.id", Arc::new(values) as ArrayRef)])?;
+            let actual = lookup_dictionary(props.clone(), "external.id", Some(&sample));
+            assert_eq!(actual.column_dictionary_page_size_limit(&key), limit);
+            assert_eq!(actual.column_dictionary_page_size_limit(&other), 2 << 20);
+        }
+        let small = WriterProperties::builder()
+            .set_dictionary_page_size_limit(8192)
+            .build();
+        assert_eq!(
+            lookup_dictionary(small, "external.id", None).column_dictionary_page_size_limit(&key),
+            8192
         );
         Ok(())
     }

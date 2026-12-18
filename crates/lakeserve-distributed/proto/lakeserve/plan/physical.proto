@@ -654,6 +654,21 @@ message ParquetExecNode {
   // If the scan's files move between the workers that run its stage as they run it, which
   // scan of the query it is and which of its tasks this one; every file of the scan is marked.
   SteeredScanTag steered = 10;
+  ParquetRowSelections row_selections = 11;
+}
+
+// Optional pruning hints. The predicate remains on the scan so workers unaware
+// of this field read the same result. Position deletes remain independent.
+message ParquetRowSelections {
+  repeated ParquetFileRows files = 1;
+}
+
+message ParquetFileRows {
+  // Zero-based file position in the flattened file groups.
+  uint64 file = 1;
+  // Alternating skip and select counts in file coordinates, beginning with a
+  // skip (possibly zero) and spanning the entire file.
+  repeated uint64 runs = 2;
 }
 
 message SteeredScanTag {

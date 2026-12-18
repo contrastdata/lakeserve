@@ -5,7 +5,7 @@ the DataFrame API. ANSI mode follows `spark.sql.ansi.enabled` (default `true`), 
 mark deliberate differences from Spark.
 
 Functions with a note are in the section's table instead of its list. A section's
-[Status](README.md#status) applies to the functions listed in it. Lakeserve registers 572
+[Status](README.md#status) applies to the functions listed in it. Lakeserve registers 575
 function names.
 
 `SHOW FUNCTIONS` and `DESCRIBE FUNCTION` cover functions with Spark metadata. Notes name the
@@ -21,7 +21,7 @@ calling it fails as not supported.
 | [Higher-order functions](#higher-order-functions) | 12 | Stable |
 | [Map functions](#map-functions) | 9 | Stable |
 | [Struct functions](#struct-functions) | 2 | Stable |
-| [String functions](#string-functions) | 74 | Stable |
+| [String functions](#string-functions) | 77 | Stable, Experimental |
 | [Date and timestamp functions](#date-and-timestamp-functions) | 88 | Stable |
 | [Mathematical functions](#mathematical-functions) | 69 | Stable |
 | [Conditional functions](#conditional-functions) | 12 | Stable |
@@ -116,6 +116,10 @@ Functions that take SQL lambda arguments, such as `transform(xs, x -> x + 1)`.
 
 ## String functions
 
+The experimental `has_token`, `has_token_prefix` and `has_phrase` predicates
+also work with [text indexes](iceberg.md#text-indexes) disabled. They are
+absent from Spark's `SHOW FUNCTIONS` and `DESCRIBE FUNCTION` listings.
+
 `ascii`, `base64`, `bit_length`, `btrim`, `char`, `char_length`, `character_length`, `chr`,
 `concat_ws`, `contains`, `decode`, `elt`, `encode`, `endswith`, `find_in_set`, `format_number`,
 `format_string`, `initcap`, `instr`, `is_valid_utf8`, `lcase`, `left`, `len`, `length`,
@@ -130,6 +134,9 @@ Functions that take SQL lambda arguments, such as `transform(xs, x -> x + 1)`.
 | Function | Status | Notes |
 |---|---|---|
 | `collate`, `collation` | Stable | Only `UTF8_BINARY`. Others are rejected. |
+| `has_phrase` | Experimental | Lakeserve extension. `has_phrase(text, phrase)` matches adjacent, case-sensitive Unicode alphanumeric tokens in order. `has_phrase('paid-in-full', 'paid in')` is true and `has_phrase('paid-in-full', 'paid full')` is false. A null argument returns null. A phrase without words returns false. A literal phrase can use a [text index](iceberg.md#text-indexes). |
+| `has_token` | Experimental | Lakeserve extension. `has_token(text, token)` checks for a case-sensitive whole token. A token is a run of Unicode alphanumeric characters. For example, `has_token('paid-in-full', 'paid')` is true and `has_token('unpaid', 'paid')` is false. A null argument returns null. Empty or multi-token needles return false. A literal token can use a [text index](iceberg.md#text-indexes). |
+| `has_token_prefix` | Experimental | Lakeserve extension. `has_token_prefix(text, prefix)` checks whether any Unicode alphanumeric token starts with the case-sensitive prefix. For example, `has_token_prefix('request-timeout', 'time')` is true and `has_token_prefix('uptime', 'time')` is false. A null argument returns null. Empty prefixes or prefixes containing separators return false. A literal prefix can use a [text index](iceberg.md#text-indexes). |
 | `randstr` | Stable | A seed works differently from Spark; see [seeded random functions](#seeded-random-functions). A negative length is an error, and so is one whose strings for a batch of rows exceed 2^31 - 1 bytes. |
 | `strpos` | Stable | Lakeserve extension: the 1-based position of a substring, or 0. |
 

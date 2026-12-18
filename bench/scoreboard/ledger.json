@@ -1,4 +1,1 @@
-[
- {"check": "query", "suite": "tpcds", "mode": "local", "query": "q31", "limit": 0.15, "reason": "planning with exact row counts under dynamic filters can choose a slower build side when the other side prunes more of its probe"},
- {"check": "query", "suite": "tpch", "mode": "cluster", "query": "q4", "reason": "a partitioned semi join's runtime filter waits for its build, which costs more than it saves on a single-host cluster, where the exchange it shrinks is a loopback copy"}
-]
+[]

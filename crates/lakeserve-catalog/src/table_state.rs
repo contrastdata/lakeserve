@@ -124,10 +124,21 @@ impl FetchError {
 /// held version, then the new one.
 type OnChange<T> = Arc<dyn Fn(&T, &T) + Send + Sync>;
 
+/// Only a current lookup can serve another queued current lookup. A commit
+/// retains the previous load time because it carries the same access state.
+enum Validation {
+    Read,
+    Current(Instant),
+    Commit,
+}
+
 struct Held<T> {
     result: Arc<T>,
     etag: Option<String>,
     validated_at: Instant,
+    /// Start of the authoritative lookup which supplied this particular answer.
+    /// A commit or background refresh cannot satisfy a queued write lookup.
+    current_since: Option<Instant>,
     /// When the catalog last sent the result in full. A not-modified answer or a commit keeps
     /// what was sent with it, such as vended credentials, so they keep this time.
     loaded_at: Instant,
@@ -169,26 +180,19 @@ impl<T: TableVersion> TableEntry<T> {
     }
 
     /// Applies a successful catalog response, keeping held state monotonic.
+    /// A commit keeps the time the held state was loaded, including its credentials.
     fn apply(
         &self,
         fetched: Fetched<T>,
         observed: Option<&Arc<Held<T>>>,
         max_staleness: Duration,
         on_change: Option<&OnChange<T>>,
+        validation: Validation,
     ) -> Result<Arc<Held<T>>, FetchError> {
-        self.apply_loaded(fetched, observed, max_staleness, on_change, false)
-    }
-
-    /// [`Self::apply`], where `keeps_loaded` says that a loaded result is held state with new
-    /// metadata, so it keeps the time the held state was loaded.
-    fn apply_loaded(
-        &self,
-        fetched: Fetched<T>,
-        observed: Option<&Arc<Held<T>>>,
-        max_staleness: Duration,
-        on_change: Option<&OnChange<T>>,
-        keeps_loaded: bool,
-    ) -> Result<Arc<Held<T>>, FetchError> {
+        let current_since = match validation {
+            Validation::Current(started) => Some(started),
+            _ => None,
+        };
         let mut slot = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let previous = slot.as_ref();
         if let Some(observed) = observed {
@@ -216,6 +220,7 @@ impl<T: TableVersion> TableEntry<T> {
                 result: Arc::clone(&previous.result),
                 etag: previous.etag.clone(),
                 validated_at: now,
+                current_since,
                 loaded_at: previous.loaded_at,
             },
             // A not-modified answer answers a validator, and without held state none was sent.
@@ -235,8 +240,9 @@ impl<T: TableVersion> TableEntry<T> {
                 result: Arc::new(result),
                 etag,
                 validated_at: now,
+                current_since,
                 loaded_at: previous
-                    .filter(|_| keeps_loaded)
+                    .filter(|_| matches!(validation, Validation::Commit) && observed.is_some())
                     .map_or(now, |previous| previous.loaded_at),
             },
         };
@@ -327,12 +333,12 @@ impl<T: TableVersion> TableStates<T> {
         };
         // An entry is made only for state to hold: an empty one would take a held table's place.
         let entry = entry.unwrap_or_else(|| self.entries.get_with_by_ref(key, Arc::default));
-        let _ = entry.apply_loaded(
+        let _ = entry.apply(
             Fetched::Loaded { result, etag },
             previous.as_ref(),
             self.options.max_staleness,
             None,
-            previous.is_some(),
+            Validation::Commit,
         );
     }
 
@@ -390,7 +396,8 @@ impl<T: TableVersion> TableStates<T> {
     }
 
     /// Returns the table's state after asking the catalog, conditionally on the held
-    /// validator, so that a commit builds on the catalog's current state.
+    /// validator, so that a commit builds on the catalog's current state. Queued
+    /// callers may share an answer only if its request started after they arrived.
     pub async fn current<F, Fut>(&self, key: TableKey, fetch: F) -> CatalogResult<Arc<T>>
     where
         F: Fn(Option<String>) -> Fut,
@@ -436,7 +443,13 @@ impl<T: TableVersion> TableStates<T> {
                             .is_some_and(|live| Arc::ptr_eq(&live, &entry))
                     });
                     entry
-                        .apply(fetched, Some(&observed), max_staleness, on_change)
+                        .apply(
+                            fetched,
+                            Some(&observed),
+                            max_staleness,
+                            on_change,
+                            Validation::Read,
+                        )
                         .is_ok()
                 }
                 Ok(Err(FetchError::Gone(e))) => {
@@ -472,9 +485,19 @@ impl<T: TableVersion> TableStates<T> {
         F: Fn(Option<String>) -> Fut,
         Fut: Future<Output = Result<Fetched<T>, FetchError>>,
     {
+        let arrived = Instant::now();
         let mut guard = entry.refresh.lock().await;
         // Another query may have revalidated while this one waited.
         let previous = entry.held();
+        // A request already in flight on arrival could have observed an older
+        // head. Never coalesce on completion time, the read TTL, or a failed
+        // request. Equal timestamps conservatively require a fresh validation.
+        if always
+            && let Some(held) = &previous
+            && held.current_since.is_some_and(|started| started > arrived)
+        {
+            return Ok(Arc::clone(&held.result));
+        }
         if let Some(held) = &previous
             && !always
             && held.validated_at.elapsed() < self.options.max_staleness
@@ -496,6 +519,11 @@ impl<T: TableVersion> TableStates<T> {
             )));
         }
         let etag = previous.as_ref().and_then(|held| held.etag.clone());
+        let validation = if always {
+            Validation::Current(Instant::now())
+        } else {
+            Validation::Read
+        };
         let outcome = match tokio::time::timeout(self.options.request_timeout, fetch(etag)).await {
             Ok(outcome) => outcome,
             Err(_) => Err(FetchError::Unavailable(CatalogError::External(format!(
@@ -504,7 +532,13 @@ impl<T: TableVersion> TableStates<T> {
             )))),
         };
         let outcome = outcome.and_then(|fetched| {
-            entry.apply(fetched, previous.as_ref(), self.options.max_staleness, None)
+            entry.apply(
+                fetched,
+                previous.as_ref(),
+                self.options.max_staleness,
+                None,
+                validation,
+            )
         });
         let unavailable = matches!(&outcome, Err(FetchError::Unavailable(_)));
         guard.unavailable = unavailable.then(|| retry_at(Duration::from_millis(500)));

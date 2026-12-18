@@ -733,6 +733,40 @@ pub(in crate::procedure) mod files {
     }
 
     #[tokio::test]
+    async fn equality_companions_follow_data_across_manifest_rewrites() {
+        let table = Table::new();
+        let path = |number| {
+            data(&format!(
+                "part-446df321-fefb-4aa1-8058-c62923d23b73-{number:020}.ls-eq-3"
+            ))
+        };
+        let old = table
+            .manifest(
+                "one",
+                &[
+                    (DataContentType::Data, path(1)),
+                    (DataContentType::Data, path(2)),
+                ],
+            )
+            .await;
+        let kept = table
+            .manifest("two", &[(DataContentType::Data, path(2))])
+            .await;
+        table.snapshot(1, &[&old]).await;
+        table.snapshot(2, &[&kept]).await;
+
+        let unreachable = table
+            .unreachable(&with_snapshots(&[1, 2]), &with_snapshots(&[2]), &[1])
+            .await
+            .expect("files");
+        assert_eq!(
+            unreachable.get(&bucket(&path(1).replace(".parquet", ".puffin"))),
+            Some(&FileKind::Statistics)
+        );
+        assert!(!unreachable.contains_key(&bucket(&path(2).replace(".parquet", ".puffin"))));
+    }
+
+    #[tokio::test]
     async fn only_what_no_retained_snapshot_names_may_go() {
         let (table, mut base) = two_snapshots().await;
         let mut kept = statistics_file(2, "two%3Asketch");

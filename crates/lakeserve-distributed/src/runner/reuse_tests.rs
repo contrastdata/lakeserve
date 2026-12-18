@@ -686,6 +686,38 @@ async fn the_coordinator_takes_what_it_kept_above_the_stages_and_starts_no_task(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_query_on_several_workers_counts_once_until_ended_or_cancelled() {
+    let servers = Servers::new(b"scan-load", [1 << 20; 2]).await;
+    let coordinator = ArtifactCache::new(1 << 20).unwrap();
+    let session = servers.session(&[("lakeserve.reuse.enabled", "false")], &coordinator);
+    let plan = total(&servers.scan);
+    let cluster = &servers.cluster;
+    let background = BackgroundOptions {
+        runtime: Handle::current(),
+        scan_bytes_threshold: u64::MAX,
+        max_waiting: 1,
+    };
+    let runner = DistributedJobRunnerFactory::new(Some(cluster.clone()), background)
+        .create("scan-load".into())
+        .unwrap();
+    let execute = || runner.execute(&session, reset_for_rerun(Arc::clone(&plan)).unwrap());
+    let mut stream = execute().await.unwrap();
+    assert!(!cluster.quiet(false));
+    assert!(cluster.quiet(true));
+    let rows = tokio::time::timeout(SOON, stream.by_ref().try_collect::<Vec<_>>())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sorted(rows), [[8128]]);
+    // The exhausted stream may be dropped much later.
+    assert!(cluster.quiet(false));
+    let cancelled = execute().await.unwrap();
+    assert!(!cluster.quiet(false));
+    drop(cancelled);
+    assert!(cluster.quiet(false));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_rows_of_a_query_are_held_once_by_the_part_that_returns_them() {
     let servers = Servers::new(b"reuse-result", [64 << 20; 2]).await;
     let coordinator = ArtifactCache::new(64 << 20).unwrap();

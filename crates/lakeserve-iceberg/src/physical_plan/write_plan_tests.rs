@@ -312,7 +312,9 @@ impl Fixture {
         metadata: &TableMetadata,
         partition_columns: Vec<CatalogPartitionField>,
     ) -> String {
-        let plan = self.insert_plan(input, metadata, partition_columns).await;
+        let plan = self
+            .insert_plan(input, metadata, partition_columns, Default::default())
+            .await;
         displayable(plan.as_ref()).indent(true).to_string()
     }
 
@@ -322,9 +324,9 @@ impl Fixture {
         input: Arc<dyn ExecutionPlan>,
         metadata: &TableMetadata,
         partition_columns: Vec<CatalogPartitionField>,
+        options: IcebergWriterExecOptions,
     ) -> Arc<dyn ExecutionPlan> {
         let table_url = Url::parse(TABLE).unwrap();
-        let options = IcebergWriterExecOptions::default();
         let write_context = prepare_iceberg_write_context(
             &table_url,
             Some(metadata),
@@ -433,6 +435,62 @@ async fn ordered_ctas_writes_sorted_ranges_by_the_query_key() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn existing_table_index_is_optional_after_an_external_schema_change() -> Result<()> {
+    use futures::TryStreamExt;
+
+    use crate::equality_index::{COLUMN, indexed_field, sidecar_path};
+
+    for (name, text_indexes, field_id) in [
+        ("url", false, None),
+        ("url", true, Some(3)),
+        ("external_old_name", true, None),
+    ] {
+        let fixture = Fixture::new();
+        let mut metadata = fixture
+            .table(PartitionSpec::unpartitioned_spec(), false, "2")
+            .await;
+        metadata.properties.insert(COLUMN.into(), name.into());
+        let options = IcebergWriterExecOptions {
+            text_indexes,
+            ..Default::default()
+        };
+        let plan = fixture
+            .insert_plan(fixture.scan(1).await, &metadata, vec![], options)
+            .await;
+        let mut writer = &plan;
+        while !writer.is::<IcebergWriterExec>() {
+            writer = writer.children()[0];
+        }
+        collect(Arc::clone(writer), fixture.session.task_ctx()).await?;
+        let files: Vec<_> = fixture
+            .store
+            .list(Some(&Path::from("warehouse/db/t/data")))
+            .try_collect()
+            .await
+            .unwrap();
+        for data in files
+            .iter()
+            .filter(|f| f.location.as_ref().ends_with(".parquet"))
+        {
+            assert_eq!(indexed_field(&data.location), field_id);
+            if let Some(companion) = sidecar_path(&data.location) {
+                assert!(files.iter().any(|f| f.location == companion));
+            }
+        }
+        assert_eq!(
+            fixture
+                .written_ids()
+                .await
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>(),
+            100
+        );
+    }
+    Ok(())
+}
+
 /// An unpartitioned insert needs no exchange: each scan partition writes its own files.
 #[tokio::test]
 async fn unpartitioned_insert_writes_from_every_scan_partition() -> Result<()> {
@@ -527,7 +585,9 @@ async fn copy_writes_adjacent_row_groups_in_key_order() -> Result<()> {
         "write.target-file-size-bytes".to_string(),
         (bytes / 4).to_string(),
     );
-    let plan = fixture.insert_plan(input, &metadata, vec![]).await;
+    let plan = fixture
+        .insert_plan(input, &metadata, vec![], Default::default())
+        .await;
     let mut writer = &plan;
     while !writer.is::<IcebergWriterExec>() {
         writer = writer.children()[0];
@@ -913,6 +973,222 @@ async fn writers_spread_over_every_workers_cores() -> Result<()> {
             plan.contains(&format!("writers={writers},")),
             "expected {writers} writers:\n{plan}"
         );
+    }
+    Ok(())
+}
+
+fn buffered_rows(dates: Vec<i32>, chunk: usize) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::datasource::memory::MemorySourceConfig;
+
+    let schema = Fixture::schema();
+    let rows = dates.len();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+            Arc::new(Date32Array::from(dates)),
+            Arc::new(StringArray::from(vec!["test"; rows])),
+        ],
+    )?;
+    let batches = (0..rows)
+        .step_by(chunk)
+        .map(|i| batch.slice(i, chunk.min(rows - i)))
+        .collect();
+    Ok(MemorySourceConfig::try_new_exec(&[batches], schema, None)?)
+}
+
+#[tokio::test]
+async fn buffered_inserts_cluster_recurring_days_and_respect_overrides() -> Result<()> {
+    let fixture = Fixture::new();
+    let (spec, columns) = by_day();
+    let mut table = fixture.table(spec, false, "2").await;
+    table.properties.insert(
+        "write.target-file-size-bytes".into(),
+        (128 << 20).to_string(),
+    );
+    let days: Vec<_> = (0..16384).map(|i| 19000 + i % 64).collect();
+    let mut ordered = days.clone();
+    ordered.sort_unstable();
+    for (values, clustered) in [
+        (days.clone(), true),
+        (ordered.clone(), false),
+        ((0..16384).map(|i| i % 32).collect(), false),
+        (
+            (0..16384).map(|i| i % 24 + (i / 1024 % 2) * 24).collect(),
+            true,
+        ),
+        (
+            (0..16384).map(|i| i % 16 + (i / 4096) * 16).collect(),
+            false,
+        ),
+    ] {
+        let plan = fixture
+            .insert(buffered_rows(values, 541)?, &table, columns.clone())
+            .await;
+        assert_eq!(plan.contains("clustered)"), clustered, "{plan}");
+        assert_eq!(plan.contains("SortExec:"), clustered, "{plan}");
+    }
+    for (value, input) in [("true", days), ("false", ordered)] {
+        table
+            .properties
+            .insert("write.spark.fanout.enabled".into(), value.into());
+        let plan = fixture
+            .insert(buffered_rows(input, 1024)?, &table, columns.clone())
+            .await;
+        assert_eq!(plan.contains("fanout)"), value == "true", "{plan}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn buffered_inserts_count_transformed_keys_and_write_each_bucket_once() -> Result<()> {
+    for buckets in [4, 64] {
+        let fixture = Fixture::new();
+        let (spec, columns) = by_bucket(buckets);
+        let mut table = fixture.table(spec, false, "2").await;
+        table.properties.insert(
+            "write.target-file-size-bytes".into(),
+            (128 << 20).to_string(),
+        );
+        let plan = fixture
+            .insert_plan(
+                buffered_rows(vec![19000; 16384], 512)?,
+                &table,
+                columns,
+                Default::default(),
+            )
+            .await;
+        let rendered = displayable(plan.as_ref()).indent(true).to_string();
+        assert_eq!(rendered.contains("clustered)"), buckets > 32, "{rendered}");
+        collect(plan, fixture.session.task_ctx()).await?;
+        let files = fixture.written_ids().await;
+        assert_eq!(files.len(), buckets as usize);
+        let mut ids = files.into_iter().flatten().collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(0..16384));
+    }
+    Ok(())
+}
+
+/// A sorted buffered insert can use range distribution even without a file
+/// scan. A row belongs to just one range and retains the table's direction.
+#[tokio::test]
+async fn buffered_sort_distributes_disjoint_ranges() -> Result<()> {
+    use datafusion::datasource::memory::MemorySourceConfig;
+
+    let fixture = Fixture::new();
+    let mut table = fixture
+        .table(PartitionSpec::unpartitioned_spec(), true, "2")
+        .await;
+    table.properties.insert(
+        "write.target-file-size-bytes".into(),
+        (128 << 20).to_string(),
+    );
+    let schema = Fixture::schema();
+    let wide = "x".repeat(1024);
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(
+                (0..32768).map(|i| (i * 31) % 32768),
+            )),
+            Arc::new(Date32Array::from(vec![19000; 32768])),
+            Arc::new(StringArray::from(vec![wide.as_str(); 32768])),
+        ],
+    )?;
+    let (spec, columns) = by_bucket(16);
+    let hash_fixture = Fixture::new();
+    let mut buckets = hash_fixture.table(spec, false, "2").await;
+    buckets.properties.insert(
+        "write.target-file-size-bytes".into(),
+        (128 << 20).to_string(),
+    );
+    let input =
+        MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], Arc::clone(&schema), None)?;
+    let hash = hash_fixture.insert(input, &buckets, columns).await;
+    assert!(
+        hash.contains("Hash([__iceberg_partition_0@3], 2)"),
+        "{hash}"
+    );
+    // A round-robin before the projection can spread bucket evaluation.
+    // The writer itself must receive just the planned hash or range.
+    assert_eq!(hash.matches("partitioning=Hash(").count(), 1, "{hash}");
+    assert!(hash.contains("writers=2, fanout"), "{hash}");
+
+    let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
+    let plan = fixture
+        .insert_plan(input, &table, vec![], Default::default())
+        .await;
+    let rendered = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(rendered.contains("Range([id@0 DESC"), "{rendered}");
+    assert!(!rendered.contains("partitioning=Hash("), "{rendered}");
+    assert!(rendered.contains("writers=2, clustered"), "{rendered}");
+    collect(plan, fixture.session.task_ctx()).await?;
+    let mut files = fixture.written_ids().await;
+    assert_eq!(files.len(), 2, "{rendered}");
+    files.sort_by_key(|rows| std::cmp::Reverse(rows[0]));
+    assert!(
+        files.into_iter().flatten().eq((0..32768).rev()),
+        "{rendered}"
+    );
+
+    Ok(())
+}
+
+/// A hash exchange can split a large input into batches too small for a
+/// per-file dictionary trial. Check what the resulting Parquet files use.
+#[tokio::test]
+async fn buffered_dictionary_decision_survives_short_partition_runs() -> Result<()> {
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use futures::TryStreamExt;
+
+    for repeated in [false, true] {
+        let fixture = Fixture::new();
+        let (spec, columns) = by_day();
+        let mut table = fixture.table(spec, false, "2").await;
+        table.properties.insert(
+            "write.target-file-size-bytes".into(),
+            (128 << 20).to_string(),
+        );
+        let schema = Fixture::schema();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..16384)),
+                Arc::new(Date32Array::from_iter_values(
+                    (0..16384).map(|i| 19000 + i % 4),
+                )),
+                Arc::new(StringArray::from_iter_values((0..16384).map(|i| {
+                    let key = if repeated { i % 64 } else { i };
+                    format!("https://example.org/{key:016}")
+                }))),
+            ],
+        )?;
+        let runs = (0..16).map(|i| batch.slice(i * 1024, 1024)).collect();
+        let input = MemorySourceConfig::try_new_exec(&[runs], schema, None)?;
+        let plan = fixture
+            .insert_plan(input, &table, columns, Default::default())
+            .await;
+        collect(plan, fixture.session.task_ctx()).await?;
+        let mut files = fixture.store.list(Some(&Path::from("warehouse/db/t")));
+        let mut checked = 0;
+        while let Some(file) = files.try_next().await.unwrap() {
+            if file.location.as_ref().ends_with(".parquet") {
+                let bytes = fixture
+                    .store
+                    .get(&file.location)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+                let column = reader.metadata().row_group(0).column(2);
+                assert_eq!(column.dictionary_page_offset().is_some(), repeated);
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 4);
     }
     Ok(())
 }

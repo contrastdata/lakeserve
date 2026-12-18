@@ -14,15 +14,23 @@ What a statement can rely on, and what a client must do when one fails.
   the commits made since their snapshot against the table's `write.delete.isolation-level`,
   `write.update.isolation-level` and `write.merge.isolation-level` (`serializable` unless set).
   A `MERGE` with only `WHEN NOT MATCHED` clauses commits as an append and is not checked, so two
-  concurrent ones can both insert a key. `INSERT` never conflicts. `INSERT OVERWRITE` and dynamic
-  partition overwrites are checked only with the `isolation-level` write option.
+  concurrent ones can both insert a key. An ordinary `INSERT` also appends without checking
+  for overlapping rows. Its metadata update can still lose the race to another commit.
+  `INSERT OVERWRITE` and dynamic partition overwrites are checked only with the
+  `isolation-level` write option.
 
 - **Buffered inserts.** An `INSERT ... VALUES` into an Iceberg table, and a `POST /v1/ingest`,
   may commit in one snapshot with other statements' rows into the same table (see
   [inserting rows](ingest.md)). The statement is answered once that snapshot is committed, and
-  its rows commit only to the table, by its UUID, that it saw. A lost answer does not say
-  whether the insert committed. A server that stops drains its buffer; a crash loses
-  uncommitted rows.
+  its rows commit only to the table, by its UUID, that it saw. If concurrent commits exhaust
+  the retry budget and publication definitely failed, the server returns a retryable error
+  (PostgreSQL `40001`). A lost answer leaves the outcome uncertain. A server that stops
+  drains its buffer. A crash loses uncommitted rows.
+
+- **Producer retries.** An HTTP insert with a [producer and sequence](ingest.md#producer-retries)
+  records its progress in the same atomic update as its snapshot. Resending the same
+  pending batch is safe even after an unknown outcome. A retry cannot append that
+  sequence again. This requires a stable table UUID and preserved producer properties.
 
 ## Failed writes
 
@@ -33,6 +41,7 @@ store that did not answer may have applied it:
   `org.apache.iceberg.exceptions.CommitStateUnknownException`. PySpark raises an
   `UnknownException` whose message starts with that class.
 - Over HTTP the error has `"commit_state_unknown": true`.
+- Over PostgreSQL the SQLSTATE is `40003` (statement completion unknown).
 
 Lakeserve first looks for the write's snapshot in the table. If it cannot tell, it keeps the
 write's files and reports the unknown state: read the table before writing again. Lakeserve never

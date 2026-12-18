@@ -27,6 +27,7 @@ use lakeserve_common_datafusion::catalog::{
     LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, MetadataPointerAuthority,
     PublishDeadline, ScanAuthority, TableKind, TableStatus,
 };
+use lakeserve_common_datafusion::command::CommandOutput;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
@@ -331,6 +332,7 @@ impl CatalogProvider for RefusingCatalog {
 
 /// Table `TABLE` in a store, with a data file that a write wrote to it.
 struct Fixture {
+    output: CommandOutput,
     store: Arc<dyn ObjectStore>,
     /// The location of the table's metadata file.
     metadata_location: String,
@@ -420,6 +422,7 @@ async fn table_with_properties(with_snapshot: bool, properties: Vec<(String, Str
         .await
         .expect("data file");
     Fixture {
+        output: CommandOutput::Count,
         store,
         metadata_location: format!("{TABLE}{}", bootstrap.metadata_file),
         metadata,
@@ -440,7 +443,7 @@ fn table_properties(retries: u32) -> Vec<(String, String)> {
     ]
 }
 
-fn data_file() -> DataFile {
+pub(super) fn data_file() -> DataFile {
     DataFile {
         content: DataContentType::Data,
         file_path: DATA_FILE.to_string(),
@@ -570,6 +573,7 @@ async fn refused_write(
         Some(lakehouse_table),
         SnapshotUpdateKind::FastAppend,
     )
+    .with_output(fixture.output)
     .with_staged_table(staged);
     let result = commit
         .execute(0, session.task_ctx())
@@ -687,6 +691,37 @@ async fn a_commit_state_unknown_followed_by_rename_keeps_the_writers_files() {
                     .count()
                     >= 2,
                 "{files:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_confirmed_buffered_conflicts_offer_a_client_retry() {
+    for output in [CommandOutput::Count, CommandOutput::Appended] {
+        for answer in [AfterRefusal::Answers, AfterRefusal::Fails] {
+            let mut fixture = table(true, 0).await;
+            fixture.output = output;
+            let (kept, error, attempts) = refused_write(
+                fixture,
+                [answer; 2],
+                lakehouse_table(
+                    MetadataPointerAuthority::IcebergRest,
+                    CommitAuthority::IcebergRestCommit,
+                ),
+                false,
+            )
+            .await;
+            let error = error.expect("the catalog refused the commit");
+            assert_eq!(attempts, 1);
+            assert_eq!(kept, !answer.tells());
+            assert_eq!(may_have_committed(&error), !answer.tells());
+            let conflict = matches!(error.find_root(),
+                DataFusionError::External(e) if e.is::<crate::buffered_append::CommitConflict>());
+            assert_eq!(
+                conflict,
+                answer.tells() && output == CommandOutput::Appended,
+                "{error}"
             );
         }
     }

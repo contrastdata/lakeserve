@@ -49,7 +49,17 @@ impl PlanResolver<'_> {
                 },
             )
             .await?;
-        let execution = resolved.execution;
+        self.begin_table_access(table, &resolved.execution, access_purpose)
+            .await
+    }
+
+    pub(super) async fn begin_table_access(
+        &self,
+        table: &[String],
+        execution: &LakehouseExecutionContext,
+        access_purpose: TableAccessPurpose,
+    ) -> PlanResult<LakehouseExecutionContext> {
+        let manager = self.ctx.extension::<CatalogManager>()?;
         match manager
             .begin_table_access(
                 table,
@@ -62,7 +72,7 @@ impl PlanResolver<'_> {
         {
             Ok(session) => Ok(session.context),
             Err(CatalogError::NotSupported(_) | CatalogError::UnsupportedCapability(_)) => {
-                Ok(execution)
+                Ok(execution.clone())
             }
             Err(error) => Err(error.into()),
         }

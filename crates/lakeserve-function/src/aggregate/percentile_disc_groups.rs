@@ -1,15 +1,16 @@
 use std::fmt::Debug;
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of_val;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, ArrowNumericType, AsArray, BooleanArray, ListArray, PrimitiveArray,
-    PrimitiveBuilder,
+    ArrayRef, ArrowNumericType, AsArray, BooleanArray, ListArray, PrimitiveArray, PrimitiveBuilder,
 };
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
+use datafusion_common::utils::proxy::VecAllocExt;
+use datafusion_functions_aggregate_common::aggregate::groups_accumulator::accumulate::accumulate;
 
 use crate::aggregate::utils::{
     calculate_percentile_disc, cast_to_type_with_safe, filtered_null_mask,
@@ -21,6 +22,8 @@ use crate::aggregate::utils::{
 pub struct PercentileDiscGroupsAccumulator<T: ArrowNumericType + Send> {
     data_type: DataType,
     group_values: Vec<Vec<T::Native>>,
+    /// Total allocation of the inner vectors, including spare capacity.
+    values_bytes: usize,
     percentile: f64,
     descending: bool,
     /// When `true`, casts of the ORDER BY input to the storage type are strict
@@ -33,6 +36,7 @@ impl<T: ArrowNumericType + Send> PercentileDiscGroupsAccumulator<T> {
     pub fn new(data_type: DataType, percentile: f64, descending: bool, ansi_mode: bool) -> Self {
         Self {
             data_type,
+            values_bytes: 0,
             group_values: Vec::new(),
             percentile,
             descending,
@@ -40,56 +44,25 @@ impl<T: ArrowNumericType + Send> PercentileDiscGroupsAccumulator<T> {
         }
     }
 
-    /// Accumulates values with nulls using chunked bitmap iteration.
-    ///
-    /// This processes data in 64-element chunks, checking the null bitmap via
-    /// bitwise operations rather than per-element validity calls. The pattern
-    /// is borrowed from DataFusion's `percentile_cont` implementation.
-    fn accumulate_with_nulls_chunked(
-        &mut self,
-        group_indices: &[usize],
-        values: &PrimitiveArray<T>,
-    ) {
-        let data = values.values();
-        // SAFETY: his function represents an infallible situation.
-        // When the null count is greater than zero, the null buffer must exist.
-        #[expect(clippy::expect_used)]
-        let nulls = values
-            .nulls()
-            .expect("null buffer must exist when null_count > 0");
+    fn resize_groups(&mut self, total: usize) {
+        if total < self.group_values.len() {
+            for group in &self.group_values[total..] {
+                self.values_bytes -= group.allocated_size();
+            }
+        }
+        self.group_values.resize(total, Vec::new());
+    }
 
-        let (group_indices_chunks, group_indices_remainder) = group_indices.as_chunks::<64>();
-        let (data_chunks, data_remainder) = data.as_chunks::<64>();
-        let bit_chunks = nulls.inner().bit_chunks();
-
-        group_indices_chunks
-            .iter()
-            .zip(data_chunks)
-            .zip(bit_chunks.iter())
-            .for_each(|((group_index_chunk, data_chunk), mask)| {
-                let mut index_mask = 1;
-                group_index_chunk.iter().zip(data_chunk.iter()).for_each(
-                    |(&group_index, &new_value)| {
-                        let is_valid = (mask & index_mask) != 0;
-                        if is_valid {
-                            self.group_values[group_index].push(new_value);
-                        }
-                        index_mask <<= 1;
-                    },
-                )
-            });
-
-        let remainder_bits = bit_chunks.remainder_bits();
-        group_indices_remainder
-            .iter()
-            .zip(data_remainder.iter())
-            .enumerate()
-            .for_each(|(i, (&group_index, &new_value))| {
-                let is_valid = remainder_bits & (1 << i) != 0;
-                if is_valid {
-                    self.group_values[group_index].push(new_value);
-                }
-            });
+    fn take_groups(&mut self, emit_to: EmitTo) -> Vec<Vec<T::Native>> {
+        let groups = emit_to.take_needed(&mut self.group_values);
+        if self.group_values.is_empty() {
+            self.values_bytes = 0;
+        } else {
+            for group in &groups {
+                self.values_bytes -= group.allocated_size();
+            }
+        }
+        groups
     }
 }
 
@@ -104,47 +77,17 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator for PercentileDiscGroupsAccum
         let values_array = cast_to_type_with_safe(&values[0], &self.data_type, !self.ansi_mode)?;
         let values = values_array.as_primitive::<T>();
 
-        self.group_values.resize(total_num_groups, Vec::new());
+        self.resize_groups(total_num_groups);
 
-        let data: &[T::Native] = values.values();
-        assert_eq!(data.len(), group_indices.len());
-
-        match (values.null_count() > 0, opt_filter) {
-            (false, None) => {
-                for (&group_index, &new_value) in group_indices.iter().zip(data.iter()) {
-                    self.group_values[group_index].push(new_value);
-                }
+        accumulate(group_indices, values, opt_filter, |group, value| {
+            // Keep the common case as cheap as Vec::push. Only a full buffer can grow.
+            let buffer = &mut self.group_values[group];
+            if buffer.len() == buffer.capacity() {
+                buffer.push_accounted(value, &mut self.values_bytes);
+            } else {
+                buffer.push(value);
             }
-            (true, None) => {
-                self.accumulate_with_nulls_chunked(group_indices, values);
-            }
-            (false, Some(filter)) => {
-                assert_eq!(filter.len(), group_indices.len());
-                group_indices
-                    .iter()
-                    .zip(data.iter())
-                    .zip(filter.iter())
-                    .for_each(|((&group_index, &new_value), filter_value)| {
-                        if let Some(true) = filter_value {
-                            self.group_values[group_index].push(new_value);
-                        }
-                    })
-            }
-            (true, Some(filter)) => {
-                assert_eq!(filter.len(), group_indices.len());
-                filter
-                    .iter()
-                    .zip(group_indices.iter())
-                    .zip(values.iter())
-                    .for_each(|((filter_value, &group_index), new_value)| {
-                        if let Some(true) = filter_value
-                            && let Some(new_value) = new_value
-                        {
-                            self.group_values[group_index].push(new_value)
-                        }
-                    })
-            }
-        }
+        });
 
         Ok(())
     }
@@ -157,7 +100,7 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator for PercentileDiscGroupsAccum
     ) -> Result<()> {
         let input_group_values = values[0].as_list::<i32>();
 
-        self.group_values.resize(total_num_groups, Vec::new());
+        self.resize_groups(total_num_groups);
 
         group_indices
             .iter()
@@ -165,7 +108,10 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator for PercentileDiscGroupsAccum
             .for_each(|(&group_index, values_opt)| {
                 if let Some(values) = values_opt {
                     let values = values.as_primitive::<T>();
-                    self.group_values[group_index].extend(values.values().iter());
+                    let group = &mut self.group_values[group_index];
+                    let before = group.allocated_size();
+                    group.extend(values.values().iter());
+                    self.values_bytes += group.allocated_size() - before;
                 }
             });
 
@@ -173,7 +119,7 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator for PercentileDiscGroupsAccum
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        let emit_group_values = emit_to.take_needed(&mut self.group_values);
+        let emit_group_values = self.take_groups(emit_to);
 
         let mut offsets = Vec::with_capacity(self.group_values.len() + 1);
         offsets.push(0);
@@ -200,7 +146,7 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator for PercentileDiscGroupsAccum
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
-        let emit_group_values = emit_to.take_needed(&mut self.group_values);
+        let emit_group_values = self.take_groups(emit_to);
 
         let mut evaluate_result_builder =
             PrimitiveBuilder::<T>::new().with_data_type(self.data_type.clone());
@@ -244,12 +190,67 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator for PercentileDiscGroupsAccum
     }
 
     fn size(&self) -> usize {
-        size_of_val(self)
-            + self
+        size_of_val(self) + self.values_bytes + self.group_values.allocated_size()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::Float64Array;
+    use datafusion::arrow::datatypes::Float64Type;
+
+    use super::*;
+
+    #[test]
+    fn size_tracks_buffers_across_merge_and_emission() -> Result<()> {
+        fn check(acc: &PercentileDiscGroupsAccumulator<Float64Type>) {
+            let buffers: usize = acc
                 .group_values
                 .iter()
-                .map(|values| values.capacity() * size_of::<T::Native>())
-                .sum::<usize>()
-            + self.group_values.capacity() * size_of::<Vec<T::Native>>()
+                .map(|v| v.capacity() * size_of::<f64>())
+                .sum();
+            assert_eq!(
+                acc.size(),
+                size_of_val(acc) + acc.group_values.capacity() * size_of::<Vec<f64>>() + buffers
+            );
+        }
+        let mut acc = PercentileDiscGroupsAccumulator::<Float64Type>::new(
+            DataType::Float64,
+            0.5,
+            false,
+            true,
+        );
+        let groups: Vec<_> = (0..131).map(|i| i % 5).collect();
+        let filter = BooleanArray::from_iter((0..131).map(|i| (i % 7 != 0).then_some(i % 3 != 0)));
+        let mut expected = vec![vec![]; 6];
+        for nullable in [false, true] {
+            let values: ArrayRef = Arc::new(Float64Array::from_iter(
+                (0..131).map(|i| (!nullable || i % 11 != 0).then_some(i as f64)),
+            ));
+            for mask in [None, Some(&filter)] {
+                acc.update_batch(std::slice::from_ref(&values), &groups, mask, 6)?;
+                for (i, &group) in groups.iter().enumerate() {
+                    if (!nullable || i % 11 != 0) && (mask.is_none() || (i % 7 != 0 && i % 3 != 0))
+                    {
+                        expected[group].push(i as f64);
+                    }
+                }
+                assert_eq!(acc.group_values, expected);
+                check(&acc);
+            }
+        }
+        let partial = acc.state(EmitTo::First(2))?;
+        check(&acc);
+        acc.merge_batch(&partial, &[0, 4], 5)?;
+        check(&acc);
+        acc.evaluate(EmitTo::First(3))?;
+        check(&acc);
+        acc.state(EmitTo::All)?;
+        check(&acc);
+        acc.merge_batch(&partial, &[1, 0], 2)?;
+        check(&acc);
+        acc.evaluate(EmitTo::All)?;
+        check(&acc);
+        Ok(())
     }
 }

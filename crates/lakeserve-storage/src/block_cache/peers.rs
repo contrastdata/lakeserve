@@ -121,6 +121,11 @@ pub trait PeerReads: Send + Sync + fmt::Debug {
     /// known to, or that holds them, of a range this one owns; `None` if none is, for the cache to
     /// read them from the store.
     fn read(&self, read: PeerRead) -> Option<PeerReply>;
+
+    /// Ask a previous reader of this file for a small cached slice only.
+    fn read_slice(&self, _read: PeerRead) -> Option<PeerReply> {
+        None
+    }
 }
 
 /// The blocks that reads took from peers once lately, by key: a block read from a peer again is
@@ -158,7 +163,7 @@ const STORE_FIRST_BYTE: Duration = Duration::from_millis(30);
 
 /// The bytes per second that one request to a store delivers: AWS measures 85 to 90 MB/s of an
 /// S3 connection ("Performance guidelines for Amazon S3").
-const STORE_REQUEST_BYTES_PER_SECOND: f64 = 90e6;
+pub(super) const STORE_REQUEST_BYTES_PER_SECOND: f64 = 90e6;
 
 /// The time to a store request's first byte, as the cache measured it.
 pub(super) fn store_first_byte(first_byte: Option<Duration>) -> Duration {
@@ -196,6 +201,11 @@ pub(super) struct PeerCounters {
     pub(super) served: AtomicU64,
     pub(super) served_bytes: AtomicU64,
     pub(super) served_micros: AtomicU64,
+    pub(super) served_cpu_nanos: AtomicU64,
+    pub(super) fetching_reads: AtomicU64,
+    pub(super) fetching_read_bytes: AtomicU64,
+    pub(super) fetching_read_micros: AtomicU64,
+
     /// Peers' reads declined: those it could serve only after the reads it serves, or fetches,
     /// make room.
     pub(super) refused: AtomicU64,
@@ -225,6 +235,17 @@ pub struct PeerReadStats {
     pub served: u64,
     pub served_bytes: u64,
     pub served_micros: u64,
+    pub served_cpu_nanos: u64,
+    pub fetching_reads: u64,
+    pub fetching_read_bytes: u64,
+    pub fetching_read_micros: u64,
+    pub memory_samples: u64,
+    pub memory_bytes: u64,
+    pub memory_nanos: u64,
+    pub disk_reads: u64,
+    pub disk_bytes: u64,
+    pub disk_nanos: u64,
+
     pub refused: u64,
     pub held_reads: u64,
     pub held_read_bytes: u64,
@@ -245,10 +266,16 @@ impl PeerCounters {
             served: get(&self.served),
             served_bytes: get(&self.served_bytes),
             served_micros: get(&self.served_micros),
+            served_cpu_nanos: get(&self.served_cpu_nanos),
+            fetching_reads: get(&self.fetching_reads),
+            fetching_read_bytes: get(&self.fetching_read_bytes),
+            fetching_read_micros: get(&self.fetching_read_micros),
+
             refused: get(&self.refused),
             held_reads: get(&self.held_reads),
             held_read_bytes: get(&self.held_read_bytes),
             held_read_micros: get(&self.held_read_micros),
+            ..Default::default()
         }
     }
 }

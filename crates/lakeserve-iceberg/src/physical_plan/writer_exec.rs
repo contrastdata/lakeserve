@@ -50,8 +50,11 @@ use parquet::schema::types::ColumnPath;
 use tokio::sync::Semaphore;
 use url::Url;
 
+use crate::equality_index::IndexConfig;
 use crate::io::StoreContext;
+use crate::operations::write::compression::leave_uncompressed;
 use crate::operations::write::config::WriterConfig;
+use crate::operations::write::encoding::leave_plain;
 use crate::operations::write::memory::WriterMemory;
 use crate::operations::write::metrics::MetricsConfig;
 use crate::operations::write::table_writer::IcebergTableWriter;
@@ -73,13 +76,15 @@ mod input_pool;
 use input_pool::InputPools;
 
 use crate::physical_plan::writer_options::{
-    IcebergWriterExecOptions, adaptive_compression, default_bloom_filter_columns,
+    IcebergWriterExecOptions, adaptive_compression, bytes_per_encoder, default_bloom_filter_columns,
 };
 use crate::spec::{DataFile, FormatVersion, Transform};
 use crate::utils::get_object_store_from_context;
 
 #[derive(Debug)]
 pub struct IcebergWriterExec {
+    /// Stable across physical rewrites. A consumer running the writer
+    /// separately has already registered the planned completion set.
     pub(crate) writer_id: String,
     input: Arc<dyn ExecutionPlan>,
     table_url: Url,
@@ -94,10 +99,13 @@ pub struct IcebergWriterExec {
     range_ordering: Option<LexOrdering>,
     ordering: Option<LexOrdering>,
     parquet_properties: WriterProperties,
+    equality_index: Option<IndexConfig>,
+    lookup_dictionary: Vec<String>,
     /// The columns that get Bloom filters by default, without the table naming them.
     default_bloom_filter_columns: Arc<[String]>,
     /// Whether data files write uncompressed the columns their codec barely shrinks.
     adaptive_compression: bool,
+    bytes_per_encoder: Option<usize>,
     target_file_size_bytes: u64,
     delete_target_file_size_bytes: u64,
     metrics: MetricsConfig,
@@ -189,11 +197,19 @@ impl IcebergWriterExec {
         };
         let output_partitions = input.output_partitioning().partition_count().max(1);
         let cache = Self::compute_properties(schema.clone(), output_partitions);
-        let properties = write_context
-            .base_table
-            .as_ref()
-            .map(|base| base.properties.clone())
-            .unwrap_or_else(|| options.table_properties.iter().cloned().collect());
+        let mut properties = options.properties(&write_context);
+        let equality_index = match IndexConfig::resolve(&properties, &write_context.writer_schema) {
+            // Another Iceberg writer may have changed the schema without updating
+            // our optional property. Explicit CREATE and SET validate it at DDL time.
+            Err(error) if table_exists => {
+                log::warn!("Skipping stale Iceberg column index: {error}");
+                properties
+                    .to_mut()
+                    .retain(|key, _| !crate::equality_index::index_property(key));
+                None
+            }
+            other => other?,
+        };
         let default_bloom_filter_columns = default_bloom_filter_columns(
             &properties,
             &write_context.writer_schema,
@@ -201,9 +217,15 @@ impl IcebergWriterExec {
             write_context.writer_partition_spec.as_ref(),
             &write_context.bloom_probe_fields,
         )?;
-        let parquet_properties =
+        let mut parquet_properties =
             options.parquet_properties(&properties, &default_bloom_filter_columns)?;
-        let adaptive_compression = adaptive_compression(&properties)?;
+        let mut adaptive_compression = adaptive_compression(&properties)?;
+        if adaptive_compression && let Some(encoding) = &options.sampled_encoding {
+            parquet_properties = leave_uncompressed(parquet_properties, &encoding.uncompressed);
+            parquet_properties = leave_plain(parquet_properties, &encoding.plain);
+            adaptive_compression = false;
+        }
+        let bytes_per_encoder = bytes_per_encoder(&properties)?;
         let target_file_size_bytes = options.target_file_size(&properties)?;
         let delete_target_file_size_bytes = options.delete_target_file_size(&properties)?;
         let input_schema = input.schema();
@@ -245,6 +267,23 @@ impl IcebergWriterExec {
             &properties,
         )
         .map_err(DataFusionError::Plan)?;
+        // A text equality may have to read the original value to
+        // verify punctuation and word order. Respect explicit limits.
+        let lookup_dictionary = crate::equality_index::configured_columns(&properties)
+            .filter(|_| !properties.contains_key("write.parquet.dict-size-bytes"))
+            .filter(|(_, name)| {
+                matches!(
+                    write_context
+                        .writer_schema
+                        .field_by_name(name)
+                        .map(|f| f.field_type.as_ref()),
+                    Some(crate::spec::Type::Primitive(
+                        crate::spec::PrimitiveType::String
+                    ))
+                )
+            })
+            .map(|(_, name)| name.to_owned())
+            .collect();
         Ok(Self {
             writer_id: uuid::Uuid::new_v4().to_string(),
             input,
@@ -260,8 +299,11 @@ impl IcebergWriterExec {
             range_ordering,
             ordering,
             parquet_properties,
+            equality_index,
+            lookup_dictionary,
             default_bloom_filter_columns: default_bloom_filter_columns.into(),
             adaptive_compression,
+            bytes_per_encoder,
             target_file_size_bytes,
             delete_target_file_size_bytes,
             metrics,
@@ -348,21 +390,13 @@ impl IcebergWriterExec {
     /// The writer requiring `distribution` instead of the planned one.
     pub(crate) fn with_distribution(mut self, distribution: WriteDistribution) -> Result<Self> {
         self.options.requirements.distribution = distribution;
-        Self::try_new(
-            self.input,
-            self.table_url,
-            self.partition_columns,
-            self.sink_mode,
-            self.table_exists,
-            self.options,
-            self.write_context,
-            self.row_level_mode,
-        )
+        let input = Arc::clone(&self.input);
+        self.with_input(input)
     }
 
     /// The writer over `input`.
     pub(crate) fn with_input(self, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
-        Self::try_new(
+        let mut writer = Self::try_new(
             input,
             self.table_url,
             self.partition_columns,
@@ -371,7 +405,9 @@ impl IcebergWriterExec {
             self.options,
             self.write_context,
             self.row_level_mode,
-        )
+        )?;
+        writer.writer_id = self.writer_id;
+        Ok(writer)
     }
 
     /// The codec of the data files.
@@ -471,7 +507,7 @@ impl ExecutionPlan for IcebergWriterExec {
         if children.len() != 1 {
             return internal_err!("IcebergWriterExec requires exactly one child");
         }
-        Ok(Arc::new(Self::try_new(
+        let mut writer = Self::try_new(
             Arc::clone(&children[0]),
             self.table_url.clone(),
             self.partition_columns.clone(),
@@ -480,7 +516,9 @@ impl ExecutionPlan for IcebergWriterExec {
             self.options.clone(),
             self.write_context.clone(),
             self.row_level_mode,
-        )?))
+        )?;
+        writer.writer_id.clone_from(&self.writer_id);
+        Ok(Arc::new(writer))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -534,8 +572,11 @@ impl ExecutionPlan for IcebergWriterExec {
         let options = self.options.clone();
         let write_context = self.write_context.clone();
         let parquet_properties = self.parquet_properties.clone();
+        let equality_index = self.equality_index.clone();
+        let lookup_dictionary = self.lookup_dictionary.clone();
         let default_bloom_filter_columns = Arc::clone(&self.default_bloom_filter_columns);
         let adaptive_compression = self.adaptive_compression;
+        let bytes_per_encoder = self.bytes_per_encoder;
         let target_file_size_bytes = self.target_file_size_bytes;
         let delete_target_file_size_bytes = self.delete_target_file_size_bytes;
         let metrics = self.metrics.clone();
@@ -549,6 +590,14 @@ impl ExecutionPlan for IcebergWriterExec {
             input_partitions,
         );
         let plan_metrics = WriterMetrics::new(&self.plan_metrics, partition);
+        let index_metrics = equality_index.as_ref().map(|_| {
+            let counter = |name| MetricBuilder::new(&self.plan_metrics).counter(name, partition);
+            (
+                counter("equality_indexes_written"),
+                counter("equality_index_bytes"),
+                counter("equality_indexes_skipped"),
+            )
+        });
 
         let retry = (QueryPolicy::of(context.session_config()).memory_retry
             && context.runtime_env().disk_manager.tmp_files_enabled()
@@ -641,6 +690,7 @@ impl ExecutionPlan for IcebergWriterExec {
                 fanout,
                 fanout_max_open_files: options.fanout_max_open_files,
                 encoders,
+                bytes_per_encoder,
                 adaptive_compression,
                 default_bloom_filter_columns: Arc::clone(&default_bloom_filter_columns),
                 max_rows,
@@ -662,7 +712,9 @@ impl ExecutionPlan for IcebergWriterExec {
                 spec_id_val,
                 data_location.clone(),
                 memory,
-            );
+            )
+            .with_equality_index(equality_index, context.memory_pool())
+            .with_lookup_dictionary(lookup_dictionary);
 
             let mut position_deletes = if writes_position_deletes {
                 let base_table_context = base_table_context.ok_or_else(|| {
@@ -814,6 +866,11 @@ impl ExecutionPlan for IcebergWriterExec {
                 .memory_wait_time
                 .add_duration(stats.memory_wait);
             plan_metrics.page_spills.add(stats.page_spills);
+            if let Some((written, bytes, skipped)) = index_metrics {
+                written.add(stats.equality_indexes_written);
+                bytes.add(stats.equality_index_bytes);
+                skipped.add(stats.equality_indexes_skipped);
+            }
             let mut replaced_delete_file_paths = vec![];
             if let Some((mut position_deletes, table_store)) = position_deletes {
                 let flushed = if deletion_vectors {

@@ -1,6 +1,6 @@
 //! An object store that serves range reads through the block cache.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
@@ -9,8 +9,9 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::future::{Either, try_join_all};
 use futures::stream::{self, BoxStream};
-use lakeserve_common_datafusion::scan::ProbeRead;
+use lakeserve_common_datafusion::scan::{ProbeCache, ProbeRead};
 use lakeserve_memory::{Charged, Tracked};
+pub use lakeserve_object_store::CacheFill;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
@@ -58,6 +59,10 @@ const SPARE_SLICES: u32 = 4;
 /// fetches.
 const GAP_SLICES: u32 = 4;
 
+// A Parquet offset index can give us hundreds of small pages at once.
+// Bound the GET separately from each page kept in the tiny-read cache.
+const TINY_RUN_BYTES: u64 = 8 * SLICE_SIZE;
+
 /// Serves range reads of a remote store through the block cache.
 #[derive(Debug, Clone)]
 pub struct BlockCacheObjectStore {
@@ -71,15 +76,8 @@ pub struct BlockCacheObjectStore {
     pub(super) fill: bool,
     /// Whether reads may take the blocks that other servers own from them: see [`PeerReads`].
     pub(super) peers: bool,
-}
-
-/// Whether a read through the block cache fills it, as a [`GetOptions`] extension: a read that
-/// skips it is served from what the cache holds and from the store, as RocksDB's reads without
-/// `fill_cache`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CacheFill {
-    Fill,
-    Skip,
+    /// Whether the reader is fetching selected rows. See [`Self::for_selected_rows`].
+    pub(super) selective: bool,
 }
 
 /// The units of an object that the request that learned the object fetched: `unit`s from
@@ -106,6 +104,8 @@ struct Fills {
     units: Vec<(Unit, u64)>,
     /// The blocks that the slices among them complete.
     completed: Vec<u64>,
+    /// The blocks worth completing in the background, once per block in byte order.
+    partial: Vec<u64>,
 }
 
 /// The slices of a block that the non-empty `part` of it covers, by bit.
@@ -171,6 +171,7 @@ impl BlockCacheObjectStore {
             reader: None,
             fill: true,
             peers: true,
+            selective: false,
         }
     }
 
@@ -268,9 +269,27 @@ impl BlockCacheObjectStore {
         }
         let store = self.without_peers();
         let begun = std::time::Instant::now();
-        let read = store
-            .read_ranges(location, std::slice::from_ref(&range))
+        let read = store.read_ranges(location, std::slice::from_ref(&range));
+        // A future can resume on another thread. Measure each poll on its own
+        // thread, excluding time asleep waiting for a disk read or S3.
+        #[cfg(target_os = "linux")]
+        let read = {
+            use rustix::time::{ClockId, clock_gettime};
+            let mut read = std::pin::pin!(read);
+            let mut cpu = 0;
+            let result = std::future::poll_fn(|cx| {
+                let before = clock_gettime(ClockId::ThreadCPUTime);
+                let polled = read.as_mut().poll(cx);
+                let took = clock_gettime(ClockId::ThreadCPUTime) - before;
+                cpu += took.tv_sec as u64 * 1_000_000_000 + took.tv_nsec as u64;
+                polled
+            })
             .await?;
+            PeerCounters::add(&self.cache.peer.served_cpu_nanos, cpu);
+            result
+        };
+        #[cfg(not(target_os = "linux"))]
+        let read = read.await?;
         let took = begun.elapsed().as_micros() as u64;
         // The version the read found, which a read that learned the object learned.
         if !self
@@ -291,6 +310,15 @@ impl BlockCacheObjectStore {
     pub(crate) fn without_fill(&self) -> Self {
         Self {
             fill: false,
+            ..self.clone()
+        }
+    }
+
+    /// Share the same cached slices and in-flight reads, but wait for evidence of broad
+    /// access before fetching the rest of a block around a few selected pages.
+    pub(crate) fn for_selected_rows(&self) -> Self {
+        Self {
+            selective: true,
             ..self.clone()
         }
     }
@@ -771,13 +799,23 @@ impl BlockCacheObjectStore {
                 }
                 last = Some(slice);
             }
-            if missing != 0 && slices - fill.count_ones() <= SPARE_SLICES {
+            // An external row selection can be a single point or span most pages. Decide
+            // from physical coverage, including prior reads and other readers' fetches.
+            // Once half the block is accounted for, completion adds at most as many slices
+            // as we already hold or need. This also protects short blocks at EOF.
+            let broad = !self.selective || (fill | held | awaited).count_ones() * 2 >= slices;
+            if broad && missing != 0 && slices - fill.count_ones() <= SPARE_SLICES {
                 fills.units.push((Unit::Block, block));
                 continue;
             }
-            if missing != 0 && (all & !(fill | held | awaited)).count_ones() <= SPARE_SLICES {
+            if broad
+                && missing != 0
+                && (all & !(fill | held | awaited)).count_ones() <= SPARE_SLICES
+            {
                 fill = all & !held & !awaited;
                 fills.completed.push(block);
+            } else if broad && self.fill && self.cache.prefetch_config.complete_blocks {
+                fills.partial.push(block);
             }
             let fetch = fill | (covered & awaited);
             fills.units.extend(
@@ -802,7 +840,11 @@ impl BlockCacheObjectStore {
         learned: Option<&Learned>,
         purpose: FetchFor<'_>,
     ) -> (HashMap<u128, Fetch>, bool) {
-        let Fills { units, completed } = self.fills(files, object, ranges, learned);
+        let Fills {
+            units,
+            completed,
+            partial,
+        } = self.fills(files, object, ranges, learned);
         let started = self.start_fetches(files, location, object, &units, purpose);
         let all = (started.iter()).all(|started| !matches!(started, Started::NoRoom));
         let fetches = (units.iter().zip(started))
@@ -816,24 +858,17 @@ impl BlockCacheObjectStore {
                 self.complete(files, object, block, &fetches);
             }
         }
-        if self.fill && self.cache.prefetch_config.complete_blocks {
-            let partial = (units.iter())
-                .filter(|(unit, _)| *unit == Unit::DataSlice)
-                .map(|(_, n)| n / BLOCK_SLICES)
-                .filter(|block| !completed.contains(block))
-                .collect::<BTreeSet<_>>();
-            for block in partial {
-                self.cache.completions.defer(
-                    &self.cache,
-                    Partial {
-                        store: self.clone(),
-                        files: Arc::clone(files),
-                        location: location.clone(),
-                        object: Arc::clone(object),
-                        block,
-                    },
-                );
-            }
+        for block in partial {
+            self.cache.completions.defer(
+                &self.cache,
+                Partial {
+                    store: self.clone(),
+                    files: Arc::clone(files),
+                    location: location.clone(),
+                    object: Arc::clone(object),
+                    block,
+                },
+            );
         }
         (fetches, all)
     }
@@ -1124,31 +1159,50 @@ impl BlockCacheObjectStore {
         fetches
     }
 
-    /// Without a directory, `ranges` in runs, in their order: each run of more than one range is
-    /// of contiguous ranges that are not in memory and that one tiny read can fetch together.
-    /// None if no ranges join.
+    /// Without a directory, join contiguous misses up to one tiny read.
+    /// With an external row selection, join nearby misses in input order. Count
+    /// cached pages between two misses as gap bytes. Never extend a
+    /// request just for a cache hit. A gap costs at most 4 KiB per saved
+    /// GET and total extra bytes are at most half the misses plus 4 KiB.
     fn tiny_runs(&self, object: &Object, ranges: &[Range<u64>]) -> Option<Vec<Range<usize>>> {
-        let missing = |range: &Range<u64>| {
-            !range.is_empty()
-                && !self.cache.tiny_reads.contains_key(&(
-                    object.key.clone(),
-                    range.start,
-                    range.end,
-                ))
-        };
         let mut runs: Vec<Range<usize>> = Vec::new();
+        let mut pending: Option<usize> = None;
+        let mut gaps = 0;
         for (i, range) in ranges.iter().enumerate() {
-            if let Some(run) = runs.last_mut() {
+            if i > 0 && range.start < ranges[i - 1].end {
+                pending = None;
+            }
+            if range.is_empty() || range.end - range.start > TINY_READ_BYTES {
+                pending = None;
+                runs.push(i..i + 1);
+                continue;
+            }
+            let key = (object.key.clone(), range.start, range.end);
+            if self.cache.tiny_reads.contains_key(&key) {
+                // Leave hits on their own unless another miss can pay
+                // for fetching across them.
+                runs.push(i..i + 1);
+                continue;
+            }
+            if let Some(index) = pending {
+                let run = &mut runs[index];
                 let (first, last) = (&ranges[run.start], &ranges[run.end - 1]);
-                if last.end == range.start
-                    && missing(range)
-                    && (run.len() > 1 || missing(first))
-                    && range.end - first.start <= TINY_READ_BYTES
+                let gap = range.start - last.end;
+                let span = range.end - first.start;
+                if (gap == 0 && span <= TINY_READ_BYTES)
+                    || (self.selective
+                        && gap <= TINY_READ_BYTES
+                        && span <= TINY_RUN_BYTES
+                        && gaps + gap <= TINY_READ_BYTES + (span - gaps - gap) / 2)
                 {
                     run.end = i + 1;
+                    runs.truncate(index + 1);
+                    gaps += gap;
                     continue;
                 }
             }
+            gaps = 0;
+            pending = Some(runs.len());
             runs.push(i..i + 1);
         }
         (runs.len() < ranges.len()).then_some(runs)
@@ -1426,7 +1480,7 @@ impl BlockCacheObjectStore {
         Ok(bytes)
     }
 
-    /// Reads `run`, contiguous tiny ranges of blocks that no file holds, of `known` if the cache
+    /// Reads `run`, nearby tiny ranges of blocks that no file holds, of `known` if the cache
     /// knows the object, with one exact request for the range that they span; each is then in
     /// memory on its own.
     async fn read_tiny_run(
@@ -1460,10 +1514,13 @@ impl BlockCacheObjectStore {
         known: Option<&Arc<Object>>,
         range: &Range<u64>,
     ) -> Result<(Arc<Object>, Bytes)> {
+        // Charge a permit per slice of a joined read, keeping the total
+        // in-flight payload bounded even for a large batch of selections.
+        let permits = (range.end - range.start).div_ceil(SLICE_SIZE).max(1);
         let _fetch = self
             .cache
             .tiny_fetches
-            .acquire()
+            .acquire_many(permits as u32)
             .await
             .map_err(cache_error)?;
         let options = GetOptions {
@@ -1565,6 +1622,54 @@ pub(super) fn cache_error(
     }
 }
 
+impl ProbeCache for BlockCacheObjectStore {
+    /// A probe that can be answered now. Use the usual checked pieces, but leave a
+    /// missing slice or a page that would need disk I/O to the scan. In particular,
+    /// eviction cannot turn this read into a request to the store.
+    fn cached_probe(&self, meta: &ObjectMeta, range: &Range<u64>) -> Option<Bytes> {
+        let files = self.cache.files.as_ref()?;
+        let key = self.location_key(&meta.location);
+        let object = self.cache.known(&key)?;
+        if !object.is_version_of(meta)
+            || (meta.version.is_some() && meta.version != object.meta.version)
+            || range.is_empty()
+            || range.end > meta.size
+            || range.end - range.start > SLICE_SIZE
+        {
+            return None;
+        }
+        let pieces = self.cached_pieces(files, &object, range, Unit::Slice, None)?;
+        // A probe covers at most one slice's worth of bytes, possibly across a
+        // boundary. A failed attempt leaves accounting to the ordinary read.
+        let mut tiers = [None; 2];
+        for (index, piece) in pieces.iter().enumerate() {
+            *tiers.get_mut(index)? = Some(piece.block.tier());
+        }
+        let Reading::Read(bytes) = files.start_read(PiecesRead::new(pieces)).ok()? else {
+            return None;
+        };
+        for tier in tiers.into_iter().flatten() {
+            self.record(tier, 1);
+        }
+        Some(bytes)
+    }
+
+    fn prefetch_limit(&self, files_in_flight: usize) -> u64 {
+        // Combining reads trades parallel transfers for fewer requests. If even
+        // one full block per file would only fill the minimum read window,
+        // keep the filters of each file in flight independently.
+        if files_in_flight <= (super::MIN_BYTES_IN_FLIGHT / BLOCK_SIZE) as usize {
+            return 0;
+        }
+        // Spend at most one measured first-byte wait on transferring the
+        // combined filters. The cache only prefetches up to a block at once.
+        self.cache.store_first_byte_median().map_or(0, |latency| {
+            let bytes = latency.as_secs_f64() * super::peers::STORE_REQUEST_BYTES_PER_SECOND;
+            (bytes as u64).min(BLOCK_SIZE)
+        })
+    }
+}
+
 impl fmt::Display for BlockCacheObjectStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "BlockCacheObjectStore({})", self.inner)
@@ -1611,8 +1716,12 @@ impl ObjectStore for BlockCacheObjectStore {
     /// the range at once if a block of it is in memory, so that it holds none, and else reads the
     /// blocks' files when its payload is polled.
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        if self.fill && options.extensions.get::<CacheFill>() == Some(&CacheFill::Skip) {
-            return self.without_fill().get_opts(location, options).await;
+        match options.extensions.get::<CacheFill>() {
+            Some(CacheFill::Bypass) => return self.get_passing(location, options).await,
+            Some(CacheFill::Skip) if self.fill => {
+                return self.without_fill().get_opts(location, options).await;
+            }
+            _ => {}
         }
         let cacheable = !options.head
             && options.if_match.is_none()

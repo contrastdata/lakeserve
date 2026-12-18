@@ -116,13 +116,13 @@ commits a write, and an invalid value is an error.
 | `write.delete.distribution-mode` | `hash` | The same for `DELETE`. | Stable |
 | `write.update.distribution-mode` | `hash` | The same for `UPDATE`. | Stable |
 | `write.merge.distribution-mode` | see below | The same for `MERGE`. Unset: `hash` if partitioned. Copy-on-write on an unpartitioned table uses the insert rule. | Stable |
-| `write.spark.fanout.enabled` | `true` | Keeps a file open per partition, so rows need not be clustered by partition. The `fanout-enabled` write option overrides it. | Stable |
+| `write.spark.fanout.enabled` | [automatic](#buffered-writes) | `true` keeps files open across partitions. `false` requests clustering. The `fanout-enabled` write option takes precedence. | Stable |
 | `write.parquet.compression-codec` | `zstd` | `zstd`, `snappy`, `gzip`, `lz4` or `uncompressed` (`none`). `CREATE TABLE` sets `zstd` on new tables. | Stable |
 | `write.parquet.compression-level` | `3` for zstd | Level of `zstd` or `gzip`. | Stable |
 | `write.parquet.row-group-size-bytes` | `128 MiB` (134217728) | Most bytes in a row group of a data file. | Stable |
-| `write.parquet.page-size-bytes` | `1 MiB` (1048576) | Size limit of a data page. | Experimental |
-| `write.parquet.page-row-limit` | `20000` | Most rows in a data page. | Experimental |
-| `write.parquet.dict-size-bytes` | `2 MiB` (2097152) | Size limit of a column chunk's dictionary page. Beyond it, the column falls back to plain values. | Stable |
+| `write.parquet.page-size-bytes` | `1 MiB` (1048576), `64 KiB` when building [text indexes](#text-indexes) | Size limit of a data page. | Experimental |
+| `write.parquet.page-row-limit` | `20000`, `1024` when building text indexes | Most rows in a data page. | Experimental |
+| `write.parquet.dict-size-bytes` | `2 MiB` (2097152), `32 KiB` for some strings when building text indexes | Size limit of a column chunk's dictionary page. Beyond it, the column falls back to plain values. | Stable |
 | `write.parquet.bloom-filter-enabled.column.<name>` | unset | `true` writes a Bloom filter for the column (dotted path for a nested field). `false` excludes it from the default filters. See [Bloom filters](#bloom-filters). | Stable |
 | `write.parquet.bloom-filter-fpp.column.<name>` | `0.01` | False positive probability of the column's filter, above 0 and below 1. | Stable |
 | `write.parquet.bloom-filter-max-bytes` | `1 MiB` (1048576) | Most bytes of one column's filter in one row group. | Stable |
@@ -200,9 +200,11 @@ These properties are Lakeserve's own. Other engines ignore them, and the files t
 
 | Property | Default | Meaning | Status |
 |---|---|---|---|
-| `write.parquet.bloom-filter-enabled.default` | `true` | Writes Bloom filters for up to 32 top-level `int`, `long`, `string`, `uuid`, `fixed` and `binary` columns, except the leading sort column and identity partition sources. `false` writes filters only for columns named by `write.parquet.bloom-filter-enabled.column.<name>`. | Experimental |
+| `write.parquet.bloom-filter-enabled.default` | `true` | Writes Bloom filters for up to 32 top-level `int`, `long`, `string`, `uuid`, `fixed` and `binary` columns, except the leading sort column, identity partition sources and columns for which the writer builds a text index. `false` writes filters only for columns named by `write.parquet.bloom-filter-enabled.column.<name>`. | Experimental |
 | `write.parquet.bloom-filter-workload-aware` | `false` | `true` picks the default filter columns from recent point lookups on the table, instead of schema order. What the server learns is lost on restart. | Experimental |
 | `write.parquet.adaptive-compression.enabled` | `true` | Writes uncompressed the columns that the table's codec barely shrinks. | Experimental |
+| `write.parquet.bytes-per-encoder` | unset | Positive bytes of top-level strings and binary values per busy encoder before another may start. Adds a trigger to the row threshold for unordered, unpartitioned writes. More parallelism can make smaller row groups. See [insertion benchmarks](ingest.md#measuring-a-workload). | Experimental |
+| `lakeserve.indexes.<name>` | unset | The column of a named [text index](#text-indexes). Managed by `CREATE INDEX` and `DROP INDEX`. | Experimental |
 | `lakeserve.maintenance.enabled` | unset | `true` has a coordinator with `maintenance.enabled` maintain the table in the background. `lakeserve.maintenance.<name>` properties tune how; see [background table maintenance](maintenance.md#table-properties). | Experimental |
 | `write.parquet.delta-encoding.enabled` | `true` | Lets data files use Parquet's DELTA encodings. `false` writes plain values for columns without a dictionary, for Iceberg readers before 1.10, which cannot vectorize DELTA. | Experimental |
 
@@ -216,6 +218,327 @@ These properties are Lakeserve's own. Other engines ignore them, and the files t
 
 They are listed only in the Puffin file's footer, not in the table's metadata, so other readers
 are unaffected.
+
+### Buffered writes
+
+Before distributing an insert whose rows are already in memory, Lakeserve samples
+up to 32,768 partition keys across 64 runs and up to 8,192 rows across 16 runs
+for compression and range boundaries. Each sample has a 4 MiB data limit.
+The planner uses the table's partition transforms and the same hash as the exchange.
+A writer can keep 32 files open by default. When more keys than that recur across
+a cut in the sample on one writer, Lakeserve can sort by partition and write one
+partition at a time. Many distinct keys in disjoint runs can still use fanout.
+The optional sort needs room in the query memory budget. Table sort orders and
+explicit distribution settings still apply.
+
+The sample also supplies range boundaries for ordered writes and estimates
+compressed size with the configured Parquet codec. For a sampled write,
+`write.parquet.adaptive-compression.enabled` makes one choice per column before
+the exchange. Before splitting rows by partition, Lakeserve can also drop a
+byte array dictionary if the sampled values take no more space without it.
+Small samples keep the table codec. Set the property to `false` to keep that
+codec for all columns. File scans and inputs requiring query
+evaluation keep their existing planning and per-file compression decisions.
+
+These choices affect physical layout within a write. They leave snapshot timing,
+commit validation and acknowledgement unchanged.
+
+### Text indexes
+
+**Experimental, off by default.** Set `iceberg.text_indexes = true` in the
+[server configuration](configuration.md#iceberg) or start Lakeserve with
+`LAKESERVE_ICEBERG__TEXT_INDEXES=true`. Restart after changing the setting.
+On a cluster use the same version and setting on every node. The coordinator
+sends its write setting to workers with the plan.
+
+Enabling the setting alone indexes no columns. Use `CREATE INDEX ... USING text`
+on each Iceberg column you search often. You must specify the index type.
+Currently only `text` is supported, with a fixed tokenizer. The definition
+applies to new files. Existing files gain coverage when rewritten.
+
+With the setting off, `CREATE INDEX` explains how to opt in. Scans skip
+index files and writes use the ordinary Parquet defaults. Existing
+definitions are preserved. You can still use `SHOW INDEXES`, `DROP INDEX`
+and the token and phrase functions. Turning the setting back on lets
+scans use existing indexes alongside files written while it was off.
+
+```sql
+CREATE TABLE tickets (id BIGINT, team STRING, message STRING) USING iceberg;
+CREATE INDEX words ON tickets USING text (message);
+CREATE INDEX routing ON tickets USING text (team);
+
+INSERT INTO tickets VALUES
+    (1, 'support', 'request-timeout'), (2, 'billing', 'timeouts'), (3, 'support', NULL);
+
+SELECT id FROM tickets
+WHERE has_token(message, 'timeout') AND team = 'support';
+-- 1
+
+SELECT id FROM tickets
+WHERE has_token_prefix(message, 'time') ORDER BY id;
+-- 1, 2
+
+SELECT id FROM tickets
+WHERE has_phrase(message, 'request timeout');
+-- 1
+
+SHOW INDEXES FROM tickets;
+-- index_name  index_type  column_name
+-- routing     text        team
+-- words       text        message
+```
+
+Names are local to a table. Each index covers one top-level `STRING`, `INT`
+or `BIGINT` column. Up to 16 columns can be indexed, once each.
+`CREATE INDEX IF NOT EXISTS words ON tickets USING text (message)` checks
+the name after validating the type. If you omit the type or specify an
+unsupported one, the error suggests a statement with `USING text`.
+Options, expressions, composite indexes and uniqueness constraints are unsupported.
+
+`SHOW INDEXES FROM tickets` (also `SHOW INDEXES ON tickets`) lists named
+declarations in index name order. It reads table metadata and does not
+inspect the data or index files. Ask about the table itself. A temporary
+view over an indexed table has no declarations of its own.
+`SHOW TBLPROPERTIES` still includes the underlying properties.
+
+To check whether a search used the index, run the query with
+`EXPLAIN ANALYZE`. Compare a count with a query that returns a column
+from the matching rows.
+
+```sql
+EXPLAIN ANALYZE SELECT count(*) FROM tickets
+WHERE has_token(message, 'timeout');
+
+EXPLAIN ANALYZE SELECT id FROM tickets
+WHERE has_token(message, 'timeout') LIMIT 20;
+```
+
+The count can avoid every Parquet read. The second query needs data
+pages for `id` when it finds matches. A search that returns many
+scattered rows can still read most pages of the requested columns.
+On object storage, filter on partitions or time first when possible.
+Each remaining file may need a separate index lookup, even for a miss.
+Reads with their own [storage credentials](#storage-credentials) skip
+the index.
+
+To measure the storage cost, run the same query on the same snapshot with
+the setting off and on. Compare the increases in
+[`lakeserve_object_store_get_requests_total` and
+`lakeserve_object_store_get_bytes_total`](monitoring.md#object-storage-and-block-cache)
+across the coordinator and all workers. Check both the first query with
+empty caches and a repeated query. A warm scan can need fewer requests
+than looking up an index for the first time.
+
+#### Building and removing an index
+
+Creating an index commits a definition to the table metadata. It leaves
+the existing files in place. Inserts and rewrites collect values from each
+Parquet writer in physical row order. The writer builds one Tantivy
+segment for **all** indexed columns. It can compress large inputs in
+runs and merge them in row order at file close. It attempts to upload
+one sibling `.puffin` file before committing the data. Each document ID
+is the corresponding Parquet row number, including rows with nulls.
+Compaction rebuilds from the output rows, so sorting and deletes get
+the new positions automatically.
+
+To cover old files, wait for normal rewrites or explicitly rewrite the
+table. The following [procedure](#rewrite_data_files) rewrites every
+eligible file, which can be expensive on a large table.
+
+```sql
+CALL system.rewrite_data_files(
+    table => 'tickets', options => map('rewrite-all', 'true'));
+```
+
+A column rename follows its Iceberg field ID. Dropping the column clears
+its definition. `DROP INDEX IF EXISTS routing ON tickets` stops building
+and probing that column and preserves the other definitions. Existing
+companions stay with the files that own them, including files retained
+by old snapshots. Keep the same access controls and retention as the
+data files. An index can expose words and values from those files.
+
+#### Queries
+
+- `has_token(message, 'timeout')` matches a complete, case-sensitive run
+  of Unicode letters or numbers. Punctuation and underscores separate
+  tokens. An empty or multi-token needle returns false. A null argument
+  returns null. The function also works on unindexed data. There is no
+  stemming or ranking.
+- `has_token_prefix(message, 'time')` matches the beginning of any token.
+  It finds both `request-timeout` and `timeouts`. It misses `uptime`. Case,
+  null and invalid-needle rules match `has_token`. The function is available
+  without an index. A constant prefix can use the existing text index.
+  Each row counts once even if several words share the prefix.
+- `has_phrase(message, 'request timeout')` requires adjacent, complete
+  tokens in the specified order. Both arguments use the same case-sensitive
+  tokenizer. It matches `request-timeout` and `request / timeout` but misses
+  `request handler timeout`, `timeout request` and `request timeouts`.
+  Repeated words require separate occurrences. A null argument returns
+  null and a phrase with no words returns false. A single word is a token
+  lookup. A literal phrase can use word positions when available. With
+  older files or a large phrase the engine verifies the phrase in SQL,
+  using a required word to narrow the scan when possible.
+- `=` and `IN` on signed integer columns use exact postings. If every
+  non-null string in a file is one complete word, the writer records
+  that fact. The same postings then prove string equality and literal
+  string prefixes such as `team LIKE 'sup%'` and `startswith(team, 'sup')`.
+  For free text these two expressions still test the start of the entire
+  value. Regex and substring searches keep their own SQL semantics.
+- On mixed columns the writer can also prove that a frequent word only
+  ever appears as a complete value. If a file has `checkout`, `cart` and
+  `valkey-cart`, the index can answer `service = 'checkout'` directly
+  when this proof is present. It must still verify `service = 'cart'`
+  against the original values.
+- Other string equalities use a required word to find candidates, then
+  SQL checks the full value. For `'production-4837'` the reader can pick
+  `4837` when it occurs less often. A missing required word rules out the
+  literal. A literal without words, such as `'!!!'`, uses ordinary SQL.
+- `AND` intersects matching positions. `OR` and `IN` can combine positions
+  across columns when every alternative is supported. This includes
+  conditions such as `(a AND b) OR (a AND c)`. Overlapping rows count once.
+  A positive token match also proves the value is non-null, so
+  `has_token(message, 'error') AND NOT has_token(message, 'retry')`
+  can subtract matches on that column. A standalone negation stays in SQL.
+- An unsupported disjunction stays in SQL. A separate indexed
+  conjunct can still narrow the scan. For instance, older files that
+  cover only `message` can use it for `message AND team` filters after
+  a `team` index is added. The SQL filter checks both columns.
+
+With complete, exact coverage a planned local scan can skip reading a
+column used only in the indexed filter. Other conditions and Iceberg
+deletes still apply. Streamed and distributed scans retain SQL checks.
+
+For `COUNT(*)`, LakeServe can use document frequencies or count combined
+positions in files with no deletes. Any remaining filters must be true
+for every row in that file. For example, a time window can use the index
+alone for files wholly inside the window and check timestamps in files
+crossing its boundaries. Missing bounds or possible nulls may require
+reading those timestamps. This shortcut can prove conditions among the
+first 64 conjuncts. With partial coverage, it can combine exact counts
+with a scan of the files that still need verification. A missing companion
+or a position delete restricted to one file only requires scanning that
+file on this path.
+
+An unordered `LIMIT` of up to 1,024 rows can stop after enough exact
+matches and read just those positions. When a remaining SQL filter can
+reject matches, the reader keeps all candidates and can open fewer files
+at once. An ordered query keeps the full selections. For a small top-N
+on an integer, date or timestamp, bounds can prove that a file sorts
+strictly after enough verified hits in another file. Ties, overlapping
+ranges and missing bounds remain eligible. Deletes disable these shortcuts.
+
+`EXPLAIN ANALYZE` retains the existing counter names. Look for
+`equality_index_files_pruned`, `equality_index_files_matched`,
+`equality_index_files_fallback`, `equality_index_files_direct` and
+`equality_index_candidate_rows`. On a mixed scan,
+`equality_index_files_counted` reports files that contributed matches
+without opening Parquet. An index-only count or a verified miss
+can remove the scan altogether. The writer reports `equality_indexes_written`,
+`equality_index_bytes` and `equality_indexes_skipped` per physical file.
+
+#### Layout and limits
+
+- Each lookup still checks files left after normal Iceberg pruning.
+  Partition filters and compaction matter. The reader starts with a
+  32 KiB suffix, reduced to 16 KiB for a single indexed column when the
+  Parquet file is at most 32 KiB. It fetches checksummed directory,
+  dictionary and posting ranges as needed. Only multi-word phrase
+  probes request position lists. A bounded cache shares readers and
+  compressed ranges before applying deletes. Sparse positions use runs
+  and fragmented positions can use a bitmap. The reader can keep a
+  decoded selection for a frequent word if a bitmap fits in 16 KiB or
+  twice the size of its compressed postings. Otherwise it reuses the
+  compressed bytes. Index requests bypass scan-cache block rounding.
+- One lookup budgets 16 search terms per file, including up to four
+  required words per string equality. One can be a prefix. It reads a
+  dictionary interval of at most 256 KiB and combines at most 512
+  words in one contiguous posting span. The span can use 1/256 of
+  the Parquet file size, with a minimum allowance of 256 KiB and a
+  maximum of 2 MiB. Multiple prefix matches can include up to
+  1,048,576 document hits before deduplication. The reader discards
+  the entire expansion if it is too broad. A single matching word
+  uses the normal single-list limits.
+- A single posting list can decode up to 4,194,304 documents and read
+  up to 2 MiB of compressed data. A count from a dictionary frequency
+  needs no posting list. A phrase shares the document limit across
+  its words and can use up to 4 MiB per position list. Combined posting
+  and position bytes for one phrase are limited to 1/32 of the Parquet
+  file size, with a minimum allowance of 2 MiB and a maximum of 12 MiB.
+  Over budget, SQL verifies the phrase. These limits apply before
+  rounding ranges to 16 KiB pages. Each scan allows four concurrent
+  large decodes, two seconds for optional probes and 2 MiB of retained
+  selections.
+- A text column with multi-word values can store Tantivy word positions.
+  For files built in runs, the first run chooses the posting format for
+  the file. If it has only single-word values, later multi-word values
+  still contribute every word, and phrase queries on that file use SQL
+  to check adjacency. The run builder targets 96 MiB of uncompressed
+  values or 2,097,152 rows at a row group boundary. It keeps at most
+  64 compressed runs. A file can reserve up to one eighth of a finite
+  query memory pool, with a 768 MiB ceiling for building runs. Only
+  the final merge of compressed runs can reserve additional memory
+  alongside the compressed input. New merge scratch is limited to one
+  eighth of the pool. Together the input and scratch can consume at
+  most one sixth of the pool or 1.25 GiB, whichever is smaller.
+  If a reservation fails, the data write can continue without that
+  file's index.
+- Automatic planning can check cold manifests up front for an exact filter when the
+  listing fits one round of requests and the data manifests total at
+  most 8 MiB. This applies to unlimited scans and to limits up to 1,024
+  rows without delete manifests. Explicit streaming still applies.
+- For memory-only caching of rows selected by an index, nearby Parquet ranges of up to 4 KiB each can
+  share a GET of up to 512 KiB. Each gap costs at most 4 KiB. All gaps
+  combined can add at most half the requested payload plus 4 KiB.
+  Only the requested ranges enter the cache.
+- The writer skips automatic Parquet Bloom filters on indexed columns.
+  An explicit `write.parquet.bloom-filter-enabled.column.<name>` still
+  applies. If building the companion fails, standard Parquet statistics
+  and SQL checks remain available.
+- New indexed files default to 64 KiB pages with up to 1,024 rows each
+  **on every column**. Smaller pages let sparse matches read less of a
+  projected column, but can make the Parquet file larger. To measure the
+  storage increase, compare the combined Parquet and Puffin bytes with
+  the same rows written without an index. Indexed strings use a 32 KiB
+  dictionary limit unless an initial sample indicates enough repetition
+  to keep the usual 2 MiB. Explicit Parquet page and dictionary settings
+  take precedence. File and row group targets stay the same.
+- The index is optional. Memory pressure, oversized tokens, more than
+  16,777,216 rows in one file, a compressed payload above 256 MiB or a
+  failed upload can leave a file unindexed.
+  Missing, damaged or incompatible companions use the normal scan. The
+  Iceberg snapshot remains authoritative. Other readers can ignore the
+  companions, and external cleanup of a companion only removes acceleration.
+- A companion holds one `lakeserve-inverted-v1` blob for a single column or
+  `lakeserve-inverted-v2` for multiple columns. The latter binds each field
+  ID in the directory. Existing pre-DDL column properties retain their
+  original token or whole-value semantics on new writes, using Tantivy.
+  Legacy fingerprint files use ordinary Parquet reads until rewritten.
+- The optional `lakeserve.frequent-v1` directory entry caches exact
+  frequencies, posting offsets and position offsets for up to 256
+  frequent words across the file. For a single run, one flag can prove
+  that the word fills every value in its posting list. Merged runs
+  retain only file-wide proofs. A miss always checks the full dictionary.
+- For a single field, the writer can also keep the dictionary pages in
+  the checked directory as a compressed copy (`lakeserve.terms-v1`).
+  It tries this when the pages exceed the initial read and total at most
+  512 KiB. The copy must fit in a quarter of their size. The reader
+  expands it on demand, verifies every page against the original
+  checksums and charges the bytes to the normal range cache. This helps
+  with small files whose terms share many prefixes.
+- Both optional entries share an 8 KiB payload budget. The writer omits
+  entries to avoid an extra directory read. Older readers use the regular
+  dictionary. Neither addition requires an extra object, a table setting
+  or a rebuild.
+- The table property `lakeserve.indexes.<name>` keeps the column name
+  for a text index. Future index types need a separate namespace so
+  these definitions retain their current meaning.
+  Readers check the data file identity, field IDs and analyzer version,
+  including the tokenizer's Unicode version. A change to tokenization
+  or required encoding needs a distinct version that older readers can
+  reject safely.
+
+The [lookup benchmarks](../bench/lookups/equality.md) cover text search,
+multiple indexed columns and point reads against ClickHouse on the same rows.
 
 ### Bloom filters
 

@@ -256,14 +256,15 @@ pub fn prepare_iceberg_write_context(
             variant_shredding,
         )
     } else {
+        let writer_schema =
+            SchemaEvolver::assign_schema_field_ids(&arrow_schema_to_iceberg(input_schema)?)?;
         let (format_version, metadata_properties) =
             crate::properties::metadata_properties_from_table_properties(
                 &options.table_properties,
+                &writer_schema,
             )?;
         crate::properties::validate_write_properties(&metadata_properties)?;
         let variant_shredding = options.variant_shredding_config(&metadata_properties)?;
-        let mut writer_schema = arrow_schema_to_iceberg(input_schema)?;
-        writer_schema = SchemaEvolver::assign_schema_field_ids(&writer_schema)?;
         if writer_schema.fields().iter().any(|field| field.id == 0) {
             return Err(DataFusionError::Plan(
                 "Invalid Iceberg schema: field id 0 detected after assignment".to_string(),

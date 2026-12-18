@@ -110,7 +110,8 @@ impl StagePlanner<'_> {
         partitioned: &[PartitionedScan<'_>],
         writes: bool,
     ) -> Vec<Assignment> {
-        let units: Vec<Unit> = match key_groups(partitioned).flatten() {
+        let groups = key_groups(partitioned).flatten();
+        let units: Vec<Unit> = match groups {
             Some(count) => (0..count)
                 .map(|group| Unit {
                     group: Some(group),
@@ -172,7 +173,20 @@ impl StagePlanner<'_> {
             .map(|scan| scan.config.object_store_url.as_str());
         let peer_reads =
             super::split::reads_peers(self.options.peer_cache_reads, self.workers, stores);
-        let (ranking, idle) = match small {
+        let saved = self.single_scan.borrow();
+        let scan = match partitioned {
+            [leaf] if groups.is_none() && !writes => saved
+                .as_ref()
+                .filter(|scan| scan.scan_node == Some(leaf.node)),
+            _ => None,
+        };
+        let cpu = scan.and_then(|scan| scan.measured);
+        let enough = count >= MIN_UNITS_PER_WORKER * self.workers.len();
+        let super::Weighed { ranking, idle, .. } = match small {
+            true if let Some(scan) = scan => super::Weighed {
+                idle: scan.idle.clone(),
+                ..super::Weighed::default()
+            },
             true => whole_or_spread(
                 &self.query.cluster,
                 units.iter().flat_map(|unit| {
@@ -186,27 +200,47 @@ impl StagePlanner<'_> {
                 self.options,
                 Weighing::Place,
                 peer_reads,
+                None,
             ),
-            false => (None, vec![]),
+            false => super::Weighed::default(),
         };
         let ranking: Option<Vec<usize>> =
             ranking.map(|ranking| ranking.into_iter().map(|(worker, _)| worker).collect());
         let single = ranking.is_some();
         // A loaded worker sheds whole units: too few, and one unit is too large a part of the stage.
-        // Work small enough for one worker is placed by cores alone, as its spread is costed.
-        let shares = match writes || small || count < MIN_UNITS_PER_WORKER * self.workers.len() {
+        // A small scan uses the cost that predicted the spread of this very leaf.
+        let shares = match writes || (small && cpu.is_none()) || !enough {
             true => None,
             false => self.shares.as_deref(),
         };
-        let (mut assignments, placed) = if let Some(capacity) = shares
+        // Eligible S3 scans use the same finish-time comparison as steering,
+        // including on balanced hosts. A configured bound remains authoritative.
+        let enough_work = if small { cpu.is_some() } else { enough };
+        let schedule = if !writes
+            && !single
+            && enough_work
             && peer_reads
             && self.options.fanout_load_bound == 0.0
             && units.first().is_some_and(|unit| unit.group.is_none())
             && partitioned
                 .iter()
                 .all(|scan| !is_scoped_store_url(&scan.config.object_store_url))
-            && let Some(schedule) = timing::Schedule::for_load(self, capacity)
         {
+            Some(timing::Schedule::new(
+                &self.query.cluster,
+                self.workers,
+                self.options,
+                shares,
+                cpu.map(|cpu| (units.iter().map(Unit::bytes).sum(), cpu)),
+                bytes,
+                count,
+            ))
+        } else {
+            None
+        };
+        let shares = shares.filter(|_| !small || schedule.is_some());
+        let shed = shares.is_some() || schedule.as_ref().is_some_and(|s| s.early);
+        let (mut assignments, placed) = if let Some(schedule) = schedule {
             schedule.assign(self.workers, units)
         } else {
             assign(
@@ -228,7 +262,7 @@ impl StagePlanner<'_> {
             stats.placed.owner += placed.owner;
             stats.placed.other += placed.other;
             stats.stages += 1;
-            stats.shed += u64::from(shares.is_some());
+            stats.shed += u64::from(shed);
         }
         log::debug!(
             "query {}: placed {count} units of {bytes} bytes (single {single}, shares {shares:?}) \
@@ -469,11 +503,7 @@ fn assign(
             for unit in units {
                 let (unweighted, _) = rank(&unit);
                 let bytes = unit.bytes();
-                let owner = unweighted
-                    .iter()
-                    .copied()
-                    .find(|&w| load[w] + bytes / 2 <= caps[w])
-                    .unwrap_or_else(|| least_over(&unweighted, &load, &caps, bytes));
+                let owner = by_share(&unweighted, &load, &caps, bytes);
                 place(unit, owner, unweighted, &mut load);
             }
         }
@@ -504,8 +534,14 @@ fn assign(
     placement.finish()
 }
 
-/// The worker that each of `splits` goes to when a stage spreads them, each a unit of its own, as
-/// [`assign`] places them within `bound`.
+fn by_share(ranking: &[usize], load: &[u64], caps: &[u64], bytes: u64) -> usize {
+    ranking
+        .iter()
+        .copied()
+        .find(|&w| load[w] + bytes / 2 <= caps[w])
+        .unwrap_or_else(|| least_over(ranking, load, caps, bytes))
+}
+
 /// The worker of `ranking` that a unit of `bytes`, which none has room for, takes least far over
 /// its cap, as a share of the cap: what each worker runs ends the stage in proportion to it. The
 /// first of the ranking among equals, which caches the unit.
@@ -518,7 +554,24 @@ fn least_over(ranking: &[usize], load: &[u64], caps: &[u64], bytes: u64) -> usiz
         .unwrap_or(0)
 }
 
-pub(super) fn spread_owners(workers: &[WorkerInfo], splits: &[&Split], bound: f64) -> Vec<usize> {
+/// The placement used to weigh a spread. Use the same schedule that
+/// will place the leaf, so a byte bound does not imply extra peer reads
+/// that the finish-time comparison would have avoided.
+#[derive(Clone, Copy)]
+pub(super) enum Distribution<'a> {
+    Bytes(f64),
+    Timed {
+        cluster: &'a crate::cluster::Cluster,
+        options: &'a lakeserve_execution::options::DistributedOptions,
+        cpu: f64,
+    },
+}
+
+pub(super) fn spread_owners(
+    workers: &[WorkerInfo],
+    splits: &[&Split],
+    distribution: Distribution<'_>,
+) -> Vec<usize> {
     let units = splits
         .iter()
         .enumerate()
@@ -528,7 +581,31 @@ pub(super) fn spread_owners(workers: &[WorkerInfo], splits: &[&Split], bound: f6
         })
         .collect();
     let mut owners = vec![0; splits.len()];
-    for assignment in assign(workers, units, None, None, bound).0 {
+    let assignments = match distribution {
+        Distribution::Bytes(bound) => assign(workers, units, None, None, bound),
+        Distribution::Timed {
+            cluster,
+            options,
+            cpu,
+        } => {
+            let bytes = splits.iter().map(|s| s.bytes).sum();
+            let shares = (options.fanout_load_aware
+                && splits.len() >= MIN_UNITS_PER_WORKER * workers.len())
+            .then(|| cluster.shares().of(workers))
+            .flatten();
+            timing::Schedule::new(
+                cluster,
+                workers,
+                options,
+                shares.as_deref(),
+                Some((bytes, cpu)),
+                bytes,
+                splits.len(),
+            )
+            .assign(workers, units)
+        }
+    };
+    for assignment in assignments.0 {
         for &i in assignment.splits.keys() {
             owners[i] = assignment.worker;
         }

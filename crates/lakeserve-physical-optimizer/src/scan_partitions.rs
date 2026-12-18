@@ -1,11 +1,15 @@
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
-use std::sync::Arc;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
+use datafusion::common::pruning::PrunableStatistics;
 use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, Result, Statistics};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::ParquetSource;
+use datafusion::physical_expr::expressions::DynamicFilterTracking;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_optimizer::{
     ConfigOnlyContext, PhysicalOptimizerContext, PhysicalOptimizerRule,
 };
@@ -377,6 +381,46 @@ fn scan_partition_count(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
         .then_some(plan.output_partitioning().partition_count())
 }
 
+/// The files whose row groups' statistics [`shared_row_group_statistics`] keeps, at most.
+const ROW_GROUP_STATISTICS_FILES: usize = 512;
+
+/// The row groups' statistics of files, by the address of the files' statistics, each with the
+/// statistics whose address it is, then by rows.
+type RowGroupStatisticsMemo = HashMap<usize, (Weak<Statistics>, HashMap<u64, Arc<Statistics>>)>;
+
+static ROW_GROUP_STATISTICS: LazyLock<Mutex<RowGroupStatisticsMemo>> =
+    LazyLock::new(Default::default);
+
+/// [`row_group_statistics`], made once for the cached statistics of a file: a wide table's
+/// bounds are otherwise copied for every row group of every scan.
+fn shared_row_group_statistics(file: &Arc<Statistics>, rows: u64) -> Arc<Statistics> {
+    let key = Arc::as_ptr(file) as usize;
+    let mut memo = ROW_GROUP_STATISTICS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // Statistics dropped since may have left their address to these.
+    if memo
+        .get(&key)
+        .is_some_and(|(held, _)| !held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, file)))
+    {
+        memo.remove(&key);
+    }
+    if memo.len() >= ROW_GROUP_STATISTICS_FILES && !memo.contains_key(&key) {
+        memo.retain(|_, (held, _)| held.strong_count() > 0);
+        if memo.len() >= ROW_GROUP_STATISTICS_FILES {
+            memo.clear();
+        }
+    }
+    let (_, groups) = memo
+        .entry(key)
+        .or_insert_with(|| (Arc::downgrade(file), HashMap::new()));
+    Arc::clone(
+        groups
+            .entry(rows)
+            .or_insert_with(|| Arc::new(row_group_statistics(file, rows))),
+    )
+}
+
 /// The statistics of a row group of `rows` rows of a file of `file` statistics: its rows, and
 /// the file's bounds as inexact bounds of its columns.
 fn row_group_statistics(file: &Statistics, rows: u64) -> Statistics {
@@ -399,6 +443,40 @@ fn row_group_statistics(file: &Statistics, rows: u64) -> Statistics {
     }
 }
 
+/// Test the original files together, before splitting discards their exact statistics.
+/// As in `ParquetSource::rules_out`, but borrow the groups and collect only statistics:
+/// copying every file (and its extensions) would cost even scans that prune nothing.
+fn matching_files(scan: &FileScanConfig, source: &ParquetSource) -> Option<Vec<bool>> {
+    // Scans with bounds keep them on each unit for pruning as files open.
+    if source.statistics_bounds() || !source.table_parquet_options().global.pruning {
+        return None;
+    }
+    let filter = scan.file_source.filter()?;
+    if is_volatile(&filter) || DynamicFilterTracking::classify(&filter).contains_dynamic_filter() {
+        return None;
+    }
+    let schema = scan.file_source.table_schema().table_schema();
+    let predicate = PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(schema))
+        .with_max_in_list_size(source.max_in_list_size())
+        .build(filter)?;
+    let mut unknown = None;
+    let statistics = scan
+        .file_groups
+        .iter()
+        .flat_map(FileGroup::iter)
+        .map(|file| {
+            Arc::clone(file.statistics.as_ref().unwrap_or_else(|| {
+                unknown.get_or_insert_with(|| Arc::new(Statistics::new_unknown(schema)))
+            }))
+        })
+        .collect();
+    // A failure to evaluate this optional predicate leaves pruning to the reader.
+    predicate
+        .prune(&PrunableStatistics::new(statistics, Arc::clone(schema)))
+        .ok()
+}
+
 fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<FileGroup>> {
     // Retain file-group partitioning and ordering contracts. Limit pushdown can
     // also make the identity/order of a file group observable.
@@ -411,18 +489,25 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
         return None;
     }
 
-    let bounds = scan
-        .file_source
-        .downcast_ref::<ParquetSource>()
-        .is_some_and(ParquetSource::statistics_bounds);
+    let source = scan.file_source.downcast_ref::<ParquetSource>()?;
+    let bounds = source.statistics_bounds();
+    let matches = matching_files(scan, source);
     let read = read_columns(scan);
     let read: Option<Vec<&str>> = read
         .as_ref()
         .map(|columns| columns.iter().map(String::as_str).collect());
     // Each row group with its size, which decides how many groups there are, and its cost.
     let mut units: Vec<(u64, u64, PartitionedFile)> = Vec::new();
-    for file in scan.file_groups.iter().flat_map(FileGroup::iter) {
+    for (i, file) in scan
+        .file_groups
+        .iter()
+        .flat_map(FileGroup::iter)
+        .enumerate()
+    {
         let metadata = file.extensions.get::<ParquetScanMetadata>()?;
+        if matches.as_ref().is_some_and(|keep| !keep[i]) {
+            continue;
+        }
         let file_end = i64::try_from(file.object_meta.size).ok()?;
         // Parquet range pruning uses the first column's first page, not the
         // row group's metadata offset or the projected column's offset.
@@ -460,8 +545,8 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
             // which the reader would prune them again by the bounds planning pruned the file by.
             // The scan's aggregate statistics remain unchanged.
             unit.statistics = None;
-            if let Some(statistics) = file.statistics.as_deref() {
-                let statistics = Arc::new(row_group_statistics(statistics, group.num_rows));
+            if let Some(statistics) = &file.statistics {
+                let statistics = shared_row_group_statistics(statistics, group.num_rows);
                 if bounds {
                     unit.statistics = Some(Arc::clone(&statistics));
                     unit.extensions.insert(StatisticsForBounds);
@@ -474,7 +559,11 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
         }
     }
     if units.is_empty() {
-        return None;
+        // Keep one executable partition for a proven miss. Falling back to the
+        // original groups here would reopen every file we just ruled out.
+        return matches
+            .filter(|keep| !keep.is_empty() && !keep.contains(&true))
+            .map(|_| vec![FileGroup::default()]);
     }
     let total_size = units
         .iter()
@@ -607,6 +696,144 @@ mod tests {
             row_groups,
             columns: vec!["a".to_string(), "b".to_string()].into(),
         })
+    }
+
+    #[test]
+    fn row_group_statistics_are_made_once_per_file_and_rows() {
+        use datafusion::common::stats::Precision;
+        use datafusion::common::{ScalarValue, Statistics};
+
+        use super::shared_row_group_statistics;
+
+        let schema = Schema::new(vec![Field::new("a", DataType::Int64, true)]);
+        let mut file = Statistics::new_unknown(&schema);
+        file.num_rows = Precision::Exact(30);
+        file.column_statistics[0].max_value = Precision::Exact(ScalarValue::from(7i64));
+        let file = Arc::new(file);
+        let first = shared_row_group_statistics(&file, 10);
+        assert!(Arc::ptr_eq(&first, &shared_row_group_statistics(&file, 10)));
+        assert_eq!(first.num_rows, Precision::Exact(10));
+        assert_eq!(
+            first.column_statistics[0].max_value,
+            Precision::Inexact(ScalarValue::from(7i64))
+        );
+        let other = shared_row_group_statistics(&file, 20);
+        assert_eq!(other.num_rows, Precision::Exact(20));
+        // Equal statistics of another file are that file's own.
+        let copy = Arc::new(file.as_ref().clone());
+        assert!(!Arc::ptr_eq(
+            &first,
+            &shared_row_group_statistics(&copy, 10)
+        ));
+    }
+
+    #[test]
+    fn prune_files_before_sizing_row_group_partitions() -> Result<()> {
+        use datafusion::common::stats::Precision::{Exact, Inexact};
+        use datafusion::common::{ScalarValue, Statistics};
+        use datafusion_datasource::FileRange;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let predicate = Arc::new(BinaryExpr::new(col("b", &schema)?, Operator::Gt, lit(5i64)));
+        let source = ParquetSource::new(Arc::clone(&schema)).with_predicate(predicate);
+        let bounded = |name: &str, max| {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.column_statistics[1].max_value = max;
+            file(name, [50, 50]).with_statistics(Arc::new(stats))
+        };
+        let mut ranged = bounded("ranged", Exact(ScalarValue::from(6i64)));
+        ranged.range = Some(FileRange {
+            start: 104,
+            end: 300,
+        });
+        let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+            .with_file_groups(vec![
+                FileGroup::new(vec![
+                    bounded("excluded", Exact(ScalarValue::from(5i64))),
+                    bounded("estimate", Inexact(ScalarValue::from(2i64))),
+                ]),
+                FileGroup::new(vec![file("unknown", [50, 50]), ranged]),
+                FileGroup::default(),
+                FileGroup::default(),
+            ])
+            .with_projection_indices(Some(vec![0]))?
+            .build();
+
+        // Filter on a non-output column. Keep both row groups when statistics are
+        // missing or inexact, and only the assigned range of the matching file.
+        let groups = repartition_row_groups(&scan, 1024).unwrap_or_default();
+        assert_eq!(groups.len(), 3);
+        let mut units = groups
+            .iter()
+            .flat_map(FileGroup::iter)
+            .filter_map(|unit| Some((unit.path().to_string(), unit.range.as_ref()?.start)))
+            .collect::<Vec<_>>();
+        units.sort();
+        assert_eq!(
+            units,
+            [
+                ("estimate".into(), 4),
+                ("estimate".into(), 104),
+                ("ranged".into(), 104),
+                ("unknown".into(), 4),
+                ("unknown".into(), 104),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_static_pruning_can_leave_one_empty_partition() -> Result<()> {
+        use datafusion::common::stats::Precision::Exact;
+        use datafusion::common::{ScalarValue, Statistics};
+        use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let mut stats = Statistics::new_unknown(&schema);
+        stats.column_statistics[0].max_value = Exact(ScalarValue::from(5i64));
+        let stats = Arc::new(stats);
+        let groups = |source| {
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                    .with_file_groups(
+                        ["x", "y"]
+                            .map(|name| {
+                                FileGroup::new(vec![
+                                    file(name, [50, 50]).with_statistics(Arc::clone(&stats)),
+                                ])
+                            })
+                            .into(),
+                    )
+                    .build();
+            repartition_row_groups(&config, 1).unwrap_or_default()
+        };
+        let a = col("a", &schema)?;
+        let filter = Arc::new(BinaryExpr::new(Arc::clone(&a), Operator::Gt, lit(5i64)));
+        let source = ParquetSource::new(schema).with_predicate(filter.clone());
+        let empty = groups(source.clone());
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].is_empty());
+
+        let mut options = source.table_parquet_options().clone();
+        options.global.pruning = false;
+        let dynamic = DynamicFilterPhysicalExpr::new(vec![a], filter);
+        for retained in [
+            source.clone().with_table_parquet_options(options),
+            source.with_predicate(Arc::new(dynamic)),
+            source.with_statistics_bounds(true),
+        ] {
+            assert_eq!(
+                groups(retained).iter().map(FileGroup::len).sum::<usize>(),
+                4
+            );
+        }
+        Ok(())
     }
 
     #[test]

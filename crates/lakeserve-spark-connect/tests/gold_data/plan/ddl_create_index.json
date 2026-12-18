@@ -3,6 +3,42 @@
     {
       "input": "CREATE index IF NOT EXISTS i1 ON TABLE a.b.c USING BTREE (col1 OPTIONS ('k1'='v1'), col2 OPTIONS ('k2'='v2')) ",
       "output": {
+        "failure": "not supported: Unknown index type 'BTREE'. Only text is supported. Try CREATE INDEX IF NOT EXISTS i1 ON a.b.c USING text (col1)"
+      }
+    },
+    {
+      "input": "CREATE index i1 ON a.b.c USING text (col1 OPTIONS ('k1'='v1'), col2 OPTIONS ('k2'='v2')) OPTIONS ('k3'='v3', 'k4'='v4')",
+      "output": {
+        "failure": "not supported: CREATE INDEX options"
+      }
+    },
+    {
+      "input": "CREATE index i1 ON a.b.c USING BTREE (col1)",
+      "output": {
+        "failure": "not supported: Unknown index type 'BTREE'. Only text is supported. Try CREATE INDEX i1 ON a.b.c USING text (col1)"
+      }
+    },
+    {
+      "input": "CREATE INDEX i1 ON a.b.c USING text (col1 OPTIONS ('k1'='v1'))",
+      "output": {
+        "failure": "not supported: Index column options"
+      }
+    },
+    {
+      "input": "CREATE INDEX i1 ON a.b.c (col1)",
+      "output": {
+        "failure": "invalid argument: [PARSE_SYNTAX_ERROR] CREATE INDEX requires an index type. Only text is supported. Try CREATE INDEX i1 ON a.b.c USING text (col1)"
+      }
+    },
+    {
+      "input": "CREATE INDEX IF NOT EXISTS `words_idx` ON TABLE a.`my.tickets` USING (`my message`)",
+      "output": {
+        "failure": "invalid argument: [PARSE_SYNTAX_ERROR] CREATE INDEX requires an index type. Only text is supported. Try CREATE INDEX IF NOT EXISTS `words_idx` ON a.`my.tickets` USING text (`my message`)"
+      }
+    },
+    {
+      "input": "CREATE INDEX i1 ON a.b.c USING text (col1)",
+      "output": {
         "success": {
           "command": {
             "createIndex": {
@@ -15,9 +51,30 @@
               "columns": [
                 [
                   "col1"
-                ],
+                ]
+              ],
+              "ifNotExists": false
+            },
+            "planId": null
+          }
+        }
+      }
+    },
+    {
+      "input": "CREATE INDEX IF NOT EXISTS i1 ON TABLE a.b.c USING text (col1)",
+      "output": {
+        "success": {
+          "command": {
+            "createIndex": {
+              "table": [
+                "a",
+                "b",
+                "c"
+              ],
+              "index": "i1",
+              "columns": [
                 [
-                  "col2"
+                  "col1"
                 ]
               ],
               "ifNotExists": true
@@ -28,50 +85,16 @@
       }
     },
     {
-      "input": "CREATE index i1 ON a.b.c (col1 OPTIONS ('k1'='v1'), col2 OPTIONS ('k2'='v2')) OPTIONS ('k3'='v3', 'k4'='v4')",
+      "input": "SHOW INDEXES FROM a.b.`my.tickets`",
       "output": {
         "success": {
           "command": {
-            "createIndex": {
+            "showIndexes": {
               "table": [
                 "a",
                 "b",
-                "c"
-              ],
-              "index": "i1",
-              "columns": [
-                [
-                  "col1"
-                ],
-                [
-                  "col2"
-                ]
-              ],
-              "ifNotExists": false
-            },
-            "planId": null
-          }
-        }
-      }
-    },
-    {
-      "input": "CREATE index i1 ON a.b.c USING BTREE (col1)",
-      "output": {
-        "success": {
-          "command": {
-            "createIndex": {
-              "table": [
-                "a",
-                "b",
-                "c"
-              ],
-              "index": "i1",
-              "columns": [
-                [
-                  "col1"
-                ]
-              ],
-              "ifNotExists": false
+                "my.tickets"
+              ]
             },
             "planId": null
           }

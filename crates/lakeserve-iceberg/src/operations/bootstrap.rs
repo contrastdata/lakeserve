@@ -278,6 +278,7 @@ pub async fn bootstrap_new_table_with_style(
     let (format_version, table_properties) =
         crate::properties::metadata_properties_from_table_properties(
             &commit_info.table_properties,
+            &iceberg_schema,
         )?;
     check_schema_format_version(&iceberg_schema, format_version, SchemaFor::NewTable)?;
 
@@ -428,7 +429,10 @@ pub(crate) fn prepare_empty_table_metadata(
     metadata_style: NewTableMetadataStyle,
 ) -> Result<PreparedMetadataVersion> {
     let (format_version, table_properties) =
-        crate::properties::metadata_properties_from_table_properties(table_properties)?;
+        crate::properties::metadata_properties_from_table_properties(
+            table_properties,
+            &iceberg_schema,
+        )?;
     check_schema_format_version(&iceberg_schema, format_version, SchemaFor::NewTable)?;
     let commit_timestamp_ms = crate::utils::timestamp::monotonic_timestamp_ms();
 
@@ -506,7 +510,10 @@ pub(crate) fn prepare_empty_table_replacement(
         .iter()
         .any(|(key, _)| key == "format-version");
     let (requested_format_version, table_properties) =
-        crate::properties::metadata_properties_from_table_properties(table_properties)?;
+        crate::properties::metadata_properties_from_table_properties(
+            table_properties,
+            &iceberg_schema,
+        )?;
     // A replacement keeps the table's format version unless the statement sets one.
     let format_version = if states_format_version {
         previous_metadata
@@ -558,6 +565,14 @@ pub(crate) fn prepare_empty_table_replacement(
     replacement_metadata.default_spec_id = partition_spec.spec_id();
     replacement_metadata.last_partition_id = last_partition_id;
     replacement_metadata.properties = table_properties;
+    // Replacement preserves the UUID, so it must also preserve the retry fence.
+    replacement_metadata.properties.extend(
+        previous_metadata
+            .properties
+            .iter()
+            .filter(|(k, _)| crate::producer::is_checkpoint_property(k))
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
     replacement_metadata.current_snapshot_id = Some(-1);
     replacement_metadata.next_row_id = next_row_id;
     replacement_metadata.metadata_log.push(previous_entry);

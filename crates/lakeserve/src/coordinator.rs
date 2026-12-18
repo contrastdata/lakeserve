@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use lakeserve_common::config::AppConfig;
 use lakeserve_common_datafusion::history::CardinalityHistory;
+use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_distributed::{
     BackgroundOptions, CLUSTERED_SESSION_DEFAULTS, Cluster, DistributedJobRunnerFactory, Placements,
 };
@@ -242,6 +243,11 @@ pub(crate) fn run_engine(
         let node = Node::start(
             &app,
             &block_cache,
+            if clustered {
+                Deployment::Mesh
+            } else {
+                Deployment::SingleProcess
+            },
             &budget,
             spill,
             &runtimes.handle(),
@@ -275,10 +281,22 @@ pub(crate) fn run_engine(
                 lakeserve_distributed::CostedJoinDistribution::new(cluster.clone()),
             ));
         }
+        // A buffered commit finishes previously admitted requests. It needs a place
+        // even when SIGTERM has closed admission to new requests.
+        let commits = Arc::clone(&admission);
+        // Even when every input is converting at once the two representations
+        // together leave half the execution pool for writers and other queries.
+        let mut options = buffer_options(&app.insert);
+        options.max_size = options.max_size.min(budget.execution / 4);
         let buffer = AsyncInserts::new(
-            buffer_options(&app.insert),
+            options,
             &resources.memory_pool,
-            admission_control(Arc::clone(&admission)),
+            Arc::new(move |_| {
+                let commits = Arc::clone(&commits);
+                Box::pin(async move {
+                    Ok(Box::new(commits.admit_buffered_commit().await?) as Box<dyn Send + Sync>)
+                })
+            }),
         );
         let _ = inserts.set(Arc::clone(&buffer));
         let job_runners = DistributedJobRunnerFactory::new_with_background_limit(

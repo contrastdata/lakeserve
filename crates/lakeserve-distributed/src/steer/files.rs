@@ -88,7 +88,12 @@ pub(crate) fn part_of(file: &PartitionedFile) -> Option<(PieceKey, usize)> {
 pub(crate) fn encode_grant(store: &str, files: &[PartitionedFile]) -> Result<WorkGrant> {
     let group = FileGroup::new(files.to_vec());
     let encoded = protobuf::FileGroup::try_from(&group)?.encode_to_vec();
-    let position_deletes = RemoteExecutionCodec::try_encode_files_position_deletes(files.iter())?
+    let (position_deletes, row_selections) =
+        RemoteExecutionCodec::try_encode_file_selections(files.iter())?;
+    let row_selections = row_selections
+        .map(|rows| rows.encode_to_vec())
+        .unwrap_or_default();
+    let position_deletes = position_deletes
         .map(|deletes| deletes.encode_to_vec())
         .unwrap_or_default();
     let file_tables = files
@@ -98,6 +103,7 @@ pub(crate) fn encode_grant(store: &str, files: &[PartitionedFile]) -> Result<Wor
     Ok(WorkGrant {
         files: encoded,
         position_deletes,
+        row_selections,
         file_tables,
         done: false,
         retry_after: 0,
@@ -117,13 +123,22 @@ pub(crate) fn decode_grant(
     }
     let group = protobuf::FileGroup::decode(grant.files.as_slice())
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let mut groups = vec![FileGroup::try_from(&group)?];
-    if !grant.position_deletes.is_empty() {
-        let deletes =
+    let deletes = (!grant.position_deletes.is_empty())
+        .then(|| {
             crate::proto::r#gen::IcebergPositionDeletes::decode(grant.position_deletes.as_slice())
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        groups = RemoteExecutionCodec::try_decode_position_deletes(ctx, groups, deletes)?;
-    }
+        })
+        .transpose()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let rows = (!grant.row_selections.is_empty())
+        .then(|| crate::proto::r#gen::ParquetRowSelections::decode(grant.row_selections.as_slice()))
+        .transpose()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let groups = RemoteExecutionCodec::try_decode_file_selections(
+        ctx,
+        vec![FileGroup::try_from(&group)?],
+        deletes,
+        rows,
+    )?;
     let tables: std::collections::HashMap<&str, &FileTable> = grant
         .file_tables
         .iter()
@@ -168,15 +183,29 @@ mod tests {
 
     #[test]
     fn a_grant_carries_its_files_and_marks_them() {
+        use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
+        use datafusion::parquet::arrow::arrow_reader::RowSelection;
+
+        let rows = RowSelection::from_consecutive_ranges([1..3, 8..9].into_iter(), 9);
         let files = vec![
             PartitionedFile::new("t/a.parquet", 1000).with_range(0, 500),
-            PartitionedFile::new("t/b.parquet", 2000),
+            PartitionedFile::new("t/b.parquet", 2000)
+                .with_extension(ParquetRowSelection::new(rows.clone())),
         ];
         let grant = encode_grant("s3://bucket", &files).unwrap();
         let ctx = TaskContext::default();
         let steered = Steered { scan: 3, task: 1 };
         let decoded = decode_grant(&ctx, &grant, steered).unwrap();
         assert_eq!(decoded.len(), 2);
+        assert!(!decoded[0].extensions.contains::<ParquetRowSelection>());
+        assert_eq!(
+            decoded[1]
+                .extensions
+                .get::<ParquetRowSelection>()
+                .unwrap()
+                .selection(),
+            &rows,
+        );
         for (decoded, file) in decoded.iter().zip(&files) {
             assert_eq!(PieceKey::of(decoded), PieceKey::of(file));
             assert_eq!(decoded.extensions.get::<Steered>(), Some(&steered));

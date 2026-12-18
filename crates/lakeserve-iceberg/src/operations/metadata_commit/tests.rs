@@ -602,3 +602,55 @@ fn removed_snapshots_take_their_references_and_history() -> Result<(), Box<dyn s
     )?;
     Ok(())
 }
+
+#[tokio::test]
+async fn hadoop_publication_checks_other_encodings_and_preserves_competitors() -> Result<()> {
+    let url = Url::parse("file:///warehouse/db/t/").map_err(external_error)?;
+    for (codec, other) in [
+        ("none", "v7.gz.metadata.json"),
+        ("none", "v7.metadata.json.gz"),
+        ("gzip", "v7.metadata.json"),
+    ] {
+        let store = StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url)?;
+        let competitor = Path::from("metadata").join(other);
+        store.prefixed.put(&competitor, "other".into()).await?;
+        let mut base = metadata(&[]);
+        base.properties
+            .insert("write.metadata.compression-codec".into(), codec.into());
+        let file = MetadataFileCommit::prepare(&url, &base, 7, MetadataFileStyle::Hadoop)?;
+        assert_ne!(file.path, competitor);
+        assert_eq!(file.write(&store).await?, MetadataWriteOutcome::Conflict);
+        assert_eq!(
+            store.prefixed.get(&competitor).await?.bytes().await?,
+            "other"
+        );
+        assert!(matches!(
+            store.prefixed.head(&file.path).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        store.prefixed.delete(&competitor).await?;
+        assert_eq!(file.write(&store).await?, MetadataWriteOutcome::Written);
+        // An uncertain upload may observe its own bytes on retry.
+        assert_eq!(file.write(&store).await?, MetadataWriteOutcome::Written);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_hadoop_catalogs_ignore_unrelated_uuid_files() -> Result<()> {
+    let url = Url::parse("file:///warehouse/db/t/").map_err(external_error)?;
+    let store = StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url)?;
+    let alternate = Path::from("metadata/00007-other.metadata.json");
+    store.prefixed.put(&alternate, "other".into()).await?;
+    let base = metadata(&[]);
+    let path = MetadataFileCommit::prepare(&url, &base, 7, MetadataFileStyle::Versioned)?;
+    assert_eq!(path.write(&store).await?, MetadataWriteOutcome::Conflict);
+    let hadoop = MetadataFileCommit::prepare(&url, &base, 7, MetadataFileStyle::Hadoop)?;
+    assert_eq!(hadoop.json.as_ptr(), hadoop.bytes.as_ptr());
+    assert_eq!(hadoop.write(&store).await?, MetadataWriteOutcome::Written);
+    assert_eq!(
+        store.prefixed.get(&alternate).await?.bytes().await?,
+        "other"
+    );
+    Ok(())
+}

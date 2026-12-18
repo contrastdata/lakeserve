@@ -362,6 +362,7 @@ pub struct FileStatisticsCacheConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecompressedPagesConfig {
+    pub local: bool,
     pub enabled: bool,
     pub size_limit: u64,
 }
@@ -809,6 +810,7 @@ impl CatalogType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InsertConfig {
+    pub adaptive: bool,
     pub interval_ms: u64,
     pub commit_size: u64,
     pub buffer_size: u64,
@@ -830,6 +832,7 @@ pub struct IcebergConfig {
     pub manifest_prefetch: bool,
     pub stream_files: bool,
     pub manifest_prefetch_on_refresh: bool,
+    pub text_indexes: bool,
     pub statistics_on_write: bool,
     pub statistics_max_column_groups: usize,
     pub metadata_cache: IcebergMetadataCacheConfig,
@@ -1161,6 +1164,28 @@ mod tests {
             assert_eq!(config.catalog.default_catalog.as_deref(), Some("glue"));
             Ok(())
         });
+    }
+
+    #[test]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the closure type of figment's jail"
+    )]
+    fn iceberg_text_indexes_require_server_opt_in() {
+        figment::Jail::expect_with(|jail| {
+            assert!(!AppConfig::load(None).unwrap().iceberg.text_indexes);
+            jail.set_env("LAKESERVE_ICEBERG__TEXT_INDEXES", "true");
+            assert!(AppConfig::load(None).unwrap().iceberg.text_indexes);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn adaptive_insert_batching_can_be_disabled() {
+        let config = load_with_file("insert-default", "").unwrap();
+        assert!(config.insert.adaptive);
+        let config = load_with_file("insert-adaptive", "insert.adaptive = false").unwrap();
+        assert!(!config.insert.adaptive);
     }
 
     #[test]

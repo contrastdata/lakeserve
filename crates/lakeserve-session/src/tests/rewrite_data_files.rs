@@ -680,6 +680,76 @@ async fn a_rewrite_without_work_commits_nothing() -> Result<()> {
 }
 
 #[tokio::test]
+async fn equality_lookup_survives_deletes_rewrite_and_rename() -> Result<()> {
+    for (version, deletes) in [
+        (2, Deletes::CopyOnWrite),
+        (2, Deletes::MergeOnRead),
+        (3, Deletes::MergeOnRead),
+    ] {
+        let shape = Shape {
+            version,
+            partitioned: false,
+            deletes,
+        };
+        let tables = shape.table().await?;
+        tables.set_text_indexes(true);
+        tables
+            .sql("INSERT INTO t VALUES (1, 0, 'trace'), (2, 0, 'before')")
+            .await?;
+        tables
+            .sql("CREATE INDEX by_value ON t USING text (v)")
+            .await?;
+        tables
+            .sql("INSERT INTO t VALUES (3, 0, 'trace'), (4, 0, 'other'), (5, 0, 'trace')")
+            .await?;
+        let snapshot = snapshots(&tables).await?.pop().ok_or("missing snapshot")?;
+        let indexed = stored_data_files(&tables)?
+            .into_iter()
+            .filter(|p| p.ends_with(".puffin"))
+            .collect::<Vec<_>>();
+        assert_eq!(indexed.len(), 1);
+        let query = "SELECT id FROM t WHERE v = 'trace'";
+        assert_eq!(sorted(&tables, query).await?, ["1", "3", "5"]);
+        shape.delete(&tables, "v = 'trace' AND id = 3").await?;
+        assert_eq!(sorted(&tables, query).await?, ["1", "5"]);
+        assert_eq!(
+            sorted(&tables, "SELECT id FROM t WHERE v = 'other'").await?,
+            ["4"]
+        );
+        rewrite(&tables, ", options => map('rewrite-all', 'true')").await?;
+        let files = data_files(&tables).await?;
+        assert_eq!(files.len(), 1);
+        let path = Url::parse(&files[0].path)?
+            .to_file_path()
+            .map_err(|_| "expected local path")?
+            .with_extension("puffin");
+        assert!(path.exists());
+        assert!(std::path::Path::new(&indexed[0]).exists());
+        assert_eq!(sorted(&tables, query).await?, ["1", "5"]);
+        let historical = format!("SELECT id FROM t VERSION AS OF {snapshot} WHERE v = 'trace'");
+        assert_eq!(sorted(&tables, &historical).await?, ["1", "3", "5"]);
+        tables
+            .sql("ALTER TABLE t RENAME COLUMN v TO trace_id")
+            .await?;
+        tables.sql("INSERT INTO t VALUES (6, 0, 'trace')").await?;
+        assert_eq!(
+            sorted(&tables, "SELECT id FROM t WHERE trace_id = 'trace'").await?,
+            ["1", "5", "6"]
+        );
+        for file in data_files(&tables).await? {
+            assert!(
+                Url::parse(&file.path)?
+                    .to_file_path()
+                    .map_err(|_| "expected local path")?
+                    .with_extension("puffin")
+                    .exists()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_rewrite_reads_files_of_earlier_schemas() -> Result<()> {
     for version in [2, 3] {
         let shape = Shape {

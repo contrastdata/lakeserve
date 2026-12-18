@@ -1,7 +1,7 @@
 //! Running a task: its query's context, the writers of the exchanges it feeds, and its output.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
@@ -16,8 +16,9 @@ use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_execution::memory_pool::{execute_query, query_memory, query_task_context};
 use lakeserve_execution::reuse::fingerprints_for_query;
 use lakeserve_memory::Tracked;
-use lakeserve_mesh::proto::{RuntimeFilterUse, ShuffleStage, StartTask};
+use lakeserve_mesh::proto::{RuntimeFilterUse, ShuffleStage, StartTask, TaskCost};
 use lakeserve_mesh::{Mux, StreamSender};
+use prost::Message;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -112,6 +113,14 @@ impl Worker {
     }
 }
 
+/// Only completed polls have been charged. The last, still running poll is
+/// deliberately left out. With slot accounting off there is no sample.
+fn task_cost(ran: Duration, elapsed: Duration) -> Option<TaskCost> {
+    let cpu_us = ran.as_micros() as u64;
+    let elapsed_us = elapsed.as_micros() as u64;
+    (cpu_us > 0 && elapsed_us > 0).then_some(TaskCost { cpu_us, elapsed_us })
+}
+
 /// Runs the task of `request`, streaming its output on `sender`.
 pub(super) async fn run_task(
     worker: Arc<Worker>,
@@ -160,6 +169,16 @@ pub(super) async fn run_task(
     let analyze = QueryPolicy::of(ctx.session_config()).analyze;
     // The task's own stage, once prepared, for what it measured even if it is cancelled.
     let stage = OnceLock::new();
+    // CPU slots already count the time this query's tasks run, across threads and
+    // excluding waits for a slot. Other queries and peer service have their own
+    // accounting. A shared work group would include more than this execution.
+    let measurement = if request.measure_work && decode_role(request.role) == Role::WorkerWhole {
+        query_memory(&ctx)
+            .filter(|memory| memory.work().is_none())
+            .map(|memory| (Instant::now(), memory))
+    } else {
+        None
+    };
     let outcome = tokio::select! {
         outcome = run_plan(&worker, &request, &mut sender, ctx, stop_writers, &coordinator, &stage, &shared) => Some(outcome),
         () = cancellation.cancelled() => None,
@@ -186,7 +205,15 @@ pub(super) async fn run_task(
         }
     };
     let reply = match outcome {
-        Ok(()) => sender.finish().await,
+        Ok(()) => {
+            if let Some((start, memory)) = measurement
+                && let Some(cost) = task_cost(memory.slots().ran(), start.elapsed())
+            {
+                sender.finish_with(cost.encode_to_vec().into()).await
+            } else {
+                sender.finish().await
+            }
+        }
         Err(e) => {
             log::warn!("task of query {} failed: {e}", request.query_id);
             let e = Arc::new(e);
@@ -640,6 +667,21 @@ mod tests {
 
     use super::*;
     use crate::shuffle::ExchangeRegistry;
+
+    #[test]
+    fn task_cost_requires_accounted_execution_and_elapsed_time() {
+        let ran = Duration::from_millis(800);
+        let wall = Duration::from_millis(125);
+        assert_eq!(task_cost(Duration::ZERO, wall), None);
+        assert_eq!(task_cost(ran, Duration::ZERO), None);
+        assert_eq!(
+            task_cost(ran, wall),
+            Some(TaskCost {
+                cpu_us: 800_000,
+                elapsed_us: 125_000,
+            })
+        );
+    }
 
     /// A partition of no rows that ends, or never does.
     #[derive(Debug)]

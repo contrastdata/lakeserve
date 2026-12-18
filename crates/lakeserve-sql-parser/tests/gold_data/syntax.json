@@ -3110,6 +3110,19 @@
               }
             },
             {
+              "name": "Either(Keyword(From), Keyword(On))",
+              "node": {
+                "choice": [
+                  {
+                    "nonTerminal": "Keyword(From)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(On)"
+                  }
+                ]
+              }
+            },
+            {
               "name": "Either(Keyword(Function), Keyword(Functions))",
               "node": {
                 "choice": [
@@ -5623,6 +5636,14 @@
               }
             },
             {
+              "name": "Keyword(Indexes)",
+              "node": {
+                "terminal": {
+                  "keyword": "INDEXES"
+                }
+              }
+            },
+            {
               "name": "Keyword(Inner)",
               "node": {
                 "terminal": {
@@ -8112,6 +8133,14 @@
               }
             },
             {
+              "name": "Option(Identifier)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Identifier"
+                }
+              }
+            },
+            {
               "name": "Option(JoinCriteria)",
               "node": {
                 "optional": {
@@ -8724,6 +8753,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Keyword(Using), Identifier)"
+                }
+              }
+            },
+            {
+              "name": "Option(Tuple(Keyword(Using), Option(Identifier)))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Using), Option(Identifier))"
                 }
               }
             },
@@ -10891,7 +10928,7 @@
                         "nonTerminal": "ObjectName"
                       },
                       {
-                        "nonTerminal": "Option(Tuple(Keyword(Using), Identifier))"
+                        "nonTerminal": "Option(Tuple(Keyword(Using), Option(Identifier)))"
                       },
                       {
                         "nonTerminal": "Operator(LeftParenthesis)"
@@ -10926,6 +10963,22 @@
                       },
                       {
                         "nonTerminal": "Option(Keyword(Table))"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Show)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Indexes)"
+                      },
+                      {
+                        "nonTerminal": "Either(Keyword(From), Keyword(On))"
                       },
                       {
                         "nonTerminal": "ObjectName"
@@ -13138,6 +13191,19 @@
                   },
                   {
                     "nonTerminal": "MergeSource"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Keyword(Using), Option(Identifier))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Using)"
+                  },
+                  {
+                    "nonTerminal": "Option(Identifier)"
                   }
                 ]
               }

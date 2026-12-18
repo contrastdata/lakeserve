@@ -240,6 +240,26 @@ impl Metrics {
                 peers.served_micros,
             ),
             (
+                "lakeserve_block_cache_peer_served_cpu_nanos_total",
+                "Thread CPU nanoseconds polling cache reads for peers on Linux, excluding waiting and transport.",
+                peers.served_cpu_nanos,
+            ),
+            (
+                "lakeserve_block_cache_peer_fetching_reads_total",
+                "Reads answered by a peer that had to fetch the data.",
+                peers.fetching_reads,
+            ),
+            (
+                "lakeserve_block_cache_peer_fetching_read_bytes_total",
+                "Bytes read from peers that had to fetch the data.",
+                peers.fetching_read_bytes,
+            ),
+            (
+                "lakeserve_block_cache_peer_fetching_read_micros_total",
+                "Microseconds waiting for reads answered by peers that had to fetch the data.",
+                peers.fetching_read_micros,
+            ),
+            (
                 "lakeserve_block_cache_peer_refused_total",
                 "Reads from other workers that the block cache declined: it could not serve them without waiting for its fetches, or serves as many as it may.",
                 peers.refused,
@@ -602,12 +622,12 @@ impl Metrics {
                 ),
                 (
                     "lakeserve_parquet_decompressed_pages_admitted_total",
-                    "Decompressed pages the cache kept: read at least twice recently.",
+                    "Decompressed pages admitted to the cache.",
                     stats.admitted,
                 ),
                 (
                     "lakeserve_parquet_decompressed_pages_declined_total",
-                    "Decompressed pages the cache did not keep: read once recently, or by a scan that does not fill it.",
+                    "Pages skipped by admission policy, capacity or scan settings.",
                     stats.declined,
                 ),
             ] {
@@ -784,7 +804,7 @@ impl Metrics {
             ),
             (
                 "lakeserve_parquet_decompressed_pages_target_bytes",
-                "Bytes of decompressed Parquet pages that save the most time, as last measured.",
+                "Target bytes of decompressed pages based on measured savings and recent local fills.",
                 pages.map(|stats| stats.target_bytes as usize),
             ),
         ]
@@ -1028,9 +1048,67 @@ fn write_metric(out: &mut String, kind: &str, name: &str, help: &str, value: imp
 /// What the buffer of inserts did: the statements and rows it took, the commits that held them
 /// and the statements it refused, and what it holds now.
 fn render_inserts(out: &mut String, stats: &BufferStats) {
+    for (name, help, value) in [
+        (
+            "lakeserve_insert_writer_jobs_total",
+            "Writer jobs completed before separate snapshot publication.",
+            stats.writer_jobs,
+        ),
+        (
+            "lakeserve_insert_staged_files_total",
+            "Data files completed before separate snapshot publication.",
+            stats.staged_files,
+        ),
+        (
+            "lakeserve_insert_staged_input_bytes_total",
+            "Fitted Arrow bytes consumed by completed staged writer jobs.",
+            stats.staged_input_bytes,
+        ),
+        (
+            "lakeserve_insert_staged_data_bytes_total",
+            "Encoded data file bytes produced by completed staged writer jobs.",
+            stats.staged_data_bytes,
+        ),
+        (
+            "lakeserve_insert_staged_commits_total",
+            "Snapshots published separately from their writer jobs.",
+            stats.staged_commits,
+        ),
+        (
+            "lakeserve_insert_combined_commits_total",
+            "Snapshots published with files from multiple writer jobs.",
+            stats.combined_commits,
+        ),
+    ] {
+        write_metric(out, "counter", name, help, value);
+    }
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_insert_writer_seconds_total",
+        "Time in jobs preparing files for separate publication.",
+        stats.writer_time.as_secs_f64(),
+    );
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_insert_collection_seconds_total",
+        "Time waiting for more rows between file production and publication.",
+        stats.collection_time.as_secs_f64(),
+    );
+    write_metric(
+        out,
+        "counter",
+        "lakeserve_insert_publish_seconds_total",
+        "Time publishing prepared files, including admission.",
+        stats.publish_time.as_secs_f64(),
+    );
     let _ = writeln!(
         out,
-        "# HELP lakeserve_insert_statements_total Inserts whose rows were buffered to be committed together.\n\
+        "# HELP lakeserve_insert_overlap_bytes Extra bytes reserved from query memory while converting insert input.\n\
+         # TYPE lakeserve_insert_overlap_bytes gauge\n\
+         lakeserve_insert_overlap_bytes {}\n\
+         # HELP lakeserve_insert_statements_total Inserts whose rows were buffered to be committed together.\n\
          # TYPE lakeserve_insert_statements_total counter\n\
          lakeserve_insert_statements_total {}\n\
          # HELP lakeserve_insert_rows_total Rows of the inserts that were buffered.\n\
@@ -1043,17 +1121,34 @@ fn render_inserts(out: &mut String, stats: &BufferStats) {
          # HELP lakeserve_insert_refused_total Inserts refused with a retryable error, as the buffer or the table's backlog was full.\n\
          # TYPE lakeserve_insert_refused_total counter\n\
          lakeserve_insert_refused_total {}\n\
-         # HELP lakeserve_insert_buffered_bytes Bytes of inserted rows waiting for their commit.\n\
+         # HELP lakeserve_insert_table_full_total Inserts refused for reaching one table's buffer limit.\n\
+         # TYPE lakeserve_insert_table_full_total counter\n\
+         lakeserve_insert_table_full_total {}\n\
+         # HELP lakeserve_insert_backlog_total Inserts refused for their table's backlog of small files.\n\
+         # TYPE lakeserve_insert_backlog_total counter\n\
+         lakeserve_insert_backlog_total {}\n\
+         # HELP lakeserve_insert_queue_seconds_total Time waiting for each group to start committing, from its oldest statement.\n\
+         # TYPE lakeserve_insert_queue_seconds_total counter\n\
+         lakeserve_insert_queue_seconds_total {}\n\
+         # HELP lakeserve_insert_commit_seconds_total Time spent committing buffered inserts, including admission.\n\
+         # TYPE lakeserve_insert_commit_seconds_total counter\n\
+         lakeserve_insert_commit_seconds_total {}\n\
+         # HELP lakeserve_insert_buffered_bytes Bytes reserved for inputs, buffered rows, prepared files and replies.\n\
          # TYPE lakeserve_insert_buffered_bytes gauge\n\
          lakeserve_insert_buffered_bytes {}\n\
          # HELP lakeserve_insert_tables Tables whose inserts the server buffers.\n\
          # TYPE lakeserve_insert_tables gauge\n\
          lakeserve_insert_tables {}",
+        stats.overlap_bytes,
         stats.statements,
         stats.rows,
         stats.commits,
         stats.failed_commits,
         stats.refused,
+        stats.table_full,
+        stats.backlog,
+        stats.queue_time.as_secs_f64(),
+        stats.commit_time.as_secs_f64(),
         stats.buffered_bytes,
         stats.tables,
     );

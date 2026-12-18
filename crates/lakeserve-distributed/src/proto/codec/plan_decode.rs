@@ -295,6 +295,7 @@ impl RemoteExecutionCodec {
                 timezone_mode,
                 virtual_columns,
                 position_deletes,
+                row_selections,
                 statistics_bounds,
                 steered,
             }) => {
@@ -384,13 +385,12 @@ impl RemoteExecutionCodec {
                 let mut source = FileScanConfigBuilder::from(source)
                     .with_expr_adapter(Some(Arc::new(adapter_factory)))
                     .build();
-                if let Some(position_deletes) = position_deletes {
-                    source.file_groups = Self::try_decode_position_deletes(
-                        ctx,
-                        source.file_groups,
-                        position_deletes,
-                    )?;
-                }
+                source.file_groups = Self::try_decode_file_selections(
+                    ctx,
+                    source.file_groups,
+                    position_deletes,
+                    row_selections,
+                )?;
                 if let Some(steered) = steered {
                     source.file_groups = mark_steered(
                         source.file_groups,

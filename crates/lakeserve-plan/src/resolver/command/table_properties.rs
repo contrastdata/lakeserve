@@ -13,16 +13,22 @@ use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_source::datasource::{
     DataSourceRegistry, OptionLayer, SourceInfo, is_lakehouse_format,
 };
+use lakeserve_source::lakesource::TEXT_INDEX_PREFIX;
 use url::Url;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 
+pub(super) enum View {
+    Properties(Option<String>),
+    Indexes,
+}
+
 impl PlanResolver<'_> {
     pub(super) async fn resolve_show_table_properties(
         &self,
         table: spec::ObjectName,
-        property: Option<String>,
+        view: View,
     ) -> PlanResult<LogicalPlan> {
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let path_table = match table.parts() {
@@ -103,6 +109,7 @@ impl PlanResolver<'_> {
                         )
                         .await?
                 }
+                _ if matches!(view, View::Indexes) => vec![],
                 kind => kind.properties().to_vec(),
             };
             (properties, temporary)
@@ -142,6 +149,42 @@ impl PlanResolver<'_> {
                 }
             }
         }
+        let property = match view {
+            View::Properties(property) => property,
+            View::Indexes => {
+                // Named definitions come from the same redacted, committed
+                // properties. Inspecting them never probes a data file.
+                let rows = properties
+                    .iter()
+                    .filter_map(|(key, column)| {
+                        let name = key.strip_prefix(TEXT_INDEX_PREFIX)?;
+                        (!temporary && !name.is_empty() && !column.is_empty())
+                            .then_some((name, column))
+                    })
+                    .collect::<Vec<_>>();
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("index_name", DataType::Utf8, false),
+                    Field::new("index_type", DataType::Utf8, false),
+                    Field::new("column_name", DataType::Utf8, false),
+                ]));
+                let batch = RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(StringArray::from_iter_values(
+                            rows.iter().map(|(name, _)| *name),
+                        )),
+                        Arc::new(StringArray::from_iter_values(std::iter::repeat_n(
+                            "text",
+                            rows.len(),
+                        ))),
+                        Arc::new(StringArray::from_iter_values(
+                            rows.iter().map(|(_, col)| col.as_str()),
+                        )),
+                    ],
+                )?;
+                return Ok(self.ctx.read_batch(batch)?.into_unoptimized_plan());
+            }
+        };
         let rows: Vec<_> = if temporary {
             vec![]
         } else if let Some(key) = property {

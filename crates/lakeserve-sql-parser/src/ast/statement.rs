@@ -20,13 +20,13 @@ use crate::ast::keywords::{
     Default, Defined, Delete, Delimited, Desc, Describe, Directory, Distributed, Drop, Escaped,
     Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First, For, Format,
     Formatted, From, Function, Functions, Generated, Global, Identity, If, In, Increment, Index,
-    Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like, Lines, Load, Local,
-    Location, Map, Matched, Merge, Name, Namespace, Namespaces, Noscan, Not, Null, On, Options, Or,
-    Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover,
-    Refresh, Rename, Replace, Reset, Restrict, Row, Schema, Schemas, Serde, Serdeproperties, Set,
-    Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target, Tblproperties,
-    Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset, Update, Use, User,
-    Using, Values, Verbose, View, Views, When, With, Zone,
+    Indexes, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like, Lines, Load,
+    Local, Location, Map, Matched, Merge, Name, Namespace, Namespaces, Noscan, Not, Null, On,
+    Options, Or, Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge,
+    Recover, Refresh, Rename, Replace, Reset, Restrict, Row, Schema, Schemas, Serde,
+    Serdeproperties, Set, Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables,
+    Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache,
+    Unset, Update, Use, User, Using, Values, Verbose, View, Views, When, With, Zone,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -170,7 +170,8 @@ pub enum Statement {
         on: On,
         table: Option<Table>,
         table_name: ObjectName,
-        using: Option<(Using, Ident)>,
+        // Keep both omissions for the analyzer to suggest the required USING clause.
+        using: Option<(Using, Option<Ident>)>,
         left: LeftParenthesis,
         columns: Sequence<IndexColumn, Comma>,
         right: RightParenthesis,
@@ -183,6 +184,12 @@ pub enum Statement {
         name: Ident,
         on: On,
         table: Option<Table>,
+        table_name: ObjectName,
+    },
+    ShowIndexes {
+        show: Show,
+        indexes: Indexes,
+        from: Either<From, On>,
         table_name: ObjectName,
     },
     TruncateTable {

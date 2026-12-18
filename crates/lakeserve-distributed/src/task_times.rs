@@ -39,6 +39,42 @@ const KEPT: usize = 4096;
 /// The most delays weighed for each worker: the latest.
 const DELAYS: usize = 64;
 
+/// A moment with no tasks outstanding can be a gap between dispatches.
+/// Count queries from placement through the end of the result stream, so
+/// two concurrent placements cannot both claim an idle cluster. Parallel
+/// tasks of one scan still count as one query.
+#[derive(Debug, Default)]
+pub(crate) struct QueryLoad {
+    running: usize,
+    overlapped: bool,
+    drained: Option<Instant>,
+}
+
+impl QueryLoad {
+    pub(crate) fn start(&mut self) {
+        self.overlapped |= self.running != 0;
+        self.running += 1;
+    }
+
+    pub(crate) fn finish(&mut self, now: Instant) {
+        self.running -= 1;
+        if self.running == 0 && std::mem::take(&mut self.overlapped) {
+            self.drained = Some(now);
+        }
+    }
+
+    /// Prediction precedes placement, which already counts the query itself.
+    /// After a burst, let the same window as the workers' waits pass before
+    /// spending spare cores on a single scan again.
+    pub(crate) fn quiet(&self, counted: bool, now: Instant) -> bool {
+        self.running <= usize::from(counted)
+            && !self.overlapped
+            && self
+                .drained
+                .is_none_or(|at| now.duration_since(at) >= WINDOW)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct TaskTimes {
     workers: Mutex<HashMap<String, Worker>>,
@@ -96,6 +132,7 @@ pub(crate) struct Recent {
     pub(crate) jobs: f64,
     /// The tasks it runs now.
     pub(crate) running: f64,
+    pub(crate) timings: Option<lakeserve_mesh::proto::ScanTimings>,
 }
 
 impl Recent {
@@ -126,8 +163,11 @@ impl TaskTimer {
 
     /// Records that the task finished now, having been estimated to take `expected` seconds on an
     /// idle worker, if it was, with other coordinators running `others` tasks on its worker.
-    pub(crate) fn finish(self, expected: Option<f64>, others: f64) {
+    /// Returns whether the worker reported no other coordinators' work at
+    /// either end of this task.
+    pub(crate) fn finish(self, expected: Option<f64>, others: f64) -> bool {
         self.times.record(&self, expected, others);
+        self.others == 0.0 && others == 0.0
     }
 }
 
@@ -226,6 +266,7 @@ impl TaskTimes {
             delays,
             jobs: busy / window,
             running: *running as f64,
+            timings: None,
         }
     }
 }
@@ -233,6 +274,43 @@ impl TaskTimes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_overlapping_queries_leave_a_busy_window() {
+        let mut load = QueryLoad::default();
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert!(load.quiet(false, start));
+            load.start();
+            assert!(load.quiet(true, start));
+            assert!(!load.quiet(false, start));
+            load.finish(start);
+        }
+
+        load.start();
+        load.start();
+        assert!(!load.quiet(true, start));
+        load.finish(start);
+        // The long query still running overlapped the short one even if
+        // the last task of the latter has fallen out of the window.
+        let end = start + WINDOW;
+        assert!(!load.quiet(true, end));
+        load.finish(end);
+        assert!(!load.quiet(false, end));
+        load.start();
+        assert!(!load.quiet(true, end));
+        load.finish(end + WINDOW / 2);
+        // A serial query in the gap doesn't restart the window.
+        assert!(load.quiet(false, end + WINDOW));
+    }
+
+    #[test]
+    fn another_coordinators_tasks_at_either_end_rule_out_a_sample() {
+        let times = Arc::new(TaskTimes::default());
+        assert!(times.start("a", 0.0).finish(None, 0.0));
+        assert!(!times.start("a", 1.0).finish(None, 0.0));
+        assert!(!times.start("a", 0.0).finish(None, 1.0));
+    }
 
     #[test]
     fn a_worker_shows_the_jobs_it_ran_on_average_and_the_delays_of_its_small_tasks() {
@@ -371,6 +449,7 @@ mod tests {
             delays: vec![],
             jobs,
             running,
+            timings: None,
         };
         assert_eq!(recent(1.0, 1.0).wait_scale(), 1.0);
         assert_eq!(recent(1.0, 3.0).wait_scale(), 2.0);

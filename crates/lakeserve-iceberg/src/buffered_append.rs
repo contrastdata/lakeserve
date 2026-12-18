@@ -10,28 +10,57 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::{MemTable, source_as_provider};
 use datafusion::logical_expr::LogicalPlan;
 use datafusion_expr::Extension;
-use lakeserve_common_datafusion::catalog::LakehouseFormat;
+use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, LakehouseFormat};
 use lakeserve_common_datafusion::command::CommandOutput;
 use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_source::datasource::{OptionLayer, SinkMode};
 use uuid::Uuid;
 
 use crate::lake_source::IcebergWriteNode;
+use crate::physical_plan::commit::commit_exec::StagedAppend;
+
+/// A buffered append exhausted the table's conflict budget, and its snapshot is
+/// known to be absent. Keep this distinct from a lost publication response.
+/// Only the server answering the individual inserts can offer a client retry.
+#[derive(Debug)]
+pub struct CommitConflict(pub u32);
+
+impl std::fmt::Display for CommitConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Iceberg commit failed after {} attempts due to concurrent metadata updates",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for CommitConflict {}
 
 /// An append that a server may buffer.
 #[derive(Debug, Clone)]
-pub struct BufferableAppend {
+pub struct BufferableAppend<'a> {
     /// The table, as the statement named it.
     pub table: Vec<String>,
     pub version: (Uuid, i32),
+    /// Properties of this table as resolved for the write, excluding client write options.
+    pub properties: &'a [(String, String)],
     /// The statement's rows, cast and fitted to the table.
     pub input: Arc<LogicalPlan>,
     /// What the statement answers.
     pub output: CommandOutput,
 }
 
+/// The buffer runs in a server session and cannot carry a caller's storage
+/// credentials from one job to another.
+pub(crate) fn has_session_credentials(table: &LakehouseExecutionContext) -> bool {
+    table.rest_session.as_ref().is_some_and(|session| {
+        session.storage_credential_count > 0 || session.vended_credentials.get().is_some()
+    })
+}
+
 /// The append that `plan` makes, if a server may buffer it.
-pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
+pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend<'_>> {
     let node = iceberg_write(plan)?;
     let options = node.options();
     let lakehouse_table = options.lakehouse_table.as_ref()?;
@@ -39,12 +68,7 @@ pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
     let eligible = matches!(options.mode, SinkMode::Append)
         && matches!(options.output, CommandOutput::Empty | CommandOutput::Count)
         && lakehouse_table.format == LakehouseFormat::Iceberg
-        && !lakehouse_table
-            .rest_session
-            .as_ref()
-            .is_some_and(|session| {
-                session.storage_credential_count > 0 || session.vended_credentials.get().is_some()
-            })
+        && !has_session_credentials(lakehouse_table)
         && !options.defer_commit
         && options.planned_metadata_location.is_none()
         && options.target_file_size.is_none()
@@ -60,6 +84,14 @@ pub fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend> {
     (eligible && rows_come_with_the_statement(&input)).then(|| BufferableAppend {
         table: lakehouse_table.catalog_table().to_vec(),
         version,
+        properties: options
+            .options
+            .iter()
+            .find_map(|layer| match layer {
+                OptionLayer::TablePropertyList { items } => Some(items.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default(),
         input,
         output: options.output,
     })
@@ -110,16 +142,21 @@ fn rows_come_with_the_statement(plan: &LogicalPlan) -> bool {
     only_rows
 }
 
-/// `plan`, a bufferable append, as the commit of buffered rows into the table with `uuid`: it
-/// answers the rows it committed and the snapshot it added, and fails as if the table were not
-/// found unless the table still has `uuid` when it is planned and when it commits.
-pub fn buffered_append(plan: LogicalPlan, uuid: Uuid) -> Result<LogicalPlan> {
+/// Plan a buffered append that returns its row count and snapshot ID. Check
+/// `uuid` at planning and commit time. When writers share a snapshot, carry
+/// forward the first writer's frequency sampling stride until the table has rows.
+pub fn buffered_append(
+    plan: LogicalPlan,
+    uuid: Uuid,
+    previous: Option<&StagedAppend>,
+) -> Result<LogicalPlan> {
     let Some(write) = iceberg_write(&plan) else {
         return Ok(plan);
     };
     let mut options = write.options().clone();
     options.output = CommandOutput::Appended;
     options.expected_table_uuid = Some(uuid);
+    options.initial_frequency_stride = previous.and_then(StagedAppend::frequency_stride);
     Ok(LogicalPlan::Extension(Extension {
         node: Arc::new(IcebergWriteNode::new(node_input(write), options)?),
     }))

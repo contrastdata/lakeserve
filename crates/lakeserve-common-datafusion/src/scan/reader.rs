@@ -18,8 +18,8 @@ use datafusion::execution::cache::condition_cache::ConditionCache;
 use datafusion::execution::cache::default_cache::DefaultCache;
 use datafusion::execution::cache::{Cache, CacheEntryInfo};
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::object_store::ObjectStore;
 use datafusion::object_store::path::{Path, PathPart};
+use datafusion::object_store::{ObjectMeta, ObjectStore};
 use datafusion::parquet;
 use datafusion::parquet::arrow::arrow_reader::ArrowReaderOptions;
 use datafusion::parquet::arrow::async_reader::AsyncFileReader;
@@ -43,6 +43,19 @@ pub type CreateParquetReaderFactory = dyn Fn(
     + Send
     + Sync;
 
+/// The local filesystem's reader factory, registered separately from the provider that
+/// owns remote I/O. A local override must leave remote read sharing and parallelism alone.
+pub struct LocalParquetReaderFactory {
+    pub create: Box<CreateParquetReaderFactory>,
+}
+
+impl LocalParquetReaderFactory {
+    fn for_store(config: &SessionConfig, url: &ObjectStoreUrl) -> Option<Arc<Self>> {
+        let local = config.get_extension::<Self>()?;
+        (*url == ObjectStoreUrl::local_filesystem()).then_some(local)
+    }
+}
+
 /// What creates the reader factories of a session's Parquet scans: a session configuration
 /// extension.
 #[derive(Clone)]
@@ -59,7 +72,23 @@ pub struct ParquetReaderFactoryProvider {
     /// The bytes of ranges of an object of a store that the cache serving these factories holds,
     /// if one does: what a scan reads from local disk rather than from the store.
     pub cached_bytes: Option<Arc<CachedBytes>>,
+    /// The cache that can serve a planning probe for a particular store.
+    pub probe_cache: Option<Arc<ProbeCacheForStore>>,
 }
+
+/// What a remote Parquet planner can ask the block cache about this store.
+pub trait ProbeCache: Send + Sync {
+    /// A read served entirely by memory or the page cache. A miss never fetches from the store.
+    fn cached_probe(&self, meta: &ObjectMeta, range: &Range<u64>) -> Option<Bytes>;
+
+    /// The largest span worth prefetching together on a miss, given the
+    /// number of files planning can read concurrently. Zero keeps reads separate.
+    fn prefetch_limit(&self, files_in_flight: usize) -> u64;
+}
+
+/// The probes a cache can serve for a particular store.
+pub type ProbeCacheForStore =
+    dyn Fn(&Arc<dyn ObjectStore>) -> Option<Arc<dyn ProbeCache>> + Send + Sync;
 
 /// The bytes of `ranges` of the object at a path of a store that a cache holds.
 pub type CachedBytes = dyn Fn(&Arc<dyn ObjectStore>, &Path, &[Range<u64>]) -> u64 + Send + Sync;
@@ -171,8 +200,9 @@ impl Cache<Path, CachedFileMetadataEntry> for StoreKeyedCache {
 }
 
 /// The reader factory of a Parquet scan over `store`, the store at `url`, in a session configured
-/// by `config`, with the caches of `cache_manager`: the one its [`ParquetReaderFactoryProvider`]
-/// creates, else DataFusion's cached reader factory. A store that a read registered with storage
+/// by `config`, with the caches of `cache_manager`. A local override takes precedence for file
+/// URLs. Other reads use the session's [`ParquetReaderFactoryProvider`] or DataFusion's cached
+/// reader factory. A store that a read registered with storage
 /// credentials of its own reads without the shared caches.
 pub fn parquet_reader_factory(
     config: &SessionConfig,
@@ -185,6 +215,12 @@ pub fn parquet_reader_factory(
     }
     let metadata_cache = file_metadata_cache_for(cache_manager, url);
     let condition_cache = cache_manager.get_condition_cache();
+    if let Some(local) = LocalParquetReaderFactory::for_store(config, url) {
+        return counted(
+            config,
+            (local.create)(store, metadata_cache, condition_cache),
+        );
+    }
     let factory = match config.get_extension::<ParquetReaderFactoryProvider>() {
         Some(provider) => (provider.create)(store, metadata_cache, condition_cache),
         None => Arc::new(
@@ -207,7 +243,8 @@ pub fn large_scan_reader_factory(
     cache_manager: &CacheManager,
     bytes: u64,
 ) -> Option<Arc<dyn ParquetFileReaderFactory>> {
-    if is_scoped_store_url(url) {
+    // The threshold belongs to the disk block cache. A local reader never fills it.
+    if is_scoped_store_url(url) || LocalParquetReaderFactory::for_store(config, url).is_some() {
         return None;
     }
     let provider = config.get_extension::<ParquetReaderFactoryProvider>()?;
@@ -647,6 +684,56 @@ mod tests {
         fn page_cache(&self, _partitioned_file: &PartitionedFile) -> Option<Arc<dyn PageCache>> {
             Some(Arc::clone(&self.0))
         }
+    }
+
+    #[test]
+    fn local_readers_are_independent_of_accounting_and_remote_scan_limits() -> Result<()> {
+        let cache = CacheManager::try_new(&CacheManagerConfig::default())?;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let file = PartitionedFile::new("t.parquet", 10);
+        let local = ObjectStoreUrl::local_filesystem();
+        let remote = ObjectStoreUrl::parse("s3://one")?;
+        let scoped = ObjectStoreUrl::parse("s3+scoped-0000000000000001://one")?;
+        let config = SessionConfig::new().with_extension(Arc::new(LocalParquetReaderFactory {
+            create: Box::new(|_, _, _| Arc::new(PagesOnly(Arc::new(NoPages)))),
+        }));
+        // Neither remote range sharing nor remote parallelism sees a disk reader.
+        assert!(
+            config
+                .get_extension::<ParquetReaderFactoryProvider>()
+                .is_none()
+        );
+        let reads = parquet_reader_factory(&config, &local, Arc::clone(&store), &cache);
+        assert!(reads.page_cache(&file).is_some());
+        let config = config.with_extension(Arc::new(ParquetReaderFactoryProvider {
+            create: Arc::new(|_, _, _| Arc::new(Ahead(2))),
+            large_scans: Some((1, Arc::new(|_, _, _| Arc::new(Ahead(4))))),
+            bytes_in_flight: None,
+            read_room: None,
+            cached_bytes: None,
+            probe_cache: None,
+        }));
+        for config in [
+            config.clone(),
+            config.with_extension(Arc::new(ScanBytes::default())),
+        ] {
+            let reads = |url| parquet_reader_factory(&config, url, Arc::clone(&store), &cache);
+            let large =
+                |url| large_scan_reader_factory(&config, url, Arc::clone(&store), &cache, 10);
+            assert!(reads(&local).page_cache(&file).is_some());
+            assert!(large(&local).is_none());
+            assert!(reads(&remote).page_cache(&file).is_none());
+            assert_eq!(reads(&remote).files_ahead(), 2);
+            assert_eq!(large(&remote).map(|r| r.files_ahead()), Some(4));
+            assert!(reads(&scoped).page_cache(&file).is_none());
+            assert!(large(&scoped).is_none());
+            assert!(
+                uncached_parquet_reader_factory(&config, Arc::clone(&store))
+                    .page_cache(&file)
+                    .is_none()
+            );
+        }
+        Ok(())
     }
 
     #[test]

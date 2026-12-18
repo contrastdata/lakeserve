@@ -2,15 +2,18 @@
 // specifically the `TableProvider::scan_with_args` trait method.
 // [CREDIT]: https://github.com/apache/datafusion/blob/53.1.0/datafusion/catalog-listing/src/table.rs
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::helpers::pruned_partition_list;
 use datafusion::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
-use datafusion::execution::cache::cache_manager::CachedFileMetadata;
+use datafusion::execution::cache::cache_manager::{CachedFileMetadata, FileStatisticsCache};
 use datafusion::execution::cache::{SchemaFingerprint, TableScopedPath};
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
@@ -21,7 +24,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
-use datafusion_common::{SplitPoint, Statistics, internal_err, project_schema};
+use datafusion_common::{SplitPoint, Statistics, TableReference, internal_err, project_schema};
 use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
@@ -38,6 +41,7 @@ use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::table::ListingTableSource;
 use crate::listing::utils::{
     can_be_evaluated_for_partition_pruning, has_hidden_path_component, matches_path_glob_filter,
+    partition_filters,
 };
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 
@@ -367,6 +371,8 @@ async fn list_files_for_scan<'a>(
 
     let store_ref = store.as_ref();
     let partition_cols_ref = partition_cols.as_slice();
+    let filters = partition_filters(partition_cols_ref, filters);
+    let filters = filters.as_slice();
     let path_glob_filter = source.config().path_glob_filter.as_ref();
     let file_sample = source.file_sample();
     let file_list = future::try_join_all(source.config().table_paths.iter().map(
@@ -393,16 +399,44 @@ async fn list_files_for_scan<'a>(
         ctx.config_options().execution.meta_fetch_concurrency.into();
     let file_list = stream::iter(file_list).flatten_unordered(meta_fetch_concurrency);
 
+    let statistics_cache = if source.config().collect_stat {
+        ctx.runtime_env()
+            .cache_manager
+            .get_file_statistic_cache()
+            .map(|cache| ScanStatisticsCache::new(cache, source.config().schema.file_schema()))
+    } else {
+        None
+    };
+    // Local footer decoding is CPU-bound. The hundreds of concurrent requests
+    // useful for a remote store just contend for the cache and runtime here.
+    // Bound speculative work too, since a LIMIT may only need the first files.
+    let parallel = source.config().collect_stat
+        && object_store_url == ObjectStoreUrl::local_filesystem()
+        && meta_fetch_concurrency > 1
+        && tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+            runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                && runtime.metrics().num_workers() > 1
+        });
+    let slots = if parallel {
+        meta_fetch_concurrency.min(8)
+    } else {
+        meta_fetch_concurrency
+    };
+    let (url, store, cache) = (&object_store_url, &store, statistics_cache.as_ref());
     let files = file_list
-        .map(|part_file| async {
+        .enumerate()
+        .map(|(index, part_file)| async move {
             let part_file = part_file?;
             let (statistics, ordering) = if source.config().collect_stat {
                 do_collect_statistics_and_ordering(
                     source,
                     ctx,
-                    &object_store_url,
-                    &store,
+                    url,
+                    store,
                     &part_file,
+                    cache,
+                    // Keep a singleton inline without waiting for a second file.
+                    parallel && index > 0,
                 )
                 .await?
             } else {
@@ -418,7 +452,7 @@ async fn list_files_for_scan<'a>(
                 .with_ordering(ordering))
         })
         .boxed()
-        .buffer_unordered(meta_fetch_concurrency);
+        .buffer_unordered(slots);
 
     let (file_group, inexact_stats) =
         get_files_with_limit(files, limit, source.config().collect_stat).await?;
@@ -447,7 +481,7 @@ async fn list_files_for_scan<'a>(
             )
         };
 
-    let (file_groups, stats) = datafusion_datasource::compute_all_files_statistics(
+    let (file_groups, stats) = merged_statistics(
         file_groups,
         source.config().schema.table_schema().clone(),
         source.config().collect_stat,
@@ -462,86 +496,177 @@ async fn list_files_for_scan<'a>(
     })
 }
 
+/// What [`datafusion_datasource::compute_all_files_statistics`] made of the statistics of the
+/// files of a scan, kept for later scans of the same files in the same groups: the statistics of
+/// each file come from the statistics cache, so a scan of a table that has not changed finds the
+/// same ones, and merging every column of every file again costs each query's planning.
+struct MergedStatistics {
+    schema: SchemaRef,
+    inexact: bool,
+    /// The statistics of each file of each group, held so that their addresses name them.
+    files: Vec<Vec<Arc<Statistics>>>,
+    groups: Vec<Arc<Statistics>>,
+    merged: Statistics,
+}
+
+impl MergedStatistics {
+    fn matches(&self, schema: &SchemaRef, inexact: bool, files: &[Vec<Arc<Statistics>>]) -> bool {
+        self.inexact == inexact
+            && self.files.len() == files.len()
+            && self.files.iter().zip(files).all(|(kept, given)| {
+                kept.len() == given.len() && kept.iter().zip(given).all(|(a, b)| Arc::ptr_eq(a, b))
+            })
+            && self.schema == *schema
+    }
+}
+
+/// The merged statistics kept: a few tables' recent scans.
+const MERGED_STATISTICS_KEPT: usize = 16;
+
+static MERGED_STATISTICS: LazyLock<Mutex<VecDeque<Arc<MergedStatistics>>>> =
+    LazyLock::new(Mutex::default);
+
+/// [`datafusion_datasource::compute_all_files_statistics`] of `file_groups`, from what an earlier
+/// scan of the same files' statistics merged if one did.
+fn merged_statistics(
+    file_groups: Vec<FileGroup>,
+    schema: SchemaRef,
+    collect: bool,
+    inexact: bool,
+) -> datafusion_common::Result<(Vec<FileGroup>, Statistics)> {
+    let files: Option<Vec<Vec<Arc<Statistics>>>> = file_groups
+        .iter()
+        .map(|group| group.iter().map(|file| file.statistics.clone()).collect())
+        .collect();
+    let Some(files) = files.filter(|_| collect) else {
+        return datafusion_datasource::compute_all_files_statistics(
+            file_groups,
+            schema,
+            collect,
+            inexact,
+        );
+    };
+    let kept = MERGED_STATISTICS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|kept| kept.matches(&schema, inexact, &files))
+        .cloned();
+    if let Some(kept) = kept {
+        let groups = file_groups
+            .into_iter()
+            .zip(&kept.groups)
+            .map(|(group, statistics)| group.with_statistics(Arc::clone(statistics)))
+            .collect();
+        return Ok((groups, kept.merged.clone()));
+    }
+    let (groups, merged) = datafusion_datasource::compute_all_files_statistics(
+        file_groups,
+        Arc::clone(&schema),
+        collect,
+        inexact,
+    )?;
+    let group_statistics: Option<Vec<Arc<Statistics>>> = groups
+        .iter()
+        .map(|group| group.statistics().cloned())
+        .collect();
+    if let Some(group_statistics) = group_statistics {
+        let mut kept = MERGED_STATISTICS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if kept.len() == MERGED_STATISTICS_KEPT {
+            kept.pop_back();
+        }
+        kept.push_front(Arc::new(MergedStatistics {
+            schema,
+            inexact,
+            files,
+            groups: group_statistics,
+            merged: merged.clone(),
+        }));
+    }
+    Ok((groups, merged))
+}
+
 async fn do_collect_statistics_and_ordering(
     source: &ListingTableSource,
     ctx: &dyn Session,
-    url: &datafusion::execution::object_store::ObjectStoreUrl,
+    url: &ObjectStoreUrl,
     store: &Arc<dyn ObjectStore>,
     part_file: &datafusion_datasource::PartitionedFile,
+    cache: Option<&ScanStatisticsCache>,
+    parallel: bool,
 ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
     let meta = &part_file.object_meta;
     let file_schema = source.config().schema.file_schema();
-    let schema_fingerprint = Arc::new(SchemaFingerprint::from_schema(file_schema.as_ref()));
-    let file_statistic_cache = ctx.runtime_env().cache_manager.get_file_statistic_cache();
-    let cache_key = TableScopedPath {
-        table: Some(statistics_cache_table_ref(
-            part_file.table_reference.as_ref(),
-            file_schema.as_ref(),
-        )),
-        path: meta.location.clone(),
-    };
-
-    if let Some(cached) = file_statistic_cache
-        .as_ref()
-        .and_then(|x| x.get(&cache_key))
+    let entry = cache.map(|cache| (cache, cache.key(part_file)));
+    if let Some((cache, key)) = &entry
+        && let Some(cached) = cache.files.get(key)
+        && cached.is_valid_for(meta, &cache.fingerprint)
+        && cached.statistics.column_statistics.len() == file_schema.fields().len()
     {
-        // Skip a cached entry whose column count differs to avoid an out-of-bounds panic
-        if cached.is_valid_for(meta, &schema_fingerprint)
-            && cached.statistics.column_statistics.len() == file_schema.fields().len()
-        {
-            return Ok((Arc::clone(&cached.statistics), cached.ordering.clone()));
-        }
+        return Ok((cached.statistics, cached.ordering));
     }
 
     let file_meta = source
         .config()
         .read_format
-        .infer_file_meta(
-            ctx,
-            url,
-            store,
-            meta,
-            source.config().schema.file_schema().clone(),
-            source.config().compression,
-        )
+        .infer_file_meta(ctx, url, store, meta, Arc::clone(file_schema), parallel)
         .await?;
     let statistics = Arc::new(file_meta.statistics);
 
-    file_statistic_cache.as_ref().map(|x| {
-        x.put(
-            &cache_key,
+    if let Some((cache, key)) = entry {
+        cache.files.put(
+            &key,
             CachedFileMetadata::new(
                 meta.clone(),
-                schema_fingerprint,
+                Arc::clone(&cache.fingerprint),
                 Arc::clone(&statistics),
                 file_meta.ordering.clone(),
             ),
-        )
-    });
+        );
+    }
 
     Ok((statistics, file_meta.ordering))
 }
 
-fn statistics_cache_table_ref(
-    table: Option<&datafusion_common::TableReference>,
-    schema: &arrow::datatypes::Schema,
-) -> datafusion_common::TableReference {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+/// All paths in a listing scan use the same file schema. Derive its cache namespace
+/// and exact validation fingerprint once, even when many files are planned concurrently.
+struct ScanStatisticsCache {
+    files: Arc<FileStatisticsCache>,
+    fingerprint: Arc<SchemaFingerprint>,
+    schema_hash: u64,
+}
 
-    for field in schema.fields() {
-        std::hash::Hash::hash(field.name(), &mut hasher);
-        std::hash::Hash::hash(&field.data_type().to_string(), &mut hasher);
-        std::hash::Hash::hash(&field.is_nullable(), &mut hasher);
+impl ScanStatisticsCache {
+    fn new(files: Arc<FileStatisticsCache>, schema: &arrow::datatypes::Schema) -> Self {
+        let mut hasher = DefaultHasher::new();
+        for field in schema.fields() {
+            field.name().hash(&mut hasher);
+            field.data_type().to_string().hash(&mut hasher);
+            field.is_nullable().hash(&mut hasher);
+        }
+        Self {
+            files,
+            fingerprint: Arc::new(SchemaFingerprint::from_schema(schema)),
+            schema_hash: hasher.finish(),
+        }
     }
 
-    let table = table
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "listing".to_string());
-
-    datafusion_common::TableReference::bare(format!(
-        "{table}_{:016x}",
-        std::hash::Hasher::finish(&hasher)
-    ))
+    fn key(&self, file: &datafusion_datasource::PartitionedFile) -> TableScopedPath {
+        let table = file
+            .table_reference
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "listing".to_string());
+        TableScopedPath {
+            table: Some(TableReference::bare(format!(
+                "{table}_{:016x}",
+                self.schema_hash
+            ))),
+            path: file.object_meta.location.clone(),
+        }
+    }
 }
 
 async fn get_files_with_limit(

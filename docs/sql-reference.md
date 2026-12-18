@@ -45,7 +45,8 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `ANALYZE TABLE ... COMPUTE STATISTICS [NOSCAN]`, `ANALYZE TABLES` | Not implemented | Accepted and does nothing, since Iceberg metadata holds row counts and sizes. `ANALYZE TABLES` checks that the database exists. |
 | `COMMENT ON TABLE`, `COMMENT ON COLUMN` | Experimental | |
 | `COMMENT ON CATALOG`, `COMMENT ON DATABASE` | Not implemented | |
-| `CREATE INDEX`, `DROP INDEX` | Not implemented | Rejected with Spark's error for tables without indexes. |
+| `CREATE INDEX [IF NOT EXISTS] name ON table USING text (column)`, `DROP INDEX [IF EXISTS] name ON table` | Experimental | [Text indexes](iceberg.md#text-indexes) on Iceberg tables. Creation, construction and reads require `iceberg.text_indexes = true` (off by default). There is no default index type. New writes and rewrites build the index. |
+| `SHOW INDEXES FROM table`, `SHOW INDEXES ON table` | Experimental | Lists declared indexes by name with `index_name`, `index_type` and `column_name`. This reads table metadata without opening the individual [index files](iceberg.md#text-indexes). |
 
 ## Data manipulation statements
 

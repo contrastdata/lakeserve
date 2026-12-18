@@ -83,10 +83,11 @@ impl LogicalRewriter for IcebergFileBindingRewriter {
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        let min_files = listed_join_scan_min_files(session.config_options());
         if scans <= 1 && !writes {
             return Ok(Transformed::no(plan));
         }
+        // Read past the plans of one scan: finding an option by its key lists them all.
+        let min_files = listed_join_scan_min_files(session.config_options());
         plan.transform_up_with_subqueries(|node| {
             let LogicalPlan::TableScan(scan) = node else {
                 return Ok(Transformed::no(node));

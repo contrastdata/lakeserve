@@ -1,9 +1,12 @@
-use chumsky::Parser;
-use chumsky::input::Input;
+use std::marker::PhantomData;
+use std::sync::LazyLock;
+
+use chumsky::input::{Input, MappedInput};
 use chumsky::span::SimpleSpan;
+use chumsky::{Boxed, Parser};
 use lakeserve_common::spec;
 use lakeserve_sql_parser::ast::data_type::DataType;
-use lakeserve_sql_parser::ast::expression::{Expr, IntervalLiteral};
+use lakeserve_sql_parser::ast::expression::{Expr, IntervalLiteral, OrderByExpr};
 use lakeserve_sql_parser::ast::identifier::{ObjectName, QualifiedWildcard};
 use lakeserve_sql_parser::ast::query::NamedExpr;
 use lakeserve_sql_parser::ast::statement::Statement;
@@ -24,44 +27,92 @@ use crate::literal::datetime::{
 };
 use crate::literal::interval::{IntervalValue, parse_unqualified_interval_string};
 
-fn map_parser_input<'a, C>(
-    (t, s): &'a (Token<'a>, SimpleSpan<usize, C>),
-) -> (&'a Token<'a>, &'a SimpleSpan<usize, C>) {
+/// The tokens of an input as the parsers read them.
+type Tokens<'a> = MappedInput<
+    'a,
+    Token<'a>,
+    SimpleSpan,
+    &'a [(Token<'a>, SimpleSpan)],
+    fn(&'a (Token<'a>, SimpleSpan)) -> (&'a Token<'a>, &'a SimpleSpan),
+>;
+
+fn map_parser_input<'a>((t, s): &'a (Token<'a>, SimpleSpan)) -> (&'a Token<'a>, &'a SimpleSpan) {
     (t, s)
 }
+
+/// The options of every parser here: Spark's defaults.
+static OPTIONS: LazyLock<ParserOptions> = LazyLock::new(ParserOptions::default);
 
 // Every input is lexed and parsed first without error tracking (`chumsky::extra::Default`):
 // collecting rich errors at each alternative costs several times the parse itself, and only a
 // failed input needs them, so a failure is lexed or parsed again for its errors.
+//
+// Those first parsers are built once per thread and kept ([`Cached`]): building the grammar of a
+// statement takes about twenty times as long as parsing `SELECT 1` with it, and a server parses
+// each query's text on whichever of its threads runs the request.
 
-fn tokenize<'a>(
-    input: &'a str,
-    options: &ParserOptions,
-) -> SqlResult<Vec<(Token<'a>, SimpleSpan<usize>)>> {
-    let lexer = create_lexer::<_, chumsky::extra::Default>(options);
-    if let Ok(tokens) = lexer.parse(input).into_result() {
+/// A family of parsers, one for each lifetime of the input they read.
+trait Family {
+    type Of<'a>;
+}
+
+/// A parser of `F`, built for inputs that live for `'static` and lent for inputs of any lifetime,
+/// as `chumsky::cache::Cache` does in chumsky's 1.0 alphas, which this version of chumsky lacks.
+struct Cached<F: Family>(F::Of<'static>);
+
+impl<F: Family> Cached<F> {
+    fn get<'a>(&self) -> &F::Of<'a> {
+        // SAFETY: each parser kept here is built by a function generic over the lifetime of its
+        // input, from `OPTIONS`, which lives for `'static`, and from nothing else borrowed: the
+        // function cannot tell which lifetime it was built for, so the parser is valid for any.
+        // Lifetimes do not change the layout of a type. A parser holds no state between parses.
+        unsafe { &*(&raw const self.0).cast::<F::Of<'a>>() }
+    }
+}
+
+/// The lexer.
+struct Lexer;
+
+impl Family for Lexer {
+    type Of<'a> = Boxed<'a, 'a, &'a str, Vec<(Token<'a>, SimpleSpan)>, chumsky::extra::Default>;
+}
+
+/// The parser of an `O` from tokens.
+struct Grammar<O>(PhantomData<O>);
+
+impl<O: 'static> Family for Grammar<O> {
+    type Of<'a> = Boxed<'a, 'a, Tokens<'a>, O, chumsky::extra::Default>;
+}
+
+thread_local! {
+    static LEXER: Cached<Lexer> =
+        Cached(create_lexer::<_, chumsky::extra::Default>(&OPTIONS).boxed());
+}
+
+fn tokenize(input: &str) -> SqlResult<Vec<(Token<'_>, SimpleSpan)>> {
+    if let Ok(tokens) = LEXER.with(|lexer| lexer.get().parse(input).into_result()) {
         return Ok(tokens);
     }
-    let lexer = create_lexer::<_, chumsky::extra::Err<chumsky::error::Rich<_, _>>>(options);
+    let lexer = create_lexer::<_, chumsky::extra::Err<chumsky::error::Rich<_, _>>>(&OPTIONS);
     lexer.parse(input).into_result().map_err(SqlError::parser)
 }
 
 macro_rules! parse {
-    ($input:ident, $parser:ident $(,)?) => {{
-        let options = ParserOptions::default();
+    ($input:ident, $parser:ident, $output:ty $(,)?) => {{
+        thread_local! {
+            static GRAMMAR: Cached<Grammar<$output>> =
+                Cached($parser::<_, chumsky::extra::Default>(&OPTIONS).boxed());
+        }
         let length = $input.len();
-        let tokens = tokenize($input, &options)?;
-        let input = || {
+        let tokens = tokenize($input)?;
+        let input = || -> Tokens<'_> {
             tokens
                 .as_slice()
                 .map((length..length).into(), map_parser_input)
         };
-        match $parser::<_, chumsky::extra::Default>(&options)
-            .parse(input())
-            .into_result()
-        {
+        match GRAMMAR.with(|grammar| grammar.get().parse(input()).into_result()) {
             Ok(output) => Ok(output),
-            Err(_) => $parser::<_, chumsky::extra::Err<chumsky::error::Rich<_, _>>>(&options)
+            Err(_) => $parser::<_, chumsky::extra::Err<chumsky::error::Rich<_, _>>>(&OPTIONS)
                 .parse(input())
                 .into_result()
                 .map_err(SqlError::parser),
@@ -85,7 +136,7 @@ macro_rules! parse_simple {
 }
 
 pub fn rewrite_positional_parameter_markers(s: &str) -> SqlResult<(String, usize)> {
-    let tokens = tokenize(s, &ParserOptions::default())?;
+    let tokens = tokenize(s)?;
 
     let mut output = String::with_capacity(s.len());
     let mut last = 0;
@@ -104,15 +155,15 @@ pub fn rewrite_positional_parameter_markers(s: &str) -> SqlResult<(String, usize
 }
 
 pub fn parse_data_type(s: &str) -> SqlResult<DataType> {
-    parse!(s, create_data_type_parser)
+    parse!(s, create_data_type_parser, DataType)
 }
 
 pub fn parse_expression(s: &str) -> SqlResult<Expr> {
-    parse!(s, create_expression_parser)
+    parse!(s, create_expression_parser, Expr)
 }
 
 pub fn parse_sort_order(s: &str) -> SqlResult<Vec<spec::SortOrder>> {
-    parse!(s, create_sort_order_parser)?
+    parse!(s, create_sort_order_parser, Vec<OrderByExpr>)?
         .into_iter()
         .map(crate::expression::from_ast_order_by)
         .collect()
@@ -120,7 +171,7 @@ pub fn parse_sort_order(s: &str) -> SqlResult<Vec<spec::SortOrder>> {
 
 /// Ignores SQL comments and decodes string literals for native configuration settings.
 pub fn parse_native_config_value(s: &str) -> SqlResult<String> {
-    let tokens = tokenize(s, &ParserOptions::default())?;
+    let tokens = tokenize(s)?;
     let mut value = String::with_capacity(s.len());
     let mut last = 0;
     for (token, span) in tokens {
@@ -140,7 +191,7 @@ pub fn parse_native_config_value(s: &str) -> SqlResult<String> {
 }
 
 pub fn parse_statements(s: &str) -> SqlResult<Vec<Statement>> {
-    parse!(s, create_parser)
+    parse!(s, create_parser, Vec<Statement>)
 }
 
 /// A statement of a script that [`split_statements`] split, as its text, and the words it names
@@ -163,7 +214,7 @@ impl ScriptStatement {
 /// spaces and comments are left out. A script that does not lex is one statement, for the parser
 /// to tell what is wrong with it.
 pub fn split_statements(s: &str) -> Vec<ScriptStatement> {
-    let Ok(tokens) = tokenize(s, &ParserOptions::default()) else {
+    let Ok(tokens) = tokenize(s) else {
         let text = s.trim().to_string();
         return if text.is_empty() {
             vec![]
@@ -224,19 +275,19 @@ pub fn parse_one_statement(s: &str) -> SqlResult<Statement> {
 }
 
 pub fn parse_object_name(s: &str) -> SqlResult<ObjectName> {
-    parse!(s, create_object_name_parser)
+    parse!(s, create_object_name_parser, ObjectName)
 }
 
 pub fn parse_qualified_wildcard(s: &str) -> SqlResult<QualifiedWildcard> {
-    parse!(s, create_qualified_wildcard_parser)
+    parse!(s, create_qualified_wildcard_parser, QualifiedWildcard)
 }
 
 pub fn parse_named_expression(s: &str) -> SqlResult<NamedExpr> {
-    parse!(s, create_named_expression_parser)
+    parse!(s, create_named_expression_parser, NamedExpr)
 }
 
 pub(crate) fn parse_interval_literal(s: &str) -> SqlResult<IntervalLiteral> {
-    parse!(s, create_interval_literal_parser)
+    parse!(s, create_interval_literal_parser, IntervalLiteral)
 }
 
 pub fn parse_interval(s: &str) -> SqlResult<IntervalValue> {
@@ -322,6 +373,49 @@ mod tests {
                 Statement::Query(Query { .. }),
             ]
         ));
+        Ok(())
+    }
+
+    /// The grammars a thread keeps parse inputs that live for less than they do, one after the
+    /// other, on that thread and on others, and a failed parse still tells what is wrong.
+    #[test]
+    fn test_kept_grammars_parse_inputs_of_any_lifetime() -> SqlResult<()> {
+        let texts = |sql: &str| -> SqlResult<String> {
+            // An input that ends before the next parse, as a request's text does.
+            let owned = sql.to_string();
+            Ok(parse_one_statement(&owned)?.text())
+        };
+        let expected = [
+            (
+                "SELECT a FROM t WHERE b = 'x'",
+                "SELECT a FROM t WHERE b = 'x' ",
+            ),
+            ("describe  t", "DESCRIBE t "),
+            ("SELECT 1", "SELECT 1 "),
+        ];
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || -> SqlResult<()> {
+                    for _ in 0..3 {
+                        for (sql, text) in expected {
+                            assert_eq!(texts(sql)?, text);
+                        }
+                        let error = parse_one_statement("SELECT FROM WHERE").map(|_| ());
+                        assert!(
+                            error
+                                .as_ref()
+                                .is_err_and(|e| e.to_string().contains("found")),
+                            "{error:?}"
+                        );
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for thread in threads {
+            #[expect(clippy::unwrap_used)]
+            thread.join().unwrap()?;
+        }
         Ok(())
     }
 

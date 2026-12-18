@@ -4,7 +4,8 @@
 //! The service learns of changes only by reading table metadata through the catalog. A slow loop
 //! lists the allowed catalogs for tables that set [`lakeserve_maintenance::MAINTAINED_PROPERTY`]; a fast loop
 //! compares each table's current snapshot with the last one seen, every few seconds for tables
-//! that changed recently and less often for idle ones. It recognises its own commits by the
+//! that changed recently and less often for idle ones. File pressure seen by inserts brings
+//! forward the affected table's next check. It recognises its own commits by the
 //! snapshot IDs that its session planned. For each table it refreshes the
 //! [`FileCounts`], asks [`lakeserve_maintenance::plan`] for the next action and runs it as
 //! the SQL procedure that does the same ([`execute`]).
@@ -19,6 +20,7 @@ pub mod execute;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,7 +34,9 @@ use lakeserve_iceberg::OrphanSweepStats;
 use lakeserve_iceberg::catalog_tables::{MaintenanceTarget, list_iceberg_tables};
 use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_iceberg::utils::snapshot_id::GeneratedSnapshotIds;
-use lakeserve_maintenance::{Action, Backlog, LastRuns, Policy, PressureLevel, plan};
+use lakeserve_maintenance::{
+    Action, Backlog, InsertPressure, LastRuns, Policy, PressureLevel, TableFileCounts, plan,
+};
 use log::{debug, info, warn};
 use rand::RngExt;
 use serde::Serialize;
@@ -208,6 +212,13 @@ struct TableState {
     busy: bool,
     running: Option<&'static str>,
     next_check_ms: i64,
+    /// Break ties by the last slot assigned to this table.
+    /// Successful actions can run again immediately, even within one clock tick.
+    last_dispatch: u64,
+    /// A pressure check saw a snapshot we have not looked at. The scheduler
+    /// still owns the next check, its concurrency slot and any retry delay.
+    pressure_hint: Option<(i64, PressureLevel)>,
+    backing_off: bool,
     /// The wait before the next look while the table does not change.
     idle_wait: Duration,
     last_seen: Option<i64>,
@@ -218,6 +229,35 @@ struct TableState {
     last_runs: LastRuns,
     consecutive_failures: u32,
     last_error: Option<String>,
+}
+
+impl TableState {
+    fn request_check(&mut self, snapshot: i64, level: PressureLevel) {
+        if self.last_seen == Some(snapshot) {
+            return;
+        }
+        self.pressure_hint = Some((snapshot, level));
+        if !self.busy && !self.backing_off {
+            self.next_check_ms = 0;
+        }
+    }
+
+    fn schedule(&mut self, now: i64, wait: Duration, backing_off: bool) {
+        self.backing_off = backing_off;
+        // An insert may have seen another snapshot while this check was in
+        // flight. Recheck it once, preserving conflict and failure backoff.
+        if self
+            .pressure_hint
+            .is_some_and(|(id, _)| Some(id) == self.last_seen)
+        {
+            self.pressure_hint = None;
+        }
+        self.next_check_ms = if !backing_off && self.pressure_hint.is_some() {
+            now
+        } else {
+            now + millis(wait)
+        };
+    }
 }
 
 struct Shared {
@@ -312,6 +352,33 @@ impl MaintenanceService {
         self.shared.wake.notify_one();
     }
 
+    /// Bring forward just the pressured table on the next scheduler tick,
+    /// including a newly created table discovery has not listed yet. The hint
+    /// never authorizes a rewrite. The check reloads the table, verifies that
+    /// it is still maintained and plans from its current files.
+    pub fn on_insert_pressure(&self, counts: &TableFileCounts, pressure: InsertPressure) {
+        let level = match pressure {
+            InsertPressure::None => return,
+            InsertPressure::Slow { .. } => PressureLevel::Slow,
+            InsertPressure::Reject { .. } => PressureLevel::Reject,
+        };
+        let (Some(snapshot), Some(catalog)) = (counts.snapshot_id, counts.name.first()) else {
+            return;
+        };
+        if !counts.maintained
+            || self.shared.stopping.is_cancelled()
+            || !self.shared.options.catalogs.contains(catalog)
+        {
+            return;
+        }
+        let mut tables = self.shared.lock();
+        let state = match tables.get_mut(&counts.name) {
+            Some(state) => state,
+            None => tables.entry(counts.name.clone()).or_default(),
+        };
+        state.request_check(snapshot, level);
+    }
+
     pub fn status(&self) -> ServiceStatus {
         let tables = self.shared.lock();
         let mut listed: Vec<TableStatus> = tables
@@ -343,9 +410,46 @@ impl MaintenanceService {
     }
 }
 
+/// Choose up to `slots` checks while the scheduler holds the table lock. An
+/// equally pressured table can keep becoming ready after every compaction.
+/// Let its peers take a turn before running it again. Partition by rank so we
+/// only clone and order the names for the checks we start.
+fn claim_checks(
+    tables: &mut HashMap<Vec<String>, TableState>,
+    now: i64,
+    slots: usize,
+    dispatch: &mut u64,
+) -> Vec<Vec<String>> {
+    let mut ready: Vec<_> = tables
+        .iter_mut()
+        .filter(|(_, state)| !state.busy && state.next_check_ms <= now)
+        .map(|(name, state)| {
+            let rank = (Reverse(table_priority(state)), state.last_dispatch, name);
+            (rank, state)
+        })
+        .collect();
+    if ready.len() > slots {
+        ready.select_nth_unstable_by_key(slots, |(rank, _)| *rank);
+        ready.truncate(slots);
+    }
+    // Order the selected slots too. If a whole wave shared a dispatch number,
+    // ties could keep favoring the same name when the last wave is partial.
+    ready.sort_unstable_by_key(|(rank, _)| *rank);
+    ready
+        .into_iter()
+        .map(|((_, _, name), state)| {
+            state.busy = true;
+            state.pressure_hint = None;
+            *dispatch += 1;
+            state.last_dispatch = *dispatch;
+            name.clone()
+        })
+        .collect()
+}
+
 async fn run(shared: Arc<Shared>) {
     let mut tasks: JoinSet<()> = JoinSet::new();
-    let mut pending = Vec::new();
+    let mut dispatch = 0;
     let concurrency = shared.options.concurrency.max(1);
     let mut next_discovery = 0i64;
     loop {
@@ -362,23 +466,14 @@ async fn run(shared: Arc<Shared>) {
         }
         while tasks.try_join_next().is_some() {}
         if tasks.len() < concurrency {
-            let mut tables = shared.lock();
-            pending.clear();
-            let mut ready: Vec<(u8, Vec<String>)> = tables
-                .iter()
-                .filter(|(_, state)| !state.busy && state.next_check_ms <= now)
-                .map(|(name, state)| (table_priority(state), name.clone()))
-                .collect();
-            // Lowest priority first so `pending.pop()` picks pressured and compacting tables
-            // ahead of orphan sweeps.
-            ready.sort_by(|(pa, na), (pb, nb)| pa.cmp(pb).then_with(|| na.cmp(nb)));
-            pending.extend(ready.into_iter().map(|(_, name)| name));
-            while tasks.len() < concurrency {
-                let Some(name) = pending.pop() else { break };
-                if let Some(state) = tables.get_mut(&name) {
-                    state.busy = true;
-                    tasks.spawn(check(Arc::clone(&shared), name));
-                }
+            let checks = claim_checks(
+                &mut shared.lock(),
+                now,
+                concurrency - tasks.len(),
+                &mut dispatch,
+            );
+            for name in checks {
+                tasks.spawn(check(Arc::clone(&shared), name));
             }
         }
         tokio::select! {
@@ -422,6 +517,7 @@ async fn discover(shared: &Shared) {
     let mut tables = shared.lock();
     tables.retain(|name, state| {
         state.busy
+            || state.pressure_hint.is_some()
             || found.contains(name)
             || name
                 .first()
@@ -469,6 +565,7 @@ async fn check(shared: Arc<Shared>, name: Vec<String>) {
     };
     state.busy = false;
     let running = state.running.take().is_some();
+    let backing_off = matches!(outcome, Outcome::Conflict | Outcome::Failed(_));
     let wait = match outcome {
         Outcome::Gone => return,
         Outcome::Idle { changed: true } => {
@@ -503,7 +600,7 @@ async fn check(shared: Arc<Shared>, name: Vec<String>) {
             Duration::ZERO
         }
     };
-    state.next_check_ms = now + millis(wait);
+    state.schedule(now, wait, backing_off);
 }
 
 async fn look(shared: &Shared, name: &[String]) -> Outcome {
@@ -526,8 +623,10 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
         if state.uuid != counts.uuid {
             *state = TableState {
                 busy: true,
+                last_dispatch: state.last_dispatch,
                 uuid: counts.uuid.clone(),
                 idle_wait: FAST_CHECK,
+                pressure_hint: state.pressure_hint,
                 ..TableState::default()
             };
         }
@@ -559,7 +658,8 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
         let compaction_waiting = shared.lock().iter().any(|(other_name, other)| {
             other_name.as_slice() != name
                 && !other.busy
-                && (other.next == Some("compact")
+                && ((other.pressure_hint.is_some() && other.next_check_ms <= now)
+                    || other.next == Some("compact")
                     || other
                         .backlog
                         .as_ref()
@@ -661,13 +761,16 @@ fn initial_orphan_ms(now: i64, interval: Duration) -> i64 {
 }
 
 fn table_priority(state: &TableState) -> u8 {
-    if let Some(backlog) = &state.backlog {
-        match backlog.pressure {
-            Some(PressureLevel::Reject) => return 5,
-            Some(PressureLevel::Slow) => return 4,
-            Some(PressureLevel::Compact) => return 3,
-            _ => {}
-        }
+    let pressure = state
+        .backlog
+        .as_ref()
+        .and_then(|b| b.pressure)
+        .max(state.pressure_hint.map(|(_, level)| level));
+    match pressure {
+        Some(PressureLevel::Reject) => return 5,
+        Some(PressureLevel::Slow) => return 4,
+        Some(PressureLevel::Compact) => return 3,
+        _ => {}
     }
     match state.next {
         Some("compact") => 2,

@@ -27,7 +27,9 @@ use datafusion::common::{Result, ToDFSchema, plan_err};
 use datafusion::datasource::file_format::parquet::transform_schema_to_view;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
+use datafusion::datasource::physical_plan::parquet::{
+    ParquetFileReaderFactory, ParquetRowSelection,
+};
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -82,6 +84,7 @@ use crate::utils::{external_error, get_object_store_from_session, parse_table_ur
 pub(crate) mod answered;
 mod column_groups;
 mod delete_manifests;
+mod equality;
 pub(crate) mod files_relation;
 mod filter_sample;
 mod frequencies;
@@ -176,6 +179,7 @@ pub struct IcebergScan {
     /// learns of its scans; its location until then.
     table_id: Arc<str>,
     bloom_workload_table: Option<uuid::Uuid>,
+    index_config: Option<crate::equality_index::IndexConfig>,
     /// `TABLESAMPLE SYSTEM`: the data files the scan reads, with their deletes.
     file_sample: Option<FileSample>,
     /// The first rows in an order that a top-N above the scan keeps, which only some files may
@@ -360,6 +364,7 @@ impl IcebergScan {
             frequent_items: None,
             table_id,
             bloom_workload_table: None,
+            index_config: None,
             file_sample: None,
             top_n: None,
             unanswered: None,
@@ -418,6 +423,7 @@ impl IcebergScan {
             frequent_items: None,
             table_id,
             bloom_workload_table: None,
+            index_config: None,
             file_sample: None,
             top_n: None,
             unanswered: None,
@@ -436,8 +442,17 @@ impl IcebergScan {
     pub(crate) fn set_table_metadata(
         &mut self,
         metadata: &crate::spec::TableMetadata,
+        text_indexes: bool,
     ) -> Result<()> {
         self.bloom_workload_table = crate::bloom_workload::table(metadata);
+        // An invalid or obsolete write property must not prevent reading an Iceberg table.
+        self.index_config = if text_indexes {
+            crate::equality_index::IndexConfig::resolve(&metadata.properties, &self.schema)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         self.schema_history = metadata.schemas.clone().into();
         self.format_version = metadata.format_version;
         if let Some(uuid) = metadata.table_uuid
@@ -1071,7 +1086,7 @@ impl IcebergScan {
         session: &dyn Session,
         nan_free: bool,
         reader_factory: Arc<dyn ParquetFileReaderFactory>,
-    ) -> Arc<dyn datafusion::datasource::physical_plan::FileSource> {
+    ) -> Arc<ParquetSource> {
         let options = session.config().options().execution.parquet.clone();
         let parquet_options =
             crate::datasource::parquet::parquet_options(&self.arrow_schema, nan_free, options);
@@ -1858,6 +1873,10 @@ impl IcebergScan {
             store_ctx,
             data_files.iter().map(Arc::as_ref).zip(file_statistics),
         )?;
+        if projection.is_some_and(Vec::is_empty) && residual_filters.len() == pushdown_filters.len()
+        {
+            self.mark_index_count_matches(pushdown_filters, &mut files, &data_files);
+        }
         for (file, data) in files.iter_mut().zip(&data_files) {
             file.extensions.insert(self.file_buckets(data));
             if index_hint {
@@ -1910,21 +1929,26 @@ impl IcebergScan {
         filtered_limit: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let residual_filters = planned.residual_filters.as_slice();
-        let pushdown_filters = planned.pushdown_filters.as_slice();
+        let mut pushdown_filters = planned.pushdown_filters.as_slice();
         let object_store_url = self.object_store_url()?;
         let reader_factory = self.reader_factory(session, &object_store_url)?;
         let partitions = session.config().target_partitions();
         // The files as one scan read them for an earlier query of this session's partitions,
         // planned from their footers alone: planned again, they would be planned alike.
         let layout = planned.layout();
-        // The frequent values of the filtered columns come from the table's statistics files, which
-        // are read beside the footers that planning the scan reads: filter estimates take them
-        // from the planned scan's files.
-        let frequencies = async {
-            let cache = self.metadata_cache(session).ok()?;
-            self.value_frequencies(residual_filters, &cache, store_ctx)
-                .await
-        };
+        let sample_readers = Arc::clone(&reader_factory);
+        let mut parquet_source =
+            self.build_parquet_source(session, planned.nan_free, reader_factory);
+        let lookup = self.equality_lookup(
+            session,
+            pushdown_filters,
+            &object_store_url,
+            &parquet_source,
+        );
+        let mut fully_indexed = false;
+        let mut direct_rows = None;
+        let mut counted_rows = 0;
+        let mut sequential = false;
         let file_groups = match layout {
             Some(kept) => {
                 // Grouped for another session's partitions, the files are grouped again: planning
@@ -1957,17 +1981,140 @@ impl IcebergScan {
                 if !planned.deletes.is_empty() {
                     self.select_live_rows(session, &planned.deletes, &mut partitioned_files)?;
                 }
-                Self::create_file_groups(partitioned_files, partitions)
+                if let Some(lookup) = &lookup {
+                    let concurrency = session
+                        .config_options()
+                        .execution
+                        .meta_fetch_concurrency
+                        .get();
+                    let deadline = equality::probe_deadline();
+                    // The scan of constants needs only the match count
+                    // from each fully covered file. Keep unresolved files
+                    // in a filtered scan and apply any limit to the union.
+                    if projection.is_some_and(Vec::is_empty)
+                        && residual_filters.len() == pushdown_filters.len()
+                        && let Some(rows) = lookup
+                            .count(
+                                &store_ctx.base,
+                                &mut partitioned_files,
+                                pushdown_filters,
+                                concurrency,
+                                deadline,
+                            )
+                            .await
+                    {
+                        if partitioned_files.is_empty() || limit.is_some_and(|n| rows >= n) {
+                            return self.generated_constant_scan(
+                                &[],
+                                vec![],
+                                limit.map_or(rows, |n| n.min(rows)),
+                            );
+                        }
+                        counted_rows = rows;
+                    } else {
+                        let exact_limit = if planned.deletes.is_empty()
+                            && residual_filters.len() == pushdown_filters.len()
+                            && !partitioned_files
+                                .iter()
+                                .any(|file| file.extensions.contains::<ParquetRowSelection>())
+                        {
+                            self.probe_limit(&partitioned_files, limit)
+                        } else {
+                            None
+                        };
+                        partitioned_files = lookup
+                            .select_files(
+                                &store_ctx.base,
+                                partitioned_files,
+                                concurrency,
+                                deadline,
+                                exact_limit,
+                            )
+                            .await;
+                    }
+                    if partitioned_files.is_empty() {
+                        return Ok(Arc::new(EmptyExec::new(
+                            self.projected_arrow_schema(projection)?,
+                        )));
+                    }
+                    fully_indexed = partitioned_files
+                        .iter()
+                        .all(|file| file.extensions.contains::<ParquetRowSelection>());
+                    // A pre-existing selection says nothing about this filter.
+                    // Streamed scans keep their residual since coverage there
+                    // is unknown until execution. Mesh scans also recheck.
+                    if fully_indexed
+                        && !planned
+                            .files
+                            .iter()
+                            .any(|file| file.extensions.contains::<ParquetRowSelection>())
+                        && let Some(remaining) = lookup.direct_residual(partitioned_files.len())
+                    {
+                        pushdown_filters = remaining;
+                        direct_rows = partitioned_files.iter().try_fold(0usize, |total, file| {
+                            let rows = file
+                                .extensions
+                                .get::<ParquetRowSelection>()?
+                                .selection()
+                                .row_count();
+                            total.checked_add(rows)
+                        });
+                    }
+                }
+                // A residual can reject every posting. Keep every candidate,
+                // but for a small unordered request avoid opening a partition
+                // per core before the first file has a chance to satisfy it.
+                // Keep parallelism for sparse matches and large file lists.
+                sequential = self.top_n.is_none()
+                    && planned.deletes.is_empty()
+                    && !self.has_identity_partitions()
+                    && !pushdown_filters.is_empty()
+                    && partitioned_files.len()
+                        <= session
+                            .config_options()
+                            .execution
+                            .meta_fetch_concurrency
+                            .get()
+                    && limit.is_some_and(|n| {
+                        (1..=equality::SMALL_LIMIT).contains(&n)
+                            && direct_rows.is_some_and(|rows| {
+                                rows >= n.saturating_mul(partitioned_files.len())
+                            })
+                    });
+                Self::create_file_groups(partitioned_files, if sequential { 1 } else { partitions })
             }
         };
-        // The table's statistics files count distinct values of its snapshots, and may be
-        // listed after the files were planned.
+        // Filter estimates read frequencies from statistics files alongside
+        // the footers. Avoid sampling columns resolved by the index.
+        let estimate_filters = if lookup.is_some() {
+            pushdown_filters
+        } else {
+            residual_filters
+        };
+        let frequencies = async {
+            let cache = self.metadata_cache(session).ok()?;
+            self.value_frequencies(estimate_filters, &cache, store_ctx)
+                .await
+        };
+        // Statistics files can appear after the data files were planned.
         let mut statistics = planned.statistics.clone();
+        if lookup.is_some() {
+            statistics = statistics.to_inexact();
+            if let Some(rows) = direct_rows {
+                // Cost joins using the selected cardinality once the filter
+                // is gone. Keep physical file counts for page and delete
+                // coordinates. Deletes and residuals can still remove rows.
+                statistics.num_rows = Precision::Inexact(rows);
+            }
+        }
         self.apply_distinct_counts(&mut statistics);
         // Planning runs the filter of a small table for its estimates, as the scan is planned.
         let sample_url = object_store_url.clone();
-        let sample_readers = Arc::clone(&reader_factory);
         let sample = async {
+            // Sampling the original files would open even those the index ruled out.
+            if lookup.is_some() {
+                return None;
+            }
             if let Some(sample) = planned.filter_sample.get() {
                 return sample.clone();
             }
@@ -1988,12 +2135,34 @@ impl IcebergScan {
                 }
             }
         };
-        let parquet_source = self.build_parquet_source(session, planned.nan_free, reader_factory);
+        // A sparse selection already identifies the pages to read. Avoid another round
+        // trip for Bloom blocks, while retaining normal Bloom pruning on mixed snapshots.
+        if lookup.is_some() {
+            let mut options = parquet_source.table_parquet_options().clone();
+            if fully_indexed {
+                options.global.bloom_filter_on_read = false;
+            }
+            // The condition cache hashes every run. Keep packed masks packed
+            // even in a mixed snapshot whose residual still needs evaluation.
+            if file_groups.iter().flat_map(FileGroup::iter).any(|f| {
+                f.extensions
+                    .get::<ParquetRowSelection>()
+                    .is_some_and(|s| s.selection().as_mask().is_some())
+            }) {
+                options.global.condition_cache = false;
+            }
+            parquet_source =
+                Arc::new(Arc::unwrap_or_clone(parquet_source).with_table_parquet_options(options));
+        }
         let file_scan_config = FileScanConfigBuilder::new(object_store_url, parquet_source)
             .with_file_groups(file_groups)
+            // Preserve this single stream through physical optimization.
+            // Defer footer reads too, since the limit may stop the stream
+            // before most of these files are reached.
+            .with_output_partitioning(sequential.then_some(Partitioning::UnknownPartitioning(1)))
             .with_statistics(statistics)
             .with_projection_indices(self.expanded_projection(projection, pushdown_filters))?
-            .with_limit(if pushdown_filters.is_empty() {
+            .with_limit(if planned.pushdown_filters.is_empty() {
                 limit
             } else {
                 None
@@ -2013,7 +2182,7 @@ impl IcebergScan {
         });
         // Planning samples the columns that conjuncts of any filter test by patterns or
         // functions, for their estimates.
-        let sampled = conjunction(residual_filters.to_vec())
+        let sampled = conjunction(estimate_filters.to_vec())
             .and_then(|predicate| {
                 let schema = file_scan_config.file_schema();
                 let predicate = simplify_expr(
@@ -2064,6 +2233,7 @@ impl IcebergScan {
             .await?;
             // One scan of files planned from their footers alone reads them alike every time.
             if repeatable
+                && lookup.is_none()
                 && layout.is_none()
                 && let Some((config, _)) = lakeserve_common_datafusion::scan::parquet_scan(&plan)
             {
@@ -2087,6 +2257,10 @@ impl IcebergScan {
         if let Some(projection) = projection {
             let target = self.projected_arrow_schema(Some(projection))?;
             plan = self.project_scan_schema(plan, &target)?;
+        }
+        if counted_rows > 0 {
+            let exact = self.generated_constant_scan(&[], vec![], counted_rows)?;
+            plan = UnionExec::try_new(vec![exact, plan])?;
         }
         if let Some(limit) = limit {
             plan = global_limit(plan, limit);

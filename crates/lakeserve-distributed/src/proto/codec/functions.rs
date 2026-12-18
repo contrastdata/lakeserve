@@ -307,6 +307,9 @@ impl RemoteExecutionCodec {
             "coalesce" => Ok(Arc::new(ScalarUDF::from(CoalesceFunc::new()))),
             "format_string" => Ok(Arc::new(ScalarUDF::from(FormatStringFunc::new()))),
             "greatest" => Ok(Arc::new(ScalarUDF::from(GreatestFunc::new()))),
+            "has_token" => Ok(Arc::new(ScalarUDF::from(HasToken::new()))),
+            "has_token_prefix" => Ok(Arc::new(ScalarUDF::from(HasToken::prefix()))),
+            "has_phrase" => Ok(Arc::new(ScalarUDF::from(HasToken::phrase()))),
             "least" => Ok(Arc::new(ScalarUDF::from(LeastFunc::new()))),
             "length" => Ok(Arc::new(ScalarUDF::from(SparkLengthFunc::new()))),
             "levenshtein" => Ok(Arc::new(ScalarUDF::from(Levenshtein::new()))),
@@ -643,6 +646,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<JsonObjectKeys>()
             || node_inner.is::<JsonTuple>()
             || node_inner.is::<FormatNumber>()
+            || node_inner.is::<HasToken>()
             || node_inner.is::<Levenshtein>()
             || node_inner.is::<Randstr>()
             || node_inner.is::<Soundex>()

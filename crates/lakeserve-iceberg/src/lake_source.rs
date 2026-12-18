@@ -14,9 +14,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use datafusion::arrow::datatypes::{
-    DataType, Field as ArrowField, Fields, Schema as ArrowSchema, SchemaRef,
-};
+use datafusion::arrow::datatypes::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, not_impl_err, plan_err};
 use datafusion::logical_expr::{LogicalPlan, TableSource};
@@ -186,6 +184,7 @@ impl DataSource for IcebergLakeSource {
                     target_file_size: None,
                     preserve_input_partitions: false,
                     expected_table_uuid: None,
+                    initial_frequency_stride: None,
                 },
             )?),
         }))
@@ -244,6 +243,10 @@ impl LakeRelationProvider for IcebergLakeSource {
 
 #[async_trait]
 impl LakeSource for IcebergLakeSource {
+    fn validate_text_index(&self, config: &datafusion::prelude::SessionConfig) -> Result<()> {
+        require_text_indexes(config)
+    }
+
     fn relation_provider(self: Arc<Self>) -> Option<Arc<dyn LakeRelationProvider>> {
         Some(self)
     }
@@ -584,15 +587,19 @@ impl LakeSource for IcebergLakeSource {
         if matches!(operation, LakeSourceAlterTableOperation::SetLocation { .. }) {
             return not_impl_err!("SET LOCATION is not supported for path-based Iceberg tables");
         }
-        let (schema, partition_by) = self
-            .alter_path_table(ctx.runtime_env(), path, &operation)
-            .await?;
-        Ok(lakeserve_source::lakesource::LakeSourceAlterTableResult {
-            schema: Some(schema),
-            partition_by: Some(partition_by),
-            ..Default::default()
-        })
+        self.alter_path_table(ctx.runtime_env(), path, &operation)
+            .await
     }
+}
+
+fn require_text_indexes(config: &datafusion::prelude::SessionConfig) -> Result<()> {
+    if !IcebergMetadataCache::text_indexes_enabled(config) {
+        return not_impl_err!(
+            "Experimental Iceberg text indexes are disabled. Set iceberg.text_indexes = true \
+             or LAKESERVE_ICEBERG__TEXT_INDEXES=true and restart the server to use CREATE INDEX ... USING text"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -617,6 +624,9 @@ pub struct IcebergWriteNodeOptions {
     /// The UUID the table must have when the write commits: a buffered append, planned once its
     /// table is known by its UUID, fails as if the table were not found if it was replaced.
     pub expected_table_uuid: Option<uuid::Uuid>,
+    /// If the table still has no rows, sample frequencies as an earlier writer
+    /// of this buffered snapshot did. A populated table supplies its own stride.
+    pub initial_frequency_stride: Option<u64>,
 }
 
 #[derive(Clone, Debug, Educe)]
@@ -895,6 +905,7 @@ fn statistics_on_write(
     mode: &PhysicalSinkMode,
     table: Option<&TableMetadata>,
     input: &Arc<dyn ExecutionPlan>,
+    initial_frequency_stride: Option<u64>,
 ) -> Option<WriteStatisticsOptions> {
     let current = table.and_then(|table| Some((table, table.current_snapshot()?)));
     let groups = current
@@ -923,7 +934,7 @@ fn statistics_on_write(
                         .find(|blob| blob.r#type == THETA_SKETCH_BLOB)
                         .and_then(|blob| blob.properties.get(FREQUENT_ITEMS_STRIDE)?.parse().ok())
                 }
-                _ => replacing_statistics(input).stride,
+                _ => initial_frequency_stride.or_else(|| replacing_statistics(input).stride),
             };
             Some(WriteStatisticsOptions {
                 replace: false,
@@ -967,6 +978,7 @@ pub(crate) async fn plan_iceberg_write(
         target_file_size,
         preserve_input_partitions,
         expected_table_uuid,
+        initial_frequency_stride,
     } = node.options().clone();
 
     let replace = matches!(mode, SinkMode::Replace);
@@ -1071,6 +1083,15 @@ pub(crate) async fn plan_iceberg_write(
             return plan_err!("table schema changed before the buffered insert committed");
         }
     }
+    // Existing tables also pass their catalog properties on inserts. Only
+    // check explicit definitions here when creating or replacing a table.
+    if (!table_exists || replace)
+        && table_properties
+            .iter()
+            .any(|(key, _)| crate::equality_index::index_property(key))
+    {
+        require_text_indexes(ctx.config())?;
+    }
     let staged_table = if defer_commit || pointer_catalog_table.is_none() {
         None
     } else {
@@ -1107,8 +1128,11 @@ pub(crate) async fn plan_iceberg_write(
             mode = PhysicalSinkMode::Append;
         }
         let partition_by = partition_columns_from_table_metadata(&staged.metadata)?;
-        let mut options = IcebergWriterExecOptions::from(iceberg_options);
-        options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
+        let mut options = IcebergWriterExecOptions::for_session(
+            ctx,
+            iceberg_options,
+            variant_shredding_option_presence,
+        );
         options.table_properties = table_properties;
         options.lakehouse_table = lakehouse_table;
         if let Some(target_file_size) = target_file_size {
@@ -1235,8 +1259,11 @@ pub(crate) async fn plan_iceberg_write(
         }
         _ => None,
     };
-    let mut options = IcebergWriterExecOptions::from(iceberg_options);
-    options.apply_variant_shredding_option_presence(variant_shredding_option_presence);
+    let mut options = IcebergWriterExecOptions::for_session(
+        ctx,
+        iceberg_options,
+        variant_shredding_option_presence,
+    );
     options.table_properties = table_properties;
     // A deferred coordinator commit must use the execution-time access session rather than the
     // planning session serialized into worker commit metadata.
@@ -1245,8 +1272,12 @@ pub(crate) async fn plan_iceberg_write(
         options.target_file_size_bytes = Some(target_file_size);
     }
     if !defer_commit && statistics_on_write_enabled(ctx) {
-        options.statistics =
-            statistics_on_write(&mode, table.as_ref().map(Table::metadata), &physical_input);
+        options.statistics = statistics_on_write(
+            &mode,
+            table.as_ref().map(Table::metadata),
+            &physical_input,
+            initial_frequency_stride,
+        );
     }
     let table_schema = table
         .as_ref()
@@ -1497,7 +1528,7 @@ impl IcebergLakeSource {
         runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         path: &str,
         operation: &LakeSourceAlterTableOperation,
-    ) -> Result<(SchemaRef, Vec<CatalogPartitionField>)> {
+    ) -> Result<lakeserve_source::lakesource::LakeSourceAlterTableResult> {
         let table_url = Self::parse_table_url(vec![path.to_string()]).await?;
         let object_store = runtime_env
             .object_store_registry
@@ -1526,6 +1557,7 @@ impl IcebergLakeSource {
                 table_meta.last_updated_ms,
             )?;
 
+            let before = crate::ddl::index_properties(&table_meta);
             match operation {
                 LakeSourceAlterTableOperation::SetTableProperties { changes, if_exists } => {
                     crate::properties::apply_table_property_changes(
@@ -1545,6 +1577,25 @@ impl IcebergLakeSource {
             let schema =
                 Arc::new(crate::datasource::type_converter::iceberg_schema_to_spark_arrow(schema)?);
 
+            let (properties, removed_properties) = if matches!(
+                operation,
+                LakeSourceAlterTableOperation::SetTableProperties { .. }
+            ) {
+                (vec![], vec![])
+            } else {
+                crate::ddl::index_property_changes(&before, &table_meta)
+            };
+            let unchanged = properties.is_empty() && removed_properties.is_empty();
+            let result = lakeserve_source::lakesource::LakeSourceAlterTableResult {
+                schema: Some(schema),
+                partition_by: Some(partition_columns_from_table_metadata(&table_meta)?),
+                properties,
+                removed_properties,
+                ..Default::default()
+            };
+            if unchanged && matches!(operation, LakeSourceAlterTableOperation::Index(_)) {
+                return Ok(result);
+            }
             let current_version =
                 metadata_file_version_from_path(&latest_metadata_file).unwrap_or(0);
             let next_version = current_version + 1;
@@ -1623,7 +1674,7 @@ impl IcebergLakeSource {
             write_version_hint(&store_ctx.prefixed, &next_version.to_string()).await;
             delete_removed_metadata_files(&object_store, &table_meta, &removed_metadata_log).await;
 
-            return Ok((schema, partition_columns_from_table_metadata(&table_meta)?));
+            return Ok(result);
         }
     }
 }
@@ -2157,6 +2208,7 @@ mod tests {
                         target_file_size: None,
                         preserve_input_partitions: false,
                         expected_table_uuid: None,
+                        initial_frequency_stride: None,
                     },
                 )?;
                 let expected = if defer_commit {

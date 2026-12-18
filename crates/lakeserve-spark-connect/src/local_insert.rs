@@ -27,7 +27,7 @@ use lakeserve_common_datafusion::command::CommandOutput;
 use lakeserve_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_iceberg::buffered_append::bufferable_append;
-use lakeserve_ingest::{BufferStats, TableKey, Work};
+use lakeserve_ingest::{BufferStats, FittedRows, TableKey, Work};
 use lakeserve_sql_analyzer::parser::parse_one_statement;
 use lakeserve_sql_analyzer::statement::from_ast_statement;
 use tokio::sync::Mutex;
@@ -112,6 +112,7 @@ impl LocalInserts {
             refused: 0,
             buffered_bytes: self.counters.buffered_bytes.load(Ordering::Relaxed),
             tables: pending_tables,
+            ..Default::default()
         }
     }
 
@@ -240,7 +241,7 @@ impl LocalInserts {
         if bytes > self.max_size {
             self.commit_locked(&mut state).await?;
             let work = Work::new();
-            let result = commit_rows(&with_work(ctx, &work), &key, batches).await;
+            let result = commit_rows(&with_work(ctx, &work), &key, batches, vec![]).await;
             match result {
                 Ok(_) => {
                     self.counters.commits.fetch_add(1, Ordering::Relaxed);
@@ -305,6 +306,7 @@ impl LocalInserts {
             &with_work(&batch.ctx, &batch.work),
             &batch.key,
             batch.batches,
+            vec![],
         )
         .await;
         match result {
@@ -367,9 +369,10 @@ pub(crate) async fn buffered_local(
         let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
         let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
         if rows > 0 {
-            let bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+            let fitted = FittedRows::new(batches);
+            let bytes = fitted.bytes();
             local
-                .buffer_or_commit(&ctx, key, batches, rows, bytes)
+                .buffer_or_commit(&ctx, key, fitted.into_batches(), rows, bytes)
                 .await?;
         }
         let rows = i64::try_from(rows).unwrap_or(i64::MAX);
