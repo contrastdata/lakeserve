@@ -265,6 +265,11 @@ impl Metrics {
                 peers.refused,
             ),
             (
+                "lakeserve_block_cache_peer_refused_late_total",
+                "Of the reads from other workers that the block cache declined, those of blocks it held whose bytes, behind those it was sending that worker, would have reached it after it asked the store as well.",
+                peers.refused_late,
+            ),
+            (
                 "lakeserve_memory_reclaims_total",
                 "Times the server took memory back from operators by having them spill.",
                 self.pool.reclaim_counters().0,
