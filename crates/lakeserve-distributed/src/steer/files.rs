@@ -216,4 +216,34 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn work_grants_preserve_required_bitmaps_across_moves() {
+        use datafusion::arrow::buffer::BooleanBuffer;
+        use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
+        use datafusion::parquet::arrow::arrow_reader::RowSelection;
+        use lakeserve_common_datafusion::scan::RequiredRowSelection;
+
+        let mask = BooleanBuffer::collect_bool(65_537, |n| n % 3 == 0);
+        let file = PartitionedFile::new("t/c.parquet", 1000)
+            .with_extension(ParquetRowSelection::new(RowSelection::from_boolean_buffer(
+                mask.clone(),
+            )))
+            .with_extension(RequiredRowSelection {
+                parquet_suffix: Some(38),
+            });
+        let ctx = TaskContext::default();
+        let mut files = vec![file.clone().with_range(0, 400), file.with_range(400, 1000)];
+        for task in 1..=2 {
+            let grant = encode_grant("s3://bucket", &files).unwrap();
+            assert!(grant.row_selections.len() < 8300);
+            files = decode_grant(&ctx, &grant, Steered { scan: 1, task }).unwrap();
+            for f in &files {
+                assert!(f.extensions.contains::<RequiredRowSelection>());
+                assert_eq!(f.metadata_size_hint, Some(38));
+                let selected = f.extensions.get::<ParquetRowSelection>().unwrap();
+                assert_eq!(selected.selection().as_mask(), Some(&mask));
+            }
+        }
+    }
 }

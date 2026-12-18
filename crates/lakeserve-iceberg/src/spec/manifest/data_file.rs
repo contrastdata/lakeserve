@@ -104,6 +104,9 @@ pub struct DataFile {
     pub content_offset: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_size_in_bytes: Option<i64>,
+    /// Optional LakeServe manifest header metadata, outside the Iceberg data_file schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_index: Option<Box<crate::equality_index::TextIndex>>,
 }
 
 impl DataFile {

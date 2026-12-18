@@ -240,7 +240,7 @@ impl Node {
         os::reserve_file_descriptors(cache_files.saturating_add(RESERVED_DESCRIPTORS));
         info!(
             "memory: {} MiB for queries ({} MiB per query) and {} MiB of room for decoded \
-             metadata, which holds up to {} MiB of Iceberg manifests, {} MiB of Iceberg position \
+             metadata, which holds up to {} MiB of Iceberg manifests, {} MiB of text index pages, {} MiB of Iceberg position \
              deletes, {} MiB of Iceberg table metadata and {} MiB of Parquet footers; up to {} MiB of decompressed Parquet pages; \
              {} MiB of reusable artifacts; {} MiB for what reads hold at once; block cache {:?} (path, open files); \
              {}",
@@ -248,6 +248,7 @@ impl Node {
             budget.query_floor >> 20,
             budget.metadata_room >> 20,
             budget.iceberg_manifests >> 20,
+            budget.iceberg_text_indexes >> 20,
             budget.iceberg_position_deletes >> 20,
             budget.iceberg_table_metadata >> 20,
             budget.parquet_footers >> 20,
@@ -367,7 +368,12 @@ impl Node {
                     .map(DecompressedPages::local_reader_factory),
                 // Prefetches fill the block cache, so a node without one does not. A scan larger
                 // than the cache would only evict what it holds: it reads without filling it.
-                parquet_reader_factory: disk.path.is_some().then(|| {
+                parquet_reader_factory: if disk.path.is_none() {
+                    config
+                        .iceberg
+                        .text_indexes
+                        .then(|| cache.memory_reader_factory())
+                } else {
                     let factory = |fill| -> Arc<CreateParquetReaderFactory> {
                         let cache = Arc::clone(&cache);
                         let pages = metadata.pages.clone();
@@ -382,8 +388,9 @@ impl Node {
                             )
                         })
                     };
-                    ParquetReaderFactoryProvider {
+                    Some(ParquetReaderFactoryProvider {
                         create: factory(true),
+                        manages_io: true,
                         large_scans: Some((cache.large_scan_threshold(), factory(false))),
                         bytes_in_flight: Some({
                             let cache = Arc::clone(&cache);
@@ -407,8 +414,8 @@ impl Node {
                                     .map_or(0, |served| served.cached_bytes(path, ranges))
                             })
                         }),
-                    }
-                }),
+                    })
+                },
                 iceberg_cache: metadata.iceberg,
                 file_metadata_cache: metadata.footers,
                 plan_artifacts: artifacts,

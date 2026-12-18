@@ -1159,12 +1159,23 @@ impl BlockCacheObjectStore {
         fetches
     }
 
-    /// Without a directory, join contiguous misses up to one tiny read.
-    /// With an external row selection, join nearby misses in input order. Count
+    /// Without a directory, join consecutive tiny misses in input order. The
+    /// limit on each cached page is independent of the limit on a GET.
+    /// With an external row selection, also join nearby misses. Count
     /// cached pages between two misses as gap bytes. Never extend a
     /// request just for a cache hit. A gap costs at most 4 KiB per saved
     /// GET and total extra bytes are at most half the misses plus 4 KiB.
-    fn tiny_runs(&self, object: &Object, ranges: &[Range<u64>]) -> Option<Vec<Range<usize>>> {
+    fn tiny_runs(
+        &self,
+        object: Option<&Object>,
+        ranges: &[Range<u64>],
+    ) -> Option<Vec<Range<usize>>> {
+        // A worker may have received its footer from planning or fetched
+        // it through get_ranges without learning the object. Treat the
+        // first selected pages as misses and learn from the joined GET.
+        if ranges.len() < 2 || (object.is_none() && !self.selective) {
+            return None;
+        }
         let mut runs: Vec<Range<usize>> = Vec::new();
         let mut pending: Option<usize> = None;
         let mut gaps = 0;
@@ -1177,8 +1188,12 @@ impl BlockCacheObjectStore {
                 runs.push(i..i + 1);
                 continue;
             }
-            let key = (object.key.clone(), range.start, range.end);
-            if self.cache.tiny_reads.contains_key(&key) {
+            if let Some(object) = object
+                && self
+                    .cache
+                    .tiny_reads
+                    .contains_key(&(object.key.clone(), range.start, range.end))
+            {
                 // Leave hits on their own unless another miss can pay
                 // for fetching across them.
                 runs.push(i..i + 1);
@@ -1189,11 +1204,11 @@ impl BlockCacheObjectStore {
                 let (first, last) = (&ranges[run.start], &ranges[run.end - 1]);
                 let gap = range.start - last.end;
                 let span = range.end - first.start;
-                if (gap == 0 && span <= TINY_READ_BYTES)
-                    || (self.selective
-                        && gap <= TINY_READ_BYTES
-                        && span <= TINY_RUN_BYTES
-                        && gaps + gap <= TINY_READ_BYTES + (span - gaps - gap) / 2)
+                if span <= TINY_RUN_BYTES
+                    && (gap == 0
+                        || (self.selective
+                            && gap <= TINY_READ_BYTES
+                            && gaps + gap <= TINY_READ_BYTES + (span - gaps - gap) / 2))
                 {
                     run.end = i + 1;
                     runs.truncate(index + 1);
@@ -1212,10 +1227,7 @@ impl BlockCacheObjectStore {
     async fn read_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
         let Some(files) = &self.cache.files else {
             let known = self.cache.known(&self.location_key(location));
-            let Some(runs) = known
-                .as_ref()
-                .and_then(|object| self.tiny_runs(object, ranges))
-            else {
+            let Some(runs) = self.tiny_runs(known.as_deref(), ranges) else {
                 let read =
                     self.get_uncached(location, known.as_ref(), ranges, false, HashMap::new());
                 return read.await;
@@ -1685,11 +1697,16 @@ impl ObjectStore for BlockCacheObjectStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
-        let staged = self.cache.staging.as_ref().map(|staging| {
-            let mut staged = StagedUpload::start(staging);
-            staged.append(&payload);
-            staged
-        });
+        let staged = self
+            .cache
+            .staging
+            .as_ref()
+            .filter(|_| !matches!(opts.extensions.get::<CacheFill>(), Some(CacheFill::Bypass)))
+            .map(|staging| {
+                let mut staged = StagedUpload::start(staging);
+                staged.append(&payload);
+                staged
+            });
         let put = self.inner.put_opts(location, payload, opts).await;
         self.written(location);
         if let (Ok(put), Some(staged)) = (&put, staged) {

@@ -5900,6 +5900,14 @@
               }
             },
             {
+              "name": "Keyword(Materialize)",
+              "node": {
+                "terminal": {
+                  "keyword": "MATERIALIZE"
+                }
+              }
+            },
+            {
               "name": "Keyword(Merge)",
               "node": {
                 "terminal": {
@@ -7008,6 +7016,14 @@
               "node": {
                 "terminal": {
                   "keyword": "VERBOSE"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Verify)",
+              "node": {
+                "terminal": {
+                  "keyword": "VERIFY"
                 }
               }
             },
@@ -8325,6 +8341,14 @@
               }
             },
             {
+              "name": "Option(Keyword(Verify))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Keyword(Verify)"
+                }
+              }
+            },
+            {
               "name": "Option(NullTreatment)",
               "node": {
                 "optional": {
@@ -8637,6 +8661,14 @@
               }
             },
             {
+              "name": "Option(Tuple(Keyword(Extended), Option(Keyword(Verify))))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Extended), Option(Keyword(Verify)))"
+                }
+              }
+            },
+            {
               "name": "Option(Tuple(Keyword(For), Box(Expression)))",
               "node": {
                 "optional": {
@@ -8673,6 +8705,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Keyword(Like), ObjectName)"
+                }
+              }
+            },
+            {
+              "name": "Option(Tuple(Keyword(Limit), IntegerLiteral))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Limit), IntegerLiteral)"
                 }
               }
             },
@@ -10881,6 +10921,34 @@
                         "nonTerminal": "ObjectName"
                       },
                       {
+                        "nonTerminal": "Keyword(Materialize)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Index)"
+                      },
+                      {
+                        "nonTerminal": "Identifier"
+                      },
+                      {
+                        "nonTerminal": "Option(WhereClause)"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(Limit), IntegerLiteral))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Alter)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Table)"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      },
+                      {
                         "nonTerminal": "AlterTableOperation"
                       }
                     ]
@@ -10976,6 +11044,9 @@
                       },
                       {
                         "nonTerminal": "Keyword(Indexes)"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(Extended), Option(Keyword(Verify))))"
                       },
                       {
                         "nonTerminal": "Either(Keyword(From), Keyword(On))"
@@ -12794,6 +12865,19 @@
               }
             },
             {
+              "name": "Tuple(Keyword(Extended), Option(Keyword(Verify)))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Extended)"
+                  },
+                  {
+                    "nonTerminal": "Option(Keyword(Verify))"
+                  }
+                ]
+              }
+            },
+            {
               "name": "Tuple(Keyword(For), Box(Expression))",
               "node": {
                 "sequence": [
@@ -12922,6 +13006,19 @@
                   },
                   {
                     "nonTerminal": "StringLiteral"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Keyword(Limit), IntegerLiteral)",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Limit)"
+                  },
+                  {
+                    "nonTerminal": "IntegerLiteral"
                   }
                 ]
               }

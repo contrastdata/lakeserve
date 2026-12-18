@@ -18,6 +18,7 @@ pub(crate) mod compute_table_stats;
 mod descriptor;
 pub(crate) mod expire_snapshots;
 mod logical;
+pub(crate) mod materialize_index;
 mod reachable;
 mod remove_orphan_files;
 pub(crate) mod rewrite_data_files;
@@ -29,7 +30,7 @@ use arguments::{
 };
 pub(crate) use compute_table_stats::commit_table_stats;
 use descriptor::IcebergProcedureType;
-pub(crate) use logical::{IcebergProcedureNode, ProcedureInput};
+pub(crate) use logical::{IcebergProcedureNode, ProcedurePlan};
 pub use remove_orphan_files::{OrphanSweepStats, process_orphan_sweep_stats};
 pub(crate) use rewrite_data_files::{RewriteDataFilesNode, rewrite_data_files_output};
 use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
@@ -78,10 +79,24 @@ impl LakeProcedureProvider for IcebergLakeSource {
             let (input, plan) =
                 compute_table_stats::plan_compute_table_stats(session, *info, call).await?;
             let implementation = LogicalPlan::Extension(Extension {
-                node: Arc::new(IcebergProcedureNode::try_new_with_input(
+                node: Arc::new(IcebergProcedureNode::try_new_with_plan(
                     call.clone(),
-                    input,
-                    ProcedureInput::ComputeTableStats(Box::new(plan)),
+                    Some(input),
+                    ProcedurePlan::ComputeTableStats(Box::new(plan)),
+                )?),
+            });
+            return Ok(LakeProcedurePlan::coordinator(implementation));
+        }
+        if matches!(procedure_type, IcebergProcedureType::MaterializeIndex) {
+            let LakeProcedurePlanningTarget::Table { info, predicates } = target else {
+                return plan_err!("Iceberg system procedures require a table target");
+            };
+            let plan = materialize_index::plan(session, *info, &predicates, call).await?;
+            let implementation = LogicalPlan::Extension(Extension {
+                node: Arc::new(IcebergProcedureNode::try_new_with_plan(
+                    call.clone(),
+                    None,
+                    ProcedurePlan::MaterializeIndex(Box::new(plan)),
                 )?),
             });
             return Ok(LakeProcedurePlan::coordinator(implementation));
@@ -94,10 +109,10 @@ impl LakeProcedureProvider for IcebergLakeSource {
                 rewrite_data_files::plan_rewrite_data_files(session, *info, &predicates, call)
                     .await?;
             let implementation = LogicalPlan::Extension(Extension {
-                node: Arc::new(IcebergProcedureNode::try_new_with_input(
+                node: Arc::new(IcebergProcedureNode::try_new_with_plan(
                     call.clone(),
-                    input,
-                    ProcedureInput::RewriteDataFiles(output),
+                    Some(input),
+                    ProcedurePlan::RewriteDataFiles(output),
                 )?),
             });
             return Ok(LakeProcedurePlan::coordinator(implementation));
@@ -240,6 +255,7 @@ mod tests {
         ));
         for supported in [
             "rewrite_data_files",
+            "materialize_index",
             "expire_snapshots",
             "remove_orphan_files",
         ] {
@@ -277,6 +293,7 @@ mod tests {
             "set_current_snapshot",
             "cherrypick_snapshot",
             "rewrite_data_files",
+            "materialize_index",
             "rewrite_manifests",
             "remove_orphan_files",
             "expire_snapshots",
@@ -326,6 +343,7 @@ mod tests {
                 "rollback_to_timestamp",
                 "set_current_snapshot",
                 "rewrite_data_files",
+                "materialize_index",
                 "remove_orphan_files",
                 "expire_snapshots",
                 "ancestors_of",

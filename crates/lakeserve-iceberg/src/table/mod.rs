@@ -13,17 +13,21 @@
 pub(crate) mod files;
 pub mod metadata_loader;
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result};
 use lakeserve_common_datafusion::error::CommitValidationError;
+use lakeserve_maintenance::TARGET_FILE_SIZE;
 pub use metadata_loader::find_latest_metadata_file;
 use url::Url;
 
 use crate::cache::IcebergMetadataCache;
 use crate::datasource::scan::IcebergScan;
+use crate::equality_index::{INDEXED_TARGET_FILE_SIZE, IndexConfig};
 use crate::io::StoreContext;
 use crate::operations::purge::is_not_found;
 use crate::options::r#gen::IcebergReadOptions;
@@ -140,7 +144,7 @@ impl Table {
             store_ctx,
             metadata_location,
             metadata,
-            text_indexes: cache.text_indexes.is_some(),
+            text_indexes: cache.text_index_limit.is_some(),
         })
     }
 
@@ -157,6 +161,29 @@ impl Table {
     /// Access the loaded table metadata.
     pub fn metadata(&self) -> &TableMetadata {
         &self.metadata
+    }
+
+    pub(crate) fn text_indexes_enabled(&self) -> bool {
+        self.text_indexes
+    }
+
+    /// Rewrites and insert pressure must agree with the writer about when
+    /// a file is finished. Keep the default out of committed metadata so a
+    /// dropped, disabled or stale index leaves ordinary file sizing intact.
+    pub(crate) fn maintenance_properties(&self) -> Cow<'_, HashMap<String, String>> {
+        let properties = &self.metadata.properties;
+        let mut effective = Cow::Borrowed(properties);
+        if self.text_indexes
+            && !properties.contains_key(TARGET_FILE_SIZE)
+            && let Some(schema) = self.metadata.current_schema()
+            && let Ok(Some(_)) = IndexConfig::resolve(properties, schema)
+        {
+            effective.to_mut().insert(
+                TARGET_FILE_SIZE.into(),
+                INDEXED_TARGET_FILE_SIZE.to_string(),
+            );
+        }
+        effective
     }
 
     /// Return the metadata file used to load this table.

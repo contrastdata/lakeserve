@@ -1,8 +1,7 @@
-//! The decoded metadata a server keeps: Iceberg manifests and position deletes, Parquet footers
-//! and, on a coordinator, the rows its queries observed of scans and joins; and the decompressed
-//! Parquet pages it keeps. Each cache is bounded, holds memory only as it fills, and is counted
-//! by the memory governor with the memory nothing else accounts for. The pages also give memory
-//! back to queries that need it.
+//! Each node caches Iceberg metadata, position deletes, Parquet footers and decompressed
+//! pages. Coordinators also keep text index pages and row counts observed on scans and joins.
+//! The memory governor tracks actual use as these bounded caches fill. The decompressed
+//! pages can give memory back to queries that need it.
 
 use std::sync::Arc;
 
@@ -33,6 +32,7 @@ impl DecodedMetadata {
                 iceberg.manifests_memory_limit(),
                 iceberg.manifests_memory_used(),
             ),
+            iceberg.text_index_memory(),
             (
                 iceberg.position_deletes_memory_limit(),
                 iceberg.position_deletes_memory_used(),

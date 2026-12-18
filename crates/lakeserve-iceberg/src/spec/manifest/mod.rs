@@ -529,6 +529,12 @@ impl Manifest {
     ) -> Result<ManifestMetadata, String> {
         let header = parse_avro_object_header(bs)?;
         let mut metadata = ManifestMetadata::parse_from_avro_meta(&header.metadata)?;
+        use crate::equality_index::receipt;
+        let mut receipts = header
+            .metadata
+            .get(receipt::HEADER)
+            .and_then(|bytes| receipt::decode(bytes));
+        let mut visit = visit;
         // Some Iceberg writers publish a schema ID and an empty field list in their
         // manifests. Bounds still use field IDs and the types of that historical schema.
         if metadata.schema.fields().is_empty()
@@ -571,7 +577,13 @@ impl Manifest {
                 };
                 Ok(entry)
             },
-            visit,
+            |mut entry| {
+                if let Some(receipts) = &mut receipts {
+                    let file = &mut entry.data_file;
+                    file.text_index = receipts.remove(&receipt::key(file)).map(Box::new);
+                }
+                visit(entry);
+            },
         )?;
         Ok(metadata)
     }
@@ -824,6 +836,7 @@ mod tests {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            text_index: None,
         };
         let (legacy_schema, _) =
             super::schema::data_file_schemas(&partition_type, FormatVersion::V2);

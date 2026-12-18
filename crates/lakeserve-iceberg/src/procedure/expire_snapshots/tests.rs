@@ -530,6 +530,7 @@ pub(in crate::procedure) mod files {
                     referenced_data_file: None,
                     content_offset: None,
                     content_size_in_bytes: None,
+                    text_index: None,
                 });
             }
             let bytes = writer.to_avro_bytes_v2().expect("manifest");

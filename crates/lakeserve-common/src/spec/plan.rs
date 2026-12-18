@@ -459,6 +459,12 @@ pub enum CommandNode {
         columns: Vec<ObjectName>,
         if_not_exists: bool,
     },
+    MaterializeIndex {
+        table: ObjectName,
+        index: Identifier,
+        predicate: Option<String>,
+        max_files: Option<i64>,
+    },
     DropIndex {
         table: ObjectName,
         index: Identifier,
@@ -602,6 +608,10 @@ pub enum CommandNode {
     },
     ShowIndexes {
         table: ObjectName,
+        #[serde(default)]
+        extended: bool,
+        #[serde(default)]
+        verify: bool,
     },
 }
 

@@ -14,7 +14,7 @@ use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use tantivy::InvertedIndexReader;
 use tantivy::directory::{FileSlice, OwnedBytes};
 
-use super::{IndexedField, sidecar_path};
+use super::IndexedField;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Block {
@@ -74,11 +74,10 @@ impl Key {
     // concurrent readers. A second cache would round even the smallest
     // dictionary and posting requests up to one or more whole slices.
     pub(super) async fn get(&self, range: GetRange) -> Result<GetResult, ()> {
-        let path = sidecar_path(&self.path).ok_or(())?;
         let store = self.store.0.upgrade().ok_or(())?;
         let mut options = GetOptions::new().with_range(Some(range));
         options.extensions.insert(CacheFill::Bypass);
-        store.get_opts(&path, options).await.map_err(|_| ())
+        store.get_opts(&self.path, options).await.map_err(|_| ())
     }
 
     pub(super) async fn read(&self, range: std::ops::Range<usize>) -> Result<Bytes, ()> {
@@ -107,8 +106,11 @@ pub(crate) enum Page {
     Postings(Arc<RowSelection>),
     Directory {
         fields: Arc<[Arc<FieldReader>]>,
+        size: usize,
+        directory_bytes: usize,
         tail_bytes: usize,
         crc: u32,
+        parquet_suffix: Option<std::num::NonZeroU32>,
     },
 }
 

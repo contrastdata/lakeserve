@@ -75,7 +75,7 @@ impl Truth {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Predicate {
     Unknown,
     Constant(Option<bool>),
@@ -92,7 +92,7 @@ pub(crate) enum Predicate {
     },
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Operation {
     Eq(#[serde(with = "crate::utils::literal_serde")] PrimitiveLiteral),
     Lt(#[serde(with = "crate::utils::literal_serde")] PrimitiveLiteral),

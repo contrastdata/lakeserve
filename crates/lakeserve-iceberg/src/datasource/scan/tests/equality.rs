@@ -19,15 +19,6 @@ use crate::spec::manifest::DataContentType;
 const TRACE: &str = "trace-20127";
 const OTHER: &str = "trace.20127";
 
-fn with_text_indexes(config: SessionConfig) -> SessionConfig {
-    config.with_extension(Arc::new(IcebergMetadataCache::new(
-        &IcebergMetadataCacheOptions {
-            text_indexes: true,
-            ..Default::default()
-        },
-    )))
-}
-
 fn name(sequence: usize) -> String {
     format!("part-234fb029-644d-4635-9ba5-bb01fc84b8ee-{sequence:020}.ls-iv-2.parquet")
 }
@@ -57,6 +48,37 @@ fn traces() -> Result<IcebergScan> {
     )?;
     scan.index_config = Some(IndexConfig::single(2, Analyzer::Text));
     Ok(scan)
+}
+
+#[test]
+fn planned_and_streamed_scans_keep_large_sibling_directory_sizes() -> Result<()> {
+    use super::super::list_files::ListFiles;
+    use crate::equality_index::TextIndex;
+    use crate::equality_index::receipt::Attachment;
+
+    let scan = traces()?;
+    let url = Url::parse(scan.table_uri()).map_err(crate::utils::external_error)?;
+    let store = StoreContext::new(Arc::new(object_store::memory::InMemory::new()), &url)?;
+    let fields = IndexConfig::single(2, Analyzer::Text).fields;
+    let (mut file, _) = trace_file(&scan, &name(1), &[Some(TRACE)], 0)?;
+    // At the exact suffix boundary the filename is sufficient. A directory
+    // one byte larger would need two GETs without its manifest hint.
+    for (size, initial) in [(32 << 10, 16 << 10), (128 << 20, 32 << 10)] {
+        file.file_size_in_bytes = size;
+        for directory in [initial, initial + 1] {
+            file.text_index = Some(Box::new(TextIndex::new(&fields, 1 << 20, directory, None)));
+            let stats = Statistics::new_unknown(&scan.schema());
+            let planned = scan.partitioned_files(&store, [(&file, stats)])?;
+            let attached = planned[0].extensions.get::<Attachment>();
+            assert_eq!(
+                attached.map(|a| a.receipt.directory_bytes as usize),
+                (directory > initial).then_some(directory)
+            );
+            let streamed = ListFiles::index_column(std::iter::once(&file))?;
+            assert_eq!(streamed.is_valid(0), directory > initial);
+        }
+    }
+    Ok(())
 }
 
 fn parquet(path: &str, batch: RecordBatch) -> Result<(DataFile, Vec<u8>)> {
@@ -109,7 +131,7 @@ async fn put_index(store: &StoreContext, file: &DataFile, values: &[Option<&str>
 async fn planned_and_streamed_lookups_skip_footers_and_keep_residuals() -> Result<()> {
     for streamed in [false, true] {
         let mut scan = traces()?.with_streamed_files(streamed);
-        let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+        let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
         let values = [Some(TRACE), None, Some(OTHER), Some("a"), Some(TRACE)];
         let (hit, bytes) = trace_file(&scan, &name(1), &values, 0)?;
         let (miss, _) = trace_file(&scan, &name(2), &[Some("other")], 20)?;
@@ -215,7 +237,7 @@ async fn streamed_lookups_have_a_fresh_selection_budget_on_reset() -> Result<()>
     use datafusion::physical_plan::execution_plan::reset_plan_states;
 
     let mut scan = traces()?.with_streamed_files(true);
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     // Alternating positions force a packed mask in each file. Both
     // executions must attach these independently of Parquet condition caching.
     let values = [Some(TRACE), None].repeat(4096);
@@ -292,7 +314,7 @@ async fn adding_a_field_preserves_covered_conjuncts_and_rechecks_the_rest() -> R
                 },
             ],
         });
-        let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+        let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
         // Written before the ID index was added, with only trace_id indexed.
         let values = [Some("red"), Some("blue"), Some("red"), None];
         let (file, data) = trace_file(&scan, &name(1), &values, 0)?;
@@ -347,7 +369,7 @@ async fn adding_a_field_preserves_covered_conjuncts_and_rechecks_the_rest() -> R
 #[tokio::test]
 async fn missing_corrupt_and_legacy_indexes_fall_back_per_file() -> Result<()> {
     let mut scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let values = [Some(TRACE), Some("other")];
     let mut files = vec![];
     let mut objects = vec![];
@@ -395,7 +417,7 @@ async fn missing_corrupt_and_legacy_indexes_fall_back_per_file() -> Result<()> {
 async fn sparse_lookup_intersects_deletes_in_original_file_coordinates() -> Result<()> {
     for with_deletes in [false, true] {
         let mut scan = traces()?;
-        let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+        let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
         // The first row group is ruled out entirely. Row 3 is in the
         // second group at group-relative position 1, file-relative position 3.
         let values = [None, Some("other"), Some(TRACE), Some(TRACE), Some(TRACE)];
@@ -472,8 +494,15 @@ async fn sparse_lookup_intersects_deletes_in_original_file_coordinates() -> Resu
 
 #[tokio::test]
 async fn small_limit_stops_only_after_exact_matches_in_file_coordinates() -> Result<()> {
+    for config in [SessionConfig::new(), mesh_session()] {
+        check_small_limit(config).await?;
+    }
+    Ok(())
+}
+
+async fn check_small_limit(config: SessionConfig) -> Result<()> {
     let scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(config));
     let state = context.state();
     let source = ParquetSource::new(scan.schema());
     let counted = Arc::new(HeldGetStore {
@@ -567,7 +596,7 @@ async fn small_limit_stops_only_after_exact_matches_in_file_coordinates() -> Res
 #[tokio::test]
 async fn residual_limit_can_keep_reading_past_a_full_file_of_rejected_hits() -> Result<()> {
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_text_indexes(
+    let context = SessionContext::new_with_config(with_metadata_cache(
         SessionConfig::new().with_target_partitions(4),
     ));
     let values = [Some("x"); 4];
@@ -619,6 +648,13 @@ async fn residual_limit_can_keep_reading_past_a_full_file_of_rejected_hits() -> 
 
 #[tokio::test]
 async fn ordered_limit_skips_only_files_strictly_beyond_proven_matches() -> Result<()> {
+    for config in [SessionConfig::new(), mesh_session()] {
+        check_ordered_limit(config).await?;
+    }
+    Ok(())
+}
+
+async fn check_ordered_limit(config: SessionConfig) -> Result<()> {
     use crate::spec::types::values::Datum;
 
     for descending in [false, true] {
@@ -628,7 +664,7 @@ async fn ordered_limit_skips_only_files_strictly_beyond_proven_matches() -> Resu
             nulls_first: true,
             fetch: 2,
         });
-        let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+        let context = SessionContext::new_with_config(with_metadata_cache(config.clone()));
         let values = [Some("x"), None, Some("x"), Some("x")];
         let mut records = vec![];
         // The first file sorts strictly later. The next two tie and overlap
@@ -709,7 +745,7 @@ async fn ordered_limit_skips_only_files_strictly_beyond_proven_matches() -> Resu
 #[tokio::test]
 async fn expired_or_wrong_field_probes_leave_the_file_untouched() -> Result<()> {
     let scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let state = context.state();
     let source = ParquetSource::new(scan.schema());
     let lookup = scan
@@ -759,7 +795,8 @@ async fn tantivy_token_and_exact_filters_skip_an_unreadable_parquet_file_only_on
         for kind in [Analyzer::String, Analyzer::Text] {
             let mut scan = traces()?.with_streamed_files(streamed);
             scan.index_config = Some(IndexConfig::single(2, kind));
-            let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+            let context =
+                SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
             let values = [
                 Some("first"),
                 None,
@@ -829,7 +866,7 @@ async fn exact_token_projection_intersects_live_rows_and_counts_once() -> Result
         let mut scan = traces()?;
         let kind = Analyzer::Text;
         scan.index_config = Some(IndexConfig::single(2, kind));
-        let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+        let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
         let values: Vec<_> = (0..33_013)
             .map(|i| match i % 4 {
                 0 => Some("blue blue"),
@@ -1003,7 +1040,7 @@ async fn combinations_of_tokens_count_each_row_once_without_parquet() -> Result<
     use lakeserve_function::scalar::string::has_token::HasToken;
 
     let mut scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let words = ["a", "b", "c", "d"];
     let messages: Vec<_> = (0..16)
         .map(|mask| {
@@ -1073,7 +1110,7 @@ async fn broad_prefix_and_unproven_string_prefix_keep_sql_semantics() -> Result<
     use lakeserve_function::scalar::string::has_token::HasToken;
 
     let mut scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let words: Vec<String> = (0..600).map(|i| format!("event{i}")).collect();
     let mut values: Vec<_> = words.iter().map(|s| Some(s.as_str())).collect();
     values.extend([None, Some("some event0 event1"), Some("different")]);
@@ -1150,7 +1187,7 @@ async fn a_missing_conjunct_avoids_even_the_first_terms_postings() -> Result<()>
     let mut scan = traces()?;
     let kind = Analyzer::Text;
     scan.index_config = Some(IndexConfig::single(2, kind));
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     // "aaa" sorts first. Distinct tokens keep the first posting page
     // outside the resident tail of the companion.
     let messages: Vec<_> = (0..32768)
@@ -1197,7 +1234,7 @@ async fn distinct_scalar_alternatives_need_only_dictionary_counts() -> Result<()
     let mut scan = traces()?;
     let kind = Analyzer::String;
     scan.index_config = Some(IndexConfig::single(2, kind));
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let values = [Some("aa"), None, Some("a"), Some("a"), Some("b")];
     let (file, _) = trace_file(&scan, &name(1), &values, 0)?;
     let store = commit_data_files(
@@ -1236,7 +1273,7 @@ async fn mixed_counts_only_open_parquet_for_unresolved_files() -> Result<()> {
     use lakeserve_function::scalar::string::has_token::HasToken;
 
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let whole = [Some("red"), Some("blue"), Some("red"), None];
     let text = [Some("red team"), Some("red"), Some("red blue"), None];
     let old = [Some("blue"), Some("red blue"), Some("red"), None];
@@ -1310,7 +1347,7 @@ async fn counts_use_only_files_proven_to_pass_every_remaining_filter() -> Result
     use crate::spec::types::values::Datum;
 
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let values = [Some("red"), None, Some("red"), Some("red")];
     let mut records = vec![];
     for (i, first) in [0, 10, 11].into_iter().enumerate() {
@@ -1375,13 +1412,100 @@ async fn counts_use_only_files_proven_to_pass_every_remaining_filter() -> Result
     Ok(())
 }
 
+fn mesh_session() -> SessionConfig {
+    use lakeserve_common_datafusion::session::job::JobService;
+
+    let runner = Box::new(crate::physical_plan::ThreeWorkers);
+    SessionConfig::new().with_extension(Arc::new(JobService::new(runner)))
+}
+
 #[tokio::test]
-async fn counts_scan_only_the_file_with_position_deletes() -> Result<()> {
+async fn mesh_counts_exact_matches_and_marks_required_rows_after_a_limit() -> Result<()> {
     use datafusion::logical_expr::ScalarUDF;
     use lakeserve_function::scalar::string::has_token::HasToken;
 
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(mesh_session()));
+    let values = [None, Some(TRACE), Some(OTHER), Some("other"), Some(TRACE)];
+    let (file, bytes) = trace_file(&scan, &name(1), &values, 0)?;
+    let store = commit_data_files(
+        &mut scan,
+        &context,
+        PartitionSpec::unpartitioned_spec(),
+        vec![file.clone()],
+    )
+    .await?;
+    put_index(&store, &file, &values).await?;
+    let state = context.state();
+    let token = ScalarUDF::from(HasToken::new()).call(vec![col("trace_id"), lit("trace")]);
+    // The Parquet object is absent. Even requesting its footer would fail.
+    let plan = scan
+        .create_physical_plan(
+            &state,
+            Some(&vec![]),
+            std::slice::from_ref(&token),
+            None,
+            None,
+        )
+        .await?;
+    let rows = collect(plan, state.task_ctx()).await?;
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+
+    store
+        .prefixed
+        .put(&Path::from(file.file_path()), bytes.into())
+        .await?;
+    // Equality needs the punctuation, which the token postings cannot prove.
+    let equality = col("trace_id").eq(lit(TRACE));
+    let plan = scan
+        .create_physical_plan(&state, Some(&vec![]), &[equality], None, None)
+        .await?;
+    let rows = collect(plan, state.task_ctx()).await?;
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+
+    // Only a mandatory selection can replace the worker filter.
+    // The coordinator can stop as soon as the limit is satisfied.
+    let plan = scan
+        .create_physical_plan(&state, Some(&vec![0]), &[token], Some(1), None)
+        .await?;
+    let mut filter = false;
+    let mut selected = vec![];
+    plan.apply(|node| {
+        filter |= node.is::<FilterExec>();
+        if let Some((config, _)) = lakeserve_common_datafusion::scan::parquet_scan(node) {
+            for file in config.file_groups.iter().flat_map(FileGroup::iter) {
+                if let Some(mask) = file.extensions.get::<ParquetRowSelection>() {
+                    assert!(
+                        file.extensions
+                            .contains::<lakeserve_common_datafusion::scan::RequiredRowSelection>()
+                    );
+                    selected.push(mask.selection().row_count());
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(!filter);
+    assert_eq!(selected, [1]);
+    let batches = collect(plan, state.task_ctx()).await?;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn counts_scan_only_the_file_with_position_deletes() -> Result<()> {
+    for config in [SessionConfig::new(), mesh_session()] {
+        check_count_with_position_deletes(config).await?;
+    }
+    Ok(())
+}
+
+async fn check_count_with_position_deletes(config: SessionConfig) -> Result<()> {
+    use datafusion::logical_expr::ScalarUDF;
+    use lakeserve_function::scalar::string::has_token::HasToken;
+
+    let mut scan = traces()?.with_streamed_files(false);
+    let context = SessionContext::new_with_config(with_metadata_cache(config));
     let values = [Some("green"), Some("red"), None, Some("red red")];
     let (clean, _) = trace_file(&scan, &name(1), &values, 0)?;
     let (changed, bytes) = trace_file(&scan, &name(2), &values, 10)?;
@@ -1457,7 +1581,7 @@ async fn unindexed_file_preserves_exact_sql_predicate_and_count() -> Result<()> 
     let mut scan = traces()?;
     let kind = Analyzer::String;
     scan.index_config = Some(IndexConfig::single(2, kind));
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let values = [Some("aa"), None, Some("a"), Some("a")];
     let (file, data) = trace_file(&scan, &name(1), &values, 0)?;
     let (old, old_data) = trace_file(&scan, "old.parquet", &values, 10)?;
@@ -1514,7 +1638,7 @@ async fn cold_planning_needs_an_exact_conjunct_and_a_bounded_file_list() -> Resu
     use super::super::listed::files_fit_one_wave;
 
     let mut scan = traces()?;
-    let context = SessionContext::new_with_config(with_text_indexes(SessionConfig::new()));
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
     let values = [Some("x"), Some("y")];
     let (a, _) = trace_file(&scan, &name(1), &values, 0)?;
     let (b, _) = trace_file(&scan, &name(2), &values, 2)?;

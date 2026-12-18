@@ -127,8 +127,10 @@ class Client:
         self.conn = http.client.HTTPConnection("127.0.0.1", port, timeout=180)
         self.session = None
 
-    def query(self, sql):
+    def query(self, sql, *, named=False):
         if self.ch:
+            if named:
+                raise ValueError("Only the Lakeserve client requests column names")
             self.conn.request("POST", "/?wait_end_of_query=1", sql)
         else:
             self.conn.request(
@@ -144,6 +146,9 @@ class Client:
         self.session = result["session"]
         if result["truncated"]:
             raise RuntimeError(f"truncated result: {sql}")
+        if named:
+            names = [column["name"] for column in result["columns"]]
+            return [dict(zip(names, row, strict=True)) for row in result["rows"]]
         return result["rows"]
 
 
@@ -242,21 +247,28 @@ def cpu_seconds(pid):
 
 def verify_companions(paths, fields):
     """Check the physical mapping outside the insert timer. IDs follow the fixture schema."""
-    size = 0
-    expected = "lakeserve-inverted-v2" if len(fields) > 1 else "lakeserve-inverted-v1"
+    companions = []
     for path in paths:
         companion = path.with_suffix(".puffin")
         if companion.is_file() != bool(fields):
             raise RuntimeError(f"Unexpected index coverage for {path.name}")
-        if not fields:
-            continue
+        if fields:
+            companions.append(companion)
+    return verify_puffins(companions, fields)
+
+
+def verify_puffins(companions, fields):
+    """Check both write-time siblings and materialized files in the metadata directory."""
+    size = 0
+    expected = "lakeserve-inverted-v2" if len(fields) > 1 else "lakeserve-inverted-v1"
+    for companion in companions:
         with companion.open("rb") as f:
             if f.read(4) != b"PFA1":
-                raise RuntimeError(f"Bad Puffin header for {path.name}")
+                raise RuntimeError(f"Bad Puffin header for {companion.name}")
             f.seek(-12, os.SEEK_END)
             length = int.from_bytes(f.read(4), "little")
             if f.read(8) != b"\0\0\0\0PFA1":
-                raise RuntimeError(f"Unexpected Puffin trailer for {path.name}")
+                raise RuntimeError(f"Unexpected Puffin trailer for {companion.name}")
             f.seek(-12 - length, os.SEEK_END)
             blobs = json.loads(f.read(length))["blobs"]
         if (
@@ -264,10 +276,10 @@ def verify_companions(paths, fields):
             or blobs[0]["fields"] != fields
             or blobs[0]["type"] != expected
         ):
-            raise RuntimeError(f"Wrong index fields for {path.name}: {blobs}")
+            raise RuntimeError(f"Wrong index fields for {companion.name}: {blobs}")
         size += companion.stat().st_size
     return {
-        "sidecars": len(paths) if fields else 0,
+        "sidecars": len(companions),
         "sidecar_bytes": size,
         "index_fields": fields,
     }

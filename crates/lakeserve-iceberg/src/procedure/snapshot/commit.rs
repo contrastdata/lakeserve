@@ -12,7 +12,7 @@ use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use super::operation::{PreparedSnapshotOperation, SnapshotOperation};
 use crate::catalog_support::commit::{
     CatalogCommitOutcome, CatalogTableInfo, IcebergCatalogCommitCoordinator,
-    IcebergCatalogCommitMode, catalog_requirements,
+    IcebergCatalogCommitMode, catalog_requirements, is_catalog_conflict,
 };
 use crate::io::StoreContext;
 use crate::lake_source::{
@@ -67,7 +67,9 @@ pub(crate) async fn commit_snapshot_operation(
 }
 
 /// Commits the changes `prepare` derives from the table's current metadata, preparing them
-/// again from the metadata a concurrent commit leaves.
+/// again from the metadata a concurrent commit leaves. Files staged by
+/// `prepare` belong to that attempt. A known conflict discards only those
+/// files and keeps the inputs staged before the first attempt.
 pub(crate) async fn commit_prepared_operation<T, F, Fut>(
     ctx: &TaskContext,
     table_url: &url::Url,
@@ -141,6 +143,7 @@ where
 
         let requirements = catalog_requirements(&base, &prepared.requirements, &[]);
         let checkpoint = uploads.checkpoint();
+        uploads.append(prepared.staged);
         for (path, bytes) in &prepared.manifests {
             let path = object_store::path::Path::from(path.as_str());
             uploads
@@ -324,6 +327,16 @@ where
                     prepared_metadata.location(),
                     table.join(".")
                 ),
+                // A versioned pointer swap (e.g. Glue UpdateTable) can lose
+                // to a concurrent append. Retry only if the catalog confirms
+                // it did not publish. A lost reply must keep every upload.
+                Err(error) if !uploads.submitted && is_catalog_conflict(&error) => {
+                    uploads.discard_after(checkpoint).await;
+                    if attempt < MAX_PROCEDURE_COMMIT_RETRIES {
+                        continue;
+                    }
+                    return Err(procedure_commit_conflict());
+                }
                 Err(error) => {
                     if crate::catalog_support::commit::definitely_rejected(&error) {
                         uploads.submitted = false;

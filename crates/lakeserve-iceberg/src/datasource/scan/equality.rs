@@ -1,5 +1,5 @@
 //! File-local equality pruning. Both ways of listing files probe only after manifest
-//! pruning, and before reading any Parquet metadata. Only an exact, fully covered local
+//! pruning, and before reading any Parquet metadata. Only an exact, fully covered planned
 //! scan can discharge the probed conjunct before projecting Parquet columns.
 
 mod limit;
@@ -19,6 +19,7 @@ use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::physical_plan::metrics::{Count, MetricBuilder};
 use futures::{StreamExt, stream};
+use lakeserve_common_datafusion::scan::RequiredRowSelection;
 use lakeserve_common_datafusion::session::job::JobService;
 pub(super) use limit::SMALL_LIMIT;
 use object_store::ObjectStore;
@@ -28,6 +29,7 @@ use tokio::time::{Instant, timeout_at};
 
 use super::IcebergScan;
 use crate::datasource::predicate::{Operation, Predicate};
+use crate::equality_index::receipt::Attachment;
 use crate::equality_index::{
     Analyzer, IndexCache, IndexConfig, IndexedField, inverted, matches_index,
 };
@@ -41,6 +43,8 @@ const MAX_TERMS: usize = 16;
 /// pushdown filters. These are immutable manifest facts, independent of
 /// which clauses the current reader can answer from a companion.
 struct ManifestMatches(u64);
+
+pub(super) struct ParquetSuffix(pub(super) usize);
 
 impl ManifestMatches {
     const LIMIT: usize = u64::BITS as usize;
@@ -270,8 +274,9 @@ impl ProbeBudget {
     pub(super) fn new(deadline: Instant) -> Self {
         Self {
             deadline,
-            remaining_bytes: AtomicUsize::new(2 << 20),
-            large_decodes: Semaphore::new(4),
+            remaining_bytes: AtomicUsize::new(RequiredRowSelection::MAX_BYTES),
+            // Two permits per large decode, one for a compact count.
+            large_decodes: Semaphore::new(8),
         }
     }
 
@@ -280,6 +285,7 @@ impl ProbeBudget {
     async fn decode_permit(
         &self,
         hits: Option<usize>,
+        compact_count: bool,
     ) -> Option<Option<tokio::sync::SemaphorePermit<'_>>> {
         if hits != Some(0)
             && self.remaining_bytes.load(Ordering::Relaxed) < size_of::<RowSelector>()
@@ -287,7 +293,8 @@ impl ProbeBudget {
             return None;
         }
         if hits.is_none_or(|n| n > 1024) {
-            return Some(Some(self.large_decodes.acquire().await.ok()?));
+            let weight = if compact_count { 1 } else { 2 };
+            return Some(Some(self.large_decodes.acquire_many(weight).await.ok()?));
         }
         Some(None)
     }
@@ -304,13 +311,13 @@ enum Probe {
 }
 
 pub(super) struct EqualityLookup {
-    // A text equality can produce candidates until the directory proves
-    // that every string is a single token. Any recheck keeps the SQL filter.
+    // Only a probe that can return false positives needs a SQL recheck. A worker that
+    // would otherwise drop a selection gets a mandatory selection or keeps the filter.
     needs_recheck: AtomicBool,
+    has_mesh: bool,
     clauses: Vec<Clause>,
-    /// Every other conjunct, for a planned scan where the probe alone can
-    /// answer the chosen expression. None means SQL must check it too.
-    direct_residual: Option<Vec<Expr>>,
+    /// Conjuncts not covered by the lookup. None disables both shortcuts.
+    residual: Option<Vec<Expr>>,
     url: ObjectStoreUrl,
     cache: IndexCache,
     pruned: Count,
@@ -444,18 +451,17 @@ impl IcebergScan {
         for needle in clauses.iter_mut().flat_map(|c| &mut c.terms) {
             needle.lookup.limit_extra(&mut remaining);
         }
-        // A mesh may omit large selections to bound the wire payload.
-        let direct = !self.input_file_metadata_required
-            && session
-                .config()
-                .get_extension::<JobService>()
-                .is_none_or(|s| !s.runner().topology().has_mesh);
+        let has_mesh = session
+            .config()
+            .get_extension::<JobService>()
+            .is_some_and(|s| s.runner().topology().has_mesh);
         Some(EqualityLookup {
             needs_recheck: AtomicBool::new(false),
+            has_mesh,
             clauses,
-            direct_residual: direct.then_some(residual),
+            residual: (!self.input_file_metadata_required).then_some(residual),
             url: url.clone(),
-            cache: self.metadata_cache(session).ok()?.text_indexes.clone()?,
+            cache: self.metadata_cache(session).ok()?.text_index_cache()?,
             pruned: MetricBuilder::new(source.metrics())
                 .global_counter("equality_index_files_pruned"),
             matched: MetricBuilder::new(source.metrics())
@@ -473,13 +479,34 @@ impl IcebergScan {
 }
 
 impl EqualityLookup {
-    /// Called only by the planned scan after it has verified complete coverage.
-    pub(super) fn direct_residual(&self, files: usize) -> Option<&[Expr]> {
+    fn row_residual(&self) -> Option<&[Expr]> {
         if self.needs_recheck.load(Ordering::Relaxed) {
             return None;
         }
-        let residual = self.direct_residual.as_deref()?;
-        self.direct_files.add(files);
+        self.residual.as_deref()
+    }
+
+    /// Called only by the planned scan after it has verified complete coverage.
+    pub(super) fn direct_residual(&self, files: &mut [PartitionedFile]) -> Option<&[Expr]> {
+        let residual = self.row_residual()?;
+        if self.has_mesh {
+            // Check again after LIMIT has trimmed the last selection, which can add a final
+            // skip run. Never remove a predicate unless the entire scan can travel.
+            let mut left = RequiredRowSelection::MAX_BYTES;
+            for file in files.iter() {
+                let rows = file.extensions.get::<ParquetRowSelection>()?.selection();
+                left = left.checked_sub(RequiredRowSelection::bytes(rows))?;
+            }
+        }
+        // Local and worker scans both need these rows once the filter is gone.
+        // Send only the shorter suffix learned at build time. The generic
+        // estimate can include large, unused Bloom filters.
+        for file in files.iter_mut() {
+            let parquet_suffix = file.extensions.get::<ParquetSuffix>().map(|hint| hint.0);
+            file.extensions
+                .insert(RequiredRowSelection { parquet_suffix });
+        }
+        self.direct_files.add(files.len());
         Some(residual)
     }
 
@@ -495,7 +522,7 @@ impl EqualityLookup {
         concurrency: usize,
         deadline: Instant,
     ) -> Option<usize> {
-        let required = ManifestMatches::required(filters, self.direct_residual.as_ref()?)?;
+        let required = ManifestMatches::required(filters, self.residual.as_ref()?)?;
         let budget = &ProbeBudget::new(deadline);
         let mut counts = vec![None; files.len()];
         stream::iter(files.iter_mut().zip(&mut counts))
@@ -531,7 +558,10 @@ impl EqualityLookup {
                     && clause
                         .terms
                         .iter()
-                        .all(|term| matches_index(&file.object_meta.location, term.field_id))
+                        .all(|term| match file.extensions.get::<Attachment>() {
+                            Some(index) => index.receipt.has_id(term.field_id),
+                            None => matches_index(&file.object_meta.location, term.field_id),
+                        })
             })
     }
 
@@ -605,12 +635,7 @@ impl EqualityLookup {
         } else {
             selection
         };
-        // Calling iter() on a bitmap materializes all its runs. Account
-        // for the packed buffer directly, even for alternating hits.
-        let bytes = match selection.as_mask() {
-            Some(mask) => mask.len().div_ceil(8).next_multiple_of(64),
-            None => selection.iter().count() * size_of::<RowSelector>(),
-        };
+        let bytes = RequiredRowSelection::bytes(&selection);
         if budget
             .remaining_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -638,12 +663,14 @@ impl EqualityLookup {
         file: &PartitionedFile,
         rows: usize,
     ) -> Option<inverted::Reader<'_>> {
-        inverted::Reader::open(
+        inverted::Reader::open_index(
             store,
             &self.url,
             &file.object_meta,
             rows as u64,
             &self.cache,
+            file.extensions.get::<Attachment>(),
+            false,
         )
         .await
     }
@@ -651,7 +678,7 @@ impl EqualityLookup {
     async fn read(
         &self,
         store: &Arc<dyn ObjectStore>,
-        file: &PartitionedFile,
+        file: &mut PartitionedFile,
         rows: usize,
         budget: &ProbeBudget,
         count_only: bool,
@@ -665,6 +692,9 @@ impl EqualityLookup {
             return Some(skip());
         }
         let reader = self.open(store, file, rows).await?;
+        if let Some(n) = reader.shorter_suffix(file.metadata_size_hint) {
+            file.extensions.insert(ParquetSuffix(n));
+        }
         // The common point probe needs no temporary lists.
         if self.clauses.len() == 1
             && let [needle] = first.terms.as_slice()
@@ -677,7 +707,7 @@ impl EqualityLookup {
             {
                 return Some(Probe::Count(n));
             }
-            let _permit = budget.decode_permit(hits.decode_bound()).await?;
+            let _permit = budget.decode_permit(hits.decode_bound(), false).await?;
             return Some(Probe::Rows {
                 selection: hits.selection().await?,
                 recheck,
@@ -756,7 +786,15 @@ impl EqualityLookup {
             .flat_map(|(_, _, group)| group)
             .map(inverted::Matches::decode_bound)
             .sum();
-        let _permit = budget.decode_permit(hits).await?;
+        // Pure counts release their masks on completion. For compact
+        // inputs overlap more files, preserving short-circuits within
+        // each file. A nested expression holds all its terms at once.
+        let compact_count = count_only
+            && !recheck
+            && groups.iter().all(|(_, clause, group)| {
+                clause.nested.is_none() && group.iter().all(inverted::Matches::compact_posting)
+            });
+        let _permit = budget.decode_permit(hits, compact_count).await?;
         let mut result: Option<RowSelection> = None;
         for (_, clause, group) in groups {
             let mut selection = if let Some(formula) = &clause.nested {
@@ -792,5 +830,37 @@ impl EqualityLookup {
             selection: result?,
             recheck,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn compact_counts_share_the_existing_decode_budget() {
+        use std::time::Duration;
+
+        let budget = ProbeBudget::new(probe_deadline());
+        let mut permits = vec![];
+        for _ in 0..4 {
+            let slot = budget.decode_permit(None, false).await;
+            assert!(matches!(slot, Some(Some(_))));
+            permits.push(slot);
+        }
+        let waits = |compact| {
+            tokio::time::timeout(
+                Duration::from_millis(1),
+                budget.decode_permit(Some(2048), compact),
+            )
+        };
+        assert!(waits(true).await.is_err());
+        drop(permits.pop());
+        let half = waits(true).await;
+        assert!(matches!(half, Ok(Some(Some(_)))));
+        assert!(waits(false).await.is_err());
+        assert!(matches!(waits(true).await, Ok(Some(Some(_)))));
+        drop(half);
+        assert!(matches!(waits(false).await, Ok(Some(Some(_)))));
     }
 }

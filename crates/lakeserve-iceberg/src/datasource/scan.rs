@@ -842,6 +842,13 @@ impl IcebergScan {
             // Iceberg's bounds hold for every row of the file, though the statistics above are
             // inexact: a join's keys may rule the file out by them.
             partitioned_file.extensions.insert(FileBounds(statistics));
+            if self.index_config.is_some()
+                && let Some(index) = data_file.index_for_scan()
+            {
+                partitioned_file
+                    .extensions
+                    .insert(index.clone().attach(store_ctx));
+            }
             partitioned_file.extensions.insert(defaults.of(
                 data_file,
                 &self.partition_specs,
@@ -2040,15 +2047,24 @@ impl IcebergScan {
                     fully_indexed = partitioned_files
                         .iter()
                         .all(|file| file.extensions.contains::<ParquetRowSelection>());
+                    // Only shrink the prefetch when we also disable Bloom reads.
+                    // Mixed scans can still use Bloom blocks for residual filters.
+                    if fully_indexed {
+                        for file in &mut partitioned_files {
+                            if let Some(hint) = file.extensions.get::<equality::ParquetSuffix>() {
+                                file.metadata_size_hint = Some(hint.0);
+                            }
+                        }
+                    }
                     // A pre-existing selection says nothing about this filter.
                     // Streamed scans keep their residual since coverage there
-                    // is unknown until execution. Mesh scans also recheck.
+                    // is unknown until execution. Exact worker scans must send every selection.
                     if fully_indexed
                         && !planned
                             .files
                             .iter()
                             .any(|file| file.extensions.contains::<ParquetRowSelection>())
-                        && let Some(remaining) = lookup.direct_residual(partitioned_files.len())
+                        && let Some(remaining) = lookup.direct_residual(&mut partitioned_files)
                     {
                         pushdown_filters = remaining;
                         direct_rows = partitioned_files.iter().try_fold(0usize, |total, file| {

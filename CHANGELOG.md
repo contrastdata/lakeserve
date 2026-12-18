@@ -249,10 +249,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
 
-- Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes), off by default.
-  Set `iceberg.text_indexes = true` and use `CREATE INDEX name ON table USING text (column)`
-  to index new and rewritten files. `has_token`, `has_token_prefix` and `has_phrase`
-  also work on unindexed data.
+- Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes) are available by default.
+  Use `CREATE INDEX name ON table USING text (column)` to index new and rewritten
+  files. Only declared columns are indexed. Existing declarations take effect on
+  upgrade unless you set `iceberg.text_indexes = false`. Upgrade coordinators and
+  workers together for the new protocol that carries exact row selections.
+  Writes and compaction target 128 MiB files when building indexes to leave room
+  for the final index merge. Explicit file size settings still take precedence.
+  `has_token`, `has_token_prefix` and `has_phrase` also work on unindexed data.
+  `SHOW INDEXES EXTENDED FROM table` reports [coverage](docs/iceberg.md#checking-coverage)
+  from manifests. Add `VERIFY` after `EXTENDED` to check the index directories.
+  [`ALTER TABLE table MATERIALIZE INDEX name`](docs/iceberg.md#materializing-an-index)
+  covers existing files in batches without rewriting Parquet. Use
+  `system.materialize_index` for previews, byte limits and repair.
 - Iceberg tables can set their own [insert batching](docs/ingest.md#batching-by-table)
   window, byte and statement triggers and share of a coordinator's buffer. Writing
   and publishing stay in one job by default. Set `insert.adaptive = true` to let

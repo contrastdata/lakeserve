@@ -1227,11 +1227,18 @@ fn test_round_trip_schema_evolution_default_preserves_nested_fields() -> Result<
 
 #[test]
 fn test_round_trip_parquet_position_deletes() -> Result<()> {
+    round_trip_position_deletes(false)?;
+    round_trip_position_deletes(true)
+}
+
+fn round_trip_position_deletes(required: bool) -> Result<()> {
+    use datafusion::arrow::buffer::BooleanBuffer;
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::parquet::arrow::arrow_reader::RowSelection;
     use datafusion::prelude::SessionConfig;
+    use lakeserve_common_datafusion::scan::RequiredRowSelection;
     use lakeserve_iceberg::cache::IcebergMetadataCache;
 
     let config = SessionConfig::new()
@@ -1249,6 +1256,17 @@ fn test_round_trip_parquet_position_deletes() -> Result<()> {
         let deletes = PositionDeletes::try_decode(reader.clone(), path.to_string(), &delete_files)?;
         Ok(PartitionedFile::new(path, 0).with_extension(deletes.into_extension()))
     };
+    let mask = RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(73, |i| i % 2 == 0));
+    let runs = RowSelection::from_consecutive_ranges([0..1, 3..6].into_iter(), 8);
+    let select = |mut file: PartitionedFile, rows: &RowSelection| {
+        if required {
+            file.extensions.insert(RequiredRowSelection::default());
+        }
+        // Without a required marker the encoder may omit bitmaps.
+        file.extensions
+            .insert(ParquetRowSelection::new(rows.clone()));
+        file
+    };
     let schema = Arc::new(Schema::new(vec![Field::new(
         "value",
         DataType::Int64,
@@ -1260,12 +1278,10 @@ fn test_round_trip_parquet_position_deletes() -> Result<()> {
     )
     .with_file_groups(vec![
         FileGroup::new(vec![
-            PartitionedFile::new("a.parquet", 0),
-            deleted("b.parquet", "b.puffin")?.with_extension(ParquetRowSelection::new(
-                RowSelection::from_consecutive_ranges([0..1, 3..6].into_iter(), 8),
-            )),
+            select(PartitionedFile::new("a.parquet", 0), &mask),
+            select(deleted("b.parquet", "b.puffin")?, &runs),
         ]),
-        FileGroup::new(vec![deleted("c.parquet", "c.puffin")?]),
+        FileGroup::new(vec![select(deleted("c.parquet", "c.puffin")?, &mask)]),
     ])
     .build();
     let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
@@ -1307,22 +1323,14 @@ fn test_round_trip_parquet_position_deletes() -> Result<()> {
         .iter()
         .flat_map(FileGroup::iter)
         .map(|f| {
+            assert_eq!(f.extensions.contains::<RequiredRowSelection>(), required);
             f.extensions
                 .get::<ParquetRowSelection>()
-                .map(|s| s.selection().clone())
+                .map(|s| s.selection())
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        selections,
-        vec![
-            None,
-            Some(RowSelection::from_consecutive_ranges(
-                [0..1, 3..6].into_iter(),
-                8,
-            )),
-            None
-        ]
-    );
+    let bitmap = required.then_some(&mask);
+    assert_eq!(selections, [bitmap, Some(&runs), bitmap]);
     Ok(())
 }
 

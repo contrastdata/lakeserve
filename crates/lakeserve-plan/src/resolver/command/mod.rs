@@ -80,9 +80,16 @@ impl PlanResolver<'_> {
                 )
                 .await
             }
-            CommandNode::ShowIndexes { table } => {
-                self.resolve_show_table_properties(table, table_properties::View::Indexes)
-                    .await
+            CommandNode::ShowIndexes {
+                table,
+                extended,
+                verify,
+            } => {
+                self.resolve_show_table_properties(
+                    table,
+                    table_properties::View::Indexes { extended, verify },
+                )
+                .await
             }
             CommandNode::ShowTables { database, pattern } => {
                 self.resolve_catalog_command(CatalogCommand::ShowTables {
@@ -248,6 +255,33 @@ impl PlanResolver<'_> {
                         case_sensitive: self.config.case_sensitive,
                     }),
                 })
+            }
+            CommandNode::MaterializeIndex {
+                table,
+                index,
+                predicate,
+                max_files,
+            } => {
+                let string =
+                    |value| spec::Expr::Literal(spec::Literal::Utf8 { value: Some(value) });
+                let mut arguments = vec![("index_name".into(), string(index.into()))];
+                if let Some(predicate) = predicate {
+                    arguments.push(("where".into(), string(predicate)));
+                }
+                if let Some(value) = max_files {
+                    arguments.push((
+                        "max_files".into(),
+                        spec::Expr::Literal(spec::Literal::Int64 { value: Some(value) }),
+                    ));
+                }
+                self.resolve_command_call_table_procedure(
+                    "iceberg".to_string(),
+                    "materialize_index".to_string(),
+                    table,
+                    arguments,
+                    state,
+                )
+                .await
             }
             CommandNode::DropIndex {
                 table,

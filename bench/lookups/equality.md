@@ -5,9 +5,9 @@ variant. Both read the same generated Parquet files and materialize query result
 loopback HTTP. The script checks every answer against the generated event IDs and bodies,
 including the absence of duplicate rows.
 
-These scripts set `LAKESERVE_ICEBERG__TEXT_INDEXES=true` on the Lakeserve
-processes they launch. The [experimental feature](../../docs/iceberg.md#text-indexes)
-is off by default. Only the indexed variants declare indexes.
+These scripts set `LAKESERVE_ICEBERG__TEXT_INDEXES=true` explicitly so that
+older versions can run the same comparison. [Text indexes](../../docs/iceberg.md#text-indexes)
+are experimental and enabled by default. Only the indexed variants declare them.
 
 ## Run
 
@@ -162,7 +162,7 @@ python bench/lookups/text.py --lakeserve target/fast-release/lakeserve \
 ### Index construction and compaction
 
 The [construction benchmark](construction.py) loads the same tickets, then
-merges all inputs into a single output. It tests plain tables, a message
+merges all inputs into a single output by default. It tests plain tables, a message
 index, both message and team indexes, and adding both definitions **after**
 loading. In that last case it checks that adding the definitions leaves
 the input data files and indexes unchanged. All Lakeserve runs verify the
@@ -182,3 +182,31 @@ dictionaries and remap the postings. Definitions added after loading are
 timed separately from the merge. The script checks the final active file
 count, total rows, index bytes and four cross-column results. Choose a
 fixture small enough for a single output file.
+
+### Backfill without compaction
+
+To compare the cost of adding both declarations to existing data, include
+the two materialization variants. The `*_add_pair` runs give the cost of
+building the same indexes during compaction.
+
+```sh
+python bench/lookups/construction.py --lakeserve target/fast-release/lakeserve \
+    --clickhouse /path/to/clickhouse --verify-iceberg --out materialize.json \
+    --variants ls_materialize_pair ch_materialize_pair ls_add_pair ch_add_pair
+```
+
+Each `*_materialize_pair` run starts with plain data, adds both definitions
+and keeps the file or part count constant. The `materialize` timer covers
+one synchronous build. Lakeserve calls `system.materialize_index` for
+`by_message` with the source file count and byte size as limits. This
+builds one companion per file for both fields. Use at most 1,024 files.
+ClickHouse starts the merge scheduler with ordinary merges limited to one
+byte and runs both `MATERIALIZE INDEX` actions in one mutation with
+`mutations_sync=1`.
+
+Outside the timer, the script checks row counts, both indexes and the four
+cross-column queries and their plans. For Lakeserve it also compares the
+Parquet paths and SHA-256 hashes, checks each Puffin footer, runs
+`SHOW INDEXES EXTENDED VERIFY` and confirms that materializing `by_team`
+again creates no snapshot. With `--verify-iceberg`, DuckDB reads every
+snapshot and compares the final rows with the generated input.
