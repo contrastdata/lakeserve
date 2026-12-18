@@ -42,6 +42,17 @@ impl WriterCompletions {
         Ok(out)
     }
 
+    /// Discard an attempt's observations, keeping only the planned identities.
+    pub fn reset(&mut self) {
+        if self.planned {
+            for (_, seen) in self.groups.values_mut() {
+                seen.clear();
+            }
+        } else {
+            self.groups.clear();
+        }
+    }
+
     pub fn observe(&mut self, meta: &CommitMeta) -> Result<()> {
         if meta.writer_partitions == 0 && meta.writer_id.is_empty() && self.metadata_only {
             return Ok(());
@@ -128,7 +139,11 @@ mod tests {
         tracker.observe(&completion("a", 0, 1))?;
         assert!(tracker.finish().is_err());
         assert!(tracker.observe(&completion("c", 0, 1)).is_err());
+        tracker.reset();
         tracker.observe(&completion("b", 0, 1))?;
+        assert!(tracker.finish().is_err());
+        assert!(tracker.observe(&completion("c", 0, 1)).is_err());
+        tracker.observe(&completion("a", 0, 1))?;
         tracker.finish()
     }
 }

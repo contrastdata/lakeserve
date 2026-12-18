@@ -85,8 +85,8 @@ use self::split::{Split, split_files};
 use self::spread::Read;
 pub(crate) use self::stages::strip_orphaned_dynamic_filters;
 use self::stages::{PlannedExchange, StagePlan, encode_stage};
-pub(crate) use self::write::small_write;
 use self::write::writer_partitions;
+pub(crate) use self::write::{Buffered, keep_writer_here, small_write};
 use crate::cluster::Cluster;
 use crate::fingerprint::build_fingerprint;
 use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
@@ -494,7 +494,10 @@ pub(crate) fn distribute_summarizing(
     }
     let lakeserve = LakeserveOptions::of(config)?;
     let options = &lakeserve.distributed;
-    if let Some(why) = kept_here(&workers, &plan, options)? {
+    let buffered = Buffered::of(&plan, options);
+    if buffered.is_none()
+        && let Some(why) = kept_here(&workers, &plan, options)?
+    {
         return Ok(Distributed::Unplaced(why, None));
     }
     let query = Arc::new(Query {
@@ -504,6 +507,12 @@ pub(crate) fn distribute_summarizing(
         options: cluster.changed_options(config),
         shared_sent: Default::default(),
     });
+    if let Some(buffered) = buffered {
+        return match buffered.place(query, &workers, options)? {
+            Some(placed) => Distributed::placed(&plan, placed, PlacementClass::SingleWorker),
+            None => Ok(Distributed::Unplaced(Unplaced::SmallWrite, None)),
+        };
+    }
     // The joins that keep the tables they build tell them by the rows of the exchanges and
     // stages that they read, as the parts of plans that keep their rows do: by the fingerprints
     // of the query, if it carries them.
@@ -726,7 +735,13 @@ pub(crate) fn classify(
     plan: &Arc<dyn ExecutionPlan>,
     options: &DistributedOptions,
 ) -> Result<Classification> {
-    if kept_here(&compatible_workers(cluster), plan, options)?.is_some() {
+    let workers = compatible_workers(cluster);
+    if !workers.is_empty() && Buffered::of(plan, options).is_some() {
+        return Ok(Classification {
+            class: PlacementClass::SingleWorker,
+        });
+    }
+    if kept_here(&workers, plan, options)?.is_some() {
         return Ok(Classification::local());
     }
     let workers = expected_workers(cluster, plan, options)?;

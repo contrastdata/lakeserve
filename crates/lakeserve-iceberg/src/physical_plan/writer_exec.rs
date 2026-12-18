@@ -285,7 +285,10 @@ impl IcebergWriterExec {
             .map(|(_, name)| name.to_owned())
             .collect();
         Ok(Self {
-            writer_id: uuid::Uuid::new_v4().to_string(),
+            writer_id: options
+                .buffered_writer_id
+                .unwrap_or_else(uuid::Uuid::new_v4)
+                .to_string(),
             input,
             table_url,
             partition_columns,

@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::Partitioning;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -10,11 +12,167 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use lakeserve_common::storage_credentials::is_scoped_scheme;
+use lakeserve_common_datafusion::session::topology::Role;
+use lakeserve_execution::options::DistributedOptions;
+use lakeserve_iceberg::physical_plan::{IcebergCommitExec, IcebergWriterExec};
+use lakeserve_mesh::WorkerInfo;
 use lakeserve_physical_plan::repartition::ExplicitRepartitionExec;
 
 use super::placement::Assignment;
 use super::qualify::is_writer;
-use super::{SingleWorkerScans, replace_children};
+use super::{SingleWorkerScans, encode_stage, qualify, replace_children};
+use crate::cluster::Cluster;
+use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
+use crate::query::Query;
+use crate::stage_input::StageInputExec;
+
+/// A lone writer pays for an extra transfer without gaining parallelism. Keep
+/// writing here while the coordinator has spare capacity, leaving one core for
+/// input and publication. Under load share the jobs in proportion to capacity.
+pub(crate) fn keep_writer_here(
+    cluster: &Cluster,
+    plan: &Arc<dyn ExecutionPlan>,
+    options: &DistributedOptions,
+    running: usize,
+    cores: usize,
+) -> bool {
+    if Buffered::of(plan, options).is_none() {
+        return false;
+    }
+    let local = cores.saturating_sub(1).max(1);
+    if running < local {
+        return true;
+    }
+    let workers = super::compatible_workers(cluster);
+    let capacity = workers
+        .iter()
+        .map(|w| w.cores.max(1) as usize)
+        .sum::<usize>();
+    let busy = occupied(cluster, &workers).iter().sum::<usize>();
+    busy * local >= running * capacity
+}
+
+fn occupied(cluster: &Cluster, workers: &[WorkerInfo]) -> Vec<usize> {
+    let reports = if workers.iter().any(|w| w.coordinators > 1) {
+        cluster.routing()
+    } else {
+        Default::default()
+    };
+    cluster.load().running_on(workers, &reports)
+}
+
+/// A buffered job is a single replayable source and its entire physical writer.
+/// Move it as a unit: splitting at IPC boundaries would multiply small files,
+/// break clustering and change the partition completions expected at publication.
+pub(crate) struct Buffered<'a> {
+    commit: Option<&'a Arc<dyn ExecutionPlan>>,
+    writer: &'a Arc<dyn ExecutionPlan>,
+    input: crate::write_input::Source,
+    id: uuid::Uuid,
+    bytes: u64,
+}
+
+impl<'a> Buffered<'a> {
+    pub(crate) fn of(
+        plan: &'a Arc<dyn ExecutionPlan>,
+        options: &DistributedOptions,
+    ) -> Option<Self> {
+        let minimum = options.buffered_write_min_size?;
+        let commit = plan.downcast_ref::<IcebergCommitExec>();
+        let writer = qualify::without_coalesce(commit.map_or(plan, IcebergCommitExec::input));
+        let write = writer.downcast_ref::<IcebergWriterExec>()?;
+        let id = write.options().buffered_writer_id?;
+        let location = write.write_context().data_location().ok()?;
+        if is_scoped_scheme(write.table_url().scheme()) || is_scoped_scheme(location.scheme()) {
+            return None;
+        }
+        let mut scan = write.input();
+        while !scan.is::<DataSourceExec>() {
+            let children = scan.children();
+            let [child] = children.as_slice() else {
+                return None;
+            };
+            scan = child;
+        }
+        let source = scan.downcast_ref::<DataSourceExec>()?;
+        let memory = source.data_source().downcast_ref::<MemorySourceConfig>()?;
+        if memory.partitions().len() != 1
+            || source.fetch().is_some()
+            || scan.output_ordering().is_some()
+        {
+            return None;
+        }
+        let bytes = memory.partitions()[0]
+            .iter()
+            .map(crate::write_input::batch_bytes)
+            .sum::<u64>();
+        (bytes > 0 && bytes >= minimum).then_some(Self {
+            commit: commit.map(|_| plan),
+            writer,
+            id,
+            input: crate::write_input::Source {
+                scan: Arc::clone(scan),
+                rows: memory.partitions()[0]
+                    .iter()
+                    .map(|b| b.num_rows() as u64)
+                    .sum(),
+            },
+            bytes,
+        })
+    }
+
+    pub(super) fn place(
+        self,
+        query: Arc<Query>,
+        workers: &[WorkerInfo],
+        options: &DistributedOptions,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        // Input zero is the coordinator stream. Exchanges are numbered from one.
+        let stage = Arc::clone(self.writer)
+            .transform_up(|node| {
+                if !node.is::<DataSourceExec>() {
+                    return Ok(Transformed::no(node));
+                }
+                let input = StageInputExec::new(0_usize, Arc::clone(node.properties()));
+                Ok(Transformed::yes(Arc::new(input) as Arc<dyn ExecutionPlan>))
+            })?
+            .data;
+        let mode = GatherMode::Union { fetch: None };
+        let Some(encoded) = encode_stage(mode.on_worker(stage), None)? else {
+            return Ok(None);
+        };
+        // No file affinity. Prefer the least loaded worker per core, breaking
+        // ties by job so concurrent planners do not all pick the first worker.
+        let busy = occupied(&query.cluster, workers);
+        let mut order = (0..workers.len()).collect::<Vec<_>>();
+        order.rotate_left((self.id.as_u128() % workers.len() as u128) as usize);
+        let load = |i: usize| busy[i] as f64 / f64::from(workers[i].cores.max(1));
+        order.sort_by(|&a, &b| load(a).total_cmp(&load(b)));
+        let placement = Placement::Balanced {
+            ranking: order
+                .into_iter()
+                .map(|i| (workers[i].id.clone(), 0))
+                .collect(),
+            load_aware: options.single_load_aware,
+        };
+        let task = StageTask {
+            write_input: Some(self.input),
+            bytes: self.bytes,
+            ..StageTask::new(Role::WorkerWhole, placement, encoded.plan)
+        };
+        let gather = Arc::new(GatherExec::try_new(
+            query,
+            Arc::clone(self.writer),
+            mode,
+            vec![task],
+        )?);
+        Ok(Some(match self.commit {
+            Some(commit) => replace_children(Arc::clone(commit), vec![gather])?,
+            None => gather,
+        }))
+    }
+}
 
 pub(super) fn writer_partitions(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<usize>> {
     let mut writers = Vec::new();
