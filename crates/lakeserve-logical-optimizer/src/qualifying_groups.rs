@@ -15,16 +15,14 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::functions_aggregate::sum::Sum;
-use datafusion::optimizer::aggregate_state::AggregateMerge;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::Transformed;
 use datafusion_common::{Column, ExprSchema, NullEquality, Result};
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
-    Aggregate, AggregateUDF, Expr, Filter, Join, JoinType, LogicalPlan, LogicalPlanBuilder,
-    Operator, ScalarUDF,
+    Aggregate, Expr, Filter, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Operator,
 };
-use lakeserve_function::scalar::struct_function::StructFunction;
+use lakeserve_function::aggregate::sum_subtotals::SumSubtotals;
 
 use crate::scalar_subquery_window::{base_relation, column_projection, same_scan};
 
@@ -245,20 +243,10 @@ fn reuse(outer: &Aggregate) -> Option<LogicalPlan> {
         input = input.filter(predicate).ok()?;
     }
 
-    // A nondistinct SUM's state is its nullable result. Merge those states
-    // using the original input field so decimal precision widens exactly once.
-    let state = ScalarUDF::from(StructFunction::new(vec!["sum".into()]))
-        .call(vec![Expr::Column(value.clone())]);
-    let merge = AggregateUDF::from(AggregateMerge::new(
-        datafusion::functions_aggregate::sum::sum_udaf(),
-        vec![Arc::clone(field)],
-    ));
+    let total = SumSubtotals::udaf().call(vec![Expr::Column(value.clone())]);
     let name = outer.schema.field(outer.group_expr.len()).name();
     input
-        .aggregate(
-            outer.group_expr.clone(),
-            [merge.call(vec![state]).alias(name)],
-        )
+        .aggregate(outer.group_expr.clone(), [total.alias(name)])
         .ok()?
         .build()
         .ok()

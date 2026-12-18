@@ -2,9 +2,9 @@ ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, #1@1 as #1, #2@2 as #2, #3@
   SortPreservingMergeExec: [#4@4 DESC NULLS LAST, #3@3 ASC], fetch=100
     ProjectionExec: expr=[#6@0 as #0, #7@1 as #1, #8@2 as #2, #9@3 as #3, #10@4 as #4, sum(lineitem.#11)@5 as #5]
       SortExec: TopK(fetch=100), expr=[#10@4 DESC NULLS LAST, #9@3 ASC], preserve_partitioning=[true]
-        AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6, #7@1 as #7, #8@2 as #8, #9@3 as #9, #10@4 as #10], aggr=[merge(sum)(struct(lineitem.#11)) as sum(lineitem.#11)]
+        AggregateExec: mode=FinalPartitioned, gby=[#6@0 as #6, #7@1 as #7, #8@2 as #8, #9@3 as #9, #10@4 as #10], aggr=[sum_subtotals(lineitem.#11) as sum(lineitem.#11)]
           RepartitionExec: partitioning=Hash([#6@0, #7@1, #8@2, #9@3, #10@4], 64), input_partitions=32
-            AggregateExec: mode=Partial, gby=[#6@1 as #6, #7@0 as #7, #8@2 as #8, #9@4 as #9, #10@3 as #10], aggr=[merge(sum)(struct(lineitem.#11)) as sum(lineitem.#11)]
+            AggregateExec: mode=Partial, gby=[#6@1 as #6, #7@0 as #7, #8@2 as #8, #9@4 as #9, #10@3 as #10], aggr=[sum_subtotals(lineitem.#11) as sum(lineitem.#11)]
               ProjectionExec: expr=[c_custkey@4 as #7, c_name@5 as #6, o_orderkey@1 as #8, o_totalprice@2 as #10, o_orderdate@3 as #9, sum(lineitem.#12)@0 as #11]
                 HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(o_custkey@2, c_custkey@0)], projection=[sum(lineitem.#12)@0, o_orderkey@1, o_totalprice@3, o_orderdate@4, c_custkey@5, c_name@6], key_summary_min_gaps=[58971]
                   CoalescePartitionsExec
