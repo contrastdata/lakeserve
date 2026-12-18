@@ -40,6 +40,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_planner::ExtensionPlanner;
 use lakeserve_catalog::provider::CatalogProvider;
 use lakeserve_common_datafusion::logical_rewriter::LogicalRewriter;
+pub use lakeserve_distributed::{DistributedScan, ExecutionCodec, ExecutionPlacement, ScanUnit};
 use lakeserve_session::runtime::SessionExtensions;
 use lakeserve_source::datasource::DataSource;
 pub use lakeserve_spark_connect::entrypoint::{Endpoint, EndpointShutdown};
@@ -105,6 +106,7 @@ fn server_defaults() -> [(&'static str, String); 1] {
 pub struct Server {
     extensions: SessionExtensions,
     endpoints: Vec<Endpoint>,
+    codecs: Vec<Arc<dyn ExecutionCodec>>,
 }
 
 impl Server {
@@ -133,6 +135,13 @@ impl Server {
     /// Plan logical extensions the built-in planners did not handle.
     pub fn with_planner(mut self, planner: Arc<dyn ExtensionPlanner + Send + Sync>) -> Self {
         self.extensions.planners.push(planner);
+        self
+    }
+
+    /// Register a physical operator on both coordinator and worker. Its codec also
+    /// describes which instances can be split, and at which scan boundaries.
+    pub fn with_execution_codec(mut self, codec: Arc<dyn ExecutionCodec>) -> Self {
+        self.codecs.push(codec);
         self
     }
 
@@ -207,13 +216,13 @@ fn dispatch(cli: Cli, server: Server) -> Result<(), Box<dyn Error>> {
         }
         Role::Worker(args) => {
             let config = Config::load(file, &server_defaults())?;
-            worker::run(config, memory, args)
+            worker::run(config, memory, args, server.codecs)
         }
         Role::Start(args) => start::run(file, memory, args, server),
         Role::Install(args) => service::install(file, args),
         Role::Uninstall => service::uninstall(),
         Role::Client(args) => client::run(args),
-        Role::Local(args) => local::run(file, memory, args, server.extensions),
+        Role::Local(args) => local::run(file, memory, args, server),
         Role::Password(args) => start::create_password_file(
             &args.file,
             "The password that clients of the coordinator must present.",

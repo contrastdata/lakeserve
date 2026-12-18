@@ -32,7 +32,7 @@ pub(crate) fn run(
     file: Option<&Path>,
     memory: u64,
     args: LocalArgs,
-    extensions: lakeserve_session::runtime::SessionExtensions,
+    server: crate::Server,
 ) -> Result<(), Box<dyn Error>> {
     quiet_logs();
     let statements = match (&args.query, &args.file) {
@@ -73,7 +73,8 @@ pub(crate) fn run(
     // The engine of a coordinator without workers, as `lakeserve start` runs, but for its
     // endpoints: the statements run in its own session.
     let options = EngineOptions {
-        extensions,
+        extensions: server.extensions,
+        codecs: server.codecs,
         metrics_address: None,
         mesh: None,
         cleanups: CleanupWait::Running,

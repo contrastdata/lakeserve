@@ -73,7 +73,7 @@ impl DistributedJobRunner {
                 // body's rows then stand in for its scans, they are not tried again.
                 tried.extend(ctes_within(&cte.body)?);
                 let body = self.evaluate_materialized_ctes(ctx, cte.body).await?;
-                if runs_in_process(&body.plan)? {
+                if runs_in_process(&body.plan, cluster.codecs())? {
                     continue;
                 }
                 let mut reservation = MemoryConsumer::new("MaterializedCte").register(&pool);

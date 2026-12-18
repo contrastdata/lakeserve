@@ -32,7 +32,7 @@ use tokio::task::JoinSet;
 
 use super::write_tests::{commit, writer};
 use super::*;
-use crate::codec::StageCodec;
+use crate::extension::BUILTINS;
 use crate::fingerprint::build_fingerprint;
 use crate::ipc::BatchEncoder;
 use crate::proto::decode_remote_physical_plan;
@@ -273,8 +273,7 @@ async fn failed_worker_attempts_do_not_publish_their_data_files() {
                 {
                     with_policy.fetch_add(1, Ordering::SeqCst);
                 }
-                let plan =
-                    decode_remote_physical_plan(&context, &StageCodec, &request.plan).unwrap();
+                let plan = decode_remote_physical_plan(&context, &BUILTINS, &request.plan).unwrap();
                 let mut completions = WriterCompletions::for_plan(&plan).unwrap();
                 let mut output = execute_stream(plan, Arc::clone(&context)).unwrap();
                 let mut sender = control.stream;

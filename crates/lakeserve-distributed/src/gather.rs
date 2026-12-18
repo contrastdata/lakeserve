@@ -160,7 +160,7 @@ impl Placement {
         let live: Vec<WorkerInfo> = cluster
             .workers()
             .iter()
-            .filter(|w| w.id != lost)
+            .filter(|w| w.id != lost && w.build_fingerprint == cluster.codecs().fingerprint())
             .cloned()
             .collect();
         match self {

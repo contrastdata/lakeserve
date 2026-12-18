@@ -8,6 +8,8 @@
 #![expect(clippy::unwrap_used, clippy::panic)]
 
 mod common;
+#[path = "topology_parity/extensions.rs"]
+mod extensions;
 
 use std::sync::Arc;
 

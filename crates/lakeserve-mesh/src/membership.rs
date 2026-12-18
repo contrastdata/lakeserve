@@ -182,6 +182,16 @@ impl Coordinator {
         registry.workers.get(worker).map(|(_, mux)| mux.clone())
     }
 
+    /// Look up the connection and its build under one lock. A rolling upgrade may
+    /// have reused a worker ID since its task was planned.
+    pub fn compatible_worker(&self, worker: &str, fingerprint: u64) -> Option<Mux> {
+        self.registry()
+            .workers
+            .get(worker)
+            .filter(|(info, _)| info.build_fingerprint == fingerprint)
+            .map(|(_, mux)| mux.clone())
+    }
+
     /// Recent placement hints. Their expiry and publication are independent of membership.
     pub fn routing(&self) -> HashMap<String, RoutingReport> {
         self.registry()
@@ -491,10 +501,14 @@ mod tests {
         assert!(coordinator.worker("a").is_some());
         // Even a fresh report from the old connection must disappear on replacement.
         coordinator.registry().routing.get_mut("a").unwrap().0 = Instant::now();
-        let _replacement = register(address, &secret, worker("a"), &runtime)
+        let mut upgraded = worker("a");
+        upgraded.build_fingerprint = 1;
+        let _replacement = register(address, &secret, upgraded, &runtime)
             .await
             .unwrap();
         assert!(coordinator.routing().is_empty());
+        assert!(coordinator.compatible_worker("a", 0).is_none());
+        assert!(coordinator.compatible_worker("a", 1).is_some());
     }
 
     #[tokio::test]
