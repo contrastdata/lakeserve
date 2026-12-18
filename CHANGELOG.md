@@ -142,6 +142,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Under memory pressure, query threads now help return pages that other threads
+  freed. Previously those pages could stay resident long enough for the server
+  to cancel a later query that would fit on its own.
 - A statement reading a table and a related table such as `events.files` now uses the
   same catalog entry for both, even if a commit lands while the statement is planned.
   Explicit time travel still selects its own version.
