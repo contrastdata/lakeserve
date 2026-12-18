@@ -14,6 +14,8 @@ use datafusion_expr::expr::Case;
 use datafusion_expr::utils::{conjunction, disjunction, split_binary, split_conjunction};
 use datafusion_expr::{Expr, JoinType, LogicalPlan, Operator, lit};
 
+use crate::scalar_subquery_window::base_relation;
+
 #[derive(Debug)]
 pub(super) struct FactorJoinRanges;
 
@@ -37,10 +39,6 @@ impl OptimizerRule for FactorJoinRanges {
         {
             let left = join.left.schema();
             let right = join.right.schema();
-            #[cfg(debug_assertions)]
-            if filter.predicate.to_string().contains("Brand#12") {
-                eprintln!("RANGES {}", filter.predicate);
-            }
             let mut terms = split_conjunction(&filter.predicate);
             for (i, term) in terms.iter().enumerate() {
                 if !matches!(term, Expr::BinaryExpr(b) if b.op == Operator::Or) {
@@ -49,6 +47,12 @@ impl OptimizerRule for FactorJoinRanges {
                 if let Some(predicate) =
                     factor(term, left, right).or_else(|| factor(term, right, left))
                 {
+                    // The benefit comes from reading fewer columns into a binary
+                    // join. Do not change which predicates can move through
+                    // another join, or the estimates used to reorder it.
+                    if base_relation(&join.left).is_none() || base_relation(&join.right).is_none() {
+                        return Ok(Transformed::no(plan));
+                    }
                     terms[i] = &predicate;
                     if let Some(predicate) = conjunction(terms.into_iter().cloned()) {
                         let mut filter = filter.clone();
