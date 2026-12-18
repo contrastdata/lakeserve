@@ -103,7 +103,11 @@ pub(in crate::physical_plan) fn plan_memory_write(
     );
     let adaptive = adaptive_compression(&properties)? && codec != Compression::UNCOMPRESSED;
     let trial = largest >= MIN_SAMPLE_ROWS && adaptive;
-    let sample = if range || trial { input.values() } else { None };
+    let sample = if range || trial {
+        input.values(range)
+    } else {
+        None
+    };
     if adaptive {
         let mut encoding = SampledEncoding::default();
         if trial
@@ -119,9 +123,11 @@ pub(in crate::physical_plan) fn plan_memory_write(
             if partitions.as_ref().is_some_and(|keys| keys.len() > 1) {
                 encoding.plain = plain_columns(&props, &schema, Some(sample));
             }
-            let (columns, encoded) = measure(&props, sample);
-            encoding.uncompressed = columns;
-            if let Some(size) = encoded {
+            let default_level = options.compression_level(&properties).is_none();
+            let measured = measure(&props, sample, default_level);
+            encoding.uncompressed = measured.uncompressed;
+            encoding.fast_zstd = measured.fast_zstd;
+            if let Some(size) = measured.bytes {
                 bytes = (size as u64).saturating_mul(rows as u64) / sample.num_rows() as u64;
             }
         }
@@ -312,9 +318,16 @@ impl<'a> ResidentInput<'a> {
         })
     }
 
-    fn values(&self) -> Option<RecordBatch> {
+    fn values(&self, range: bool) -> Option<RecordBatch> {
         let width = (self.decoded as usize).div_ceil(self.rows).max(1);
-        let length = (SAMPLE_BYTES / width / VALUE_WINDOWS).min(WINDOW_ROWS);
+        // The compression trial needs 4096 rows. Keep the larger sample for
+        // range planning, which uses it to place split points.
+        let limit = if range {
+            WINDOW_ROWS
+        } else {
+            MIN_SAMPLE_ROWS / VALUE_WINDOWS
+        };
+        let length = (SAMPLE_BYTES / width / VALUE_WINDOWS).min(limit);
         self.sample(&self.schema, &self.indices, VALUE_WINDOWS, length)
     }
 
@@ -443,7 +456,7 @@ mod tests {
         );
         assert!(
             source
-                .values()
+                .values(false)
                 .is_none_or(|batch| batch.num_rows() < MIN_SAMPLE_ROWS)
         );
         let computed: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
@@ -558,13 +571,16 @@ mod tests {
                     Arc::clone(&schema),
                     Some(vec![1]),
                 )?;
-                let Some(sample) = ResidentInput::new(&input).and_then(|input| input.values())
+                let Some(sample) = ResidentInput::new(&input).and_then(|input| input.values(false))
                 else {
                     return datafusion_common::internal_err!("expected resident input");
                 };
-                assert_eq!(sample.num_rows(), WINDOW_ROWS * VALUE_WINDOWS);
+                assert_eq!(sample.num_rows(), MIN_SAMPLE_ROWS);
                 assert_eq!(sample.num_columns(), 1);
-                assert_eq!(!measure(&props, &sample).0.is_empty(), skip);
+                assert_eq!(
+                    !measure(&props, &sample, true).uncompressed.is_empty(),
+                    skip
+                );
             }
         }
         Ok(())
