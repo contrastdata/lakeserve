@@ -1,14 +1,20 @@
-//! Declares the order that Parquet files' metadata proves for the scans whose order a sort uses.
+//! Declares the order that Parquet files' metadata proves for the scans whose order a limited sort
+//! uses.
 //!
 //! The listing planner gives each file the ordering its metadata proves (see
 //! `PartitionedFile::ordering`) but declares none for the scan: an ordered scan keeps its files'
 //! order across its partitions, so it gives up the row-group balancing, bucket grouping and
 //! distributed splitting that an unordered one gets, sorted above or not. [`DeclareFileOrdering`]
-//! declares the files' common ordering only for a scan below a sort, or below an operator that
-//! requires its input sorted (a window), that the ordering satisfies, with the files of each
-//! partition in the order their statistics prove, so that the enforcement of sorting removes the
-//! sort or adds none. [`DropUnusedFileOrdering`] takes the ordering back from a scan whose
-//! rows a later exchange or sort reorders anyway.
+//! declares the files' common ordering only for a scan below a sort with a limit that the ordering
+//! satisfies, with the files of each partition in the order their statistics prove, so that the
+//! enforcement of sorting replaces the sort with a merge of the scan's partitions that stops at
+//! the limit. [`FinishFileOrdering`] takes the ordering back from a scan whose rows a later
+//! exchange or sort reorders anyway, and buffers the partitions of one whose order a merge uses.
+//!
+//! Only a limited sort: a merge reads the partitions of an ordered scan one after another, each
+//! holding the keys after the last's, so a scan that the merge reads to its end runs as if on
+//! one thread, where an unordered one and its sorts run on all of them. A limit stops the merge
+//! early instead.
 
 use std::sync::Arc;
 
@@ -19,14 +25,16 @@ use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
-    EquivalenceProperties, LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortExpr,
+    EquivalenceProperties, LexOrdering, LexRequirement, PhysicalSortExpr,
 };
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
     SortOrderPushdownResult,
@@ -36,10 +44,10 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::{DataSource, DataSourceExec};
 
-/// Declares, for a Parquet scan below a sort or an operator that requires its input sorted, the
-/// ordering that its files' metadata proves, if that ordering satisfies the sort and the files'
-/// statistics prove each partition reads its files in it. Runs before the enforcement of
-/// distribution and sorting, which then removes the sort or adds none.
+/// Declares, for a Parquet scan below a sort with a limit, the ordering that its files' metadata
+/// proves, if that ordering satisfies the sort and the files' statistics prove each partition
+/// reads its files in it. Runs before the enforcement of distribution and sorting, which then
+/// removes the sort.
 ///
 /// DataFusion's `enable_sort_pushdown` turns it off.
 #[derive(Debug, Default)]
@@ -55,17 +63,10 @@ impl PhysicalOptimizerRule for DeclareFileOrdering {
             return Ok(plan);
         }
         plan.transform_up(|plan| {
-            let required = if let Some(sort) = plan.downcast_ref::<SortExec>() {
-                Some(LexRequirement::from(sort.expr().clone()))
-            } else if let [Some(OrderingRequirements::Hard(alternatives))] =
-                &plan.required_input_ordering()[..]
-            {
-                alternatives.first().cloned()
-            } else {
-                None
-            };
-            let ordered = match (&required, &plan.children()[..]) {
-                (Some(required), [input]) => ordered_input(input, required)?,
+            let ordered = match plan.downcast_ref::<SortExec>() {
+                Some(sort) if sort.fetch().is_some() => {
+                    ordered_input(sort.input(), &LexRequirement::from(sort.expr().clone()))?
+                }
                 _ => None,
             };
             match ordered {
@@ -85,20 +86,38 @@ impl PhysicalOptimizerRule for DeclareFileOrdering {
     }
 }
 
-/// Takes back an ordering that [`DeclareFileOrdering`] declared from a scan whose rows a sort or
-/// an exchange that does not keep their order reads, when the enforcement of distribution and
-/// sorting kept the sort: the scan's order does nothing for the plan then, and would cost the
-/// scan the parallelism of an unordered one.
+/// Runs after the enforcement of distribution and sorting, on the scans whose ordering
+/// [`DeclareFileOrdering`] declared:
+///
+/// - Takes the ordering back from a scan whose rows a sort or an exchange that does not keep
+///   their order reads, when the enforcement kept the sort: the scan's order does nothing for the
+///   plan then, and would cost the scan the parallelism of an unordered one.
+/// - Buffers the partitions of a scan that a merge reads, up to DataFusion's
+///   `sort_pushdown_buffer_capacity` bytes each, as DataFusion's sort pushdown does where it
+///   removes a sort below a merge: the merge reads the first partition while the others read
+///   ahead, as their sorts would have. The limit that the merge pushes to the scan bounds each
+///   buffer by the rows that the sort it replaces held.
 #[derive(Debug, Default)]
-pub struct DropUnusedFileOrdering;
+pub struct FinishFileOrdering;
 
-impl PhysicalOptimizerRule for DropUnusedFileOrdering {
+impl PhysicalOptimizerRule for FinishFileOrdering {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let capacity = config.execution.sort_pushdown_buffer_capacity;
         plan.transform_up(|plan| {
+            if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
+                let input = merge.input();
+                if input.output_partitioning().partition_count() > 1
+                    && declared_scan(input, &mut vec![]).is_some()
+                {
+                    let buffered = Arc::new(BufferExec::new(Arc::clone(input), capacity));
+                    return Ok(Transformed::yes(with_child(plan, buffered)?));
+                }
+                return Ok(Transformed::no(plan));
+            }
             let reorders = if let Some(sort) = plan.downcast_ref::<SortExec>() {
                 // A sort that its input's order starts does less work for it.
                 let first = sort.expr().first().clone();
@@ -124,7 +143,7 @@ impl PhysicalOptimizerRule for DropUnusedFileOrdering {
     }
 
     fn name(&self) -> &str {
-        "DropUnusedFileOrdering"
+        "FinishFileOrdering"
     }
 
     fn schema_check(&self) -> bool {
@@ -364,22 +383,29 @@ fn marked(mut config: FileScanConfig) -> FileScanConfig {
     config
 }
 
-/// `plan` without the ordering that [`DeclareFileOrdering`] declared for the Parquet scan it
-/// passes on; `None` if it passes on no such scan.
-fn unordered(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    let mut path = vec![];
-    let Some((scan, config)) = file_scan(plan, &mut path) else {
-        return Ok(None);
-    };
+/// The Parquet scan that `plan` passes on, through the plans of `path`, top first, if
+/// [`DeclareFileOrdering`] declared its ordering.
+fn declared_scan<'a>(
+    plan: &'a Arc<dyn ExecutionPlan>,
+    path: &mut Vec<&'a Arc<dyn ExecutionPlan>>,
+) -> Option<(&'a DataSourceExec, &'a FileScanConfig)> {
+    let (scan, config) = file_scan(plan, path)?;
     let declared = !config.output_ordering.is_empty()
         && config
             .file_groups
             .iter()
             .flat_map(FileGroup::iter)
             .all(|file| file.extensions.get::<DeclaredFileOrdering>().is_some());
-    if !declared {
+    declared.then_some((scan, config))
+}
+
+/// `plan` without the ordering that [`DeclareFileOrdering`] declared for the Parquet scan it
+/// passes on; `None` if it passes on no such scan.
+fn unordered(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let mut path = vec![];
+    let Some((scan, config)) = declared_scan(plan, &mut path) else {
         return Ok(None);
-    }
+    };
     let mut config = config.clone();
     config.output_ordering.clear();
     let mut plan: Arc<dyn ExecutionPlan> =
@@ -444,8 +470,9 @@ mod tests {
         DataSourceExec::from_data_source(config)
     }
 
+    /// A sort, limited as a `LIMIT` limits it, of `input`.
     fn sort(input: Arc<dyn ExecutionPlan>, nulls_first: bool) -> Arc<dyn ExecutionPlan> {
-        Arc::new(SortExec::new(ascending(nulls_first), input))
+        Arc::new(SortExec::new(ascending(nulls_first), input).with_fetch(Some(10)))
     }
 
     /// The scan below `plan`'s unary operators.
@@ -513,10 +540,16 @@ mod tests {
         // No sort above the scan.
         let config = declare(scan(vec![vec![file("a", 0, 9)]]));
         assert!(config.output_ordering.is_empty());
+        // A sort without a limit, which reads every row.
+        let unlimited = Arc::new(SortExec::new(
+            ascending(false),
+            scan(vec![vec![file("a", 0, 9), file("b", 10, 19)]]),
+        ));
+        assert!(declare(unlimited).output_ordering.is_empty());
     }
 
     #[test]
-    fn an_order_that_an_exchange_drops_is_taken_back() {
+    fn an_order_that_an_exchange_drops_is_taken_back_and_one_a_merge_uses_is_buffered() {
         let ordered = declare(sort(
             scan(vec![vec![file("a", 0, 9)], vec![file("b", 10, 19)]]),
             false,
@@ -531,7 +564,7 @@ mod tests {
                 .unwrap(),
             ) as Arc<dyn ExecutionPlan>
         };
-        let plan = DropUnusedFileOrdering
+        let plan = FinishFileOrdering
             .optimize(
                 sort(exchange(ordered.clone()), false),
                 &ConfigOptions::default(),
@@ -542,21 +575,25 @@ mod tests {
         // A declared ordering stays.
         let mut declared = scan_of(&scan(vec![vec![file("a", 0, 9)], vec![file("b", 10, 19)]]));
         declared.output_ordering = vec![ascending(false)];
-        let plan = DropUnusedFileOrdering
+        let plan = FinishFileOrdering
             .optimize(sort(exchange(declared), false), &ConfigOptions::default())
             .unwrap();
         assert!(!scan_of(&plan).output_ordering.is_empty());
 
-        // So does one that a merge of the scan's partitions uses.
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(
-            datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec::new(
-                ascending(false),
-                DataSourceExec::from_data_source(ordered),
-            ),
-        );
-        let plan = DropUnusedFileOrdering
+        // So does one that a merge of the scan's partitions uses, its partitions buffered.
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortPreservingMergeExec::new(
+            ascending(false),
+            DataSourceExec::from_data_source(ordered),
+        ));
+        let plan = FinishFileOrdering
             .optimize(plan, &ConfigOptions::default())
             .unwrap();
         assert!(!scan_of(&plan).output_ordering.is_empty());
+        assert!(plan.children()[0].is::<BufferExec>());
+        // Once.
+        let again = FinishFileOrdering
+            .optimize(Arc::clone(&plan), &ConfigOptions::default())
+            .unwrap();
+        assert!(Arc::ptr_eq(&plan, &again));
     }
 }

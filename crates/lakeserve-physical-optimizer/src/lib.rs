@@ -29,7 +29,7 @@ use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::collect_small_builds::CollectSmallBuilds;
 use crate::empty_inputs::PropagateEmptyInputs;
 use crate::explicit_repartition::RewriteExplicitRepartition;
-use crate::file_ordering::{DeclareFileOrdering, DropUnusedFileOrdering};
+use crate::file_ordering::{DeclareFileOrdering, FinishFileOrdering};
 use crate::filter_pushdown::PostFilterPushdown;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
@@ -150,7 +150,7 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(OffsetSafeRequirements {
         local_parallelism: options.local_parallelism,
     }));
-    rules.push(Arc::new(DropUnusedFileOrdering));
+    rules.push(Arc::new(FinishFileOrdering));
     rules.push(Arc::new(NarrowAggregatePartitioning));
     rules.push(Arc::new(scan_partitions::OptimizeScanPartitions));
     rules.push(Arc::new(CombinePartialFinalAggregate::new()));

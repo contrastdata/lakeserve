@@ -84,7 +84,7 @@ fn set_target_partitions(tables: &Tables, partitions: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sort_by_the_order_of_sorted_row_groups_is_dropped() -> Result<()> {
+async fn a_limited_sort_by_the_order_of_sorted_row_groups_is_dropped() -> Result<()> {
     let tables = Tables::new()?;
     let root = tables.dir.path();
     let groups = [
@@ -98,8 +98,15 @@ async fn a_sort_by_the_order_of_sorted_row_groups_is_dropped() -> Result<()> {
 
     // Spark sorts ascending with NULLs first; `k` has none, so the file's NULLs-last order is
     // the same order.
-    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k")).await?;
+    let sql = format!("SELECT k FROM {table} ORDER BY k LIMIT 1000");
+    let (plan, rows) = run(&tables, &sql).await?;
     assert!(!sorts(&plan), "{plan}");
+    assert_eq!(rows, numbers(0..100));
+
+    // A sort without a limit reads every row: it keeps its sort, and the scan its parallelism.
+    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k")).await?;
+    assert!(sorts(&plan), "{plan}");
+    assert!(!ordered_scan(&plan), "{plan}");
     assert_eq!(rows, numbers(0..100));
 
     let (plan, rows) = run(
@@ -115,11 +122,12 @@ async fn a_sort_by_the_order_of_sorted_row_groups_is_dropped() -> Result<()> {
     assert!(!sorts(&plan), "{plan}");
     assert_eq!(rows, ["400", "420", "440"]);
 
-    // A window over the file's order needs no sort either.
+    // So does a window, which reads every row.
     let sql =
         format!("SELECT k, k - lag(k) OVER (ORDER BY k) FROM {table} WHERE k BETWEEN 10 AND 12");
     let (plan, rows) = run(&tables, &sql).await?;
-    assert!(!sorts(&plan), "{plan}");
+    assert!(sorts(&plan), "{plan}");
+    assert!(!ordered_scan(&plan), "{plan}");
     assert_eq!(rows, ["10|", "11|1", "12|1"]);
 
     // A file sorted ascending does not read descending.
@@ -155,7 +163,8 @@ async fn sorted_row_groups_out_of_order_keep_the_sort() -> Result<()> {
     let (plan, rows) = run(&tables, &sql).await?;
     assert!(sorts(&plan), "{plan}");
     assert_eq!(rows, ["1", "2"]);
-    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k")).await?;
+    let sql = format!("SELECT k FROM {table} ORDER BY k LIMIT 10");
+    let (plan, rows) = run(&tables, &sql).await?;
     assert!(sorts(&plan), "{plan}");
     assert_eq!(rows, ["1", "2", "7", "8"]);
     Ok(())
@@ -182,7 +191,8 @@ async fn files_are_read_in_the_order_their_statistics_prove() -> Result<()> {
 
     for partitions in [1, 4] {
         set_target_partitions(&tables, partitions);
-        let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k")).await?;
+        let sql = format!("SELECT k FROM {table} ORDER BY k LIMIT 1000");
+        let (plan, rows) = run(&tables, &sql).await?;
         assert!(!sorts(&plan), "{partitions}: {plan}");
         assert_eq!(rows, numbers(0..100), "{partitions}: {plan}");
         let sql = format!("SELECT k FROM {table} ORDER BY k LIMIT 2");
@@ -212,7 +222,8 @@ async fn overlapping_files_read_in_one_partition_keep_the_sort() -> Result<()> {
     let table = format!("parquet.`{}`", root.display());
 
     set_target_partitions(&tables, 1);
-    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k")).await?;
+    let sql = format!("SELECT k FROM {table} ORDER BY k LIMIT 1000");
+    let (plan, rows) = run(&tables, &sql).await?;
     assert!(sorts(&plan), "{plan}");
     assert!(!ordered_scan(&plan), "{plan}");
     assert_eq!(rows, numbers(0..100));
@@ -240,13 +251,17 @@ async fn nulls_drop_a_sort_only_where_the_file_places_them() -> Result<()> {
 
     let mut expected = numbers(0..5);
     expected.extend(["".to_string(), "".to_string(), "".to_string()]);
-    let sql = format!("SELECT k FROM {table} ORDER BY k NULLS LAST");
+    let sql = format!("SELECT k FROM {table} ORDER BY k NULLS LAST LIMIT 10");
     let (plan, rows) = run(&tables, &sql).await?;
     assert!(!sorts(&plan), "{plan}");
     assert_eq!(rows, expected);
 
     // Spark's default places NULLs first, where the file does not.
-    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k")).await?;
+    let (plan, rows) = run(
+        &tables,
+        &format!("SELECT k FROM {table} ORDER BY k LIMIT 10"),
+    )
+    .await?;
     assert!(sorts(&plan), "{plan}");
     expected.rotate_right(3);
     assert_eq!(rows, expected);
@@ -301,8 +316,11 @@ async fn a_file_split_into_ranges_merges_in_order() -> Result<()> {
         .optimizer
         .repartition_file_min_size = 0;
 
-    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k")).await?;
+    // The merge reads the ranges' partitions in turn, each buffered ahead of it.
+    let sql = format!("SELECT k FROM {table} ORDER BY k LIMIT 20000");
+    let (plan, rows) = run(&tables, &sql).await?;
     assert!(!sorts(&plan), "{plan}");
+    assert!(plan.contains("BufferExec"), "{plan}");
     assert_eq!(rows, numbers(0..16_000), "{plan}");
     let sql = format!("SELECT k FROM {table} WHERE k % 1000 = 999 ORDER BY k LIMIT 3");
     let (plan, rows) = run(&tables, &sql).await?;
@@ -325,7 +343,7 @@ async fn floating_point_keys_keep_the_sort() -> Result<()> {
 
     let (plan, rows) = run(
         &tables,
-        &format!("SELECT k FROM {table} ORDER BY k NULLS LAST"),
+        &format!("SELECT k FROM {table} ORDER BY k NULLS LAST LIMIT 10"),
     )
     .await?;
     assert!(sorts(&plan), "{plan}");
