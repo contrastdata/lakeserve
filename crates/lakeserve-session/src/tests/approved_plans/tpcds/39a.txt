@@ -4,14 +4,14 @@ MaterializedCteExec: name=inv
       FilterExec: CASE WHEN __common_expr_5@0 THEN 0 ELSE stddev(inventory.#13)@5 / CASE WHEN __common_expr_5@0 THEN CAST(raise_error(Division by zero) AS Float64) ELSE avg(inventory.#13)@6 END END > 1, projection=[avg(inventory.#13)@6, #14@1, #15@2, #16@3, #17@4, stddev(inventory.#13)@5]
         ProjectionExec: expr=[avg(inventory.#13)@5 = 0 as __common_expr_5, #14@0 as #14, #15@1 as #15, #16@2 as #16, #17@3 as #17, stddev(inventory.#13)@4 as stddev(inventory.#13), avg(inventory.#13)@5 as avg(inventory.#13)]
           AggregateExec: mode=SinglePartitioned, gby=[#14@3 as #14, #15@2 as #15, #16@1 as #16, #17@4 as #17], aggr=[stddev(inventory.#13), avg(inventory.#13)]
-            ProjectionExec: expr=[CAST(inv_quantity_on_hand@6 AS Float64) as __common_expr_3, i_item_sk@2 as #16, w_warehouse_sk@0 as #15, w_warehouse_name@1 as #14, d_moy@4 as #17]
-              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(w_warehouse_sk@0, inv_warehouse_sk@4)], projection=[w_warehouse_sk@0, w_warehouse_name@1, i_item_sk@2, d_date_sk@3, d_moy@4, inv_date_sk@5, inv_quantity_on_hand@7], key_summaries=off
+            ProjectionExec: expr=[CAST(inv_quantity_on_hand@0 AS Float64) as __common_expr_3, i_item_sk@1 as #16, w_warehouse_sk@2 as #15, w_warehouse_name@3 as #14, d_moy@4 as #17]
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(w_warehouse_sk@0, inv_warehouse_sk@2)], projection=[inv_quantity_on_hand@5, i_item_sk@2, w_warehouse_sk@0, w_warehouse_name@1, d_moy@3], key_summaries=off
                 DataSourceExec: projection=[w_warehouse_sk, w_warehouse_name], file_type=parquet
-                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, inv_item_sk@3)], projection=[i_item_sk@0, d_date_sk@1, d_moy@2, inv_date_sk@3, inv_warehouse_sk@5, inv_quantity_on_hand@6], key_summaries=off
+                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(i_item_sk@0, inv_item_sk@1)], projection=[i_item_sk@0, d_moy@1, inv_warehouse_sk@3, inv_quantity_on_hand@4], key_summaries=off
                   RepartitionExec: partitioning=Hash([i_item_sk@0], 64), input_partitions=3
                     DataSourceExec: projection=[i_item_sk], file_type=parquet
-                  RepartitionExec: partitioning=Hash([inv_item_sk@3], 64), input_partitions=64
-                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, inv_date_sk@0)]
+                  RepartitionExec: partitioning=Hash([inv_item_sk@1], 64), input_partitions=64
+                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(d_date_sk@0, inv_date_sk@0)], projection=[d_moy@1, inv_item_sk@3, inv_warehouse_sk@4, inv_quantity_on_hand@5]
                       DataSourceExec: projection=[d_date_sk, d_moy], file_type=parquet, predicate=d_year@6 = 1998 AND d_moy@8 IN (SET) ([4, 5]), pruning_predicate=d_year_null_count@2 != row_count@3 AND d_year_min@0 <= 1998 AND 1998 <= d_year_max@1 AND (d_moy_null_count@6 != row_count@3 AND d_moy_min@4 <= 4 AND 4 <= d_moy_max@5 OR d_moy_null_count@6 != row_count@3 AND d_moy_min@4 <= 5 AND 5 <= d_moy_max@5), required_guarantees=[d_moy in (4, 5), d_year in (1998)]
                       DataSourceExec: projection=[inv_date_sk, inv_item_sk, inv_warehouse_sk, inv_quantity_on_hand], file_type=parquet, predicate=DynamicFilter [ empty ] AND DynamicFilter [ empty ] AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible
   SortPreservingMergeExec: [#18@0 ASC, #19@1 ASC, #20@2 ASC, #21@3 ASC, #22@4 ASC, #23@7 ASC, #24@8 ASC, #25@9 ASC]

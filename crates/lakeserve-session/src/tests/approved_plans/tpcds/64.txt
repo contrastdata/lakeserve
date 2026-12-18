@@ -86,15 +86,16 @@ MaterializedCteExec: name=cross_sales
             DataSourceExec: projection=[i_item_sk@0 as #2, i_product_name@21 as #0], file_type=parquet, predicate=i_color@17 IN (SET) ([maroon, burnished, dim, steel, navajo, chocolate]) AND i_current_price@5 >= 36.00 AND i_current_price@5 <= 45.00 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=(i_color_null_count@2 != row_count@3 AND i_color_min@0 <= maroon AND maroon <= i_color_max@1 OR i_color_null_count@2 != row_count@3 AND i_color_min@0 <= burnished AND burnished <= i_color_max@1 OR i_color_null_count@2 != row_count@3 AND i_color_min@0 <= dim AND dim <= i_color_max@1 OR i_color_null_count@2 != row_count@3 AND i_color_min@0 <= steel AND steel <= i_color_max@1 OR i_color_null_count@2 != row_count@3 AND i_color_min@0 <= navajo AND navajo <= i_color_max@1 OR i_color_null_count@2 != row_count@3 AND i_color_min@0 <= chocolate AND chocolate <= i_color_max@1) AND i_current_price_null_count@5 != row_count@3 AND i_current_price_max@4 >= 36.00 AND i_current_price_null_count@5 != row_count@3 AND i_current_price_min@6 <= 45.00, required_guarantees=[i_color in (burnished, chocolate, dim, maroon, navajo, steel)]
   ProjectionExec: expr=[CAST(#63@0 AS LargeUtf8) as #63, CAST(#64@1 AS LargeUtf8) as #64, CAST(#65@2 AS LargeUtf8) as #65, CAST(#66@3 AS LargeUtf8) as #66, CAST(#67@4 AS LargeUtf8) as #67, CAST(#68@5 AS LargeUtf8) as #68, CAST(#69@6 AS LargeUtf8) as #69, CAST(#70@7 AS LargeUtf8) as #70, CAST(#71@8 AS LargeUtf8) as #71, CAST(#72@9 AS LargeUtf8) as #72, CAST(#73@10 AS LargeUtf8) as #73, #74@11 as #74, #75@12 as #75, #76@13 as #76, #77@14 as #77, #78@15 as #78, #79@16 as #79, #80@17 as #80, #81@18 as #81, #82@19 as #82, #83@20 as #83]
     RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=1, maintains_sort_order=true
-      SortPreservingMergeExec: [#63@0 ASC, #64@1 ASC, #83@20 ASC, #32@21 ASC, #84@22 ASC]
-        SortExec: expr=[#63@0 ASC, #64@1 ASC, #83@20 ASC, #76@13 ASC, #79@16 ASC], preserve_partitioning=[true]
-          ProjectionExec: expr=[#1@0 as #63, #5@1 as #64, #7@2 as #65, #9@3 as #66, #11@4 as #67, #13@5 as #68, #15@6 as #69, #17@7 as #70, #19@8 as #71, #21@9 as #72, #23@10 as #73, #25@11 as #74, #30@12 as #75, #32@13 as #76, #34@14 as #77, #36@15 as #78, #84@16 as #79, #85@17 as #80, #86@18 as #81, #87@19 as #82, #88@20 as #83, #32@13 as #32, #84@16 as #84]
-            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#3@1, #89@0), (#5@2, #90@1), (#7@3, #91@2)], filter=#88@1 <= #30@0, projection=[#1@0, #5@2, #7@3, #9@4, #11@5, #13@6, #15@7, #17@8, #19@9, #21@10, #23@11, #25@12, #30@13, #32@14, #34@15, #36@16, #84@22, #85@23, #86@24, #87@20, #88@21]
-              CoalescePartitionsExec
-                FilterExec: #25@12 = 2000
-                  ProjectionExec: expr=[#1@0 as #1, #3@1 as #3, #5@2 as #5, #7@3 as #7, #9@4 as #9, #11@5 as #11, #13@6 as #13, #15@7 as #15, #17@8 as #17, #19@9 as #19, #21@10 as #21, #23@11 as #23, #25@12 as #25, #30@15 as #30, #32@16 as #32, #34@17 as #34, #36@18 as #36]
-                    MaterializedCteScanExec: name=cross_sales
-              ProjectionExec: expr=[#3@0 as #89, #5@1 as #90, #7@2 as #91, #25@3 as #87, #30@4 as #88, #32@5 as #84, #34@6 as #85, #36@7 as #86]
-                FilterExec: #25@3 = 2001
-                  ProjectionExec: expr=[#3@1 as #3, #5@2 as #5, #7@3 as #7, #25@12 as #25, #30@15 as #30, #32@16 as #32, #34@17 as #34, #36@18 as #36]
-                    MaterializedCteScanExec: name=cross_sales
+      ProjectionExec: expr=[#63@0 as #63, #64@1 as #64, #65@2 as #65, #66@3 as #66, #67@4 as #67, #68@5 as #68, #69@6 as #69, #70@7 as #70, #71@8 as #71, #72@9 as #72, #73@10 as #73, #74@11 as #74, #75@12 as #75, #76@13 as #76, #77@14 as #77, #78@15 as #78, #79@16 as #79, #80@17 as #80, #81@18 as #81, #82@19 as #82, #83@20 as #83]
+        SortPreservingMergeExec: [#63@0 ASC, #64@1 ASC, #83@20 ASC, #32@21 ASC, #84@22 ASC]
+          SortExec: expr=[#63@0 ASC, #64@1 ASC, #83@20 ASC, #76@13 ASC, #79@16 ASC], preserve_partitioning=[true]
+            ProjectionExec: expr=[#1@0 as #63, #5@1 as #64, #7@2 as #65, #9@3 as #66, #11@4 as #67, #13@5 as #68, #15@6 as #69, #17@7 as #70, #19@8 as #71, #21@9 as #72, #23@10 as #73, #25@11 as #74, #30@12 as #75, #32@13 as #76, #34@14 as #77, #36@15 as #78, #84@16 as #79, #85@17 as #80, #86@18 as #81, #87@19 as #82, #88@20 as #83, #32@13 as #32, #84@16 as #84]
+              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#3@1, #89@0), (#5@2, #90@1), (#7@3, #91@2)], filter=#88@1 <= #30@0, projection=[#1@0, #5@2, #7@3, #9@4, #11@5, #13@6, #15@7, #17@8, #19@9, #21@10, #23@11, #25@12, #30@13, #32@14, #34@15, #36@16, #84@22, #85@23, #86@24, #87@20, #88@21]
+                CoalescePartitionsExec
+                  FilterExec: #25@12 = 2000
+                    ProjectionExec: expr=[#1@0 as #1, #3@1 as #3, #5@2 as #5, #7@3 as #7, #9@4 as #9, #11@5 as #11, #13@6 as #13, #15@7 as #15, #17@8 as #17, #19@9 as #19, #21@10 as #21, #23@11 as #23, #25@12 as #25, #30@15 as #30, #32@16 as #32, #34@17 as #34, #36@18 as #36]
+                      MaterializedCteScanExec: name=cross_sales
+                ProjectionExec: expr=[#3@0 as #89, #5@1 as #90, #7@2 as #91, #25@3 as #87, #30@4 as #88, #32@5 as #84, #34@6 as #85, #36@7 as #86]
+                  FilterExec: #25@3 = 2001
+                    ProjectionExec: expr=[#3@1 as #3, #5@2 as #5, #7@3 as #7, #25@12 as #25, #30@15 as #30, #32@16 as #32, #34@17 as #34, #36@18 as #36]
+                      MaterializedCteScanExec: name=cross_sales

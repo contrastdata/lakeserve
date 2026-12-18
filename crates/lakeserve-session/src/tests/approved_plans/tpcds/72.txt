@@ -13,13 +13,13 @@ ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as 
                       ProjectionExec: expr=[cs_item_sk@1 as #10, cs_promo_sk@2 as #14, cs_order_number@3 as #12, w_warehouse_name@5 as #7, i_item_desc@4 as #6, d_week_seq@0 as #8]
                         HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(inv_warehouse_sk@4, w_warehouse_sk@0)], projection=[d_week_seq@0, cs_item_sk@1, cs_promo_sk@2, cs_order_number@3, i_item_desc@5, w_warehouse_name@7], key_summaries=off
                           CoalescePartitionsExec
-                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cs_item_sk@1, i_item_sk@0)], projection=[d_week_seq@0, cs_item_sk@1, cs_promo_sk@2, cs_order_number@3, inv_warehouse_sk@5, i_item_desc@7], key_summaries=off
+                            HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cs_item_sk@1, i_item_sk@0)], projection=[d_week_seq@0, cs_item_sk@1, cs_promo_sk@2, cs_order_number@3, inv_warehouse_sk@4, i_item_desc@6], key_summaries=off
                               CoalescePartitionsExec
-                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(d_week_seq@1, d_week_seq@0), (d_date_sk@0, inv_date_sk@4)], projection=[d_week_seq@2, cs_item_sk@3, cs_promo_sk@4, cs_order_number@5, inv_item_sk@7, inv_warehouse_sk@8]
+                                HashJoinExec: mode=Partitioned, join_type=Inner, on=[(d_week_seq@1, d_week_seq@0), (d_date_sk@0, inv_date_sk@4)], projection=[d_week_seq@2, cs_item_sk@3, cs_promo_sk@4, cs_order_number@5, inv_warehouse_sk@7]
                                   RepartitionExec: partitioning=Hash([d_week_seq@1, d_date_sk@0], 64), input_partitions=1
                                     DataSourceExec: projection=[d_date_sk, d_week_seq], file_type=parquet
                                   RepartitionExec: partitioning=Hash([d_week_seq@0, inv_date_sk@4], 64), input_partitions=64
-                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cs_item_sk@1, inv_item_sk@1)], filter=CAST(R7.C3@1 AS Int64) < R6.C7@0, projection=[d_week_seq@0, cs_item_sk@1, cs_promo_sk@2, cs_order_number@3, inv_date_sk@5, inv_item_sk@6, inv_warehouse_sk@7], key_summaries=off
+                                    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cs_item_sk@1, inv_item_sk@1)], filter=CAST(R7.C3@1 AS Int64) < R6.C7@0, projection=[d_week_seq@0, cs_item_sk@1, cs_promo_sk@2, cs_order_number@3, inv_date_sk@5, inv_warehouse_sk@7], key_summaries=off
                                       CoalescePartitionsExec
                                         HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(cs_ship_date_sk@2, d_date_sk@0)], filter=R8.C1@1 > R1.C1@0 + IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 432000000000000 }, projection=[d_week_seq@1, cs_item_sk@3, cs_promo_sk@4, cs_order_number@5, cs_quantity@6], key_summaries=off
                                           CoalescePartitionsExec
