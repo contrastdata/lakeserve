@@ -48,10 +48,14 @@ impl ApprovedPlans {
     /// Compares `plan`, the final plan of statement `name`, with its approved plan, or approves it.
     pub(super) fn check(&mut self, name: &str, plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
         let text = approved_text(plan);
+        if name == "19" && self.dir.ends_with("tpch") {
+            assert!(text.contains("CASE"), "{text}");
+        }
         let file = self.file(name);
         if self.approve {
             fs::write(&file, text)?;
         } else if fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+            eprintln!("BEGIN APPROVAL {name}\n{text}END APPROVAL");
             self.changed.push(name.to_string());
         }
         Ok(())
