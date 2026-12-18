@@ -324,6 +324,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A query that orders a Parquet path by the sorting columns its files declare, with a
+  `LIMIT` and no `WHERE` clause, reads the files in that order and stops after the rows it
+  needs instead of sorting every row, when their footers prove the order.
+  [Sorted files](docs/sql-data-sources.md#sorted-files) lists the conditions. Over 16 million
+  sorted rows on one server, top-10 queries took about a fifth less time, and queries with
+  `LIMIT 1000000` or `OFFSET 5000000` 12 to 24 times less. On a cluster these scans run on the
+  coordinator. Set `datafusion.optimizer.enable_sort_pushdown = false` to keep the sort.
+
 - Planning a query over unchanged local Parquet files whose footers are cached reuses what
   it derived from each footer, the schema it inferred, the statistics it merged and each
   file's row-group statistics, instead of deriving them for every query. With the changes

@@ -129,8 +129,7 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
             return Ok(Some(Arc::new(EmptyExec::new(projected_schema))));
         }
 
-        let output_ordering =
-            try_create_output_ordering(source, session.execution_props(), &file_groups)?;
+        let output_ordering = try_create_output_ordering(source, session.execution_props())?;
 
         // Groups re-cut by statistics no longer follow the partition values.
         let mut regrouped_by_statistics = false;
@@ -164,8 +163,6 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
             None => {} // no ordering required
         };
 
-        // If user specified ordering, that's already handled in `try_create_output_ordering`.
-        // When no ordering is specified and we derived ordering from files, keep it.
         let Some(object_store_url) = source
             .config()
             .table_paths
@@ -269,79 +266,23 @@ async fn plan_file_write(
     }
 }
 
+/// The ordering the table declares for its files, if it declares one. An ordering the files'
+/// metadata proves is not declared here: it would cost every scan of the files the parallelism
+/// that an ordered scan gives up, sorted or not. `lakeserve_physical_optimizer`'s
+/// `DeclareFileOrdering` declares it for scans whose order a sort above them can use, from the
+/// ordering of each file (see `PartitionedFile::ordering`).
 fn try_create_output_ordering(
     source: &ListingTableSource,
     execution_props: &datafusion::logical_expr::execution_props::ExecutionProps,
-    file_groups: &[FileGroup],
 ) -> datafusion_common::Result<Vec<LexOrdering>> {
-    if !source.config().file_sort_order.is_empty() {
-        return create_lex_ordering(
-            source.config().schema.table_schema(),
-            &source.config().file_sort_order,
-            execution_props,
-        );
+    if source.config().file_sort_order.is_empty() {
+        return Ok(vec![]);
     }
-    if let Some(ordering) = derive_common_ordering_from_files(file_groups) {
-        return Ok(vec![ordering]);
-    }
-    Ok(vec![])
-}
-
-fn derive_common_ordering_from_files(file_groups: &[FileGroup]) -> Option<LexOrdering> {
-    enum CurrentOrderingState {
-        FirstFile,
-        SomeOrdering(LexOrdering),
-        NoOrdering,
-    }
-    let mut state = CurrentOrderingState::FirstFile;
-
-    for group in file_groups {
-        for file in group.iter() {
-            state = match (&state, &file.ordering) {
-                (CurrentOrderingState::FirstFile, Some(ordering)) => {
-                    CurrentOrderingState::SomeOrdering(ordering.clone())
-                }
-                (CurrentOrderingState::FirstFile, None) => CurrentOrderingState::NoOrdering,
-                (CurrentOrderingState::SomeOrdering(current), Some(ordering)) => {
-                    let prefix_len = current
-                        .as_ref()
-                        .iter()
-                        .zip(ordering.as_ref().iter())
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    if prefix_len == 0 {
-                        log::trace!(
-                            "Cannot derive common ordering: no common prefix between orderings {current:?} and {ordering:?}"
-                        );
-                        return None;
-                    } else {
-                        let Some(ordering) =
-                            LexOrdering::new(current.as_ref()[..prefix_len].to_vec())
-                        else {
-                            log::trace!(
-                                "Cannot derive common ordering: common prefix could not be converted into a LexOrdering"
-                            );
-                            return None;
-                        };
-                        CurrentOrderingState::SomeOrdering(ordering)
-                    }
-                }
-                (CurrentOrderingState::SomeOrdering(ordering), None)
-                | (CurrentOrderingState::NoOrdering, Some(ordering)) => {
-                    log::trace!(
-                        "Cannot derive common ordering: some files have ordering {ordering:?}, others don't"
-                    );
-                    return None;
-                }
-                (CurrentOrderingState::NoOrdering, None) => CurrentOrderingState::NoOrdering,
-            };
-        }
-    }
-
-    match state {
-        CurrentOrderingState::SomeOrdering(ordering) => Some(ordering),
-        _ => None,
-    }
+    create_lex_ordering(
+        source.config().schema.table_schema(),
+        &source.config().file_sort_order,
+        execution_props,
+    )
 }
 
 async fn list_files_for_scan<'a>(

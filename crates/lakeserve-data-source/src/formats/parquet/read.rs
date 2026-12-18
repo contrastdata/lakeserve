@@ -7,9 +7,7 @@ use datafusion::catalog::Session;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::physical_plan::parquet::Int96Coercer;
-use datafusion::datasource::physical_plan::parquet::metadata::{
-    DFParquetMetadata, ordering_from_parquet_metadata,
-};
+use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::basic::Type as PhysicalType;
@@ -25,6 +23,7 @@ use lakeserve_common_datafusion::scan::{
 use lakeserve_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
 use object_store::{ObjectMeta, ObjectStore};
 
+use super::ordering::proven_file_ordering;
 use crate::listing::source::{ListingFileMeta, ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{NanosecondTimestamps, try_merge_normalized};
 use crate::options::r#gen::ParquetReadOptions;
@@ -363,7 +362,7 @@ impl ReadFormat for ParquetReadFormat {
                 .await?;
             let statistics =
                 DFParquetMetadata::statistics_from_parquet_metadata(&metadata, &file_schema)?;
-            let ordering = ordering_from_parquet_metadata(&metadata, &file_schema)?;
+            let ordering = proven_file_ordering(&metadata, &file_schema)?;
             Ok(ListingFileMeta {
                 statistics,
                 ordering,
