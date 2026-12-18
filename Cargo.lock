@@ -215,7 +215,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 [[package]]
 name = "arrow"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -235,7 +235,7 @@ dependencies = [
 [[package]]
 name = "arrow-arith"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -248,7 +248,7 @@ dependencies = [
 [[package]]
 name = "arrow-array"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "ahash",
  "arrow-buffer",
@@ -266,7 +266,7 @@ dependencies = [
 [[package]]
 name = "arrow-buffer"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "bytes",
  "half",
@@ -277,7 +277,7 @@ dependencies = [
 [[package]]
 name = "arrow-cast"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -298,7 +298,7 @@ dependencies = [
 [[package]]
 name = "arrow-cmp"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -308,7 +308,7 @@ dependencies = [
 [[package]]
 name = "arrow-csv"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -322,7 +322,7 @@ dependencies = [
 [[package]]
 name = "arrow-data"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-buffer",
  "arrow-schema",
@@ -334,7 +334,7 @@ dependencies = [
 [[package]]
 name = "arrow-ipc"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -349,7 +349,7 @@ dependencies = [
 [[package]]
 name = "arrow-json"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -373,7 +373,7 @@ dependencies = [
 [[package]]
 name = "arrow-ord"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -386,7 +386,7 @@ dependencies = [
 [[package]]
 name = "arrow-row"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -398,7 +398,7 @@ dependencies = [
 [[package]]
 name = "arrow-schema"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "serde",
  "serde_core",
@@ -408,7 +408,7 @@ dependencies = [
 [[package]]
 name = "arrow-select"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -422,7 +422,7 @@ dependencies = [
 [[package]]
 name = "arrow-string"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -6405,7 +6405,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "ahash",
  "arrow-array",
@@ -6444,7 +6444,7 @@ checksum = "1131c54b167dd4e4799ce762e1ab01549ebb94d5bdd13e6ec1b467491c378e1f"
 [[package]]
 name = "parquet-variant"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-schema",
  "chrono",
@@ -6457,7 +6457,7 @@ dependencies = [
 [[package]]
 name = "parquet-variant-compute"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6473,7 +6473,7 @@ dependencies = [
 [[package]]
 name = "parquet-variant-json"
 version = "60.1.0"
-source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=3228b58d462b237a7c1e7ce072e959e2ff9008e1#3228b58d462b237a7c1e7ce072e959e2ff9008e1"
+source = "git+https://github.com/contrastdata/contrast-arrow-rs?rev=ad11180d6c81433a8659e1a32c9fb82ce950ee0e#ad11180d6c81433a8659e1a32c9fb82ce950ee0e"
 dependencies = [
  "arrow-schema",
  "base64 0.23.1",
