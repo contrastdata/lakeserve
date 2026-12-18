@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use datafusion::functions::core::coalesce;
 use datafusion::functions_aggregate::sum::sum_udaf;
-use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::single_distinct_to_groupby::SingleDistinctToGroupBy;
@@ -78,6 +77,8 @@ pub fn single_distinct_to_group_by() -> SingleDistinctToGroupBy {
 }
 
 pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+    use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+
     let Optimizer { rules } = Optimizer::default();
     // Custom rules are prepended so they run before DataFusion's built-in rules.
     // `DecorrelateLateralProjection` must run before `DecorrelateLateralJoin`
