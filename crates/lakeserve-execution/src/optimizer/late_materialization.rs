@@ -20,7 +20,7 @@ use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{JoinSide, Result, ScalarValue, Statistics};
+use datafusion::common::{Result, ScalarValue, Statistics};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
@@ -32,18 +32,15 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::HashJoinExec;
-use datafusion::physical_plan::joins::utils::build_join_schema;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use lakeserve_common_datafusion::scan::{ParquetScanMetadata, RowGroupStatistics, parquet_scan};
 
+use super::columns::{Demand, Inputs, address, inputs, rebuilt, visits};
 use crate::options::LakeserveOptions;
-use crate::reuse_rows::recompute;
 use crate::row_fetch::{RowFetchExec, file_bits, file_hashes, row_id_expr};
 
 /// Reads the columns that the nodes under a top-N pass on without reading only for the rows it
@@ -211,32 +208,6 @@ fn is_window_page(node: &Arc<dyn ExecutionPlan>, window: usize) -> bool {
     })
 }
 
-/// What the nodes above a column need of it.
-#[derive(Debug, Clone, Default, PartialEq)]
-enum Demand {
-    /// Nothing: no node reads it, and none passes it on to the top.
-    #[default]
-    None,
-    /// The top returns it at these positions, and no node reads it on the way.
-    Passed(BTreeSet<usize>),
-    /// A node reads it.
-    Read,
-}
-
-impl Demand {
-    fn add(&mut self, other: &Demand) {
-        *self = match (std::mem::take(self), other) {
-            (Demand::Read, _) | (_, Demand::Read) => Demand::Read,
-            (Demand::Passed(mut a), Demand::Passed(b)) => {
-                a.extend(b);
-                Demand::Passed(a)
-            }
-            (Demand::None, other) => other.clone(),
-            (this, Demand::None) => this,
-        };
-    }
-}
-
 /// The order of a top-N by its first key, a column of the nodes under it, all of whose rows
 /// reach it.
 #[derive(Debug, Clone, Copy)]
@@ -253,11 +224,9 @@ struct ScanDemand {
     demand: Vec<Demand>,
     /// The order of the top-N, if by a column of the scan whose every row reaches it.
     key: Option<OrderKey>,
-    /// How many times the plan reaches it.
-    seen: usize,
 }
 
-/// The scans under the nodes walked, by their address.
+/// The scans under the nodes walked.
 #[derive(Default)]
 struct Walk {
     scans: Vec<ScanDemand>,
@@ -275,46 +244,16 @@ impl Walk {
         key: Option<OrderKey>,
     ) -> Result<()> {
         if parquet_scan(node).is_some() {
-            let address = Arc::as_ptr(node) as *const () as usize;
-            match self
-                .scans
-                .iter_mut()
-                .find(|scan| Arc::as_ptr(&scan.scan) as *const () as usize == address)
-            {
-                Some(scan) => {
-                    scan.seen += 1;
-                    scan.key = None;
-                    for (column, demand) in scan.demand.iter_mut().zip(&demand) {
-                        column.add(demand);
-                    }
-                }
-                None => self.scans.push(ScanDemand {
-                    scan: Arc::clone(node),
-                    demand,
-                    key,
-                    seen: 1,
-                }),
-            }
+            self.scans.push(ScanDemand {
+                scan: Arc::clone(node),
+                demand,
+                key,
+            });
             return Ok(());
         }
-        let width = |plan: &Arc<dyn ExecutionPlan>| plan.schema().fields().len();
-        let read = |columns: &mut [Demand],
-                    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>| {
-            for column in collect_columns(expr) {
-                if let Some(demand) = columns.get_mut(column.index()) {
-                    *demand = Demand::Read;
-                }
-            }
-        };
-        if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
-            let mut input = vec![Demand::None; width(projection.input())];
-            for (expr, demand) in projection.expr().iter().zip(&demand) {
-                match expr.expr.downcast_ref::<Column>() {
-                    Some(column) => input[column.index()].add(demand),
-                    None => read(&mut input, &expr.expr),
-                }
-            }
-            let key = key.and_then(|key| {
+        // The order of a top-N reaches its scan only where all rows survive.
+        let key = if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+            key.and_then(|key| {
                 let column = projection.expr()[key.column]
                     .expr
                     .downcast_ref::<Column>()?;
@@ -322,114 +261,32 @@ impl Walk {
                     column: column.index(),
                     ..key
                 })
-            });
-            return self.node(projection.input(), input, key);
-        }
-        if let Some(filter) = node.downcast_ref::<FilterExec>() {
-            let mut input = vec![Demand::None; width(filter.input())];
-            match filter.projection() {
-                Some(projection) => {
-                    for (&column, demand) in projection.iter().zip(&demand) {
-                        input[column].add(demand);
-                    }
-                }
-                None => {
-                    for (column, demand) in input.iter_mut().zip(&demand) {
-                        column.add(demand);
-                    }
-                }
-            }
-            read(&mut input, filter.predicate());
-            // Its rows do not all reach the top-N.
-            return self.node(filter.input(), input, None);
-        }
-        if let Some(join) = node.downcast_ref::<HashJoinExec>() {
-            let (left, right) = (join.left(), join.right());
-            let (_, origins) = build_join_schema(&left.schema(), &right.schema(), join.join_type());
-            let mut sides = [
-                vec![Demand::None; width(left)],
-                vec![Demand::None; width(right)],
-            ];
-            for (position, demand) in demand.iter().enumerate() {
-                let index = match &join.projection {
-                    Some(projection) => projection[position],
-                    None => position,
-                };
-                let origin = &origins[index];
-                match origin.side {
-                    JoinSide::Left => sides[0][origin.index].add(demand),
-                    JoinSide::Right => sides[1][origin.index].add(demand),
-                    JoinSide::None => {}
-                }
-            }
-            for (left, right) in join.on() {
-                read(&mut sides[0], left);
-                read(&mut sides[1], right);
-            }
-            if let Some(filter) = join.filter() {
-                for column in filter.column_indices() {
-                    match column.side {
-                        JoinSide::Left => sides[0][column.index] = Demand::Read,
-                        JoinSide::Right => sides[1][column.index] = Demand::Read,
-                        JoinSide::None => {}
-                    }
-                }
-            }
-            let [left_demand, right_demand] = sides;
-            self.node(left, left_demand, None)?;
-            return self.node(right, right_demand, None);
-        }
-        let mut input = demand;
-        let mut key = key;
-        let reads: Vec<Arc<dyn datafusion::physical_expr::PhysicalExpr>> =
-            if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
-                let mut exprs = match repartition.partitioning() {
-                    Partitioning::Hash(exprs, _) => exprs.clone(),
-                    Partitioning::RoundRobinBatch(_) => vec![],
-                    _ => return Ok(()),
-                };
-                if repartition.preserve_order()
-                    && let Some(ordering) = repartition.input().output_ordering()
-                {
-                    exprs.extend(ordering.iter().map(|sort| Arc::clone(&sort.expr)));
-                }
-                exprs
-            } else if let Some(sort) = node.downcast_ref::<SortExec>() {
-                if let Some(rows) = sort.fetch() {
-                    let first = sort.expr().first();
-                    key = first.expr.downcast_ref::<Column>().map(|column| OrderKey {
-                        column: column.index(),
-                        options: first.options,
-                        rows,
-                    });
-                }
-                sort.expr()
-                    .iter()
-                    .map(|sort| Arc::clone(&sort.expr))
-                    .collect()
-            } else if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>() {
-                merge
-                    .expr()
-                    .iter()
-                    .map(|sort| Arc::clone(&sort.expr))
-                    .collect()
-            } else if node.is::<CoalescePartitionsExec>() {
-                vec![]
-            } else if node.is::<GlobalLimitExec>() || node.is::<LocalLimitExec>() {
-                // Under a top-N, a limit cuts the rows that reach it.
-                key = None;
-                vec![]
-            } else {
-                return Ok(());
-            };
-        for expr in &reads {
-            read(&mut input, expr);
-        }
-        let children = node.children();
-        let [child] = children.as_slice() else {
-            return Ok(());
+            })
+        } else if node.is::<FilterExec>()
+            || node.is::<GlobalLimitExec>()
+            || node.is::<LocalLimitExec>()
+        {
+            None
+        } else if let Some(sort) = node.downcast_ref::<SortExec>()
+            && let Some(rows) = sort.fetch()
+        {
+            let first = sort.expr().first();
+            first.expr.downcast_ref::<Column>().map(|column| OrderKey {
+                column: column.index(),
+                options: first.options,
+                rows,
+            })
+        } else {
+            key
         };
-        self.node(child, input, key)
+        match inputs(node, demand) {
+            Some(Inputs::One(child, demand)) => self.node(child, demand, key),
+            Some(Inputs::Join(join, [left, right])) => {
+                self.node(join.left(), left, None)?;
+                self.node(join.right(), right, None)
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -450,16 +307,8 @@ fn fetched_late(
     walk.node(top, demand, None)?;
     // A scan that the plan reaches twice, by the walk or under a node it stopped at, reads rows
     // for each: it is left as it is.
-    let mut reached = HashMap::<usize, usize>::new();
-    top.apply(|node| {
-        *reached
-            .entry(Arc::as_ptr(node) as *const () as usize)
-            .or_default() += 1;
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    let once = |scan: &&ScanDemand| {
-        scan.seen == 1 && reached.get(&(Arc::as_ptr(&scan.scan) as *const () as usize)) == Some(&1)
-    };
+    let reached = visits(top)?;
+    let once = |scan: &&ScanDemand| reached.get(&address(&scan.scan)) == Some(&1);
     let mut narrowed = vec![];
     for scan in walk.scans.iter().filter(once) {
         if let Some(scan) = NarrowedScan::of(
@@ -517,43 +366,6 @@ fn fetched_late(
         );
     }
     Ok(Some(plan))
-}
-
-/// `node` with the scans of `replaced` in place of those at their addresses, and each node above
-/// one rebuilt over its new inputs, whose columns may have other types; `None` if it holds none
-/// of them.
-fn rebuilt(
-    node: &Arc<dyn ExecutionPlan>,
-    replaced: &HashMap<usize, Arc<dyn ExecutionPlan>>,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    if let Some(scan) = replaced.get(&(Arc::as_ptr(node) as *const () as usize)) {
-        return Ok(Some(Arc::clone(scan)));
-    }
-    let mut changed = false;
-    let mut children = vec![];
-    for child in node.children() {
-        match rebuilt(child, replaced)? {
-            Some(child) => {
-                changed = true;
-                children.push(child);
-            }
-            None => children.push(Arc::clone(child)),
-        }
-    }
-    if !changed {
-        return Ok(None);
-    }
-    // A projection given new inputs keeps the output schema it computed of its old ones.
-    if let Some(projection) = node.downcast_ref::<ProjectionExec>()
-        && let [input] = children.as_slice()
-    {
-        let projection =
-            ProjectionExec::try_new(projection.expr().iter().cloned(), Arc::clone(input))?;
-        return Ok(Some(Arc::new(projection)));
-    }
-    Ok(Some(
-        Arc::clone(node).replace_children(children, recompute())?,
-    ))
 }
 
 /// A Parquet scan with the columns that no node reads left out, and how to read them.
@@ -746,7 +558,7 @@ impl NarrowedScan {
             return Ok(None);
         };
         Ok(Some(Self {
-            address: Arc::as_ptr(scan) as *const () as usize,
+            address: address(scan),
             scan: narrow,
             source,
             row_id,
@@ -1029,8 +841,9 @@ mod tests {
     use datafusion::parquet::file::properties::WriterProperties;
     use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr};
     use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
-    use datafusion::physical_plan::collect;
     use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::{Partitioning, collect};
 
     use super::*;
     use crate::options::default_session_options;

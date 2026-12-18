@@ -267,6 +267,20 @@ cannot be encoded stays on the coordinator. See the
 before it runs (scans in parts, spilling joins, ...). For each step and `Role` it records whether
 the step applies, and why not when it does not. Add a new step there, not to one role's code path.
 
+The coordinator identifies repeated subplans before encoding so each shared producer still
+runs once. Encoding leaves shared producers alone and runs after placement so a dictionary
+belongs to one process and one attempt. The column walk in
+`lakeserve-execution/src/optimizer/columns.rs` also drives late materialization. It tracks aliases
+and marks columns whose values an operator reads. Unknown operators end the walk.
+A hash join can carry integer IDs for build labels used only as grouping keys. The build
+must be small relative to the probe input and, when known, the estimated join output. Each stage
+restores strings before its groups leave the process. A whole plan can also keep IDs through
+the local exchange and final grouping when no parent needs the original hash partitioning.
+For a top-N ordered by an eligible integer aggregate, DataFusion can discard completed
+groups before decoding. The sort still uses the original strings to break ties.
+The history of scan and join row counts follows the original column identities through both
+endpoints. `EXPLAIN ANALYZE` shows the endpoints and the affected columns.
+
 ## Query policy
 
 `lakeserve_common_datafusion::session::policy::QueryPolicy` (memory retry, priority, analysis)

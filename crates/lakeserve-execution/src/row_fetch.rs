@@ -15,7 +15,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::{concat_batches, take};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Constraints, Result, internal_datafusion_err, internal_err};
+use datafusion::common::{Result, internal_datafusion_err, internal_err};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
@@ -28,13 +28,9 @@ use datafusion::logical_expr::{
 };
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::parquet::file::metadata::PageIndexPolicy;
-use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
-use datafusion::physical_expr::projection::{
-    ProjectionExprs, ProjectionMapping, ProjectionTargets,
-};
-use datafusion::physical_expr::{
-    EquivalenceProperties, Partitioning, PhysicalExpr, ScalarFunctionExpr,
-};
+use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+use datafusion::physical_expr::projection::ProjectionExprs;
+use datafusion::physical_expr::{Partitioning, PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, Time,
@@ -270,7 +266,7 @@ impl RowFetchExec {
             }
         }
         let properties = PlanProperties::new(
-            Self::equivalence(&input, &filled, &schema)?,
+            crate::optimizer::columns::unchanged_properties(&input, &filled, &schema).0,
             Partitioning::UnknownPartitioning(1),
             EmissionType::Final,
             Boundedness::Bounded,
@@ -310,39 +306,6 @@ impl RowFetchExec {
     /// The positions of the output that columns of the source fill, each with the column.
     pub fn fills(&self) -> &[(usize, usize)] {
         &self.fills
-    }
-
-    /// What the input's rows are known to satisfy, over the output: rows keep their order, and
-    /// the columns it does not fill keep their constants and equalities, as a predicate of its
-    /// scan gives them; no constraint is carried. Without the constants, a sort above that
-    /// relies on one would find its input unsorted: a sort by a column that a filter fixes and
-    /// another, over input sorted by the other alone. Nothing is carried of a filled column,
-    /// whose input was a placeholder: a NULL constant or a row id.
-    fn equivalence(
-        input: &Arc<dyn ExecutionPlan>,
-        filled: &[bool],
-        schema: &SchemaRef,
-    ) -> Result<EquivalenceProperties> {
-        let input_schema = input.schema();
-        let mapping: ProjectionMapping = filled
-            .iter()
-            .enumerate()
-            .filter(|(_, filled)| !**filled)
-            .map(|(position, _)| {
-                let source: Arc<dyn PhysicalExpr> =
-                    Arc::new(Column::new(input_schema.field(position).name(), position));
-                let target: Arc<dyn PhysicalExpr> =
-                    Arc::new(Column::new(schema.field(position).name(), position));
-                (source, ProjectionTargets::from(vec![(target, position)]))
-            })
-            .collect();
-        // The input's constraints are not carried: they may hold of the row ids, not of the
-        // columns that replace them.
-        Ok(input
-            .properties()
-            .equivalence_properties()
-            .project(&mapping, Arc::clone(schema))
-            .with_constraints(Constraints::default()))
     }
 }
 
