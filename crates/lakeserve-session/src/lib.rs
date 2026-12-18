@@ -45,6 +45,7 @@ mod tests {
     mod functions;
     mod insert;
     mod insert_partition;
+    mod join_ranges;
     mod listing_reads;
     mod local_drop;
     mod materialize_index;

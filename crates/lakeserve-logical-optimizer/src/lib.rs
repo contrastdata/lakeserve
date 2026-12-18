@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use datafusion::functions::core::coalesce;
 use datafusion::functions_aggregate::sum::sum_udaf;
+use datafusion::optimizer::push_down_filter::PushDownFilter;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::single_distinct_to_groupby::SingleDistinctToGroupBy;
@@ -20,6 +21,7 @@ mod extrema_membership;
 mod first_row_totals;
 mod input_file_metadata;
 mod join_condition_subquery;
+mod join_ranges;
 mod lateral_join;
 pub mod materialized_cte;
 mod outer_subquery;
@@ -119,6 +121,9 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             // rule leaves them to the accumulators.
             custom.push(Arc::new(single_distinct_to_group_by()));
             continue;
+        }
+        if rule.name() == PushDownFilter::new().name() {
+            custom.push(Arc::new(join_ranges::FactorJoinRanges));
         }
         if rule.name() == DataFusionPushDownLimit::new().name() {
             custom.push(Arc::new(PushDownLimit));
