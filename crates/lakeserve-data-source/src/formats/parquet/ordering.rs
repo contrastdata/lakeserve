@@ -403,8 +403,12 @@ mod tests {
             .build()
     }
 
+    /// A row group whose columns are nullable whether or not it has nulls, as a writer's are.
     fn batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
-        RecordBatch::try_from_iter(columns).unwrap()
+        RecordBatch::try_from_iter_with_nullable(
+            columns.into_iter().map(|(name, array)| (name, array, true)),
+        )
+        .unwrap()
     }
 
     fn ints(values: &[Option<i64>]) -> RecordBatch {
@@ -457,7 +461,7 @@ mod tests {
         let groups = [ints(&[Some(9), Some(5)]), ints(&[Some(4), Some(1)])];
         let metadata = file(
             &groups,
-            &[descending.clone()],
+            std::slice::from_ref(&descending),
             &[],
             EnabledStatistics::Chunk,
         );
@@ -468,7 +472,7 @@ mod tests {
         let groups = [ints(&[Some(4), Some(1)]), ints(&[Some(9), Some(5)])];
         let metadata = file(
             &groups,
-            &[descending.clone()],
+            std::slice::from_ref(&descending),
             &[],
             EnabledStatistics::Chunk,
         );
@@ -483,7 +487,7 @@ mod tests {
         let groups = [ints(&[Some(1), Some(2)]), ints(&[Some(3), None])];
         let metadata = file(
             &groups,
-            &[nulls_last.clone()],
+            std::slice::from_ref(&nulls_last),
             &[],
             EnabledStatistics::Chunk,
         );
@@ -491,7 +495,7 @@ mod tests {
         let groups = [ints(&[Some(1), None]), ints(&[Some(3), Some(4)])];
         let metadata = file(
             &groups,
-            &[nulls_last.clone()],
+            std::slice::from_ref(&nulls_last),
             &[],
             EnabledStatistics::Chunk,
         );
@@ -500,7 +504,7 @@ mod tests {
         let groups = [ints(&[Some(1), None]), ints(&[None, None])];
         let metadata = file(
             &groups,
-            &[nulls_last.clone()],
+            std::slice::from_ref(&nulls_last),
             &[],
             EnabledStatistics::Chunk,
         );
@@ -509,7 +513,7 @@ mod tests {
         let groups = [ints(&[None, Some(1)]), ints(&[Some(3), Some(4)])];
         let metadata = file(
             &groups,
-            &[nulls_first.clone()],
+            std::slice::from_ref(&nulls_first),
             &[],
             EnabledStatistics::Chunk,
         );
@@ -517,7 +521,7 @@ mod tests {
         let groups = [ints(&[Some(1), Some(2)]), ints(&[None, Some(3)])];
         let metadata = file(
             &groups,
-            &[nulls_first.clone()],
+            std::slice::from_ref(&nulls_first),
             &[],
             EnabledStatistics::Chunk,
         );
@@ -540,8 +544,9 @@ mod tests {
             ordering(&metadata, &groups[0]).as_deref(),
             Some("a@0 ASC NULLS LAST, b@1 ASC NULLS LAST")
         );
-        // Meeting at `a` = 2, ordered by `b` there.
-        let groups = [pairs(&[1, 2], &[5, 6]), pairs(&[2, 3], &[6, 0])];
+        // Meeting at `a` = 2, where every `b` of the first group is at most every `b` of the
+        // second.
+        let groups = [pairs(&[1, 2], &[5, 6]), pairs(&[2, 3], &[7, 8])];
         let metadata = file(&groups, &keys, &[], EnabledStatistics::Chunk);
         assert_eq!(
             ordering(&metadata, &groups[0]).as_deref(),
@@ -549,6 +554,14 @@ mod tests {
         );
         // Meeting at `a` = 2, not ordered by `b` there: only `a` holds.
         let groups = [pairs(&[1, 2], &[5, 9]), pairs(&[2, 3], &[0, 1])];
+        let metadata = file(&groups, &keys, &[], EnabledStatistics::Chunk);
+        assert_eq!(
+            ordering(&metadata, &groups[0]).as_deref(),
+            Some("a@0 ASC NULLS LAST")
+        );
+        // Ordered by `b` where `a` = 2 (6 then 6), but a group's statistics cannot tell its `b`
+        // at `a` = 2 from its `b` elsewhere (0 at `a` = 3): only `a` is proven.
+        let groups = [pairs(&[1, 2], &[5, 6]), pairs(&[2, 3], &[6, 0])];
         let metadata = file(&groups, &keys, &[], EnabledStatistics::Chunk);
         assert_eq!(
             ordering(&metadata, &groups[0]).as_deref(),
