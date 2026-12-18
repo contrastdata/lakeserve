@@ -194,6 +194,8 @@ pub(crate) struct StageTask {
     pub(crate) placement: Placement,
     /// The stage with this task's splits, encoded.
     pub(crate) plan: Bytes,
+    /// The immutable input of a buffered writer, replayable on another attempt.
+    pub(crate) write_input: Option<crate::write_input::Source>,
     pub(crate) splits: usize,
     pub(crate) bytes: u64,
     /// Stages the worker runs to feed exchanges.
@@ -240,6 +242,7 @@ impl StageTask {
             role,
             placement,
             plan: plan.into(),
+            write_input: None,
             splits: 0,
             bytes: 0,
             producers: vec![],
@@ -576,7 +579,7 @@ impl ExecutionPlan for GatherExec {
             .ok_or_else(|| worker_lost(format!("no worker is left for {}", self.query.id)))?;
         task.record_reads(&self.query.cluster, &worker);
         let timer = self.query.cluster.start_task(&worker);
-        let stream = TaskStream {
+        let mut stream = TaskStream {
             query: Arc::clone(&self.query),
             tasks: Arc::clone(&self.tasks),
             index: partition,
@@ -587,6 +590,7 @@ impl ExecutionPlan for GatherExec {
             attempt: 0,
             instances: vec![],
             receiver: None,
+            upload: None,
             decoder: BatchDecoder::new(self.schema()),
             emitted: false,
             finished: false,
@@ -604,7 +608,17 @@ impl ExecutionPlan for GatherExec {
                 )
             }),
             metrics: BaselineMetrics::new(&self.metrics, partition),
+            context,
         };
+        // An intact buffered writer has the very same partitions on the
+        // worker. Validate against them even when the gather hides the writer
+        // from the coordinator's commit node.
+        if let Some(input) = &task.write_input {
+            let Some(output) = &mut stream.write_output else {
+                return internal_err!("a buffered writer must return Iceberg actions");
+            };
+            output.expect_buffered(&self.stage, input.rows)?;
+        }
         let stream = futures::stream::unfold(stream, |mut stream| async move {
             let batch = stream.next().await?;
             Some((batch, stream))
@@ -633,6 +647,8 @@ struct TaskStream {
     /// brokers numbered it.
     instances: Vec<u32>,
     receiver: Option<StreamReceiver>,
+    context: Arc<TaskContext>,
+    upload: Option<futures::future::BoxFuture<'static, ()>>,
     decoder: BatchDecoder,
     emitted: bool,
     finished: bool,
@@ -698,7 +714,23 @@ impl TaskStream {
                     }
                 },
             };
-            match receiver.next().await {
+            // Drive both directions under this task's admission and memory
+            // accounting. Keep the read future across upload completion: it
+            // may already have consumed part of a message.
+            let message = if let Some(upload) = &mut self.upload {
+                let read = receiver.next();
+                tokio::pin!(read);
+                tokio::select! {
+                    message = &mut read => message,
+                    () = upload => {
+                        self.upload = None;
+                        read.await
+                    }
+                }
+            } else {
+                receiver.next().await
+            };
+            match message {
                 Some(Ok(message)) => {
                     self.receiver = Some(receiver);
                     let _timer = self.metrics.elapsed_compute().timer();
@@ -782,6 +814,11 @@ impl TaskStream {
         let mut request = StartTask {
             query_id: self.query.id.to_string(),
             plan: task.plan.to_vec(),
+            input_bytes: if task.write_input.is_some() {
+                task.bytes
+            } else {
+                0
+            },
             attempt: self.attempt,
             producers: task.producers.clone(),
             inputs: task.inputs.clone(),
@@ -829,6 +866,14 @@ impl TaskStream {
                 None => request.steered.push(entry),
             }
         }
+        self.upload = match &task.write_input {
+            Some(input) => Some(Box::pin(
+                input
+                    .clone()
+                    .send(receiver.offer_input()?, Arc::clone(&self.context)),
+            )),
+            None => None,
+        };
         self.instances = instances;
         mux.send(Frame::new(
             FrameKind::StartTask,

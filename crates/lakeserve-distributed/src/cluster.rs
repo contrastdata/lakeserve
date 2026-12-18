@@ -483,8 +483,8 @@ impl Cluster {
     }
 
     /// Notes that the grant `id` was sent to `worker`. A worker that reports its memory, or that
-    /// registered a budget for its queries and so reports its memory once it holds a grant of
-    /// this coordinator's, will report what the query held: it counts as reached by the grant
+    /// registered a budget for its queries and so reports its memory from its first
+    /// heartbeat, will report what the query held: it counts as reached by the grant
     /// until [`Self::reached`] is asked. One that does not is never waited for.
     pub(crate) fn grant_sent(&self, worker: &str, id: u64) {
         let reports = self.0.coordinator.routing();

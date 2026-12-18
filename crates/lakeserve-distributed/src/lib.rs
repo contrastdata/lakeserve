@@ -47,6 +47,7 @@ pub(crate) mod test;
 mod topology;
 mod warm;
 mod worker;
+mod write_input;
 mod write_output;
 
 pub use cluster::Cluster;

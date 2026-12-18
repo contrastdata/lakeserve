@@ -64,6 +64,10 @@ pub struct SampledEncoding {
 /// during physical writing. It derives serde for use in the physical plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IcebergWriterExecOptions {
+    /// Buffered jobs validate the original writer's complete output even when
+    /// the job is staged independently and its plan is decoded on a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffered_writer_id: Option<uuid::Uuid>,
     /// The distribution and ordering the writer requires, as the planner chose them.
     #[serde(default)]
     pub requirements: WriteRequirements,
@@ -138,6 +142,7 @@ fn default_fanout_max_open_files() -> usize {
 impl Default for IcebergWriterExecOptions {
     fn default() -> Self {
         Self {
+            buffered_writer_id: None,
             requirements: WriteRequirements::default(),
             distribution_mode: None,
             fanout_enabled: None,
@@ -171,6 +176,7 @@ impl Default for IcebergWriterExecOptions {
 impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
     fn from(options: IcebergWriteOptions) -> Self {
         Self {
+            buffered_writer_id: None,
             requirements: WriteRequirements::default(),
             distribution_mode: options.distribution_mode,
             fanout_enabled: options.fanout_enabled,

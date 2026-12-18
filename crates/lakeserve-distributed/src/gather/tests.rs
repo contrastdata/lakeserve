@@ -81,6 +81,8 @@ async fn connected_task_stream() -> (TaskStream, StreamSender, Mux) {
             attempt: 1,
             instances: vec![],
             receiver: Some(receiver),
+            context: session.task_ctx(),
+            upload: None,
             decoder: BatchDecoder::new(schema),
             emitted: false,
             finished: false,
@@ -91,6 +93,41 @@ async fn connected_task_stream() -> (TaskStream, StreamSender, Mux) {
         sender,
         worker,
     )
+}
+
+#[tokio::test]
+async fn writer_input_preserves_the_scans_projection_and_batch_boundaries() {
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::prelude::SessionConfig;
+
+    let values = Arc::new(Int64Array::from_iter_values(0..12)) as ArrayRef;
+    let batch =
+        RecordBatch::try_from_iter([("drop", Arc::clone(&values)), ("keep", values)]).unwrap();
+    let scan = MemorySourceConfig::try_new_exec(
+        &[vec![batch.slice(1, 7), batch.slice(8, 4)]],
+        batch.schema(),
+        Some(vec![1]),
+    )
+    .unwrap();
+    let decoder = BatchDecoder::new(scan.schema());
+    let session = SessionContext::new_with_config(SessionConfig::new().with_batch_size(3));
+    let source = crate::write_input::Source { scan, rows: 11 };
+    let (task, sender) = task_stream().await;
+    let offer = task.receiver.as_ref().unwrap().offer_input().unwrap();
+    let mut input = sender.request_input().await.unwrap();
+    let projected = batch.project(&[1]).unwrap();
+    let receive = async {
+        for (start, length) in [(1, 3), (4, 3), (7, 1), (8, 3), (11, 1)] {
+            let bytes = input.next().await.unwrap().unwrap();
+            assert_eq!(
+                decoder.decode(bytes).unwrap(),
+                projected.slice(start, length)
+            );
+        }
+        assert!(input.next().await.is_none());
+    };
+    tokio::join!(source.send(offer, session.task_ctx()), receive);
 }
 
 fn completion() -> RecordBatch {
