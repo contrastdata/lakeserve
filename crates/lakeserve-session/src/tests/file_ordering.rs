@@ -123,9 +123,12 @@ async fn a_limited_sort_by_the_order_of_sorted_row_groups_is_dropped() -> Result
     assert!(!sorts(&plan), "{plan}");
     assert_eq!(rows, numbers(0..3));
 
+    // A filter can leave the rows that the limit needs anywhere: the sort stays, and the scan
+    // stays parallel.
     let sql = format!("SELECT v FROM {table} WHERE k >= 40 AND k % 2 = 0 ORDER BY k LIMIT 3");
     let (plan, rows) = run(&tables, &sql).await?;
-    assert!(!sorts(&plan), "{plan}");
+    assert!(sorts(&plan), "{plan}");
+    assert!(!ordered_scan(&plan), "{plan}");
     assert_eq!(rows, ["400", "420", "440"]);
 
     // So does a window, which reads every row.
@@ -328,10 +331,10 @@ async fn a_file_split_into_ranges_merges_in_order() -> Result<()> {
     assert!(!sorts(&plan), "{plan}");
     assert!(plan.contains("BufferExec"), "{plan}");
     assert_eq!(rows, numbers(0..16_000), "{plan}");
-    let sql = format!("SELECT k FROM {table} WHERE k % 1000 = 999 ORDER BY k LIMIT 3");
+    let sql = format!("SELECT k FROM {table} ORDER BY k LIMIT 3 OFFSET 2998");
     let (plan, rows) = run(&tables, &sql).await?;
     assert!(!sorts(&plan), "{plan}");
-    assert_eq!(rows, ["999", "1999", "2999"], "{plan}");
+    assert_eq!(rows, ["2998", "2999", "3000"], "{plan}");
     Ok(())
 }
 

@@ -12,10 +12,12 @@
 //! exchange or sort reorders anyway, and [`BufferFileOrdering`] lets the partitions of one whose
 //! order a merge uses read ahead.
 //!
-//! Only a limited sort: a merge reads the partitions of an ordered scan one after another, each
-//! holding the keys after the last's, so a scan that the merge reads to its end runs as if on
-//! one thread, where an unordered one and its sorts run on all of them. A limit stops the merge
-//! early instead.
+//! Only a limited sort of rows that nothing filters: a merge reads the partitions of an ordered
+//! scan one after another, each holding the keys after the last's, and an ordered scan runs on
+//! the coordinator of a cluster, so a scan that the merge reads to its end runs on one process
+//! and nearly one thread, where an unordered one and its sorts run on all of them. A limit stops
+//! the merge after the rows it needs, and without a filter those are the first rows the scan
+//! reads.
 
 use std::sync::Arc;
 
@@ -256,6 +258,13 @@ fn ordered_input(
         || config.limit.is_some()
         || config.output_partitioning.is_some()
     {
+        return Ok(None);
+    }
+    // A filter leaves the rows that the limit needs anywhere in the files: the scan, which an
+    // ordered scan's merge reads on one process, may read them all. An unordered one spreads
+    // them over the cluster's workers, and its top-K's dynamic filter skips the row groups that
+    // cannot make the limit.
+    if config.file_source.filter().is_some() || path.iter().any(|node| node.is::<FilterExec>()) {
         return Ok(None);
     }
     for candidate in candidate_orderings(config, required) {
@@ -578,6 +587,16 @@ mod tests {
         assert!(config.output_ordering.is_empty());
         // No sort above the scan.
         let config = declare(scan(vec![vec![file("a", 0, 9)]]));
+        assert!(config.output_ordering.is_empty());
+        // Filtered rows, which the limit may need from anywhere in the files.
+        let filtered = FilterExec::try_new(
+            Arc::new(datafusion::physical_expr::expressions::Literal::new(
+                ScalarValue::Boolean(Some(true)),
+            )),
+            scan(vec![vec![file("a", 0, 9), file("b", 10, 19)]]),
+        )
+        .unwrap();
+        let config = declare(sort(Arc::new(filtered), false));
         assert!(config.output_ordering.is_empty());
         // A sort without a limit, which reads every row.
         let unlimited: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(
