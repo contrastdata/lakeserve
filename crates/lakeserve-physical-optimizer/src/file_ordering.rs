@@ -8,8 +8,9 @@
 //! declares the files' common ordering only for a scan below a sort with a limit that the ordering
 //! satisfies, with the files of each partition in the order their statistics prove, so that the
 //! enforcement of sorting replaces the sort with a merge of the scan's partitions that stops at
-//! the limit. [`FinishFileOrdering`] takes the ordering back from a scan whose rows a later
-//! exchange or sort reorders anyway, and buffers the partitions of one whose order a merge uses.
+//! the limit. [`DropUnusedFileOrdering`] takes the ordering back from a scan whose rows a later
+//! exchange or sort reorders anyway, and [`BufferFileOrdering`] lets the partitions of one whose
+//! order a merge uses read ahead.
 //!
 //! Only a limited sort: a merge reads the partitions of an ordered scan one after another, each
 //! holding the keys after the last's, so a scan that the merge reads to its end runs as if on
@@ -97,38 +98,20 @@ fn declare(
     plan.map_children(|child| declare(child, passes_limit))
 }
 
-/// Runs after the enforcement of distribution and sorting, on the scans whose ordering
-/// [`DeclareFileOrdering`] declared:
-///
-/// - Takes the ordering back from a scan whose rows a sort or an exchange that does not keep
-///   their order reads, when the enforcement kept the sort: the scan's order does nothing for the
-///   plan then, and would cost the scan the parallelism of an unordered one.
-/// - Buffers the partitions of a scan that a merge reads, up to DataFusion's
-///   `sort_pushdown_buffer_capacity` bytes each, as DataFusion's sort pushdown does where it
-///   removes a sort below a merge: the merge reads the first partition while the others read
-///   ahead, as their sorts would have. The limit that the merge pushes to the scan bounds each
-///   buffer by the rows that the sort it replaces held.
+/// Takes back an ordering that [`DeclareFileOrdering`] declared from a scan whose rows a sort or
+/// an exchange that does not keep their order reads, when the enforcement of distribution and
+/// sorting kept the sort: the scan's order does nothing for the plan then, and would cost the
+/// scan the parallelism of an unordered one.
 #[derive(Debug, Default)]
-pub struct FinishFileOrdering;
+pub struct DropUnusedFileOrdering;
 
-impl PhysicalOptimizerRule for FinishFileOrdering {
+impl PhysicalOptimizerRule for DropUnusedFileOrdering {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        config: &ConfigOptions,
+        _config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let capacity = config.execution.sort_pushdown_buffer_capacity;
         plan.transform_up(|plan| {
-            if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
-                let input = merge.input();
-                if input.output_partitioning().partition_count() > 1
-                    && declared_scan(input, &mut vec![]).is_some()
-                {
-                    let buffered = Arc::new(BufferExec::new(Arc::clone(input), capacity));
-                    return Ok(Transformed::yes(with_child(plan, buffered)?));
-                }
-                return Ok(Transformed::no(plan));
-            }
             let reorders = if let Some(sort) = plan.downcast_ref::<SortExec>() {
                 // A sort that its input's order starts does less work for it.
                 let first = sort.expr().first().clone();
@@ -154,7 +137,48 @@ impl PhysicalOptimizerRule for FinishFileOrdering {
     }
 
     fn name(&self) -> &str {
-        "FinishFileOrdering"
+        "DropUnusedFileOrdering"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// Buffers the partitions of a scan whose ordering [`DeclareFileOrdering`] declared and that a
+/// merge reads, up to DataFusion's `sort_pushdown_buffer_capacity` bytes each, as DataFusion's
+/// sort pushdown does where it removes a sort below a merge: the merge reads the first partition
+/// while the others read ahead, as their sorts would have. Runs after limits are pushed down, and
+/// buffers only a scan that the merge's limit reached: each partition then buffers at most the
+/// rows that the sort it replaces held.
+#[derive(Debug, Default)]
+pub struct BufferFileOrdering;
+
+impl PhysicalOptimizerRule for BufferFileOrdering {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let capacity = config.execution.sort_pushdown_buffer_capacity;
+        plan.transform_up(|plan| {
+            let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() else {
+                return Ok(Transformed::no(plan));
+            };
+            let input = merge.input();
+            let limited = merge.fetch().is_some()
+                && declared_scan(input, &mut vec![]).is_some_and(|(_, scan)| scan.limit.is_some());
+            if !limited || input.output_partitioning().partition_count() < 2 {
+                return Ok(Transformed::no(plan));
+            }
+            let buffered = Arc::new(BufferExec::new(Arc::clone(input), capacity));
+            Ok(Transformed::yes(with_child(plan, buffered)?))
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str {
+        "BufferFileOrdering"
     }
 
     fn schema_check(&self) -> bool {
@@ -579,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn an_order_that_an_exchange_drops_is_taken_back_and_one_a_merge_uses_is_buffered() {
+    fn an_order_that_an_exchange_drops_is_taken_back() {
         let ordered = declare(sort(
             scan(vec![vec![file("a", 0, 9)], vec![file("b", 10, 19)]]),
             false,
@@ -594,7 +618,7 @@ mod tests {
                 .unwrap(),
             ) as Arc<dyn ExecutionPlan>
         };
-        let plan = FinishFileOrdering
+        let plan = DropUnusedFileOrdering
             .optimize(
                 sort(exchange(ordered.clone()), false),
                 &ConfigOptions::default(),
@@ -605,25 +629,62 @@ mod tests {
         // A declared ordering stays.
         let mut declared = scan_of(&scan(vec![vec![file("a", 0, 9)], vec![file("b", 10, 19)]]));
         declared.output_ordering = vec![ascending(false)];
-        let plan = FinishFileOrdering
+        let plan = DropUnusedFileOrdering
             .optimize(sort(exchange(declared), false), &ConfigOptions::default())
             .unwrap();
         assert!(!scan_of(&plan).output_ordering.is_empty());
 
-        // So does one that a merge of the scan's partitions uses, its partitions buffered.
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortPreservingMergeExec::new(
-            ascending(false),
-            DataSourceExec::from_data_source(ordered),
-        ));
-        let plan = FinishFileOrdering
-            .optimize(plan, &ConfigOptions::default())
+        // So does one that a merge of the scan's partitions uses.
+        let merge = |config: FileScanConfig, fetch: Option<usize>| {
+            Arc::new(
+                SortPreservingMergeExec::new(
+                    ascending(false),
+                    DataSourceExec::from_data_source(config),
+                )
+                .with_fetch(fetch),
+            ) as Arc<dyn ExecutionPlan>
+        };
+        let plan = DropUnusedFileOrdering
+            .optimize(merge(ordered.clone(), None), &ConfigOptions::default())
             .unwrap();
         assert!(!scan_of(&plan).output_ordering.is_empty());
+    }
+
+    #[test]
+    fn a_merge_buffers_the_partitions_of_an_ordered_scan_that_its_limit_reaches() {
+        let ordered = declare(sort(
+            scan(vec![vec![file("a", 0, 9)], vec![file("b", 10, 19)]]),
+            false,
+        ));
+        let merge = |config: FileScanConfig, fetch: Option<usize>| {
+            Arc::new(
+                SortPreservingMergeExec::new(
+                    ascending(false),
+                    DataSourceExec::from_data_source(config),
+                )
+                .with_fetch(fetch),
+            ) as Arc<dyn ExecutionPlan>
+        };
+        let buffer = |plan| {
+            BufferFileOrdering
+                .optimize(plan, &ConfigOptions::default())
+                .unwrap()
+        };
+        let mut limited = ordered.clone();
+        limited.limit = Some(10);
+        let plan = buffer(merge(limited.clone(), Some(10)));
         assert!(plan.children()[0].is::<BufferExec>());
         // Once.
-        let again = FinishFileOrdering
-            .optimize(Arc::clone(&plan), &ConfigOptions::default())
-            .unwrap();
+        let again = buffer(Arc::clone(&plan));
         assert!(Arc::ptr_eq(&plan, &again));
+
+        // Not a scan that the limit did not reach, whose partitions would read ahead without one.
+        assert!(!buffer(merge(ordered.clone(), Some(10))).children()[0].is::<BufferExec>());
+        assert!(!buffer(merge(ordered, None)).children()[0].is::<BufferExec>());
+        // Nor one whose ordering the files did not prove.
+        let mut declared = scan_of(&scan(vec![vec![file("a", 0, 9)], vec![file("b", 10, 19)]]));
+        declared.output_ordering = vec![ascending(false)];
+        declared.limit = Some(10);
+        assert!(!buffer(merge(declared, Some(10))).children()[0].is::<BufferExec>());
     }
 }
