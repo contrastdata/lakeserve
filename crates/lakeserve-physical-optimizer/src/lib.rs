@@ -29,6 +29,7 @@ use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::collect_small_builds::CollectSmallBuilds;
 use crate::empty_inputs::PropagateEmptyInputs;
 use crate::explicit_repartition::RewriteExplicitRepartition;
+use crate::file_ordering::{DeclareFileOrdering, DropUnusedFileOrdering};
 use crate::filter_pushdown::PostFilterPushdown;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
@@ -54,6 +55,7 @@ mod cte_scans;
 mod dynamic_filter_order;
 mod empty_inputs;
 mod explicit_repartition;
+mod file_ordering;
 mod filter_pushdown;
 mod input_file_name;
 mod join_reorder;
@@ -139,10 +141,16 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(WindowTopN::new()));
     rules.push(Arc::new(WrapInputFileMetadataSource::new()));
     rules.push(Arc::new(PushDownInputFileMetadata::new()));
+    // After the input-file metadata wrapper, which clears the orderings of the scans it wraps,
+    // and before the rules that choose how scans partition their output, which keep an ordered
+    // scan's partitions: the enforcement of sorting then drops the sorts that the files' order
+    // satisfies.
+    rules.push(Arc::new(DeclareFileOrdering));
     rules.extend(options.before_requirements);
     rules.push(Arc::new(OffsetSafeRequirements {
         local_parallelism: options.local_parallelism,
     }));
+    rules.push(Arc::new(DropUnusedFileOrdering));
     rules.push(Arc::new(NarrowAggregatePartitioning));
     rules.push(Arc::new(scan_partitions::OptimizeScanPartitions));
     rules.push(Arc::new(CombinePartialFinalAggregate::new()));
