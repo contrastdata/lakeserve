@@ -501,6 +501,34 @@ mod tests {
     }
 
     #[test]
+    fn terminators_are_found_at_every_offset() {
+        // Terminators, and lead bytes of terminators without the rest of one,
+        // at every offset of a value.
+        let decoys = [
+            "\u{80}", "\u{a0}", "\u{2000}", "\u{2027}", "\u{202a}", "€", "—",
+        ];
+        for length in 0..40 {
+            for at in 0..=length {
+                let mut value = "a".repeat(at);
+                for decoy in decoys {
+                    let mut decoyed = value.clone();
+                    decoyed.push_str(decoy);
+                    decoyed.push_str(&"b".repeat(length - at));
+                    assert!(!has_terminator(&decoyed), "{decoyed:?}");
+                }
+                for terminator in ["\n", "\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+                    let mut terminated = value.clone();
+                    terminated.push_str(terminator);
+                    terminated.push_str(&"b".repeat(length - at));
+                    assert!(has_terminator(&terminated), "{terminated:?}");
+                }
+                value.push_str(&"b".repeat(length - at));
+                assert!(!has_terminator(&value));
+            }
+        }
+    }
+
+    #[test]
     fn spark_regex_url_host_mixed_terminators() -> Result<()> {
         let pattern = r"^https?://(?:www.)?([^/]+)/.*$";
         for terminator in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {

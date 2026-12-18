@@ -225,8 +225,8 @@ impl CommitPermit {
 pub struct IcebergCommitExec {
     input: Arc<dyn ExecutionPlan>,
     permit: Option<Arc<CommitPermit>>,
-    /// On the coordinator only. Plan rewrites share a single transfer of file ownership.
-    prepared: Option<Arc<std::sync::Mutex<Option<StagedAppend>>>>,
+    /// Coordinator-only state shared by plan rewrites and pre-commit retries.
+    buffered: Option<Arc<staged::BufferedCommit>>,
     table_url: Url,
     lakehouse_table: Option<LakehouseExecutionContext>,
     snapshot_update_kind: SnapshotUpdateKind,
@@ -265,7 +265,7 @@ impl IcebergCommitExec {
         Self {
             input,
             permit: None,
-            prepared: None,
+            buffered: None,
             table_url,
             lakehouse_table,
             snapshot_update_kind,
@@ -1055,7 +1055,7 @@ impl ExecutionPlan for IcebergCommitExec {
         .with_staged_table(self.staged_table.as_deref().cloned())
         .with_expected_table_uuid(self.expected_table_uuid)
         .with_output(self.output);
-        commit.prepared.clone_from(&self.prepared);
+        commit.buffered.clone_from(&self.buffered);
         Ok(Arc::new(commit))
     }
 
@@ -1086,6 +1086,7 @@ impl ExecutionPlan for IcebergCommitExec {
         }
         let input_stream = self.input.execute(0, Arc::clone(&context))?;
         let prepared = self.take_prepared()?;
+        let buffered = self.buffered.clone();
 
         let table_url = self.table_url.clone();
         let lakehouse_table = self.lakehouse_table.clone();
@@ -1128,7 +1129,6 @@ impl ExecutionPlan for IcebergCommitExec {
                     vec![count("added-data-files")?, count("removed-delete-files")?],
                 )?)
             };
-            let one_shot = prepared.is_some();
             let (mut statement, mut writers) = match prepared {
                 Some(files) => (files.statement, files.writers),
                 None => (
@@ -1145,10 +1145,13 @@ impl ExecutionPlan for IcebergCommitExec {
                 .with_metadata_cache(statement.metadata_cache().cloned());
 
             writers.collect::<false>(input_stream, &mut completions, &mut statement, &store_ctx).await?;
-            let WriterOutput { data: added_data_files, deletes: added_delete_files, meta: commit_meta, .. } = writers;
             if permit.as_ref().is_some_and(|permit| !permit.claim()) {
                 return Err(DataFusionError::Execution("write superseded before commit".into()));
             }
+            if let Some(commit) = &buffered {
+                commit.finish_writer(&mut writers)?;
+            }
+            let WriterOutput { data: added_data_files, deletes: added_delete_files, meta: commit_meta, producers, .. } = writers;
             written = written_files(&store_ctx, &table_url, &added_data_files);
             metrics.record(&added_data_files, &added_delete_files);
             let _commit_time = metrics.commit_time.timer();
@@ -1217,9 +1220,9 @@ impl ExecutionPlan for IcebergCommitExec {
                 .map(|context| context.catalog_table().to_vec());
             // Ordinary plans may have run before. Keep their files until
             // we know this snapshot wasn't committed on a previous run.
-            // A prepared append has a single consumer and has never submitted
-            // a swap. A failed first read still owns all its uploads.
-            if !one_shot {
+            // Buffered files or checkpoints can only be taken once. A failed
+            // first read still owns all the uploads from that submission.
+            if buffered.is_none() {
                 statement.publication_started();
             }
             let catalog_table_info = match catalog_table.as_ref() {
@@ -1596,6 +1599,27 @@ impl ExecutionPlan for IcebergCommitExec {
                     return output_batch(commit_info.row_count, false, None);
                 }
                 let mut metadata_updates = Vec::new();
+                // Recheck after every rebase, including the first snapshot. The
+                // parent-ref requirement serializes producer advances. Never
+                // publish the files alone or silently drop a losing statement.
+                if !producers.is_empty() {
+                    let Some(updates) = crate::producer::updates(&table_meta.properties, &producers, snapshot_id)? else {
+                        if previous_outcome_unknown {
+                            return Err(commit_state_unknown_error("producer checkpoint changed during publication", None));
+                        }
+                        return Err(external_error(crate::buffered_append::CommitConflict(attempts.failed() + 1)));
+                    };
+                    // Only a catalog that can fall back to a metadata pointer
+                    // needs both representations of the producer updates.
+                    if catalog_commit_mode.uses_catalog_commit() {
+                        if catalog_commit_mode == IcebergCatalogCommitMode::CompatibilityCatalogCommit {
+                            Arc::make_mut(&mut table_meta).properties.extend(updates.clone());
+                        }
+                        metadata_updates.push(TableUpdate::SetProperties { updates });
+                    } else {
+                        Arc::make_mut(&mut table_meta).properties.extend(updates);
+                    }
+                }
                 if let Some(new_schema) = commit_info.schema.clone() {
                     let schema_id = new_schema.schema_id();
                     let should_add_schema = !table_meta
@@ -1685,7 +1709,7 @@ impl ExecutionPlan for IcebergCommitExec {
                             &commit_info.requirements,
                             &action_requirements,
                         );
-                        let mut updates = metadata_updates.clone();
+                        let mut updates = metadata_updates;
                         updates.extend(prepared_snapshot.action_commit().updates().to_vec());
                         let lakehouse_table = match commit_info.lakehouse_table.as_ref() {
                             Some(table) => table,
@@ -2007,7 +2031,7 @@ impl ExecutionPlan for IcebergCommitExec {
                         &commit_info.requirements,
                         &action_requirements,
                     );
-                    let mut updates = metadata_updates.clone();
+                    let mut updates = metadata_updates;
                     updates.extend(action_updates.clone());
                     let lakehouse_table = match commit_info.lakehouse_table.as_ref() {
                         Some(table) => table,

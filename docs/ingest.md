@@ -42,10 +42,11 @@ wait for a planning slot.
    validates its target and publishes through the normal Iceberg writer.
 2. The statement gives back its place among the [admitted requests](capacity.md) and its rows wait
    in the server's memory.
-3. By default the first rows into a table commit at once. After that the server starts the next
-   group after `insert.interval_ms` (500 ms), or sooner once `insert.commit_size` (64 MiB)
-   of fitted rows wait. Each group writes and publishes in one job unless the
-   [server or table opts into early writing](#writing-files-before-publishing).
+3. By default the first rows into an idle table commit at once. Subsequent small
+   groups usually start `insert.interval_ms` (500 ms) after the previous commit.
+   A writer can start sooner once `insert.commit_size` (64 MiB) of fitted rows wait.
+   [Adaptive batching](#writing-files-before-publishing) can shorten the interval
+   for repeated bursts and let two full writer jobs share a snapshot.
    The ordinary spacing applies to a single client sending small inserts as soon as
    the last one is acknowledged.
    Set `lakeserve.async_insert = false` for a client that wants to commit each
@@ -57,8 +58,13 @@ wait for a planning slot.
    with the commit's error when it failed. A session reads its inserted rows as soon as it is
    answered.
 
-A statement larger than the entire server or table buffer commits on its own in the
-statement's session under ordinary admission and the same check for file backlog.
+A SQL or Spark statement larger than the server or table buffer commits on its own in
+the statement's session under ordinary admission and the same check for file backlog.
+For those statements the insert budget starts at fitted rows. Their input and
+execution before fitting use the ordinary query path.
+An HTTP upload must fit the server limit. A single upload can exceed its table's share
+when the table holds no other input. If its fitted rows exceed that share, they commit
+directly and keep their server reservation until the commit ends.
 
 ## Batching by table
 
@@ -83,7 +89,7 @@ TBLPROPERTIES (
 | `lakeserve.ingest.write-bytes` | Server policy | Start writing files at this many fitted Arrow bytes. Zero keeps writing and publishing in one job. |
 | `lakeserve.ingest.batch-bytes` | See below | Publish early at this many fitted Arrow bytes across the snapshot. |
 | `lakeserve.ingest.batch-statements` | No count trigger | Commit early at this many statements, including HTTP requests. |
-| `lakeserve.ingest.buffer-bytes` | `insert.buffer_size` | Limit this table's reservations, including checks, rows being written and retained writer output. The server limit still applies across all tables. This reserves no space in advance. |
+| `lakeserve.ingest.buffer-bytes` | `insert.buffer_size` | Limit concurrent input to this table, including uploads, checks, running writes and retained writer output. The server limit still applies across all tables. This reserves no space in advance. |
 
 Values are decimal integers. Only the wait and `write-bytes` may be zero. An invalid value fails a buffered
 insert before it enters the queue. The server reads these properties when it resolves the
@@ -95,7 +101,7 @@ keeps its policy.
 The byte and statement counts trigger a commit as soon as one can start. A burst that arrives
 during a commit can exceed either trigger. The server keeps each statement whole. A smaller
 table buffer lowers the writer threshold to fit. With early writing, a snapshot can span
-more input than the table buffer holds at once. The limits count the Arrow arrays retained after
+more input than the table buffer holds at once. The batching thresholds count the Arrow arrays retained after
 the statement fits the table. Columns and batches in a statement often share buffers,
 especially with Arrow IPC. Each shared allocation counts once at its full capacity, even
 when only a slice is retained. Compression, partitioning and writer parallelism determine
@@ -103,11 +109,12 @@ the sizes and number of Parquet files.
 
 ### Writing files before publishing
 
-**Early writing is off by default.** To let busy tables combine two full writer jobs
-automatically, set `insert.adaptive = true` in the server configuration or
-`LAKESERVE_INSERT__ADAPTIVE=true` in its environment. To choose a fixed cadence for
-one table, set a positive `lakeserve.ingest.write-bytes` on that table. Either option
-can reduce snapshot count at the cost of longer acknowledgement times.
+**Adaptive batching is on by default.** Set `insert.adaptive = false` in the
+server configuration or `LAKESERVE_INSERT__ADAPTIVE=false` in its environment
+to restore the ordinary interval and one job per snapshot. Explicit table
+triggers take precedence. To choose a fixed cadence for one table, set a positive
+`lakeserve.ingest.write-bytes`. Combining jobs can reduce snapshot count and
+delay the first group's reply.
 
 Each coordinator collects compatible inserts for a table in order. With early writing,
 the server can prepare several groups of Parquet files for one snapshot.
@@ -129,25 +136,49 @@ metadata version it uses to commit. Iceberg REST has no atomic requirement on
 arbitrary table properties. When enabling write-audit-publish, drain writers
 first to avoid racing a submission already in progress.
 
-With `insert.adaptive = true`, each table without explicit flush triggers has its own clock.
+Each table without explicit flush triggers has its own clock. Adaptive batching
+keeps the first commit after idle immediate. With an interval over 100 ms, a
+group of clients sending more work together after each reply can finish sooner.
 
-- The first group after idle and full inserts from a single client waiting for each
-  reply keep the single-job path. When several clients send their next requests
-  together, a full group can collect the rest of the burst until a 2 ms quiet gap.
-  That extra wait ends within 20 ms of the previous commit, sooner if that commit
-  took less time. At each scheduling decision the server skips this wait if the
-  group fills half the table buffer or all tables together use half the server buffer.
-- If rows arrived during the previous commit and another full job could fit in the
-  remaining time at that rate, the server can publish two writer jobs together.
-  It publishes immediately if the queue is empty after the first writer. It stops
-  waiting for a partially filled second job after three average arrival gaps, at
-  most 50 ms of silence. A single pending request gets no extra wait. Partial rows
-  stay in the queue for the next snapshot, with the usual time and size triggers.
-- The oldest waiting insert starts the publication clock. The window starts at half
-  the server interval. Frequent arrivals grow the next window by half. Long gaps
-  between both arrivals and commits halve it. It stays between 50 ms and the
-  server interval, or at the interval if shorter. A backlog that has already
-  reached twice the writer threshold uses a single job.
+The coordinator looks for two consecutive partial groups on the same table,
+schema and policy. In each group, the first statement must arrive within
+10 ms of the preceding commit and the last within 50 ms. The earlier group
+must contain multiple statements and commit successfully. Once the repeat
+reaches the earlier statement count and fitted byte count, the coordinator
+can commit after 50 ms of silence. This requires no other outstanding input
+for this table, less than half of both buffer budgets in use and no maintenance
+delay. A later arrival can fall into the next snapshot. Check file counts
+as well as latency.
+
+**Full writers never wait for more input in automatic mode.** Two jobs can
+share a snapshot only when each ends with a statement large enough to start
+a writer on its own. A stream of smaller statements can cross the byte
+threshold while more rows are arriving. Keeping those groups on the ordinary
+write path avoids cutting another file in the middle of the stream.
+
+If rows arrived during the previous commit and less than half the publication
+window has elapsed, the coordinator can write files separately. A backlog at
+twice the trigger uses one job. The window starts at half the server interval.
+Frequent arrivals increase it by half. Long gaps between both arrivals and
+commits halve it. It stays between 50 ms and the server interval, or at the
+interval if shorter.
+
+After writing, the coordinator can include one more compatible job already
+in the queue. It estimates the input needed to reach the Iceberg target
+(`write.target-file-size-bytes`, normally 512 MiB) from the fitted bytes and
+the encoded bytes per file. For example, 32 MiB of input producing two 10 MiB
+files in separate partitions suggests about 51 MiB of input for a 16 MiB
+target. The writer threshold is the floor. Growth stops at twice that threshold
+or half the table budget. If any partition already spans files or a file
+reached the writer's 75% close threshold, the ordinary threshold applies.
+
+The queued job must reach this size and leave room for another writer in both
+buffers. Its estimated write time must fit both the remaining window and the
+preceding staged publication time. Only a successful publication passes its
+timing to a compatible group already waiting behind it. Otherwise the coordinator
+publishes immediately and leaves queued rows together for the next snapshot.
+The estimate excludes admission and can be wrong when the input or load changes.
+No catalog history is read.
 
 Table settings take precedence even when `insert.adaptive = false`.
 To choose a cadence for a continuous feed, set a positive `write-bytes` and a wait.
@@ -247,7 +278,8 @@ The benchmark prebuilds the requests and times the writes through the last reply
 `--wide` uses a random 96-byte string and a random integer key. Omit it for a short
 string derived from the row ID. `--body-bytes` chooses the length of the Arrow string,
 using 64 log templates with a unique suffix or random text with `--wide`. Pass
-`--no-reader` to isolate inserts.
+`--no-reader` to isolate inserts. Add `--producer` to use one producer per client
+and replay each client's last successful request outside the timing interval.
 
 For a paced load, this example schedules 64 requests per second. Each has 4 MiB
 of uncompressed column values and string offsets. Allow about 2.25 GiB of client
@@ -292,7 +324,7 @@ and `accepted_bytes` covers successful ones. Row rates and insert latency count
 successes only. `refusal_latency` measures refused requests separately. Send lag
 and peak concurrency include all requests.
 
-To compare adaptive batching with the default, run the paced example twice,
+To measure the effect of adaptive batching, run the paced example twice,
 replacing both `--write-bytes 67108864` and `--wait-ms 2000` with `--adaptive` on
 one run and `--no-adaptive` on the other. Omit table triggers in both runs so that
 the server policy applies. Include sparse traffic and full batches. Use
@@ -344,7 +376,7 @@ after the delay it is given:
 
 | Cause | Spark Connect | PostgreSQL | HTTP |
 |---|---|---|---|
-| The rows waiting over all tables would exceed `insert.buffer_size` (256 MiB) | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
+| The combined insert reservations would exceed the server budget | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
 | This table's buffered rows would exceed `lakeserve.ingest.buffer-bytes` | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
 | The table is [maintained](maintenance.md) and a partition's mergeable file count reaches `lakeserve.maintenance.reject-inserts-files` | `UNAVAILABLE` | `53300` | `503` with `Retry-After` |
 | Other commits exhausted the Iceberg retries and the server confirmed this buffered append did not publish | `UNAVAILABLE` | `40001` | `503` with `Retry-After` |
@@ -366,13 +398,15 @@ accepted can still commit. Memory limits apply independently of maintenance.
 ## Failures and restarts
 
 The server does not journal waiting rows. If the connection is lost before the answer arrives,
-the statement may already have committed, or may still commit. Retrying can duplicate its rows.
+the statement may already have committed, or may still commit. Retrying can duplicate its
+rows unless you used [producer retries](#producer-retries) on the original HTTP request.
+With a producer, resend the pending batch unchanged even after an unknown outcome.
 
 - **Concurrent metadata updates** can exhaust the table's Iceberg `commit.retry.*`
   budget. When the server confirms the buffered snapshot was never published, it
   reports a serialization failure (PostgreSQL `40001`, HTTP `503` with `Retry-After`,
   Spark Connect `UNAVAILABLE`). A client may retry those statements after the delay.
-  A lost response or unknown outcome does not establish that a retry is safe.
+  Without a producer, a lost response or unknown outcome does not establish that a retry is safe.
 - **A failed commit** fails every statement in it with the same error, and none of their rows are
   in the table. A commit whose state is unknown fails them all with `commit state unknown` (see
   [consistency](consistency.md#failed-writes)).
@@ -414,8 +448,9 @@ curl -sS 'http://127.0.0.1:15080/v1/ingest?table=default.events' \
 - A JSON object's keys are the table's column names; a key that names no column, or a value that
   does not fit its column, fails the request. A column an object leaves out is null. An Arrow
   stream's columns are matched to the table by name and cast as `INSERT` casts them.
-- The body on the wire and the body after HTTP gzip decoding must each fit within
-  `insert.buffer_size`. For Arrow streams, the same limit applies to the sum of the decoded
+- The body on the wire, its contents after gzip, the decoded Arrow batches and the fitted
+  rows must each fit the [server budget](#upload-memory). For Arrow streams, the same
+  limit applies to the sum of the decoded
   buffers across all record and dictionary batches, including buffers compressed with LZ4 or Zstd.
   A dictionary delta is charged for the dictionary it rebuilds, not just the new values it sends.
 - The answer comes once the rows are committed: their count, and the snapshot that holds them
@@ -426,7 +461,9 @@ curl -sS 'http://127.0.0.1:15080/v1/ingest?table=default.events' \
 | `200` | The rows are committed. |
 | `400` | The `table` parameter is missing or not a table name, the body does not decode, or its rows do not fit the table. |
 | `404` | The table does not exist, or was dropped or replaced before the rows committed. |
-| `413` | The body is larger than `insert.buffer_size`. |
+| `408` | No body data arrived for 30 seconds. The request did not enter the queue. |
+| `409` | The [producer](#producer-retries) named another table UUID, skipped or reused a sequence, or changed the body of a retry. |
+| `413` | One representation of the insert exceeds the server budget. Split the request. |
 | `415` | The body's `Content-Type` or `Content-Encoding` is not one of those above. |
 | `503` | The insert was refused (see [above](#when-an-insert-is-refused)), or admission refused the request. When the server names a delay, the response has `retry_after_ms` and `Retry-After`. |
 
@@ -435,14 +472,103 @@ Other errors have the shape of [`POST /v1/query`](http-api.md#status-codes)'s, w
 counts once against `spark.max_sessions`. The request passes the same host, origin and
 password checks.
 
+### Producer retries
+
+For a feed that needs to survive lost replies, give each ordered stream a stable UUID.
+A stream can be a source partition or a worker with a durable input queue. Keep one
+batch outstanding per stream. Use separate streams for concurrency. The server supports
+this by default. An ordinary POST without a producer still appends on every success.
+
+First look up the table identity and the last committed batch for this stream. Use
+a fresh producer for this example. Keep its UUID across reconnects and restarts.
+
+```sh
+url='http://127.0.0.1:15080/v1/ingest?table=default.events'
+producer=$(uuidgen)
+stream="$url&producer=$producer"
+curl -fsS "$stream"
+```
+
+```json
+{"table_uuid":"3cc3fd33-a5e4-4829-979a-17ec872ba644","producer":"f837f9b4-35f1-48c9-bb55-fdd196f13d82","checkpoint":null}
+```
+
+Save the returned table UUID with the producer, sequence, body and source position
+**before** sending. Start at zero. Here `table_uuid` is the value from the example.
+
+```sh
+table_uuid=3cc3fd33-a5e4-4829-979a-17ec872ba644
+batch="$stream&table_uuid=$table_uuid&sequence=0"
+printf '%s\n' '{"id":1,"kind":"click"}' > batch.jsonl
+curl -sS "$batch" -H 'Content-Type: application/x-ndjson' --data-binary @batch.jsonl
+```
+
+- A successful POST includes `table_uuid`, `producer` and `sequence` alongside
+  `rows` and `snapshot_id`. After success, durably advance the input position and
+  increment the unsigned 64-bit sequence by one. Sending identical rows under
+  the next sequence appends them again. Batches must contain at least one row.
+- On a disconnect, timeout, `503` or unknown commit state, retry **the same POST**.
+  Respect `Retry-After` and back off with jitter. Preserve the body bytes (including
+  compression), format and content encoding. HTTP chunk boundaries can change.
+  A matching retry of the latest committed sequence returns its original row count
+  and snapshot ID without writing files. An overlapping attempt may receive `503`.
+- GET now returns a `checkpoint` with `sequence`, `rows` and `snapshot_id`. It shows
+  committed progress only. An earlier attempt may still publish after the lookup.
+  Recover an outstanding request by replaying it. Never infer failure from a missing
+  checkpoint, skip an uncertain batch or switch producer IDs to get past an error.
+- Stop and reconcile on `409`. Older sequences, gaps and reuse of the latest sequence
+  with different input are rejected. Dropping and recreating a table changes its UUID.
+  Never silently rebind a pending request to a replacement table. Missing or repeated
+  fields give `400`. Older servers reject the extra query parameters.
+
+The checkpoint and files commit in the same Iceberg update. A producer follows
+the table's ordinary batching policy. For a single job the coordinator includes
+the checkpoint in the existing commit. For a shared snapshot it advances all
+checkpoints together. Each producer uses one
+reserved `__lakeserve.producer.v1.*` table property, overwritten on each advance.
+Up to 1,024 producers can write to a table over its lifetime. Reuse them across
+batches. The server refuses new producers at capacity and never evicts a checkpoint.
+Snapshot expiration and compaction
+leave progress intact, so the original snapshot ID can outlive the snapshot.
+Deleting or overwriting rows does not reset progress. Writers must preserve these
+properties. Restoring older metadata can rewind progress and requires reconciliation.
+This protocol does not deduplicate across producers, sequences or tables.
+
+### Upload memory
+
+Each coordinator shares one insert budget across its tables. It uses the smaller of
+`insert.buffer_size` and one quarter of its execution memory. The coordinator reserves
+a declared `Content-Length` before receiving the body. For a chunked upload it reserves
+space as data arrives, then joins the blocks once under execution admission. An upload
+waiting for data yields its execution slot. Decoding and fitting require admission again.
+
+During conversion the larger representation counts against the insert budget.
+The smaller one uses temporary space in the same query memory pool. For example,
+inflating a 2 MiB upload into an 8 MiB allocation takes 8 MiB of insert budget and
+2 MiB of temporary space. When the compressed bytes are released the temporary
+charge ends. Uncompressed Arrow batches can keep the original input allocation.
+Each distinct allocation counts once per request. Wide JSON tables use smaller
+batches to check the decoded size more frequently, even for sparse rows.
+
+Together these reservations can use at most half of execution memory, leaving room
+for writers and queries. The gauges cover retained input and output allocations.
+Process RSS also includes transport buffers, codec and parser scratch space, the
+batch currently being produced, query execution, caches and allocator overhead.
+
+When the next reservation cannot be made, the coordinator returns `503` with a
+retry delay before queuing any rows. It can close a connection with an unread body.
+For large requests, send `Expect: 100-continue` and wait for the response before
+sending the body. This allows the server to refuse the declared length early.
+A transport error alone still leaves the [outcome uncertain](#failures-and-restarts).
+
 ## Settings and metrics
 
 | Key | Default | Meaning |
 |---|---|---|
-| `insert.adaptive` | `false` | Adapt to bursts and combine full jobs on busy tables without explicit flush triggers. |
+| `insert.adaptive` | `true` | Adapt to bursts and observed file sizes on busy tables without explicit flush triggers. |
 | `insert.interval_ms` | `500` | Spacing for small groups and maximum automatic collection window. |
 | `insert.commit_size` | `64 MiB` | Input bytes that start a writer before the interval ends. |
-| `insert.buffer_size` | `256 MiB` | Budget for buffered input and prepared file descriptions across all tables. |
+| `insert.buffer_size` | `256 MiB` | Upper bound for [insert reservations](#upload-memory) across all tables, including HTTP uploads and prepared files. |
 | `lakeserve.async_insert` (session) | `true` | Whether the session's inserts are buffered. |
 
 Use the [insert metrics](monitoring.md#inserts) to distinguish time waiting for a batch

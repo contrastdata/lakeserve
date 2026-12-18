@@ -649,7 +649,11 @@ impl BlockCache {
 
     /// What reads from peers, and the serving of theirs, did since the cache started.
     pub fn peer_read_stats(&self) -> PeerReadStats {
-        self.peer.stats()
+        let mut stats = self.peer.stats();
+        if let Some(files) = &self.files {
+            files.read_stats(&mut stats);
+        }
+        stats
     }
 
     pub fn store_first_byte_median(&self) -> Option<std::time::Duration> {

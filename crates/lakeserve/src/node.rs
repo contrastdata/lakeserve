@@ -17,7 +17,7 @@ use lakeserve_common_datafusion::history::{CardinalityHistory, HistoryOptions};
 use lakeserve_common_datafusion::scan::{
     CreateParquetReaderFactory, ParquetReaderFactoryProvider, ProbeCache,
 };
-use lakeserve_common_datafusion::session::topology::ProcessResources;
+use lakeserve_common_datafusion::session::topology::{Deployment, ProcessResources};
 use lakeserve_execution::memory_pool::{
     MemoryArbiter, MemoryJoinSetTracer, ServerMemoryPool, SpillSharePool,
 };
@@ -226,6 +226,7 @@ impl Node {
     pub(crate) fn start(
         config: &AppConfig,
         block_cache: &BlockCacheConfig,
+        deployment: Deployment,
         budget: &MemoryBudget,
         mut spill: SpillPlacement,
         runtime: &RuntimeHandle,
@@ -233,6 +234,8 @@ impl Node {
         served: Option<Served>,
     ) -> Result<Self, Box<dyn Error>> {
         let disk = &block_cache.disk;
+        let local_pages =
+            deployment == Deployment::SingleProcess && config.parquet.decompressed_pages.local;
         spill.log();
         os::preload_executable();
         if let Err(e) = os::raise_open_file_limit() {
@@ -283,11 +286,11 @@ impl Node {
                     validate_plans: history.validate_plans,
                 }))
             }),
-            // Pages are read through the block cache, so only a node with one keeps them.
-            pages: disk
-                .path
-                .as_ref()
-                .and_then(|_| DecompressedPages::new(budget.parquet_pages as u64)),
+            pages: if disk.path.is_some() || local_pages {
+                DecompressedPages::new(budget.parquet_pages as u64)
+            } else {
+                None
+            },
         };
         let artifacts = ArtifactCache::new(budget.reuse);
         let huge_pages = HugePages::resolve(budget.huge_pages)
@@ -368,6 +371,11 @@ impl Node {
                         config.iceberg.text_indexes,
                     )
                 },
+                local_parquet_reader_factory: metadata
+                    .pages
+                    .as_ref()
+                    .filter(|_| local_pages)
+                    .map(DecompressedPages::local_reader_factory),
                 // Prefetches fill the block cache, so a node without one does not. A scan larger
                 // than the cache would only evict what it holds: it reads without filling it.
                 parquet_reader_factory: disk.path.is_some().then(|| {

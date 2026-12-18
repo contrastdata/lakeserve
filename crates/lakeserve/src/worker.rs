@@ -10,6 +10,7 @@ use datafusion::prelude::SessionConfig;
 use lakeserve_common::config::AppConfig;
 use lakeserve_common::runtime::RuntimeHandle;
 use lakeserve_common_datafusion::session::repartition::RepartitionBufferConfig;
+use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_distributed::{WorkerOptions, run_worker_until};
 use lakeserve_execution::options::default_session_options;
 use lakeserve_session::runtime::RuntimeEnvFactory;
@@ -45,6 +46,7 @@ pub(crate) fn run(mut config: Config, memory: u64, args: WorkerArgs) -> Result<(
         let node = Node::start(
             &app,
             &block_cache,
+            Deployment::Mesh,
             &budget,
             spill,
             &runtimes.handle(),

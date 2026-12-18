@@ -8,7 +8,7 @@
 use quick_cache::sync::Cache;
 use quick_cache::{OptionsBuilder, Weighter};
 
-use super::{ADMIT_READS, HOT_SHARE, PageKey};
+use super::{HOT_SHARE, PageKey};
 
 /// One page in this many is sampled.
 const SAMPLING: u64 = 32;
@@ -72,12 +72,12 @@ impl Curve {
     }
 
     /// A sampled read of the page under `key`, of `bytes` decompressed, which takes `nanos` to
-    /// decompress and was read `reads` times recently.
-    pub(super) fn read(&mut self, key: PageKey, bytes: u64, nanos: u64, reads: u64) {
+    /// decompress with the same admission policy as the real cache.
+    pub(super) fn read(&mut self, key: PageKey, bytes: u64, nanos: u64, admit: bool) {
         for simulation in &mut self.simulations {
             if simulation.pages.get(&key).is_some() {
                 simulation.saved += (nanos * SAMPLING) as f64;
-            } else if reads >= ADMIT_READS {
+            } else if admit {
                 simulation.pages.insert(key, bytes);
             }
         }
@@ -137,7 +137,7 @@ mod tests {
         for offset in 0..pages {
             let key = PageKey { file, offset };
             if Curve::samples(key.hash64()) {
-                curve.read(key, MIB, 1_000_000, reads);
+                curve.read(key, MIB, 1_000_000, reads >= super::super::ADMIT_READS);
             }
         }
     }

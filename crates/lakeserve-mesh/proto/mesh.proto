@@ -65,6 +65,13 @@ message ScanTimings {
   uint64 store_first_byte_us = 1;
   uint64 held_read_us = 2;
   uint64 held_bytes_per_second = 3;
+  // Recent observations only. Zero means unavailable, including older workers.
+  uint64 fetching_read_us = 4;
+  uint64 fetching_bytes_per_second = 5;
+  uint64 served_bytes_per_cpu_second = 6;
+  uint64 memory_bytes_per_second = 7;
+  uint64 disk_bytes_per_second = 8;
+  uint32 disk_permille = 9;
 }
 
 // A worker's query memory. `free` and `room` count what the worker holds beyond what its

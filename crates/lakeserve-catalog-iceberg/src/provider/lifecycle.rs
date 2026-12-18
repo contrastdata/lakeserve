@@ -319,6 +319,7 @@ pub(super) fn create_table_request(
         props.insert("comment".to_string(), c);
     }
     props.extend(properties);
+    props.retain(|k, _| !lakeserve_iceberg::producer::is_checkpoint_property(k));
     Ok(r#gen::CreateTableRequest {
         name: table.to_string(),
         location,

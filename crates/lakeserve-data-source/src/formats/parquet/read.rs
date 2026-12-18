@@ -4,6 +4,7 @@ use datafusion::arrow::datatypes::{
     DataType, Field, Fields, Metadata, Schema, SchemaRef, TimeUnit,
 };
 use datafusion::catalog::Session;
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::physical_plan::parquet::Int96Coercer;
 use datafusion::datasource::physical_plan::parquet::metadata::{
@@ -101,25 +102,93 @@ fn coerce_hinted_int96_timestamps(
     Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
-#[async_trait::async_trait]
-impl ReadFormat for ParquetReadFormat {
-    async fn infer_compression(
-        &self,
-        _ctx: &dyn Session,
-        _files: &[ListingFileSample<'_>],
-    ) -> Result<CompressionTypeVariant> {
-        Ok(CompressionTypeVariant::UNCOMPRESSED)
+/// What a schema inferred from Parquet footers follows from: the read options, the session's
+/// time zone and each file, as its store lists it. A file rewritten in place lists another size,
+/// modification time or entity tag, as the footer cache that inference reads checks.
+#[derive(PartialEq, Eq)]
+struct InferredKey {
+    hash: u64,
+    options: String,
+    time_zone: String,
+    files: Vec<(String, Vec<ObjectMeta>)>,
+}
+
+impl InferredKey {
+    fn new(options: &ParquetReadOptions, time_zone: &str, files: &[ListingFileSample<'_>]) -> Self {
+        use std::hash::{Hash, Hasher};
+        let options = format!("{options:?}");
+        let files = files
+            .iter()
+            .map(|group| (group.url.as_str().to_string(), group.objects.clone()))
+            .collect::<Vec<_>>();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        options.hash(&mut hasher);
+        time_zone.hash(&mut hasher);
+        for (url, objects) in &files {
+            url.hash(&mut hasher);
+            for object in objects {
+                object.location.hash(&mut hasher);
+                object.size.hash(&mut hasher);
+                object.last_modified.hash(&mut hasher);
+                object.e_tag.hash(&mut hasher);
+                object.version.hash(&mut hasher);
+            }
+        }
+        Self {
+            hash: hasher.finish(),
+            options,
+            time_zone: time_zone.to_string(),
+            files,
+        }
+    }
+}
+
+/// The schemas inferred last, newest last, at most [`INFERRED_SCHEMAS_KEPT`] of them.
+#[derive(Default)]
+struct InferredSchemas(std::sync::Mutex<std::collections::VecDeque<(InferredKey, SchemaRef)>>);
+
+/// How many inferred schemas the server keeps: enough for the tables that queries read again,
+/// each about a footer's schema in size.
+const INFERRED_SCHEMAS_KEPT: usize = 64;
+
+impl InferredSchemas {
+    fn get(&self, key: &InferredKey) -> Option<SchemaRef> {
+        let kept = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.iter()
+            .rev()
+            .find(|(kept, _)| kept.hash == key.hash && kept == key)
+            .map(|(_, schema)| Arc::clone(schema))
     }
 
-    async fn infer_schema(
+    fn put(&self, key: InferredKey, schema: SchemaRef) {
+        let mut kept = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.retain(|(kept, _)| kept != &key);
+        if kept.len() >= INFERRED_SCHEMAS_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back((key, schema));
+    }
+}
+
+fn inferred_schemas() -> &'static InferredSchemas {
+    static SCHEMAS: std::sync::LazyLock<InferredSchemas> =
+        std::sync::LazyLock::new(InferredSchemas::default);
+    &SCHEMAS
+}
+
+impl ParquetReadFormat {
+    async fn infer_schema_uncached(
         &self,
         ctx: &dyn Session,
         files: &[ListingFileSample<'_>],
-        _compression: CompressionTypeVariant,
+        options: TableParquetOptions,
     ) -> Result<SchemaRef> {
-        let options = self.options.clone().into_table_options()?;
-        fail_for_encryption_factory(&options)?;
-
         let coerce_int96 = options.global.coerce_int96.map(TimeUnit::from);
         let coerce_int96_tz = options
             .global
@@ -236,6 +305,44 @@ impl ReadFormat for ParquetReadFormat {
 
         Ok(Arc::new(merged))
     }
+}
+
+#[async_trait::async_trait]
+impl ReadFormat for ParquetReadFormat {
+    async fn infer_compression(
+        &self,
+        _ctx: &dyn Session,
+        _files: &[ListingFileSample<'_>],
+    ) -> Result<CompressionTypeVariant> {
+        Ok(CompressionTypeVariant::UNCOMPRESSED)
+    }
+
+    async fn infer_schema(
+        &self,
+        ctx: &dyn Session,
+        files: &[ListingFileSample<'_>],
+        _compression: CompressionTypeVariant,
+    ) -> Result<SchemaRef> {
+        let options = self.options.clone().into_table_options()?;
+        fail_for_encryption_factory(&options)?;
+
+        // The schema follows from the options, the session's time zone and the files: reuse the
+        // one inferred last for the same files, unchanged, rather than convert and merge the
+        // schema of every footer again.
+        let session_timezone = ctx
+            .config_options()
+            .execution
+            .time_zone
+            .as_ref()
+            .map_or("UTC", |tz| tz.as_str());
+        let inferred_key = InferredKey::new(&self.options, session_timezone, files);
+        if let Some(schema) = inferred_schemas().get(&inferred_key) {
+            return Ok(schema);
+        }
+        let schema = self.infer_schema_uncached(ctx, files, options).await?;
+        inferred_schemas().put(inferred_key, Arc::clone(&schema));
+        Ok(schema)
+    }
 
     async fn infer_file_meta(
         &self,
@@ -244,22 +351,35 @@ impl ReadFormat for ParquetReadFormat {
         store: &Arc<dyn ObjectStore>,
         object: &ObjectMeta,
         file_schema: SchemaRef,
-        _compression: CompressionTypeVariant,
+        parallel: bool,
     ) -> Result<ListingFileMeta> {
-        let options = self.options.clone().into_table_options()?;
         let metadata_cache = file_metadata_cache_for(&ctx.runtime_env().cache_manager, url);
-        let metadata = DFParquetMetadata::new(store, object)
-            .with_metadata_size_hint(options.global.metadata_size_hint)
-            .with_file_metadata_cache(Some(metadata_cache))
-            .fetch_metadata()
-            .await?;
-        let statistics =
-            DFParquetMetadata::statistics_from_parquet_metadata(&metadata, &file_schema)?;
-        let ordering = ordering_from_parquet_metadata(&metadata, &file_schema)?;
-        Ok(ListingFileMeta {
-            statistics,
-            ordering,
-        })
+        let metadata_size_hint = self.options.metadata_size_hint;
+        let fetch = async move |store: &dyn ObjectStore, object: &ObjectMeta| {
+            let metadata = DFParquetMetadata::new(store, object)
+                .with_metadata_size_hint(metadata_size_hint)
+                .with_file_metadata_cache(Some(metadata_cache))
+                .fetch_metadata()
+                .await?;
+            let statistics =
+                DFParquetMetadata::statistics_from_parquet_metadata(&metadata, &file_schema)?;
+            let ordering = ordering_from_parquet_metadata(&metadata, &file_schema)?;
+            Ok(ListingFileMeta {
+                statistics,
+                ordering,
+            })
+        };
+        if !parallel {
+            return fetch(store.as_ref(), object).await;
+        }
+        // Follow DataFusion ParquetFormat::infer_stats_and_ordering. Dropping
+        // the listing stream (e.g. for LIMIT) aborts its outstanding tasks.
+        let store = Arc::clone(store);
+        let object = object.clone();
+        SpawnedTask::spawn(async move { fetch(store.as_ref(), &object).await })
+            .join_unwind()
+            .await
+            .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
     }
 
     async fn scan(&self, ctx: &dyn Session, mut input: ListingScanInput) -> Result<FileScanConfig> {

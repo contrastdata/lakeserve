@@ -241,7 +241,7 @@ impl LocalInserts {
         if bytes > self.max_size {
             self.commit_locked(&mut state).await?;
             let work = Work::new();
-            let result = commit_rows(&with_work(ctx, &work), &key, batches).await;
+            let result = commit_rows(&with_work(ctx, &work), &key, batches, vec![]).await;
             match result {
                 Ok(_) => {
                     self.counters.commits.fetch_add(1, Ordering::Relaxed);
@@ -306,6 +306,7 @@ impl LocalInserts {
             &with_work(&batch.ctx, &batch.work),
             &batch.key,
             batch.batches,
+            vec![],
         )
         .await;
         match result {

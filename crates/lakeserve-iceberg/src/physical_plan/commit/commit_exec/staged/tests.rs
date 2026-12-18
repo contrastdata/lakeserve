@@ -113,13 +113,15 @@ fn rewrites_share_one_submission_with_no_other_input() -> Result<()> {
         uuid: uuid::Uuid::nil(),
         table: target("v1"),
         layout: (7, 9),
+        data_bytes: 0,
+        unfilled_file_target: None,
         writers: WriterOutput {
             meta: Some(job("v1", 100)),
             ..Default::default()
         },
         statement: CommitStatement::new(101),
     };
-    let plan = staged.into_commit()?;
+    let plan = staged.into_commit(vec![])?;
     let child = Arc::new(EmptyExec::new(iceberg_action_schema()?));
     let options = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
     let rewritten = Arc::clone(&plan).replace_children(vec![child], options)?;
@@ -152,5 +154,52 @@ fn rewrites_share_one_submission_with_no_other_input() -> Result<()> {
         return internal_err!("lost the original");
     };
     assert!(original.take_prepared().is_err());
+    Ok(())
+}
+
+#[test]
+fn a_rewritten_writer_keeps_its_checkpoints_and_rejects_incomplete_output() -> Result<()> {
+    let child = Arc::new(EmptyExec::new(iceberg_action_schema()?));
+    let mut plan = IcebergCommitExec::new(
+        child.clone(),
+        Url::parse("s3://example/events/").map_err(external_error)?,
+        Some(target("v1")),
+        SnapshotUpdateKind::FastAppend,
+    )
+    .with_output(CommandOutput::Appended)
+    .with_expected_table_uuid(Some(uuid::Uuid::nil()));
+    let state = Arc::new(BufferedCommit::Writer {
+        rows: 3,
+        layout: (7, 9),
+        producers: Mutex::new(Some(vec![ProducerBatch {
+            producer: uuid::Uuid::nil(),
+            sequence: 5,
+            digest: "a".repeat(64),
+            rows: 2,
+        }])),
+    });
+    plan.buffered = Some(Arc::clone(&state));
+    let options = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+    let rewritten = Arc::new(plan).replace_children(vec![child], options)?;
+    let Some(commit) = rewritten.downcast_ref::<IcebergCommitExec>() else {
+        return internal_err!("lost the commit");
+    };
+    assert!(commit.has_buffered_state());
+    assert!(commit.take_prepared()?.is_none());
+    let mut output = WriterOutput {
+        meta: Some(job("v1", 100)),
+        ..Default::default()
+    };
+    assert!(state.finish_writer(&mut output).is_err());
+    let mut file = super::super::catalog_outcome_tests::data_file();
+    file.record_count = 3;
+    output.data.push(file);
+    let Some(rewritten) = &commit.buffered else {
+        return internal_err!("lost the checkpoints");
+    };
+    rewritten.finish_writer(&mut output)?;
+    assert_eq!(output.producers.len(), 1);
+    assert_eq!(output.producers[0].sequence, 5);
+    assert!(state.finish_writer(&mut output).is_err());
     Ok(())
 }

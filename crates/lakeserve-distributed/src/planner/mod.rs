@@ -842,6 +842,8 @@ struct Weighed {
     work: Option<u64>,
     /// Confirmed core seconds of the complete scan, when used instead of the decode rate.
     measured: Option<f64>,
+    /// This decision relies on shared file pages, not worker block caches.
+    shared_pages: bool,
 }
 
 /// The stages that `plan` runs in on every worker if it is spread over them: one, and one more
@@ -968,7 +970,7 @@ fn whole_or_spread<'a>(
         };
     }
     let splits: Vec<_> = splits.collect();
-    let recent = cluster.recent(workers);
+    let mut recent = cluster.recent(workers);
     let ranges = work_key(&splits);
     // A long scan can use the idle workers to finish sooner. Once queries
     // overlap, splitting it can leave a later short query no worker of
@@ -981,36 +983,75 @@ fn whole_or_spread<'a>(
         })
         .and_then(|(plan, scans)| execution_key(plan, scans, ranges, decoded));
     let (previous, history) = cluster.previous_choice(ranges, work);
+    // During overlapping queries a request's latency includes the wait
+    // already represented by the task histories. Keep the shared rates
+    // for that aggregate estimate. Individual ranges still use each
+    // worker's observed prices in placement and steering.
+    if history.is_some() && crate::steer::model::Priors::new(options, peer_reads).measure {
+        let reports = cluster.routing();
+        for (info, load) in workers.iter().zip(&mut recent) {
+            load.timings = reports.get(&info.id).and_then(|r| r.routing.scan_timings);
+        }
+    }
     let measured =
-        history.and_then(|history| history.price(cluster, decoded, workers, options, peer_reads));
+        history.and_then(|history| history.price(&recent, decoded, workers, options, peer_reads));
     // Locality is common to all users of these ranges. Savings predicted
     // for an expensive expression do not pay to move a cheaper one.
     let previous = match measured {
         Some(_) => history.map(|history| history.placement),
         None => previous,
     };
+    let distribution = if let Some(cpu) = measured
+        && peer_reads
+        && options.fanout_load_bound == 0.0
+    {
+        placement::Distribution::Timed {
+            cluster,
+            options,
+            cpu,
+        }
+    } else {
+        placement::Distribution::Bytes(split::load_bound(options.fanout_load_bound, peer_reads))
+    };
+    // Only a confirmed price for an isolated scan can use the host's page cache.
+    // Keep the ordinary locality estimate for unmeasured work and under load.
+    let fetch = if peer_reads {
+        spread::Fetch::Peer
+    } else if measured.is_some()
+        // If even one worker can start every range at once, the extra tasks
+        // may duplicate setup without adding any scan parallelism. Leave the
+        // ordinary switching cost in place for those scans.
+        && workers.iter().all(|worker| splits.len() > worker.cores as usize)
+        && scan.is_some_and(|(_, scans)| scans.shares_page_cache(workers))
+    {
+        spread::Fetch::PageCache
+    } else {
+        spread::Fetch::Store
+    };
     let (choice, idle, memory) = spread::choose(
         splits,
         decoded,
         stages,
         workers,
-        split::load_bound(options.fanout_load_bound, peer_reads),
+        distribution,
         &recent,
         cluster.locality(),
         previous,
-        peer_reads,
+        fetch,
         measured,
     );
     if weighing == Weighing::Place {
         cluster.remember_choice(ranges, measured.and(work), memory);
     }
-    let ranking = match choice {
-        spread::Choice::Whole(ranking) => Some(ranking),
-        spread::Choice::Spread => None,
+    let (ranking, shared_pages) = match choice {
+        spread::Choice::Whole(ranking) => (Some(ranking), false),
+        spread::Choice::Spread => (None, false),
+        spread::Choice::SharedPages => (None, true),
     };
     Weighed {
         work,
         measured,
+        shared_pages,
         ranking,
         idle,
         scan_node: None,
@@ -1810,6 +1851,28 @@ struct SingleWorkerScans<'a> {
 impl<'a> SingleWorkerScans<'a> {
     fn ranges(&self) -> usize {
         self.splits.iter().map(|(_, splits)| splits.len()).sum()
+    }
+
+    /// Workers on one host share the kernel page cache for local files. Use their
+    /// advertised mesh addresses as a placement hint, leaving unknown hosts out.
+    fn shares_page_cache(&self, workers: &[WorkerInfo]) -> bool {
+        if self.files.is_empty() || !self.files.iter().all(|&(url, _)| url == "file:///") {
+            return false;
+        }
+        let mut hosts = workers.iter().map(|worker| {
+            worker
+                .address
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|addr| addr.ip())
+        });
+        let Some(Some(first)) = hosts.next() else {
+            return false;
+        };
+        !first.is_unspecified()
+            && hosts.all(|host| {
+                host.is_some_and(|ip| ip == first || (first.is_loopback() && ip.is_loopback()))
+            })
     }
 
     /// The bytes placement weighs these scans by: what their joins see, the scans as their own

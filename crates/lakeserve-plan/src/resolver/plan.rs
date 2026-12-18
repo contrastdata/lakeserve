@@ -1,6 +1,6 @@
 use datafusion::logical_expr::LogicalPlan;
 use lakeserve_common::spec;
-use lakeserve_common_datafusion::options::max_staleness;
+use lakeserve_execution::options::LakeserveOptions;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
@@ -19,7 +19,14 @@ impl PlanResolver<'_> {
     pub(super) fn max_staleness(&self) -> PlanResult<Option<std::time::Duration>> {
         let state = self.ctx.state_ref();
         let state = state.read();
-        Ok(max_staleness(state.config().options())?)
+        let options = state
+            .config()
+            .options()
+            .extensions
+            .get::<LakeserveOptions>();
+        Ok(options
+            .and_then(|options| options.max_staleness_secs)
+            .map(std::time::Duration::from_secs))
     }
 
     /// Resolves a plan into a named plan.

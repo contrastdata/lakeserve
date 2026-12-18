@@ -57,6 +57,47 @@ impl ScanWindow {
             timings.store_first_byte_us = first.as_micros() as u64;
         }
         if let Some((_, before)) = self.samples.front() {
+            // Ratios of sums weight reads by their bytes. A worker need not have
+            // observed every tier, e.g. a hot scan may do no blocking I/O.
+            let rate = |bytes: u64, nanos: u64| {
+                (u128::from(bytes) * 1_000_000_000)
+                    .checked_div(u128::from(nanos))
+                    .unwrap_or_default()
+                    .min(u128::from(u64::MAX)) as u64
+            };
+            let disk = stats.disk_bytes.saturating_sub(before.disk_bytes);
+            let memory = stats.memory_bytes.saturating_sub(before.memory_bytes);
+            if stats.memory_samples.saturating_sub(before.memory_samples) >= 8 {
+                timings.memory_bytes_per_second = rate(
+                    memory,
+                    stats.memory_nanos.saturating_sub(before.memory_nanos),
+                );
+            }
+            if stats.disk_reads.saturating_sub(before.disk_reads) >= 8 {
+                timings.disk_bytes_per_second =
+                    rate(disk, stats.disk_nanos.saturating_sub(before.disk_nanos));
+                timings.disk_permille =
+                    (disk.saturating_mul(1000) / disk.saturating_add(memory).max(1)) as u32;
+            }
+            let cpu = stats
+                .served_cpu_nanos
+                .saturating_sub(before.served_cpu_nanos);
+            if stats.served.saturating_sub(before.served) >= 8 && cpu > 0 {
+                timings.served_bytes_per_cpu_second =
+                    rate(stats.served_bytes.saturating_sub(before.served_bytes), cpu);
+            }
+            let fetching = stats.fetching_reads.saturating_sub(before.fetching_reads);
+            let took = stats
+                .fetching_read_micros
+                .saturating_sub(before.fetching_read_micros);
+            if fetching >= 8 && took >= fetching {
+                timings.fetching_read_us = took / fetching;
+                timings.fetching_bytes_per_second = stats
+                    .fetching_read_bytes
+                    .saturating_sub(before.fetching_read_bytes)
+                    .saturating_mul(1_000_000)
+                    / took;
+            }
             let count = stats.held_reads.saturating_sub(before.held_reads);
             let bytes = stats.held_read_bytes.saturating_sub(before.held_read_bytes);
             let micros = stats
@@ -180,6 +221,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_rates_use_recent_deltas_and_keep_tiers_independent() {
+        let mut window = ScanWindow::default();
+        let start = Instant::now();
+        let stats = |n| PeerReadStats {
+            served: n,
+            served_cpu_nanos: n * 100_000,
+            served_bytes: n * 200_000,
+            memory_samples: n,
+            memory_bytes: n * 300_000,
+            memory_nanos: n * 100_000,
+            disk_reads: n,
+            disk_bytes: n * 100_000,
+            disk_nanos: n * 400_000,
+            fetching_reads: n,
+            fetching_read_bytes: n * 200_000,
+            fetching_read_micros: n * 10_000,
+            ..Default::default()
+        };
+        window.update(start, stats(100), None);
+        window.update(start + REPORT_EVERY, stats(107), None);
+        assert_eq!(window.timings, None);
+        window.update(start + REPORT_EVERY * 2, stats(108), None);
+        assert_eq!(
+            window.timings,
+            Some(ScanTimings {
+                fetching_read_us: 10_000,
+                fetching_bytes_per_second: 20_000_000,
+                served_bytes_per_cpu_second: 2_000_000_000,
+                memory_bytes_per_second: 3_000_000_000,
+                disk_bytes_per_second: 250_000_000,
+                disk_permille: 250,
+                ..Default::default()
+            })
+        );
+        window.update(start + REPORT_EVERY * 3, stats(0), None);
+        assert_eq!(window.timings, None);
+        window.update(start + REPORT_EVERY * 13, stats(0), None);
+        assert_eq!(window.timings, None);
+    }
+
+    #[test]
     fn scan_times_exclude_old_reads_and_expire_after_idle_periods() {
         let now = Instant::now();
         let mut window = ScanWindow::default();
@@ -203,6 +285,7 @@ mod tests {
                 store_first_byte_us: 15_000,
                 held_read_us: 4_000,
                 held_bytes_per_second: 250_000_000,
+                ..Default::default()
             })
         );
         window.update(now + REPORT_EVERY * 13, stats(110), None);

@@ -153,12 +153,36 @@ Read once at startup.
 | `parquet.file_metadata_cache.type` | `global` | Cache of decoded footers and page indexes: `none`, `global` (one per server) or `session`. | Stable |
 | `parquet.file_metadata_cache.size_limit` | `0` | Most bytes the cache holds; `0` for 1/64 of the server's memory. Not set aside from queries. | Stable |
 | `parquet.file_metadata_cache.ttl` | `0` | Seconds an entry is kept after it was cached; `0` for no expiry. | Stable |
-| `parquet.decompressed_pages.enabled` | `true` | Whether scans through the block cache keep pages read twice recently in memory, decompressed. The cache sizes itself between 64 MiB and `size_limit` and gives memory back to queries. Needs a block cache. | Stable |
+| `parquet.decompressed_pages.enabled` | `true` | Keep decompressed pages in memory. Scans through the block cache keep a page from its second recent read; local scans can keep some from the first. The cache adapts to reuse and gives memory back to queries. | Stable |
+| `parquet.decompressed_pages.local` | `true` | Also cache pages of immutable local files on a single-process server. Requires `parquet.decompressed_pages.enabled` and works without a disk block cache. | Experimental |
 | `parquet.decompressed_pages.size_limit` | `0` | Most bytes of decompressed pages; `0` for a quarter of the server's memory. | Stable |
 | `parquet.condition_cache_size_limit` | `104857600` (100 MiB) | Most bytes of the query condition cache. It records which 8192-row granules of a file version matched no rows of a fully evaluated filter, so later scans skip them. `0` disables it. | Stable |
 | `parquet.file_statistics_cache.type` | `global` | Cache of the file statistics of path-based tables: `none`, `global` or `session`. | Experimental |
 | `parquet.file_statistics_cache.ttl` | `1800` | Seconds a statistics entry is kept; `0` for no expiry. | Experimental |
 | `parquet.file_statistics_cache.max_entries` | `10000` | Files whose statistics are kept, least recently used evicted first; `0` for no limit. | Experimental |
+
+A single-process server keeps decompressed pages of immutable local Parquet files by default.
+The reader still reads compressed bytes from the file or OS cache. A hit saves decompression.
+For both local and remote reads the cache takes ownership of a decoder buffer that fits
+the page exactly. It copies a page out of an oversized buffer so cache accounting
+includes all the retained bytes. Fresh memory is slower to write than a reused
+buffer, so a scan that fills the cache runs a little slower than one that does not.
+
+Between one-second adjustments, new entries up to half the allowed memory can
+grow the cache. Local first reads qualify only while new entries fit in
+one eighth of the full allowance. Remote pages qualify on the second
+recent read. When the growth budget runs out, a remote page can still replace an
+existing entry. Local and remote pages share one size limit. The cache starts at 64 MiB or the
+limit if smaller, and grows as those fills arrive. The tuner targets the smallest
+simulated cache that saves at least 98% of the decompression time saved
+by the best size. The memory governor and the cost of
+rereading files evicted from the OS cache still bound growth. Set
+`parquet.decompressed_pages.local = false` at startup to keep local scans out of the cache.
+See [page cache metrics](monitoring.md#decompressed-parquet-pages) for occupancy and hits.
+
+Only files listed with an entity tag qualify. The key includes the path, size, modification time,
+entity tag, version and page offset. Publish replacements with a new identity and keep files
+unchanged while a scan is reading them. Cluster processes ignore the local setting.
 
 ## Catalogs
 
@@ -263,10 +287,10 @@ How a server buffers small inserts and commits them together. See [inserting row
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `insert.adaptive` | `false` | Adapt to bursts and let two full writer jobs share a snapshot on busy tables. [Explicit table settings](ingest.md#writing-files-before-publishing) take precedence. | Experimental |
+| `insert.adaptive` | `true` | Shorten waits for repeated bursts and use measured file sizes and publication costs to decide when two full writer jobs can share a snapshot. [Explicit table settings](ingest.md#writing-files-before-publishing) take precedence. | Experimental |
 | `insert.interval_ms` | `500` | Spacing for small buffered inserts and maximum automatic collection window per table. The first group after idle commits at once. | Experimental |
 | `insert.commit_size` | `67108864` (64 MiB) | Fitted Arrow bytes that start a writer before the interval ends. By default the same job publishes the snapshot. | Experimental |
-| `insert.buffer_size` | `268435456` (256 MiB) | Maximum bytes reserved for buffered rows and prepared writer output across tables. A full buffer returns a retryable error. A single statement too large to buffer commits on its own. This also limits the size of a `POST /v1/ingest` body. | Experimental |
+| `insert.buffer_size` | `268435456` (256 MiB) | Maximum bytes for uploads, buffered rows and prepared writer output across tables. A coordinator caps this at one quarter of execution memory. See [upload memory](ingest.md#upload-memory) for temporary space, HTTP size limits and retry behaviour. | Experimental |
 
 ## Iceberg
 

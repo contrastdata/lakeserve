@@ -73,6 +73,20 @@ impl<T> Shared<T> {
     }
 }
 
+impl Shared<Vec<u8>> {
+    /// Transfer a buffer allocated in the current scope to shared ownership.
+    ///
+    /// Its allocation stays charged to the server until the final owner drops it.
+    /// Only use for a buffer allocated entirely in this scope, never for a buffer
+    /// allocated by another query or received from an I/O task.
+    pub fn from_current_scope(buffer: Vec<u8>) -> Self {
+        if let Some(query) = crate::current() {
+            query.allocated().add(-buffer.capacity().cast_signed());
+        }
+        Self::new(buffer)
+    }
+}
+
 impl<T> Deref for Shared<T> {
     type Target = T;
 

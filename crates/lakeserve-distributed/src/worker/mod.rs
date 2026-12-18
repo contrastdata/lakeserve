@@ -655,6 +655,17 @@ mod block_read_tests {
         // `a` owns the range now, and `b` held it: `a` keeps what it takes, and `b`, which holds
         // nothing yet, declines rather than fetch.
         let held_only = directory(true, true);
+        // Only a previous reader can serve metadata. A miss on a
+        // footer must not discard the hint about the data columns.
+        assert!(moved.read_slice(read()).is_none());
+        let slice = held_only.read_slice(read()).unwrap();
+        assert!(slice.keep);
+        assert!(
+            slice
+                .answer
+                .await
+                .is_err_and(|e| e.is::<lakeserve_storage::PeerNotHeld>())
+        );
         let reply = held_only.read(read()).unwrap();
         assert!(reply.keep);
         let declined = reply.answer.await;
@@ -680,6 +691,17 @@ mod block_read_tests {
         assert!(answer.held);
         let expected = &data[range.start as usize..range.end as usize];
         assert_eq!(&answer.bytes.await.unwrap()[..], expected);
+        let slice = directory(true, true)
+            .read_slice(PeerRead {
+                range: 128..512,
+                ..read()
+            })
+            .unwrap()
+            .answer
+            .await
+            .unwrap();
+        assert!(slice.held);
+        assert_eq!(&slice.bytes.await.unwrap()[..], &data[128..512]);
         let answer = moved.read(read()).unwrap().answer.await.unwrap();
         assert!(answer.held);
         assert_eq!(&answer.bytes.await.unwrap()[..], expected);

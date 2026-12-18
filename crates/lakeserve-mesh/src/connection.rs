@@ -238,6 +238,9 @@ impl Sender {
         if self.shutdown.is_cancelled() {
             return Err(MeshError::Closed);
         }
+        // A frame too large to write would end the connection, and every stream on it, once the
+        // writer reached it; refuse it here, so only its sender fails.
+        frame.header()?;
         self.queue(&frame)
             .send(frame)
             .await
@@ -542,6 +545,30 @@ mod tests {
             .unwrap();
         assert_eq!(server.incoming.next().await.unwrap().kind, FrameKind::Data);
         assert_eq!(server.incoming.next().await.unwrap().kind, FrameKind::End);
+    }
+
+    #[tokio::test]
+    async fn a_frame_too_large_fails_its_sender_and_leaves_the_connection_up() {
+        let (client, server) = pair(b"secret", b"secret").await;
+        let (client, mut server) = (client.unwrap(), server.unwrap());
+        let error = client
+            .sender
+            .send(Frame::new(
+                FrameKind::StartTask,
+                1,
+                vec![0u8; MAX_FRAME_PAYLOAD + 1],
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MeshError::Protocol(_)), "{error:?}");
+        assert!(!error.is_retryable());
+        client
+            .sender
+            .send(Frame::new(FrameKind::Data, 2, vec![1u8]))
+            .await
+            .unwrap();
+        let frame = server.incoming.next().await.unwrap();
+        assert_eq!((frame.kind, frame.stream), (FrameKind::Data, 2));
     }
 
     #[tokio::test]

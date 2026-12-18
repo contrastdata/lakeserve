@@ -453,3 +453,84 @@ async fn check_shutdown(staged: bool) {
     .await
     .expect("the server did not exit");
 }
+
+/// Send a request without consuming any of the reply. This lets the test
+/// prove visibility through another connection before crashing the writer.
+async fn producer_request(address: SocketAddr, query: &str, body: Option<&str>) -> TcpStream {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let body = body.unwrap_or_default();
+    let request = format!(
+        "{method} /v1/ingest?table=t&{query} HTTP/1.1\r\nhost: {address}\r\ncontent-type: application/x-ndjson\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+async fn reply(mut stream: TcpStream, status: u16) -> serde_json::Value {
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{response}"
+    );
+    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_producer_can_recover_a_lost_reply_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let log = dir.path().join("server.log");
+    let server = Server::start(&data, &log).await;
+    let client = try_connect(server.pg).await.unwrap();
+    let create = "CREATE TABLE t (stmt BIGINT, row BIGINT, src STRING)";
+    client.batch_execute(create).await.unwrap();
+    let producer = format!("producer={}", uuid::Uuid::new_v4());
+    let initial = reply(producer_request(server.http, &producer, None).await, 200).await;
+    assert!(initial["checkpoint"].is_null());
+    let target = initial["table_uuid"].as_str().unwrap();
+    let request = |n| format!("{producer}&table_uuid={target}&sequence={n}");
+    let body = r#"{"stmt":1,"row":1,"src":"http"}"#;
+    let pending = producer_request(server.http, &request(0), Some(body)).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while statements_in_table(&client).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    server.kill();
+    drop(pending);
+
+    let server = Server::start(&data, &log).await;
+    let client = try_connect(server.pg).await.unwrap();
+    client
+        .batch_execute("INSERT INTO t VALUES (2, 1, 'other')")
+        .await
+        .unwrap();
+    let http = server.http;
+    let status = reply(producer_request(http, &producer, None).await, 200).await;
+    let ack = reply(producer_request(http, &request(0), Some(body)).await, 200).await;
+    assert_eq!(status["checkpoint"]["sequence"], 0);
+    assert_eq!(status["checkpoint"]["snapshot_id"], ack["snapshot_id"]);
+    assert!(ack["snapshot_id"].is_i64());
+    assert_eq!(ack["rows"], 1);
+    reply(producer_request(http, &request(0), Some("{}")).await, 409).await;
+    reply(producer_request(http, &request(2), Some(body)).await, 409).await;
+    reply(producer_request(http, &request(1), Some("")).await, 400).await;
+    // Identical rows with the next sequence are an intentional new insert.
+    let next = reply(producer_request(http, &request(1), Some(body)).await, 200).await;
+    assert_ne!(next["snapshot_id"], ack["snapshot_id"]);
+    reply(producer_request(http, &request(0), Some(body)).await, 409).await;
+    assert_eq!(
+        statements_in_table(&client).await,
+        BTreeMap::from([(1, (2, 1)), (2, (1, 1))])
+    );
+    client.batch_execute("DROP TABLE t").await.unwrap();
+    client.batch_execute(create).await.unwrap();
+    reply(producer_request(http, &request(0), Some(body)).await, 409).await;
+    assert!(statements_in_table(&client).await.is_empty());
+}

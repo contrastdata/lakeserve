@@ -6,6 +6,7 @@ mod buckets;
 mod column_groups;
 mod fetched;
 mod filter_sample;
+mod footer_facts;
 mod frequencies;
 mod groups_memo;
 mod metadata_reads;
@@ -45,6 +46,7 @@ pub use fetched::{cached_footer, chunk_ranges, read_and_fetched};
 pub use filter_sample::{
     FilterSample, FilterSampler, SampledColumn, is_sampled_type, position, scan_filter_sample,
 };
+use footer_facts::footer_facts;
 pub use frequencies::{ColumnFrequencies, FileRows, ValueFrequencies};
 use futures::StreamExt;
 pub(crate) use groups_memo::GroupsMemo;
@@ -53,10 +55,10 @@ pub use metadata_reads::{MetadataReads, page_index_range};
 pub(crate) use metadata_reads::{footer_suffix, metadata_suffix};
 pub use planned_reads::PlannedReads;
 pub use reader::{
-    CachedBytes, CreateParquetReaderFactory, ParquetReaderFactoryProvider, ProbeCache,
-    ProbeCacheForStore, ScanBytes, file_metadata_cache_for, is_scoped_store_url,
-    large_scan_reader_factory, parquet_reader_factory, planning_files_ahead,
-    uncached_parquet_reader_factory,
+    CachedBytes, CreateParquetReaderFactory, LocalParquetReaderFactory,
+    ParquetReaderFactoryProvider, ProbeCache, ProbeCacheForStore, ScanBytes,
+    file_metadata_cache_for, is_scoped_store_url, large_scan_reader_factory,
+    parquet_reader_factory, planning_files_ahead, uncached_parquet_reader_factory,
 };
 pub use samples::{ColumnSamples, Sampling, sampled_column, sampled_columns};
 pub use table::{ScanTable, scan_table};
@@ -296,7 +298,7 @@ pub fn without_statistics_bounds(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dy
 }
 
 /// The row groups of a file, attached by planning so that splits follow row-group boundaries.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParquetScanMetadata {
     pub row_groups: Vec<ParquetRowGroup>,
     /// If every column chunk of the file has an offset index, by which a read of a few rows
@@ -340,7 +342,7 @@ impl ParquetScanMetadata {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParquetRowGroup {
     /// The first column's dictionary/data page offset, as used by Parquet range pruning.
     pub offset: i64,
@@ -417,7 +419,7 @@ pub async fn plan_parquet_files(
     let (files, statistics): (Vec<_>, Vec<_>) = file_groups
         .into_iter()
         .map(|group| {
-            let statistics = group.file_statistics(None).cloned().map(Arc::new);
+            let statistics = group.statistics().cloned();
             (group.into_inner(), statistics)
         })
         .unzip();
@@ -844,16 +846,16 @@ impl FilePlanner {
             };
             probed = Some(reads);
         }
-        let size = file.object_meta.size;
+        let facts = footer_facts(&metadata, file.object_meta.size);
+        let metadata = match self.field_id_schema.as_deref() {
+            Some(schema) => scan_metadata(&metadata, Some((schema, &self.schema_columns))),
+            None => facts.scan_metadata.clone(),
+        };
         Ok(FilePlan::Kept {
-            metadata: scan_metadata(
-                &metadata,
-                self.field_id_schema
-                    .as_deref()
-                    .map(|schema| (schema, &self.schema_columns)),
-            ),
-            field_ids: FileFieldIds::of(&metadata),
-            suffix: metadata_suffix(&metadata, size)
+            metadata,
+            field_ids: facts.field_ids.clone(),
+            suffix: facts
+                .metadata_suffix
                 .and_then(|suffix| usize::try_from(suffix).ok()),
             probed,
         })
@@ -986,7 +988,7 @@ impl FilePlanner {
             .with_page_index_policy(Some(page_index))
             .fetch_metadata()
             .await?;
-        if let Some(footer) = footer_suffix(&metadata, file.object_meta.size) {
+        if let Some(footer) = footer_facts(&metadata, file.object_meta.size).footer_suffix {
             self.footer_hint.saw(footer);
         }
         Ok(metadata)

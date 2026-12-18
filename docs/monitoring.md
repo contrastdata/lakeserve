@@ -37,7 +37,7 @@ Present on coordinators only.
 |---|---|---|---|---|
 | `lakeserve_queries_total` | counter | `outcome`: `finished`, `failed`, `cancelled` | Queries the coordinator answered, by outcome. | Stable |
 | `lakeserve_query_seconds_total` | counter | | Time from request to last response, summed over queries. | Stable |
-| `lakeserve_admission_admitted_total` | counter | | Queries admitted, at once or after waiting. | Stable |
+| `lakeserve_admission_admitted_total` | counter | | Admissions granted, at once or after waiting. An HTTP insert that yields its slot during upload counts again when it resumes. | Stable |
 | `lakeserve_admission_waited_total` | counter | | Queries admitted after waiting for a place. | Stable |
 | `lakeserve_admission_wait_seconds_total` | counter | | Total time queries spent waiting. | Stable |
 | `lakeserve_admission_refused_total` | counter | `reason`: `queue_full`, `expected_wait`, `timeout`, `shed` | Queries refused with a retryable error: full queue, expected wait too long, wait timed out, or shed under overload. | Stable |
@@ -62,7 +62,7 @@ Present on coordinators only.
 | `lakeserve_memory_slack_bytes` | gauge | | Bytes held beyond the allocator's count, such as freed pages it keeps. | Stable |
 | `lakeserve_query_memory_held_bytes` | gauge | | Bytes running queries hold, including others' allocations they hold. | Stable |
 | `lakeserve_query_memory_adopted_bytes` | gauge | | Bytes running queries hold that other threads allocated for them, such as block cache reads. | Stable |
-| `lakeserve_query_memory_reserved_bytes` | gauge | | Bytes running queries have reserved from the query memory pool. | Stable |
+| `lakeserve_query_memory_reserved_bytes` | gauge | | Bytes running queries have reserved from the query memory pool. The server's own [insert reservations](#inserts) are reported separately. | Stable |
 | `lakeserve_query_memory_granted_bytes` | gauge | | Bytes running queries were granted when admitted on memory, which the budget counts as theirs until they end. | Experimental |
 | `lakeserve_heavy_queries` | gauge | | Running queries that hold more memory than a light query may. | Stable |
 | `lakeserve_scan_gate_waiting_reads` | gauge | | Scan reads waiting for memory to fall below the budget. | Stable |
@@ -104,6 +104,8 @@ Present on a server that buffers inserts (see [inserting rows](ingest.md)).
 | `lakeserve_insert_backlog_total` | counter | | Refusals due to a table's small files, included in refused inserts. | Experimental |
 | `lakeserve_insert_writer_jobs_total` | counter | | Successful writer jobs that prepared files ahead of publication. | Experimental |
 | `lakeserve_insert_staged_files_total` | counter | | Data files prepared by those jobs, including files whose publication later fails. | Experimental |
+| `lakeserve_insert_staged_input_bytes_total` | counter | | Fitted Arrow bytes consumed by completed staged writer jobs. | Experimental |
+| `lakeserve_insert_staged_data_bytes_total` | counter | | Encoded data file bytes from those jobs, including Parquet footers. | Experimental |
 | `lakeserve_insert_staged_commits_total` | counter | | Snapshots published separately from their writer jobs. | Experimental |
 | `lakeserve_insert_combined_commits_total` | counter | | Successful snapshots that combined at least two writer jobs. | Experimental |
 | `lakeserve_insert_writer_seconds_total` | counter | | Time in separate writer jobs, including admission and failures. | Experimental |
@@ -111,7 +113,8 @@ Present on a server that buffers inserts (see [inserting rows](ingest.md)).
 | `lakeserve_insert_publish_seconds_total` | counter | | Time publishing prepared files, including admission, retries and failures. | Experimental |
 | `lakeserve_insert_queue_seconds_total` | counter | | Time from the first waiting statement of each group to the start of its commit, summed over groups. | Experimental |
 | `lakeserve_insert_commit_seconds_total` | counter | | Time from the first writer through publication, including admission, collection between jobs and failures. | Experimental |
-| `lakeserve_insert_buffered_bytes` | gauge | | Bytes reserved for inserts, including pressure checks, running writes and retained writer output. | Experimental |
+| `lakeserve_insert_buffered_bytes` | gauge | | Bytes reserved for inserts, including HTTP uploads, pressure checks, running writes and retained writer output. | Experimental |
+| `lakeserve_insert_overlap_bytes` | gauge | | Additional query pool bytes reserved while [converting input](ingest.md#upload-memory). Add to `lakeserve_insert_buffered_bytes` for the combined reservation. | Experimental |
 | `lakeserve_insert_tables` | gauge | | Tables whose inserts the server buffers. | Experimental |
 
 On a steady workload, divide the rate of buffered statements by the rate of commits
@@ -120,13 +123,22 @@ rates by the same commit rate to see how long the oldest statement waits before
 work starts and how long the whole commit takes. Use an interval spanning several complete groups.
 These group measurements cover all tables on this coordinator and exclude direct commits.
 
-The staged writer and publication counters stay at zero with the default settings.
-After [enabling early writing](ingest.md#writing-files-before-publishing), compare
-the rates of combined and staged commits.
-If few staged commits combine jobs but collection time is high, producers may be
-waiting for replies. Compare a shorter window or more concurrent requests. On a
+Compare the rates of [staged and combined commits](ingest.md#writing-files-before-publishing).
+Automatic batching keeps groups ending in a small statement on the ordinary
+write path. It publishes a staged job immediately unless a second job
+is ready and fits the time, size and memory limits. Only explicit writer
+triggers can spend time collecting more input between jobs. High collection
+time with few combined commits can mean producers are waiting for replies.
+Compare a shorter window or more concurrent requests. On a
 run without failures, divide the publication time rate by the staged commit rate
 to measure the average cost of publishing prepared files.
+
+Divide the rate of `lakeserve_insert_staged_data_bytes_total` by the rate of
+`lakeserve_insert_staged_files_total` to get the mean size of a staged file.
+Dividing the staged input byte rate by the data byte rate instead estimates how
+many fitted bytes are needed per encoded byte. Both ratios cover completed writer
+jobs across the coordinator, including jobs whose publication later fails.
+Single-job appends that write and publish together contribute to neither ratio.
 
 ### Object storage and block cache
 
@@ -161,6 +173,10 @@ Object store counters count requests to remote (S3) stores.
 | `lakeserve_block_cache_peer_served_total` | counter | | Reads of blocks this worker owns served to other workers. | Stable |
 | `lakeserve_block_cache_peer_served_bytes_total` | counter | | Bytes served to other workers. | Stable |
 | `lakeserve_block_cache_peer_served_micros_total` | counter | | Microseconds the block cache took to read what it served to other workers, from asking for it to its last byte. | Stable |
+| `lakeserve_block_cache_peer_served_cpu_nanos_total` | counter | | Thread CPU nanoseconds polling cache reads for peers on Linux, excluding waiting and transport. | Stable |
+| `lakeserve_block_cache_peer_fetching_reads_total` | counter | | Reads answered by a peer that had to fetch the data. | Stable |
+| `lakeserve_block_cache_peer_fetching_read_bytes_total` | counter | | Bytes read from peers that had to fetch the data. | Stable |
+| `lakeserve_block_cache_peer_fetching_read_micros_total` | counter | | Microseconds waiting for reads answered by peers that had to fetch the data. | Stable |
 | `lakeserve_block_cache_peer_refused_total` | counter | | Reads from other workers that the cache declined: it could not serve them without waiting for its fetches, or serves as many as it may at once. | Stable |
 | `lakeserve_block_cache_peer_refused_late_total` | counter | | Of those, reads of blocks the cache held whose bytes, behind those it was already sending that worker, would have arrived after the worker asked object storage as well. The worker reads them from object storage at once. | Experimental |
 | `lakeserve_block_cache_read_buffer_bytes` | gauge | | Bytes held by ranged reads until their readers release them. | Stable |
@@ -179,7 +195,11 @@ Object store counters count requests to remote (S3) stores.
 
 #### Decompressed Parquet pages
 
-Present on nodes with a block cache while `parquet.decompressed_pages.enabled` is true (default).
+Present when `parquet.decompressed_pages.enabled` is true (default) and the node has a block
+cache or a single-process server enables `parquet.decompressed_pages.local`. The counters cover
+both kinds of reads. To measure the share of bytes served from memory, divide the increase in
+`hit_bytes_total` by the combined increases in `hit_bytes_total` and `decompressed_bytes_total`.
+A hit still reads the compressed file data.
 
 | Metric | Type | Labels | Meaning | Status |
 |---|---|---|---|---|
@@ -189,10 +209,10 @@ Present on nodes with a block cache while `parquet.decompressed_pages.enabled` i
 | `lakeserve_parquet_decompressed_pages_decompressed_bytes_total` | counter | | Bytes decompressed on a miss. | Stable |
 | `lakeserve_parquet_decompressed_pages_decompress_nanoseconds_total` | counter | | Nanoseconds spent decompressing on a miss. | Stable |
 | `lakeserve_parquet_decompressed_pages_admitted_total` | counter | | Pages kept because they were read at least twice recently. | Stable |
-| `lakeserve_parquet_decompressed_pages_declined_total` | counter | | Pages not kept: read once recently, or by a scan that does not fill the cache. | Stable |
+| `lakeserve_parquet_decompressed_pages_declined_total` | counter | | Pages skipped on first read, when the page cannot fit or when the scan bypasses admission. | Stable |
 | `lakeserve_parquet_decompressed_pages_bytes` | gauge | | Bytes of decompressed pages held. | Stable |
 | `lakeserve_parquet_decompressed_pages_capacity_bytes` | gauge | | Current capacity: the lower of the target and what queries leave. | Stable |
-| `lakeserve_parquet_decompressed_pages_target_bytes` | gauge | | Size that saves the most time, as last measured. | Stable |
+| `lakeserve_parquet_decompressed_pages_target_bytes` | gauge | | Target based on measured savings and recent page fills. | Stable |
 
 #### History statistics
 
@@ -220,7 +240,7 @@ Present on coordinators started with `--mesh-secret-file`.
 | `lakeserve_query_placements_total` | counter | `placement`: `workers_full`, `workers_partial`, `coordinator`; with `coordinator`, `reason`: `no_workers`, `scoped_store`, `small_write`, `no_files`, `not_staged` | Queries by where they ran. `workers_full`: the coordinator only gathers and finishes. `workers_partial`: the coordinator runs more. `coordinator` reasons, in order: no live worker runs its build, it reads with its own storage credentials, a write that reads no more than one worker would, no table files, nothing can run on workers. | Stable |
 | `lakeserve_stripped_dynamic_filters_total` | counter | | Dynamic filters lost on workers because the filter's producer and its scan ran in different plan pieces. | Stable |
 | `lakeserve_fanout_placed_bytes_total` | counter | `worker`: `owner`, `other` | File bytes of the stages whose scans the workers split, by whether each range went to the worker that caches it when no worker is loaded (`owner`) or elsewhere (`other`): past its worker's bound, or away from a loaded worker. A rising `other` share means more reads miss the block cache. | Stable |
-| `lakeserve_fanout_stages_total` | counter | `placement`: `shed`, `cores` | Stages whose scans the workers split, by whether a worker whose CPU stayed much busier than the others' took a smaller share of them (`shed`, see `lakeserve.distributed.fanout_load_aware`) or cores alone placed them (`cores`). | Stable |
+| `lakeserve_fanout_stages_total` | counter | `placement`: `shed`, `cores` | Stages whose scans the workers split, by whether placement took sustained CPU load or early external pressure into account (`shed`, see `lakeserve.distributed.fanout_load_aware`) or cores alone placed them (`cores`). | Stable |
 
 ### Table maintenance
 
