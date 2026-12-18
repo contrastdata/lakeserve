@@ -62,6 +62,7 @@ mod tests {
     mod tables;
     mod time_travel;
     mod variant_writes;
+    mod view_subquery;
 
     fn create_session() -> Result<SessionContext, Box<dyn std::error::Error>> {
         create_session_of(memory_catalog()?, Arc::default())
