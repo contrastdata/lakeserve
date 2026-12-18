@@ -121,6 +121,14 @@ build can add latency when most files still have to be read. To try it:
 SET lakeserve.distributed.join_pruning=true;
 ```
 
+For a small local probe, publishing a runtime join filter can cost more than looking up
+the rows in the hash table. The server setting `optimizer.skip_small_join_filters` lets
+the planner omit that filter when every hash join qualifies. The join still checks every
+key. A probe scan with a predicate keeps its filter because rejecting a row group can
+save the cost of evaluating that predicate. Remote scans, plans with nested loop joins,
+and probes with unknown size or variable-width keys retain the usual policy.
+See [configuration](configuration.md) for the size limits and how to disable this optimization.
+
 Runtime pruning by the summaries of join keys (`datafusion.optimizer.hash_join_key_summary_pushdown`)
 is on by default. A hash join keeps its summaries only where a scan its filter reaches has files
 whose bounds on the key tell them apart, and only as fine as that scan's pages, so tables whose

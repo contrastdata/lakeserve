@@ -590,8 +590,8 @@ mod tests {
         let probe = scan(&schema, vec![], vec![unit(&[100, 2000, 3000, 500])]);
         let [(inner, inner_rows), (outer, outer_rows)] = keys;
         let plan = join(outer_rows, join(inner_rows, probe, inner)?, outer)?;
-        let plan =
-            crate::filter_pushdown::PostFilterPushdown.optimize(plan, &ConfigOptions::default())?;
+        let plan = crate::filter_pushdown::PostFilterPushdown::default()
+            .optimize(plan, &ConfigOptions::default())?;
         let mut scans = vec![];
         plan.apply(|node| {
             if parquet_scan(node).is_some() {

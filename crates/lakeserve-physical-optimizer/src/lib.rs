@@ -75,6 +75,8 @@ pub struct PhysicalOptimizerOptions {
     /// The server session's partition setting, for a single-process deployment.
     pub local_parallelism: Option<LocalParallelism>,
     pub enable_join_reorder: bool,
+    /// Omit dynamic join filters on bounded, single-batch local Parquet probes.
+    pub skip_small_join_filters: bool,
     pub join_reorder: JoinReorderOptions,
     /// Rules that run once sorts and limits are in place, before the filter pushdown that
     /// hands scans the dynamic filters of the operators above them.
@@ -158,7 +160,9 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(PushdownSort::new()));
     rules.extend(options.before_filter_pushdown);
     rules.push(Arc::new(EnsureCooperative::new()));
-    rules.push(Arc::new(PostFilterPushdown));
+    rules.push(Arc::new(PostFilterPushdown {
+        skip_small_join_filters: options.skip_small_join_filters,
+    }));
     rules.push(Arc::new(PushDownStreamedJoinInputFileMetadata));
     rules.push(Arc::new(RewriteInputFileMetadataFallback::new()));
     rules.push(Arc::new(RewriteExplicitRepartition::new()));
@@ -193,7 +197,7 @@ mod tests {
             let names: Vec<_> = optimizers.iter().map(|rule| rule.name()).collect();
             assert!(names.windows(3).any(|rules| rules
                 == [
-                    PostFilterPushdown.name(),
+                    PostFilterPushdown::default().name(),
                     PushDownStreamedJoinInputFileMetadata.name(),
                     RewriteInputFileMetadataFallback::new().name(),
                 ]));
@@ -227,7 +231,7 @@ mod tests {
                 JoinSelection::new().name(),
                 JoinReorder::new(JoinReorderOptions::default()).name(),
                 OffsetSafeRequirements::default().name(),
-                PostFilterPushdown.name(),
+                PostFilterPushdown::default().name(),
             ] {
                 if let Some(later) = position(later) {
                     assert!(propagated < Some(later), "{names:?}");
