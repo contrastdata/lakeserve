@@ -27,7 +27,6 @@ use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_memory::SERVER;
 use lakeserve_mesh::Secret;
 use lakeserve_object_store::{ObjectStoreLayers, cleanup};
-use lakeserve_session::optimizer::local_physical_optimizer_rules;
 use lakeserve_session::runtime::ServerResources;
 use lakeserve_storage::file_metadata_cache::MokaFileMetadataCache;
 use lakeserve_storage::{
@@ -190,16 +189,6 @@ impl Node {
             disk_cache_bytes: self.block_cache.disk_capacity(),
             ..ProcessResources::with_cores(cores)
         }
-    }
-
-    /// Adds the plan rewrites whose operators run in one process, for a coordinator that runs
-    /// every query itself (see [`local_physical_optimizer_rules`]). A coordinator with workers
-    /// never has them, so that no plan it places on workers holds their operators.
-    pub(crate) fn with_local_rules(mut self) -> Self {
-        self.resources
-            .physical_optimizer_rules
-            .extend(local_physical_optimizer_rules());
-        self
     }
 
     fn memory_pool(
@@ -430,11 +419,7 @@ impl Node {
                     ))
                 }),
                 session_options: default_session_options(),
-                // The sessions run Lakeserve's rules themselves; a node adds only the local ones
-                // (see `with_local_rules`).
-                optimizer_rules: vec![],
-                physical_optimizer_rules: vec![],
-                partitioning_rules: vec![],
+                extensions: Default::default(),
                 catalog_factories: vec![Arc::new(GlueCatalogFactory)],
                 disk_manager: Some(disk_manager),
             },

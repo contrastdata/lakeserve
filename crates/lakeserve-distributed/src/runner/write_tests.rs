@@ -250,6 +250,19 @@ impl ExecutionPlan for Commit {
     }
 }
 
+#[test]
+fn an_unregistered_operator_above_a_portable_input_stays_on_the_coordinator() -> Result<()> {
+    let input = sum();
+    assert!(!crate::planner::runs_in_process(&input)?);
+    let custom: Arc<dyn ExecutionPlan> = Arc::new(Commit {
+        name: "ExternalOperator",
+        input,
+        executions: Arc::default(),
+    });
+    assert!(crate::planner::runs_in_process(&custom)?);
+    Ok(())
+}
+
 /// The sum of no rows, which is one row: an aggregation that finishes, which is a part of a
 /// plan whose rows a session keeps.
 fn sum() -> Arc<dyn ExecutionPlan> {

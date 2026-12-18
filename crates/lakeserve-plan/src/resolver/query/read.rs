@@ -205,29 +205,29 @@ impl PlanResolver<'_> {
             Some(super::time_travel::IcebergVersionAsOf::SnapshotId(id)) => Some(*id),
             _ => None,
         };
-        let pinned = match temporal {
-            None => state.pinned_table_status(&reference),
-            Some(_) => None,
-        };
-        let status = match pinned {
-            Some(status) => Ok(status),
-            None => match temporal
-                .is_none()
-                .then(|| state.catalog_entries.remove(&reference))
-                .flatten()
-            {
-                Some(status) => status,
+        // A format-owned relation and its base table must use the same catalog entry,
+        // whichever is read first. Explicit time travel selects its own version.
+        let lookup = async |state: &mut PlanResolverState, name: &[String]| {
+            if temporal.is_some() {
+                return manager
+                    .get_table_or_view_for_snapshot(name, snapshot_id, max_staleness)
+                    .await
+                    .map(Arc::new);
+            }
+            if let Some(status) = state.pinned_table_status(name) {
+                return Ok(status);
+            }
+            let status = match state.catalog_entries.remove(name) {
+                Some(status) => status?,
                 None => {
                     manager
-                        .get_table_or_view_for_snapshot(&reference, snapshot_id, max_staleness)
-                        .await
+                        .get_table_or_view_for_snapshot(name, None, max_staleness)
+                        .await?
                 }
-            },
+            };
+            Ok(state.pin_table_status(name, status))
         };
-        let status = match status {
-            Ok(status) if temporal.is_none() => Ok(state.pin_table_status(&reference, status)),
-            status => status,
-        };
+        let status = lookup(state, &reference).await;
         let (status, catalog_reference, lake_relation) = match status {
             Ok(status) => (status, reference.clone(), None),
             // A catalog without nested namespaces may fail the request for
@@ -244,10 +244,7 @@ impl PlanResolver<'_> {
                 // A base that names no table, such as `catalog.database` left by
                 // `catalog.database.table`, is not a lake relation either: the error of the
                 // full name is the one to report.
-                let Ok(base_status) = manager
-                    .get_table_or_view_for_snapshot(base_reference, snapshot_id, max_staleness)
-                    .await
-                else {
+                let Ok(base_status) = lookup(state, base_reference).await else {
                     return Err(error.into());
                 };
                 let TableKind::Table { format, .. } = &base_status.kind else {
@@ -280,7 +277,7 @@ impl PlanResolver<'_> {
             Err(_) if lake_relation.is_some() => state.register_relation_name(reference.clone()),
             Err(error) => return Err(error),
         };
-        let plan = match status.kind {
+        let plan = match &status.kind {
             TableKind::Table {
                 columns,
                 comment: _,
@@ -303,17 +300,20 @@ impl PlanResolver<'_> {
                     )));
                 }
                 let schema = Schema::new(columns.iter().map(|x| x.field()).collect::<Vec<_>>());
-                let constraints = self.resolve_catalog_table_constraints(constraints, &schema)?;
+                let constraints =
+                    self.resolve_catalog_table_constraints(constraints.clone(), &schema)?;
                 let temporal_options = match version {
                     Some(version) if format.eq_ignore_ascii_case("iceberg") => version.options(),
                     _ => {
-                        self.resolve_time_travel_options(&format, temporal, state)
+                        self.resolve_time_travel_options(format, temporal, state)
                             .await?
                     }
                 };
                 // TODO: detect duplicated keys in each set of options
                 let options = vec![
-                    OptionLayer::TablePropertyList { items: properties },
+                    OptionLayer::TablePropertyList {
+                        items: properties.clone(),
+                    },
                     OptionLayer::OptionList { items: options },
                     OptionLayer::OptionList {
                         items: temporal_options,
@@ -328,35 +328,33 @@ impl PlanResolver<'_> {
                 let table_source = match cached {
                     Some(table_source) => table_source,
                     None => {
-                        let lakehouse_table = if let Some((_, relation)) = lake_relation.as_ref() {
-                            self.resolve_lakehouse_table_context_for_access(
+                        // Derive the scan context from the bound version. Access is still
+                        // authorized separately for each relation and its access purpose.
+                        let resolved = manager
+                            .resolve_lakehouse_table_status(
                                 &catalog_reference,
+                                &status,
                                 LakehouseOperation::Read,
-                                Some(&format),
-                                vec![],
-                                lake_relation_access_purpose(relation.access()),
                             )
-                            .await?
-                        } else {
-                            self.resolve_lakehouse_table_context(
-                                &catalog_reference,
-                                LakehouseOperation::Read,
-                                Some(&format),
-                                vec![],
-                            )
-                            .await?
+                            .await?;
+                        let purpose = match &lake_relation {
+                            Some((_, relation)) => lake_relation_access_purpose(relation.access()),
+                            None => TableAccessPurpose::DataRead,
                         };
+                        let lakehouse_table = self
+                            .begin_table_access(&catalog_reference, &resolved.execution, purpose)
+                            .await?;
                         let info = SourceInfo {
-                            paths: location.map(|x| vec![x]).unwrap_or_default(),
+                            paths: location.iter().cloned().collect(),
                             lakehouse_table: Some(lakehouse_table),
                             schema: Some(schema),
                             constraints,
                             partition_by: partition_by
-                                .into_iter()
-                                .map(|field| field.column)
+                                .iter()
+                                .map(|field| field.column.clone())
                                 .collect(),
-                            bucket_by: bucket_by.map(|x| x.into()),
-                            sort_order: sort_by.into_iter().map(|x| x.into()).collect(),
+                            bucket_by: bucket_by.clone().map(|x| x.into()),
+                            sort_order: sort_by.iter().cloned().map(|x| x.into()).collect(),
                             options,
                             read_case_sensitive: self.config.case_sensitive,
                         };
@@ -368,7 +366,7 @@ impl PlanResolver<'_> {
                             }
                             None => {
                                 let table_source = data_source_registry
-                                    .get_data_source(&format)?
+                                    .get_data_source(format)?
                                     .create_source(&self.ctx.state(), info)
                                     .await?;
                                 state.insert_table_source(source_key, Arc::clone(&table_source));
@@ -382,7 +380,7 @@ impl PlanResolver<'_> {
                     Some(sample) if !reads_lake_relation => {
                         let file_sample = self.resolve_file_sample(sample, state).await?;
                         data_source_registry
-                            .get_data_source(&format)?
+                            .get_data_source(format)?
                             .sample_files(&table_source, file_sample)
                             .ok_or_else(table_sample_system_no_scan)?
                     }
@@ -409,8 +407,13 @@ impl PlanResolver<'_> {
                         "SQL time travel is not supported for views",
                     ));
                 }
-                self.resolve_table_view(definition, columns, table_reference.clone(), state)
-                    .await?
+                self.resolve_table_view(
+                    definition.clone(),
+                    columns.clone(),
+                    table_reference.clone(),
+                    state,
+                )
+                .await?
             }
             TableKind::TemporaryView { plan, .. } | TableKind::GlobalTemporaryView { plan, .. } => {
                 if temporal.is_some() {

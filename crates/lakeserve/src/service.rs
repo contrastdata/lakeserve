@@ -37,7 +37,7 @@ pub(crate) fn install(file: Option<&Path>, args: StartArgs) -> Result<(), Box<dy
         ("--pg-tls-key", &args.pg_tls.pg_tls_key),
     ] {
         if let Some(file) = file {
-            command.extend([flag.to_string(), path_string(&credential_path(file)?)?]);
+            command.extend([flag.to_string(), credential_path(flag, file)?]);
         }
     }
     if let Some(file) = file {
@@ -61,9 +61,14 @@ pub(crate) fn install(file: Option<&Path>, args: StartArgs) -> Result<(), Box<dy
 /// The absolute path of a TLS certificate or key for the service's command: symbolic links are
 /// kept, not resolved, so that a certificate renewed behind a link, as Certbot's `live/` links
 /// are, is the one the service loads when it restarts.
-fn credential_path(file: &Path) -> Result<PathBuf, Box<dyn Error>> {
-    std::fs::metadata(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-    Ok(std::path::absolute(file)?)
+fn credential_path(flag: &str, file: &Path) -> Result<String, Box<dyn Error>> {
+    let absolute = std::fs::metadata(file)
+        .and_then(|_| std::path::absolute(file))
+        .map_err(|e| format!("cannot access {flag}: {}", e.kind()))?;
+    absolute
+        .into_os_string()
+        .into_string()
+        .map_err(|_| format!("the path for {flag} is not UTF-8").into())
 }
 
 pub(crate) fn uninstall() -> Result<(), Box<dyn Error>> {
@@ -266,10 +271,15 @@ mod tests {
         std::fs::write(archive.join("cert1.pem"), "old").unwrap();
         let link = live.join("cert.pem");
         std::os::unix::fs::symlink(archive.join("cert1.pem"), &link).unwrap();
-        assert_eq!(credential_path(&link).unwrap(), link);
+        let flag = "--pg-tls-cert";
+        assert_eq!(Path::new(&credential_path(flag, &link).unwrap()), link);
         // A relative path is made absolute, still through the link.
-        let relative = credential_path(Path::new(".")).unwrap();
-        assert!(relative.is_absolute(), "{}", relative.display());
-        assert!(credential_path(&live.join("missing.pem")).is_err());
+        let relative = credential_path(flag, Path::new(".")).unwrap();
+        assert!(Path::new(&relative).is_absolute());
+        let error = credential_path(flag, &live.join("missing.pem"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(flag));
+        assert!(!error.contains("missing.pem"));
     }
 }
