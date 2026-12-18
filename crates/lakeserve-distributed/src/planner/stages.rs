@@ -26,14 +26,13 @@ use lakeserve_mesh::proto::{
 };
 
 use super::placement::planned_files;
-use super::qualify::PartitionedScan;
+use super::qualify::{ExtensionScan, PartitionedScan};
 use super::runtime_filters::{
     PlannedFilter, ScanFilters, keyed_scans, rows_read, runtime_filters, scan_tables, size_filters,
 };
 use super::split::owned_ranges;
 use super::write::{resize_leaf_writer, size_writer_assignments, writer_partitions};
 use super::{Reason, StagePlanner, WhyNot};
-use crate::codec::StageCodec;
 use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
 use crate::locality::RangeRead;
 use crate::ownership::Ownership;
@@ -52,12 +51,34 @@ pub(super) enum StagePlan<'a> {
         plan: &'a Arc<dyn ExecutionPlan>,
         partitioned: Vec<PartitionedScan<'a>>,
     },
+    /// On workers assigned complete partitions from a single provider.
+    Extension {
+        plan: &'a Arc<dyn ExecutionPlan>,
+        scan: ExtensionScan<'a>,
+    },
     /// On every worker, over the partitions of its exchanges that the worker owns.
     Intermediate {
         plan: &'a Arc<dyn ExecutionPlan>,
         inputs: Vec<PlannedExchange<'a>>,
         partitions: usize,
     },
+}
+
+impl<'a> StagePlan<'a> {
+    fn plan(&self) -> &'a Arc<dyn ExecutionPlan> {
+        match self {
+            Self::Leaf { plan, .. }
+            | Self::Extension { plan, .. }
+            | Self::Intermediate { plan, .. } => plan,
+        }
+    }
+
+    fn inputs(&self) -> &[PlannedExchange<'a>] {
+        match self {
+            Self::Intermediate { inputs, .. } => inputs,
+            _ => &[],
+        }
+    }
 }
 
 /// A hash repartition of an intermediate stage, run as an exchange between workers.
@@ -106,6 +127,51 @@ impl Producers {
 }
 
 impl StagePlanner<'_> {
+    /// A split using shared file pages does not put them in another worker's
+    /// block cache. Recording that affinity would make unrelated scans reuse
+    /// an idle-only choice even after CPU learning stops under load.
+    pub(super) fn shared_pages(&self, node: usize) -> bool {
+        self.single_scan
+            .borrow()
+            .as_ref()
+            .is_some_and(|saved| saved.shared_pages && saved.scan_node == Some(node))
+    }
+
+    /// A task owns complete provider units. It can retry that same plan on another
+    /// compatible worker, but file steering may never move pieces of a unit.
+    pub(super) fn extension_gather(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        scan: ExtensionScan<'_>,
+        gather: GatherMode,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let mut tasks = Vec::new();
+        for assignment in self.place_extension(plan, scan)? {
+            let stage = gather.on_worker(assignment.plan);
+            let file_tables = self.file_tables(&stage);
+            let Some(encoded) = self.encode_stage(stage, &HashSet::new())? else {
+                self.refuse(WhyNot::of(Reason::Unencodable));
+                return Ok(None);
+            };
+            let placement = Placement::Fixed {
+                worker: self.workers[assignment.worker].id.clone(),
+                fallbacks: self.worker_ids(&assignment.fallbacks),
+            };
+            tasks.push(StageTask {
+                splits: assignment.units,
+                bytes: assignment.bytes,
+                observe: self.observes(&file_tables, false),
+                file_tables,
+                shared_builds: encoded.builds,
+                routing_builds: encoded.routing_builds,
+                ..StageTask::new(Role::WorkerStage, placement, encoded.plan)
+            });
+        }
+        let gather = GatherExec::try_new(Arc::clone(&self.query), Arc::clone(plan), gather, tasks)?
+            .with_fingerprint(self.fingerprint_of(plan)?.map(of_node));
+        Ok(Some(Arc::new(gather)))
+    }
+
     /// The gather of a leaf stage placed where its scans' splits are; `None` if it cannot be
     /// encoded.
     pub(super) fn leaf_gather(
@@ -144,6 +210,7 @@ impl StagePlanner<'_> {
             .collect();
         let (mut assignments, writers): (Vec<_>, Vec<_>) = assignments.into_iter().unzip();
         let steering = self.steer_leaf(plan, partitioned, &mut assignments)?;
+        let shared_pages = matches!(partitioned, [scan] if self.shared_pages(scan.node));
         let steered = steering.marks.into_iter().zip(steering.tasks);
         for (((assignment, writers), sized), (marks, steering)) in
             assignments.into_iter().zip(writers).zip(sized).zip(steered)
@@ -163,7 +230,11 @@ impl StagePlanner<'_> {
             let worker = assignment.worker;
             // The ranges the task reads from the start; those of its tail are recorded as read by
             // the worker that is given them.
-            let reads = assignment.reads();
+            let reads = if shared_pages {
+                Arc::from([])
+            } else {
+                assignment.reads()
+            };
             let stage = self.with_steered_splits(plan, partitioned, assignment, &marks)?;
             let owned_ranges = self.owned_ranges(&stage, Some(worker));
             let stage = match writers {
@@ -172,7 +243,7 @@ impl StagePlanner<'_> {
             };
             let stage = gather.on_worker(stage);
             let file_tables = self.file_tables(&stage);
-            let Some(encoded) = encode_stage(stage, self.build_session)? else {
+            let Some(encoded) = self.encode_stage(stage, &HashSet::new())? else {
                 self.refuse(WhyNot::of(Reason::Unencodable));
                 return Ok(None);
             };
@@ -319,7 +390,7 @@ impl StagePlanner<'_> {
                 Some(_) => crate::reports::file_tables(&stage, false),
                 None => vec![],
             };
-            let Some(encoded) = encode_stage(stage, self.build_session)? else {
+            let Some(encoded) = self.encode_stage(stage, &HashSet::new())? else {
                 self.refuse(WhyNot::of(Reason::Unencodable));
                 return Ok(None);
             };
@@ -504,7 +575,7 @@ impl StagePlanner<'_> {
                 producers.owned_by_worker[worker].extend(self.owned_ranges(&plan, Some(worker)));
                 let plan = inject_scan_filters(plan, &injected)?;
                 let file_tables = self.file_tables(&plan);
-                let Some(encoded) = encode_stage_keeping(plan, self.build_session, &filled)? else {
+                let Some(encoded) = self.encode_stage(plan, &filled)? else {
                     self.refuse(WhyNot::of(Reason::Unencodable));
                     return Ok(false);
                 };
@@ -602,8 +673,7 @@ impl StagePlanner<'_> {
             if self.waits_for(&filter.under_build, input.node) {
                 continue;
             }
-            let (StagePlan::Leaf { plan, .. } | StagePlan::Intermediate { plan, .. }) =
-                &input.input;
+            let plan = input.input.plan();
             if stage_scans(&input.input)?.read.contains(&id) {
                 // A build that aggregates by the keys a table these scans read holds every key
                 // they see: waiting for its filter would hold them back for nothing, as when a
@@ -666,6 +736,16 @@ impl StagePlanner<'_> {
     /// its steered scans.
     fn producer_plans(&self, stage: &StagePlan<'_>) -> Result<Vec<ProducerPlan>> {
         match stage {
+            StagePlan::Extension { plan, scan } => Ok(self
+                .place_extension(plan, *scan)?
+                .into_iter()
+                .map(|task| ProducerPlan {
+                    worker: task.worker,
+                    plan: task.plan,
+                    reads: Arc::from([]),
+                    steering: vec![],
+                })
+                .collect()),
             StagePlan::Leaf { plan, partitioned } => {
                 let mut assignments =
                     self.place_leaf(partitioned, writer_partitions(plan)?.is_some());
@@ -783,7 +863,7 @@ fn exchange_fingerprints(
     fingerprints: &mut BTreeMap<u32, (Fingerprint, bool)>,
 ) -> Result<()> {
     for exchange in inputs {
-        let (StagePlan::Leaf { plan, .. } | StagePlan::Intermediate { plan, .. }) = &exchange.input;
+        let plan = exchange.input.plan();
         let alone;
         let of_plan = match fingerprint_of_node(stage, of_stage, node_id(plan)) {
             Some(of_plan) if of_plan.fingerprint.is_ok() => of_plan,
@@ -820,7 +900,7 @@ fn history_reads(
     reads: &mut BTreeMap<u32, HistoryRead>,
 ) {
     for exchange in inputs {
-        let (StagePlan::Leaf { plan, .. } | StagePlan::Intermediate { plan, .. }) = &exchange.input;
+        let plan = exchange.input.plan();
         let reductions = filters
             .iter()
             .filter(|filter| filter.probe == exchange.id || filter.forwarded.contains(&exchange.id))
@@ -994,10 +1074,8 @@ impl Injection {
 
     /// The injection into the scans of `exchange`'s stage of a filter of `columns` of its rows.
     fn of_columns(columns: Option<Vec<usize>>, exchange: &PlannedExchange<'_>) -> Option<Self> {
-        let (plan, inputs) = match &exchange.input {
-            StagePlan::Leaf { plan, .. } => (*plan, &[][..]),
-            StagePlan::Intermediate { plan, inputs, .. } => (*plan, inputs.as_slice()),
-        };
+        let plan = exchange.input.plan();
+        let inputs = exchange.input.inputs();
         let schema = plan.schema();
         let keys: Option<Vec<Arc<dyn PhysicalExpr>>> = columns.and_then(|columns| {
             columns
@@ -1120,10 +1198,8 @@ fn inject_scan_filters(
 
 /// The dynamic filters that the scans of a stage read, not those of the stages under it.
 fn stage_scans(stage: &StagePlan<'_>) -> Result<StageScans> {
-    let (plan, inputs) = match stage {
-        StagePlan::Leaf { plan, .. } => (*plan, &[][..]),
-        StagePlan::Intermediate { plan, inputs, .. } => (*plan, inputs.as_slice()),
-    };
+    let plan = stage.plan();
+    let inputs = stage.inputs();
     let mut reads = vec![];
     let mut produced = HashSet::new();
     plan.apply(|node| {
@@ -1204,43 +1280,36 @@ impl StageScans {
     }
 }
 
-/// A stage's plan encoded for a worker, or `None` if the remote codec cannot encode one of its
-/// nodes. Its scans lose the dynamic filters that no node of the stage produces.
-///
-/// The scans of the evaluated builds that join pruning shares with the workers become references
-/// to them, which the returned stage lists: its tasks' requests carry their rows to each worker
-/// once.
-pub(super) fn encode_stage(
-    plan: Arc<dyn ExecutionPlan>,
-    session: Option<&datafusion::prelude::SessionConfig>,
-) -> Result<Option<EncodedStage>> {
-    encode_stage_keeping(plan, session, &HashSet::new())
-}
-
-/// [`encode_stage`], but the dynamic filters of `filled` stay in the stage's scans: a runtime
-/// filter fills them on the worker before the scans read (see `RuntimeFilterUse.scan_filter`).
-pub(super) fn encode_stage_keeping(
-    plan: Arc<dyn ExecutionPlan>,
-    session: Option<&datafusion::prelude::SessionConfig>,
-    filled: &HashSet<u64>,
-) -> Result<Option<EncodedStage>> {
-    let plan = strip_dynamic_filters_but(plan, filled)?;
-    let (plan, builds) = with_shared_references(plan)?;
-    let routing_builds = match session {
-        Some(session) => super::join_build_keys(&plan, session)?
-            .into_iter()
-            .map(|key| key.map_or_else(Vec::new, |key| key.as_bytes().to_vec()))
-            .collect(),
-        None => vec![],
-    };
-    Ok(encode_remote_physical_plan(&StageCodec, plan)
-        .inspect_err(|e| log::debug!("a stage stays on the coordinator: {e}"))
-        .ok()
-        .map(|plan| EncodedStage {
-            plan,
-            builds,
-            routing_builds,
-        }))
+impl StagePlanner<'_> {
+    /// Encode a stage with this cluster's codecs, or decline it if a node cannot travel.
+    /// Keep the dynamic filters fed by the stage or by a runtime filter in `filled`.
+    /// Shared references send each evaluated build's rows once per worker.
+    pub(super) fn encode_stage(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        filled: &HashSet<u64>,
+    ) -> Result<Option<EncodedStage>> {
+        let session = self.build_session;
+        let plan = strip_dynamic_filters_but(plan, filled)?;
+        let (plan, builds) = with_shared_references(plan)?;
+        let routing_builds = match session {
+            Some(session) => super::join_build_keys(&plan, session)?
+                .into_iter()
+                .map(|key| key.map_or_else(Vec::new, |key| key.as_bytes().to_vec()))
+                .collect(),
+            None => vec![],
+        };
+        Ok(
+            encode_remote_physical_plan(self.query.cluster.codecs().as_ref(), plan)
+                .inspect_err(|e| log::debug!("a stage stays on the coordinator: {e}"))
+                .ok()
+                .map(|plan| EncodedStage {
+                    plan,
+                    builds,
+                    routing_builds,
+                }),
+        )
+    }
 }
 
 /// A stage encoded for a worker, and the shared builds it reads.

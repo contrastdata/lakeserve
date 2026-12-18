@@ -4,6 +4,7 @@ use datafusion_common::arrow::datatypes::{Field, FieldRef};
 use datafusion_common::{DFSchemaRef, HashMap, HashSet, ScalarValue, TableReference};
 use datafusion_expr::{LogicalPlan, TableSource};
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::catalog::TableStatus;
 use lakeserve_source::datasource::OptionLayer;
 
 use crate::error::{PlanError, PlanResult};
@@ -86,10 +87,8 @@ pub(super) struct PlanResolverState {
     /// The catalog entries of the tables that a read-only query reads by name, looked up
     /// together before it resolves, by the names it reads them by. The first read of a name
     /// takes its entry.
-    pub(super) catalog_entries: HashMap<
-        Vec<String>,
-        lakeserve_catalog::error::CatalogResult<lakeserve_common_datafusion::catalog::TableStatus>,
-    >,
+    pub(super) catalog_entries:
+        HashMap<Vec<String>, lakeserve_catalog::error::CatalogResult<TableStatus>>,
     pub(super) read_only_query: bool,
     next_id: usize,
     next_lateral_id: usize,
@@ -143,7 +142,7 @@ pub(super) struct PlanResolverState {
     /// and name the catalog gave it, which its later references reuse under any spelling: a
     /// table that another session commits to while the statement resolves must not be read at
     /// two snapshots, as a self-join would otherwise read it.
-    table_statuses: HashMap<TableIdentity, lakeserve_common_datafusion::catalog::TableStatus>,
+    table_statuses: HashMap<TableIdentity, Arc<TableStatus>>,
     /// The identity of the table each name used in the statement resolved to.
     table_names: HashMap<Vec<String>, TableIdentity>,
 }
@@ -515,10 +514,7 @@ impl PlanResolverState {
     }
 
     /// The catalog entry that `reference` resolved to earlier in the statement, if it did.
-    pub(super) fn pinned_table_status(
-        &self,
-        reference: &[String],
-    ) -> Option<lakeserve_common_datafusion::catalog::TableStatus> {
+    pub(super) fn pinned_table_status(&self, reference: &[String]) -> Option<Arc<TableStatus>> {
         let identity = self.table_names.get(reference)?;
         self.table_statuses.get(identity).cloned()
     }
@@ -528,8 +524,8 @@ impl PlanResolverState {
     pub(super) fn pin_table_status(
         &mut self,
         reference: &[String],
-        status: lakeserve_common_datafusion::catalog::TableStatus,
-    ) -> lakeserve_common_datafusion::catalog::TableStatus {
+        status: TableStatus,
+    ) -> Arc<TableStatus> {
         let identity = (
             status.catalog.clone(),
             status.database.clone(),
@@ -539,7 +535,7 @@ impl PlanResolverState {
             .insert(reference.to_vec(), identity.clone());
         self.table_statuses
             .entry(identity)
-            .or_insert(status)
+            .or_insert_with(|| Arc::new(status))
             .clone()
     }
 

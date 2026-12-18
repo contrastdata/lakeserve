@@ -282,7 +282,7 @@ impl PlanResolver<'_> {
                             options: vec![OptionLayer::TablePropertyList {
                                 items: properties.clone(),
                             }],
-                            read_case_sensitive: true,
+                            read_case_sensitive: self.config.case_sensitive,
                         }),
                         predicates: vec![],
                     },

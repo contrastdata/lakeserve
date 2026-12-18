@@ -10,8 +10,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Result, plan_err};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
@@ -24,8 +24,8 @@ use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::{PlannedFile, PlannedRead};
 
 use super::qualify::{
-    PartitionedScan, bytes_before_pruning, key_groups, read_column_names, replicated_scan_bytes,
-    scan_files,
+    ExtensionScan, PartitionedScan, bytes_before_pruning, key_groups, read_column_names,
+    replicated_scan_bytes, scan_files,
 };
 use super::split::{
     Split, divide_splits, group_splits, ranked_workers, reading, split_files,
@@ -101,7 +101,104 @@ pub(crate) struct FanoutStats {
     pub(crate) shed: u64,
 }
 
+pub(super) struct ExtensionTask {
+    pub(super) worker: usize,
+    pub(super) fallbacks: Vec<usize>,
+    pub(super) units: usize,
+    pub(super) bytes: u64,
+    pub(super) plan: Arc<dyn ExecutionPlan>,
+}
+
 impl StagePlanner<'_> {
+    /// Balance indivisible units by cost, preferring a stable worker for each locality key.
+    /// Preserve partition order when rebuilding the scan, irrespective of placement order.
+    pub(super) fn place_extension(
+        &self,
+        stage: &Arc<dyn ExecutionPlan>,
+        scan: ExtensionScan<'_>,
+    ) -> Result<Vec<ExtensionTask>> {
+        let units = scan.scan.units();
+        let cost = |i: usize| units[i].bytes.max(1);
+        let mut order: Vec<_> = (0..units.len()).collect();
+        order.sort_unstable_by_key(|&i| (std::cmp::Reverse((cost(i), units[i].rows)), i));
+        let total = order
+            .iter()
+            .fold(0u64, |sum, &i| sum.saturating_add(cost(i)));
+        let bound = super::split::load_bound(self.options.fanout_load_bound, false);
+        let caps = load_caps(
+            self.workers,
+            self.shares.as_deref(),
+            bound,
+            total,
+            cost(order[0]),
+        );
+        let mut load = vec![0u64; self.workers.len()];
+        let mut assigned = vec![vec![]; self.workers.len()];
+        let mut stats = self.fanout_stats.borrow_mut();
+        stats.stages += 1;
+        for i in order {
+            let unit = &units[i];
+            let ranking = ranked_workers(self.workers, &unit.locality, 0);
+            let worker = by_share(&ranking, &load, &caps, cost(i));
+            let placed = if worker == ranking[0] {
+                &mut stats.placed.owner
+            } else {
+                &mut stats.placed.other
+            };
+            *placed = placed.saturating_add(unit.bytes);
+            load[worker] = load[worker].saturating_add(cost(i));
+            assigned[worker].push(i);
+        }
+        drop(stats);
+        let mut tasks = vec![];
+        for (worker, mut indices) in assigned.into_iter().enumerate() {
+            let Some(&largest) = indices.first() else {
+                continue;
+            };
+            let mut fallbacks = ranked_workers(self.workers, &units[largest].locality, 0);
+            fallbacks.retain(|&w| w != worker);
+            indices.sort_unstable();
+            let subset = scan.scan.with_units(&indices)?;
+            let Some(crate::ExecutionPlacement::Scan(selected)) =
+                self.query.cluster.codecs().placement(subset.as_ref())
+            else {
+                return plan_err!("provider returned a nonportable scan for assigned units");
+            };
+            if subset.name() != scan.node.name()
+                || subset.schema() != scan.node.schema()
+                || subset.properties().output_ordering() != scan.node.properties().output_ordering()
+                || !selected
+                    .units()
+                    .iter()
+                    .eq(indices.iter().map(|&i| &units[i]))
+            {
+                return plan_err!(
+                    "{} changed its schema, order or assigned units",
+                    scan.node.name()
+                );
+            }
+            let plan = Arc::clone(stage)
+                .transform_up(|node| {
+                    Ok(if Arc::ptr_eq(&node, scan.node) {
+                        Transformed::yes(Arc::clone(&subset))
+                    } else {
+                        Transformed::no(node)
+                    })
+                })?
+                .data;
+            tasks.push(ExtensionTask {
+                worker,
+                fallbacks,
+                units: indices.len(),
+                bytes: indices
+                    .iter()
+                    .fold(0u64, |sum, &i| sum.saturating_add(units[i].bytes)),
+                plan,
+            });
+        }
+        Ok(tasks)
+    }
+
     /// Assigns the splits of a leaf stage's partitioned scans to workers: each on its own, or
     /// those of a bucket group of every scan together. A stage that `writes` is placed by cores
     /// alone: its writers' partitions follow its assignments' bytes.
@@ -232,11 +329,14 @@ impl StagePlanner<'_> {
                 self.options,
                 shares,
                 cpu.map(|cpu| (units.iter().map(Unit::bytes).sum(), cpu)),
+                bytes,
+                count,
             ))
         } else {
             None
         };
         let shares = shares.filter(|_| !small || schedule.is_some());
+        let shed = shares.is_some() || schedule.as_ref().is_some_and(|s| s.early);
         let (mut assignments, placed) = if let Some(schedule) = schedule {
             schedule.assign(self.workers, units)
         } else {
@@ -259,7 +359,7 @@ impl StagePlanner<'_> {
             stats.placed.owner += placed.owner;
             stats.placed.other += placed.other;
             stats.stages += 1;
-            stats.shed += u64::from(shares.is_some());
+            stats.shed += u64::from(shed);
         }
         log::debug!(
             "query {}: placed {count} units of {bytes} bytes (single {single}, shares {shares:?}) \
@@ -535,7 +635,7 @@ fn by_share(ranking: &[usize], load: &[u64], caps: &[u64], bytes: u64) -> usize 
     ranking
         .iter()
         .copied()
-        .find(|&w| load[w] + bytes / 2 <= caps[w])
+        .find(|&w| load[w].saturating_add(bytes / 2) <= caps[w])
         .unwrap_or_else(|| least_over(ranking, load, caps, bytes))
 }
 
@@ -543,7 +643,7 @@ fn by_share(ranking: &[usize], load: &[u64], caps: &[u64], bytes: u64) -> usize 
 /// its cap, as a share of the cap: what each worker runs ends the stage in proportion to it. The
 /// first of the ranking among equals, which caches the unit.
 fn least_over(ranking: &[usize], load: &[u64], caps: &[u64], bytes: u64) -> usize {
-    let over = |w: usize| (load[w] + bytes) as f64 / caps[w].max(1) as f64;
+    let over = |w: usize| load[w].saturating_add(bytes) as f64 / caps[w].max(1) as f64;
     ranking
         .iter()
         .copied()
@@ -596,6 +696,8 @@ pub(super) fn spread_owners(
                 options,
                 shares.as_deref(),
                 Some((bytes, cpu)),
+                bytes,
+                splits.len(),
             )
             .assign(workers, units)
         }

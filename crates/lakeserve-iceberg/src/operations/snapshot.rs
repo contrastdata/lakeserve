@@ -548,7 +548,7 @@ impl<'a> SnapshotProducer<'a> {
         self
     }
 
-    pub(super) fn materialize_inherited_entry(
+    pub(crate) fn materialize_inherited_entry(
         mut entry: ManifestEntry,
         manifest_file: &ManifestFile,
         inherited_next_row_id: &mut Option<i64>,

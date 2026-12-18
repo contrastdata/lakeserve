@@ -2,8 +2,8 @@
 //! snapshots' file lists, resolved manifests and position deletes, each keyed by its absolute
 //! location. Sessions reach it as an extension of their configuration.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use datafusion::common::{Result, internal_datafusion_err};
@@ -46,8 +46,10 @@ pub struct IcebergMetadataCacheOptions {
     pub written_size_limit: u64,
     /// The bytes of each kind of statistics kept, as estimated: the frequent items sketches read
     /// from statistics files, the sketches of snapshots, and the samples of the rows that filters
-    /// of scans of small tables keep, and, if enabled, the blocks of file-local text indexes.
+    /// of scans of small tables keep.
     pub statistics_size_limit: u64,
+    /// The bytes of checked text index directories, ranges and postings kept on demand.
+    pub text_index_size_limit: u64,
     /// Whether this server creates, builds and probes experimental text indexes.
     pub text_indexes: bool,
     /// Whether writes keep the statistics of the snapshots they commit.
@@ -71,7 +73,8 @@ impl Default for IcebergMetadataCacheOptions {
             position_delete_size_limit: 256 << 20,
             written_size_limit: 64 << 20,
             statistics_size_limit: 64 << 20,
-            text_indexes: false,
+            text_index_size_limit: 64 << 20,
+            text_indexes: true,
             statistics_on_write: true,
             statistics_max_column_groups: 8,
         }
@@ -91,7 +94,9 @@ pub struct IcebergMetadataCache {
     pub(crate) manifest_prefetch: bool,
     pub(crate) stream_files: bool,
     pub(crate) position_deletes: PositionDeleteCache,
-    pub(crate) text_indexes: Option<crate::equality_index::IndexCache>,
+    /// None disables the feature. A zero limit still permits lookups without retaining pages.
+    pub(crate) text_index_limit: Option<u64>,
+    text_index_cache: OnceLock<crate::equality_index::IndexCache>,
     /// The manifests and manifest lists that this process wrote, by their path in the store:
     /// the reads that follow a commit, such as loading the committed snapshot's files, find them
     /// without a request. Iceberg never writes a file of either kind twice under one name.
@@ -171,9 +176,10 @@ impl IcebergMetadataCache {
             manifest_prefetch: options.manifest_prefetch,
             stream_files: options.stream_files,
             position_deletes: position_delete_cache(options.position_delete_size_limit),
-            text_indexes: options
+            text_index_limit: options
                 .text_indexes
-                .then(|| crate::equality_index::index_cache(options.statistics_size_limit)),
+                .then_some(options.text_index_size_limit),
+            text_index_cache: OnceLock::new(),
             written: Cache::builder()
                 .name("iceberg-written-metadata")
                 .max_capacity(options.written_size_limit)
@@ -221,7 +227,27 @@ impl IcebergMetadataCache {
     }
 
     pub(crate) fn text_indexes_enabled(config: &SessionConfig) -> bool {
-        Self::of(config).is_ok_and(|cache| cache.text_indexes.is_some())
+        Self::of(config).is_ok_and(|cache| cache.text_index_limit.is_some())
+    }
+
+    /// Only an eligible probe needs the cache. Listing an unindexed table, declaring an
+    /// index or writing data should not start one on the coordinator or its workers.
+    pub(crate) fn text_index_cache(&self) -> Option<crate::equality_index::IndexCache> {
+        let limit = self.text_index_limit?;
+        Some(Arc::clone(
+            self.text_index_cache
+                .get_or_init(|| crate::equality_index::index_cache(limit)),
+        ))
+    }
+
+    /// The limit and estimated bytes held, once the coordinator has probed an index.
+    pub fn text_index_memory(&self) -> (u64, u64) {
+        self.text_index_cache.get().map_or((0, 0), |cache| {
+            (
+                self.text_index_limit.unwrap_or_default(),
+                cache.weighted_size(),
+            )
+        })
     }
 
     /// The cache for reads of the table at `table_url`: the server's, or, for a table read with
@@ -254,6 +280,7 @@ impl IcebergMetadataCache {
             position_delete_size_limit: 4 << 20,
             written_size_limit: 0,
             statistics_size_limit: 1 << 20,
+            text_indexes: false,
             statistics_on_write: false,
             ..Default::default()
         });
@@ -500,6 +527,27 @@ pub(crate) fn with_planned_files(config: SessionConfig) -> SessionConfig {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_probe_opens_the_shared_text_index_cache() {
+        for limit in [0, 32 << 20] {
+            let cache = IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
+                text_index_size_limit: limit,
+                ..Default::default()
+            });
+            assert_eq!(cache.text_index_memory(), (0, 0));
+            let opened = cache.text_index_cache().unwrap();
+            assert_eq!(opened.policy().max_capacity(), Some(limit));
+            assert_eq!(cache.text_index_memory(), (limit, 0));
+            assert!(Arc::ptr_eq(&opened, &cache.text_index_cache().unwrap()));
+        }
+        let disabled = IcebergMetadataCache::new(&IcebergMetadataCacheOptions {
+            text_indexes: false,
+            ..Default::default()
+        });
+        assert!(disabled.text_index_cache().is_none());
+        assert!(IcebergMetadataCache::private().text_index_cache().is_none());
+    }
 
     /// A metadata file of a table with `snapshots` snapshots, each with a summary, as JSON.
     fn metadata_json(snapshots: i64) -> Vec<u8> {

@@ -163,15 +163,19 @@ Read once at startup.
 
 A single-process server keeps decompressed pages of immutable local Parquet files by default.
 The reader still reads compressed bytes from the file or OS cache. A hit saves decompression.
-The cache takes ownership of the buffer the decoder decompressed into, so keeping a page costs
-no copy, only memory that stays allocated. Fresh memory is slower to write than a reused
+For both local and remote reads the cache takes ownership of a decoder buffer that fits
+the page exactly. It copies a page out of an oversized buffer so cache accounting
+includes all the retained bytes. Fresh memory is slower to write than a reused
 buffer, so a scan that fills the cache runs a little slower than one that does not.
 
-Between one-second adjustments, pages read for the first time may fill an eighth of the memory
-the governor allows the cache, and pages read again up to half. That lets the next scan of the
-same columns hit without waiting for the tuner while bounding what a scan that never returns
-can turn over. Local and remote pages share one size limit. The cache starts at 64 MiB or the
-limit if smaller, and grows as those fills arrive. The memory governor and the cost of
+Between one-second adjustments, new entries up to half the allowed memory can
+grow the cache. Local first reads qualify only while new entries fit in
+one eighth of the full allowance. Remote pages qualify on the second
+recent read. When the growth budget runs out, a remote page can still replace an
+existing entry. Local and remote pages share one size limit. The cache starts at 64 MiB or the
+limit if smaller, and grows as those fills arrive. The tuner targets the smallest
+simulated cache that saves at least 98% of the decompression time saved
+by the best size. The memory governor and the cost of
 rereading files evicted from the OS cache still bound growth. Set
 `parquet.decompressed_pages.local = false` at startup to keep local scans out of the cache.
 See [page cache metrics](monitoring.md#decompressed-parquet-pages) for occupancy and hits.
@@ -292,7 +296,7 @@ How a server buffers small inserts and commits them together. See [inserting row
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `iceberg.text_indexes` | `false` | Allow `CREATE INDEX ... USING text` and build and read [text indexes](iceberg.md#text-indexes) on declared columns. With this off, scans use Parquet and writes skip indexes. | Experimental |
+| `iceberg.text_indexes` | `true` | Allow `CREATE INDEX ... USING text`, `MATERIALIZE INDEX`, verification and use of [text indexes](iceberg.md#text-indexes) on declared columns. No columns are selected or backfilled automatically. With this off, scans use Parquet and writes skip indexes. | Experimental |
 | `iceberg.statistics_on_write` | `true` | Whether writes keep table statistics: overwrites and writes into empty tables compute them, appends merge into the latest, and row-level writes and partition overwrites keep the parent's. | Stable |
 | `iceberg.statistics_max_column_groups` | `8` | Most column groups that `compute_table_stats` without `column_groups`, or `ANALYZE TABLE ... FOR ALL COLUMNS`, adds from those planning asked for; `0` adds none. | Stable |
 | `iceberg.manifest_cache.size_limit` | `0` | Most bytes of decoded manifests a coordinator keeps; `0` for 1/16 of the server's memory. Workers keep none. Not set aside from queries. | Stable |

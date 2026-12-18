@@ -10,9 +10,11 @@ use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::session::job::JobRunner;
 use lakeserve_distributed::{
-    BackgroundOptions, Cluster, DistributedJobRunnerFactory, WorkerOptions, run_worker,
+    BackgroundOptions, Cluster, DistributedJobRunnerFactory, ExecutionCodecs, WorkerOptions,
+    run_worker,
 };
 use lakeserve_mesh::{Coordinator, MeshCompression, Secret};
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
@@ -54,14 +56,25 @@ pub fn background() -> BackgroundOptions {
 /// A coordinator with `workers` workers that reach each other on this runtime, and the job
 /// runner of a session on it.
 pub async fn start_cluster(workers: usize) -> (Box<dyn JobRunner>, Cluster) {
+    start_cluster_with_codecs(Arc::default(), vec![Arc::default(); workers]).await
+}
+
+pub async fn start_cluster_with_codecs(
+    codecs: Arc<ExecutionCodecs>,
+    workers: Vec<Arc<ExecutionCodecs>>,
+) -> (Box<dyn JobRunner>, Cluster) {
     let secret = Secret::new(b"a secret of the test cluster");
     let runtime = Handle::current();
     let (coordinator, address) = Coordinator::bind("127.0.0.1:0", secret.clone(), runtime.clone())
         .await
         .unwrap();
     let mut membership = coordinator.membership();
-    for id in 0..workers {
-        let worker = SessionStateBuilder::new().with_default_features().build();
+    let count = workers.len();
+    for (id, worker_codecs) in workers.into_iter().enumerate() {
+        let worker = SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_extension(worker_codecs))
+            .with_default_features()
+            .build();
         tokio::spawn(run_worker(
             worker,
             WorkerOptions {
@@ -78,12 +91,12 @@ pub async fn start_cluster(workers: usize) -> (Box<dyn JobRunner>, Cluster) {
     }
     membership
         .wait_for(|membership| {
-            membership.workers.len() == workers
+            membership.workers.len() == count
                 && membership.workers.iter().all(|w| !w.address.is_empty())
         })
         .await
         .unwrap();
-    let cluster = Cluster::new(coordinator);
+    let cluster = Cluster::with_codecs(coordinator, None, Arc::default(), codecs);
     let runner = DistributedJobRunnerFactory::new(Some(cluster.clone()), background())
         .create("session".to_string())
         .unwrap();

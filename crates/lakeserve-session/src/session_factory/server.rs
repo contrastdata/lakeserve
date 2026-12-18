@@ -3,6 +3,7 @@ use std::sync::Arc;
 use datafusion::common::config::ConfigNonZeroUsize;
 use datafusion::common::{Result, internal_err};
 use datafusion::config::ConfigOptions;
+use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::functions_aggregate::first_last::first_value_udaf;
@@ -42,16 +43,17 @@ use lakeserve_physical_optimizer::{
     ParallelDistinct, PhysicalOptimizerOptions, get_physical_optimizers,
     statistics_registry_with_history,
 };
+use lakeserve_source::datasource::DataSource;
 use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
 use lakeserve_telemetry::telemetry::global_system_store_reader;
 
 use crate::catalog::{SharedCatalogProviders, create_catalog_manager, prepare_catalogs};
-use crate::formats::create_data_source_registry;
+use crate::formats::registry_with_sources;
 use crate::optimizer::{
     default_analyzer_rules, optimizer_rules_for, server_optimizer_rules, server_partitioning_rules,
     server_physical_optimizer_rules,
 };
-use crate::planner::new_query_planner;
+use crate::planner::query_planner_with;
 use crate::runtime::{RuntimeEnvFactory, ServerResources};
 use crate::session_factory::SessionFactory;
 use crate::session_manager::SessionManagerActor;
@@ -92,6 +94,8 @@ pub struct ServerSessionFactory {
     parallelism_configured: bool,
     catalog_cache_manager: Arc<CatalogCacheManager>,
     catalog_providers: SharedCatalogProviders,
+    sources: Vec<Arc<dyn DataSource>>,
+    query_planner: Arc<dyn QueryPlanner + Send + Sync>,
     global_temporary_views: Arc<TemporaryViewManager>,
     /// The states of tables that the queries of sessions with a maximum staleness read.
     table_pins: Arc<TablePins>,
@@ -138,16 +142,22 @@ impl ServerSessionFactory {
         let local_parquet_reader_factory = resources.local_parquet_reader_factory.take();
         let plan_artifacts = resources.plan_artifacts.take();
         let cardinality_history = resources.cardinality_history.clone();
+        let mut extensions = std::mem::take(&mut resources.extensions);
+        // Catch collisions at startup. Each session still owns its mutable registry.
+        if !extensions.sources.is_empty() {
+            registry_with_sources(&extensions.sources)?;
+        }
         let mut optimizer_rules = server_optimizer_rules();
-        optimizer_rules.append(&mut resources.optimizer_rules);
+        optimizer_rules.append(&mut extensions.optimizer_rules);
         let mut physical_optimizer_rules = server_physical_optimizer_rules();
-        physical_optimizer_rules.append(&mut resources.physical_optimizer_rules);
+        physical_optimizer_rules.append(&mut extensions.physical_optimizer_rules);
         let mut partitioning_rules = server_partitioning_rules();
-        partitioning_rules.append(&mut resources.partitioning_rules);
+        partitioning_rules.append(&mut extensions.partitioning_rules);
         let catalog_factories = std::mem::take(&mut resources.catalog_factories);
         let runtime_env = RuntimeEnvFactory::new(config.clone(), runtime.clone(), resources);
         let catalog_cache_manager = Arc::new(CatalogCacheManager::new());
-        let catalog_providers = SharedCatalogProviders::new(metadata_files, catalog_factories);
+        let catalog_providers = SharedCatalogProviders::new(metadata_files, catalog_factories)
+            .with_catalogs(&config, extensions.catalogs)?;
         prepare_catalogs(
             &config,
             &runtime,
@@ -165,6 +175,8 @@ impl ServerSessionFactory {
             parallelism_configured,
             catalog_cache_manager,
             catalog_providers,
+            sources: extensions.sources,
+            query_planner: query_planner_with(extensions.rewriters, extensions.planners),
             global_temporary_views: Arc::default(),
             table_pins: Arc::default(),
             iceberg_cache,
@@ -209,7 +221,7 @@ impl ServerSessionFactory {
         let deployment = job_runner.topology().deployment();
         let mut config = SessionConfig::from(self.defaults.options().clone())
             .with_extension(Arc::clone(&self.defaults))
-            .with_extension(create_data_source_registry()?)
+            .with_extension(registry_with_sources(&self.sources)?)
             .with_extension(Arc::new(
                 create_catalog_manager(
                     &self.config,
@@ -298,7 +310,7 @@ impl ServerSessionFactory {
             .with_optimizer_rules(optimizer_rules)
             .with_physical_optimizer_rules(get_physical_optimizers(physical))
             .with_statistics_registry(registry)
-            .with_query_planner(new_query_planner());
+            .with_query_planner(Arc::clone(&self.query_planner));
         let builder = self.mutator.mutate_state(builder, info)?;
         Ok(builder.build())
     }

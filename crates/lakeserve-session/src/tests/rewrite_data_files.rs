@@ -1941,3 +1941,55 @@ async fn random_statements_and_rewrites_keep_the_rows() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn materialize_index_keeps_file_identity_delete_semantics_and_lineage() -> Result<()> {
+    for shape in Shape::all() {
+        let tables = shape.filled().await?;
+        tables.set_text_indexes(true);
+        tables.sql("CREATE INDEX words ON t USING text (v)").await?;
+        let files = data_files(&tables).await?;
+        let stored = stored_data_files(&tables)?;
+        let deletes = delete_files(&tables).await?;
+        let before = history(&tables).await?;
+        let rows = content(&tables).await?;
+        let probe = "SELECT id FROM t WHERE has_token(v, 'v3') OR has_token(v, 'v5') OR has_token(v, 'v125')";
+        let expected = sorted(&tables, probe).await?;
+        let ids = if shape.version == 3 {
+            Some(lineage(&tables).await?)
+        } else {
+            None
+        };
+        if shape.partitioned {
+            // The other partition in each touched manifest must survive.
+            let work = tables.sql("CALL system.materialize_index(table => 't', index_name => 'words', where => 'p = 1')").await?;
+            assert_eq!(rows_of(&work)?[0].split('|').next(), Some("7"), "{shape:?}");
+            assert_eq!(sorted(&tables, probe).await?, expected, "{shape:?}");
+        }
+        tables.sql("ALTER TABLE t MATERIALIZE INDEX words").await?;
+        assert_eq!(data_files(&tables).await?, files, "{shape:?}");
+        assert_eq!(delete_files(&tables).await?, deletes, "{shape:?}");
+        assert_eq!(stored_data_files(&tables)?, stored, "{shape:?}");
+        assert_eq!(content(&tables).await?, rows, "{shape:?}");
+        assert_eq!(sorted(&tables, probe).await?, expected, "{shape:?}");
+        if let Some(ids) = ids {
+            assert_eq!(lineage(&tables).await?, ids, "{shape:?}");
+        }
+        let after = history(&tables).await?;
+        assert_eq!(after[..before.len()], before, "{shape:?}");
+        assert_eq!(after.len(), before.len() + shape.partitions());
+        assert!(
+            after[before.len()..]
+                .iter()
+                .all(|(_, current)| current == &rows)
+        );
+
+        rewrite(&tables, ", options => map('rewrite-all', 'true')").await?;
+        assert_eq!(content(&tables).await?, rows, "{shape:?}");
+        assert_eq!(sorted(&tables, probe).await?, expected, "{shape:?}");
+        let after = snapshots(&tables).await?;
+        tables.sql("ALTER TABLE t MATERIALIZE INDEX words").await?;
+        assert_eq!(snapshots(&tables).await?, after, "{shape:?}");
+    }
+    Ok(())
+}

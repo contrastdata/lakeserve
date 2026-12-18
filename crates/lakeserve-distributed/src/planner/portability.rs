@@ -393,6 +393,15 @@ pub(crate) static OPERATORS: &[Entry] = &[
     Entry::new(&["UnnestExec"]),
     Entry::new(&["WorkTableExec"]),
     // Operators that placement itself puts in plans, and wrappers.
+    // Assigned as each build partition runs. Only the matching decoder in this
+    // same process and attempt can interpret these IDs.
+    Entry::new(&[
+        "DictionaryExec",
+        "DictionaryEncodeExec",
+        "DictionaryDecodeExec",
+    ])
+    .split(Split::InProcess)
+    .not_repeatable(),
     Entry::new(&["GatherExec"]),
     Entry::new(&["PlanAsRun"]),
     Entry::new(&["ReuseRowsExec"]),
@@ -410,9 +419,9 @@ pub(crate) static OPERATORS: &[Entry] = &[
     Entry::new(&["TracingExec"]),
 ];
 
-/// An operator no entry names: one that only a test builds. It is placed by its requirements,
-/// and is not run whole by several workers, since nothing says it would return the same rows.
-static UNKNOWN: Entry = Entry::new(&[]).not_repeatable();
+/// An unknown operator stays in this process unless the server has registered a codec
+/// and a placement contract for this instance. Never replicate it on every worker.
+static UNKNOWN: Entry = Entry::new(&[]).split(Split::InProcess).not_repeatable();
 
 static BY_NAME: LazyLock<HashMap<&'static str, &'static Entry>> = LazyLock::new(|| {
     OPERATORS
@@ -428,6 +437,10 @@ fn unwrapped(mut plan: &dyn ExecutionPlan) -> &dyn ExecutionPlan {
         plan = inner;
     }
     plan
+}
+
+pub(crate) fn is_builtin(name: &str) -> bool {
+    BY_NAME.contains_key(name)
 }
 
 /// The entry of `plan`'s operator.

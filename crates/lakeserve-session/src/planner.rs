@@ -66,8 +66,17 @@ use lakeserve_plan::catalog::CatalogCommandNode;
 use lakeserve_plan::procedure::LakeProcedureNode;
 use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
 
-#[derive(Debug)]
-pub struct ExtensionQueryPlanner {}
+pub struct ExtensionQueryPlanner {
+    rewriters: Vec<Arc<dyn LogicalRewriter>>,
+    physical: DefaultPhysicalPlanner,
+}
+
+impl std::fmt::Debug for ExtensionQueryPlanner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionQueryPlanner")
+            .finish_non_exhaustive()
+    }
+}
 
 #[async_trait]
 impl QueryPlanner for ExtensionQueryPlanner {
@@ -78,26 +87,15 @@ impl QueryPlanner for ExtensionQueryPlanner {
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         // EXPLAIN shows the plan of each rewriter that changes it, and the last as the final
         // logical plan, through the session's `LogicalRewriteTrace`.
-        let rewriters: Vec<Box<dyn LogicalRewriter>> = vec![
-            Box::new(lakeserve_iceberg::logical::IcebergFileBindingRewriter),
-            Box::new(lakeserve_iceberg::logical::IcebergMetadataAggregateRewriter),
-            Box::new(lakeserve_iceberg::logical::IcebergTopNRewriter),
-            Box::new(crate::optimizer::distinct_membership::DistinctMembership),
-        ];
-        let logical_plan = rewrite_plan(&rewriters, logical_plan.clone(), session).await?;
+        let logical_plan = rewrite_plan(&self.rewriters, logical_plan.clone(), session).await?;
         let without_registry = without_statistics_registry(session);
         let session = without_registry
             .as_ref()
             .map_or(session, |state| state as &dyn Session);
-        let extension_planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
-            Arc::new(IcebergPhysicalPlanner),
-            Arc::new(SystemTablePhysicalPlanner),
-            Arc::new(ListingPhysicalPlanner),
-            Arc::new(NoopPhysicalPlanner),
-            Arc::new(ExtensionPhysicalPlanner),
-        ];
-        let planner = DefaultPhysicalPlanner::with_extension_planners(extension_planners);
-        let plan = planner.create_physical_plan(&logical_plan, session).await?;
+        let plan = self
+            .physical
+            .create_physical_plan(&logical_plan, session)
+            .await?;
         ensure_scalar_subquery_nullability(plan)
     }
 }
@@ -641,7 +639,32 @@ fn plan_explicit_partitioning(
 }
 
 pub fn new_query_planner() -> Arc<dyn QueryPlanner + Send + Sync> {
-    Arc::new(ExtensionQueryPlanner {})
+    query_planner_with(vec![], vec![])
+}
+
+pub(crate) fn query_planner_with(
+    extra_rewriters: Vec<Arc<dyn LogicalRewriter>>,
+    extra_planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>>,
+) -> Arc<dyn QueryPlanner + Send + Sync> {
+    let mut rewriters: Vec<Arc<dyn LogicalRewriter>> = vec![
+        Arc::new(lakeserve_iceberg::logical::IcebergFileBindingRewriter),
+        Arc::new(lakeserve_iceberg::logical::IcebergMetadataAggregateRewriter),
+        Arc::new(lakeserve_iceberg::logical::IcebergTopNRewriter),
+        Arc::new(crate::optimizer::distinct_membership::DistinctMembership),
+    ];
+    rewriters.extend(extra_rewriters);
+    let mut extension_planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
+        Arc::new(IcebergPhysicalPlanner),
+        Arc::new(SystemTablePhysicalPlanner),
+        Arc::new(ListingPhysicalPlanner),
+        Arc::new(NoopPhysicalPlanner),
+        Arc::new(ExtensionPhysicalPlanner),
+    ];
+    extension_planners.extend(extra_planners);
+    Arc::new(ExtensionQueryPlanner {
+        rewriters,
+        physical: DefaultPhysicalPlanner::with_extension_planners(extension_planners),
+    })
 }
 
 #[cfg(test)]

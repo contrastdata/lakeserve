@@ -133,7 +133,7 @@ pub async fn reachable_files(
         .flat_map(|entry| {
             let path = entry.data_file.file_path();
             let companion = (entry.data_file.content == crate::spec::DataContentType::Data)
-                .then(|| crate::equality_index::sidecar_location(path))
+                .then(|| entry.data_file.index_location())
                 .flatten();
             std::iter::once(path.to_string()).chain(companion)
         })
@@ -304,6 +304,7 @@ mod tests {
             referenced_data_file: None,
             content_offset: None,
             content_size_in_bytes: None,
+            text_index: None,
         });
         let bytes = writer.to_avro_bytes_v2().expect("manifest");
         let mut entry = writer

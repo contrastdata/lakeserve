@@ -920,7 +920,7 @@ async fn few_partitions_spread_over_writers_as_far_as_files_keep_the_target_size
 }
 
 /// A job runner whose queries run on workers of four cores, three of them.
-struct ThreeWorkers;
+pub(crate) struct ThreeWorkers;
 
 #[async_trait::async_trait]
 impl JobRunner for ThreeWorkers {

@@ -27,7 +27,7 @@ use lakeserve_source::datasource::PhysicalSinkMode;
 use tokio::runtime::Handle;
 
 use super::*;
-use crate::codec::StageCodec;
+use crate::extension::BUILTINS;
 use crate::options::OptionChanges;
 use crate::proto::decode_remote_physical_plan;
 use crate::test::{files, parquet_scan_of, worker};
@@ -193,7 +193,7 @@ async fn writer_effects_do_not_move_commits_or_barriers() {
     let mut counts = Vec::new();
     for task in gather.tasks() {
         let decoded =
-            decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &task.plan).unwrap();
+            decode_remote_physical_plan(&TaskContext::default(), &BUILTINS, &task.plan).unwrap();
         assert_eq!(effects(&decoded).unwrap(), Effects::Staged);
         counts.push(writer_partitions(&decoded).unwrap().unwrap());
     }
@@ -267,7 +267,7 @@ async fn a_rewrite_of_data_files_stages_its_writers_as_an_insert_does() {
     assert_eq!(gather.tasks().len(), 2);
     for task in gather.tasks() {
         let decoded =
-            decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &task.plan).unwrap();
+            decode_remote_physical_plan(&TaskContext::default(), &BUILTINS, &task.plan).unwrap();
         assert_eq!(effects(&decoded).unwrap(), Effects::Staged);
         let mut lineage = false;
         decoded
@@ -314,7 +314,7 @@ async fn hash_writers_keep_the_planned_partition_count() {
                 .all(|producer| producer.partition_count == 3)
         );
         let decoded =
-            decode_remote_physical_plan(&TaskContext::default(), &StageCodec, &task.plan).unwrap();
+            decode_remote_physical_plan(&TaskContext::default(), &BUILTINS, &task.plan).unwrap();
         counts.push(writer_partitions(&decoded).unwrap().unwrap());
     }
     assert_eq!(counts, vec![2, 1]);

@@ -3447,10 +3447,92 @@ fn contiguous_tiny_pages_share_reads_and_remain_independently_cached() {
             assert_eq!(&got[..], &data[range.start as usize..range.end as usize]);
         }
         assert_eq!(store.requests(), before);
-        // The existing per-read byte limit bounds each joined request.
+        // A contiguous request can be larger than any one cache entry.
         let ranges = [1000..3000, 3000..5000, 5000..7000];
         store.get_ranges(&path, &ranges).await.unwrap();
-        assert_eq!(store.requests() - before, 2);
+        assert_eq!(store.requests() - before, 1);
+    })
+}
+
+#[test]
+fn memory_only_reads_join_adjacent_pages_without_reading_across_gaps_or_hits() {
+    run(async {
+        let (store, data) = store_with(2 << 20, &BlockCacheConfig::default(), None).await;
+        let path = Path::from("f");
+        // The ordinary reader has no external row selection.
+        // Warm one page, then ask for two full runs, that page, and two more
+        // pages separated by just one byte.
+        let end = 1 << 20;
+        store.get_range(&path, end..end + 4096).await.unwrap();
+        let ranges = (0_u64..257)
+            .map(|i| i * 4096..(i + 1) * 4096)
+            .chain([end + 4096..end + 8192, end + 8193..end + 9000])
+            .collect::<Vec<_>>();
+        let before = store.counters.snapshot();
+        let got = store.get_ranges(&path, &ranges).await.unwrap();
+        assert_eq!(got.len(), ranges.len());
+        for (part, range) in got.iter().zip(&ranges) {
+            assert_eq!(&part[..], &data[range.start as usize..range.end as usize]);
+        }
+        let after = store.counters.snapshot();
+        assert_eq!(after.get_requests - before.get_requests, 4);
+        assert_eq!(after.get_bytes - before.get_bytes, end + 9000 - 4096 - 1);
+        assert_eq!(store.get_ranges(&path, &ranges).await.unwrap(), got);
+        assert_eq!(store.requests(), after.get_requests);
+    })
+}
+
+#[test]
+fn cold_selected_pages_learn_the_object_without_a_head() {
+    run(async {
+        let (mut store, data) = store_with(2 << 20, &BlockCacheConfig::default(), None).await;
+        store.cached = store.for_selected_rows();
+        let path = Path::from("f");
+        // No footer read on this worker. Ask for a run split by the GET
+        // limit, then another column with a gap. Preserve input order.
+        let ranges = (0_u64..513)
+            .map(|i| 8192 + i * 1024..8192 + (i + 1) * 1024)
+            .chain([0..64, 128..192, 150..160, 160..160])
+            .collect::<Vec<_>>();
+        assert!(store.cache.known(&store.location_key(&path)).is_none());
+        let parts = store.get_ranges(&path, &ranges).await.unwrap();
+        assert_eq!(parts.len(), ranges.len());
+        for (range, bytes) in ranges.iter().zip(&parts) {
+            assert_eq!(&bytes[..], &data[range.start as usize..range.end as usize]);
+        }
+        let first = store.counters.snapshot();
+        assert_eq!(first.head_requests, 0);
+        assert_eq!(first.get_requests, 4);
+        assert_eq!(first.get_bytes, 513 * 1024 + 192 + 10);
+        assert_eq!(store.get_ranges(&path, &ranges).await.unwrap(), parts);
+        assert_eq!(store.requests(), 4);
+
+        // Two new misses must use the learned version.
+        store
+            .objects
+            .put(&path, other_bytes(data.len()).into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.get_ranges(&path, &[256..288, 320..352]).await,
+            Err(object_store::Error::Precondition { .. })
+        ));
+    })
+}
+
+#[test]
+fn a_short_first_selected_run_caches_no_pages() {
+    run(async {
+        let (mut store, data) = store_with(128, &BlockCacheConfig::default(), None).await;
+        store.cached = store.for_selected_rows();
+        let path = Path::from("f");
+        // A bounded GET may be truncated at EOF. Do not return or retain
+        // even the first page until the entire span has arrived.
+        assert!(store.get_ranges(&path, &[0..64, 96..160]).await.is_err());
+        assert_eq!(store.requests(), 1);
+        let got = store.get_range(&path, 0..64).await.unwrap();
+        assert_eq!(&got[..], &data[..64]);
+        assert_eq!(store.requests(), 2);
     })
 }
 
@@ -3679,6 +3761,29 @@ fn a_put_is_read_back_without_requests() {
         let read = store.get_range(&path, 0..data.len() as u64).await.unwrap();
         assert_eq!(&read[..], &data[..]);
         assert_eq!(store.requests(), before);
+    })
+}
+
+#[test]
+fn a_bypassed_put_invalidates_old_blocks_without_staging_or_a_head() {
+    run(async {
+        let (store, _) = store(0).await;
+        let path = Path::from("put");
+        let data = other_bytes(BLOCK_SIZE as usize);
+        store.put(&path, data.clone().into()).await.unwrap();
+        assert!(written_through(&store, &path, data.len() as u64).await);
+        let before = store.requests();
+        let mut options = object_store::PutOptions::default();
+        options.extensions.insert(CacheFill::Bypass);
+        store
+            .put_opts(&path, Bytes::from_static(b"replacement").into(), options)
+            .await
+            .unwrap();
+        assert!(!written_through(&store, &path, 11).await);
+        assert_eq!(staged(&store), 0);
+        assert_eq!(store.requests(), before);
+        let read = store.get_range(&path, 0..11).await.unwrap();
+        assert_eq!(&read[..], b"replacement");
     })
 }
 

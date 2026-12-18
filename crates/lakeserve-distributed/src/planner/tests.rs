@@ -76,23 +76,24 @@ fn a_build_run_whole_by_every_worker_returns_the_same_rows_on_each() {
 fn plans_that_read_no_table_files_stay_here_by_design() {
     let options = DistributedOptions::default();
     let workers = [worker("a", 4), worker("b", 4)];
+    let codecs = &crate::extension::BUILTINS;
     let values: Arc<dyn ExecutionPlan> = Arc::new(
         datafusion::physical_plan::empty::EmptyExec::new(Arc::new(Schema::empty())),
     );
     assert_eq!(
-        kept_here(&workers, &values, &options).unwrap(),
+        kept_here(&workers, &values, &options, codecs).unwrap(),
         Some(Unplaced::NoFiles)
     );
     // A scan whose table has no files reads none either.
     let empty_table = parquet_scan_of(vec![], None);
     assert_eq!(
-        kept_here(&workers, &empty_table, &options).unwrap(),
+        kept_here(&workers, &empty_table, &options, codecs).unwrap(),
         Some(Unplaced::NoFiles)
     );
     let scan = parquet_scan_of(files(&["t.parquet"]), None);
-    assert_eq!(kept_here(&workers, &scan, &options).unwrap(), None);
+    assert_eq!(kept_here(&workers, &scan, &options, codecs).unwrap(), None);
     assert_eq!(
-        kept_here(&[], &scan, &options).unwrap(),
+        kept_here(&[], &scan, &options, codecs).unwrap(),
         Some(Unplaced::NoWorkers)
     );
 }
@@ -1103,6 +1104,123 @@ async fn learning_must_cover_the_cost_of_opening_a_scan_on_new_workers() {
         ),
         None
     );
+}
+
+#[tokio::test]
+async fn measured_local_scans_can_share_file_pages_without_sharing_cpu_history() {
+    let mut workers = [worker("a", 4), worker("b", 4)];
+    workers[0].address = "127.0.0.1:1".into();
+    workers[1].address = "[::1]:2".into();
+    let options = DistributedOptions::default();
+    let mut placer = planner(&workers, &options).await;
+    let cluster = placer.query.cluster.clone();
+    let scan = files_of("t", 12, 8 << 20);
+    let scans = SingleWorkerScans::of(&scan, 0).unwrap().unwrap();
+    let reads = split::reads(&scans.splits[0].1);
+    let weigh = |workers: &[WorkerInfo]| {
+        single_worker_ranking(
+            &cluster,
+            &scan,
+            &scans,
+            true,
+            workers,
+            &options,
+            Weighing::Predict,
+        )
+    };
+    let key = weigh(&workers).work.unwrap();
+    let sample = lakeserve_mesh::proto::TaskCost {
+        cpu_us: 200_000,
+        elapsed_us: 60_000,
+    };
+    // A confirmed CPU price alone cannot make unseen columns cheap.
+    cluster.observe_work(key, sample);
+    assert!(weigh(&workers).measured.is_none());
+    cluster.observe_work(key, sample);
+    assert!(weigh(&workers).ranking.is_some());
+
+    // One worker has read every range. Opening half of them from object storage
+    // would cost much more than the CPU time that spreading can save.
+    cluster.locality().record("a", &reads[..]);
+    let local = weigh(&workers);
+    assert_eq!(local.measured, Some(0.2));
+    assert!(local.ranking.is_none());
+    assert!(local.shared_pages);
+    // A single worker with a core per range needs no extra scan slots.
+    let mut wide = workers.clone();
+    for worker in &mut wide {
+        worker.cores = 12;
+    }
+    assert!(weigh(&wide).ranking.is_some());
+    // The adaptive split must not advertise new worker-local cache hits
+    // to cheaper expressions or to scans placed under load.
+    assert!(placer.single_worker_plan(&scan).unwrap().is_none());
+    let Some(StagePlan::Leaf { partitioned, .. }) = placer.stage_plan(&scan).unwrap() else {
+        panic!("expected a leaf scan");
+    };
+    let gather = placer
+        .leaf_gather(&scan, &partitioned, GatherMode::Union { fetch: None })
+        .unwrap()
+        .unwrap();
+    let tasks = gather.downcast_ref::<GatherExec>().unwrap().tasks();
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|task| task.reads.is_empty()));
+
+    let mut remote = workers.clone();
+    remote[1].address = "192.0.2.1:2".into();
+    assert!(weigh(&remote).ranking.is_some());
+    let different = count_of(Arc::clone(&scan));
+    assert!(
+        single_worker_ranking(
+            &cluster,
+            &different,
+            &scans,
+            true,
+            &workers,
+            &options,
+            Weighing::Predict
+        )
+        .ranking
+        .is_some()
+    );
+    // Ordinary switching continues to accrue the same savings. Once
+    // spreading pays for itself, it can again establish worker affinity.
+    let switched = (0..64).any(|_| {
+        let next = single_worker_ranking(
+            &cluster,
+            &scan,
+            &scans,
+            true,
+            &workers,
+            &options,
+            Weighing::Place,
+        );
+        assert!(next.ranking.is_none());
+        !next.shared_pages
+    });
+    assert!(switched);
+    let _running = cluster.start_task("b");
+    assert!(weigh(&workers).ranking.is_some());
+}
+
+#[test]
+fn shared_pages_require_local_files_and_known_worker_addresses_on_one_host() {
+    let mut workers = [worker("a", 4), worker("b", 4)];
+    let scan = files_of("t", 2, 1 << 20);
+    let mut scans = SingleWorkerScans::of(&scan, 0).unwrap().unwrap();
+    assert!(!scans.shares_page_cache(&workers));
+    workers[0].address = "192.0.2.1:1".into();
+    workers[1].address = "192.0.2.1:2".into();
+    assert!(scans.shares_page_cache(&workers));
+    for other in ["", "unknown:2", "0.0.0.0:2", "192.0.2.2:2"] {
+        workers[1].address = other.into();
+        assert!(!scans.shares_page_cache(&workers));
+    }
+    workers[1].address = "192.0.2.1:2".into();
+    for store in ["s3://bucket/", "file://other/", "memory:///"] {
+        scans.files[1].0 = store;
+        assert!(!scans.shares_page_cache(&workers));
+    }
 }
 
 #[tokio::test]

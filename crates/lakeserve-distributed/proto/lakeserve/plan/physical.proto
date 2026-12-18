@@ -657,10 +657,12 @@ message ParquetExecNode {
   ParquetRowSelections row_selections = 11;
 }
 
-// Optional pruning hints. The predicate remains on the scan so workers unaware
-// of this field read the same result. Position deletes remain independent.
+// Separate from position deletes. When a predicate was resolved by the index,
+// the worker must receive a selection for every file. Otherwise the selections
+// are optional pruning hints and the predicate remains on the scan.
 message ParquetRowSelections {
   repeated ParquetFileRows files = 1;
+  bool required = 2;
 }
 
 message ParquetFileRows {
@@ -669,6 +671,13 @@ message ParquetFileRows {
   // Alternating skip and select counts in file coordinates, beginning with a
   // skip (possibly zero) and spanning the entire file.
   repeated uint64 runs = 2;
+  // A packed selection instead of runs. One bit per physical row, LSB first.
+  bytes bitmap = 3;
+  uint32 bitmap_rows = 4;
+  // Another range of the same file can reuse an earlier selection.
+  optional uint64 reuse_file = 5;
+  // Optional size of the Parquet footer, possibly including page indexes, in bytes.
+  uint32 parquet_suffix = 6;
 }
 
 message SteeredScanTag {

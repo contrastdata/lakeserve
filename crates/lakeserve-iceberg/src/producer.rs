@@ -36,6 +36,7 @@ pub struct Checkpoint {
 }
 
 /// Metadata that travels with a single statement even when jobs share a snapshot.
+#[derive(Debug)]
 pub struct ProducerBatch {
     pub producer: Uuid,
     pub sequence: u64,
@@ -122,7 +123,7 @@ pub(crate) fn updates(
                 Some(0)
             }
         };
-        if next != Some(batch.sequence) || updates.contains_key(&key) {
+        if next != Some(batch.sequence) {
             return Ok(None);
         }
         let checkpoint = Checkpoint {
@@ -131,10 +132,10 @@ pub(crate) fn updates(
             rows: batch.rows,
             snapshot_id,
         };
-        updates.insert(
-            key,
-            serde_json::to_string(&checkpoint).map_err(external_error)?,
-        );
+        let value = serde_json::to_string(&checkpoint).map_err(external_error)?;
+        if updates.insert(key, value).is_some() {
+            return Ok(None);
+        }
     }
     if new != 0 && full(properties, new) {
         return plan_err!("Iceberg producer limit reached ({MAX_PRODUCERS})");

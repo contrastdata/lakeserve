@@ -97,7 +97,7 @@ pub struct IcebergWriterExecOptions {
     /// write commits, and how.
     #[serde(default)]
     pub statistics: Option<WriteStatisticsOptions>,
-    /// The coordinator's opt-in, carried to writers with the physical plan.
+    /// The coordinator's text index setting, carried to writers with the physical plan.
     #[serde(default)]
     pub text_indexes: bool,
     /// Whether the input carries the row lineage columns of the rows it rewrites, which a
@@ -239,18 +239,24 @@ impl IcebergWriterExecOptions {
     }
 
     pub fn target_file_size(&self, properties: &HashMap<String, String>) -> Result<u64> {
-        let size = self.target_file_size_bytes.map(Ok).unwrap_or_else(|| {
-            properties
-                .get("write.target-file-size-bytes")
-                .map(|value| {
-                    value.parse::<u64>().map_err(|_| {
-                        DataFusionError::Plan(format!(
-                            "Invalid Iceberg write.target-file-size-bytes: {value}"
-                        ))
-                    })
-                })
-                .unwrap_or(Ok(512 * 1024 * 1024))
-        })?;
+        let size = if let Some(size) = self.target_file_size_bytes {
+            size
+        } else if let Some(value) = properties.get(lakeserve_maintenance::TARGET_FILE_SIZE) {
+            value.parse::<u64>().map_err(|_| {
+                DataFusionError::Plan(format!(
+                    "Invalid Iceberg write.target-file-size-bytes: {value}"
+                ))
+            })?
+        } else if self.text_indexes
+            && crate::equality_index::configured_columns(properties)
+                .next()
+                .is_some()
+        {
+            // The writer has already removed stale declarations from its layout.
+            crate::equality_index::INDEXED_TARGET_FILE_SIZE
+        } else {
+            512 << 20
+        };
         if size == 0 {
             return datafusion_common::plan_err!("Iceberg target file size must be positive");
         }
@@ -669,6 +675,31 @@ mod tests {
     use parquet::schema::types::ColumnPath;
 
     use super::*;
+
+    #[test]
+    fn text_index_file_target_is_only_a_default_for_active_writers() -> Result<()> {
+        let mut writer = IcebergWriterExecOptions {
+            text_indexes: true,
+            ..Default::default()
+        };
+        let mut properties = HashMap::new();
+        assert_eq!(writer.target_file_size(&properties)?, 512 << 20);
+        properties.insert("lakeserve.indexes.words".into(), "message".into());
+        assert_eq!(writer.target_file_size(&properties)?, 128 << 20);
+        writer.text_indexes = false;
+        assert_eq!(writer.target_file_size(&properties)?, 512 << 20);
+        writer.text_indexes = true;
+        let key = lakeserve_maintenance::TARGET_FILE_SIZE;
+        properties.insert(key.into(), (256 << 20).to_string());
+        assert_eq!(writer.target_file_size(&properties)?, 256 << 20);
+        for bad in ["0", "bad"] {
+            properties.insert(key.into(), bad.into());
+            assert!(writer.target_file_size(&properties).is_err());
+        }
+        writer.target_file_size_bytes = Some(32 << 20);
+        assert_eq!(writer.target_file_size(&properties)?, 32 << 20);
+        Ok(())
+    }
 
     #[test]
     fn encoder_byte_threshold_is_opt_in_and_must_be_positive() -> Result<()> {

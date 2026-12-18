@@ -1,4 +1,4 @@
-//! Early stopping for planned local index probes. An unordered limit
+//! Early stopping for planned index probes before worker placement. An unordered limit
 //! can trim a verified selection. An ordered one keeps all possible
 //! contenders for the sort, including every tie on the leading key.
 
@@ -151,7 +151,7 @@ impl EqualityLookup {
         let budget = &ProbeBudget::new(deadline);
         let mut probed = None;
         let mut remaining = None;
-        if self.direct_residual.as_ref().is_some_and(Vec::is_empty) {
+        if let Some([]) = self.row_residual() {
             match limit {
                 Some(ProbeLimit::First(n)) => remaining = Some(n),
                 Some(ProbeLimit::Ordered {

@@ -17,12 +17,53 @@ operators, a local cache of remote data, memory accounting and distributed execu
 as a fork of [Sail](https://github.com/lakehq/sail); [NOTICE](../NOTICE) lists the crates derived
 from it.
 
+## Building a server with extensions
+
+The stock binary calls `lakeserve::Server::new().run()`. Another binary can depend on the same
+crate and add providers when it starts. Keep the workspace's [fork pins](#datafusion-and-arrow-rs-forks)
+in the root manifest of that build. The server owns the global tracking allocator, logging,
+runtimes and shutdown signals.
+
+```rust
+fn main() -> std::process::ExitCode {
+    let catalog = my_catalog();
+    let source = my_source(catalog.clone());
+    lakeserve::Server::new()
+        .with_catalog(catalog)
+        .with_source(source)
+        .with_planner(my_planner())
+        .run()
+}
+```
+
+- `local`, `start` and `coordinator` share the same planning path. Providers are shared between
+  sessions. Each session has its own format registry. Duplicate names fail at startup, and adding
+  a catalog preserves the default inferred from configuration.
+- A `DataSource` can expose a `LakeSource` with a `LakeRelationProvider`. SQL resolves a full table
+  name first, then tries a suffix such as `runs.steps`. A table and its relations share the
+  statement's catalog entry unless a read selects a version explicitly. Providers should use a
+  versioned location or properties from that entry for every scan. See the
+  [integration test](../crates/lakeserve/tests/composition.rs).
+- `with_optimizer`, `with_physical_optimizer` and `with_partitioning_rule` append rules at the
+  corresponding optimizer passes. `with_rewriter` runs after logical optimization. `with_planner`
+  handles logical nodes and scans that built-in planners leave unhandled.
+- `with_endpoint` runs alongside the listeners of `start` and `coordinator`. Use the supplied
+  server to execute statements, enforce the supplied authenticator when present, stop accepting
+  requests on `stopping` and close connections on `closing`.
+- `with_execution_codec` lets a custom scan or partition-local operator
+  [run on workers](cluster.md#extension-operators). Use the same binary and registrations on
+  every node. A planner that produces only built-in operators needs no additional codecs.
+
+Unregistered custom operators stay on the coordinator. Give each custom operator a unique name.
+
 ## A query, end to end
 
-1. **Process.** `crates/lakeserve/src/main.rs` parses the command line (`cli.rs`) and runs a
-   role: `coordinator.rs`, `worker.rs`, or `start.rs`, which is a coordinator without workers.
-   `node.rs` sets up what a node's sessions share, and the memory governor (`governor.rs`).
-2. **Request.** In `lakeserve-spark-connect`, `entrypoint::serve` serves gRPC and HTTP.
+1. **Process.** `Server::run` in `crates/lakeserve/src/lib.rs` parses the command line
+   (`cli.rs`) and dispatches the role. `coordinator.rs`, `start.rs` and `local.rs` use the same
+   engine. `worker.rs` runs the stages a coordinator sends. `node.rs` sets up shared resources
+   and the memory governor (`governor.rs`).
+2. **Request.** In `lakeserve-spark-connect`, `entrypoint::serve_with` starts Spark Connect, HTTP
+   and any extra endpoints, including PostgreSQL.
    `server::SparkConnectServer` implements the Spark Connect service. `POST /v1/query`
    (`http.rs`) calls the same server through `execute_sql`. Each execution is admitted
    (`lakeserve_execution::admission`) before it is planned.
@@ -79,7 +120,7 @@ README with the rules for adding to it, `lakeserve-common-datafusion` and `lakes
 
 | Crate | Owns | Start with |
 |---|---|---|
-| `lakeserve` | The binary: roles, configuration, memory budget and governor, metrics endpoint, `lakeserve client` | `main.rs`, `coordinator.rs`, `node.rs` |
+| `lakeserve` | Server library and CLI with roles, configuration, memory budget and governor, metrics endpoint and client | `lib.rs`, `coordinator.rs`, `node.rs` |
 | `lakeserve-spark-connect` | Spark Connect gRPC service, HTTP endpoint and web UI, protobuf to spec conversion | `server.rs`, `service/plan_executor.rs`, `proto/plan.rs` |
 | `lakeserve-session` | Building and keeping sessions, the query planner, the session's rule lists | `session_factory/server.rs`, `planner.rs` |
 | `lakeserve-bench` | Open-loop load generator for Spark Connect and ClickHouse HTTP engines | `main.rs` |

@@ -47,6 +47,7 @@ use crate::utils::parse_table_uri;
 /// it, its size in bytes, its rows, its data sequence number and its partition spec.
 pub(crate) const FILE_PATH: &str = "file_path";
 pub(crate) const FILE_SIZE: &str = "file_size_in_bytes";
+pub(crate) const TEXT_INDEX: &str = "text_index";
 pub(crate) const RECORD_COUNT: &str = "record_count";
 const SEQUENCE_NUMBER: &str = "data_sequence_number";
 const SPEC_ID: &str = "spec_id";
@@ -168,6 +169,8 @@ pub(crate) struct ListFiles {
     pub top_n: Option<TopNFiles>,
     /// The columns whose bounds and null counts each row carries.
     pub statistics: Vec<FileColumn>,
+    /// Pass optional companion references only to a read that will probe them.
+    pub text_indexes: bool,
     /// The identity partitions whose values each row carries: every spec of the table partitions
     /// by them.
     pub identities: Vec<FileColumn>,
@@ -198,7 +201,22 @@ impl ListFiles {
                 true,
             ));
         }
+        if self.text_indexes {
+            fields.push(Field::new(TEXT_INDEX, DataType::Binary, true));
+        }
         Arc::new(ArrowSchema::new(fields))
+    }
+
+    pub(super) fn index_column<'a>(files: impl Iterator<Item = &'a DataFile>) -> Result<ArrayRef> {
+        let mut builder = datafusion::arrow::array::BinaryBuilder::new();
+        for file in files {
+            match file.index_for_scan() {
+                Some(index) => builder
+                    .append_value(serde_json::to_vec(index).map_err(crate::utils::external_error)?),
+                None => builder.append_null(),
+            }
+        }
+        Ok(Arc::new(builder.finish()))
     }
 
     /// The rows of `files`, with their data sequence numbers.
@@ -214,6 +232,11 @@ impl ListFiles {
         }
         for column in &self.identities {
             columns.push(self.identity_column(files, column)?);
+        }
+        if self.text_indexes {
+            columns.push(Self::index_column(
+                files.iter().map(|(file, _)| file.as_ref()),
+            )?);
         }
         Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
     }

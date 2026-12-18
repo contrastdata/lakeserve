@@ -336,9 +336,9 @@ impl TaskLedger {
 /// The range of a file that a piece reads.
 #[derive(Debug, Clone)]
 pub(crate) struct PieceRange {
-    /// The range as the cluster's locality knows ranges: a worker given the piece is recorded as
-    /// its reader.
-    pub(crate) read: RangeRead,
+    /// Range to credit to the reader's cache. A shared page-cache split
+    /// supplies no new worker-local affinity, including for its tail.
+    pub(crate) read: Option<RangeRead>,
     /// The bytes the piece reads with the worker that owns them, from whose cache another worker
     /// given the piece reads them; none unless the scan's workers read their peers' caches.
     pub(crate) owned: Option<OwnedRange>,
@@ -542,7 +542,10 @@ impl ScanBroker {
             .filter_map(|key| self.reads.get(&key).map(|range| (key, range)))
             .collect();
         let locality = self.cluster.locality();
-        locality.record(worker, ranges.iter().map(|(_, range)| &range.read));
+        locality.record(
+            worker,
+            ranges.iter().filter_map(|(_, range)| range.read.as_ref()),
+        );
         (ranges.iter())
             .filter_map(|(key, range)| {
                 let owned = range.owned.as_ref()?;
@@ -1483,11 +1486,11 @@ mod tests {
     #[test]
     fn only_the_asker_and_a_reachable_owner_lower_the_read_cost() {
         let mut planned = PieceRange {
-            read: RangeRead {
+            read: Some(RangeRead {
                 location: "part.parquet".into(),
                 range: 0,
                 columns: Arc::from([]),
-            },
+            }),
             owned: None,
             previous: None,
             holders: worker_bit("w0"),
@@ -1634,6 +1637,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_shared_page_grant_does_not_create_worker_affinity() {
+        let tail = piece("shared", MIB);
+        let range = PieceRange {
+            read: None,
+            owned: None,
+            previous: None,
+            holders: worker_bit("w0"),
+        };
+        let broker = broker_with_reads(
+            vec![(vec![], vec![tail.clone()])],
+            HashMap::from([(PieceKey::of(&tail), range)]),
+        )
+        .await;
+        assert!(broker.given("w1", &[tail], |_| false).is_empty());
+        assert_eq!(
+            broker.cluster.locality().holders([("shared", 0, &[][..])]),
+            [0]
+        );
+    }
+
+    #[tokio::test]
     async fn a_grant_tells_the_owners_of_the_pieces_that_other_workers_own() {
         let planned = vec![
             PlannedTask {
@@ -1668,7 +1692,7 @@ mod tests {
             (
                 PieceKey::of(&piece(name, bytes)),
                 PieceRange {
-                    read,
+                    read: Some(read),
                     owned,
                     previous: None,
                     holders: 0,
@@ -1785,11 +1809,11 @@ mod tests {
                 (
                     PieceKey::of(file),
                     PieceRange {
-                        read: RangeRead {
+                        read: Some(RangeRead {
                             location: file.object_meta.location.to_string(),
                             range: 0,
                             columns: Arc::from([]),
-                        },
+                        }),
                         holders,
                         owned: Some(OwnedRange {
                             owner: "w1".into(),

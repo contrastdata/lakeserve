@@ -666,6 +666,7 @@ pub(crate) async fn commit_table_stats(
                 Ok(PreparedSnapshotOperation {
                     requirements: vec![],
                     updates,
+                    staged: Default::default(),
                     manifests: vec![],
                     output: (),
                     changed: true,

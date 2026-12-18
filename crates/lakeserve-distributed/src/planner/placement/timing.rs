@@ -11,6 +11,9 @@ pub(super) struct Schedule<'a> {
     locality: &'a ReadLocality,
     queues: Vec<Queue>,
     uniform: bool,
+    /// Decoded bytes of this projection, before any join pruning.
+    projected: u64,
+    pub(super) early: bool,
 }
 
 struct Queue {
@@ -59,6 +62,40 @@ fn capacity(share: f64, report: Option<&WorkerRouting>) -> f64 {
     }
 }
 
+// A first scan can warm a large part of the cache during the shedding
+// hold. Use external CPU for that split only with complete reports and
+// a clear majority of workers free of such pressure. This does not start
+// shedding, reserve queue delays or change shuffle ownership.
+fn external_pressure<'a>(
+    workers: &[WorkerInfo],
+    report_for: impl Fn(&WorkerInfo) -> Option<&'a WorkerRouting>,
+) -> bool {
+    let mut busy = 0;
+    for worker in workers {
+        let report = report_for(worker);
+        if report.is_none_or(|r| r.cpu_busy_permille.is_none() || r.process_busy_permille.is_none())
+        {
+            return false;
+        }
+        busy += usize::from(capacity(0.25, report) < 1.0);
+    }
+    busy > 0 && busy * 2 < workers.len()
+}
+
+// Keep the same layout when the demand lead changes with our own work
+// but other processes keep the same share of the CPU. Below half
+// capacity, a quarter step can double a worker's load. Halve the
+// step there, keeping the same floor as shedding.
+fn scan_share(constrained: bool, report: Option<&WorkerRouting>) -> f64 {
+    if constrained {
+        let free = capacity(0.25, report);
+        let steps = if free < 0.5 { 8.0 } else { 4.0 };
+        (free * steps).round() / steps
+    } else {
+        1.0
+    }
+}
+
 // A burst of our own tasks can trip shedding while the workers still
 // have all their cores. Replaying those delays on every new scan would
 // move warm ranges for a queue that can drain before we start.
@@ -89,6 +126,14 @@ fn scan_priors(options: &DistributedOptions, work: Option<(u64, f64)>) -> Priors
     priors
 }
 
+// With less than one piece per scan stream, a split by total bytes
+// cannot count on parallel reads evening out the cost of a large piece.
+// Keep pricing those pieces individually under sustained pressure.
+fn fills_streams(workers: &[WorkerInfo], per_core: usize, pieces: usize) -> bool {
+    let cores: usize = workers.iter().map(|w| w.cores as usize).sum();
+    pieces >= cores.saturating_mul(per_core)
+}
+
 impl<'a> Schedule<'a> {
     pub(super) fn new(
         cluster: &'a crate::cluster::Cluster,
@@ -96,11 +141,19 @@ impl<'a> Schedule<'a> {
         options: &DistributedOptions,
         shares: Option<&[f64]>,
         work: Option<(u64, f64)>,
+        projected: u64,
+        pieces: usize,
     ) -> Self {
         let reports = cluster.routing();
         let report_for =
             |worker: &WorkerInfo| reports.get(&worker.id).map(|report| &*report.routing);
         let constrained = capacity_reduced(workers, shares, report_for);
+        let splittable = work.is_none()
+            && options.fanout_load_aware
+            && fills_streams(workers, options.scan_partitions_per_core, pieces);
+        // Check even during another worker's release hold. The external
+        // load may have moved before the old worker gets its share back.
+        let early = splittable && external_pressure(workers, report_for);
         let priors = scan_priors(options, work);
         let queues = workers
             .iter()
@@ -119,6 +172,11 @@ impl<'a> Schedule<'a> {
                 } else {
                     0.0
                 };
+                let available = if splittable {
+                    scan_share(early || share < 1.0, report)
+                } else {
+                    capacity(share, report)
+                };
                 let sample = report.and_then(|worker| worker.scan_timings);
                 let priors = priors.observed(sample);
                 let sample = sample.unwrap_or_default();
@@ -126,7 +184,7 @@ impl<'a> Schedule<'a> {
                     worker: worker_bit(&worker.id),
                     priors,
                     fetching: priors.through_owner(sample),
-                    streams: (streams * capacity(share, report)).max(1.0),
+                    streams: (streams * available).max(1.0),
                     busy,
                     end: wait * 1e6,
                     serve_us_per_byte: serving_seconds(sample) * 1e6
@@ -137,10 +195,9 @@ impl<'a> Schedule<'a> {
         Self {
             locality: cluster.locality(),
             queues,
-            // Use the same queue comparison on every projection of a
-            // scan under sustained load. Alternating between layouts
-            // as columns warm up strands reads on a busy peer.
-            uniform: work.is_none() && !constrained,
+            uniform: work.is_none() && (!constrained || splittable),
+            projected,
+            early,
         }
     }
 
@@ -164,28 +221,13 @@ impl<'a> Schedule<'a> {
         {
             return None;
         }
-        let total: u64 = units.iter().map(Unit::bytes).sum();
-        let streams: f64 = self.queues.iter().map(|q| q.streams).sum();
-        let largest = units.first().map_or(0, Unit::bytes);
-        let caps: Vec<_> = self
-            .queues
-            .iter()
-            .map(|q| ((total as f64 * q.streams / streams) as u64).max(largest))
-            .collect();
-        let mut load = vec![0; workers.len()];
-        let mut stable = Vec::with_capacity(units.len());
-        for (unit, columns) in units.iter().zip(readers) {
+        let stable = self.split_by_capacity(workers, units, readers);
+        for ((unit, columns), &(worker, owner)) in units.iter().zip(readers).zip(&stable) {
             let split = &unit.splits[0].1;
-            let rank = ranked_workers(
-                workers,
-                split.file.object_meta.location.as_ref(),
-                split.range,
-            );
-            let worker = by_share(&rank, &load, &caps, split.bytes);
             let local = columns.iter().fold(u64::MAX, |all, column| all & column);
             let reader = &self.queues[worker];
             if local != 0 && local & reader.worker == 0 {
-                let owner = &self.queues[rank[0]];
+                let owner = &self.queues[owner];
                 // The owner's blocks are available to the reader too.
                 // A slow transfer or a costly serving thread can still
                 // justify changing the layout of the stage.
@@ -200,10 +242,91 @@ impl<'a> Schedule<'a> {
                     return None;
                 }
             }
+        }
+        Some(stable)
+    }
+
+    fn split_by_capacity(
+        &self,
+        workers: &[WorkerInfo],
+        units: &[Unit],
+        readers: &[Vec<u64>],
+    ) -> Vec<(usize, usize)> {
+        let total: u64 = units.iter().map(Unit::bytes).sum();
+        let largest = units.first().map_or(0, Unit::bytes);
+        let streams: f64 = self.queues.iter().map(|q| q.streams).sum();
+        let cores: f64 = workers.iter().map(|w| f64::from(w.cores)).sum();
+        let caps: Vec<_> = workers
+            .iter()
+            .map(|w| ((total as f64 * f64::from(w.cores) / cores) as u64).max(largest))
+            .collect();
+        let mut load = vec![0; workers.len()];
+        let mut stable = Vec::with_capacity(units.len());
+        for unit in units {
+            let split = &unit.splits[0].1;
+            let rank = ranked_workers(
+                workers,
+                split.file.object_meta.location.as_ref(),
+                split.range,
+            );
+            let worker = by_share(&rank, &load, &caps, split.bytes);
             load[worker] += split.bytes;
             stable.push((worker, rank[0]));
         }
-        Some(stable)
+        // Reserve the balanced layout first. Reducing a cap during that
+        // pass would let displaced pieces crowd out other workers' own
+        // ranges. Move only the surplus, largest pieces first.
+        if self
+            .queues
+            .iter()
+            .zip(workers)
+            .any(|(q, w)| q.streams * cores < streams * f64::from(w.cores))
+        {
+            let targets: Vec<_> = self
+                .queues
+                .iter()
+                .map(|q| ((total as f64 * q.streams / streams) as u64).max(largest))
+                .collect();
+            let warm = stable
+                .iter()
+                .zip(readers)
+                .all(|(&(w, _), cs)| cs.iter().all(|c| c & self.queues[w].worker != 0));
+            for (((worker, _), unit), columns) in stable.iter_mut().zip(units).zip(readers) {
+                let src = *worker;
+                let bytes = unit.bytes();
+                if targets[src] >= caps[src] || load[src] - bytes / 2 <= targets[src] {
+                    continue;
+                }
+                let split = &unit.splits[0].1;
+                let rank = ranked_workers(
+                    workers,
+                    split.file.object_meta.location.as_ref(),
+                    split.range,
+                );
+                let dest = by_share(&rank, &load, &targets, bytes);
+                // A fully warm layout can finish a narrow projection before
+                // a new reader could fetch a missing block. Compare one
+                // store wait against the saving from moving the entire
+                // surplus, in decoded bytes at the scan rate.
+                if warm && columns.iter().any(|c| c & self.queues[dest].worker == 0) {
+                    let home = &self.queues[src];
+                    let gain = (caps[src] - targets[src]) as f64 / total.max(1) as f64
+                        * home.priors.speed(home.priors.rate).warm_us(self.projected)
+                        / home.streams;
+                    if gain < home.priors.store_costs.0 {
+                        continue;
+                    }
+                }
+                if (load[dest] + bytes) as f64 / self.queues[dest].streams
+                    < load[src] as f64 / self.queues[src].streams
+                {
+                    load[src] -= bytes;
+                    load[dest] += bytes;
+                    *worker = dest;
+                }
+            }
+        }
+        stable
     }
 
     pub(super) fn assign(
@@ -381,6 +504,8 @@ mod tests {
             locality: &locality,
             queues,
             uniform: false,
+            projected: u64::MAX,
+            early: false,
         };
         let (assignments, placed) = schedule.assign(&workers, units);
         let mut result = [0; 2];
@@ -427,6 +552,8 @@ mod tests {
             locality: &locality,
             queues,
             uniform: true,
+            projected: u64::MAX,
+            early: false,
         };
         let (assignments, _) = schedule.assign(&workers, ranges(40, RANGE_BYTES));
         let mut counts = [0; 2];
@@ -444,6 +571,8 @@ mod tests {
             locality: &locality,
             queues: vec![idle_queue("a"), idle_queue("b")],
             uniform: true,
+            projected: u64::MAX,
+            early: false,
         };
         let mut units = ranges(20, RANGE_BYTES);
         sort_units(&mut units);
@@ -473,6 +602,8 @@ mod tests {
             locality: &locality,
             queues: vec![idle_queue("a"), idle_queue("b")],
             uniform: true,
+            projected: u64::MAX,
+            early: false,
         };
         schedule.queues[1].streams = 2.0;
         let units = ranges(60, RANGE_BYTES);
@@ -532,6 +663,128 @@ mod tests {
         assert_eq!(scan_priors(&options, None), Priors::new(&options, true));
         options.dynamic_scans_prior_rate = 42 << 20;
         assert_eq!(scan_priors(&options, sample), Priors::new(&options, true));
+    }
+
+    #[test]
+    fn early_placement_needs_a_complete_and_uneven_external_load_signal() {
+        let workers = [worker("a", 1), worker("b", 1), worker("c", 1)];
+        let busy = WorkerRouting {
+            cpu_busy_permille: Some(900),
+            process_busy_permille: Some(400),
+            ..Default::default()
+        };
+        let own = WorkerRouting {
+            process_busy_permille: Some(900),
+            ..busy.clone()
+        };
+        let reports = |w: &WorkerInfo| Some(if w.id == "a" { &busy } else { &own });
+        assert!(external_pressure(&workers, reports));
+        assert!(!external_pressure(&workers[..2], reports));
+        assert!(!external_pressure(&workers, |_| Some(&own)));
+        assert!(!external_pressure(&workers, |_| Some(&busy)));
+        assert!(!external_pressure(&workers, |w| if w.id == "c" {
+            None
+        } else {
+            reports(w)
+        }));
+    }
+
+    #[test]
+    fn a_weighted_split_needs_enough_pieces_for_the_scan_streams() {
+        let workers = [worker("a", 2), worker("b", 4), worker("c", 3)];
+        assert!(!fills_streams(&workers, 4, 35));
+        assert!(fills_streams(&workers, 4, 36));
+        assert!(fills_streams(&workers, 1, 9));
+        assert!(!fills_streams(&workers, usize::MAX, 36));
+    }
+
+    #[test]
+    fn unmeasured_scans_ignore_small_cpu_fluctuations() {
+        let report = |busy| WorkerRouting {
+            cpu_busy_permille: Some(busy),
+            process_busy_permille: Some(300),
+            ..Default::default()
+        };
+        assert_eq!(scan_share(false, Some(&report(800))), 1.0);
+        assert_eq!(scan_share(true, None), 1.0);
+        assert_eq!(scan_share(true, Some(&report(300))), 1.0);
+        assert_eq!(scan_share(true, Some(&report(710))), 0.5);
+        assert_eq!(scan_share(true, Some(&report(780))), 0.5);
+        assert_eq!(scan_share(true, Some(&report(820))), 0.5);
+        assert_eq!(scan_share(true, Some(&report(600))), 0.75);
+        assert_eq!(scan_share(true, Some(&report(910))), 0.375);
+        assert_eq!(scan_share(true, Some(&report(940))), 0.375);
+        assert_eq!(scan_share(true, Some(&report(1000))), 0.25);
+    }
+
+    #[test]
+    fn a_warm_projection_only_moves_when_the_saved_work_pays_for_a_miss() {
+        let workers = [worker("a", 1), worker("b", 1)];
+        let locality = ReadLocality::default();
+        let mut schedule = Schedule {
+            locality: &locality,
+            queues: vec![idle_queue("a"), idle_queue("b")],
+            uniform: true,
+            projected: 1 << 20,
+            early: false,
+        };
+        let units = ranges(60, RANGE_BYTES);
+        let cold = vec![vec![0]; units.len()];
+        let original = schedule.split_by_capacity(&workers, &units, &cold);
+        let warm: Vec<_> = original
+            .iter()
+            .map(|&(w, _)| vec![schedule.queues[w].worker])
+            .collect();
+        schedule.queues[0].streams /= 2.0;
+        let reduced = schedule.split_by_capacity(&workers, &units, &cold);
+        assert_ne!(reduced, original);
+        assert_eq!(
+            schedule.split_by_capacity(&workers, &units, &warm),
+            original
+        );
+        let replicated = vec![vec![worker_bit("a") | worker_bit("b")]; units.len()];
+        assert_eq!(
+            schedule.split_by_capacity(&workers, &units, &replicated),
+            reduced
+        );
+        schedule.projected = 60 * RANGE_BYTES;
+        assert_eq!(schedule.split_by_capacity(&workers, &units, &warm), reduced);
+    }
+
+    #[test]
+    fn only_the_busy_worker_gives_up_ranges() -> Result<(), &'static str> {
+        let workers = [worker("a", 1), worker("b", 1), worker("c", 1)];
+        let locality = ReadLocality::default();
+        let mut schedule = Schedule {
+            locality: &locality,
+            queues: vec![idle_queue("a"), idle_queue("b"), idle_queue("c")],
+            uniform: true,
+            projected: u64::MAX,
+            early: false,
+        };
+        let units = ranges(60, RANGE_BYTES);
+        let cold = vec![vec![0]; units.len()];
+        let layout = |s: &Schedule<'_>| {
+            s.proportional(&workers, &units, &cold)
+                .ok_or("missing split")
+        };
+        let original = layout(&schedule)?;
+        for busy in 0..3 {
+            schedule.queues[busy].streams = 2.0;
+            let moved = layout(&schedule)?;
+            let mut counts = [0; 3];
+            for (&(before, owner), &(after, actual_owner)) in original.iter().zip(&moved) {
+                assert_eq!(owner, actual_owner);
+                assert!(before == busy || before == after);
+                counts[after] += 1;
+            }
+            let mut expected = [24; 3];
+            expected[busy] = 12;
+            assert_eq!(counts, expected);
+            schedule.queues[busy].streams = 4.0;
+            assert_eq!(layout(&schedule)?, original);
+        }
+        Ok(())
     }
 
     #[test]
@@ -625,6 +878,8 @@ mod tests {
             locality: &locality,
             queues,
             uniform: false,
+            projected: u64::MAX,
+            early: false,
         };
         let (assignments, _) = schedule.assign(&workers, units);
         assert_eq!(assignments[0].worker, last);

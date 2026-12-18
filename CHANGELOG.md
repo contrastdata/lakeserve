@@ -20,6 +20,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   change file counts and acknowledgement times. Set `insert.adaptive = false`
   to restore the previous behavior. Explicit table triggers are unchanged.
 
+- [Distributed scans](docs/cluster.md#placement-under-load) can account for CPU
+  used by other processes before the load shedding hold expires. A worker that
+  runs out of queued ranges now checks for more work immediately. Repeated
+  remote reads can grow the decompressed page cache between tuning intervals
+  within its existing memory limit. The cache now targets 98% of the best
+  simulated decompression savings, up from 90%, which can use more memory.
+
 - The server now [reserves insert memory](docs/ingest.md#upload-memory) during HTTP
   upload, decompression and fitting. Coordinators cap the shared insert budget at a
   quarter of execution memory. Split a request that receives HTTP `413`, including
@@ -135,6 +142,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A statement reading a table and a related table such as `events.files` now uses the
+  same catalog entry for both, even if a commit lands while the statement is planned.
+  Explicit time travel still selects its own version.
 - On a cluster, a task whose start message exceeded the mesh's 64 MiB frame limit, as one carrying
   shared join builds of more than 64 MiB does, closed the connection to its worker without an error,
   interrupting every query using that connection; its retry on another worker failed the same way.
@@ -235,14 +245,27 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Servers embedding Lakeserve can [run custom scans and partition-local operators on
+  workers](docs/cluster.md#extension-operators). A scan defines the units of work that
+  the planner must keep together.
+
 - [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
 
-- Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes), off by default.
-  Set `iceberg.text_indexes = true` and use `CREATE INDEX name ON table USING text (column)`
-  to index new and rewritten files. `has_token`, `has_token_prefix` and `has_phrase`
-  also work on unindexed data.
+- Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes) are available by default.
+  Use `CREATE INDEX name ON table USING text (column)` to index new and rewritten
+  files. Only declared columns are indexed. Existing declarations take effect on
+  upgrade unless you set `iceberg.text_indexes = false`. Upgrade coordinators and
+  workers together for the new protocol that carries exact row selections.
+  Writes and compaction target 128 MiB files when building indexes to leave room
+  for the final index merge. Explicit file size settings still take precedence.
+  `has_token`, `has_token_prefix` and `has_phrase` also work on unindexed data.
+  `SHOW INDEXES EXTENDED FROM table` reports [coverage](docs/iceberg.md#checking-coverage)
+  from manifests. Add `VERIFY` after `EXTENDED` to check the index directories.
+  [`ALTER TABLE table MATERIALIZE INDEX name`](docs/iceberg.md#materializing-an-index)
+  covers existing files in batches without rewriting Parquet. Use
+  `system.materialize_index` for previews, byte limits and repair.
 - Iceberg tables can set their own [insert batching](docs/ingest.md#batching-by-table)
   window, byte and statement triggers and share of a coordinator's buffer. Writing
   and publishing stay in one job by default. Set `insert.adaptive = true` to let

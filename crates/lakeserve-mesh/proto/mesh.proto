@@ -212,6 +212,9 @@ message BlockRead {
   uint64 end = 6;
   // The reader takes only blocks the worker holds: one it would fetch first, it declines.
   bool held_only = 7;
+  // How long after asking the reader waits for the bytes of a read the worker holds before it asks
+  // the store as well; 0 if it did not say. A worker that could not send them by then declines.
+  uint64 budget_micros = 8;
 }
 
 // How a query runs, wherever its operators run: the coordinator's QueryPolicy.
@@ -313,7 +316,15 @@ message StageNode {
     WindowGroupLimitNode window_group_limit = 3;
     SharedBuildNode shared_build = 4;
     GroupLimitNode group_limit = 5;
+    ExtensionNode extension = 6;
   }
+}
+
+// Children travel in DataFusion's plan tree. Only the operator's own state goes here.
+message ExtensionNode {
+  string name = 1;
+  uint32 version = 2;
+  bytes payload = 3;
 }
 
 // Passes on the rows of the first groups of an aggregation under a limit without an ordering:
@@ -679,7 +690,7 @@ message WorkGrant {
   // The bytes of the files that other workers own, with their owners, whose caches the worker
   // reads them from (as StartTask's owned_ranges); none unless the workers read peers' caches.
   repeated OwnedRange owned_ranges = 6;
-  // Optional sparse ParquetRowSelections in the same file order as files.
+  // ParquetRowSelections in the same file order as files, including required selections.
   bytes row_selections = 7;
 }
 

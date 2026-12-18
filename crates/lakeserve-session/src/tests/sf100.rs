@@ -280,6 +280,7 @@ fn data_file(
         referenced_data_file: None,
         content_offset: None,
         content_size_in_bytes: None,
+        text_index: None,
     };
     for (index, (id, ..)) in columns.iter().enumerate() {
         data_file.value_counts.insert(*id, file.rows);

@@ -66,6 +66,53 @@ impl CommandOutput {
     }
 }
 
+/// Fixed schemas let a client describe an index command without running it.
+/// In particular, describing VERIFY must not open any index objects.
+pub fn show_indexes_schema(extended: bool) -> SchemaRef {
+    let mut fields = vec![
+        Field::new("index_name", DataType::Utf8, false),
+        Field::new("index_type", DataType::Utf8, false),
+        Field::new("column_name", DataType::Utf8, false),
+    ];
+    if extended {
+        fields.push(Field::new("snapshot_id", DataType::Int64, true));
+        fields.push(Field::new("enabled", DataType::Boolean, false));
+        fields.extend(
+            [
+                "total_files",
+                "indexed_files",
+                "missing_files",
+                "unknown_files",
+                "total_rows",
+                "indexed_rows",
+                "data_bytes",
+                "indexed_data_bytes",
+                "index_bytes",
+            ]
+            .map(|name| Field::new(name, DataType::UInt64, false)),
+        );
+        fields.push(Field::new("coverage_pct", DataType::Float64, true));
+        fields.push(Field::new("unreadable_files", DataType::UInt64, true));
+    }
+    Arc::new(Schema::new(fields))
+}
+
+/// Both ALTER TABLE MATERIALIZE INDEX and the system procedure return one row.
+pub fn materialize_index_schema() -> SchemaRef {
+    let fields = [
+        "selected_files",
+        "selected_bytes",
+        "built_files",
+        "reused_files",
+        "written_index_bytes",
+        "deferred_files",
+        "skipped_files",
+        "snapshot_id",
+    ]
+    .map(|name| Field::new(name, DataType::Int64, name == "snapshot_id"));
+    Arc::new(Schema::new(fields.to_vec()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

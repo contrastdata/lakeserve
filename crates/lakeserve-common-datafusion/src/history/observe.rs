@@ -1236,6 +1236,10 @@ fn reading(plan: &dyn ExecutionPlan) -> Reading {
         }
         "GlobalLimitExec" | "LocalLimitExec" | "SortMergeJoinExec" | "NestedLoopJoinExec"
         | "CrossJoinExec" => Reading::MayStopEarly,
+        // A wrapper that preserves the rows for history keys also preserves
+        // their count. Treating a representation change as an unknown filter
+        // would downgrade every observation below it to a lower bound.
+        _ if row_preserving_input(plan).is_some() => Reading::Whole,
         _ => Reading::Unknown,
     }
 }

@@ -960,6 +960,47 @@ async fn metadata_loads_are_concurrent_and_preserve_groups() -> Result<()> {
 }
 
 #[tokio::test]
+async fn exact_selections_share_the_planned_footer_length_with_workers() -> Result<()> {
+    let data = one_row_group_file()?;
+    let n = data.len();
+    let footer = u32::from_le_bytes(data[n - 8..n - 4].try_into().expect("length")) as usize + 8;
+    let store = Arc::new(InMemory::new());
+    let path = Path::from("selected.parquet");
+    store.put(&path, PutPayload::from(data)).await?;
+    let file = PartitionedFile::from(store.head(&path).await?);
+    let store = store as Arc<dyn ObjectStore>;
+    let cache = CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+    for (limit, existing, expected) in [
+        (Some(footer), None, Some(footer)),
+        (Some(footer - 1), None, None),
+        (None, None, None),
+        (Some(n), Some(footer + 1), Some(footer + 1)),
+    ] {
+        let selected = file.clone().with_extension(RequiredRowSelection {
+            parquet_suffix: existing,
+        });
+        let groups = plan_parquet_files(
+            vec![FileGroup::new(vec![selected, file.clone()])],
+            &store,
+            &cache,
+            limit,
+            ConfigNonZeroUsize::try_new(1)?,
+            ParquetPlanning::default(),
+        )
+        .await?;
+        let files = groups[0].files();
+        let required = files[0]
+            .extensions
+            .get::<RequiredRowSelection>()
+            .expect("required");
+        assert_eq!(required.parquet_suffix, expected);
+        assert!(!files[1].extensions.contains::<RequiredRowSelection>());
+        assert_eq!(files[0].metadata_size_hint, files[1].metadata_size_hint);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn planning_reads_hinted_page_indexes_unless_deferred() -> Result<()> {
     let data = one_row_group_file()?;
     let suffix = {

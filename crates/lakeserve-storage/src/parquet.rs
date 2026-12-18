@@ -20,7 +20,9 @@ use datafusion::parquet::file::page_cache::PageCache;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use lakeserve_common_datafusion::scan::{LocalParquetReaderFactory, MetadataReads, ProbeRead};
+use lakeserve_common_datafusion::scan::{
+    LocalParquetReaderFactory, MetadataReads, ParquetReaderFactoryProvider, ProbeRead,
+};
 use lakeserve_memory::ScanGate;
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
@@ -74,23 +76,66 @@ impl DecompressedPages {
         let pages = Arc::clone(self);
         Arc::new(LocalParquetReaderFactory {
             create: Box::new(move |store, metadata, conditions| {
-                Arc::new(LocalReaderFactory {
+                Arc::new(MemoryReaderFactory {
                     inner: CachedParquetFileReaderFactory::new(store, metadata)
                         .with_condition_cache(conditions),
-                    pages: Arc::clone(&pages),
+                    reads: MemoryReads::Local(Arc::clone(&pages)),
                 })
             }),
         })
     }
 }
 
-#[derive(Debug)]
-struct LocalReaderFactory {
-    inner: CachedParquetFileReaderFactory,
-    pages: Arc<DecompressedPages>,
+impl BlockCache {
+    /// Without a disk directory, keep DataFusion's ordinary reader, including
+    /// its planning distance and caches. Only a file with a row selection
+    /// may join nearby small page misses across gaps in the object store.
+    pub fn memory_reader_factory(self: &Arc<Self>) -> ParquetReaderFactoryProvider {
+        let cache = Arc::clone(self);
+        ParquetReaderFactoryProvider {
+            create: Arc::new(move |store, metadata, conditions| {
+                Arc::new(MemoryReaderFactory {
+                    inner: CachedParquetFileReaderFactory::new(
+                        Arc::clone(&store),
+                        Arc::clone(&metadata),
+                    )
+                    .with_condition_cache(conditions),
+                    reads: MemoryReads::Remote {
+                        cache: Arc::clone(&cache),
+                        store,
+                        metadata,
+                        selected: OnceLock::new(),
+                    },
+                })
+            }),
+            manages_io: false,
+            large_scans: None,
+            bytes_in_flight: None,
+            read_room: None,
+            cached_bytes: None,
+            probe_cache: None,
+        }
+    }
 }
 
-impl ParquetFileReaderFactory for LocalReaderFactory {
+#[derive(Debug)]
+struct MemoryReaderFactory {
+    inner: CachedParquetFileReaderFactory,
+    reads: MemoryReads,
+}
+
+#[derive(Debug)]
+enum MemoryReads {
+    Local(Arc<DecompressedPages>),
+    Remote {
+        cache: Arc<BlockCache>,
+        store: Arc<dyn ObjectStore>,
+        metadata: Arc<FileMetadataCache>,
+        selected: OnceLock<Option<CachedParquetFileReaderFactory>>,
+    },
+}
+
+impl ParquetFileReaderFactory for MemoryReaderFactory {
     fn create_reader(
         &self,
         partition_index: usize,
@@ -98,8 +143,26 @@ impl ParquetFileReaderFactory for LocalReaderFactory {
         metadata_size_hint: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> datafusion_common::Result<Box<dyn AsyncFileReader + Send>> {
-        self.inner
-            .create_reader(partition_index, file, metadata_size_hint, metrics)
+        // Leave the shared store registry lock out of ordinary scans.
+        let reader = match &self.reads {
+            MemoryReads::Remote {
+                cache,
+                store,
+                metadata,
+                selected,
+            } if file.extensions.contains::<ParquetRowSelection>() => selected
+                .get_or_init(|| {
+                    let served = cache.served(store)?;
+                    Some(CachedParquetFileReaderFactory::new(
+                        Arc::new(served.for_selected_rows()),
+                        Arc::clone(metadata),
+                    ))
+                })
+                .as_ref()
+                .unwrap_or(&self.inner),
+            _ => &self.inner,
+        };
+        reader.create_reader(partition_index, file, metadata_size_hint, metrics)
     }
 
     fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
@@ -107,7 +170,10 @@ impl ParquetFileReaderFactory for LocalReaderFactory {
     }
 
     fn page_cache(&self, file: &PartitionedFile) -> Option<Arc<dyn PageCache>> {
-        self.pages.local_file(&file.object_meta)
+        match &self.reads {
+            MemoryReads::Local(pages) => pages.local_file(&file.object_meta),
+            MemoryReads::Remote { .. } => None,
+        }
     }
 }
 
@@ -620,6 +686,81 @@ mod tests {
             "{fetched}"
         );
         assert!(fetched < BLOCK_SIZE / 2, "{fetched}");
+    }
+
+    #[tokio::test]
+    async fn memory_reader_bridges_gaps_only_for_selected_files() {
+        use datafusion::parquet::arrow::arrow_reader::RowSelection;
+
+        let cache = Arc::new(
+            BlockCache::try_new(&BlockCacheConfig::default(), None, Handle::current()).unwrap(),
+        );
+        let counters = Arc::new(ObjectStoreCounters::default());
+        let objects = Arc::new(InMemory::new());
+        let bytes = Bytes::from_iter((0..131_072).map(|i| (i % 251) as u8));
+        let path = Path::from("logs.parquet");
+        objects.put(&path, bytes.clone().into()).await.unwrap();
+        let url = url::Url::parse("s3://bucket").unwrap();
+        let store = cache.serve(
+            Arc::new(CountingObjectStore::new(objects, Arc::clone(&counters))),
+            &url,
+        );
+        // A metadata hint larger than a tiny page goes straight to the
+        // store through get_ranges. The first selected batch is still cold.
+        let footer = 122_880..131_072;
+        store
+            .get_ranges(&path, std::slice::from_ref(&footer))
+            .await
+            .unwrap();
+        let metadata = SessionContext::new()
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let conditions = Arc::new(ConditionCache::new(1 << 20));
+        let provider = cache.memory_reader_factory();
+        assert!(provider.cached_bytes.is_none() && provider.large_scans.is_none());
+        let factory = (provider.create)(store, metadata, Some(Arc::clone(&conditions)));
+        assert!(Arc::ptr_eq(
+            &factory.condition_cache().unwrap(),
+            &conditions
+        ));
+        assert_eq!(factory.files_ahead(), 1);
+        let file = PartitionedFile::new("logs.parquet", bytes.len() as u64);
+        let rows = RowSelection::from_consecutive_ranges([0..1, 4..7].into_iter(), 20);
+        let selected = file.clone().with_extension(ParquetRowSelection::new(rows));
+        let metrics = ExecutionPlanMetricsSet::new();
+        // Sixty-four 1 KiB pages with 512 bytes between them. Repeat
+        // without the selection to exercise the shared per-page cache.
+        let ranges = (0..64)
+            .map(|i| i * 1536..i * 1536 + 1024)
+            .collect::<Vec<_>>();
+        for (file, gets, sent) in [(selected, 1, 64 * 1024 + 63 * 512), (file.clone(), 0, 0)] {
+            assert!(factory.create_prefetch(0, &file).is_none());
+            let mut reader = factory.create_reader(0, file, None, &metrics).unwrap();
+            let start = counters.snapshot();
+            let chunks = reader.get_byte_ranges(ranges.clone()).await.unwrap();
+            assert_eq!(chunks.len(), ranges.len());
+            for (chunk, range) in chunks.iter().zip(&ranges) {
+                assert_eq!(
+                    chunk,
+                    &bytes.slice(range.start as usize..range.end as usize)
+                );
+            }
+            let end = counters.snapshot();
+            assert_eq!(end.get_requests - start.get_requests, gets);
+            assert_eq!(end.head_requests, start.head_requests);
+            assert_eq!(end.get_bytes - start.get_bytes, sent);
+        }
+        let mut reader = factory.create_reader(0, file, None, &metrics).unwrap();
+        let start = counters.snapshot();
+        // The gaps never entered the cache. Ordinary misses stay separate.
+        reader
+            .get_byte_ranges(vec![1024..1536, 2560..3072])
+            .await
+            .unwrap();
+        let end = counters.snapshot();
+        assert_eq!(end.get_requests - start.get_requests, 2);
+        assert_eq!(end.get_bytes - start.get_bytes, 1024);
     }
 
     #[tokio::test]

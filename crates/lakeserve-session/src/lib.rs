@@ -47,6 +47,7 @@ mod tests {
     mod insert_partition;
     mod listing_reads;
     mod local_drop;
+    mod materialize_index;
     mod merge_on_read;
     mod metadata_cleanup;
     mod plan_approval;

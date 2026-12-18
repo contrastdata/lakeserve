@@ -255,6 +255,20 @@ impl LakeSource for IcebergLakeSource {
         Some(self)
     }
 
+    async fn index_coverage(
+        &self,
+        ctx: &dyn Session,
+        info: SourceInfo,
+        verify: bool,
+    ) -> Result<Vec<lakeserve_source::lakesource::IndexCoverage>> {
+        if verify {
+            require_text_indexes(ctx.config())?;
+        }
+        let (table, _) =
+            load_iceberg_read_table(ctx, info, IcebergReadPurpose::MetadataRelation).await?;
+        crate::equality_index::coverage::coverage(ctx, &table, verify).await
+    }
+
     async fn table_properties(
         &self,
         ctx: &dyn Session,
@@ -333,7 +347,16 @@ impl LakeSource for IcebergLakeSource {
         ctx: &dyn Session,
         info: SourceInfo,
     ) -> Result<LakeSourceMetadata> {
-        let scan = build_iceberg_scan(ctx, info).await?;
+        // A procedure binds its WHERE clause here before selecting the files.
+        // Do not prefetch unfiltered manifests or statistics for that schema.
+        let maintenance = info.lakehouse_table.as_ref().is_some_and(|table| {
+            table.operation == lakeserve_common_datafusion::catalog::LakehouseOperation::Maintenance
+        });
+        let scan = if maintenance {
+            Arc::new(resolve_iceberg_scan(ctx, info).await?)
+        } else {
+            build_iceberg_scan(ctx, info).await?
+        };
         Ok(LakeSourceMetadata {
             schema: scan.schema(),
             iceberg_schema_version: scan.iceberg_schema_version(),
@@ -592,7 +615,7 @@ impl LakeSource for IcebergLakeSource {
     }
 }
 
-fn require_text_indexes(config: &datafusion::prelude::SessionConfig) -> Result<()> {
+pub(crate) fn require_text_indexes(config: &datafusion::prelude::SessionConfig) -> Result<()> {
     if !IcebergMetadataCache::text_indexes_enabled(config) {
         return not_impl_err!(
             "Experimental Iceberg text indexes are disabled. Set iceberg.text_indexes = true \
@@ -1681,8 +1704,15 @@ impl IcebergLakeSource {
 
 pub(crate) async fn build_iceberg_scan(
     ctx: &dyn Session,
-    mut info: SourceInfo,
+    info: SourceInfo,
 ) -> Result<Arc<IcebergScan>> {
+    let mut scan = resolve_iceberg_scan(ctx, info).await?;
+    scan.load_snapshot_early(ctx);
+    scan.load_frequent_values(ctx).await;
+    Ok(Arc::new(scan))
+}
+
+async fn resolve_iceberg_scan(ctx: &dyn Session, mut info: SourceInfo) -> Result<IcebergScan> {
     // A read may give storage credentials of its own, which it alone reads the table with.
     // Otherwise it reads with those its catalog vended for the access, if any.
     let credentials = crate::scoped::extract_storage_credentials(&mut info.options)?;
@@ -1749,13 +1779,10 @@ pub(crate) async fn build_iceberg_scan(
         .execution
         .parquet
         .schema_force_view_types;
-    let mut scan = table
+    Ok(table
         .new_scan(&read.options)?
         .with_string_views(string_views)
-        .with_scoped_read(scoped);
-    scan.load_snapshot_early(ctx);
-    scan.load_frequent_values(ctx).await;
-    Ok(Arc::new(scan))
+        .with_scoped_read(scoped))
 }
 
 #[derive(Clone, Copy)]

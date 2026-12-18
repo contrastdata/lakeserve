@@ -2,6 +2,7 @@
 //! Query terms retain their relative offsets even when a word repeats.
 
 use datafusion::arrow::array::BooleanBufferBuilder;
+use futures::{StreamExt, stream};
 use parquet::arrow::arrow_reader::RowSelection;
 use tantivy::postings::{Postings, SegmentPostings, TermInfo};
 use tantivy::schema::IndexRecordOption;
@@ -42,11 +43,33 @@ fn positions(postings: &mut SegmentPostings, offset: u32, out: &mut Vec<u32>) ->
     (out.len() == count).then_some(())
 }
 
+async fn open_word(reader: &FieldReader, info: &TermInfo) -> Option<SegmentPostings> {
+    reader
+        .with_postings(
+            info.postings_range.clone(),
+            Some(info.positions_range.clone()),
+            async {
+                reader
+                    .reader
+                    .read_postings_from_terminfo(info, IndexRecordOption::WithFreqsAndPositions)
+                    .ok()
+            },
+        )
+        .await
+}
+
 pub(super) async fn selection(
     reader: &FieldReader,
     rows: usize,
     terms: Vec<TermInfo>,
 ) -> Option<RowSelection> {
+    // Waiting a round trip per word can exhaust the scan deadline and force a
+    // Parquet read after fetching nearly all the positions. All these words
+    // are required and already within the phrase byte budget. Open up to four
+    // distinct words at once, in order, under the scan's large-decode permit.
+    let words = (0..terms.len()).filter(|&i| !terms[..i].contains(&terms[i]));
+    let mut opened = stream::iter(words.map(|i| open_word(reader, &terms[i]))).buffered(4);
+
     // Shift each position to the corresponding end of the phrase. Equal
     // numbers in all streams then prove adjacency in the original order.
     let mut lists: Vec<(u32, SegmentPostings)> = Vec::with_capacity(terms.len());
@@ -55,21 +78,7 @@ pub(super) async fn selection(
             // Repeated words share the compressed buffers, even with no cache.
             lists[j].1.clone()
         } else {
-            reader
-                .with_postings(
-                    info.postings_range.clone(),
-                    Some(info.positions_range.clone()),
-                    async {
-                        reader
-                            .reader
-                            .read_postings_from_terminfo(
-                                info,
-                                IndexRecordOption::WithFreqsAndPositions,
-                            )
-                            .ok()
-                    },
-                )
-                .await?
+            opened.next().await??
         };
         if postings.doc_freq() != info.doc_freq || postings.doc() as usize >= rows {
             return None;

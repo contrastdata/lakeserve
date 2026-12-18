@@ -741,10 +741,7 @@ async fn request_more(queue: Arc<ScanQueue>, mux: Mux, ctx: Arc<TaskContext>, ta
             }
         }
         if grant.files.is_empty() {
-            // The coordinator holds a request until it has something; one that comes back empty
-            // asks again after a while.
-            let wait = Duration::from_micros(grant.retry_after.clamp(1_000, 1_000_000));
-            tokio::time::sleep(wait).await;
+            wait_for_retry(&queue.source, &queue.progress.changed, grant.retry_after).await;
         }
     };
     log::warn!(
@@ -755,6 +752,26 @@ async fn request_more(queue: Arc<ScanQueue>, mux: Mux, ctx: Arc<TaskContext>, ta
     if let Some(feed) = queue.feed().take() {
         feed.fail(error);
     }
+}
+
+/// A nonzero retry delay estimates when a stream will be free. If the last
+/// queued piece is taken or released sooner, ask again now: other workers
+/// can be waiting for this worker to report that it has no more to give up.
+async fn wait_for_retry(source: &SharedWorkSource, changed: &Notify, retry_after: u64) {
+    let wait = Duration::from_micros(retry_after.clamp(1_000, 1_000_000));
+    if retry_after == 0 {
+        // An empty answer to a parked request still needs its backoff.
+        tokio::time::sleep(wait).await;
+        return;
+    }
+    // Progress notifications coalesce. Check the queue before the first
+    // wait too, in case it emptied while the reply was in flight.
+    let _ = tokio::time::timeout(wait, async {
+        while source.queued() > 0 {
+            changed.notified().await;
+        }
+    })
+    .await;
 }
 
 /// Sends `request` to the coordinator and returns its answer.
@@ -779,5 +796,43 @@ fn lost(error: MeshError) -> DataFusionError {
         worker_lost(format!("asking the coordinator for more files: {error}"))
     } else {
         DataFusionError::External(Box::new(error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_piece_wakes_a_retry_even_before_the_reply_arrives() {
+        let source = SharedWorkSource::new([PartitionedFile::new("one", 1)], 1);
+        let changed = Notify::new();
+        let start = tokio::time::Instant::now();
+        let retry = wait_for_retry(&source, &changed, 100_000);
+        tokio::pin!(retry);
+        assert!(futures::poll!(&mut retry).is_pending());
+        changed.notify_one();
+        assert!(futures::poll!(&mut retry).is_pending());
+        source.take_back(|_| vec![0]);
+        changed.notify_one();
+        retry.await;
+        wait_for_retry(&source, &changed, 100_000).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        wait_for_retry(&source, &changed, 0).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_does_not_extend_the_retry_deadline() {
+        let source = SharedWorkSource::new([PartitionedFile::new("one", 1)], 1);
+        let changed = Notify::new();
+        let start = tokio::time::Instant::now();
+        let retry = wait_for_retry(&source, &changed, 100_000);
+        tokio::pin!(retry);
+        assert!(futures::poll!(&mut retry).is_pending());
+        tokio::time::advance(Duration::from_millis(80)).await;
+        changed.notify_one();
+        retry.await;
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
     }
 }

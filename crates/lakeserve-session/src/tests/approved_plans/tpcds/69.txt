@@ -13,7 +13,7 @@ ProjectionExec: expr=[CAST(#0@0 AS LargeUtf8) as #0, CAST(#1@1 AS LargeUtf8) as 
                         CoalescePartitionsExec
                           HashJoinExec: mode=Partitioned, join_type=LeftSemi, on=[(#13@0, #18@0)], projection=[#13@0, #16@1], key_summaries=off
                             RepartitionExec: partitioning=Hash([#13@0], 64), input_partitions=10
-                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#19@0, #20@2)], projection=[#13@1, #16@2, #20@3, #19@0], key_summaries=off
+                              HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(#19@0, #20@2)], projection=[#13@1, #16@2], key_summaries=off
                                 CoalescePartitionsExec
                                   DataSourceExec: projection=[ca_address_sk@0 as #19], file_type=parquet, predicate=ca_state@8 = CO OR ca_state@8 = IL OR ca_state@8 = MN, pruning_predicate=ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= CO AND CO <= ca_state_max@1 OR ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= IL AND IL <= ca_state_max@1 OR ca_state_null_count@2 != row_count@3 AND ca_state_min@0 <= MN AND MN <= ca_state_max@1, required_guarantees=[ca_state in (CO, IL, MN)]
                                 DataSourceExec: projection=[c_customer_sk@0 as #13, c_current_cdemo_sk@2 as #16, c_current_addr_sk@4 as #20], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible

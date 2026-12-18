@@ -55,12 +55,13 @@ impl LogicalRewriteTrace {
 /// `plan` rewritten by each of `rewriters` in turn, each step that changed it recorded in the
 /// session's [`LogicalRewriteTrace`] if it has one.
 pub async fn rewrite_plan(
-    rewriters: &[Box<dyn LogicalRewriter>],
+    rewriters: &[impl AsRef<dyn LogicalRewriter> + Sync],
     mut plan: LogicalPlan,
     session: &dyn Session,
 ) -> Result<LogicalPlan> {
     let trace = session.config().get_extension::<LogicalRewriteTrace>();
     for rewriter in rewriters {
+        let rewriter = rewriter.as_ref();
         let rewritten = rewriter.rewrite(plan, session).await?;
         if rewritten.transformed
             && let Some(trace) = &trace

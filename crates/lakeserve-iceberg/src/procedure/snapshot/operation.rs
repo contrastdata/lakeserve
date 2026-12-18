@@ -6,6 +6,7 @@ use datafusion::common::{DataFusionError, Result, plan_err};
 use lakeserve_source::lakeprocedure::LakeProcedureInvocation;
 
 use super::super::arguments::optional_i64;
+use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::spec::snapshots::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
 use crate::spec::{Snapshot, TableMetadata, TableRequirement, TableUpdate};
 
@@ -54,6 +55,9 @@ pub(crate) enum SnapshotOperation {
 pub(crate) struct PreparedSnapshotOperation<T = RecordBatch> {
     pub(crate) requirements: Vec<TableRequirement>,
     pub(crate) updates: Vec<TableUpdate>,
+    /// Manifests already staged for this specific base. The commit owns
+    /// them only for this attempt, just like the in-memory manifests below.
+    pub(crate) staged: UncommittedFiles,
     pub(crate) manifests: Vec<(String, Vec<u8>)>,
     pub(crate) output: T,
     pub(crate) changed: bool,
@@ -155,6 +159,7 @@ impl SnapshotOperation {
                 Ok(PreparedSnapshotOperation {
                     requirements: vec![requirement],
                     updates: vec![update],
+                    staged: Default::default(),
                     manifests: vec![],
                     output,
                     changed: previous != Some(target),
@@ -213,6 +218,7 @@ fn prepare_main_reference_update(
                 retention,
             },
         }],
+        staged: Default::default(),
         manifests: vec![],
         output,
         changed: previous != Some(target),

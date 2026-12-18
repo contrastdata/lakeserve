@@ -30,6 +30,15 @@ pub(crate) fn definitely_rejected(error: &DataFusionError) -> bool {
     matches!(error, DataFusionError::External(cause) if matches!(cause.downcast_ref::<CatalogError>(), Some(CatalogError::CommitRejected(_))))
 }
 
+/// Whether a catalog rejected a metadata location update because the location moved.
+pub(crate) fn is_catalog_conflict(error: &DataFusionError) -> bool {
+    matches!(
+        error,
+        DataFusionError::External(error)
+            if matches!(error.downcast_ref::<CatalogError>(), Some(CatalogError::Conflict(_)))
+    )
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct CatalogCommittedTable {
     metadata_location: Option<String>,

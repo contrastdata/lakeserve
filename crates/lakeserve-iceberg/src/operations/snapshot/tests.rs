@@ -537,6 +537,7 @@ fn delete_file(path: &str, partition_spec_id: i32) -> DataFile {
         referenced_data_file: Some("data.parquet".to_string()),
         content_offset: None,
         content_size_in_bytes: None,
+        text_index: None,
     }
 }
 

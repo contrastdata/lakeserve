@@ -28,13 +28,14 @@ use tantivy::{DocSet, Index, InvertedIndexReader, TERMINATED, Term};
 use super::codec::Layout;
 use super::reader::{Block, FieldReader, IndexCache, Key, Page};
 use super::{Analyzer, IndexedField, MAX_FIELDS};
-use crate::operations::statistics_file::{PUFFIN_MAGIC, finish_puffin};
+use crate::operations::statistics_file::{PUFFIN_MAGIC, finish_puffin, puffin_blobs};
 use crate::spec::BlobMetadata;
 
 // Version covers the embedded Quickwit SSTable format, normalization and
 // postings contract. A change to any of those needs a new version.
 const SINGLE: &[u8; 4] = b"LTI1";
 const MULTIPLE: &[u8; 4] = b"LTI2";
+const PARQUET_SUFFIX: &str = "parquet-index-suffix-bytes";
 const PAGE: usize = 16 << 10;
 const MAX_DIRECTORY: usize = 2 << 20;
 pub(super) const MAX_PAYLOAD: usize = 256 << 20;
@@ -74,10 +75,10 @@ fn cache_postings(term: &TermInfo, rows: usize) -> bool {
         && rows.div_ceil(8) <= PAGE.max(term.postings_range.len().saturating_mul(2))
 }
 
-fn initial_read(layout: Layout) -> usize {
+pub(super) fn initial_read(field: i32, data_size: u64) -> usize {
     // Keep the first request smaller than a typical tiny Parquet
     // object. Multiple fields can have many more opening ranges.
-    if layout.field > 0 && layout.data_size <= TAIL as u64 {
+    if field > 0 && data_size <= TAIL as u64 {
         PAGE
     } else {
         TAIL
@@ -91,7 +92,7 @@ pub(super) struct FieldInfo {
 }
 
 impl FieldInfo {
-    fn tag(&self) -> [u8; 4] {
+    pub(super) fn tag(&self) -> [u8; 4] {
         match self.field.kind {
             Analyzer::String => [1, 0, 0, 0],
             Analyzer::Integer => [2, 0, 0, 0],
@@ -183,7 +184,11 @@ pub(super) fn encode(
         snapshot_id: -1,
         sequence_number: -1,
         fields: fields.iter().map(|info| info.field.field_id).collect(),
-        properties: Default::default(),
+        properties: layout
+            .parquet_suffix
+            .into_iter()
+            .map(|n| (PARQUET_SUFFIX.to_owned(), n.to_string()))
+            .collect(),
     };
     let length = bytes.len() - PUFFIN_MAGIC.len();
     finish_puffin(bytes, [(&blob, length)]).ok().map(|(v, _)| v)
@@ -285,10 +290,36 @@ fn header_bounds(tail: &[u8]) -> Option<(usize, usize, u32)> {
     Some((len, footer + 8, trailing_size(tail, footer)? as u32))
 }
 
+pub(super) fn directory_size(payload: &[u8]) -> Option<usize> {
+    let (length, after, _) = header_bounds(payload)?;
+    Some(length + after)
+}
+
+// An optional Puffin property lives outside the checksummed directory. An
+// absent or malformed property can only change how much metadata we prefetch.
+fn parquet_suffix(footer: &[u8]) -> Option<std::num::NonZeroU32> {
+    // Most companions have no hint. Skip decoding their Puffin JSON.
+    if !footer
+        .windows(PARQUET_SUFFIX.len())
+        .any(|s| s == PARQUET_SUFFIX.as_bytes())
+    {
+        return None;
+    }
+    let blobs = puffin_blobs(footer).ok()?;
+    let [blob] = blobs.as_slice() else {
+        return None;
+    };
+    blob.properties.get(PARQUET_SUFFIX)?.parse().ok()
+}
+
 /// Moka coalesces the I/O and the synchronous open. Failed opens never enter
 /// the cache. Retain only the reader and its owned, size-bounded trailer.
-async fn open_reader(cache: &IndexCache, key: &Key, layout: Layout) -> Result<Page, ()> {
-    let initial = initial_read(layout);
+async fn open_reader(
+    cache: &IndexCache,
+    key: &Key,
+    layout: Layout,
+    initial: usize,
+) -> Result<Page, ()> {
     let res = key.get(GetRange::Suffix(initial as u64)).await?;
     let size = usize::try_from(res.meta.size).map_err(|_| ())?;
     if size > MAX_PAYLOAD + MAX_DIRECTORY + 2048 || res.range.end != res.meta.size {
@@ -336,6 +367,8 @@ async fn open_reader(cache: &IndexCache, key: &Key, layout: Layout) -> Result<Pa
         _ => return Err(()),
     }
     let tail_bytes = tail.len();
+    // 'after' includes the directory length and checksum before the footer.
+    let parquet_suffix = parquet_suffix(&tail[tail_bytes - after + 8..]);
     let remote = Arc::new(Remote {
         key: key.clone(),
         cache: Arc::downgrade(cache),
@@ -347,9 +380,12 @@ async fn open_reader(cache: &IndexCache, key: &Key, layout: Layout) -> Result<Pa
         .ok_or(())?
         .into();
     Ok(Page::Directory {
+        size,
+        directory_bytes: len + after,
         fields,
         tail_bytes,
         crc,
+        parquet_suffix,
     })
 }
 
@@ -507,10 +543,13 @@ pub(crate) struct Reader<'a> {
     key: Key,
     fields: Arc<[Arc<FieldReader>]>,
     layout: Layout,
+    size: usize,
+    directory_bytes: usize,
     crc: u32,
 }
 
 impl<'a> Reader<'a> {
+    #[cfg(test)]
     pub(crate) async fn open(
         store: &Arc<dyn ObjectStore>,
         url: &ObjectStoreUrl,
@@ -518,17 +557,50 @@ impl<'a> Reader<'a> {
         rows: u64,
         cache: &'a IndexCache,
     ) -> Option<Self> {
-        let layout = Layout::new(&object.location, object.size, rows)?;
-        let key = Key::new(
-            store,
-            url,
-            &object.location,
-            layout.identity,
-            Block::Directory,
-        );
+        Self::open_index(store, url, object, rows, cache, None, false).await
+    }
+
+    pub(crate) async fn open_index(
+        store: &Arc<dyn ObjectStore>,
+        url: &ObjectStoreUrl,
+        object: &ObjectMeta,
+        rows: u64,
+        cache: &'a IndexCache,
+        attachment: Option<&super::receipt::Attachment>,
+        directory_only: bool,
+    ) -> Option<Self> {
+        let (mut layout, path) = match attachment {
+            Some(index) if let Some(path) = &index.path => (
+                Layout::for_field(&object.location, object.size, rows, index.receipt.marker())?,
+                path.clone(),
+            ),
+            _ => (
+                Layout::new(&object.location, object.size, rows)?,
+                super::sidecar_path(&object.location)?,
+            ),
+        };
+        let key = Key::new(store, url, &path, layout.identity, Block::Directory);
         // A library decoder must never turn optional acceleration into a failed SQL query.
-        let open = cache.try_get_with_by_ref(&key, open_reader(cache, &key, layout));
-        let Page::Directory { fields, crc, .. } = std::panic::AssertUnwindSafe(open)
+        let default = initial_read(layout.field, layout.data_size);
+        let initial = match attachment.map(|a| a.receipt.directory_bytes as usize) {
+            Some(len) if (1..=MAX_DIRECTORY + 1032).contains(&len) => {
+                if directory_only {
+                    len
+                } else {
+                    len.max(default)
+                }
+            }
+            _ => default,
+        };
+        let open = cache.try_get_with_by_ref(&key, open_reader(cache, &key, layout, initial));
+        let Page::Directory {
+            size,
+            directory_bytes,
+            fields,
+            crc,
+            parquet_suffix,
+            ..
+        } = std::panic::AssertUnwindSafe(open)
             .catch_unwind()
             .await
             .ok()?
@@ -536,13 +608,32 @@ impl<'a> Reader<'a> {
         else {
             return None;
         };
+        layout.parquet_suffix = parquet_suffix;
         Some(Self {
             cache,
             key,
             fields,
             layout,
+            size,
+            directory_bytes,
             crc,
         })
+    }
+
+    /// Only narrow an existing bounded request. The decoder still reads the
+    /// real footer and follows its offsets even if the hint is too small.
+    pub(crate) fn shorter_suffix(&self, estimate: Option<usize>) -> Option<usize> {
+        let n = self.layout.parquet_suffix?.get() as usize;
+        (8..estimate?).contains(&n).then_some(n)
+    }
+
+    pub(crate) fn receipt(&self, generation: Option<uuid::Uuid>) -> super::TextIndex {
+        let fields = self
+            .fields
+            .iter()
+            .map(|column| column.field)
+            .collect::<Vec<_>>();
+        super::TextIndex::new(&fields, self.size, self.directory_bytes, generation)
     }
 
     fn column(&self, field: i32, lookup: &Lookup) -> Option<&Arc<FieldReader>> {
@@ -717,6 +808,16 @@ impl Matches {
             Lists::Single(hit) => Some(hit.as_ref().map_or(0, |i| i.doc_freq as usize)),
             Lists::Phrase(_) | Lists::Prefix(_) => None,
         }
+    }
+
+    /// An ordinary term can use half a decode slot if even the full
+    /// file bitmap and the page-rounded posting read fit in half their
+    /// respective limits. Phrase positions and prefix spans never qualify.
+    pub(crate) fn compact_posting(&self) -> bool {
+        self.rows <= super::codec::MAX_ROWS / 2
+            && matches!(&self.lists, Lists::Single(Some(hit))
+                if hit.doc_freq as usize <= MAX_POSTINGS / 2
+                    && hit.postings_range.len() <= MAX_POSTING_BYTES / 2 - 2 * PAGE)
     }
 
     // A phrase or prefix can hold large compressed buffers even for

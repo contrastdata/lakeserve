@@ -10,7 +10,8 @@ use lakeserve_common::config::AppConfig;
 use lakeserve_common_datafusion::history::CardinalityHistory;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_distributed::{
-    BackgroundOptions, CLUSTERED_SESSION_DEFAULTS, Cluster, DistributedJobRunnerFactory, Placements,
+    BackgroundOptions, CLUSTERED_SESSION_DEFAULTS, Cluster, DistributedJobRunnerFactory,
+    ExecutionCodec, ExecutionCodecs, Placements,
 };
 use lakeserve_execution::admission::{
     Admission, AdmissionConfig, AdmissionOptions, DEFAULT_MAX_QUEUED, MemoryAdmissionMode,
@@ -18,9 +19,11 @@ use lakeserve_execution::admission::{
 use lakeserve_mesh::{Coordinator, Secret};
 use lakeserve_object_store::cleanup;
 use lakeserve_pgwire::{PgEndpoint, endpoint as pg_endpoint};
+use lakeserve_session::optimizer::local_physical_optimizer_rules;
+use lakeserve_session::runtime::SessionExtensions;
 use lakeserve_session::session_factory::RuntimeJobRunnerFactory;
 use lakeserve_spark_connect::auth::{Password, read_password_files, scram_file};
-use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
+use lakeserve_spark_connect::entrypoint::{AdmissionControl, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
 use lakeserve_spark_connect::insert::{AsyncInserts, buffer_options};
 use lakeserve_spark_connect::query_events::QueryCounters;
@@ -41,6 +44,7 @@ pub(crate) fn run(
     mut config: Config,
     memory: u64,
     args: CoordinatorArgs,
+    server: crate::Server,
 ) -> Result<(), Box<dyn Error>> {
     let access = clients(
         args.address,
@@ -72,6 +76,8 @@ pub(crate) fn run(
         _ => None,
     };
     let options = EngineOptions {
+        extensions: server.extensions,
+        codecs: server.codecs,
         metrics_address: args.metrics_address,
         mesh: secret.map(|secret| (secret, args.mesh_address)),
         cleanups: CleanupWait::Settle,
@@ -97,7 +103,7 @@ pub(crate) fn run(
             }),
             None => None,
         };
-        let mut endpoints: Vec<Endpoint> = Vec::new();
+        let mut endpoints = server.endpoints;
         if let Some(address) = args.pg_address {
             if pg.require_tls && pg_tls.is_none() {
                 return Err(
@@ -177,6 +183,8 @@ pub(crate) struct Engine {
 
 /// What differs between the ways an [`Engine`] runs.
 pub(crate) struct EngineOptions {
+    pub extensions: SessionExtensions,
+    pub codecs: Vec<Arc<dyn ExecutionCodec>>,
     /// Serve Prometheus metrics at `/metrics` on this address.
     pub metrics_address: Option<SocketAddr>,
     /// The secret and mesh address of a coordinator with workers, which places queries on them.
@@ -206,10 +214,13 @@ pub(crate) fn run_engine(
     body: impl AsyncFnOnce(Engine) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let EngineOptions {
+        mut extensions,
+        codecs,
         metrics_address,
         mesh,
         cleanups,
     } = options;
+    let codecs = Arc::new(ExecutionCodecs::try_new(codecs)?);
     let clustered = mesh.is_some();
     if clustered {
         apply_clustered_defaults(&mut config.app);
@@ -260,11 +271,6 @@ pub(crate) fn run_engine(
                 maintenance: Arc::clone(&maintenance),
             }),
         )?;
-        let node = if clustered {
-            node
-        } else {
-            node.with_local_rules()
-        };
         let cluster = start_cluster(
             mesh,
             &admission_config,
@@ -273,14 +279,24 @@ pub(crate) fn run_engine(
             local_cores,
             node.resources.cardinality_history.clone(),
             placements.unwrap_or_default(),
+            codecs,
         )
         .await?;
         let mut resources = node.resources.clone();
         if let Some(cluster) = &cluster {
-            resources.partitioning_rules.push(Arc::new(
-                lakeserve_distributed::CostedJoinDistribution::new(cluster.clone()),
-            ));
+            extensions.partitioning_rules.insert(
+                0,
+                Arc::new(lakeserve_distributed::CostedJoinDistribution::new(
+                    cluster.clone(),
+                )),
+            );
+        } else {
+            // These rules introduce operators that run only in a single process.
+            extensions
+                .physical_optimizer_rules
+                .splice(0..0, local_physical_optimizer_rules());
         }
+        resources.extensions = extensions;
         // A buffered commit finishes previously admitted requests. It needs a place
         // even when SIGTERM has closed admission to new requests.
         let commits = Arc::clone(&admission);
@@ -422,6 +438,7 @@ async fn start_cluster(
     local_cores: usize,
     history: Option<Arc<CardinalityHistory>>,
     placements: Arc<Placements>,
+    codecs: Arc<ExecutionCodecs>,
 ) -> Result<Option<Cluster>, Box<dyn Error>> {
     let Some((secret, mesh_address)) = mesh else {
         return Ok(None);
@@ -429,12 +446,19 @@ async fn start_cluster(
     let (coordinator, address) =
         Coordinator::bind(mesh_address, secret, runtimes.mesh().clone()).await?;
     info!("mesh listening on {address}");
-    follow_workers(&coordinator, config, admission, local_cores);
+    follow_workers(
+        &coordinator,
+        config,
+        admission,
+        local_cores,
+        codecs.fingerprint(),
+    );
     // Workers report what their stages observe to the coordinator's history.
-    Ok(Some(Cluster::with_history(
+    Ok(Some(Cluster::with_codecs(
         coordinator,
         history,
         placements,
+        codecs,
     )))
 }
 
@@ -454,6 +478,7 @@ fn follow_workers(
     config: &AdmissionConfig,
     admission: &Arc<Admission>,
     local_cores: usize,
+    fingerprint: u64,
 ) {
     let mut membership = coordinator.membership();
     let (config, admission) = (config.clone(), Arc::clone(admission));
@@ -463,6 +488,7 @@ fn follow_workers(
                 .borrow_and_update()
                 .workers
                 .iter()
+                .filter(|worker| worker.build_fingerprint == fingerprint)
                 .map(|worker| worker.cores as usize)
                 .sum();
             let options = admission_options(&config, if cores == 0 { local_cores } else { cores });

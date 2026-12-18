@@ -84,10 +84,11 @@ pub(crate) use self::split::{RANGE_BYTES, placement_ranges, ranked_workers, run_
 use self::split::{Split, split_files};
 use self::spread::Read;
 pub(crate) use self::stages::strip_orphaned_dynamic_filters;
-use self::stages::{PlannedExchange, StagePlan, encode_stage};
+use self::stages::{PlannedExchange, StagePlan};
 pub(crate) use self::write::small_write;
 use self::write::writer_partitions;
 use crate::cluster::Cluster;
+#[cfg(test)]
 use crate::fingerprint::build_fingerprint;
 use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
 use crate::ownership::{Ownership, capacities, weight};
@@ -95,6 +96,7 @@ use crate::partitioned_union::PartitionedUnionExec;
 use crate::placements::Unplaced;
 use crate::query::Query;
 use crate::runner::{JOIN_PRUNING, JoinPruningCounters};
+use crate::{ExecutionCodecs, ExecutionPlacement, ScanUnit};
 
 /// A query with no more ranges than a worker has cores runs on a single worker up to this many
 /// times `single_worker_threshold`, as one worker reading each range on several cores is about as
@@ -494,7 +496,7 @@ pub(crate) fn distribute_summarizing(
     }
     let lakeserve = LakeserveOptions::of(config)?;
     let options = &lakeserve.distributed;
-    if let Some(why) = kept_here(&workers, &plan, options)? {
+    if let Some(why) = kept_here(&workers, &plan, options, cluster.codecs())? {
         return Ok(Distributed::Unplaced(why, None));
     }
     let query = Arc::new(Query {
@@ -598,7 +600,7 @@ const OTHER_BUILDS_NAMED: usize = 10;
 /// The live workers that hash rows and talk to one another as this binary does, so that a
 /// rolling upgrade runs queries on the workers already upgraded.
 pub(crate) fn compatible_workers(cluster: &Cluster) -> Vec<WorkerInfo> {
-    let fingerprint = build_fingerprint();
+    let fingerprint = cluster.codecs().fingerprint();
     let membership = cluster.membership();
     let (workers, others): (Vec<WorkerInfo>, Vec<WorkerInfo>) = membership
         .workers
@@ -667,6 +669,11 @@ fn shared_build_reference(plan: &Arc<dyn ExecutionPlan>) -> bool {
 pub(crate) fn without_key_summary_scans(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    // A small indexed top-N has a single scan whose dynamic filter and
+    // reader queue can use the same bounds even in the absence of joins.
+    if crate::parts::uses_index_bounds(&plan) {
+        return Ok(plan);
+    }
     plan.transform_up(|node| {
         Ok(match without_statistics_bounds(&node) {
             Some(scan) => Transformed::yes(scan),
@@ -685,6 +692,7 @@ pub(crate) fn kept_here(
     workers: &[WorkerInfo],
     plan: &Arc<dyn ExecutionPlan>,
     options: &DistributedOptions,
+    codecs: &ExecutionCodecs,
 ) -> Result<Option<Unplaced>> {
     if workers.is_empty() {
         return Ok(Some(Unplaced::NoWorkers));
@@ -697,18 +705,21 @@ pub(crate) fn kept_here(
     if small_write(plan, options.single_worker_threshold)? {
         return Ok(Some(Unplaced::SmallWrite));
     }
-    if !reads_table_files(plan)? {
+    if !reads_splittable_input(plan, codecs)? {
         return Ok(Some(Unplaced::NoFiles));
     }
     Ok(None)
 }
 
-/// Whether `plan` reads table files that a stage could split between workers: a Parquet scan
-/// with files.
-fn reads_table_files(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+/// Whether a stage could split files or provider-defined units between workers.
+fn reads_splittable_input(plan: &Arc<dyn ExecutionPlan>, codecs: &ExecutionCodecs) -> Result<bool> {
     plan.exists(|node| {
         Ok(parquet_scan(node)
-            .is_some_and(|(config, _)| config.file_groups.iter().any(|group| !group.is_empty())))
+            .is_some_and(|(config, _)| config.file_groups.iter().any(|group| !group.is_empty()))
+            || matches!(
+                codecs.placement(node.as_ref()),
+                Some(ExecutionPlacement::Scan(_))
+            ))
     })
 }
 
@@ -721,7 +732,14 @@ pub(crate) fn classify(
     plan: &Arc<dyn ExecutionPlan>,
     options: &DistributedOptions,
 ) -> Result<Classification> {
-    if kept_here(&compatible_workers(cluster), plan, options)?.is_some() {
+    if kept_here(
+        &compatible_workers(cluster),
+        plan,
+        options,
+        cluster.codecs(),
+    )?
+    .is_some()
+    {
         return Ok(Classification::local());
     }
     let workers = expected_workers(cluster, plan, options)?;
@@ -746,7 +764,12 @@ fn expected_workers(
     if workers.len() <= 1 || effects(plan)? != Effects::None {
         return Ok(workers.len());
     }
-    let Some(scans) = SingleWorkerScans::of(plan, options.replicated_rows_inline_max_size)? else {
+    let Some(scans) = SingleWorkerScans::with_codecs(
+        plan,
+        options.replicated_rows_inline_max_size,
+        cluster.codecs(),
+    )?
+    else {
         return Ok(workers.len());
     };
     // After pruning, placement no longer takes the few ranges left for few.
@@ -791,6 +814,22 @@ fn single_worker_ranking(
     options: &DistributedOptions,
     weighing: Weighing,
 ) -> Weighed {
+    // A provider's only unit cannot be divided even for a large scan. For small
+    // whole plans, prefer the largest unit's owner without inventing Parquet reads.
+    if let Some(unit) = scans.largest_unit {
+        if !small && scans.ranges() > 1 {
+            return Weighed::default();
+        }
+        let ranking = ranked_workers(workers, &unit.locality, 0)
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| (w, if i == 0 { unit.bytes } else { 0 }))
+            .collect();
+        return Weighed {
+            ranking: Some(ranking),
+            ..Default::default()
+        };
+    }
     if !small {
         return Weighed::default();
     }
@@ -842,6 +881,8 @@ struct Weighed {
     work: Option<u64>,
     /// Confirmed core seconds of the complete scan, when used instead of the decode rate.
     measured: Option<f64>,
+    /// This decision relies on shared file pages, not worker block caches.
+    shared_pages: bool,
 }
 
 /// The stages that `plan` runs in on every worker if it is spread over them: one, and one more
@@ -1011,6 +1052,21 @@ fn whole_or_spread<'a>(
     } else {
         placement::Distribution::Bytes(split::load_bound(options.fanout_load_bound, peer_reads))
     };
+    // Only a confirmed price for an isolated scan can use the host's page cache.
+    // Keep the ordinary locality estimate for unmeasured work and under load.
+    let fetch = if peer_reads {
+        spread::Fetch::Peer
+    } else if measured.is_some()
+        // If even one worker can start every range at once, the extra tasks
+        // may duplicate setup without adding any scan parallelism. Leave the
+        // ordinary switching cost in place for those scans.
+        && workers.iter().all(|worker| splits.len() > worker.cores as usize)
+        && scan.is_some_and(|(_, scans)| scans.shares_page_cache(workers))
+    {
+        spread::Fetch::PageCache
+    } else {
+        spread::Fetch::Store
+    };
     let (choice, idle, memory) = spread::choose(
         splits,
         decoded,
@@ -1020,19 +1076,21 @@ fn whole_or_spread<'a>(
         &recent,
         cluster.locality(),
         previous,
-        peer_reads,
+        fetch,
         measured,
     );
     if weighing == Weighing::Place {
         cluster.remember_choice(ranges, measured.and(work), memory);
     }
-    let ranking = match choice {
-        spread::Choice::Whole(ranking) => Some(ranking),
-        spread::Choice::Spread => None,
+    let (ranking, shared_pages) = match choice {
+        spread::Choice::Whole(ranking) => (Some(ranking), false),
+        spread::Choice::Spread => (None, false),
+        spread::Choice::SharedPages => (None, true),
     };
     Weighed {
         work,
         measured,
+        shared_pages,
         ranking,
         idle,
         scan_node: None,
@@ -1435,15 +1493,14 @@ impl<'a> StagePlanner<'a> {
             _ => None,
         };
         let stage = match top {
-            Some(top) if !uses_scalar_subquery(plan)? => self
-                .leaf_scans(top)
-                .map(|partitioned| StagePlan::Leaf { plan, partitioned }),
+            Some(top) if !uses_scalar_subquery(plan)? => self.leaf_stage(plan, top),
             _ => self.stage_plan(plan)?,
         };
         match stage {
             Some(StagePlan::Leaf { plan, partitioned }) => {
                 self.leaf_gather(plan, &partitioned, gather)
             }
+            Some(StagePlan::Extension { plan, scan }) => self.extension_gather(plan, scan, gather),
             Some(StagePlan::Intermediate {
                 plan,
                 inputs,
@@ -1577,23 +1634,38 @@ impl<'a> StagePlanner<'a> {
         *self.refusal.borrow_mut() = Some(why);
     }
 
-    /// The scans whose files a leaf stage of `plan` splits between workers, if it qualifies.
-    fn leaf_scans<'p>(&self, plan: &'p Arc<dyn ExecutionPlan>) -> Option<Vec<PartitionedScan<'p>>> {
+    /// A leaf stage and its partitioned inputs, looking below a fetched top-N if present.
+    fn leaf_stage<'p>(
+        &self,
+        plan: &'p Arc<dyn ExecutionPlan>,
+        input: &'p Arc<dyn ExecutionPlan>,
+    ) -> Option<StagePlan<'p>> {
         let mut leaf = StageInputs::carrying(self.options.replicated_rows_inline_max_size);
-        let why = if !leaf_qualifies(plan, &mut leaf) {
+        leaf.codecs = Some(Arc::clone(self.query.cluster.codecs()));
+        let why = if !leaf_qualifies(input, &mut leaf) {
             leaf.refused
                 .take()
                 .unwrap_or_else(|| WhyNot::of(Reason::Operator))
+        } else if leaf.replicated_bytes > self.options.replicated_scan_max_size {
+            WhyNot::of(Reason::ReplicatedBytes)
+        } else if let Some(scan) = leaf.extension {
+            // Different providers' units have no common key-group contract. Writers size
+            // their output partitions from file assignments, which these scans do not have.
+            if leaf.partitioned.is_empty() && !qualify::is_writer(plan) {
+                return Some(StagePlan::Extension { plan, scan });
+            }
+            WhyNot::of(Reason::Operator)
         } else if !leaf.has_files() {
             WhyNot::of(Reason::NoFiles)
         } else if !leaf.disjoint() {
             WhyNot::of(Reason::OverlappingScans)
         } else if key_groups(&leaf.partitioned).is_none() {
             WhyNot::of(Reason::KeyGroups)
-        } else if leaf.replicated_bytes > self.options.replicated_scan_max_size {
-            WhyNot::of(Reason::ReplicatedBytes)
         } else {
-            return Some(leaf.partitioned);
+            return Some(StagePlan::Leaf {
+                plan,
+                partitioned: leaf.partitioned,
+            });
         };
         self.refuse(why);
         None
@@ -1618,14 +1690,15 @@ impl<'a> StagePlanner<'a> {
             self.refuse(WhyNot::of(Reason::Effect));
             return Ok(None);
         }
-        if let Some(partitioned) = self.leaf_scans(plan) {
-            return Ok(Some(StagePlan::Leaf { plan, partitioned }));
+        if let Some(stage) = self.leaf_stage(plan, plan) {
+            return Ok(Some(stage));
         }
         // Why the plan is no leaf stage stands unless it is an intermediate stage's.
         let Some(mut partitions) = self.shuffle_partitions else {
             return Ok(None);
         };
         let mut intermediate = StageInputs::carrying(self.options.replicated_rows_inline_max_size);
+        intermediate.codecs = Some(Arc::clone(self.query.cluster.codecs()));
         let qualifies = intermediate_qualifies(plan, &mut intermediate);
         if intermediate.exchanges.is_empty() {
             return Ok(None);
@@ -1684,11 +1757,14 @@ impl<'a> StagePlanner<'a> {
         &self,
         plan: &Arc<dyn ExecutionPlan>,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if effects(plan)? != Effects::None || runs_in_process(plan)? {
+        if effects(plan)? != Effects::None || runs_in_process(plan, self.query.cluster.codecs())? {
             return Ok(None);
         }
-        let Some(scans) =
-            SingleWorkerScans::of(plan, self.options.replicated_rows_inline_max_size)?
+        let Some(scans) = SingleWorkerScans::with_codecs(
+            plan,
+            self.options.replicated_rows_inline_max_size,
+            self.query.cluster.codecs(),
+        )?
         else {
             return Ok(None);
         };
@@ -1750,7 +1826,7 @@ impl<'a> StagePlanner<'a> {
         let root = GatherMode::Union { fetch: None }.on_worker(Arc::clone(plan));
         let file_tables = self.file_tables(&root);
         let owned_ranges = self.owned_ranges(&root, None);
-        let Some(encoded) = encode_stage(Arc::clone(&root), self.build_session)? else {
+        let Some(encoded) = self.encode_stage(Arc::clone(&root), &HashSet::new())? else {
             return Ok(None);
         };
         let placement = Placement::Balanced {
@@ -1823,6 +1899,9 @@ struct SingleWorkerScans<'a> {
     bytes_before: u64,
     /// The bytes of the evaluated builds' rows the plan carries.
     build_bytes: u64,
+    /// Provider partitions are never subdivided into file ranges.
+    unit_count: usize,
+    largest_unit: Option<&'a ScanUnit>,
     /// The ranges of each scan, by node to distinguish different reads of the same file.
     splits: Vec<(usize, Vec<Split>)>,
     /// The scans' files, each with the URL of the object store it is read through.
@@ -1831,7 +1910,34 @@ struct SingleWorkerScans<'a> {
 
 impl<'a> SingleWorkerScans<'a> {
     fn ranges(&self) -> usize {
-        self.splits.iter().map(|(_, splits)| splits.len()).sum()
+        self.unit_count
+            + self
+                .splits
+                .iter()
+                .map(|(_, splits)| splits.len())
+                .sum::<usize>()
+    }
+
+    /// Workers on one host share the kernel page cache for local files. Use their
+    /// advertised mesh addresses as a placement hint, leaving unknown hosts out.
+    fn shares_page_cache(&self, workers: &[WorkerInfo]) -> bool {
+        if self.files.is_empty() || !self.files.iter().all(|&(url, _)| url == "file:///") {
+            return false;
+        }
+        let mut hosts = workers.iter().map(|worker| {
+            worker
+                .address
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|addr| addr.ip())
+        });
+        let Some(Some(first)) = hosts.next() else {
+            return false;
+        };
+        !first.is_unspecified()
+            && hosts.all(|host| {
+                host.is_some_and(|ip| ip == first || (first.is_loopback() && ip.is_loopback()))
+            })
     }
 
     /// The bytes placement weighs these scans by: what their joins see, the scans as their own
@@ -1863,7 +1969,17 @@ impl<'a> SingleWorkerScans<'a> {
     /// The scans of `plan`, or `None` if one of its leaves needs the coordinator. Rows held in
     /// memory ride in the plan up to `rows_inline_max` bytes, counted as a build's rows.
     fn of(plan: &'a Arc<dyn ExecutionPlan>, rows_inline_max: usize) -> Result<Option<Self>> {
+        Self::with_codecs(plan, rows_inline_max, &crate::extension::BUILTINS)
+    }
+
+    fn with_codecs(
+        plan: &'a Arc<dyn ExecutionPlan>,
+        rows_inline_max: usize,
+        codecs: &ExecutionCodecs,
+    ) -> Result<Option<Self>> {
         let mut scans = Self {
+            unit_count: 0,
+            largest_unit: None,
             bytes: 0,
             pruned: false,
             bytes_before: 0,
@@ -1886,6 +2002,22 @@ impl<'a> SingleWorkerScans<'a> {
                     return Ok(TreeNodeRecursion::Stop);
                 }
                 scans.build_bytes += bytes;
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            if let Some(ExecutionPlacement::Scan(scan)) = codecs.placement(node.as_ref()) {
+                if seen.insert(node_id(node)) {
+                    scans.unit_count += scan.units().len();
+                    for unit in scan.units() {
+                        scans.bytes = scans.bytes.saturating_add(unit.bytes);
+                        scans.bytes_before = scans.bytes_before.saturating_add(unit.bytes);
+                        if scans
+                            .largest_unit
+                            .is_none_or(|largest| unit.bytes > largest.bytes)
+                        {
+                            scans.largest_unit = Some(unit);
+                        }
+                    }
+                }
                 return Ok(TreeNodeRecursion::Continue);
             }
             if !is_shippable_leaf(node) {

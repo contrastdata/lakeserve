@@ -218,6 +218,9 @@ impl FileRows {
         let paths = paths.as_string::<i32>();
         let sizes = batch_column(batch, FILE_SIZE)?;
         let sizes = sizes.as_primitive::<UInt64Type>();
+        let indexes = batch
+            .column_by_name(super::list_files::TEXT_INDEX)
+            .map(|column| column.as_binary::<i32>());
         let rows = batch_column(batch, RECORD_COUNT)?;
         let rows = rows.as_primitive::<UInt64Type>();
         let statistics = self
@@ -296,6 +299,14 @@ impl FileRows {
                 // Iceberg's bounds hold for every row of the file, though the statistics are
                 // inexact: a join's keys may rule the file out by them.
                 file.extensions.insert(FileBounds(statistics));
+                if let Some(indexes) = indexes
+                    && !indexes.is_null(row)
+                    && let Ok(index) = serde_json::from_slice::<crate::equality_index::TextIndex>(
+                        indexes.value(row),
+                    )
+                {
+                    file.extensions.insert(index.attach(&self.store_ctx));
+                }
                 if let Some(table) = &self.scan_table {
                     file.extensions.insert(table.clone());
                 }

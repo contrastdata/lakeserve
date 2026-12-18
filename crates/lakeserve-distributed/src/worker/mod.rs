@@ -35,8 +35,8 @@ use tokio_util::sync::CancellationToken;
 use self::cpu::CpuWatch;
 use self::grants::WorkerGrants;
 use self::task::run_task;
+use crate::ExecutionCodecs;
 use crate::error::fail_stream;
-use crate::fingerprint::build_fingerprint;
 use crate::ipc::BatchEncoder;
 use crate::load::WorkerLoad;
 use crate::peer_blocks::{BlockServer, PeerBlocks};
@@ -143,7 +143,11 @@ pub async fn run_worker_until(
         id: options.id,
         address: SocketAddr::new(host, listener.local_addr()?.port()).to_string(),
         cores: resources.cores as u32,
-        build_fingerprint: build_fingerprint(),
+        build_fingerprint: state
+            .config()
+            .get_extension::<ExecutionCodecs>()
+            .unwrap_or_default()
+            .fingerprint(),
         coordinators: resources.coordinators,
         memory_limit: resources.query_memory,
         spill_bytes: resources.spill_bytes,
@@ -548,6 +552,7 @@ mod block_read_tests {
             size: meta.size,
             e_tag: e_tag.map(str::to_owned),
             range,
+            budget: None,
         };
         let e_tag = meta.e_tag.as_deref();
         assert!(e_tag.is_some());
@@ -641,6 +646,7 @@ mod block_read_tests {
             size: meta.size,
             e_tag: meta.e_tag.clone(),
             range: range.clone(),
+            budget: None,
         };
         // A piece steering may move to `a`: `b`, its owner, which holds nothing yet, declines
         // rather than fetch, and is asked again next time.
@@ -741,6 +747,7 @@ mod block_read_tests {
             size: meta.size,
             e_tag: meta.e_tag.clone(),
             range: 0..(2 << 20),
+            budget: None,
         };
         let failed = blocks.read(read()).unwrap().answer.await;
         assert!(failed.is_err_and(|e| !e.is::<lakeserve_storage::PeerDeclined>()));

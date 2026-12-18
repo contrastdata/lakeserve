@@ -13,7 +13,7 @@ use std::future::Future;
 use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
 use ring::hmac;
@@ -226,6 +226,14 @@ impl Sender {
         }
     }
 
+    /// Sends a frame of stream data ahead of the data queued before it, as a control frame is.
+    pub(crate) async fn send_ahead(&self, frame: Frame) -> MeshResult<()> {
+        if self.shutdown.is_cancelled() {
+            return Err(MeshError::Closed);
+        }
+        (self.control.send(frame).await).map_err(|_| MeshError::Closed)
+    }
+
     pub(crate) async fn send(&self, frame: Frame) -> MeshResult<()> {
         if self.shutdown.is_cancelled() {
             return Err(MeshError::Closed);
@@ -410,6 +418,8 @@ async fn write_frames(
     shutdown: CancellationToken,
 ) {
     let mut frames = Vec::with_capacity(WRITE_FRAMES);
+    // Whether the connection carried metered bytes yet.
+    let mut metered = false;
     loop {
         let frame = tokio::select! {
             biased;
@@ -434,10 +444,40 @@ async fn write_frames(
             log::debug!("mesh write failed: {e}");
             break;
         }
+        let now = Instant::now();
+        for frame in &mut frames {
+            if frame.charge.is_some() {
+                if !metered {
+                    metered = true;
+                    keep_few_unsent(&socket);
+                }
+                frame.charge.written(now);
+            }
+        }
         frames.clear();
     }
     shutdown.cancel();
     let _ = socket.shutdown().await;
+}
+
+/// The unsent bytes a socket that carries metered streams keeps: few, so that written is close to
+/// sent, and what is queued after waits in the connection's queues, where a meter counts it and a
+/// control frame overtakes it, rather than in the socket. Enough to keep a link of tens of
+/// gigabits busy between two writes.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const METERED_UNSENT: u32 = 512 << 10;
+
+/// Keeps the socket's unsent bytes to [`METERED_UNSENT`], where the system can.
+fn keep_few_unsent(socket: &OwnedWriteHalf) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let stream: &TcpStream = socket.as_ref();
+        if let Err(e) = socket2::SockRef::from(stream).set_tcp_notsent_lowat(METERED_UNSENT) {
+            log::debug!("cannot keep a mesh socket's unsent bytes low: {e}");
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = socket;
 }
 
 /// Writes `frames` with as few system calls as the socket takes, each payload from where it lies.
@@ -471,6 +511,7 @@ mod tests {
 
     use super::*;
     use crate::frame::HEADER_LEN;
+    use crate::meter::{Charge, SendMeter};
 
     async fn pair(
         client_secret: &[u8],
@@ -569,6 +610,46 @@ mod tests {
             data += 1;
         }
         writer.await.unwrap();
+    }
+
+    /// Queues `frames` data frames of 256 KiB on stream 1 of `connection`, counted by `meter`.
+    async fn queue_metered(connection: &Connection, meter: &Arc<SendMeter>, frames: usize) {
+        for _ in 0..frames {
+            let mut frame = Frame::new(FrameKind::Data, 1, vec![0u8; 256 << 10]);
+            frame.charge = Charge::new(meter, 256 << 10);
+            connection.sender.send(frame).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_sent_ahead_overtakes_queued_data_and_a_meter_counts_it_until_written() {
+        let (client, server) = pair(b"secret", b"secret").await;
+        let (client, mut server) = (client.unwrap(), server.unwrap());
+        let meter = Arc::new(SendMeter::new());
+        // 64 MiB, more than the sockets hold while the server reads nothing.
+        queue_metered(&client, &meter, 256).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let waiting = meter.backlog();
+        assert!(waiting > 16 << 20, "{waiting}");
+        let ahead = Frame::new(FrameKind::Data, 3, vec![7u8]);
+        client.sender.send_ahead(ahead).await.unwrap();
+        let mut before = 0;
+        loop {
+            let frame = server.incoming.next().await.unwrap();
+            if frame.stream == 3 {
+                break;
+            }
+            before += 1;
+        }
+        // It went out after what had left the queue, not after what waited in it.
+        assert!(
+            before < 256 - waiting as usize / (256 << 10) + 8,
+            "{before}"
+        );
+        for _ in before..256 {
+            server.incoming.next().await.unwrap();
+        }
+        assert_eq!(meter.backlog(), 0);
     }
 
     #[tokio::test]

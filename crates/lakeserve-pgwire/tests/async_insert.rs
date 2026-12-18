@@ -2514,19 +2514,29 @@ fn expansion_is_bounded_across_representations_and_never_enqueues_partial_rows()
 
 #[test]
 fn staged_producers_and_an_ordinary_statement_share_one_commit() {
+    check_mixed_publication(true);
+}
+
+#[test]
+fn producer_checkpoints_do_not_force_a_separate_job() {
+    check_mixed_publication(false);
+}
+
+fn check_mixed_publication(staged: bool) {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path(), Duration::ZERO, 16 << 20);
     let path = dir.path().to_path_buf();
     run(&config, || {
         with_server_counting(Arc::clone(&config), |at, _, inserts| async move {
             let client = connect(at.pg).await;
+            let threshold = u8::from(staged);
             client
-                .batch_execute(
+                .batch_execute(&format!(
                     "CREATE TABLE events (id BIGINT) USING iceberg TBLPROPERTIES (\
-                 'lakeserve.ingest.write-bytes'='1',\
+                 'lakeserve.ingest.write-bytes'='{threshold}',\
                  'lakeserve.ingest.batch-wait-ms'='30000',\
                  'lakeserve.ingest.batch-statements'='3')",
-                )
+                ))
                 .await
                 .unwrap();
             let meta = latest_metadata(&path, "events");
@@ -2541,7 +2551,7 @@ fn staged_producers_and_an_ordinary_statement_share_one_commit() {
             let body = br#"{"id":1}"#;
             let send = a.clone();
             let first = tokio::spawn(async move { ingest(at.http, &send, &[NDJSON], body).await });
-            while inserts.stats().writer_jobs == 0 {
+            while inserts.stats().statements == 0 || (staged && inserts.stats().writer_jobs == 0) {
                 assert!(!first.is_finished());
                 tokio::task::yield_now().await;
             }
@@ -2560,6 +2570,8 @@ fn staged_producers_and_an_ordinary_statement_share_one_commit() {
             assert_eq!(value(&client, "SELECT count(*) FROM events").await, "3");
             assert_eq!(snapshots(&path, "events").len(), 1);
             assert_eq!(inserts.stats().statements, 3);
+            assert_eq!(inserts.stats().writer_jobs > 0, staged);
+            assert_eq!(inserts.stats().staged_commits, u64::from(staged));
             assert_eq!(inserts.stats().buffered_bytes, 0);
         })
     });
