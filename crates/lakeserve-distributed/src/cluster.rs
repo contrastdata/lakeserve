@@ -515,6 +515,10 @@ impl Cluster {
             .collect()
     }
 
+    pub(crate) fn compression(&self) -> lakeserve_mesh::MeshCompression {
+        self.0.coordinator.compression
+    }
+
     pub(crate) fn codecs(&self) -> &Arc<crate::ExecutionCodecs> {
         &self.0.codecs
     }

@@ -6,7 +6,7 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MeshConfig {
-    /// How a worker compresses the batches it sends to other nodes.
+    /// How this node compresses the Arrow batches it sends to other nodes.
     pub compression: MeshCompression,
     /// The connections a worker keeps to each other worker, over which it spreads the exchange
     /// streams it reads from that worker. Cloud networks cap the bandwidth of one connection

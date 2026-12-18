@@ -262,7 +262,14 @@ job keeps its planned writer count. Adding workers does not split one
 table's buffer or create extra files per worker. A single busy table still
 writes one job at a time.
 
-Transferring rows costs CPU and bandwidth. Check the insert rate, latency,
+The coordinator's [`mesh.compression`](configuration.md#mesh) controls compression
+of the batches it sends to a writer. It defaults to `none`. On a bandwidth-limited
+link, try `lz4` or `zstd` for repetitive data. Compression costs coordinator CPU
+and can slow down inserts on a fast link or with poorly compressible values.
+Workers can use a different setting for their outgoing batches. Parquet compression
+is a [separate choice](iceberg.md#buffered-writes).
+
+Check the insert rate, latency,
 file sizes and snapshots per table before enabling this for a workload.
 Faster writers can drain a queue sooner, leaving fewer rows for each file
 and snapshot. Use the [table batching settings](#batching-by-table) to
