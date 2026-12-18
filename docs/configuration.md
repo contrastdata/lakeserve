@@ -401,7 +401,7 @@ The mesh carries data between the nodes of a cluster (see [deploying](deploying.
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `mesh.compression` | `none` | Compression of the batches a worker sends to other nodes: `none`, `lz4` or `zstd`. | Experimental |
+| `mesh.compression` | `none` | Compression of Arrow batches sent by this node, including [buffered writes](ingest.md#where-a-cluster-buffers) sent by a coordinator. Choose `none`, `lz4` or `zstd`. | Experimental |
 
 ## PostgreSQL
 

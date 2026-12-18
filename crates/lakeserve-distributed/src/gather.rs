@@ -867,11 +867,11 @@ impl TaskStream {
             }
         }
         self.upload = match &task.write_input {
-            Some(input) => Some(Box::pin(
-                input
-                    .clone()
-                    .send(receiver.offer_input()?, Arc::clone(&self.context)),
-            )),
+            Some(input) => Some(Box::pin(input.clone().send(
+                receiver.offer_input()?,
+                Arc::clone(&self.context),
+                self.query.cluster.compression(),
+            ))),
             None => None,
         };
         self.instances = instances;

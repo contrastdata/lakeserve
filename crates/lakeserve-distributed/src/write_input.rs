@@ -34,11 +34,12 @@ impl Source {
         self,
         request: oneshot::Receiver<StreamSender>,
         context: Arc<TaskContext>,
+        compression: MeshCompression,
     ) {
         let Ok(mut sender) = request.await else {
             return;
         };
-        match self.upload(&mut sender, context).await {
+        match self.upload(&mut sender, context, compression).await {
             Ok(()) => {
                 let _ = sender.finish().await;
             }
@@ -48,8 +49,13 @@ impl Source {
         }
     }
 
-    async fn upload(&self, sender: &mut StreamSender, context: Arc<TaskContext>) -> Result<()> {
-        let encoder = BatchEncoder::new(MeshCompression::None);
+    async fn upload(
+        &self,
+        sender: &mut StreamSender,
+        context: Arc<TaskContext>,
+        compression: MeshCompression,
+    ) -> Result<()> {
+        let encoder = BatchEncoder::new(compression);
         let mut input = self.scan.execute(0, context)?;
         while let Some(batch) = input.next().await {
             let batch = batch?;
