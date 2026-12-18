@@ -364,6 +364,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_streams_first_short_message_goes_ahead_and_metered_data_is_counted() {
+        let ((consumer, _), (_producer, mut control)) = pair().await;
+        let (mut receiver, mut sender) = start(&consumer, &mut control).await;
+        let meter = Arc::new(crate::SendMeter::new());
+        sender.meter(&meter);
+        let body = Bytes::from(vec![5u8; 3 << 20]);
+        receiver.expect(2 + body.len() as u64).await.unwrap();
+        sender.send_ahead(Bytes::from_static(&[1])).await.unwrap();
+        // Not the first message: sent in turn, after the body.
+        sender.send(body.clone()).await.unwrap();
+        sender.send_ahead(Bytes::from_static(&[2])).await.unwrap();
+        sender.finish().await.unwrap();
+        assert_eq!(receiver.next().await.unwrap().unwrap(), &[1u8][..]);
+        assert_eq!(receiver.next().await.unwrap().unwrap(), body);
+        assert_eq!(receiver.next().await.unwrap().unwrap(), &[2u8][..]);
+        assert!(receiver.next().await.is_none());
+        // Received, so written.
+        assert_eq!(meter.backlog(), 0);
+    }
+
+    #[tokio::test]
     async fn only_a_clean_end_delivers_a_trailer() {
         let ((consumer, _), (_producer, mut control)) = pair().await;
         let (mut receiver, mut sender) = start(&consumer, &mut control).await;

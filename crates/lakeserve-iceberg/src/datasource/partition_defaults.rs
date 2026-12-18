@@ -85,7 +85,7 @@ impl IdentityPartitionDefaults {
         Ok(Self(defaults))
     }
 
-    fn field(&self, field: &Field) -> Result<Field> {
+    pub(crate) fn field(&self, field: &Field) -> Result<Field> {
         let mut field = field.clone();
         if let DataType::Struct(fields) = field.data_type() {
             let fields = fields
@@ -355,6 +355,9 @@ fn retain_planning_extensions(file: &mut PartitionedFile, by_start: bool) {
     let frequencies = file.extensions.get_arc::<ValueFrequencies>();
     let groups = file.extensions.get_arc::<ColumnGroupStatistics>();
     let candidates = file.extensions.get_arc::<ParquetRowSelection>();
+    let required = file
+        .extensions
+        .get_arc::<lakeserve_common_datafusion::scan::RequiredRowSelection>();
     if let (Some(candidates), Some(metadata)) = (&candidates, &metadata)
         && by_start
         && file.range.is_none()
@@ -381,6 +384,9 @@ fn retain_planning_extensions(file: &mut PartitionedFile, by_start: bool) {
     }
     if let Some(candidates) = candidates {
         file.extensions.insert_arc(candidates);
+    }
+    if let Some(required) = required {
+        file.extensions.insert_arc(required);
     }
     if let Some(selection) = selection {
         file.extensions.insert_arc(selection);

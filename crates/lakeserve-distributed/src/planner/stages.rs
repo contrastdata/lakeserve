@@ -106,6 +106,16 @@ impl Producers {
 }
 
 impl StagePlanner<'_> {
+    /// A split using shared file pages does not put them in another worker's
+    /// block cache. Recording that affinity would make unrelated scans reuse
+    /// an idle-only choice even after CPU learning stops under load.
+    pub(super) fn shared_pages(&self, node: usize) -> bool {
+        self.single_scan
+            .borrow()
+            .as_ref()
+            .is_some_and(|saved| saved.shared_pages && saved.scan_node == Some(node))
+    }
+
     /// The gather of a leaf stage placed where its scans' splits are; `None` if it cannot be
     /// encoded.
     pub(super) fn leaf_gather(
@@ -144,6 +154,7 @@ impl StagePlanner<'_> {
             .collect();
         let (mut assignments, writers): (Vec<_>, Vec<_>) = assignments.into_iter().unzip();
         let steering = self.steer_leaf(plan, partitioned, &mut assignments)?;
+        let shared_pages = matches!(partitioned, [scan] if self.shared_pages(scan.node));
         let steered = steering.marks.into_iter().zip(steering.tasks);
         for (((assignment, writers), sized), (marks, steering)) in
             assignments.into_iter().zip(writers).zip(sized).zip(steered)
@@ -163,7 +174,11 @@ impl StagePlanner<'_> {
             let worker = assignment.worker;
             // The ranges the task reads from the start; those of its tail are recorded as read by
             // the worker that is given them.
-            let reads = assignment.reads();
+            let reads = if shared_pages {
+                Arc::from([])
+            } else {
+                assignment.reads()
+            };
             let stage = self.with_steered_splits(plan, partitioned, assignment, &marks)?;
             let owned_ranges = self.owned_ranges(&stage, Some(worker));
             let stage = match writers {

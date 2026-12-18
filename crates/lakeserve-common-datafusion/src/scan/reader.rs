@@ -61,6 +61,10 @@ impl LocalParquetReaderFactory {
 #[derive(Clone)]
 pub struct ParquetReaderFactoryProvider {
     pub create: Arc<CreateParquetReaderFactory>,
+    /// Whether the reader manages remote read sharing and prefetching itself.
+    /// An ordinary reader that only combines ranges within a request leaves
+    /// both sharing and parallel reads to the execution engine.
+    pub manages_io: bool,
     /// What creates those of the scans that read more than these bytes, if it differs.
     pub large_scans: Option<(u64, Arc<CreateParquetReaderFactory>)>,
     /// The bytes that scans reading through these factories keep in flight between them, as the
@@ -707,6 +711,7 @@ mod tests {
         assert!(reads.page_cache(&file).is_some());
         let config = config.with_extension(Arc::new(ParquetReaderFactoryProvider {
             create: Arc::new(|_, _, _| Arc::new(Ahead(2))),
+            manages_io: true,
             large_scans: Some((1, Arc::new(|_, _, _| Arc::new(Ahead(4))))),
             bytes_in_flight: None,
             read_room: None,

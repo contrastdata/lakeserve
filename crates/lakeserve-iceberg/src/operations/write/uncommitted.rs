@@ -102,6 +102,12 @@ impl lakeserve_source::lakesource::StagedTableMetadata for UncommittedFiles {
 }
 
 impl UncommittedFiles {
+    /// Transfer the files and their in-flight registrations into a single commit.
+    pub(crate) fn append(&mut self, mut other: Self) {
+        debug_assert!(!self.submitted && !other.submitted);
+        self.files.append(&mut other.files);
+    }
+
     pub(crate) fn checkpoint(&self) -> usize {
         self.files.len()
     }

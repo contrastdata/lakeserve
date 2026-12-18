@@ -20,6 +20,7 @@ pub(super) fn prepare_reference(
     let mut prepared = PreparedSnapshotOperation {
         requirements: vec![],
         updates: vec![],
+        staged: Default::default(),
         manifests: vec![],
         output: RecordBatch::new_empty(schema),
         changed: false,

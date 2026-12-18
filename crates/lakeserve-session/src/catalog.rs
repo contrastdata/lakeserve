@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +30,7 @@ use secrecy::{ExposeSecret, SecretString};
 #[derive(Default)]
 pub struct SharedCatalogProviders {
     providers: Mutex<HashMap<String, Arc<dyn CatalogProvider>>>,
+    additional: Vec<Arc<dyn CatalogProvider>>,
     /// How Iceberg catalogs read and write their tables' metadata files.
     metadata_files: Option<Arc<TableMetadataFiles>>,
     /// Creates the catalogs of the types that the server's composition supplies.
@@ -66,10 +67,33 @@ impl SharedCatalogProviders {
         factories: Vec<Arc<dyn CatalogProviderFactory>>,
     ) -> Self {
         Self {
+            additional: vec![],
             providers: Mutex::default(),
             metadata_files: Some(Arc::new(metadata_files)),
             factories,
         }
+    }
+
+    pub(crate) fn with_catalogs(
+        mut self,
+        config: &AppConfig,
+        additional: Vec<Arc<dyn CatalogProvider>>,
+    ) -> Result<Self> {
+        let mut names: HashSet<_> = config
+            .catalog
+            .list
+            .iter()
+            .map(|c| c.name().to_lowercase())
+            .collect();
+        names.insert(SYSTEM_CATALOG_NAME.to_lowercase());
+        for provider in &additional {
+            let name = provider.get_name();
+            if name.trim().is_empty() || !names.insert(name.to_lowercase()) {
+                return plan_err!("invalid or duplicate catalog name: '{name}'");
+            }
+        }
+        self.additional = additional;
+        Ok(self)
     }
 
     fn get_or_try_create(
@@ -104,7 +128,11 @@ pub fn create_catalog_manager(
         .map(|catalog| catalog_provider(catalog, &runtime, &cache_manager, shared))
         .collect::<CatalogResult<HashMap<_, _>>>()
         .map_err(|e| plan_datafusion_err!("failed to create catalog: {e}"))?;
+    // Extra catalogs do not make a single configured default ambiguous.
     let default_catalog = default_catalog_name(config, &catalogs)?;
+    for provider in &shared.additional {
+        catalogs.insert(provider.get_name().to_owned(), Arc::clone(provider));
+    }
     if catalogs
         .insert(
             SYSTEM_CATALOG_NAME.to_string(),
@@ -137,6 +165,16 @@ pub fn prepare_catalogs(
     cache_manager: &CatalogCacheManager,
     shared: &SharedCatalogProviders,
 ) -> Result<()> {
+    let prepare = |name: String, provider: Arc<dyn CatalogProvider>| {
+        runtime.io().spawn(async move {
+            if let Err(e) = provider.prepare().await {
+                log::warn!("catalog {name} is not prepared for its first request: {e}");
+            }
+        });
+    };
+    for provider in &shared.additional {
+        prepare(provider.get_name().to_owned(), Arc::clone(provider));
+    }
     for catalog in &config.catalog.list {
         if !matches!(
             catalog,
@@ -146,11 +184,7 @@ pub fn prepare_catalogs(
         }
         let (name, provider) = catalog_provider(catalog, runtime, cache_manager, shared)
             .map_err(|e| plan_datafusion_err!("failed to create catalog: {e}"))?;
-        runtime.io().spawn(async move {
-            if let Err(e) = provider.prepare().await {
-                log::warn!("catalog {name} is not prepared for its first request: {e}");
-            }
-        });
+        prepare(name, provider);
     }
     Ok(())
 }
@@ -432,6 +466,30 @@ mod tests {
     use lakeserve_common::config::{AppConfig, CatalogCacheConfig, CatalogType};
 
     use super::*;
+
+    #[test]
+    fn added_catalogs_cannot_shadow_configured_system_or_other_added_catalogs() {
+        let mut config = AppConfig::load(None).unwrap();
+        config.catalog.list = vec![iceberg_rest_config("lake", CatalogCacheConfig::default())];
+        let provider = |name: &str| -> Arc<dyn CatalogProvider> {
+            Arc::new(MemoryCatalogProvider::new(
+                name.into(),
+                vec!["default"].try_into().unwrap(),
+                None,
+            ))
+        };
+        for extra in [
+            vec![provider("Lake")],
+            vec![provider("system")],
+            vec![provider("other"), provider("other")],
+        ] {
+            assert!(
+                SharedCatalogProviders::default()
+                    .with_catalogs(&config, extra)
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn a_table_load_takes_the_catalog_types_time_limit_unless_one_is_set() {

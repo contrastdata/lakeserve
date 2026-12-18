@@ -17,21 +17,21 @@ use tantivy::schema::{
 };
 use tantivy::store::StoreWriter;
 use tantivy::tokenizer::{MAX_TOKEN_LEN, SimpleTokenizer, TokenizerManager};
-use tantivy::{Index, SegmentReader, TantivyDocument};
+use tantivy::{HasLen, Index, TantivyDocument};
 
-use super::codec::{Layout, MAX_ROWS};
+use super::codec::Layout;
 use super::writer::reserve;
 use super::{Analyzer, IndexedField, inverted};
 
+mod stack;
+
+const MAX_POSITIONS: usize = 65_536;
 const NULL: u32 = u32::MAX;
 const MAX_INPUT_BYTES: usize = 256 << 20;
 pub(super) const MAX_BUILD_BYTES: usize = 768 << 20;
-// A default-size Parquet file can include nine or more runs. Only the
-// final merge, after all input strings have been released, needs room
-// for both compressed copies and Tantivy's document maps. The ceiling
-// includes the compressed runs still charged to the query pool.
-const MAP_BYTES_PER_ROW: usize = 16;
-const MAX_MERGE_BYTES: usize = 4 * inverted::MAX_PAYLOAD + MAX_ROWS * MAP_BYTES_PER_ROW;
+// The final merge holds compressed input and output at the same time.
+// This ceiling includes the reservations for all retained input runs.
+const MAX_MERGE_BYTES: usize = 1280 << 20;
 
 #[derive(Debug)]
 pub(super) enum Values {
@@ -228,6 +228,7 @@ pub(super) fn encode(
 pub(super) struct Run {
     index: Index,
     fields: Vec<inverted::FieldInfo>,
+    largest_component: usize,
     pub(super) rows: usize,
     pub(super) memory: MemoryReservation,
 }
@@ -256,36 +257,42 @@ impl Run {
         // Include reader and segment metadata alongside the compressed data.
         let retained = dir.total_mem_usage() + (64 << 10);
         charge(&work, retained, available)?;
+        // These are in-memory file lengths. No component is copied or decoded.
+        let mut largest_component = 0;
+        for path in index.directory().list_managed_files() {
+            largest_component = largest_component.max(dir.open_read(&path).ok()?.len());
+        }
         Some(Self {
             index,
             fields,
+            largest_component,
             rows,
             memory: work.split(retained),
         })
     }
 }
 
-/// Charge the merge before entering Tantivy. The input reservations
-/// remain live in the pool. The per-file allowance (1/8 of a finite
-/// pool) bounds new scratch: both document maps, the growing output
-/// and a copy during reallocation. Since scratch is at least 3 times
-/// the compressed input, the combined peak is at most 1/6 of the pool.
-/// Apply the hard ceiling to the combined reservation even on large hosts.
+/// Keep inputs charged until the merged segment is complete. Allow a
+/// reader per run and twice the compressed size for growing output buffers.
+/// The serializer grows one component at a time, so only that buffer needs
+/// space for its old allocation as well. Sum the largest component of
+/// each run even when different components dominate different runs.
 fn reserve_merge(
     work: &MemoryReservation,
     inputs: usize,
-    rows: usize,
     retained: usize,
+    overlap: usize,
     limit: usize,
 ) -> Option<()> {
-    let available = limit.min(MAX_MERGE_BYTES.checked_sub(retained)?);
-    let scratch = (4 << 20) + (inputs << 20) + rows * MAP_BYTES_PER_ROW + retained * 3;
+    // Scratch still has at most 1/8 of the pool. Enforce the combined
+    // 1/6 ceiling independently of the distribution of component sizes.
+    let combined = MAX_MERGE_BYTES.min(limit.saturating_add(limit / 3));
+    let available = limit.min(combined.checked_sub(retained)?);
+    let scratch = (4 << 20) + (inputs << 20) + retained * 2 + overlap;
     charge(work, scratch, available)
 }
 
-/// With no sort field and no deletes, Tantivy stacks segments in input
-/// order. Row i of run j becomes row i + sum(rows before j). This also
-/// keeps whole-value proofs conservative across every input run.
+/// Keep a whole-value proof only when it holds across every run.
 pub(super) fn merge(
     runs: Vec<Run>,
     layout: Layout,
@@ -294,15 +301,13 @@ pub(super) fn merge(
     let limit = limit.min(MAX_MERGE_BYTES);
     let work = runs.first()?.memory.new_empty();
     let mut fields = runs.first()?.fields.clone();
-    let mut inputs = Vec::with_capacity(runs.len());
-    let mut reservations = Vec::with_capacity(runs.len());
     let mut bytes = 0;
     let mut rows = 0;
-    for run in runs {
-        if run.index.settings().sort_by_field.is_some() || fields.len() != run.fields.len() {
+    for run in &runs {
+        if fields.len() != run.fields.len() {
             return None;
         }
-        for (field, other) in fields.iter_mut().zip(run.fields) {
+        for (field, other) in fields.iter_mut().zip(&run.fields) {
             if field.field != other.field {
                 return None;
             }
@@ -310,40 +315,16 @@ pub(super) fn merge(
         }
         rows += run.rows;
         bytes += run.memory.size();
-        reservations.push(run.memory);
-        inputs.push(run.index);
     }
     if rows != layout.rows {
         return None;
     }
-    reserve_merge(&work, inputs.len(), rows, bytes, limit)?;
+    let overlap = runs.iter().map(|run| run.largest_component).sum();
+    reserve_merge(&work, runs.len(), bytes, overlap, limit)?;
     let dir = RamDirectory::create();
-    let index = tantivy::indexer::merge_indices(&inputs, dir.clone()).ok()?;
-    drop(inputs);
-    drop(reservations);
-    let segments = index.searchable_segments().ok()?;
-    let [segment] = segments.as_slice() else {
-        return None;
-    };
-    let reader = SegmentReader::open(segment).ok()?;
-    if reader.max_doc() as usize != rows || reader.num_docs() != reader.max_doc() {
-        return None;
-    }
-    // Frequencies and posting offsets belong to the merged segment. No
-    // input-run offset can appear in a published directory.
     let mut frequent = inverted::Frequent::default();
-    for ordinal in 0..fields.len() {
-        let field = Field::from_field_id(ordinal as u32);
-        let inv = reader.inverted_index(field).ok()?;
-        let mut terms = inv.terms().stream().ok()?;
-        while let Some((term, info)) = terms.next() {
-            // The input lengths were released as the runs were sealed.
-            // Only the file-wide whole-token proof survives this merge.
-            frequent.consider(field, term, info.doc_freq, false);
-        }
-    }
-    drop(reader);
-    drop(segments);
+    let index = stack::merge(&runs, &dir, &mut frequent)?;
+    drop(runs);
     pack(layout, fields, index, dir, frequent, work, limit)
 }
 
@@ -632,7 +613,7 @@ impl Hits {
                     row += delta;
                     last = 0;
                 }
-                if positions.len() == 65_536 {
+                if positions.len() == MAX_POSITIONS {
                     return None;
                 }
                 positions.push(position.checked_sub(last)?);
@@ -919,15 +900,15 @@ mod tests {
         use datafusion::execution::memory_pool::GreedyMemoryPool;
 
         // Model a local server closing a large file. Exercise the reservations
-        // without allocating physical buffers for nine million rows.
-        let capacity = 8064 << 20;
+        // without allocating the physical buffers for nine runs.
+        let capacity = 7168 << 20;
         let limit = capacity / 8;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(capacity));
         let retained = 240 << 20;
         let input = MemoryConsumer::new("compressed runs").register(&pool);
         input.try_grow(retained).unwrap();
         let scratch = input.new_empty();
-        let reserve = |budget| reserve_merge(&scratch, 9, 9 << 20, retained, budget);
+        let reserve = |budget| reserve_merge(&scratch, 9, retained, retained, budget);
         reserve(limit).unwrap();
         let required = scratch.size();
         assert_eq!(pool.reserved(), required + retained);
@@ -936,13 +917,31 @@ mod tests {
         scratch.free();
         assert!(reserve(required - 1).is_none());
         // Even an unlimited pool must respect the combined ceiling.
-        assert!(reserve_merge(&scratch, 64, MAX_ROWS, inverted::MAX_PAYLOAD, usize::MAX).is_none());
+        let large = MAX_MERGE_BYTES / 4;
+        assert!(reserve_merge(&scratch, 64, large, large, usize::MAX).is_none());
         let busy = input.new_empty();
         busy.try_grow(capacity - retained - required + 1).unwrap();
         assert!(reserve(limit).is_none());
         assert_eq!(scratch.size(), 0);
         drop((input, busy));
         assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn only_one_tantivy_component_can_grow_at_once() {
+        let scratch = reservation();
+        let limit = 200 << 20;
+        let retained = 65 << 20;
+        // Six compressed runs with dictionary, positions and postings.
+        // Counting all three old buffers rejects this otherwise viable merge.
+        assert!(reserve_merge(&scratch, 6, retained, retained, limit).is_none());
+        reserve_merge(&scratch, 6, retained, 28 << 20, limit).unwrap();
+        assert_eq!(scratch.size(), 168 << 20);
+        scratch.free();
+        // Scratch fits on its own, but compressed inputs would put this
+        // merge over the combined limit.
+        assert!(reserve_merge(&scratch, 6, 80 << 20, 20 << 20, limit).is_none());
+        assert_eq!(scratch.size(), 0);
     }
 
     fn rows(index: &Index, term: Term) -> Vec<u32> {
@@ -1104,30 +1103,97 @@ mod tests {
                     usize::MAX,
                 )
                 .unwrap();
-            let expected = &reference.searchable_segments().unwrap()[0];
-            let actual = &bulk.searchable_segments().unwrap()[0];
-            assert_eq!(actual.meta().max_doc(), expected.meta().max_doc());
-            for component in [
-                SegmentComponent::Terms,
-                SegmentComponent::Postings,
-                SegmentComponent::Positions,
-                SegmentComponent::FieldNorms,
-                SegmentComponent::FastFields,
-                SegmentComponent::Store,
-            ] {
-                let read = |s: &Segment| {
-                    s.open_read(component.clone())
-                        .unwrap()
-                        .read_bytes()
-                        .unwrap()
-                };
-                assert_eq!(
-                    read(expected).as_slice(),
-                    read(actual).as_slice(),
-                    "{kind:?} {component:?}"
-                );
-            }
+            assert_same_segment(&reference, &bulk);
         }
+    }
+
+    fn assert_same_segment(reference: &Index, actual: &Index) {
+        let a = reference.searchable_segments().unwrap();
+        let b = actual.searchable_segments().unwrap();
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_eq!(a[0].meta().max_doc(), b[0].meta().max_doc());
+        for component in [
+            SegmentComponent::Terms,
+            SegmentComponent::Postings,
+            SegmentComponent::Positions,
+            SegmentComponent::FieldNorms,
+            SegmentComponent::FastFields,
+            SegmentComponent::Store,
+        ] {
+            let read = |s: &Segment| {
+                s.open_read(component.clone())
+                    .unwrap()
+                    .read_bytes()
+                    .unwrap()
+            };
+            assert_eq!(
+                read(&a[0]).as_slice(),
+                read(&b[0]).as_slice(),
+                "{component:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stacked_postings_match_tantivy_across_empty_and_uneven_runs() {
+        let literals = [
+            Some("café-١٢٣_ΣΣ"),
+            Some("red red blue red"),
+            None,
+            Some(""),
+            Some("áb 猫😺猫"),
+            Some("..."),
+        ];
+        // The first run fixes whether the word field records positions.
+        // An all-null run in the middle must still shift every subsequent ID.
+        for positions in [true, false] {
+            let mut runs = Vec::new();
+            for (i, rows) in [127, 1, 257, 128, 2049, 3].into_iter().enumerate() {
+                let memory = reservation();
+                let texts = (0..rows).map(|row| match i {
+                    0 if !positions => Some("red"),
+                    2 => None,
+                    _ => literals[(row + i) % literals.len()],
+                });
+                let mut columns = vec![];
+                for (id, kind) in [(1, Analyzer::Text), (2, Analyzer::String)] {
+                    let mut values = Values::new(kind);
+                    values.strings(texts.clone(), &memory, usize::MAX).unwrap();
+                    columns.push((id, values));
+                }
+                let ids = texts
+                    .enumerate()
+                    .map(|(row, value)| value.map(|_| (row % 17) as i64 - 8))
+                    .collect();
+                columns.push((3, Values::Numbers(ids)));
+                runs.push(Run::build(columns, rows, memory, usize::MAX, runs.first()).unwrap());
+            }
+            let inputs = runs.iter().map(|run| run.index.clone()).collect::<Vec<_>>();
+            let reference =
+                tantivy::indexer::merge_indices(&inputs, RamDirectory::create()).unwrap();
+            let actual =
+                stack::merge(&runs, &RamDirectory::create(), &mut Default::default()).unwrap();
+            assert_same_segment(&reference, &actual);
+        }
+    }
+
+    #[test]
+    fn stacking_requires_matching_schemas_and_exact_run_lengths() {
+        let run = |s: &str| {
+            let memory = reservation();
+            let mut values = Values::new(Analyzer::Text);
+            values
+                .strings([Some(s)].into_iter(), &memory, usize::MAX)
+                .unwrap();
+            Run::build(vec![(1, values)], 1, memory, usize::MAX, None).unwrap()
+        };
+        let rejects = |runs: &[Run]| {
+            stack::merge(runs, &RamDirectory::create(), &mut Default::default()).is_none()
+        };
+        assert!(rejects(&[run("one"), run("two words")]));
+        let mut short = run("one");
+        short.rows += 1;
+        assert!(rejects(&[run("one"), short]));
     }
 
     #[test]

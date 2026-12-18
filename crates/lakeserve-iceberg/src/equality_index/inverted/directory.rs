@@ -196,7 +196,7 @@ pub(super) fn pack(
     let readers = (0..count)
         .map(|id| segment.inverted_index(Field::from_field_id(id as u32)).ok())
         .collect::<Option<Vec<_>>>()?;
-    let initial = initial_read(layout);
+    let initial = initial_read(layout.field, layout.data_size);
     let mut terms = None;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     // Keep borrowed slices until we know the exact room for

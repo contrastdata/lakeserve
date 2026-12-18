@@ -18,7 +18,7 @@ use datafusion::physical_plan::collect;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::prelude::SessionConfig;
-use lakeserve_common_datafusion::scan::{ParquetPlanning, plan_parquet_files};
+use lakeserve_common_datafusion::scan::{ParquetPlanning, StatisticsForBounds, plan_parquet_files};
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_execution::job_runner::LocalJobRunner;
 
@@ -46,6 +46,15 @@ async fn scan(
     descending: bool,
     minimum: i64,
     bounded: bool,
+) -> (Arc<TaskContext>, Arc<dyn ExecutionPlan>) {
+    scan_with_rows(descending, minimum, bounded, None).await
+}
+
+async fn scan_with_rows(
+    descending: bool,
+    minimum: i64,
+    bounded: bool,
+    every: Option<usize>,
 ) -> (Arc<TaskContext>, Arc<dyn ExecutionPlan>) {
     let config = SessionConfig::new()
         .with_extension(Arc::new(Parallelism::default()))
@@ -104,7 +113,20 @@ async fn scan(
                 use datafusion::common::stats::Precision;
                 let mut stats = Statistics::new_unknown(&batch.schema());
                 stats.column_statistics[1].min_value = Precision::Exact(((128 * i) as i64).into());
+                stats.column_statistics[1].max_value =
+                    Precision::Exact(((128 * i + 127) as i64).into());
                 range.statistics = Some(Arc::new(stats));
+                range.extensions.insert(StatisticsForBounds);
+            }
+            if let Some(step) = every {
+                use datafusion::arrow::buffer::BooleanBuffer;
+                use datafusion::parquet::arrow::arrow_reader::RowSelection;
+                let rows =
+                    RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(2048, |j| {
+                        j % step == 0
+                    }));
+                range.extensions.insert(ParquetRowSelection::new(rows));
+                range.extensions.insert(RequiredRowSelection::default());
             }
             FileGroup::new(vec![range])
         })
@@ -117,6 +139,7 @@ async fn scan(
     );
     let source = ParquetSource::new(batch.schema())
         .with_predicate(Arc::new(filter))
+        .with_statistics_bounds(bounded)
         .with_pushdown_filters(true);
     let config = FileScanConfigBuilder::new(url, Arc::new(source))
         .with_file_groups(groups)
@@ -202,4 +225,55 @@ async fn a_scan_already_ordered_by_part_bounds_keeps_its_queue() {
     let (unchanged, producer) = crate::progressive_limit::install(&ctx, Arc::clone(&plan)).unwrap();
     assert!(producer.is_none());
     assert!(Arc::ptr_eq(&plan, &unchanged));
+
+    let stripped = crate::planner::without_key_summary_scans(Arc::clone(&plan)).unwrap();
+    assert!(!Arc::ptr_eq(&plan, &stripped));
+    let scan = crate::parts::filtered_top_n(&stripped, 1024).unwrap();
+    assert!(!scan.indexed);
+    assert!(
+        scan.config
+            .file_groups
+            .iter()
+            .flat_map(FileGroup::iter)
+            .all(|file| file.statistics.is_none())
+    );
+}
+
+#[tokio::test]
+async fn a_filtered_index_search_releases_the_queue_even_if_all_leaders_miss() {
+    for (descending, minimum, expected) in [
+        (false, 1800, vec![1800, 1802, 1804, 1806, 1808]),
+        (true, 0, vec![2046, 2044, 2042, 2040, 2038]),
+        (false, 2046, vec![2046]),
+        (false, 2048, vec![]),
+    ] {
+        let (ctx, plan) = scan_with_rows(descending, minimum, true, Some(2)).await;
+        let plan = crate::planner::without_key_summary_scans(plan).unwrap();
+        let (source, task) = queue(&ctx, &plan).unwrap();
+        assert_eq!(source.queued(), 2);
+        drop(task);
+        let (plan, producer) = crate::progressive_limit::install(&ctx, plan).unwrap();
+        assert!(producer.is_some());
+        let batches = collect(plan, ctx).await.unwrap();
+        let rows: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(rows, expected);
+    }
+}
+
+#[tokio::test]
+async fn few_index_hits_or_missing_bounds_keep_readers_parallel() {
+    for (bounded, stride) in [(true, 128), (false, 2)] {
+        let (ctx, plan) = scan_with_rows(false, 0, bounded, Some(stride)).await;
+        assert!(queue(&ctx, &plan).is_none());
+    }
 }

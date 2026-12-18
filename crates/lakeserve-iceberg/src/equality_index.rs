@@ -7,8 +7,11 @@
 //! manifest ordering, partition layout, or logical primary key.
 
 mod codec;
+pub(crate) use codec::MAX_ROWS;
+pub(crate) mod coverage;
 pub(crate) mod inverted;
 mod reader;
+pub(crate) mod receipt;
 mod tantivy_writer;
 mod writer;
 
@@ -22,11 +25,16 @@ pub(crate) use lakeserve_source::lakesource::{
 };
 use object_store::path::Path;
 pub(crate) use reader::{IndexCache, index_cache};
+pub(crate) use receipt::TextIndex;
 pub(crate) use writer::{FileBuilder, GroupBuilder, IndexWriter};
 
 use crate::spec::{PrimitiveType, Schema, Type};
 
 const MAX_FIELDS: usize = 16;
+
+/// The compressed runs and merged postings must fit together at file close.
+/// Use the same target for new files and for compaction.
+pub(crate) const INDEXED_TARGET_FILE_SIZE: u64 = 128 << 20;
 
 pub(crate) fn configured_columns(
     properties: &HashMap<String, String>,

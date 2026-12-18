@@ -968,22 +968,18 @@ impl<A: Append> Inner<A> {
         mut group: Group<A>,
         deadline: Option<Instant>,
     ) -> bool {
-        // A single job with checkpoints also needs the one-shot publisher.
-        // Never extend the collection window for it.
-        let deadline = deadline.or_else(|| {
-            group
-                .statements
-                .iter()
-                .any(|s| s.checkpoint.is_some())
-                .then(Instant::now)
-        });
         let result = match deadline {
             Some(until) => self.staged(table, &mut group, until).await,
             None => {
                 async {
                     let _admitted = self.append.admit().await?;
                     self.append
-                        .append(&group.key, &table.work, take_rows(&mut group.statements))
+                        .append(
+                            &group.key,
+                            &table.work,
+                            take_rows(&mut group.statements),
+                            take_checkpoints(&mut group.statements),
+                        )
                         .await
                 }
                 .await
@@ -1145,10 +1141,7 @@ impl<A: Append> Inner<A> {
                 Some(permit) => permit,
                 None => self.append.admit().await?,
             };
-            let checkpoints = statements
-                .iter_mut()
-                .filter_map(|s| s.checkpoint.take().map(|c| *c))
-                .collect();
+            let checkpoints = take_checkpoints(statements);
             let started = Instant::now();
             let result = self
                 .append
@@ -1234,6 +1227,13 @@ fn retain_output<A: Append>(statements: &mut [Statement<A>], bytes: usize, limit
             .bytes
             .checked_add(needed)
             .is_some_and(|bytes| first.resize(bytes, 0, limit).is_ok())
+}
+
+fn take_checkpoints<A: Append>(statements: &mut [Statement<A>]) -> Vec<A::Checkpoint> {
+    statements
+        .iter_mut()
+        .filter_map(|s| s.checkpoint.take().map(|c| *c))
+        .collect()
 }
 
 fn take_rows<A: Append>(statements: &mut [Statement<A>]) -> Vec<RecordBatch> {

@@ -8,7 +8,11 @@ use tokio_util::sync::CancellationToken;
 use super::{FLAG_MORE, INITIAL_WINDOW, Inner, Outgoing};
 use crate::error::{MeshError, MeshResult};
 use crate::frame::{Frame, FrameKind, MAX_DATA_FRAME};
+use crate::meter::{Charge, SendMeter};
 use crate::proto::ErrorMessage;
+
+/// The longest message [`StreamSender::send_ahead`] sends ahead of queued data.
+const MAX_AHEAD: usize = 4 << 10;
 
 /// The producing end of a stream. Dropping it without [`StreamSender::finish`] fails the stream.
 pub struct StreamSender {
@@ -17,6 +21,10 @@ pub struct StreamSender {
     credits: Arc<Semaphore>,
     cancelled: CancellationToken,
     finished: bool,
+    /// Whether a message was sent yet: only a stream's first may go ahead of queued data.
+    sent: bool,
+    /// What counts the stream's data until its connection writes it.
+    meter: Option<Arc<SendMeter>>,
 }
 
 impl std::fmt::Debug for StreamSender {
@@ -48,7 +56,41 @@ impl StreamSender {
             credits,
             cancelled,
             finished: false,
+            sent: false,
+            meter: None,
         }
+    }
+
+    /// The address of the peer the stream goes to.
+    pub fn peer(&self) -> std::net::SocketAddr {
+        self.inner.peer
+    }
+
+    /// Counts the stream's data on `meter` from its connection's queues until written.
+    pub fn meter(&mut self, meter: &Arc<SendMeter>) {
+        self.meter = Some(Arc::clone(meter));
+    }
+
+    /// Sends a short message of no more than [`MAX_AHEAD`] bytes as the stream's first, ahead of
+    /// the data of other streams queued on the connection before it, as an answer that the reader
+    /// waits on to decide what to do next should be. Sends it in turn otherwise.
+    pub async fn send_ahead(&mut self, message: Bytes) -> MeshResult<()> {
+        if self.sent || message.is_empty() || message.len() > MAX_AHEAD {
+            return self.send(message).await;
+        }
+        self.sent = true;
+        let length = self.take_credit(message.len()).await?;
+        if length < message.len() {
+            // Less credit than so short a message takes: the rest follows in turn.
+            let mut rest = message;
+            let first = rest.split_to(length);
+            let mut frame = Frame::new(FrameKind::Data, self.id, first);
+            frame.flags = FLAG_MORE;
+            self.inner.sender.send_ahead(frame).await?;
+            return self.send_rest(rest).await;
+        }
+        let frame = Frame::new(FrameKind::Data, self.id, message);
+        self.inner.sender.send_ahead(frame).await
     }
 
     pub fn id(&self) -> u64 {
@@ -67,6 +109,11 @@ impl StreamSender {
 
     /// Sends one message, waiting for credit as needed; long messages span several frames.
     pub async fn send(&mut self, message: Bytes) -> MeshResult<()> {
+        self.sent = true;
+        self.send_rest(message).await
+    }
+
+    async fn send_rest(&mut self, message: Bytes) -> MeshResult<()> {
         let mut rest = message;
         loop {
             let length = self.take_credit(rest.len().min(MAX_DATA_FRAME)).await?;
@@ -75,6 +122,9 @@ impl StreamSender {
             let mut frame = Frame::new(FrameKind::Data, self.id, chunk);
             if more {
                 frame.flags = FLAG_MORE;
+            }
+            if let Some(meter) = &self.meter {
+                frame.charge = Charge::new(meter, frame.payload.len() as u64);
             }
             self.inner.sender.send(frame).await?;
             if !more {

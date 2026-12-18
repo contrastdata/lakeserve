@@ -23,6 +23,7 @@ use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::common::collect;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::prelude::SessionContext;
@@ -39,7 +40,7 @@ use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_iceberg::buffered_append::{CommitConflict, bufferable_append, buffered_append};
 use lakeserve_iceberg::file_counts::FileCounts;
-use lakeserve_iceberg::physical_plan::commit::commit_exec::StagedAppend;
+use lakeserve_iceberg::physical_plan::commit::commit_exec::{IcebergCommitExec, StagedAppend};
 use lakeserve_iceberg::producer::ProducerBatch;
 pub use lakeserve_ingest::BufferStats;
 use lakeserve_ingest::{
@@ -557,14 +558,14 @@ impl Prepared {
                 .await
                 .map_err(insert_error)?;
             let ctx = with_work(ctx, &work);
-            let result = match checkpoint {
-                None => commit_rows(&ctx, &key, fitted.into_batches()).await,
-                Some(batch) => {
-                    let files = stage_rows(&ctx, &key, fitted.into_batches(), None).await?;
-                    publish_rows(&ctx, files, vec![batch]).await
-                }
-            };
-            let snapshot_id = result.map_err(report)?;
+            let snapshot_id = commit_rows(
+                &ctx,
+                &key,
+                fitted.into_batches(),
+                checkpoint.into_iter().collect(),
+            )
+            .await
+            .map_err(report)?;
             return Ok((rows, Some(Committed { snapshot_id })));
         }
         if let Some(execution) = execution.upgrade() {
@@ -717,7 +718,9 @@ impl Append for SessionAppend {
         previous: Option<Self::Files>,
     ) -> Result<Staged<Self::Files>> {
         let ctx = with_work(&self.session().await?, work);
-        let files = stage_rows(&ctx, table, batches, previous).await?;
+        let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
+        let physical = append_plan(&ctx, table, batches, previous.as_ref()).await?;
+        let files = StagedAppend::write(previous, &ctx, physical, rows).await?;
         Ok(Staged {
             count: files.file_count(),
             bytes: files.bytes(),
@@ -735,7 +738,7 @@ impl Append for SessionAppend {
         checkpoints: Vec<ProducerBatch>,
     ) -> Result<i64> {
         let ctx = with_work(&self.session().await?, work);
-        publish_rows(&ctx, files, checkpoints).await
+        run_commit(&ctx, files.into_commit(checkpoints)?).await
     }
 
     async fn append(
@@ -743,37 +746,11 @@ impl Append for SessionAppend {
         table: &TableKey,
         work: &Arc<Work>,
         batches: Vec<RecordBatch>,
+        checkpoints: Vec<ProducerBatch>,
     ) -> Result<i64> {
         let ctx = with_work(&self.session().await?, work);
-        commit_rows(&ctx, table, batches).await
+        commit_rows(&ctx, table, batches, checkpoints).await
     }
-}
-
-async fn stage_rows(
-    ctx: &SessionContext,
-    table: &TableKey,
-    batches: Vec<RecordBatch>,
-    previous: Option<StagedAppend>,
-) -> Result<StagedAppend> {
-    let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
-    let plan = append_plan(ctx, table, batches, previous.as_ref()).await?;
-    let (physical, ..) = plan_replannable(ctx, NamedPlan { plan, fields: None })
-        .await
-        .map_err(plan_error)?;
-    StagedAppend::write(previous, ctx, physical, rows).await
-}
-
-async fn publish_rows(
-    ctx: &SessionContext,
-    files: StagedAppend,
-    checkpoints: Vec<ProducerBatch>,
-) -> Result<i64> {
-    let stream = ctx
-        .extension::<JobService>()?
-        .runner()
-        .execute(ctx, files.into_commit(checkpoints)?)
-        .await?;
-    committed_snapshot(&collect(stream).await?)
 }
 
 /// Commits `batches` to `table` in the session of `ctx` with an ordinary insert plan, provided
@@ -782,9 +759,24 @@ pub(crate) async fn commit_rows(
     ctx: &SessionContext,
     table: &TableKey,
     batches: Vec<RecordBatch>,
+    checkpoints: Vec<ProducerBatch>,
 ) -> Result<i64> {
+    let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
     let plan = append_plan(ctx, table, batches, None).await?;
-    committed_snapshot(&run_plan(ctx, plan).await?)
+    run_commit(
+        ctx,
+        IcebergCommitExec::with_checkpoints(plan, rows, checkpoints)?,
+    )
+    .await
+}
+
+async fn run_commit(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> Result<i64> {
+    let stream = ctx
+        .extension::<JobService>()?
+        .runner()
+        .execute(ctx, plan)
+        .await?;
+    committed_snapshot(&collect(stream).await?)
 }
 
 async fn append_plan(
@@ -792,7 +784,7 @@ async fn append_plan(
     table: &TableKey,
     batches: Vec<RecordBatch>,
     previous: Option<&StagedAppend>,
-) -> Result<LogicalPlan> {
+) -> Result<Arc<dyn ExecutionPlan>> {
     let (schema, batches) = one_schema(batches)?;
     let config = ctx
         .extension::<SparkSession>()?
@@ -809,7 +801,11 @@ async fn append_plan(
             table.name.join(".")
         )));
     }
-    buffered_append(plan, table.uuid, previous)
+    let plan = buffered_append(plan, table.uuid, previous)?;
+    let (physical, ..) = plan_replannable(ctx, NamedPlan { plan, fields: None })
+        .await
+        .map_err(plan_error)?;
+    Ok(physical)
 }
 
 fn committed_snapshot(answer: &[RecordBatch]) -> Result<i64> {

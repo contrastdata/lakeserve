@@ -793,6 +793,9 @@ impl IcebergTableWriter {
         } = writer;
         let (writer, file_path) = self.finish_partition_state(state, &partition_dir).await?;
         let (file, meta, index) = writer.prepare_close().await?;
+        let page_index = index.as_ref().and_then(|_| {
+            lakeserve_common_datafusion::scan::page_index_range(&meta.parquet_metadata)
+        });
         let mut df = DataFileWriter::new(self.partition_spec_id, file_path, partition_values)
             .finish_with_schema(
                 meta,
@@ -803,14 +806,26 @@ impl IcebergTableWriter {
         df.sort_order_id = self.config.sort_order_id;
         if let Some(index) = index {
             // Both objects stay in the same abort guard through the last upload.
-            let (data, published) = tokio::join!(file.complete(), index.publish(&self.store, &df));
+            let (data, published) =
+                tokio::join!(file.complete(), index.publish(&self.store, &df, page_index));
             data?;
             match published {
-                Some(bytes) => {
+                Some(index) => {
                     self.stats.equality_indexes_written += 1;
-                    self.stats.equality_index_bytes += bytes;
+                    self.stats.equality_index_bytes += index.bytes as usize;
+                    df.text_index = Some(Box::new(index));
                 }
-                None => self.stats.equality_indexes_skipped += 1,
+                None => {
+                    self.stats.equality_indexes_skipped += 1;
+                    if let Some(writer) = &self.equality_index {
+                        df.text_index = Some(Box::new(crate::equality_index::TextIndex::new(
+                            &writer.config().fields,
+                            0,
+                            0,
+                            None,
+                        )));
+                    }
+                }
             }
         } else {
             file.complete().await?;

@@ -13,7 +13,7 @@ use lakeserve_source::lakeprocedure::{LakeProcedureAccess, LakeProcedureCall};
 
 use crate::procedure::table::ProcedureTable;
 use crate::procedure::{
-    ProcedureInput, commit_table_stats, execute_iceberg_procedure, rewrite_data_files_output,
+    ProcedurePlan, commit_table_stats, execute_iceberg_procedure, rewrite_data_files_output,
 };
 
 /// Provider-owned leaf implementation of Iceberg procedures.
@@ -25,7 +25,7 @@ pub struct IcebergProcedureExec {
     call: LakeProcedureCall,
     planned_table: Option<ProcedureTable>,
     input: Option<Arc<dyn ExecutionPlan>>,
-    input_plan: Option<ProcedureInput>,
+    input_plan: Option<ProcedurePlan>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
 }
@@ -34,6 +34,23 @@ impl IcebergProcedureExec {
     pub(crate) fn try_new(
         call: LakeProcedureCall,
         planned_table: Option<ProcedureTable>,
+    ) -> Result<Self> {
+        Self::build(call, planned_table, None, None)
+    }
+
+    pub(crate) fn try_new_with_plan(
+        call: LakeProcedureCall,
+        input: Option<Arc<dyn ExecutionPlan>>,
+        plan: ProcedurePlan,
+    ) -> Result<Self> {
+        Self::build(call, None, input, Some(plan))
+    }
+
+    fn build(
+        call: LakeProcedureCall,
+        planned_table: Option<ProcedureTable>,
+        input: Option<Arc<dyn ExecutionPlan>>,
+        input_plan: Option<ProcedurePlan>,
     ) -> Result<Self> {
         call.validate()?;
         let schema = call.invocation.procedure.schema();
@@ -46,33 +63,8 @@ impl IcebergProcedureExec {
         let procedure = Self {
             call,
             planned_table,
-            input: None,
-            input_plan: None,
-            schema,
-            properties,
-        };
-        procedure.validate()?;
-        Ok(procedure)
-    }
-
-    pub(crate) fn try_new_with_input(
-        call: LakeProcedureCall,
-        input: Arc<dyn ExecutionPlan>,
-        input_plan: ProcedureInput,
-    ) -> Result<Self> {
-        call.validate()?;
-        let schema = call.invocation.procedure.schema();
-        let properties = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(schema.clone()),
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
-        let procedure = Self {
-            call,
-            planned_table: None,
-            input: Some(input),
-            input_plan: Some(input_plan),
+            input,
+            input_plan,
             schema,
             properties,
         };
@@ -118,12 +110,7 @@ impl IcebergProcedureExec {
                 "failed to decode Iceberg procedure input plan: {error}"
             ))
         })?;
-        let input = input.ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(
-                "Iceberg procedure is missing its physical input".to_string(),
-            )
-        })?;
-        Self::try_new_with_input(call, input, input_plan)
+        Self::try_new_with_plan(call, input, input_plan)
     }
 
     pub fn serialized_table(&self) -> Result<String> {
@@ -180,13 +167,14 @@ impl IcebergProcedureExec {
                 );
             }
             (LakeProcedureAccess::MetadataCommit, None, None, None) => {}
-            (LakeProcedureAccess::MetadataCommit, None, Some(_), Some(plan))
-                if self
-                    .call
-                    .invocation
-                    .procedure
-                    .name
-                    .eq_ignore_ascii_case(plan.procedure()) => {}
+            (LakeProcedureAccess::MetadataCommit, None, input, Some(plan))
+                if input.is_none() == matches!(plan, ProcedurePlan::MaterializeIndex(_))
+                    && self
+                        .call
+                        .invocation
+                        .procedure
+                        .name
+                        .eq_ignore_ascii_case(plan.procedure()) => {}
             (LakeProcedureAccess::MetadataCommit, Some(_), _, _) => {
                 return internal_err!(
                     "Iceberg metadata commit must reacquire its table at execution time"
@@ -264,9 +252,9 @@ impl ExecutionPlan for IcebergProcedureExec {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         match (&self.input, children.as_slice()) {
             (None, []) => Ok(self),
-            (Some(_), [input]) => Ok(Arc::new(Self::try_new_with_input(
+            (Some(_), [input]) => Ok(Arc::new(Self::try_new_with_plan(
                 self.call.clone(),
-                Arc::clone(input),
+                Some(Arc::clone(input)),
                 self.input_plan.clone().ok_or_else(|| {
                     datafusion_common::DataFusionError::Internal(
                         "Iceberg procedure child is missing its input plan".to_string(),
@@ -312,7 +300,7 @@ impl ExecutionPlan for IcebergProcedureExec {
                 }
             };
             table.validate_for_call(&call)?;
-            if let Some(ProcedureInput::ComputeTableStats(plan)) = &input_plan {
+            if let Some(ProcedurePlan::ComputeTableStats(plan)) = &input_plan {
                 let input = input.ok_or_else(|| {
                     datafusion_common::DataFusionError::Internal(
                         "compute_table_stats is missing its sketch input".to_string(),
@@ -329,7 +317,16 @@ impl ExecutionPlan for IcebergProcedureExec {
                 )
                 .await;
             }
-            if let Some(ProcedureInput::RewriteDataFiles(output)) = &input_plan {
+            if let Some(ProcedurePlan::MaterializeIndex(plan)) = &input_plan {
+                return crate::procedure::materialize_index::execute(
+                    &context,
+                    &table,
+                    plan,
+                    &call.invocation,
+                )
+                .await;
+            }
+            if let Some(ProcedurePlan::RewriteDataFiles(output)) = &input_plan {
                 let input = input.ok_or_else(|| {
                     datafusion_common::DataFusionError::Internal(
                         "rewrite_data_files is missing its rewrite input".to_string(),

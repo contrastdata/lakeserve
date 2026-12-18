@@ -1171,11 +1171,11 @@ mod tests {
         clippy::result_large_err,
         reason = "the closure type of figment's jail"
     )]
-    fn iceberg_text_indexes_require_server_opt_in() {
+    fn iceberg_text_indexes_are_available_unless_disabled() {
         figment::Jail::expect_with(|jail| {
-            assert!(!AppConfig::load(None).unwrap().iceberg.text_indexes);
-            jail.set_env("LAKESERVE_ICEBERG__TEXT_INDEXES", "true");
             assert!(AppConfig::load(None).unwrap().iceberg.text_indexes);
+            jail.set_env("LAKESERVE_ICEBERG__TEXT_INDEXES", "false");
+            assert!(!AppConfig::load(None).unwrap().iceberg.text_indexes);
             Ok(())
         });
     }

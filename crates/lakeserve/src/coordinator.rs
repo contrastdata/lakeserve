@@ -18,9 +18,11 @@ use lakeserve_execution::admission::{
 use lakeserve_mesh::{Coordinator, Secret};
 use lakeserve_object_store::cleanup;
 use lakeserve_pgwire::{PgEndpoint, endpoint as pg_endpoint};
+use lakeserve_session::optimizer::local_physical_optimizer_rules;
+use lakeserve_session::runtime::SessionExtensions;
 use lakeserve_session::session_factory::RuntimeJobRunnerFactory;
 use lakeserve_spark_connect::auth::{Password, read_password_files, scram_file};
-use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
+use lakeserve_spark_connect::entrypoint::{AdmissionControl, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
 use lakeserve_spark_connect::insert::{AsyncInserts, buffer_options};
 use lakeserve_spark_connect::query_events::QueryCounters;
@@ -41,6 +43,7 @@ pub(crate) fn run(
     mut config: Config,
     memory: u64,
     args: CoordinatorArgs,
+    server: crate::Server,
 ) -> Result<(), Box<dyn Error>> {
     let access = clients(
         args.address,
@@ -72,6 +75,7 @@ pub(crate) fn run(
         _ => None,
     };
     let options = EngineOptions {
+        extensions: server.extensions,
         metrics_address: args.metrics_address,
         mesh: secret.map(|secret| (secret, args.mesh_address)),
         cleanups: CleanupWait::Settle,
@@ -97,7 +101,7 @@ pub(crate) fn run(
             }),
             None => None,
         };
-        let mut endpoints: Vec<Endpoint> = Vec::new();
+        let mut endpoints = server.endpoints;
         if let Some(address) = args.pg_address {
             if pg.require_tls && pg_tls.is_none() {
                 return Err(
@@ -177,6 +181,7 @@ pub(crate) struct Engine {
 
 /// What differs between the ways an [`Engine`] runs.
 pub(crate) struct EngineOptions {
+    pub extensions: SessionExtensions,
     /// Serve Prometheus metrics at `/metrics` on this address.
     pub metrics_address: Option<SocketAddr>,
     /// The secret and mesh address of a coordinator with workers, which places queries on them.
@@ -206,6 +211,7 @@ pub(crate) fn run_engine(
     body: impl AsyncFnOnce(Engine) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let EngineOptions {
+        mut extensions,
         metrics_address,
         mesh,
         cleanups,
@@ -260,11 +266,6 @@ pub(crate) fn run_engine(
                 maintenance: Arc::clone(&maintenance),
             }),
         )?;
-        let node = if clustered {
-            node
-        } else {
-            node.with_local_rules()
-        };
         let cluster = start_cluster(
             mesh,
             &admission_config,
@@ -277,10 +278,19 @@ pub(crate) fn run_engine(
         .await?;
         let mut resources = node.resources.clone();
         if let Some(cluster) = &cluster {
-            resources.partitioning_rules.push(Arc::new(
-                lakeserve_distributed::CostedJoinDistribution::new(cluster.clone()),
-            ));
+            extensions.partitioning_rules.insert(
+                0,
+                Arc::new(lakeserve_distributed::CostedJoinDistribution::new(
+                    cluster.clone(),
+                )),
+            );
+        } else {
+            // These rules introduce operators that run only in a single process.
+            extensions
+                .physical_optimizer_rules
+                .splice(0..0, local_physical_optimizer_rules());
         }
+        resources.extensions = extensions;
         // A buffered commit finishes previously admitted requests. It needs a place
         // even when SIGTERM has closed admission to new requests.
         let commits = Arc::clone(&admission);

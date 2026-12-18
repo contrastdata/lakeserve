@@ -2214,46 +2214,49 @@ fn texts(values: &[&str]) -> Vec<Option<String>> {
 }
 
 #[test]
-fn text_indexes_default_off_and_explain_how_to_opt_in() {
-    with_client(|client| async move {
-        client
-            .batch_execute("CREATE TABLE tickets (message TEXT)")
-            .await
-            .unwrap();
-        let error = client
-            .batch_execute("CREATE INDEX words ON tickets (message)")
-            .await
-            .unwrap_err();
-        assert_eq!(code(&error), SqlState::SYNTAX_ERROR, "{error:?}");
-        assert!(
-            error
-                .as_db_error()
-                .unwrap()
-                .message()
-                .contains("USING text (message)")
-        );
-        let error = client
-            .batch_execute("CREATE INDEX words ON tickets USING text (message)")
-            .await
-            .unwrap_err();
-        assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
-        let message = error.as_db_error().unwrap().message();
-        assert!(
-            message.contains("LAKESERVE_ICEBERG__TEXT_INDEXES=true"),
-            "{message}"
-        );
-        assert!(
-            simple_rows(&client, "SHOW INDEXES FROM tickets")
+fn explicitly_disabled_text_indexes_explain_how_to_opt_in() {
+    with_client_config(
+        |config| config.iceberg.text_indexes = false,
+        |client| async move {
+            client
+                .batch_execute("CREATE TABLE tickets (message TEXT)")
                 .await
-                .is_empty()
-        );
-    });
+                .unwrap();
+            let error = client
+                .batch_execute("CREATE INDEX words ON tickets (message)")
+                .await
+                .unwrap_err();
+            assert_eq!(code(&error), SqlState::SYNTAX_ERROR, "{error:?}");
+            assert!(
+                error
+                    .as_db_error()
+                    .unwrap()
+                    .message()
+                    .contains("USING text (message)")
+            );
+            let error = client
+                .batch_execute("CREATE INDEX words ON tickets USING text (message)")
+                .await
+                .unwrap_err();
+            assert_eq!(code(&error), SqlState::FEATURE_NOT_SUPPORTED, "{error:?}");
+            let message = error.as_db_error().unwrap().message();
+            assert!(
+                message.contains("LAKESERVE_ICEBERG__TEXT_INDEXES=true"),
+                "{message}"
+            );
+            assert!(
+                simple_rows(&client, "SHOW INDEXES FROM tickets")
+                    .await
+                    .is_empty()
+            );
+        },
+    );
 }
 
 #[test]
 fn create_index_reports_the_required_type_and_a_working_statement() {
     with_client_config(
-        |config| config.iceberg.text_indexes = true,
+        |config| assert!(config.iceberg.text_indexes),
         |client| async move {
             client
                 .batch_execute("CREATE TABLE tickets (message TEXT)")
@@ -2297,6 +2300,53 @@ fn create_index_reports_the_required_type_and_a_working_statement() {
                     .await
                     .is_empty()
             );
+        },
+    );
+}
+
+#[test]
+fn preparing_index_maintenance_does_no_work_and_executing_it_requires_a_write() {
+    with_client_config(
+        |config| assert!(config.iceberg.text_indexes),
+        |client| async move {
+            for sql in [
+                "CREATE TABLE tickets (message TEXT)",
+                "INSERT INTO tickets VALUES ('old ticket')",
+                "CREATE INDEX words ON tickets USING text (message)",
+            ] {
+                client.batch_execute(sql).await.unwrap();
+            }
+
+            let alter = "ALTER TABLE tickets MATERIALIZE INDEX words";
+            let call = "CALL system.materialize_index('tickets', 'words')";
+            let report = client
+                .prepare("SHOW INDEXES EXTENDED VERIFY FROM tickets")
+                .await
+                .unwrap();
+            let build = client.prepare(alter).await.unwrap();
+            let repeat = client.prepare(call).await.unwrap();
+            let before = client.query_one(&report, &[]).await.unwrap();
+            assert_eq!(before.get::<_, f64>("coverage_pct"), 0.0);
+            for sql in [alter, call] {
+                client.batch_execute("BEGIN READ ONLY").await.unwrap();
+                assert_eq!(
+                    fails(&client, sql).await,
+                    SqlState::READ_ONLY_SQL_TRANSACTION
+                );
+                client.batch_execute("ROLLBACK").await.unwrap();
+            }
+
+            let built = client.query_one(&build, &[]).await.unwrap();
+            assert_eq!(built.get::<_, i64>("built_files"), 1);
+            let after = client.query_one(&report, &[]).await.unwrap();
+            assert_eq!(after.get::<_, f64>("coverage_pct"), 100.0);
+            assert_eq!(
+                after.get::<_, i64>("snapshot_id"),
+                built.get::<_, i64>("snapshot_id")
+            );
+            let noop = client.query_one(&repeat, &[]).await.unwrap();
+            assert_eq!(noop.get::<_, i64>("selected_files"), 0);
+            assert_eq!(noop.get::<_, Option<i64>>("snapshot_id"), None);
         },
     );
 }

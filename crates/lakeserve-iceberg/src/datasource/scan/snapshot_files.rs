@@ -107,6 +107,7 @@ fn estimated_bytes(key: &ManifestKey, files: &[ResolvedDataFile]) -> usize {
                 let d = &f.data_file;
                 PER_FILE
                     + d.file_path.len()
+                    + d.text_index.as_ref().map_or(0, |index| index.memory())
                     + PER_COLUMN_STAT
                         * (d.column_sizes.len()
                             + d.value_counts.len()
@@ -180,6 +181,30 @@ impl CachedManifest {
         let files = cache.get(&self.key).await?;
         self.keep(&files);
         Some(files)
+    }
+
+    /// A maintenance pass has already resolved the live entries for a possible
+    /// rewrite. Keep the untouched manifests for the next batch and normal scans.
+    pub(crate) async fn remember_existing(
+        &self,
+        cache: &ManifestCache,
+        manifest: crate::spec::Manifest,
+    ) {
+        let files: ResolvedManifest = manifest
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let entry = Arc::unwrap_or_clone(entry);
+                let mut file = entry.data_file;
+                file.partition_spec_id = self.key.partition_spec_id;
+                ResolvedDataFile {
+                    data_file: Arc::new(file),
+                    sequence_number: entry.sequence_number.unwrap_or(self.key.sequence_number),
+                }
+            })
+            .collect();
+        self.keep(&files);
+        cache.insert(self.key.clone(), files).await;
     }
 
     pub(super) async fn files(

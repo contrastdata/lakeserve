@@ -16,6 +16,12 @@ ordinary Iceberg tables that other engines read and write as before, and a compa
 written as an insert writes one: with the table's write properties, sort order, column bounds and
 Bloom filters.
 
+Compaction builds [text indexes](iceberg.md#text-indexes) for declared
+columns on its output files unless `iceberg.text_indexes = false`. The
+service never starts a historical backfill. Use
+[`MATERIALIZE INDEX`](iceberg.md#materializing-an-index) to cover existing
+files in batches.
+
 ## Which tables
 
 A table is maintained when its table property `lakeserve.maintenance.enabled` is `true` and it
@@ -112,8 +118,10 @@ per interrupted attempt. It affects storage use, not table correctness.
 
 ### Compaction
 
-A data file is unfinished while it is smaller than `min-file-size-bytes`, 75% of
-`write.target-file-size-bytes` (512 MiB) unless set. A finished file is never compacted again.
+A data file is unfinished while it is smaller than `min-file-size-bytes`, by default 75% of
+`write.target-file-size-bytes`. The target defaults to 512 MiB, or 128 MiB when building
+[text indexes](iceberg.md#text-indexes). In that case files of 96 MiB or more are finished
+by default. Compaction and insert pressure use the same threshold.
 Within a partition, the service picks the run of consecutive unfinished files, oldest first, that
 removes the most files for the bytes it rewrites, as ClickHouse's merge selector does:
 

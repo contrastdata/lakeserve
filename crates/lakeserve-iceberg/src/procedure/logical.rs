@@ -11,21 +11,24 @@ use super::compute_table_stats::ComputeTableStatsPlan;
 use super::rewrite_data_files::RewriteDataFilesOutput;
 use super::table::ProcedureTable;
 
-/// What a procedure with an input does with what its input computes.
+/// A bound maintenance operation. Some procedures also consume a physical input.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Serialize, Deserialize)]
-pub(crate) enum ProcedureInput {
+pub(crate) enum ProcedurePlan {
     /// Writes and commits the statistics file of the sketches its input computed.
     ComputeTableStats(Box<ComputeTableStatsPlan>),
     /// Reports the rewrite of data files that its input wrote and committed.
     RewriteDataFiles(RewriteDataFilesOutput),
+    /// The table version, predicate and budgets to apply to its live manifests.
+    MaterializeIndex(Box<super::materialize_index::MaterializePlan>),
 }
 
-impl ProcedureInput {
+impl ProcedurePlan {
     /// The procedure that takes this input.
     pub(crate) fn procedure(&self) -> &'static str {
         match self {
             Self::ComputeTableStats(_) => "compute_table_stats",
             Self::RewriteDataFiles(_) => "rewrite_data_files",
+            Self::MaterializeIndex(_) => "materialize_index",
         }
     }
 }
@@ -37,7 +40,7 @@ pub(crate) struct IcebergProcedureNode {
     call: LakeProcedureCall,
     planned_table: Option<ProcedureTable>,
     input: Option<Arc<LogicalPlan>>,
-    input_plan: Option<ProcedureInput>,
+    input_plan: Option<ProcedurePlan>,
     #[educe(PartialOrd(ignore))]
     schema: DFSchemaRef,
 }
@@ -58,17 +61,17 @@ impl IcebergProcedureNode {
         })
     }
 
-    pub(super) fn try_new_with_input(
+    pub(super) fn try_new_with_plan(
         call: LakeProcedureCall,
-        input: LogicalPlan,
-        input_plan: ProcedureInput,
+        input: Option<LogicalPlan>,
+        input_plan: ProcedurePlan,
     ) -> Result<Self> {
         call.validate()?;
         let schema = DFSchemaRef::new(DFSchema::try_from(call.invocation.procedure.schema())?);
         Ok(Self {
             call,
             planned_table: None,
-            input: Some(Arc::new(input)),
+            input: input.map(Arc::new),
             input_plan: Some(input_plan),
             schema,
         })
@@ -82,7 +85,7 @@ impl IcebergProcedureNode {
         self.planned_table.as_ref()
     }
 
-    pub(crate) fn input_plan(&self) -> Option<&ProcedureInput> {
+    pub(crate) fn input_plan(&self) -> Option<&ProcedurePlan> {
         self.input_plan.as_ref()
     }
 }

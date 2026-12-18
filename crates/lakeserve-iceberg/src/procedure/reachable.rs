@@ -334,7 +334,7 @@ impl TableFiles {
                 // A companion follows the physical file even after the property
                 // is removed. The retained-snapshot filter is per object path.
                 if file.content == DataContentType::Data
-                    && let Some(index) = crate::equality_index::sidecar_location(&file.file_path)
+                    && let Some(index) = file.index_location()
                 {
                     include(FileKind::Statistics, index);
                 }

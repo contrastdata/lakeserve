@@ -6,11 +6,14 @@ use std::sync::Arc;
 use datafusion::common::ScalarValue;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
 use datafusion::execution::TaskContext;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_datasource::file_stream::SharedWorkSource;
-use lakeserve_common_datafusion::scan::{ParquetScanMetadata, file_metadata_cache_for, steered};
+use lakeserve_common_datafusion::scan::{
+    ParquetScanMetadata, RequiredRowSelection, file_metadata_cache_for,
+};
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, session_topology};
 use lakeserve_common_datafusion::session::topology::Deployment;
 
@@ -28,9 +31,14 @@ pub(super) fn queue(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Option<(SharedWorkSource, Option<SpawnedTask<()>>)> {
     let (files, streams) = ordered_files(ctx, plan)?;
-    // Keep enough readers racing on smaller scans for a slow or empty
-    // range not to dominate. On wide scans grow with the available streams.
-    let initial = streams.div_ceil(8).max(MIN_READERS);
+    // A bounded file with many index hits can set the cutoff on its own.
+    // For ordinary row groups race more readers against an empty range.
+    let minimum = if files.first()?.extensions.contains::<RequiredRowSelection>() {
+        1
+    } else {
+        MIN_READERS
+    };
+    let initial = streams.div_ceil(8).max(minimum);
     let progress = Arc::new(Progress::default());
     let mut files = files.into_iter();
     let (source, feed) = SharedWorkSource::seeded(
@@ -46,24 +54,32 @@ pub(super) fn queue(
     Some((source, Some(task)))
 }
 
-/// Use only cached footer statistics. No extra file opens, and no estimates
-/// about the number of rows that will survive the filter.
+/// Use only bounds already available to this reader. Never open a file to
+/// estimate how many rows will survive the filter.
 fn ordered_files(
     ctx: &TaskContext,
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Option<(Vec<PartitionedFile>, usize)> {
     let config = ctx.session_config();
-    let (scan, column, descending) =
-        crate::parts::filtered_top_n(plan, config.options().execution.batch_size.get())?;
+    let crate::parts::FilteredTopN {
+        config: scan,
+        column,
+        descending,
+        fetch,
+        indexed,
+    } = crate::parts::filtered_top_n(plan, config.options().execution.batch_size.get())?;
     let streams = scan.file_groups.len();
-    let key = scan.file_schema().field(column).data_type();
-    if (!key.is_integer() && !key.is_temporal())
-        || streams <= MIN_READERS
+    if streams < 2 {
+        return None;
+    }
+    if indexed {
+        let files = scan.shared_file_order(config.options())?;
+        return indexed_files(files, column, descending, fetch).map(|files| (files, streams));
+    }
+    if streams <= MIN_READERS
         || scan.object_store_url != ObjectStoreUrl::local_filesystem()
         || config.get_extension::<Parallelism>()?.is_set()
         || session_topology(config)?.deployment() != Deployment::SingleProcess
-        || scan.limit.is_some()
-        || steered(scan).is_some()
     {
         return None;
     }
@@ -102,6 +118,41 @@ fn ordered_files(
         keyed.push((best.clone(), worst.clone(), file));
     }
     order(keyed, descending).map(|files| (files, streams))
+}
+
+/// An exact posting still has to pass the remaining SQL filter. Give the
+/// best file a chance to tighten the dynamic filter before every stream
+/// starts I/O, but only for well separated files with plenty of candidates.
+/// A split can have fewer hits than its whole file. These counts only
+/// influence scheduling. Even a fully rejected split releases the rest.
+fn indexed_files(
+    files: Vec<PartitionedFile>,
+    column: usize,
+    descending: bool,
+    fetch: usize,
+) -> Option<Vec<PartitionedFile>> {
+    let mut keyed = Vec::with_capacity(files.len());
+    for file in files {
+        if file.scan_cost() == 0 {
+            return None;
+        }
+        let stats = file.statistics.as_ref()?.column_statistics.get(column)?;
+        let lo = stats.min_value.get_value()?;
+        let hi = stats.max_value.get_value()?;
+        if lo.is_null() || hi.is_null() || lo > hi {
+            return None;
+        }
+        let (best, worst) = if descending { (hi, lo) } else { (lo, hi) };
+        keyed.push((best.clone(), worst.clone(), file));
+    }
+    let files = order(keyed, descending)?;
+    let hits = files
+        .first()?
+        .extensions
+        .get::<ParquetRowSelection>()?
+        .selection()
+        .row_count();
+    (hits >= fetch.saturating_mul(files.len())).then_some(files)
 }
 
 fn order(

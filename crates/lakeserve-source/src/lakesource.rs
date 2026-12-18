@@ -229,6 +229,25 @@ pub enum RowLevelOperation {
     Merge(Box<MergeInfo>),
 }
 
+/// Physical files of the current snapshot, before applying row-level deletes.
+/// The companion bytes can be shared by several indexes.
+#[derive(Default, Debug)]
+pub struct IndexCoverage {
+    pub name: String,
+    pub column: String,
+    pub snapshot_id: Option<i64>,
+    pub enabled: bool,
+    pub files: u64,
+    pub indexed_files: u64,
+    pub unknown_files: u64,
+    pub unreadable_files: u64,
+    pub rows: u64,
+    pub indexed_rows: u64,
+    pub data_bytes: u64,
+    pub indexed_data_bytes: u64,
+    pub index_bytes: u64,
+}
+
 /// Named text index declarations map their name to one source column.
 /// Keep this namespace specific to text when adding other index types.
 pub const TEXT_INDEX_PREFIX: &str = "lakeserve.indexes.";
@@ -347,6 +366,16 @@ pub trait LakeSource: DataSource {
             properties: vec![],
             partition_by: None,
         })
+    }
+
+    /// Named indexes and their coverage, optionally checking the companions themselves.
+    async fn index_coverage(
+        &self,
+        _ctx: &dyn Session,
+        _info: SourceInfo,
+        _verify: bool,
+    ) -> Result<Vec<IndexCoverage>> {
+        Ok(vec![])
     }
 
     /// Returns public table properties from the current storage metadata.

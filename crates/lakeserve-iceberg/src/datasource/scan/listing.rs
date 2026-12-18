@@ -109,6 +109,14 @@ impl SnapshotListing {
         for column in &list.identities {
             columns.push(take(&self.identity(list, column)?, indices, None)?);
         }
+        if list.text_indexes {
+            columns.push(ListFiles::index_column(
+                indices
+                    .values()
+                    .iter()
+                    .map(|&i| self.files[i as usize].0.as_ref()),
+            )?);
+        }
         Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
     }
 

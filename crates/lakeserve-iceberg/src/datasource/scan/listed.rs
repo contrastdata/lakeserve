@@ -243,6 +243,7 @@ impl IcebergScan {
             limit: None,
             top_n: None,
             statistics: columns,
+            text_indexes: false,
             identities: vec![],
             answers: Some((answers, true)),
         })
@@ -445,7 +446,7 @@ impl IcebergScan {
             .collect::<Vec<_>>();
 
         let unfiltered = filters.is_empty();
-        let list = ListFiles {
+        let mut list = ListFiles {
             table_url: self.table_uri.clone(),
             snapshot: snapshot.clone(),
             format_version: self.format_version,
@@ -461,13 +462,13 @@ impl IcebergScan {
             limit: limit.filter(|_| unfiltered),
             top_n: self.top_n.clone().filter(|_| unfiltered),
             statistics: statistics.iter().flatten().cloned().collect(),
+            text_indexes: false,
             identities: identities.clone(),
             answers: self
                 .unanswered
                 .as_ref()
                 .map(|answers| (Arc::clone(answers), false)),
         };
-        let listing: Arc<dyn ExecutionPlan> = Arc::new(IcebergListFilesExec::try_new(list)?);
 
         let table_url = parse_table_uri(&self.table_uri)?;
         let store_ctx = StoreContext::new(
@@ -500,6 +501,8 @@ impl IcebergScan {
             })
             .collect::<Result<Vec<_>>>()?;
         let lookup = self.equality_lookup(session, &pushdown_filters, &object_store_url, &source);
+        list.text_indexes = lookup.is_some();
+        let listing: Arc<dyn ExecutionPlan> = Arc::new(IcebergListFilesExec::try_new(list)?);
         // The files arrive after the source is built. If a lookup can supply
         // a packed mask, keep the condition recorder from expanding its runs.
         if lookup.is_some() {
