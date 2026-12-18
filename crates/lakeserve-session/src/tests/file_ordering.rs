@@ -36,13 +36,13 @@ fn write(dir: &Path, name: &str, groups: &[RecordBatch], sorting: &[SortingColum
     Ok(())
 }
 
-/// A row group of the keys `k` and the values `v = 10 * k`.
+/// A row group of the keys `k` and the values `v = 10 * k`, both nullable.
 fn keys(k: impl IntoIterator<Item = Option<i64>>) -> Result<RecordBatch> {
     let k = Int64Array::from_iter(k);
     let v = Int64Array::from_iter(k.iter().map(|k| k.map(|k| 10 * k)));
-    Ok(RecordBatch::try_from_iter([
-        ("k", Arc::new(k) as ArrayRef),
-        ("v", Arc::new(v) as ArrayRef),
+    Ok(RecordBatch::try_from_iter_with_nullable([
+        ("k", Arc::new(k) as ArrayRef, true),
+        ("v", Arc::new(v) as ArrayRef, true),
     ])?)
 }
 
@@ -87,7 +87,12 @@ fn set_target_partitions(tables: &Tables, partitions: usize) {
 async fn a_sort_by_the_order_of_sorted_row_groups_is_dropped() -> Result<()> {
     let tables = Tables::new()?;
     let root = tables.dir.path();
-    let groups = [range(0..25)?, range(25..50)?, range(50..75)?, range(75..100)?];
+    let groups = [
+        range(0..25)?,
+        range(25..50)?,
+        range(50..75)?,
+        range(75..100)?,
+    ];
     write(root, "a.parquet", &groups, &[ASC_NULLS_LAST])?;
     let table = format!("parquet.`{}`", root.display());
 
@@ -97,7 +102,11 @@ async fn a_sort_by_the_order_of_sorted_row_groups_is_dropped() -> Result<()> {
     assert!(!sorts(&plan), "{plan}");
     assert_eq!(rows, numbers(0..100));
 
-    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k LIMIT 3")).await?;
+    let (plan, rows) = run(
+        &tables,
+        &format!("SELECT k FROM {table} ORDER BY k LIMIT 3"),
+    )
+    .await?;
     assert!(!sorts(&plan), "{plan}");
     assert_eq!(rows, numbers(0..3));
 
@@ -107,20 +116,27 @@ async fn a_sort_by_the_order_of_sorted_row_groups_is_dropped() -> Result<()> {
     assert_eq!(rows, ["400", "420", "440"]);
 
     // A window over the file's order needs no sort either.
-    let sql = format!(
-        "SELECT k, k - lag(k) OVER (ORDER BY k) FROM {table} WHERE k BETWEEN 10 AND 12"
-    );
+    let sql =
+        format!("SELECT k, k - lag(k) OVER (ORDER BY k) FROM {table} WHERE k BETWEEN 10 AND 12");
     let (plan, rows) = run(&tables, &sql).await?;
     assert!(!sorts(&plan), "{plan}");
     assert_eq!(rows, ["10|", "11|1", "12|1"]);
 
     // A file sorted ascending does not read descending.
-    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 3")).await?;
+    let (plan, rows) = run(
+        &tables,
+        &format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 3"),
+    )
+    .await?;
     assert!(sorts(&plan), "{plan}");
     assert_eq!(rows, ["99", "98", "97"]);
 
     // A sort by another column keeps its sort.
-    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY v % 7, k LIMIT 3")).await?;
+    let (plan, rows) = run(
+        &tables,
+        &format!("SELECT k FROM {table} ORDER BY v % 7, k LIMIT 3"),
+    )
+    .await?;
     assert!(sorts(&plan), "{plan}");
     assert_eq!(rows, ["0", "7", "14"]);
     Ok(())
@@ -150,8 +166,18 @@ async fn files_are_read_in_the_order_their_statistics_prove() -> Result<()> {
     let tables = Tables::new()?;
     let root = tables.dir.path();
     // Listed `a` before `b`, ordered `b` before `a`.
-    write(root, "a.parquet", &[range(50..75)?, range(75..100)?], &[ASC_NULLS_LAST])?;
-    write(root, "b.parquet", &[range(0..25)?, range(25..50)?], &[ASC_NULLS_LAST])?;
+    write(
+        root,
+        "a.parquet",
+        &[range(50..75)?, range(75..100)?],
+        &[ASC_NULLS_LAST],
+    )?;
+    write(
+        root,
+        "b.parquet",
+        &[range(0..25)?, range(25..50)?],
+        &[ASC_NULLS_LAST],
+    )?;
     let table = format!("parquet.`{}`", root.display());
 
     for partitions in [1, 4] {
@@ -171,8 +197,18 @@ async fn files_are_read_in_the_order_their_statistics_prove() -> Result<()> {
 async fn overlapping_files_read_in_one_partition_keep_the_sort() -> Result<()> {
     let tables = Tables::new()?;
     let root = tables.dir.path();
-    write(root, "a.parquet", &[keys((0..50).map(|k| Some(2 * k)))?], &[ASC_NULLS_LAST])?;
-    write(root, "b.parquet", &[keys((0..50).map(|k| Some(2 * k + 1)))?], &[ASC_NULLS_LAST])?;
+    write(
+        root,
+        "a.parquet",
+        &[keys((0..50).map(|k| Some(2 * k)))?],
+        &[ASC_NULLS_LAST],
+    )?;
+    write(
+        root,
+        "b.parquet",
+        &[keys((0..50).map(|k| Some(2 * k + 1)))?],
+        &[ASC_NULLS_LAST],
+    )?;
     let table = format!("parquet.`{}`", root.display());
 
     set_target_partitions(&tables, 1);
@@ -180,7 +216,11 @@ async fn overlapping_files_read_in_one_partition_keep_the_sort() -> Result<()> {
     assert!(sorts(&plan), "{plan}");
     assert!(!ordered_scan(&plan), "{plan}");
     assert_eq!(rows, numbers(0..100));
-    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k LIMIT 3")).await?;
+    let (plan, rows) = run(
+        &tables,
+        &format!("SELECT k FROM {table} ORDER BY k LIMIT 3"),
+    )
+    .await?;
     assert!(sorts(&plan), "{plan}");
     assert_eq!(rows, ["0", "1", "2"]);
     Ok(())
@@ -217,12 +257,23 @@ async fn nulls_drop_a_sort_only_where_the_file_places_them() -> Result<()> {
 async fn queries_that_do_not_sort_scan_without_an_order() -> Result<()> {
     let tables = Tables::new()?;
     let root = tables.dir.path();
-    write(root, "a.parquet", &[range(0..50)?, range(50..100)?], &[ASC_NULLS_LAST])?;
+    write(
+        root,
+        "a.parquet",
+        &[range(0..50)?, range(50..100)?],
+        &[ASC_NULLS_LAST],
+    )?;
     let table = format!("parquet.`{}`", root.display());
 
     for (sql, expected) in [
-        (format!("SELECT count(*), sum(k) FROM {table} WHERE v > 100"), "89|4895"),
-        (format!("SELECT k % 2, count(*) FROM {table} GROUP BY k % 2 ORDER BY 1"), "0|50"),
+        (
+            format!("SELECT count(*), sum(k) FROM {table} WHERE v > 100"),
+            "89|4895",
+        ),
+        (
+            format!("SELECT k % 2, count(*) FROM {table} GROUP BY k % 2 ORDER BY 1"),
+            "0|50",
+        ),
     ] {
         let (plan, rows) = run(&tables, &sql).await?;
         assert!(!ordered_scan(&plan), "{plan}");
@@ -272,7 +323,11 @@ async fn floating_point_keys_keep_the_sort() -> Result<()> {
     write(root, "a.parquet", &groups, &[ASC_NULLS_LAST])?;
     let table = format!("parquet.`{}`", root.display());
 
-    let (plan, rows) = run(&tables, &format!("SELECT k FROM {table} ORDER BY k NULLS LAST")).await?;
+    let (plan, rows) = run(
+        &tables,
+        &format!("SELECT k FROM {table} ORDER BY k NULLS LAST"),
+    )
+    .await?;
     assert!(sorts(&plan), "{plan}");
     assert_eq!(rows, ["0.0", "1.0", "2.0", "3.0", "NaN"]);
     Ok(())

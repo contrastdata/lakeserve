@@ -455,13 +455,23 @@ mod tests {
     fn a_descending_file_is_ordered_by_its_maxima() {
         let descending = key(0, true, false);
         let groups = [ints(&[Some(9), Some(5)]), ints(&[Some(4), Some(1)])];
-        let metadata = file(&groups, &[descending], &[], EnabledStatistics::Chunk);
+        let metadata = file(
+            &groups,
+            &[descending.clone()],
+            &[],
+            EnabledStatistics::Chunk,
+        );
         assert_eq!(
             ordering(&metadata, &groups[0]).as_deref(),
             Some("k@0 DESC NULLS LAST")
         );
         let groups = [ints(&[Some(4), Some(1)]), ints(&[Some(9), Some(5)])];
-        let metadata = file(&groups, &[descending], &[], EnabledStatistics::Chunk);
+        let metadata = file(
+            &groups,
+            &[descending.clone()],
+            &[],
+            EnabledStatistics::Chunk,
+        );
         assert_eq!(ordering(&metadata, &groups[0]), None);
     }
 
@@ -471,24 +481,46 @@ mod tests {
         let nulls_first = key(0, false, true);
         // NULLs last: only the last group may hold them.
         let groups = [ints(&[Some(1), Some(2)]), ints(&[Some(3), None])];
-        let metadata = file(&groups, &[nulls_last], &[], EnabledStatistics::Chunk);
+        let metadata = file(
+            &groups,
+            &[nulls_last.clone()],
+            &[],
+            EnabledStatistics::Chunk,
+        );
         assert!(ordering(&metadata, &groups[0]).is_some());
         let groups = [ints(&[Some(1), None]), ints(&[Some(3), Some(4)])];
-        let metadata = file(&groups, &[nulls_last], &[], EnabledStatistics::Chunk);
+        let metadata = file(
+            &groups,
+            &[nulls_last.clone()],
+            &[],
+            EnabledStatistics::Chunk,
+        );
         assert_eq!(ordering(&metadata, &groups[0]), None);
         // Groups of only NULLs end a file whose NULLs come last.
         let groups = [ints(&[Some(1), None]), ints(&[None, None])];
-        let metadata = file(&groups, &[nulls_last], &[], EnabledStatistics::Chunk);
+        let metadata = file(
+            &groups,
+            &[nulls_last.clone()],
+            &[],
+            EnabledStatistics::Chunk,
+        );
         assert!(ordering(&metadata, &groups[0]).is_some());
         // NULLs first: only the first group may hold them.
         let groups = [ints(&[None, Some(1)]), ints(&[Some(3), Some(4)])];
-        let metadata = file(&groups, &[nulls_first], &[], EnabledStatistics::Chunk);
-        assert_eq!(
-            ordering(&metadata, &groups[0]).as_deref(),
-            Some("k@0 ASC")
+        let metadata = file(
+            &groups,
+            &[nulls_first.clone()],
+            &[],
+            EnabledStatistics::Chunk,
         );
+        assert_eq!(ordering(&metadata, &groups[0]).as_deref(), Some("k@0 ASC"));
         let groups = [ints(&[Some(1), Some(2)]), ints(&[None, Some(3)])];
-        let metadata = file(&groups, &[nulls_first], &[], EnabledStatistics::Chunk);
+        let metadata = file(
+            &groups,
+            &[nulls_first.clone()],
+            &[],
+            EnabledStatistics::Chunk,
+        );
         assert_eq!(ordering(&metadata, &groups[0]), None);
     }
 
@@ -615,7 +647,12 @@ mod tests {
             ),
             ("k", Arc::new(Int64Array::from(vec![2, 1]))),
         ])];
-        let metadata = file(&groups, &[key(0, false, false)], &[], EnabledStatistics::Chunk);
+        let metadata = file(
+            &groups,
+            &[key(0, false, false)],
+            &[],
+            EnabledStatistics::Chunk,
+        );
         assert_eq!(ordering(&metadata, &groups[0]), None);
     }
 

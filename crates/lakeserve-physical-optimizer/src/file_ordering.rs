@@ -12,9 +12,9 @@
 
 use std::sync::Arc;
 
+use datafusion::common::Result;
 use datafusion::common::stats::{Precision, is_known_empty};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::Result;
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::physical_expr::expressions::Column;
@@ -22,14 +22,15 @@ use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortExpr,
 };
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion::physical_plan::SortOrderPushdownResult;
-use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, ReplaceChildrenOptions,
+    SortOrderPushdownResult,
+};
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
@@ -68,7 +69,7 @@ impl PhysicalOptimizerRule for DeclareFileOrdering {
                 _ => None,
             };
             match ordered {
-                Some(input) => Ok(Transformed::yes(plan.with_new_children(vec![input])?)),
+                Some(input) => Ok(Transformed::yes(with_child(plan, input)?)),
                 None => Ok(Transformed::no(plan)),
             }
         })
@@ -115,7 +116,7 @@ impl PhysicalOptimizerRule for DropUnusedFileOrdering {
                 return Ok(Transformed::no(plan));
             };
             match unordered(input)? {
-                Some(input) => Ok(Transformed::yes(plan.with_new_children(vec![input])?)),
+                Some(input) => Ok(Transformed::yes(with_child(plan, input)?)),
                 None => Ok(Transformed::no(plan)),
             }
         })
@@ -131,6 +132,18 @@ impl PhysicalOptimizerRule for DropUnusedFileOrdering {
     }
 }
 
+/// `plan` over `child` in place of its single input, with its properties recomputed: the child's
+/// ordering is what changed.
+fn with_child(
+    plan: Arc<dyn ExecutionPlan>,
+    child: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    plan.replace_children(
+        vec![child],
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )
+}
+
 /// Marks the files of a scan whose ordering [`DeclareFileOrdering`] declared.
 #[derive(Debug)]
 struct DeclaredFileOrdering;
@@ -139,7 +152,6 @@ struct DeclaredFileOrdering;
 /// use the order of a scan below it.
 fn passes_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.is::<ProjectionExec>()
-        || plan.is::<CoalesceBatchesExec>()
         || plan.is::<CooperativeExec>()
         || plan
             .downcast_ref::<FilterExec>()
@@ -196,8 +208,7 @@ fn ordered_input(
         };
         // DataFusion's sort pushdown puts each partition's files in the order of their
         // statistics and keeps the ordering only if they then do not overlap.
-        let SortOrderPushdownResult::Exact { inner } = declared.try_pushdown_sort(&request)?
-        else {
+        let SortOrderPushdownResult::Exact { inner } = declared.try_pushdown_sort(&request)? else {
             continue;
         };
         let Some(ordered) = inner.downcast_ref::<FileScanConfig>() else {
@@ -206,10 +217,12 @@ fn ordered_input(
         if ordered.output_ordering.is_empty() {
             continue;
         }
-        let mut plan: Arc<dyn ExecutionPlan> =
-            Arc::new(scan.clone().with_data_source(Arc::new(marked(ordered.clone()))));
+        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(
+            scan.clone()
+                .with_data_source(Arc::new(marked(ordered.clone()))),
+        );
         for node in path.iter().rev() {
-            plan = Arc::clone(*node).with_new_children(vec![plan])?;
+            plan = with_child(Arc::clone(*node), plan)?;
         }
         if plan
             .equivalence_properties()
@@ -369,9 +382,10 @@ fn unordered(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPl
     }
     let mut config = config.clone();
     config.output_ordering.clear();
-    let mut plan: Arc<dyn ExecutionPlan> = Arc::new(scan.clone().with_data_source(Arc::new(config)));
+    let mut plan: Arc<dyn ExecutionPlan> =
+        Arc::new(scan.clone().with_data_source(Arc::new(config)));
     for node in path.iter().rev() {
-        plan = Arc::clone(*node).with_new_children(vec![plan])?;
+        plan = with_child(Arc::clone(*node), plan)?;
     }
     Ok(Some(plan))
 }
@@ -458,10 +472,16 @@ mod tests {
     #[test]
     fn declares_the_files_order_for_a_sort_it_satisfies() {
         // Spark's NULLs-first sort over keys that hold no NULLs.
-        let config = declare(sort(scan(vec![vec![file("a", 0, 9), file("b", 10, 19)]]), true));
+        let config = declare(sort(
+            scan(vec![vec![file("a", 0, 9), file("b", 10, 19)]]),
+            true,
+        ));
         assert_eq!(config.output_ordering, vec![ascending(true)]);
         // Files listed out of order are read in their statistics' order.
-        let config = declare(sort(scan(vec![vec![file("b", 10, 19), file("a", 0, 9)]]), false));
+        let config = declare(sort(
+            scan(vec![vec![file("b", 10, 19), file("a", 0, 9)]]),
+            false,
+        ));
         assert_eq!(config.output_ordering, vec![ascending(false)]);
         let files = config.file_groups[0]
             .iter()
@@ -473,7 +493,10 @@ mod tests {
     #[test]
     fn declares_nothing_it_cannot_prove() {
         // Overlapping files in one partition.
-        let config = declare(sort(scan(vec![vec![file("a", 0, 10), file("b", 5, 19)]]), false));
+        let config = declare(sort(
+            scan(vec![vec![file("a", 0, 10), file("b", 5, 19)]]),
+            false,
+        ));
         assert!(config.output_ordering.is_empty());
         // A file of no ordering.
         let mut unordered = file("b", 10, 19);
@@ -494,7 +517,10 @@ mod tests {
 
     #[test]
     fn an_order_that_an_exchange_drops_is_taken_back() {
-        let ordered = declare(sort(scan(vec![vec![file("a", 0, 9)], vec![file("b", 10, 19)]]), false));
+        let ordered = declare(sort(
+            scan(vec![vec![file("a", 0, 9)], vec![file("b", 10, 19)]]),
+            false,
+        ));
         assert!(!ordered.output_ordering.is_empty());
         let exchange = |config: FileScanConfig| {
             Arc::new(
@@ -506,7 +532,10 @@ mod tests {
             ) as Arc<dyn ExecutionPlan>
         };
         let plan = DropUnusedFileOrdering
-            .optimize(sort(exchange(ordered.clone()), false), &ConfigOptions::default())
+            .optimize(
+                sort(exchange(ordered.clone()), false),
+                &ConfigOptions::default(),
+            )
             .unwrap();
         assert!(scan_of(&plan).output_ordering.is_empty());
 
