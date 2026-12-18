@@ -37,7 +37,17 @@ async fn qualifying_groups() -> Result<()> {
     tables
         .sql("INSERT INTO orders VALUES (1, 7), (1, 7), (2, 7), (3, 7), (4, 8), (NULL, 8)")
         .await?;
-    for name in ["lines", "orders"] {
+    tables
+        .create(
+            "other_lines",
+            "k BIGINT, qty DECIMAL(15,2), price DECIMAL(15,2)",
+            "parquet",
+        )
+        .await?;
+    tables
+        .sql("INSERT INTO other_lines VALUES (3, 500, 1)")
+        .await?;
+    for name in ["lines", "orders", "other_lines"] {
         let path = tables.dir.path().join(name);
         tables.sql(&format!(
             "CREATE TEMPORARY VIEW v_{name} AS SELECT * FROM read_files('{}', format => 'parquet')",
@@ -64,6 +74,14 @@ async fn qualifying_groups() -> Result<()> {
             "7|602.00",
         ),
         (sql.replace("id IN", "id NOT IN"), ""),
+        (
+            sql.replace("SELECT k FROM v_lines", "SELECT k FROM v_other_lines"),
+            "7|302.00",
+        ),
+        (
+            sql.replace("v_lines GROUP BY k", "v_lines WHERE qty > 150 GROUP BY k"),
+            "7|302.00",
+        ),
         (
             sql.replace("sum(qty) AS", "sum(DISTINCT qty) AS"),
             "7|603.00",

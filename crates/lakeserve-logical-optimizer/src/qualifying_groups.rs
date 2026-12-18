@@ -21,8 +21,8 @@ use datafusion_common::tree_node::Transformed;
 use datafusion_common::{Column, ExprSchema, NullEquality, Result};
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
-    Aggregate, AggregateUDF, Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder, Operator,
-    ScalarUDF,
+    Aggregate, AggregateUDF, Expr, Filter, Join, JoinType, LogicalPlan, LogicalPlanBuilder,
+    Operator, ScalarUDF,
 };
 use lakeserve_function::scalar::struct_function::StructFunction;
 
@@ -81,6 +81,82 @@ fn equality(expr: &Expr) -> Option<(&Column, &Column)> {
     (binary.op == Operator::Eq).then_some((left, right))
 }
 
+/// The fact column grouped and returned by the subquery, provided that it
+/// computes the same sum over the same rows as the outer query.
+fn matching_key(having: &Filter, fact: &LogicalPlan, value: &Column) -> Option<Column> {
+    let LogicalPlan::Aggregate(inner) = having.input.as_ref() else {
+        return None;
+    };
+    let [Expr::Column(inner_key)] = inner.group_expr.as_slice() else {
+        return None;
+    };
+    let (source, positions) = base_relation(&inner.input)?;
+    if !source.filters.is_empty()
+        || source.fetch.is_some()
+        || source.source.get_logical_plan().is_some()
+    {
+        return None;
+    }
+
+    // Resolve both aliases back to their source positions. Matching field names
+    // alone does not establish that the quantities or the keys are the same.
+    let (scan, fact_positions) = base_relation(fact)?;
+    if !same_scan(source, scan) {
+        return None;
+    }
+    let columns = fact.schema().columns();
+    let map = |column: &Column| {
+        let index = inner.input.schema().index_of_column(column).ok()?;
+        let position = positions.get(index)?;
+        columns.get(fact_positions.iter().position(|p| p == position)?)
+    };
+    let key = map(inner_key)?;
+    if map(sum_column(inner)?)? != value || key == value {
+        return None;
+    }
+    Some(key.clone())
+}
+
+/// Require an ordinary equality binding the IN expression to the fact key.
+/// Reject any other access to the fact rows, including through the ON clause.
+fn check_bindings(
+    join: &Join,
+    dim: &[Column],
+    groups: &[Expr],
+    rest: &[&Expr],
+    probe: &Column,
+    key: &Column,
+) -> Option<()> {
+    if !groups
+        .iter()
+        .all(|e| matches!(e, Expr::Column(c) if dim.contains(c)))
+    {
+        return None;
+    }
+    let mut bound = false;
+    for expr in rest
+        .iter()
+        .copied()
+        .chain(join.filter.iter().flat_map(split_conjunction))
+    {
+        let (a, b) = equality(expr)?;
+        bound |= (a == probe && b == key) || (a == key && b == probe);
+        if [a, b].iter().any(|c| *c != key && !dim.contains(c)) {
+            return None;
+        }
+    }
+    for (left, right) in &join.on {
+        let (Expr::Column(a), Expr::Column(b)) = (left, right) else {
+            return None;
+        };
+        if !((a == probe && b == key) || (a == key && b == probe)) {
+            return None;
+        }
+        bound = true;
+    }
+    bound.then_some(())
+}
+
 fn reuse(outer: &Aggregate) -> Option<LogicalPlan> {
     let LogicalPlan::Filter(filter) = outer.input.as_ref() else {
         return None;
@@ -112,77 +188,20 @@ fn reuse(outer: &Aggregate) -> Option<LogicalPlan> {
     else {
         return None;
     };
-    let LogicalPlan::Aggregate(inner) = having.input.as_ref() else {
-        return None;
-    };
-    let [Expr::Column(inner_key)] = inner.group_expr.as_slice() else {
-        return None;
-    };
     if projection != [0] || having.predicate.is_volatile() || having.predicate.contains_outer() {
         return None;
     }
-    let (source, positions) = base_relation(&inner.input)?;
-    if !source.filters.is_empty()
-        || source.fetch.is_some()
-        || source.source.get_logical_plan().is_some()
-    {
-        return None;
-    }
-
-    // Resolve both aliases back to their source positions. Matching field names
-    // alone does not establish that the quantities or the keys are the same.
     let (fact, dimension) = if join.right.schema().has_column(value) {
         (&join.right, &join.left)
     } else {
         (&join.left, &join.right)
     };
-    let (scan, fact_positions) = base_relation(fact)?;
-    if !same_scan(source, scan) {
-        return None;
-    }
-    let columns = fact.schema().columns();
-    let map = |column: &Column| {
-        let index = inner.input.schema().index_of_column(column).ok()?;
-        let position = positions.get(index)?;
-        columns.get(fact_positions.iter().position(|p| p == position)?)
-    };
-    let key = map(inner_key)?;
-    if map(sum_column(inner)?)? != value || key == value || !dimension.schema().has_column(probe) {
-        return None;
-    }
+    let key = &matching_key(having, fact, value)?;
     let dim = dimension.schema().columns();
-    if !outer
-        .group_expr
-        .iter()
-        .all(|e| matches!(e, Expr::Column(c) if dim.contains(c)))
-    {
+    if !dim.contains(probe) {
         return None;
     }
-    let mut bound = false;
-    for expr in rest
-        .iter()
-        .copied()
-        .chain(join.filter.iter().flat_map(split_conjunction))
-    {
-        let (a, b) = equality(expr)?;
-        bound |= (a == probe && b == key) || (a == key && b == probe);
-        if [a, b].iter().any(|c| *c != key && !dim.contains(c)) {
-            return None;
-        }
-    }
-    for (left, right) in &join.on {
-        let (Expr::Column(a), Expr::Column(b)) = (left, right) else {
-            return None;
-        };
-        if !((a == probe && b == key) || (a == key && b == probe)) {
-            return None;
-        }
-        bound = true;
-    }
-    if !bound {
-        return None;
-    }
-
+    check_bindings(join, &dim, &outer.group_expr, &rest, probe, key)?;
     let key_type = fact.schema().data_type(key).ok()?;
     if !key_type.is_integer() || dimension.schema().data_type(probe).ok()? != key_type {
         return None;
