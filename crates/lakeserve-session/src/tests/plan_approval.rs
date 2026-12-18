@@ -52,6 +52,7 @@ impl ApprovedPlans {
         if self.approve {
             fs::write(&file, text)?;
         } else if fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
+            eprintln!("BEGIN APPROVAL {name}\n{text}END APPROVAL");
             self.changed.push(name.to_string());
         }
         Ok(())

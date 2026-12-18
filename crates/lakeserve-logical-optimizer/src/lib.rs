@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use datafusion::functions::core::coalesce;
 use datafusion::functions_aggregate::sum::sum_udaf;
+use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
 use datafusion::optimizer::push_down_limit::PushDownLimit as DataFusionPushDownLimit;
 use datafusion::optimizer::scalar_subquery_to_join::ScalarSubqueryToJoin;
 use datafusion::optimizer::single_distinct_to_groupby::SingleDistinctToGroupBy;
@@ -23,6 +24,7 @@ mod join_condition_subquery;
 mod lateral_join;
 pub mod materialized_cte;
 mod outer_subquery;
+mod qualifying_groups;
 mod ranked_group_join;
 mod resolve_lambda_variables;
 mod rewrite_binary_grouping;
@@ -100,6 +102,10 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         if rule.name() == deduplicate::SimplifyDeduplicate::default().name() {
             custom.push(Arc::new(deduplicate::SimplifyDeduplicate::default()));
             continue;
+        }
+        if rule.name() == DecorrelatePredicateSubquery::new().name() {
+            // The IN predicate still identifies the key of the qualifying groups.
+            custom.push(Arc::new(qualifying_groups::ReuseQualifyingGroups));
         }
         if rule.name() == ScalarSubqueryToJoin::new().name() {
             // SimplifyExpressions must first fold LIMIT/OFFSET casts into
