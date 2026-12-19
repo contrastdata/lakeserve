@@ -19,11 +19,11 @@ use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuil
 use futures::{StreamExt, TryStreamExt};
 use lakeserve_common_datafusion::scan::{
     ParquetPlanning, file_metadata_cache_for, parquet_reader_factory, plan_parquet_files,
+    proven_file_ordering,
 };
 use lakeserve_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
 use object_store::{ObjectMeta, ObjectStore};
 
-use super::ordering::proven_file_ordering;
 use crate::listing::source::{ListingFileMeta, ListingFileSample, ListingScanInput, ReadFormat};
 use crate::listing::utils::{NanosecondTimestamps, try_merge_normalized};
 use crate::options::r#gen::ParquetReadOptions;
