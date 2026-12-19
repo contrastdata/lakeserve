@@ -7,33 +7,52 @@ use datafusion::common::Result;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::session::topology::{ProcessResources, Role, Site};
+use lakeserve_execution::inflight::Flights;
 
 use crate::prepare::{PrepareEnv, prepare};
 
 /// The queries running in this process, which share its cores.
-#[derive(Debug, Default)]
-pub(super) struct LocalQueries(AtomicUsize);
+#[derive(Default)]
+pub(super) struct LocalQueries {
+    running: AtomicUsize,
+    flights: Option<Arc<Flights>>,
+}
 
 /// One of the queries running in this process, until dropped.
-#[derive(Debug)]
 pub(super) struct LocalQuery(Arc<LocalQueries>);
 
 impl LocalQueries {
+    pub(super) fn with_flights(flights: Arc<Flights>) -> Self {
+        Self {
+            running: AtomicUsize::new(0),
+            flights: Some(flights),
+        }
+    }
+
+    // Use the count we already took on admission. The first job never
+    // consults sharing policy, session identity or the plan's eligibility.
+    pub(super) fn overlap(&self, running: usize) -> Option<&Arc<Flights>> {
+        if running <= 1 {
+            return None;
+        }
+        self.flights.as_ref()
+    }
+
     /// The queries running in this process now.
     pub(super) fn running(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
+        self.running.load(Ordering::Relaxed)
     }
 
     /// Counts a query in, and returns it with how many are running, itself included.
     pub(super) fn start(self: &Arc<Self>) -> (LocalQuery, usize) {
-        let running = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+        let running = self.running.fetch_add(1, Ordering::Relaxed) + 1;
         (LocalQuery(Arc::clone(self)), running)
     }
 }
 
 impl Drop for LocalQuery {
     fn drop(&mut self) {
-        self.0.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.running.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -82,6 +101,26 @@ mod tests {
     use lakeserve_execution::options::default_session_options;
 
     use super::*;
+
+    #[test]
+    fn inflight_bypasses_a_solo_query_even_after_a_burst() {
+        use lakeserve_execution::inflight::{InflightConfig, InflightMode};
+        assert!(LocalQueries::default().overlap(2).is_none());
+        let flights = Flights::new(InflightConfig {
+            mode: InflightMode::Compatible,
+            ..Default::default()
+        })
+        .unwrap();
+        let queries = Arc::new(LocalQueries::with_flights(flights));
+        let (first, running) = queries.start();
+        assert!(queries.overlap(running).is_none());
+        let (second, concurrent) = queries.start();
+        assert!(queries.overlap(concurrent).is_some());
+        assert!(queries.overlap(running).is_none());
+        drop((first, second));
+        let (_next, running) = queries.start();
+        assert!(queries.overlap(running).is_none());
+    }
 
     #[test]
     fn queries_are_counted_while_they_run() {

@@ -42,6 +42,7 @@ use lakeserve_common_datafusion::session::topology::{
     Classification, PlacementClass, ProcessResources, Role, Topology,
 };
 use lakeserve_common_datafusion::statistics::planning_statistics_registry;
+use lakeserve_execution::inflight::{Flights, InflightConfig};
 use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::kept_rows::reusing_rows;
 use lakeserve_execution::memory_pool::{ServerMemoryPool, execute_query, query_task_context};
@@ -159,6 +160,22 @@ impl DistributedJobRunner {
             let (query, running) = self.local_queries.start();
             let plan = prepare_here(ctx, plan, Role::Local, running).await?;
             let (plan, kept) = reusing_subplans(ctx, &plan, Arc::clone(&plan), keeps)?;
+            // A single boundary per admitted local job. The producer has its grant
+            // and its execution slot and never waits for another producer.
+            let plan = if let Some(flights) = self.local_queries.overlap(running)
+                && self.analysis.is_none()
+                && progress.is_none()
+            {
+                lakeserve_execution::inflight::share(
+                    flights,
+                    ctx,
+                    plan,
+                    priority == QueryPriority::Background,
+                )
+                .await
+            } else {
+                plan
+            };
             return Ok((
                 held_while(self.run_local(ctx, plan, progress).await?, query),
                 kept,
@@ -949,6 +966,17 @@ impl DistributedJobRunnerFactory {
     /// [`admission`]), as they do by default, or at once.
     pub fn with_memory_admission(mut self, on: bool) -> Self {
         self.memory = on.then(Arc::default);
+        self
+    }
+
+    /// The directory belongs to this coordinator. The server decides whether to
+    /// share before the first session, and sessions can only opt out of reuse.
+    pub fn with_inflight(mut self, config: InflightConfig) -> Self {
+        if self.cluster.is_none()
+            && let Some(flights) = Flights::new(config)
+        {
+            self.local_queries = Arc::new(LocalQueries::with_flights(flights));
+        }
         self
     }
 

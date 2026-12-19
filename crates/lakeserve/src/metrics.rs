@@ -423,6 +423,115 @@ impl Metrics {
         ] {
             write_metric(out, "counter", name, help, value);
         }
+        let flights = &lakeserve_execution::inflight::INFLIGHT;
+        for (name, help, value) in [
+            (
+                "lakeserve_inflight_offers_total",
+                "Aggregates available to other running queries.",
+                load(&flights.offers),
+            ),
+            (
+                "lakeserve_inflight_joins_total",
+                "Readers admitted to a live aggregate.",
+                load(&flights.joins),
+            ),
+            (
+                "lakeserve_inflight_replays_total",
+                "Readers given a complete aggregate.",
+                load(&flights.replays),
+            ),
+            (
+                "lakeserve_inflight_projected_total",
+                "Readers projecting a different list of measures.",
+                load(&flights.projected),
+            ),
+            (
+                "lakeserve_inflight_filtered_total",
+                "Readers restricting a grouping key.",
+                load(&flights.filtered),
+            ),
+            (
+                "lakeserve_inflight_fallbacks_total",
+                "Readers reverting to their own original plan.",
+                load(&flights.fallbacks),
+            ),
+            (
+                "lakeserve_inflight_timeouts_total",
+                "Readers reaching the wait deadline.",
+                load(&flights.timeouts),
+            ),
+            (
+                "lakeserve_inflight_abandoned_total",
+                "Aggregates abandoned with pending readers.",
+                load(&flights.abandoned),
+            ),
+            (
+                "lakeserve_inflight_declined_total",
+                "Aggregates exceeding their reservation.",
+                load(&flights.declined),
+            ),
+            (
+                "lakeserve_inflight_cooldowns_total",
+                "Attempts bypassed after a recent refusal.",
+                load(&flights.cooldowns),
+            ),
+            (
+                "lakeserve_inflight_oversized_total",
+                "Aggregates bypassed by the size estimate.",
+                load(&flights.oversized),
+            ),
+            (
+                "lakeserve_inflight_refused_total",
+                "Requests declined before waiting due to memory pressure.",
+                load(&flights.refused),
+            ),
+            (
+                "lakeserve_inflight_wait_ns_total",
+                "Nanoseconds spent waiting for producers.",
+                load(&flights.wait_ns),
+            ),
+            (
+                "lakeserve_inflight_cancelled_total",
+                "Readers dropped while waiting.",
+                load(&flights.cancelled),
+            ),
+            (
+                "lakeserve_inflight_observed_total",
+                "Readers with an eligible live producer in observation mode.",
+                load(&flights.observed),
+            ),
+            (
+                "lakeserve_inflight_observed_compute_ns_total",
+                "Operator compute time of shadow readers in nanoseconds.",
+                load(&flights.observed_compute_ns),
+            ),
+            (
+                "lakeserve_inflight_buffered_bytes_total",
+                "Bytes of complete aggregate batches published.",
+                load(&flights.buffered_bytes),
+            ),
+        ] {
+            write_metric(out, "counter", name, help, value);
+        }
+        for (name, help, value) in [
+            (
+                "lakeserve_inflight_active",
+                "Aggregates open to readers.",
+                load(&flights.active),
+            ),
+            (
+                "lakeserve_inflight_waiting",
+                "Readers currently awaiting an aggregate.",
+                load(&flights.waiting),
+            ),
+            (
+                "lakeserve_inflight_reserved_bytes",
+                "Memory reserved for live aggregate results.",
+                load(&flights.reserved),
+            ),
+        ] {
+            write_metric(out, "gauge", name, help, value);
+        }
         let repeated = &REPEATED_PARTS;
         for (name, help, value) in [
             (

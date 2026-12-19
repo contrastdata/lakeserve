@@ -4,6 +4,7 @@
 
 pub mod admission;
 pub mod group_limit;
+pub mod inflight;
 pub mod job_runner;
 pub mod kept_rows;
 pub mod memory_pool;
