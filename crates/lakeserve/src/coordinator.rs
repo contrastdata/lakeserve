@@ -272,7 +272,7 @@ pub(crate) fn run_engine(
             }),
         )?;
         let cluster = start_cluster(
-            mesh,
+            mesh.map(|(secret, address)| (secret, address, mesh_config.compression)),
             &admission_config,
             &runtimes,
             &admission,
@@ -431,7 +431,7 @@ fn apply_clustered_defaults(config: &mut AppConfig) {
 /// Listens for workers on the mesh if the coordinator has a mesh secret, with the bounds on queries
 /// following the workers as they join and leave.
 async fn start_cluster(
-    mesh: Option<(Secret, SocketAddr)>,
+    mesh: Option<(Secret, SocketAddr, lakeserve_mesh::MeshCompression)>,
     config: &AdmissionConfig,
     runtimes: &Runtimes,
     admission: &Arc<Admission>,
@@ -440,11 +440,12 @@ async fn start_cluster(
     placements: Arc<Placements>,
     codecs: Arc<ExecutionCodecs>,
 ) -> Result<Option<Cluster>, Box<dyn Error>> {
-    let Some((secret, mesh_address)) = mesh else {
+    let Some((secret, mesh_address, compression)) = mesh else {
         return Ok(None);
     };
-    let (coordinator, address) =
+    let (mut coordinator, address) =
         Coordinator::bind(mesh_address, secret, runtimes.mesh().clone()).await?;
+    coordinator.compression = compression;
     info!("mesh listening on {address}");
     follow_workers(
         &coordinator,

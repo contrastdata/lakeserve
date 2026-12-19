@@ -338,7 +338,7 @@ pub(crate) fn family_name(id: u8) -> Option<&'static str> {
 }
 
 /// Reads a sketch as Spark does, failing as Spark does on other sketches and malformed bytes.
-fn deserialize_sketch(bytes: &[u8], function_name: &str) -> Result<CompactThetaSketch> {
+pub(crate) fn deserialize_sketch(bytes: &[u8], function_name: &str) -> Result<CompactThetaSketch> {
     let invalid = || {
         exec_datafusion_err!(
             "[THETA_INVALID_INPUT_SKETCH_BUFFER] Invalid call to `{function_name}`; only valid Theta sketch buffers are supported as inputs (such as those produced by the `theta_sketch_agg` function)."
@@ -354,7 +354,7 @@ fn deserialize_sketch(bytes: &[u8], function_name: &str) -> Result<CompactThetaS
     CompactThetaSketch::deserialize(bytes).map_err(|_| invalid())
 }
 
-fn trim_entries(entries: &mut Vec<u64>, theta: &mut u64, lg_nom_entries: u8) {
+pub(crate) fn trim_entries(entries: &mut Vec<u64>, theta: &mut u64, lg_nom_entries: u8) {
     entries.retain(|hash| *hash != 0 && *hash < *theta);
     entries.sort_unstable();
     entries.dedup();
@@ -374,7 +374,7 @@ fn with_single_item_flag(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-fn serialize_compact_sketch(
+pub(crate) fn serialize_compact_sketch(
     mut entries: Vec<u64>,
     theta: u64,
     seed_hash: u16,
@@ -384,6 +384,22 @@ fn serialize_compact_sketch(
     entries.sort_unstable();
     entries.dedup();
 
+    let bytes = ordered_sketch_bytes(&entries, theta, seed_hash, empty);
+    // The crate builders require lg_k >= 5, while Spark accepts lgNomEntries = 4.
+    let sketch = CompactThetaSketch::deserialize(&bytes).map_err(|error| {
+        DataFusionError::Internal(format!("generated invalid theta sketch: {error}"))
+    })?;
+    Ok(with_single_item_flag(sketch.serialize_compressed()))
+}
+
+/// Version 3, the ordered compact format used in an Iceberg statistics file.
+/// The caller supplies distinct hashes in increasing order below theta.
+pub(crate) fn ordered_sketch_bytes(
+    entries: &[u64],
+    theta: u64,
+    seed_hash: u16,
+    empty: bool,
+) -> Vec<u8> {
     let estimation_mode = theta < MAX_THETA;
     let pre_longs = if estimation_mode {
         3
@@ -416,11 +432,7 @@ fn serialize_compact_sketch(
     for hash in entries {
         bytes.extend_from_slice(&hash.to_le_bytes());
     }
-    // The crate builders require lg_k >= 5, while Spark accepts lgNomEntries = 4.
-    let sketch = CompactThetaSketch::deserialize(&bytes).map_err(|error| {
-        DataFusionError::Internal(format!("generated invalid theta sketch: {error}"))
-    })?;
-    Ok(with_single_item_flag(sketch.serialize_compressed()))
+    bytes
 }
 
 #[cfg(test)]

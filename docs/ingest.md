@@ -228,11 +228,58 @@ adjusting the window.
 
 ### Where a cluster buffers
 
-The coordinator that accepts the request already has the rows after validating them. It
-collects them by table UUID across protocols. It runs the grouped append through the same
-job runner as other writes. In-memory writes stay on that coordinator under the cluster's
-[small write rule](cluster.md). Worker churn cannot strand part of a waiting group. Queries
-and file-based writes still use the ordinary placement rules.
+The coordinator validates rows and groups them by table UUID across protocols.
+It owns admission, the buffered rows, snapshot publication, producer checkpoints
+and client replies. File production runs through the same job runner as other
+writes.
+
+To let workers write files for buffered jobs of at least 8 MiB, set the
+following in the server configuration. The buffer uses a server session.
+Changing a client session does not change that session.
+
+```toml
+[session.lakeserve.distributed]
+buffered_write_min_size = 8388608
+```
+
+Use this only when every worker can write to the same warehouse with the same
+permissions. This includes the table's data location if it is separate. A local
+path must refer to the same shared mount everywhere. Leave the setting unset to keep all
+buffered writes local. Jobs also stay local if the coordinator has no
+compatible worker or if the fitted input cannot be replayed as one
+in-memory scan partition.
+
+A lone job stays on the coordinator. As concurrent work fills the coordinator,
+it can send eligible jobs to workers. Placement leaves one coordinator core
+for input and publication where possible, and compares the number of local
+jobs per remaining core with the number of running tasks per worker core.
+A worker with less work per core gets preference.
+
+One worker pulls a job's Arrow batches over the mesh, runs the planned
+partitioning, sorting, encoding and upload, and returns file information.
+Concurrent jobs for different tables can use different workers. A single
+job keeps its planned writer count. Adding workers does not split one
+table's buffer or create extra files per worker. A single busy table still
+writes one job at a time.
+
+The coordinator's [`mesh.compression`](configuration.md#mesh) controls compression
+of the batches it sends to a writer. It defaults to `none`. On a bandwidth-limited
+link, try `lz4` or `zstd` for repetitive data. Compression costs coordinator CPU
+and can slow down inserts on a fast link or with poorly compressible values.
+Workers can use a different setting for their outgoing batches. Parquet compression
+is a [separate choice](iceberg.md#buffered-writes).
+
+Check the insert rate, latency,
+file sizes and snapshots per table before enabling this for a workload.
+Faster writers can drain a queue sooner, leaving fewer rows for each file
+and snapshot. Use the [table batching settings](#batching-by-table) to
+control how long to collect rows and when to publish.
+
+The coordinator keeps the input until the job finishes. If the worker is lost,
+the task can start over once on another worker. Partial attempts cannot publish.
+Files written just before a worker dies can be left for orphan cleanup.
+The coordinator alone commits the resulting files and acknowledges the
+requests after the Iceberg commit succeeds.
 
 Each coordinator has its own memory limit, queue and commit schedule. With multiple
 coordinators, routing a table's small inserts to one of them can reduce snapshots and

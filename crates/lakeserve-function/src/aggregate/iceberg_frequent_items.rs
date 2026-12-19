@@ -159,6 +159,58 @@ impl IcebergFrequentItemsAccumulator {
         })
     }
 
+    pub(super) fn counts_all(&self) -> bool {
+        self.stride == 1
+    }
+
+    /// Reduce an exact histogram to at most k counters before copying any keys.
+    /// This is the mergeable Misra-Gries reduction (Anderson et al., section
+    /// 3.1, <https://arxiv.org/abs/1705.07001>). Subtract the (k+1)st largest
+    /// weight t, saturating at zero. No key loses more than t and at least
+    /// (k+1)*t weight is removed. Thus t bounds the error, even for discarded
+    /// keys. Offsets add when sketches merge.
+    pub(super) fn add_counts<K: Into<Vec<u8>>>(&mut self, counts: HashMap<K, u64>) -> Result<()> {
+        let capacity = self.sketch.maximum_map_capacity();
+        let threshold = if counts.len() > capacity {
+            let mut weights: Vec<_> = counts.values().copied().collect();
+            *weights.select_nth_unstable_by(capacity, |a, b| b.cmp(a)).1
+        } else {
+            0
+        };
+        let mut removed = 0;
+        for (key, count) in counts {
+            removed += count.min(threshold);
+            if count > threshold {
+                self.sketch
+                    .update_with_count(ValueBytes(key.into()), count - threshold);
+            }
+        }
+        if removed > 0 {
+            self.merge_purged(removed, threshold)?;
+        }
+        Ok(())
+    }
+
+    fn merge_purged(&mut self, removed: u64, threshold: u64) -> Result<()> {
+        // DataSketches exposes offsets through merge, not through update.
+        // A fully purged sketch is a nonempty v1 preamble with zero active
+        // items, the removed weight and its error (Java PreambleUtil).
+        // Read it with the same checked decoder used for writer states.
+        let mut bytes = [0; 32];
+        // Header words, version, frequency family, max and current lg map size.
+        bytes[..5].copy_from_slice(&[
+            4,
+            1,
+            10,
+            self.sketch.lg_max_map_size(),
+            self.sketch.lg_cur_map_size(),
+        ]);
+        bytes[16..24].copy_from_slice(&removed.to_le_bytes());
+        bytes[24..].copy_from_slice(&threshold.to_le_bytes());
+        self.sketch.merge(&decode(&bytes)?);
+        Ok(())
+    }
+
     /// The values of `values` that the sketch counts: every `stride`-th non-null value, counting
     /// on from the values of earlier batches. Only those are serialized.
     fn sample(&mut self, values: &ArrayRef) -> Result<ArrayRef> {
@@ -209,11 +261,7 @@ impl Accumulator for IcebergFrequentItemsAccumulator {
         });
         self.scratch = scratch;
         result.map_err(|error| DataFusionError::Execution(format!("{NAME}: {error}")))?;
-        for (value, count) in counts {
-            self.sketch
-                .update_with_count(ValueBytes(value.into_vec()), count);
-        }
-        Ok(())
+        self.add_counts(counts)
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
@@ -262,6 +310,24 @@ mod tests {
             unreachable!("the sketch is binary");
         };
         decode(&bytes).unwrap()
+    }
+
+    #[test]
+    fn bulk_purge_matches_a_real_datasketches_purge() {
+        // One more equally weighted key than fits removes every counter.
+        let mut direct = FrequentItemsSketch::new(MAX_MAP_SIZE).unwrap();
+        let mut counts = HashMap::new();
+        for i in 0..=direct.maximum_map_capacity() {
+            counts.insert(i.to_le_bytes(), 17);
+            direct.update_with_count(ValueBytes(i.to_le_bytes().to_vec()), 17);
+        }
+        let mut accumulator = IcebergFrequentItemsAccumulator::new(1).unwrap();
+        accumulator.add_counts(counts).unwrap();
+        let purged = decode(&accumulator.sketch.serialize()).unwrap();
+        assert_eq!(purged.num_active_items(), 0);
+        assert_eq!(purged.total_weight(), direct.total_weight());
+        assert_eq!(purged.maximum_error(), direct.maximum_error());
+        assert_eq!(purged.maximum_error(), 17);
     }
 
     #[test]

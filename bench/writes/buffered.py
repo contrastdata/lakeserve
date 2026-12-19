@@ -1,4 +1,4 @@
-"""Exercise concurrent buffered inserts against a temporary warehouse, locally or with two workers.
+"""Exercise concurrent buffered inserts against a temporary warehouse, locally or in a cluster.
 
 python bench/writes/buffered.py /path/to/lakeserve --mode cluster --clients 32 --wait-ms 100
 Payloads are prebuilt. Budget about 38 bytes per row for Arrow, 112 for --wide or 56 for NDJSON.
@@ -10,6 +10,10 @@ older binaries. For an independent read of the final snapshot, install pyiceberg
 pass --verify-iceberg. Compare automatic writer layout with --fanout and --no-fanout.
 python bench/writes/buffered.py /path/to/lakeserve --format arrow --partitions 64 --clients 1 \
     --requests 1 --rows 65536 --body-bytes 240 --ipc-batch-rows 8192 --no-reader --verify-iceberg
+For concurrent table writers, repeat with and without --worker-min-bytes on the same server build.
+python bench/writes/buffered.py /path/to/lakeserve --mode cluster --workers 3 --tables 6 \
+    --worker-min-bytes 8388608 --clients 6 --requests 5 --format arrow --wide --body-bytes 240 \
+    --rows 32768 --interval-ms 0 --no-reader --verify-iceberg
 No external services.
 """
 import argparse
@@ -37,8 +41,18 @@ def request(port, path, data=None, *, conn=None, headers=None, count_refusals=Fa
     if own:
         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=120)
     try:
-        conn.request('POST' if data is not None else 'GET', path, data, headers or {})
-        response = conn.getresponse()
+        try:
+            conn.request('POST' if data is not None else 'GET', path, data, headers or {})
+        except BrokenPipeError:
+            # Admission can reply and close before the body finishes sending.
+            # Require the full retryable refusal below. Never replay the body.
+            if not count_refusals:
+                raise
+            response = conn.getresponse()
+            if response.status != 503:
+                raise
+        else:
+            response = conn.getresponse()
         body = response.read()
         if count_refusals and response.status == 503:
             error = json.loads(body)
@@ -178,6 +192,39 @@ def commit_windows(samples, rows, size, files, schedule):
     return windows
 
 
+def verify_table(metadata, table, tables, samples, rows):
+    """Requests go round-robin. Check every ID against its own table and snapshot."""
+    import numpy as np
+    from pyarrow.parquet import ParquetFile
+    from pyiceberg.table import StaticTable
+
+    tab = StaticTable.from_metadata(metadata.as_uri())
+    requests = samples[table::tables]
+    acknowledgements = np.array([key[1] if key else -1 for _, key, _ in requests], dtype=np.int64)
+    seen = np.zeros((len(acknowledgements), rows), dtype=np.bool_)
+    row_count = row_groups = 0
+    current = tab.current_snapshot()
+    manifests = current.manifests(tab.io) if current else []
+    for manifest in manifests:
+        for entry in manifest.fetch_manifest_entry(tab.io):
+            with tab.io.new_input(entry.data_file.file_path).open() as src:
+                parquet = ParquetFile(src)
+                row_groups += parquet.num_row_groups
+                for batch in parquet.iter_batches(columns=['id']):
+                    ids = batch.column(0).to_numpy()
+                    request = ids // rows
+                    if np.any(ids < 0) or np.any(request >= len(samples)) or np.any(request % tables != table):
+                        raise RuntimeError('independent reader found unexpected IDs')
+                    if np.any(acknowledgements[request // tables] != entry.snapshot_id):
+                        raise RuntimeError('row acknowledged in the wrong snapshot')
+                    seen[request // tables, ids % rows] = True
+                    row_count += len(ids)
+    wanted = np.array([rows if key else 0 for _, key, _ in requests])
+    if row_count != wanted.sum() or not np.array_equal(seen.sum(axis=1), wanted):
+        raise RuntimeError('independent reader found missing, duplicate or refused rows')
+    return row_groups
+
+
 def measure(server, warehouse, args):
     session = None
 
@@ -201,11 +248,12 @@ def measure(server, warehouse, args):
     settings = ','.join(f"'{k}'='{v}'" for k, v in props.items() if v is not None)
     partition = ' PARTITIONED BY (part)' if args.partitions > 1 else ''
     sql('SET lakeserve.max_staleness_secs = 0')
-    sql('CREATE TABLE events (id BIGINT, part INT, body STRING) USING iceberg' +
-        partition + (f' TBLPROPERTIES ({settings})' if settings else ''))
-    table = warehouse / 'default' / 'events'
-    for i in range(args.extra_metadata_files):
-        (table / 'metadata' / f'unreferenced-{i}.tmp').touch()
+    tables = ['events'] if args.tables == 1 else [f'events{i}' for i in range(args.tables)]
+    for name in tables:
+        sql(f'CREATE TABLE {name} (id BIGINT, part INT, body STRING) USING iceberg' +
+            partition + (f' TBLPROPERTIES ({settings})' if settings else ''))
+        for i in range(args.extra_metadata_files):
+            (warehouse / 'default' / name / 'metadata' / f'unreferenced-{i}.tmp').touch()
     # Keep client-side generation out of the measurements for both formats.
     arrow = args.format == 'arrow'
     encode = arrow_payload if arrow else ndjson_payload
@@ -218,12 +266,13 @@ def measure(server, warehouse, args):
     input_bytes = sum(map(len, payloads))
     headers = {'Content-Type': 'application/vnd.apache.arrow.stream' if arrow else 'application/x-ndjson'}
 
-    path = '/v1/ingest?table=events'
+    paths = [f'/v1/ingest?table={name}' for name in tables]
     producers = []
     if getattr(args, 'producer', False):
         producers = [str(uuid.uuid4()) for _ in range(args.clients)]
-        table_uuid = json.loads(request(server.http, f'{path}&producer={producers[0]}'))['table_uuid']
-    last = [None] * args.clients
+        uuids = [json.loads(request(server.http, f'{path}&producer={producers[0]}'))['table_uuid']
+                 for path in paths]
+    last = [{} for _ in range(args.clients)]
 
     def begin():
         nonlocal started
@@ -251,14 +300,16 @@ def measure(server, warehouse, args):
             # acknowledgement. Any free connection can take the next arrival.
             indices = (iter(arrivals.get, None) if schedule
                        else range(client, len(payloads), args.clients))
-            sequence = 0
+            sequences = Counter()
             for index in indices:
                 payload = payloads[index]
                 if refresh_idle_connection(conn, idle_since):
                     reconnects[client] += 1
                 t = time.monotonic()
-                target = path
+                table = index % len(tables)
+                target = paths[table]
                 if producers:
+                    table_uuid, sequence = uuids[table], sequences[table]
                     target += f'&producer={producers[client]}&table_uuid={table_uuid}&sequence={sequence}'
                 body = request(server.http, target, payload, conn=conn, headers=headers,
                                count_refusals=count_refusals)
@@ -272,27 +323,29 @@ def measure(server, warehouse, args):
                         if (result['producer'], result['table_uuid'], result['sequence']) != (
                                 producers[client], table_uuid, sequence):
                             raise RuntimeError(result)
-                        last[client] = target, index, result
-                        sequence += 1
+                        last[client][table] = target, index, result
+                        sequences[table] += 1
                 finished = time.monotonic()
                 idle_since = finished
-                samples[index] = (finished - t, snapshot, finished - started)
+                # Snapshot IDs are local to a table.
+                key = (table, snapshot) if snapshot is not None else None
+                samples[index] = (finished - t, key, finished - started)
         finally:
             conn.close()
 
-    observed = []
+    observed = [[] for _ in tables]
 
     def read():
         samples = []
-        seen = 0
         while not done.wait(.05):
+            table = len(samples) % len(tables)
+            seen = observed[table][-1] if observed[table] else 0
             t = time.monotonic()
-            count = int(sql('SELECT count(*), sum(id % 101) FROM events')[0][0])
+            count = int(sql(f'SELECT count(*), sum(id % 101) FROM {tables[table]}')[0][0])
             samples.append(time.monotonic() - t)
             if count < seen or count % args.rows:
                 raise RuntimeError(f'partial or regressing read: {seen} -> {count}')
-            observed.append(count)
-            seen = count
+            observed[table].append(count)
         return samples
 
     before, cpu = counters(server), server.cpu()
@@ -324,65 +377,40 @@ def measure(server, warehouse, args):
     accepted_bytes = sum(len(payloads[i]) for i in accepted)
     metrics = {k: round(v - before.get(k, 0), 6) for k, v in counters(server).items()
                if v != before.get(k, 0)}
-    for target, index, original in filter(None, last):
+    for target, index, original in (item for client in last for item in client.values()):
         replay = json.loads(request(server.http, target, payloads[index], headers=headers))
         if replay != original:
             raise RuntimeError(f'replay returned a different acknowledgement: {original} -> {replay}')
     del payloads
     expected = len(accepted) * args.rows
-    actual = sql('SELECT count(*), count(DISTINCT id), min(id), max(id) FROM events')
-    if list(map(int, actual[0][:2])) != [expected, expected]:
-        raise RuntimeError(f'missing or duplicate rows: {actual}')
-    if accepted and list(map(int, actual[0][2:])) != [accepted[0] * args.rows, (accepted[-1] + 1) * args.rows - 1]:
-        raise RuntimeError(f'unexpected ID bounds: {actual}')
-    metadata = max((table / 'metadata').glob('v*.metadata.json'),
-                   key=lambda path: int(path.name[1:].split('.')[0]))
-    history = json.loads(metadata.read_text()).get('snapshots', [])
-    added = {s['snapshot-id']: int(s['summary']['added-data-files']) for s in history}
-    files_per_snapshot = Counter(added.values())
-    published_counts = {0} | {int(s['summary']['total-records']) for s in history}
-    if any(count not in published_counts for count in observed):
-        raise RuntimeError('a reader observed rows outside a complete committed snapshot')
-    # The driver never expires versions. Include the cumulative metadata cost,
-    # since each update can carry the history of the table.
-    versions = sum(p.stat().st_size for p in metadata.parent.glob('v*.metadata.json'))
-    avro = sum(p.stat().st_size for p in metadata.parent.glob('*.avro'))
+    added = {}
+    versions = avro = latest = 0
+    files = []
+    row_groups = 0 if args.verify_iceberg or count_refusals else None
+    for table, name in enumerate(tables):
+        indices = [i for i in range(table, count, len(tables)) if samples[i][1] is not None]
+        actual = sql(f'SELECT count(*), count(DISTINCT id), min(id), max(id) FROM {name}')
+        if list(map(int, actual[0][:2])) != [len(indices) * args.rows] * 2:
+            raise RuntimeError(f'missing or duplicate rows in {name}: {actual}')
+        if indices and list(map(int, actual[0][2:])) != [indices[0] * args.rows, (indices[-1] + 1) * args.rows - 1]:
+            raise RuntimeError(f'unexpected ID bounds in {name}: {actual}')
+        directory = warehouse / 'default' / name
+        metadata = max((directory / 'metadata').glob('v*.metadata.json'),
+                       key=lambda path: int(path.name[1:].split('.')[0]))
+        history = json.loads(metadata.read_text()).get('snapshots', [])
+        added.update({(table, s['snapshot-id']): int(s['summary']['added-data-files']) for s in history})
+        published_counts = {0} | {int(s['summary']['total-records']) for s in history}
+        if any(count not in published_counts for count in observed[table]):
+            raise RuntimeError(f'a reader observed rows outside a complete committed snapshot in {name}')
+        latest += metadata.stat().st_size
+        versions += sum(p.stat().st_size for p in metadata.parent.glob('v*.metadata.json'))
+        avro += sum(p.stat().st_size for p in metadata.parent.glob('*.avro'))
+        files.extend(directory.rglob('*.parquet'))
+        if row_groups is not None:
+            row_groups += verify_table(metadata, table, len(tables), samples, args.rows)
     if added.keys() != {samples[i][1] for i in accepted}:
         raise RuntimeError('acknowledged snapshot IDs differ from the snapshots in Iceberg')
-    row_groups = None
-    if args.verify_iceberg or count_refusals:
-        import numpy as np
-        from pyarrow.parquet import ParquetFile
-        from pyiceberg.table import StaticTable
-        tab = StaticTable.from_metadata(metadata.as_uri())
-        seen = np.zeros(count * args.rows, dtype=np.bool_)
-        row_count = 0
-        row_groups = 0
-        acknowledgements = np.zeros(count, dtype=np.int64)
-        acknowledgements[accepted] = [samples[i][1] for i in accepted]
-        # Check each row against the snapshot reported to that particular caller.
-        # The warehouse is append-only and no compactor runs during this test.
-        current = tab.current_snapshot()
-        manifests = current.manifests(tab.io) if current else []
-        for manifest in manifests:
-            for entry in manifest.fetch_manifest_entry(tab.io):
-                with tab.io.new_input(entry.data_file.file_path).open() as src:
-                    parquet = ParquetFile(src)
-                    row_groups += parquet.num_row_groups
-                    for batch in parquet.iter_batches(columns=['id']):
-                        ids = batch.column(0).to_numpy()
-                        if np.any(ids < 0) or np.any(ids >= len(seen)):
-                            raise RuntimeError('independent reader found unexpected IDs')
-                        if np.any(acknowledgements[ids // args.rows] != entry.snapshot_id):
-                            raise RuntimeError('row acknowledged in the wrong snapshot')
-                        seen[ids] = True
-                        row_count += len(ids)
-        # Each success must contain every one of its IDs. A refusal must contribute none.
-        per_request = seen.reshape(count, args.rows).sum(axis=1)
-        wanted = np.zeros(count, dtype=np.int64)
-        wanted[accepted] = args.rows
-        if row_count != expected or not np.array_equal(per_request, wanted):
-            raise RuntimeError('independent reader found missing, duplicate or refused rows')
+    files_per_snapshot = Counter(added.values())
     # Under overload a client can fall behind its intended send time. Count that
     # delay as part of paced latency even when requests have to wait at the client.
     scheduled = times([samples[i][2] - schedule[i] for i in accepted]) if schedule else None
@@ -396,15 +424,14 @@ def measure(server, warehouse, args):
     for _, change in sorted(events):
         active += change
         peak = max(peak, active)
-    files = list(table.rglob('*.parquet'))
     file_sizes = [f.stat().st_size for f in files]
     windows = commit_windows(samples, args.rows, args.window_commits, added, schedule) if args.window_commits else None
     return dict(rows=expected, windows=windows, seconds=round(duration, 3), rows_per_s=round(expected / duration),
                 accepted=len(accepted), refused=count - len(accepted), refusal_latency=refused, accepted_bytes=accepted_bytes,
                 input_bytes=input_bytes, last_send_s=round(max(sends), 6),
-                latest_metadata_bytes=metadata.stat().st_size,
+                latest_metadata_bytes=latest,
                 commits=len(added), files=len(files), row_groups=row_groups,
-                files_per_snapshot=dict(sorted(files_per_snapshot.items())), reads=len(observed),
+                files_per_snapshot=dict(sorted(files_per_snapshot.items())), reads=sum(map(len, observed)),
                 metadata_json_bytes=versions, metadata_avro_bytes=avro,
                 parquet_bytes=sum(file_sizes), median_file_bytes=statistics.median(file_sizes) if file_sizes else None,
                 inserts=times([samples[i][0] for i in accepted]), scheduled=scheduled, send_lag=send_lag,
@@ -416,6 +443,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('binary')
     ap.add_argument('--mode', choices=['local', 'cluster'], default='local')
+    ap.add_argument('--workers', type=int, default=2, help='number of workers in cluster mode')
+    ap.add_argument('--worker-min-bytes', type=int,
+                    help='allow buffered jobs of this many fitted bytes on a worker of this shared warehouse')
+    ap.add_argument('--tables', type=int, default=1, help='send requests round-robin across this many tables')
     ap.add_argument('--clients', type=int, default=16)
     ap.add_argument('--requests', type=int, help='total requests divided by client count (default 20)')
     ap.add_argument('--rows', type=int, default=128, help='per request')
@@ -458,6 +489,12 @@ def main():
         ap.error('the schedule determines the number of requests')
     if not args.schedule and args.requests is None:
         args.requests = 20
+    if not 1 <= args.tables <= (len(args.schedule) if args.schedule else args.clients * args.requests):
+        ap.error('tables must be positive and no greater than the number of requests')
+    if args.workers <= 0:
+        ap.error('workers must be positive')
+    if args.worker_min_bytes is not None and (args.mode != 'cluster' or args.worker_min_bytes < 0):
+        ap.error('worker-min-bytes requires cluster mode and a nonnegative threshold')
     if args.write_bytes is not None and args.write_bytes < 0:
         ap.error('write-bytes cannot be negative')
     if args.commit_size is not None and args.commit_size <= 0:
@@ -492,10 +529,12 @@ def main():
             for key in ('commit_size', 'interval_ms'):
                 if (value := getattr(args, key)) is not None:
                     f.write(f'{key} = {value}\n')
+            if args.worker_min_bytes is not None:
+                f.write(f'[session.lakeserve.distributed]\nbuffered_write_min_size = {args.worker_min_bytes}\n')
         env = {}
         if args.adaptive is not None:
             env['LAKESERVE_INSERT__ADAPTIVE'] = str(args.adaptive).lower()
-        with servers.start(args.binary, args.mode, config, root, 'ingest', env=env) as server:
+        with servers.start(args.binary, args.mode, config, root, 'ingest', workers=args.workers, env=env) as server:
             print(json.dumps(dict(args=vars(args), **measure(server, warehouse, args))))
 
 

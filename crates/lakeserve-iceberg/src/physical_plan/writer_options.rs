@@ -57,6 +57,8 @@ pub struct VariantShreddingOptionPresence {
 pub struct SampledEncoding {
     pub(crate) uncompressed: Vec<String>,
     pub(crate) plain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) fast_zstd: Vec<String>,
 }
 
 /// Options for the Iceberg writer execution plan.
@@ -64,6 +66,10 @@ pub struct SampledEncoding {
 /// during physical writing. It derives serde for use in the physical plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IcebergWriterExecOptions {
+    /// Buffered jobs validate the original writer's complete output even when
+    /// the job is staged independently and its plan is decoded on a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffered_writer_id: Option<uuid::Uuid>,
     /// The distribution and ordering the writer requires, as the planner chose them.
     #[serde(default)]
     pub requirements: WriteRequirements,
@@ -138,6 +144,7 @@ fn default_fanout_max_open_files() -> usize {
 impl Default for IcebergWriterExecOptions {
     fn default() -> Self {
         Self {
+            buffered_writer_id: None,
             requirements: WriteRequirements::default(),
             distribution_mode: None,
             fanout_enabled: None,
@@ -171,6 +178,7 @@ impl Default for IcebergWriterExecOptions {
 impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
     fn from(options: IcebergWriteOptions) -> Self {
         Self {
+            buffered_writer_id: None,
             requirements: WriteRequirements::default(),
             distribution_mode: options.distribution_mode,
             fanout_enabled: options.fanout_enabled,
@@ -290,6 +298,18 @@ impl IcebergWriterExecOptions {
             .unwrap_or("zstd")
     }
 
+    /// The explicit write or table level. Only an implicit default may be tuned.
+    pub(super) fn compression_level<'a>(
+        &'a self,
+        properties: &'a HashMap<String, String>,
+    ) -> Option<&'a str> {
+        self.compression_level.as_deref().or_else(|| {
+            properties
+                .get("write.parquet.compression-level")
+                .map(String::as_str)
+        })
+    }
+
     /// The Parquet writer properties of the table's data files, with Bloom filters for the
     /// columns the table names and for `default_columns` ([`default_bloom_filter_columns`]).
     pub fn parquet_properties(
@@ -298,11 +318,7 @@ impl IcebergWriterExecOptions {
         default_bloom_filter_columns: &[String],
     ) -> Result<WriterProperties> {
         let codec = self.compression_codec(properties);
-        let level = self.compression_level.as_deref().or_else(|| {
-            properties
-                .get("write.parquet.compression-level")
-                .map(String::as_str)
-        });
+        let level = self.compression_level(properties);
         let invalid = |error: String| {
             DataFusionError::Plan(format!(
                 "Invalid Iceberg Parquet compression {codec}: {error}"

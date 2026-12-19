@@ -62,6 +62,18 @@ impl StreamReceiver {
         }
     }
 
+    /// Before starting a task with input, arrange to serve its one request.
+    pub fn offer_input(&self) -> MeshResult<tokio::sync::oneshot::Receiver<super::StreamSender>> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let mut streams = self.inner.streams();
+        let stream = streams
+            .incoming
+            .get_mut(&self.id)
+            .ok_or(MeshError::Closed)?;
+        stream.input = Some(send);
+        Ok(receive)
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }

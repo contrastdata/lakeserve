@@ -110,12 +110,6 @@ impl IcebergThetaSketchAccumulator {
         })
     }
 
-    /// Adds a value, as its Iceberg single-value serialization. An empty value (an empty string)
-    /// is not hashed, as Iceberg Java does not hash it.
-    pub(super) fn update_value(&mut self, bytes: &[u8]) {
-        update(&mut self.sketch, bytes);
-    }
-
     fn bytes(&self) -> Result<Vec<u8>> {
         let own = compact_update_sketch_bytes(&self.sketch, LG_NOM_ENTRIES)?;
         match &self.merged {
@@ -244,7 +238,7 @@ fn update(sketch: &mut ThetaSketch, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    if !sketch.is_empty() {
+    if sketch.is_estimation_mode() {
         let hash = theta_hash(bytes);
         if hash == 0 || hash >= sketch.theta64() {
             return;
@@ -260,7 +254,7 @@ const THETA_SEED: u64 = 9001;
 /// The hash that a theta sketch keeps of a value: the first half of the value's MurmurHash3
 /// x64 128-bit hash with DataSketches' seed, shifted right by one, as `ThetaSketch::update` of
 /// its raw bytes computes it.
-fn theta_hash(bytes: &[u8]) -> u64 {
+pub(super) fn theta_hash(bytes: &[u8]) -> u64 {
     const C1: u64 = 0x87c3_7b91_1142_53d5;
     const C2: u64 = 0x4cf5_ad43_2745_937f;
     let fmix = |mut k: u64| {

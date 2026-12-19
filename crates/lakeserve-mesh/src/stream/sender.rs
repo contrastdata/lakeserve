@@ -93,6 +93,21 @@ impl StreamSender {
         self.inner.sender.send_ahead(frame).await
     }
 
+    /// Pull this task's input over the same connection, with its own credits and cancellation.
+    pub async fn request_input(&self) -> MeshResult<super::StreamReceiver> {
+        let mux = super::Mux {
+            inner: Arc::clone(&self.inner),
+        };
+        let receiver = mux.open();
+        mux.send(Frame::new(
+            FrameKind::TaskInput,
+            receiver.id(),
+            self.id.to_le_bytes().to_vec(),
+        ))
+        .await?;
+        Ok(receiver)
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
