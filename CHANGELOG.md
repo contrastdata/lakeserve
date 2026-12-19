@@ -8,8 +8,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
-- The cache of decompressed Parquet pages shrinks by about 3% a second when it saves less
-  than it holds, instead of falling to its target at the next one-second adjustment. A local
+- The cache of decompressed Parquet pages keeps its size while new pages arrive and then
+  shrinks by about 3% a second when it saves less than it holds, instead of falling to its
+  target at the next one-second adjustment. A local
   scan longer than a second used to keep only the pages of its last second or two, so running
   it again decompressed most pages a second time.
 - On a single server, the split `count(DISTINCT)` of large local Parquet scans also

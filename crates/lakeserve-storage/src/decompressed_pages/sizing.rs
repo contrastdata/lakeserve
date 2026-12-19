@@ -9,10 +9,10 @@
 //! New entries can temporarily raise the target within the same ceiling.
 //!
 //! Below the target, the knee only says that no reuse has been seen yet: a scan longer than an
-//! interval reads each page once before anything reads it again. So the target falls towards a
-//! lower knee by a share of itself per second rather than at once, and the pages a scan filled
-//! are still there when it runs again. Memory that queries need is taken back by the governor
-//! and the refault ceiling, not by this decay.
+//! interval reads each page once before anything reads it again. So the target holds while new
+//! pages arrive, then falls towards a lower knee by a share of itself per second rather than at
+//! once, and the pages a scan filled are still there when it runs again. Memory that queries need
+//! is taken back by the governor and the refault ceiling, not by this decay.
 
 use std::time::Duration;
 
@@ -36,6 +36,8 @@ pub(super) struct Signals {
     pub(super) refault_bytes: u64,
     /// The most the pages may hold now.
     pub(super) capacity: u64,
+    /// Bytes of new pages budgeted during the interval.
+    pub(super) filled: u64,
 }
 
 /// The target size of the cache, between a floor that keeps small hot sets and its limit.
@@ -79,12 +81,14 @@ impl Sizer {
         } else {
             (self.ceiling + self.step(self.ceiling)).min(self.limit)
         };
-        let kept =
-            self.target as f64 * (1.0 - DECAY_PER_SECOND).powf(signals.interval.as_secs_f64());
-        self.target = signals
-            .knee
-            .max(kept as u64)
-            .clamp(self.floor, self.ceiling);
+        // A scan still filling has not read its pages a second time yet.
+        let kept = if signals.filled > 0 {
+            self.target
+        } else {
+            (self.target as f64 * (1.0 - DECAY_PER_SECOND).powf(signals.interval.as_secs_f64()))
+                as u64
+        };
+        self.target = signals.knee.max(kept).clamp(self.floor, self.ceiling);
         self.target
     }
 
@@ -107,6 +111,7 @@ mod tests {
             knee,
             refault_bytes,
             capacity,
+            filled: 0,
         }
     }
 
@@ -144,12 +149,18 @@ mod tests {
     #[test]
     fn pages_a_long_scan_filled_outlast_the_intervals_before_it_runs_again() {
         let mut sizer = Sizer::new(64 * MIB, 16384 * MIB);
-        // A ten second scan fills a gigabyte a second and reads nothing twice.
-        for _ in 0..10 {
+        // A thirty second scan fills a gigabyte a second and reads nothing twice.
+        for _ in 0..30 {
             sizer.allow_reuse(1024 * MIB);
-            sizer.update(&second(0.0, 0, 0, sizer.target()));
+            sizer.update(&Signals {
+                filled: 1024 * MIB,
+                ..second(0.0, 0, 0, sizer.target())
+            });
         }
-        assert!(sizer.target() >= 1024 * MIB, "{}", sizer.target());
+        assert_eq!(sizer.target(), 2048 * MIB);
+        // Once the scan stops, the target falls slowly.
+        sizer.update(&second(0.0, 0, 0, sizer.target()));
+        assert!(sizer.target() > 1900 * MIB, "{}", sizer.target());
         // Refaults still halve the ceiling at once.
         let before = sizer.target();
         sizer.update(&second(0.0, 0, 1024 * MIB, before));
