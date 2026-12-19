@@ -458,6 +458,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_order_by_an_aggregate_only_it_mentions_through_having()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::common::assert_batches_eq;
+
+        let session = create_session()?;
+        let resolver = PlanResolver::new(&session, Arc::new(PlanConfig::default()));
+        let rows = "VALUES (1, 1), (1, 0), (2, 1), (2, 1), (3, 0), (4, 0), (4, 0) AS t(g, r)";
+        // `sum(r)` appears only in ORDER BY, below a HAVING that reads `count(*)`.
+        let query = format!(
+            "SELECT g FROM {rows} GROUP BY g HAVING count(*) >= 2 \
+            ORDER BY CAST(sum(r) AS DOUBLE) / count(*) DESC, g"
+        );
+        let plan = from_ast_statement(parse_one_statement(&query)?)?;
+        let plan = resolver.resolve_named_plan(plan).await?.plan;
+        let batches = session.execute_logical_plan(plan).await?.collect().await?;
+        assert_batches_eq!(
+            [
+                "+---+", "| g |", "+---+", "| 2 |", "| 1 |", "| 4 |", "+---+"
+            ],
+            &batches
+        );
+        // The same, as the subquery of IN under a limit.
+        let query = format!(
+            "SELECT g, count(*) AS n FROM {rows} WHERE g IN (SELECT g FROM {rows} GROUP BY g \
+            HAVING count(*) >= 2 ORDER BY CAST(sum(r) AS DOUBLE) / count(*) DESC, g LIMIT 2) \
+            GROUP BY g ORDER BY g"
+        );
+        let plan = from_ast_statement(parse_one_statement(&query)?)?;
+        let plan = resolver.resolve_named_plan(plan).await?.plan;
+        let batches = session.execute_logical_plan(plan).await?.collect().await?;
+        assert_batches_eq!(
+            [
+                "+---+---+",
+                "| g | n |",
+                "+---+---+",
+                "| 1 | 2 |",
+                "| 2 | 2 |",
+                "+---+---+"
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_aggregates_of_expressions_that_differ_only_by_casts()
     -> Result<(), Box<dyn std::error::Error>> {
         use datafusion::common::assert_batches_eq;

@@ -188,7 +188,6 @@ impl PlanResolver<'_> {
         fn extend(
             plan: LogicalPlan,
             aggregates: &[Expr],
-            allow_new: bool,
             state: &mut PlanResolverState,
         ) -> PlanResult<(LogicalPlan, Vec<(Expr, Expr)>)> {
             match plan {
@@ -212,11 +211,6 @@ impl PlanResolver<'_> {
                                     .qualified_field(aggregate.group_expr_len()? + index),
                             ))
                         } else {
-                            if !allow_new {
-                                return Err(crate::error::PlanError::analysis(
-                                    "cannot resolve new ORDER BY aggregate through HAVING",
-                                ));
-                            }
                             let name = state.register_field_name("");
                             exprs.push(rebound.alias(&name));
                             Expr::Column(Column::new_unqualified(name))
@@ -239,12 +233,8 @@ impl PlanResolver<'_> {
                             PlanResolver::rebase_to_projection_input(expr.clone(), &projection.expr)
                         })
                         .collect::<PlanResult<Vec<_>>>()?;
-                    let (input, replacements) = extend(
-                        Arc::unwrap_or_clone(projection.input),
-                        &rebound,
-                        allow_new,
-                        state,
-                    )?;
+                    let (input, replacements) =
+                        extend(Arc::unwrap_or_clone(projection.input), &rebound, state)?;
                     let replacements = aggregates
                         .iter()
                         .zip(replacements)
@@ -261,16 +251,19 @@ impl PlanResolver<'_> {
                         replacements,
                     ))
                 }
+                // A filter directly over the aggregate is HAVING (a filter over a derived
+                // table stops at its alias). It passes every column of its input through, and
+                // a new aggregate goes after those it reads, so it can carry one as Spark does.
                 LogicalPlan::Filter(mut filter) => {
                     let (input, replacements) =
-                        extend(Arc::unwrap_or_clone(filter.input), aggregates, false, state)?;
+                        extend(Arc::unwrap_or_clone(filter.input), aggregates, state)?;
                     filter.input = Arc::new(input);
                     Ok((LogicalPlan::Filter(filter), replacements))
                 }
                 plan => Ok((plan, vec![])),
             }
         }
-        let (input, replacements) = extend(input, &aggregates, true, state)?;
+        let (input, replacements) = extend(input, &aggregates, state)?;
         let sorts = sorts
             .into_iter()
             .map(|sort| {
