@@ -31,6 +31,7 @@ use crate::empty_inputs::PropagateEmptyInputs;
 use crate::explicit_repartition::RewriteExplicitRepartition;
 use crate::file_ordering::{BufferFileOrdering, DeclareFileOrdering, DropUnusedFileOrdering};
 use crate::filter_pushdown::PostFilterPushdown;
+pub use crate::filter_pushdown::prune_extrema;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
