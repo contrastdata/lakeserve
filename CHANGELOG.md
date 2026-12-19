@@ -8,6 +8,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- Data files that an Iceberg table with a sort order writes declare the order in their Parquet
+  footers (`sorting_columns`), and set `sort_order_id` only when their rows follow the table's
+  order. Files that a merge-on-read `UPDATE` or `MERGE` writes, in the order of their position
+  deletes, no longer claim the table's sort order. See
+  [Sorted tables](docs/iceberg.md#sorted-tables).
+
 - On a single server, the split `count(DISTINCT)` of large local Parquet scans also
   applies to filtered scans, and to grouping keys of several columns or of strings
   whose encoded keys take at most 8 bytes a row. A filtered scan relies on the row and
@@ -327,13 +333,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- A query that orders a Parquet path by the sorting columns its files declare, with a
-  `LIMIT` and no `WHERE` clause, reads the files in that order and stops after the rows it
-  needs instead of sorting every row, when their footers prove the order.
+- A query that orders a Parquet path or an Iceberg table by the sorting columns its files
+  declare, with a `LIMIT`, reads the files in that order, or backwards for the opposite
+  direction, and stops after the rows it needs instead of sorting every row, when their
+  footers prove the order. A `WHERE` clause that only bounds the leading sort column
+  qualifies, and on a single server any `WHERE` clause does. Files whose keys overlap qualify
+  when they form at most as many chains of files that do not as the target partitions.
   [Sorted files](docs/sql-data-sources.md#sorted-files) lists the conditions. Over 16 million
-  sorted rows on one server, top-10 queries took about a fifth less time, and queries with
-  `LIMIT 1000000` or `OFFSET 5000000` 12 to 24 times less. On a cluster these scans run on the
-  coordinator. Set `datafusion.optimizer.enable_sort_pushdown = false` to keep the sort.
+  sorted rows on one server, `ORDER BY ts DESC` with `LIMIT 1000000` or `OFFSET 5000000` took 18
+  to 27 times less time and a descending top 10 about 30% less. Over a sorted Iceberg table the
+  same large limits took 6 to 8 times less. On a cluster these scans run on the coordinator. Set
+  `datafusion.optimizer.enable_sort_pushdown = false` to keep the sort.
 
 - Planning a query over unchanged local Parquet files whose footers are cached reuses what
   it derived from each footer, the schema it inferred, the statistics it merged and each
