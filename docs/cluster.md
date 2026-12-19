@@ -150,6 +150,13 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   than their bytes, gives pieces up whatever the load, as the asker reads them in less time than
   it would; streams that end a little apart, as in any balanced scan, keep theirs while the
   cluster is busy. A piece a stream took stays.
+- Until a worker first reports, the coordinator estimates how long its queue will take from
+  the bytes assigned to it. On a selective scan, cached filters can let each stream cover
+  those bytes much faster than the default rate suggests. For the first 500 ms after that
+  worker starts, the coordinator uses the asker's higher measured rate for this estimate
+  if the asker would read the piece cold. A long enough queue can still justify a move.
+  A progress report replaces the estimate immediately. Setting `dynamic_scans_prior_rate`
+  to a non-default value keeps the configured rate until the first report.
 - Before recording the new placements, the coordinator looks up which workers previously read
   all the requested columns of each range. It prices each move as local if the asker did, as a
   peer read if the owner did and peer reads are enabled, and otherwise at the configured store
