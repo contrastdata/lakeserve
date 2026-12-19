@@ -105,6 +105,7 @@ impl IcebergScan {
             store_ctx,
             snapshot.manifest_list().to_owned(),
             self.format_version,
+            self.date_promotions().clone(),
         );
     }
 
@@ -142,12 +143,13 @@ impl IcebergScan {
         let store_ctx = StoreContext::new(store, &table_url)?
             .with_metadata_cache(Some(Arc::clone(&cache)))
             .with_manifest_schemas(Arc::clone(&self.schema_history));
-        let snapshot_files = SnapshotFiles::load(
+        let snapshot_files = SnapshotFiles::load_with_promotions(
             &cache,
             &table_url,
             &store_ctx,
             snapshot.manifest_list(),
             self.format_version,
+            self.date_promotions().clone(),
         )
         .await?;
         // The top-N of the files of an unfiltered scan of a snapshot without deletes is a query
@@ -315,7 +317,12 @@ impl IcebergScan {
             .map(|(filter, _)| (*filter).clone())
             .collect();
         let deletes = deletes
-            .map(|deletes| deletes.for_data_file(&data_file, data_sequence_number))
+            .map(|deletes| {
+                let promotions = self.date_promotions();
+                deletes.for_data_file(&data_file, data_sequence_number, |delete| {
+                    promotions.same_units(spec, &data_file, delete)
+                })
+            })
             .transpose()?
             .unwrap_or_default();
         Ok(IcebergFileScanTask {
@@ -338,12 +345,13 @@ impl IcebergScan {
             )
         })?;
         let table_url = parse_table_uri(&self.table_uri)?;
-        SnapshotFiles::load(
+        SnapshotFiles::load_with_promotions(
             cache,
             &table_url,
             store_ctx,
             snapshot.manifest_list(),
             self.format_version,
+            self.date_promotions().clone(),
         )
         .await
     }

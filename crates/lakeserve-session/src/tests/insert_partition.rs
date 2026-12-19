@@ -316,3 +316,41 @@ async fn insert_partition_dynamic_overwrite_only_replaces_produced_partitions() 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn an_out_of_range_date_partition_does_not_hide_other_columns() -> Result<()> {
+    use super::local_drop::local;
+    use super::statistics_on_write::metadata;
+    use super::tables::rows_of;
+
+    let tables = local().await?;
+    tables
+        .sql(
+            "CREATE TABLE t (id INT, d DATE) USING iceberg PARTITIONED BY (d) \
+              TBLPROPERTIES ('format-version' = '3')",
+        )
+        .await?;
+    tables
+        .sql("INSERT INTO t VALUES (1, DATE '9999-12-31')")
+        .await?;
+
+    // Another engine promotes d without rewriting the existing files or manifests.
+    let mut head = metadata(&tables, "default/t")?;
+    let mut schema = serde_json::to_value(head.current_schema().ok_or("missing schema")?)?;
+    head.current_schema_id += 1;
+    schema["schema-id"] = head.current_schema_id.into();
+    schema["fields"][1]["type"] = "timestamp_ns".into();
+    head.schemas.push(serde_json::from_value(schema)?);
+    let dir = tables.dir.path().join("default/t/metadata");
+    let hint = dir.join("version-hint.text");
+    let next = std::fs::read_to_string(&hint)?.trim().parse::<u64>()? + 1;
+    std::fs::write(dir.join(format!("v{next}.metadata.json")), head.to_json()?)?;
+    std::fs::write(hint, next.to_string())?;
+    let reader = super::local_drop::local_at(&tables.dir.path().to_string_lossy()).await?;
+
+    assert_eq!(
+        rows_of(&reader.sql("SELECT id FROM t WHERE id = 1").await?)?,
+        ["1"]
+    );
+    Ok(())
+}

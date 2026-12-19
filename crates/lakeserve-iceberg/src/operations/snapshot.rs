@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{ActionCommit, Transaction};
+use crate::datasource::date_promotions::DatePromotions;
 use crate::datasource::scan::snapshot_files::{
     cached_manifest_list, load_snapshot_files_in_background,
 };
@@ -285,6 +286,7 @@ pub struct SnapshotProducer<'a> {
     pub store_ctx: Option<StoreContext>,
     pub manifest_metadata: Option<crate::spec::manifest::ManifestMetadata>,
     pub partition_specs: Vec<PartitionSpec>,
+    schema_history: &'a [Schema],
     pub write_path_mode: crate::utils::WritePathMode,
     /// If true, create a snapshot with no parent (for bootstrap scenarios)
     pub is_bootstrap: bool,
@@ -312,6 +314,7 @@ pub(crate) struct PreparedSnapshotCommit {
     table_uri: String,
     store_ctx: StoreContext,
     format_version: FormatVersion,
+    promotions: DatePromotions,
 }
 
 impl PreparedSnapshotCommit {
@@ -345,6 +348,7 @@ impl PreparedSnapshotCommit {
                 self.store_ctx.clone(),
                 self.manifest_list.clone(),
                 self.format_version,
+                self.promotions.clone(),
                 cache.manifest_prefetch,
             );
         }
@@ -427,6 +431,7 @@ impl<'a> SnapshotProducer<'a> {
             store_ctx,
             manifest_metadata,
             partition_specs: Vec::new(),
+            schema_history: &[],
             write_path_mode: crate::utils::WritePathMode::Absolute,
             is_bootstrap: false,
             row_lineage_start_row_id: None,
@@ -536,6 +541,11 @@ impl<'a> SnapshotProducer<'a> {
                     .map(|path| (path.as_str(), None)),
             )
             .collect()
+    }
+
+    pub(crate) fn with_schema_history(mut self, schemas: &'a [Schema]) -> Self {
+        self.schema_history = schemas;
+        self
     }
 
     pub fn with_partition_specs(mut self, partition_specs: Vec<PartitionSpec>) -> Self {
@@ -670,6 +680,8 @@ impl<'a> SnapshotProducer<'a> {
             }
         };
         let format_version = metadata.format_version;
+        let promotions =
+            DatePromotions::for_scan(format_version, &metadata.schema, self.schema_history);
         validate_delete_files_for_format(format_version, &added_delete_files)?;
 
         let snapshot_id = statement.snapshot_id();
@@ -679,7 +691,13 @@ impl<'a> SnapshotProducer<'a> {
         if !self.is_bootstrap && !parent_snapshot.manifest_list().is_empty() {
             let cached = match (statement.metadata_cache(), Url::parse(self.tx.table_uri())) {
                 (Some(cache), Ok(table_url)) => {
-                    cached_manifest_list(cache, &table_url, parent_snapshot.manifest_list()).await
+                    cached_manifest_list(
+                        cache,
+                        &table_url,
+                        parent_snapshot.manifest_list(),
+                        promotions.clone(),
+                    )
+                    .await
                 }
                 _ => None,
             };
@@ -946,6 +964,7 @@ impl<'a> SnapshotProducer<'a> {
                 .collect(),
             table_uri: self.tx.table_uri().to_string(),
             store_ctx,
+            promotions,
             format_version,
         })
     }

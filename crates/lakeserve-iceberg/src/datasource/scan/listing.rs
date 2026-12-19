@@ -40,7 +40,7 @@ pub(crate) struct SnapshotListing {
     /// By field ID and the type a read gives the column.
     columns: Mutex<HashMap<(i32, DataType), Arc<ColumnBounds>>>,
     /// The values of identity partitions, by field ID and the type a read gives the column.
-    identities: Mutex<HashMap<(i32, DataType), ArrayRef>>,
+    identities: Mutex<HashMap<(i32, DataType), Option<ArrayRef>>>,
 }
 
 impl SnapshotListing {
@@ -107,7 +107,14 @@ impl SnapshotListing {
             }
         }
         for column in &list.identities {
-            columns.push(take(&self.identity(list, column)?, indices, None)?);
+            // A file outside this batch may have a day the column cannot represent.
+            // If the full column could not be built, convert only the selected files.
+            if let Some(values) = self.identity(list, column)? {
+                columns.push(take(&values, indices, None)?);
+            } else {
+                let selected = indices.values().iter().map(|&i| &self.files[i as usize]);
+                columns.push(list.identity_column(selected, column)?);
+            }
         }
         if list.text_indexes {
             columns.push(ListFiles::index_column(
@@ -121,7 +128,7 @@ impl SnapshotListing {
     }
 
     /// The values of the identity partition of `column` in every file, computed once.
-    fn identity(&self, list: &ListFiles, column: &FileColumn) -> Result<ArrayRef> {
+    fn identity(&self, list: &ListFiles, column: &FileColumn) -> Result<Option<ArrayRef>> {
         let key = (column.field_id, column.data_type.clone());
         if let Some(values) = self
             .identities
@@ -129,13 +136,17 @@ impl SnapshotListing {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
         {
-            return Ok(Arc::clone(values));
+            return Ok(values.clone());
         }
-        let values = list.identity_column(&self.files, column)?;
+        let values = match list.identity_column(&self.files, column) {
+            Ok(values) => Some(values),
+            Err(_) if matches!(column.data_type, DataType::Timestamp(_, None)) => None,
+            Err(error) => return Err(error),
+        };
         self.identities
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, Arc::clone(&values));
+            .insert(key, values.clone());
         Ok(values)
     }
 

@@ -320,6 +320,84 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_predicates_on_files_written_as_dates() {
+        let unpartitioned = PartitionSpec::unpartitioned_spec();
+        let identity = PartitionSpec::builder()
+            .add_field_with_id(1, 1000, "d", Transform::Identity)
+            .build();
+        // Midnight on 2024-01-01, day 19723 since the epoch.
+        for (primitive, value) in [
+            (
+                PrimitiveType::Timestamp,
+                ScalarValue::TimestampMicrosecond(Some(1_704_067_200_000_000), None),
+            ),
+            (
+                PrimitiveType::TimestampNs,
+                ScalarValue::TimestampNanosecond(Some(1_704_067_200_000_000_000), None),
+            ),
+        ] {
+            let schema = Schema::builder()
+                .with_fields([NestedField::optional(1, "d", Type::Primitive(primitive)).into()])
+                .build()
+                .expect("schema");
+            let midnight = lit(value);
+            for day in [19723, 20089, -1, 0] {
+                let mut bounds = data_file("bounds", day, day);
+                let date = PrimitiveLiteral::Int(day);
+                let bound = Datum::new(PrimitiveType::Date, date.clone());
+                bounds.lower_bounds.insert(1, bound.clone());
+                bounds.upper_bounds.insert(1, bound);
+                let mut partition = data_file("partition", day, day);
+                partition.lower_bounds.clear();
+                partition.upper_bounds.clear();
+                partition.partition = vec![Some(Literal::Primitive(date))];
+                for (expr, expected) in [
+                    (col("d").eq(midnight.clone()), day == 19723),
+                    (col("d").not_eq(midnight.clone()), day != 19723),
+                    (col("d").lt(midnight.clone()), day < 19723),
+                    (col("d").lt_eq(midnight.clone()), day <= 19723),
+                    (col("d").gt(midnight.clone()), day > 19723),
+                    (col("d").gt_eq(midnight.clone()), day >= 19723),
+                ] {
+                    let predicate = Predicate::new(&schema, &expr);
+                    for (file, spec) in [(&bounds, &unpartitioned), (&partition, &identity)] {
+                        let truth = predicate.file(file, Some(spec));
+                        assert_eq!(
+                            (truth.may_match(), truth.all_match()),
+                            (expected, expected),
+                            "{} on day {day}: {expr:?}",
+                            file.file_path
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_dates_do_not_decide_a_timestamp_comparison() {
+        let schema = Schema::builder()
+            .with_fields([NestedField::optional(
+                1,
+                "d",
+                Type::Primitive(PrimitiveType::TimestampNs),
+            )
+            .into()])
+            .build()
+            .expect("schema");
+        let mut file = data_file("dates", 106752, 106752);
+        let bound = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(106752));
+        file.lower_bounds.insert(1, bound.clone());
+        file.upper_bounds.insert(1, bound);
+        let epoch = lit(ScalarValue::TimestampNanosecond(Some(0), None));
+        let second = lit(ScalarValue::TimestampNanosecond(Some(1_000_000_000), None));
+        for expr in [col("d").gt(epoch), col("d").lt(second)] {
+            let truth = Predicate::new(&schema, &expr).file(&file, None);
+            assert!(truth.may_match() && !truth.all_match());
+        }
+    }
+
+    #[test]
     fn identity_partitions_supply_exact_statistics_for_each_files_spec() -> Result<()> {
         let specs = [PartitionSpec::builder()
             .with_spec_id(7)

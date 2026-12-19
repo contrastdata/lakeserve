@@ -373,6 +373,11 @@ impl Schema {
         }
     }
 
+    /// All fields by ID, including nested fields, in no particular order.
+    pub(crate) fn all_fields(&self) -> impl Iterator<Item = &NestedFieldRef> {
+        self.id_to_field.values()
+    }
+
     /// Get field by field id.
     pub fn field_by_id(&self, field_id: i32) -> Option<&NestedFieldRef> {
         self.id_to_field.get(&field_id)

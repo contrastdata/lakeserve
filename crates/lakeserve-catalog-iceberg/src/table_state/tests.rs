@@ -200,3 +200,24 @@ async fn a_commit_keeps_the_configuration_held_and_needs_held_state() {
             .is_some_and(|config| config.contains_key("token"))
     );
 }
+
+#[path = "../../../lakeserve-iceberg/src/cache/catalog_tests.rs"]
+mod catalog_tests;
+
+#[tokio::test]
+async fn refresh_uses_the_current_schema_for_the_next_scan() {
+    catalog_tests::check_refresh(|object_stores, cache, metadata| {
+        let files = TableMetadataFiles {
+            prefetch_on_refresh: true,
+            object_stores,
+            cache,
+        };
+        let mut next = result(1, "metadata");
+        *next.metadata = serde_json::from_value(metadata).unwrap();
+        let mut previous = next.metadata.clone();
+        previous.current_snapshot_id = None;
+        previous.snapshots = None;
+        files.prefetch_changed_snapshot(&previous, &next).unwrap();
+    })
+    .await;
+}

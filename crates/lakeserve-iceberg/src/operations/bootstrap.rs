@@ -249,6 +249,7 @@ pub(crate) async fn prepare_bootstrap_snapshot(
     .with_added_delete_files(commit_info.delete_files.clone())
     .with_statistics(written_sketches(commit_info))
     .with_partition_specs(table_metadata.partition_specs.clone())
+    .with_schema_history(&table_metadata.schemas)
     .with_row_lineage_start_row_id(row_lineage_start_row_id)
     .with_write_path_mode(WritePathMode::Absolute)
     .with_table_properties(&table_metadata.properties)

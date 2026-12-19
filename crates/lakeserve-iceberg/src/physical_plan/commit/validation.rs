@@ -11,6 +11,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lakeserve_common_datafusion::error::CommitValidationError;
 use serde::{Deserialize, Serialize};
 
+use crate::datasource::date_promotions::DatePromotions;
 use crate::datasource::predicate::Predicate;
 use crate::io::{StoreContext, load_manifest_list_with_version};
 use crate::operations::SnapshotUpdateKind;
@@ -192,6 +193,8 @@ pub(crate) struct History {
     pub deleted_data_files: Vec<DataFile>,
     /// Delete files added by `overwrite` and `delete` snapshots.
     pub added_delete_files: Vec<DataFile>,
+    /// Units of partition keys resolved for a rewrite.
+    promotions: DatePromotions,
 }
 
 impl History {
@@ -311,7 +314,7 @@ impl CommitValidation {
             return Ok(());
         }
         let snapshots = History::snapshots(metadata, self.starting_snapshot_id, current)?;
-        let history = History::load(store, metadata, &snapshots).await?;
+        let mut history = History::load(store, metadata, &snapshots).await?;
         let removed_data_files = if checks.removed_files
             && history
                 .added_delete_files
@@ -326,10 +329,24 @@ impl CommitValidation {
                 .removed_data_file_paths
                 .iter()
                 .collect::<HashSet<_>>();
-            crate::table::files::collect_live_files(store, metadata, 8, |file| {
+            let mut removed = crate::table::files::collect_live_files(store, metadata, 8, |file| {
                 Ok(paths.contains(&file.file_path).then_some(file))
             })
-            .await?
+            .await?;
+            // A concurrent delete and a file selected for rewrite can straddle a promotion.
+            // Compare their identity keys in the same units as the scan that selected it.
+            if let Some(schema) = metadata.current_schema() {
+                history.promotions =
+                    DatePromotions::for_scan(metadata.format_version, schema, &metadata.schemas);
+                if !history.promotions.is_empty() {
+                    for file in removed.iter_mut().chain(&mut history.added_delete_files) {
+                        if let Some(spec) = spec(&metadata.partition_specs, file) {
+                            history.promotions.partition(file, spec);
+                        }
+                    }
+                }
+            }
+            removed
         } else {
             vec![]
         };
@@ -416,6 +433,12 @@ impl CommitValidation {
                 )));
             }
             let replaced = history.added_delete_files.iter().find_map(|delete| {
+                let matches = |file: &DataFile| {
+                    applies(delete, file)
+                        && history
+                            .promotions
+                            .same_units(spec(specs, delete), file, delete)
+                };
                 if pending.kind == SnapshotUpdateKind::RewriteDataFiles
                     && delete.content == DataContentType::EqualityDeletes
                 {
@@ -426,6 +449,7 @@ impl CommitValidation {
                         delete,
                         removed_data_files,
                         pending.added_data_files,
+                        matches,
                     )
                     .map(|file| file.file_path.clone());
                 }
@@ -433,7 +457,7 @@ impl CommitValidation {
                     Some(path) => removed.contains(path.as_str()).then_some(path),
                     None => removed_data_files
                         .iter()
-                        .find(|file| is_global(delete, specs) || applies(delete, file))
+                        .find(|file| is_global(delete, specs) || matches(file))
                         .map(|file| file.file_path.clone()),
                 }
             });
@@ -552,13 +576,14 @@ fn migrated_delete_input<'a>(
     delete: &DataFile,
     inputs: &'a [DataFile],
     outputs: &[DataFile],
+    matches: impl Fn(&DataFile) -> bool,
 ) -> Option<&'a DataFile> {
-    let adds_in_scope = outputs.iter().any(|file| applies(delete, file));
+    let adds_in_scope = outputs.iter().any(&matches);
     let adds_other_spec = outputs
         .iter()
         .any(|file| file.partition_spec_id != delete.partition_spec_id);
     inputs.iter().find(|file| {
-        (adds_other_spec && applies(delete, file))
+        (adds_other_spec && matches(file))
             || (adds_in_scope && file.partition_spec_id != delete.partition_spec_id)
     })
 }

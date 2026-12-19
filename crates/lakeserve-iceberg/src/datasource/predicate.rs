@@ -640,7 +640,7 @@ impl Domain {
                 || (floating(primitive) && summary.contains_nan != Some(false)),
         }
     }
-    fn evaluate(&self, operation: &Operation, _primitive: &PrimitiveType) -> Truth {
+    fn evaluate(&self, operation: &Operation, primitive: &PrimitiveType) -> Truth {
         let mut result = Truth(0);
         if self.null {
             result = result.union(match operation {
@@ -659,11 +659,26 @@ impl Domain {
             });
         }
         if self.ordinary {
-            result = result.union(self.ordinary_truth(
-                operation,
-                self.lower.as_ref(),
-                self.upper.as_ref(),
-            ));
+            let (lower, upper) = (self.lower.as_ref(), self.upper.as_ref());
+            // Older manifests can still hold dates in days, both in file bounds and in
+            // identity partitions. A day outside the timestamp range gives no bound.
+            let ordinary = if matches!(
+                primitive,
+                PrimitiveType::Timestamp | PrimitiveType::TimestampNs
+            ) && !matches!(
+                (lower, upper),
+                (
+                    Some(PrimitiveLiteral::Long(_)),
+                    Some(PrimitiveLiteral::Long(_))
+                )
+            ) {
+                let lower = lower.and_then(|v| primitive.promote_literal(v));
+                let upper = upper.and_then(|v| primitive.promote_literal(v));
+                self.ordinary_truth(operation, lower.as_deref(), upper.as_deref())
+            } else {
+                self.ordinary_truth(operation, lower, upper)
+            };
+            result = result.union(ordinary);
         }
         result
     }
