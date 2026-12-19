@@ -32,6 +32,7 @@ use crate::task_times::{QueryLoad, Recent, TaskTimer, TaskTimes};
 pub struct Cluster(Arc<State>);
 
 struct State {
+    codecs: Arc<crate::ExecutionCodecs>,
     coordinator: Coordinator,
     membership: watch::Receiver<Membership>,
     /// The session options at their defaults, which workers run a query with but for those its
@@ -123,6 +124,16 @@ impl Cluster {
         history: Option<Arc<CardinalityHistory>>,
         placements: Arc<Placements>,
     ) -> Self {
+        Self::with_codecs(coordinator, history, placements, Arc::default())
+    }
+
+    /// As [`Self::with_history`], with additional execution codecs shared with workers.
+    pub fn with_codecs(
+        coordinator: Coordinator,
+        history: Option<Arc<CardinalityHistory>>,
+        placements: Arc<Placements>,
+        codecs: Arc<crate::ExecutionCodecs>,
+    ) -> Self {
         let reports = history.map(|history| Arc::new(Reports::new(history)));
         let metrics = Arc::new(StageMetricsReports::default());
         {
@@ -147,6 +158,7 @@ impl Cluster {
         let brokers = Arc::new(Brokers::default());
         coordinator.on_requests(brokers.sink());
         Self(Arc::new(State {
+            codecs,
             membership: coordinator.membership(),
             coordinator,
             default_options: default_entries(),
@@ -352,7 +364,7 @@ impl Cluster {
     /// The share each worker takes of work placed on the workers now, from how busy their CPUs
     /// last reported being, among the workers that run this coordinator's build.
     pub(crate) fn shares(&self) -> Shares {
-        let fingerprint = crate::fingerprint::build_fingerprint();
+        let fingerprint = self.codecs().fingerprint();
         let members: Vec<WorkerInfo> = self
             .membership()
             .workers
@@ -503,6 +515,10 @@ impl Cluster {
             .collect()
     }
 
+    pub(crate) fn codecs(&self) -> &Arc<crate::ExecutionCodecs> {
+        &self.0.codecs
+    }
+
     /// The live workers.
     pub(crate) fn workers(&self) -> Arc<[WorkerInfo]> {
         Arc::clone(&self.0.membership.borrow().workers)
@@ -535,7 +551,9 @@ impl Cluster {
 
     /// The connection to a live worker.
     pub(crate) fn worker(&self, id: &str) -> Option<Mux> {
-        self.0.coordinator.worker(id)
+        self.0
+            .coordinator
+            .compatible_worker(id, self.codecs().fingerprint())
     }
 
     /// A query id unique across this coordinator's lifetimes.

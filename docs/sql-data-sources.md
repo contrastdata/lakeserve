@@ -151,6 +151,25 @@ files used as a data source, not to Iceberg tables.
 | `binaryAsString` (`binary_as_string`) | `false` | Reads binary columns as strings, for writers that do not mark strings as UTF-8. | Stable |
 | `coerceInt96` (`coerce_int96`) | `us` | Unit of INT96 timestamps, read as UTC: `ns`, `us`, `ms` or `s`. Empty turns coercion off. | Stable |
 
+### Sorted files
+
+A query that orders a Parquet path by the sorting columns its files declare, or a prefix of them,
+with a `LIMIT` and no filter on the rows, reads the files in that order and stops after the rows
+it needs instead of sorting every row. It applies only when the footers prove the order:
+
+- Every row group of every file declares the same leading sorting columns.
+- The row groups' minimum and maximum statistics show that each file is in that order, and the
+  files' statistics show the order in which to read them.
+- A key column that may hold NULLs is ordered with NULLs where the files place them. Spark's
+  default `ORDER BY k` places them first, while writers such as PyArrow place them last.
+- Floating-point keys, and keys whose type in the query differs from the files' in a way that
+  changes their order, do not qualify.
+
+A query with a `WHERE` clause, a sort without a `LIMIT`, or a window keeps its sort, since it may
+need rows from anywhere in the files and runs faster in parallel. `EXPLAIN` shows a sorted scan
+with `output_ordering` and no `SortExec`. On a cluster such a scan runs on the coordinator.
+`SET datafusion.optimizer.enable_sort_pushdown = false` keeps the sort.
+
 ### Write options
 
 | Property | Default | Meaning | Status |

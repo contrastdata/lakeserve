@@ -349,8 +349,9 @@ pub(crate) fn unwrapped(plan: &dyn ExecutionPlan) -> &dyn ExecutionPlan {
     plan
 }
 
-/// The input of `plan` if it outputs exactly the rows and columns of its input: repartitioning,
-/// coalescing and cooperative scheduling, without a limit.
+/// The input of `plan` if it preserves row counts and logical column identities.
+/// Dictionary endpoints only change the representation of a label. Neither
+/// the numbering nor the change of physical type belongs in a history key.
 pub(crate) fn row_preserving_input(plan: &dyn ExecutionPlan) -> Option<&dyn ExecutionPlan> {
     let plan = unwrapped(plan);
     if let Some(exec) = plan.downcast_ref::<RepartitionExec>() {
@@ -370,7 +371,12 @@ pub(crate) fn row_preserving_input(plan: &dyn ExecutionPlan) -> Option<&dyn Exec
     // the join that runs a partitioned join with its partitions' rows shared out.
     if matches!(
         plan.name(),
-        "BufferExec" | "CoalesceBatchesExec" | "RuntimeFilterBuildExec" | "StealJoinExec"
+        "BufferExec"
+            | "CoalesceBatchesExec"
+            | "RuntimeFilterBuildExec"
+            | "StealJoinExec"
+            | "DictionaryEncodeExec"
+            | "DictionaryDecodeExec"
     ) && plan.fetch().is_none()
     {
         let children = plan.children();

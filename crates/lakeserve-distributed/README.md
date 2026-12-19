@@ -30,7 +30,8 @@ Visit in this order.
 - `shuffle/`: exchanges. `writer.rs` (`ShuffleWriter`), `reader.rs` (`ShuffleReaderExec`),
   `registry.rs`, and `buffer.rs` / `router.rs` for coalescing rows per partition.
 - `runtime_filter/`: Bloom filters from join builds, applied by the probe side's producers.
-- `codec.rs`, `proto/`: plan encoding. `StageCodec` wraps `proto::RemoteExecutionCodec`.
+- `codec.rs`, `extension.rs`, `proto/`: `ExecutionCodecs` wraps `proto::RemoteExecutionCodec`
+  and handles operators registered by the embedding server.
 - Rewrites at planning: `planner/join_distribution.rs` (costed join distribution),
   `planner/partition_collected_joins.rs`, `planner/exchange_unions.rs`,
   `planner/runtime_filters.rs`, `planner/manifest.rs` (streaming Iceberg scans),
@@ -104,12 +105,15 @@ Visit in this order.
 
 ## Adding something
 
-**A physical operator that runs on workers.**
+**A physical operator in an embedding server.** Register an
+[execution codec](../../docs/cluster.md#extension-operators) for a scan or partition-local operator.
+
+**A built-in physical operator that runs on workers.**
 
 1. Add an `Entry` to `OPERATORS` in `planner/portability.rs`: its `Split`, `Effects`, whether it
    is repeatable, whether it computes. `every_operator_has_an_entry` fails, naming it, until then.
 2. If DataFusion's codec does not know it, encode it. Operators of `lakeserve-execution` and this
-   crate go in `StageNode` (`crates/lakeserve-mesh/proto/mesh.proto`) and `StageCodec` in
+   crate go in `StageNode` (`crates/lakeserve-mesh/proto/mesh.proto`) and `ExecutionCodecs` in
    `codec.rs`. Others go in `ExtendedPhysicalPlanNode` (`proto/lakeserve/plan/physical.proto`),
    `proto/codec/plan_encode.rs` and `proto/codec/plan_decode.rs`. Without this, any stage that
    holds the operator stays on the coordinator, and `EXPLAIN` shows `unencodable`.

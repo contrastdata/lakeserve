@@ -10,7 +10,8 @@ use lakeserve_common::config::AppConfig;
 use lakeserve_common_datafusion::history::CardinalityHistory;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_distributed::{
-    BackgroundOptions, CLUSTERED_SESSION_DEFAULTS, Cluster, DistributedJobRunnerFactory, Placements,
+    BackgroundOptions, CLUSTERED_SESSION_DEFAULTS, Cluster, DistributedJobRunnerFactory,
+    ExecutionCodec, ExecutionCodecs, Placements,
 };
 use lakeserve_execution::admission::{
     Admission, AdmissionConfig, AdmissionOptions, DEFAULT_MAX_QUEUED, MemoryAdmissionMode,
@@ -76,6 +77,7 @@ pub(crate) fn run(
     };
     let options = EngineOptions {
         extensions: server.extensions,
+        codecs: server.codecs,
         metrics_address: args.metrics_address,
         mesh: secret.map(|secret| (secret, args.mesh_address)),
         cleanups: CleanupWait::Settle,
@@ -182,6 +184,7 @@ pub(crate) struct Engine {
 /// What differs between the ways an [`Engine`] runs.
 pub(crate) struct EngineOptions {
     pub extensions: SessionExtensions,
+    pub codecs: Vec<Arc<dyn ExecutionCodec>>,
     /// Serve Prometheus metrics at `/metrics` on this address.
     pub metrics_address: Option<SocketAddr>,
     /// The secret and mesh address of a coordinator with workers, which places queries on them.
@@ -212,10 +215,12 @@ pub(crate) fn run_engine(
 ) -> Result<(), Box<dyn Error>> {
     let EngineOptions {
         mut extensions,
+        codecs,
         metrics_address,
         mesh,
         cleanups,
     } = options;
+    let codecs = Arc::new(ExecutionCodecs::try_new(codecs)?);
     let clustered = mesh.is_some();
     if clustered {
         apply_clustered_defaults(&mut config.app);
@@ -274,6 +279,7 @@ pub(crate) fn run_engine(
             local_cores,
             node.resources.cardinality_history.clone(),
             placements.unwrap_or_default(),
+            codecs,
         )
         .await?;
         let mut resources = node.resources.clone();
@@ -432,6 +438,7 @@ async fn start_cluster(
     local_cores: usize,
     history: Option<Arc<CardinalityHistory>>,
     placements: Arc<Placements>,
+    codecs: Arc<ExecutionCodecs>,
 ) -> Result<Option<Cluster>, Box<dyn Error>> {
     let Some((secret, mesh_address)) = mesh else {
         return Ok(None);
@@ -439,12 +446,19 @@ async fn start_cluster(
     let (coordinator, address) =
         Coordinator::bind(mesh_address, secret, runtimes.mesh().clone()).await?;
     info!("mesh listening on {address}");
-    follow_workers(&coordinator, config, admission, local_cores);
+    follow_workers(
+        &coordinator,
+        config,
+        admission,
+        local_cores,
+        codecs.fingerprint(),
+    );
     // Workers report what their stages observe to the coordinator's history.
-    Ok(Some(Cluster::with_history(
+    Ok(Some(Cluster::with_codecs(
         coordinator,
         history,
         placements,
+        codecs,
     )))
 }
 
@@ -464,6 +478,7 @@ fn follow_workers(
     config: &AdmissionConfig,
     admission: &Arc<Admission>,
     local_cores: usize,
+    fingerprint: u64,
 ) {
     let mut membership = coordinator.membership();
     let (config, admission) = (config.clone(), Arc::clone(admission));
@@ -473,6 +488,7 @@ fn follow_workers(
                 .borrow_and_update()
                 .workers
                 .iter()
+                .filter(|worker| worker.build_fingerprint == fingerprint)
                 .map(|worker| worker.cores as usize)
                 .sum();
             let options = admission_options(&config, if cores == 0 { local_cores } else { cores });

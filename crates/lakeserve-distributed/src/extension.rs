@@ -1,0 +1,188 @@
+//! Physical operators linked into both ends of the mesh by an embedding server.
+
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use datafusion::common::{Result, plan_datafusion_err, plan_err};
+use datafusion::execution::TaskContext;
+use datafusion::physical_plan::ExecutionPlan;
+use lakeserve_mesh::proto::ExtensionNode;
+use twox_hash::XxHash3_64;
+
+use crate::fingerprint::build_fingerprint;
+use crate::planner::portability::is_builtin;
+
+/// One indivisible output partition of a scan, in the scan's partition order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanUnit {
+    /// A stable cache affinity key. Equal keys prefer the same worker but can be separated.
+    pub locality: String,
+    /// Estimated bytes read, for balancing work among workers.
+    pub bytes: u64,
+    /// Estimated rows, if known.
+    pub rows: Option<u64>,
+}
+
+/// A scan that can run arbitrary subsets of its original DataFusion partitions.
+/// The provider owns the boundaries. For example, if an operator needs a key's complete
+/// ordered history, put all fragments of that key in one unit and merge them in the scan.
+pub trait DistributedScan {
+    /// One entry per output partition. The scan's PlanProperties describe their order and keys.
+    fn units(&self) -> &[ScanUnit];
+
+    /// Rebuild the scan at the same snapshot, reading only these original partition indices
+    /// (sorted, unique), one output partition per index. Keep schema and ordering unchanged.
+    fn with_units(&self, indices: &[usize]) -> Result<Arc<dyn ExecutionPlan>>;
+}
+
+/// What a worker may do with a particular read-only operator.
+pub enum ExecutionPlacement<'a> {
+    /// A leaf whose work is divided at the boundaries the provider supplies.
+    Scan(&'a dyn DistributedScan),
+    /// A unary operator that processes each input partition independently. It must also work
+    /// when partitions are renumbered, without any cross-partition state or coordinator data.
+    PerPartition,
+}
+
+/// One operator's wire format and explicit consent to worker placement. Implementations must
+/// be safe to retry. Encode only portable state such as snapshot IDs and ranges. Never send
+/// credentials or rely on a coordinator-local store, session, or process.
+pub trait ExecutionCodec: Debug + Send + Sync {
+    /// The unique ExecutionPlan::name of this operator.
+    fn name(&self) -> &'static str;
+    /// Bump when either the encoding or the meaning of a plan changes.
+    fn version(&self) -> u32;
+    /// Downcast to the supported type. Return None for any instance that must stay local.
+    fn placement<'a>(&self, plan: &'a dyn ExecutionPlan) -> Option<ExecutionPlacement<'a>>;
+    /// Encode this node only. Lakeserve transports its children separately.
+    fn encode(&self, plan: &dyn ExecutionPlan) -> Result<Vec<u8>>;
+    /// Rebuild the operator from its state and the already decoded children.
+    fn decode(
+        &self,
+        bytes: &[u8],
+        inputs: &[Arc<dyn ExecutionPlan>],
+        ctx: &TaskContext,
+    ) -> Result<Arc<dyn ExecutionPlan>>;
+}
+
+/// The codecs of one coordinator or worker. Install the same set on both ends.
+/// Workers take this from their SessionConfig extensions.
+#[derive(Debug, Default)]
+pub struct ExecutionCodecs {
+    entries: BTreeMap<&'static str, Arc<dyn ExecutionCodec>>,
+    fingerprint: Option<u64>,
+}
+
+/// The stage codec for sessions with no additional operators.
+pub(crate) static BUILTINS: ExecutionCodecs = ExecutionCodecs {
+    entries: BTreeMap::new(),
+    fingerprint: None,
+};
+
+impl ExecutionCodecs {
+    pub fn try_new(codecs: impl IntoIterator<Item = Arc<dyn ExecutionCodec>>) -> Result<Self> {
+        let mut entries = BTreeMap::new();
+        for codec in codecs {
+            let name = codec.name();
+            if name.is_empty() || is_builtin(name) || entries.insert(name, codec).is_some() {
+                return plan_err!("empty, built-in or duplicate execution codec name {name:?}");
+            }
+        }
+        // Keep the stock protocol unchanged. Lengths disambiguate names, and registration
+        // order has no bearing on compatibility.
+        let fingerprint = (!entries.is_empty()).then(|| {
+            let mut bytes = build_fingerprint().to_le_bytes().to_vec();
+            for (name, codec) in &entries {
+                bytes.extend((name.len() as u64).to_le_bytes());
+                bytes.extend(name.as_bytes());
+                bytes.extend(codec.version().to_le_bytes());
+            }
+            XxHash3_64::oneshot(&bytes)
+        });
+        Ok(Self {
+            entries,
+            fingerprint,
+        })
+    }
+
+    /// The mesh build fingerprint including these operators and their wire versions.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint.unwrap_or_else(build_fingerprint)
+    }
+
+    pub(crate) fn placement<'a>(
+        &self,
+        plan: &'a dyn ExecutionPlan,
+    ) -> Option<ExecutionPlacement<'a>> {
+        let codec = self.entries.get(plan.name())?;
+        // Delegating wrappers already participate as their inner plan. A global fetch
+        // cannot become one fetch per worker.
+        if plan.downcast_delegate().is_some() || plan.fetch().is_some() {
+            return None;
+        }
+        match codec.placement(plan)? {
+            ExecutionPlacement::Scan(scan)
+                if plan.children().is_empty()
+                    && !scan.units().is_empty()
+                    && scan.units().len() == plan.properties().partitioning.partition_count() =>
+            {
+                Some(ExecutionPlacement::Scan(scan))
+            }
+            ExecutionPlacement::PerPartition => {
+                let children = plan.children();
+                let [input] = children.as_slice() else {
+                    return None;
+                };
+                (plan.properties().partitioning.partition_count()
+                    == input.properties().partitioning.partition_count())
+                .then_some(ExecutionPlacement::PerPartition)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn encode_extension(
+        &self,
+        plan: &dyn ExecutionPlan,
+    ) -> Result<Option<ExtensionNode>> {
+        let Some(codec) = self.entries.get(plan.name()) else {
+            return Ok(None);
+        };
+        if self.placement(plan).is_none() {
+            return plan_err!("{} cannot run on a worker", plan.name());
+        }
+        Ok(Some(ExtensionNode {
+            name: codec.name().into(),
+            version: codec.version(),
+            payload: codec.encode(plan)?,
+        }))
+    }
+
+    pub(crate) fn decode_extension(
+        &self,
+        node: ExtensionNode,
+        inputs: &[Arc<dyn ExecutionPlan>],
+        ctx: &TaskContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let codec = self
+            .entries
+            .get(node.name.as_str())
+            .filter(|codec| codec.version() == node.version)
+            .ok_or_else(|| {
+                plan_datafusion_err!(
+                    "unknown execution codec {} version {}",
+                    node.name,
+                    node.version
+                )
+            })?;
+        let plan = codec.decode(&node.payload, inputs, ctx)?;
+        if plan.name() != node.name
+            || plan.children().len() != inputs.len()
+            || self.placement(plan.as_ref()).is_none()
+        {
+            return plan_err!("invalid plan returned by execution codec {}", node.name);
+        }
+        Ok(plan)
+    }
+}
