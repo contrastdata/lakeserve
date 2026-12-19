@@ -7,6 +7,7 @@ use datafusion::common::stats::Precision;
 use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 
 use super::*;
@@ -594,5 +595,107 @@ fn a_dynamic_filter_reads_each_probe_key_column_once() -> Result<()> {
         .probe_filter(&build, &returns, &[customers, demographics], 100_000.0)
         .ok_or_else(|| DataFusionError::Internal("expected a filter".to_string()))?;
     assert_eq!((filter.relation, filter.keys), (0, 1));
+    Ok(())
+}
+
+/// Sales over a year of days in twelve files of 1 MiB, each of the days of one month.
+fn monthly_sales() -> Arc<dyn ExecutionPlan> {
+    use datafusion::common::ScalarValue;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let units = (0..12)
+        .map(|month| {
+            let mut statistics = Statistics::new_unknown(&schema);
+            statistics.num_rows = Precision::Exact(100_000);
+            let bounds = &mut statistics.column_statistics[0];
+            bounds.min_value = Precision::Exact(ScalarValue::Int32(Some(month * 30)));
+            bounds.max_value = Precision::Exact(ScalarValue::Int32(Some(month * 30 + 29)));
+            PartitionedFile::new(format!("sales-{month}.parquet"), 1 << 20)
+                .with_statistics(Arc::new(statistics))
+        })
+        .collect();
+    let source = Arc::new(ParquetSource::new(Arc::clone(&schema)));
+    let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+        .with_file_groups(vec![FileGroup::new(units)])
+        .build();
+    DataSourceExec::from_data_source(config)
+}
+
+/// The sales of [`monthly_sales`] and six days of the second month, joined on the day.
+fn sales_of_six_days() -> Result<(QueryGraph, usize)> {
+    use datafusion::common::ScalarValue;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let mut graph = QueryGraph::new();
+    let mut sales = Statistics::new_unknown(&schema);
+    sales.column_statistics[0].distinct_count = Precision::Exact(360);
+    graph.add_relation(RelationNode::new(
+        monthly_sales(),
+        0,
+        1_200_000.0,
+        1_200_000.0,
+        sales,
+    ));
+    let mut days = Statistics::new_unknown(&schema);
+    let bounds = &mut days.column_statistics[0];
+    bounds.distinct_count = Precision::Exact(6);
+    bounds.min_value = Precision::Exact(ScalarValue::Int32(Some(35)));
+    bounds.max_value = Precision::Exact(ScalarValue::Int32(Some(40)));
+    graph.add_relation(RelationNode::new(
+        Arc::new(EmptyExec::new(schema)),
+        1,
+        6.0,
+        6.0,
+        days,
+    ));
+    let edge = add_equi_join_edge(&mut graph, 0, 1)?;
+    Ok((graph, edge))
+}
+
+#[test]
+fn a_dynamic_filter_reads_the_files_whose_bounds_meet_its_keys() -> Result<()> {
+    let (graph, edge) = sales_of_six_days()?;
+    let options = JoinReorderOptions {
+        scan_read_weight: 0.1,
+        ..JoinReorderOptions::default()
+    };
+    let enumerator = PlanEnumerator::new(graph.clone(), options);
+    let sales = DPPlan::new_leaf(0, 1_200_000.0)?;
+    let days_of = |enumerator: &PlanEnumerator| -> Result<DPPlan> {
+        Ok(DPPlan::new_leaf(1, 6.0)?.with_statistics(enumerator.cardinality_estimator.leaf(1)))
+    };
+    let days = days_of(&enumerator)?;
+    let filter = |enumerator: &PlanEnumerator, build: &DPPlan, probe: &DPPlan| {
+        enumerator
+            .probe_filter(build, probe, &[edge], 20_000.0)
+            .ok_or_else(|| DataFusionError::Internal("expected a filter".to_string()))
+    };
+
+    // The six days lie in one month: the filter leaves one file of twelve to read, of a scan
+    // that costs its rows at the weight.
+    let dated = filter(&enumerator, &days, &sales)?;
+    assert!((dated.read - 1.0 / 12.0).abs() < 1e-9, "{}", dated.read);
+    assert!(
+        (dated.scan - 1_200_000.0 * 0.1).abs() < 1e-6,
+        "{}",
+        dated.scan
+    );
+    // The days' scan has no files to skip.
+    assert_eq!(filter(&enumerator, &sales, &days)?.read, 1.0);
+
+    // Unpriced, scans are read in full and cost nothing.
+    let unpriced = PlanEnumerator::new(
+        graph,
+        JoinReorderOptions {
+            scan_read_weight: 0.0,
+            ..JoinReorderOptions::default()
+        },
+    );
+    let dated = filter(&unpriced, &days_of(&unpriced)?, &sales)?;
+    assert_eq!((dated.read, dated.scan), (1.0, 0.0));
     Ok(())
 }

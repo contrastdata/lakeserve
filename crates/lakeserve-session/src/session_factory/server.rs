@@ -40,7 +40,7 @@ use lakeserve_iceberg::physical_plan::metadata_scan_exec::DistinctMetadataRows;
 use lakeserve_object_store::DynamicObjectStoreRegistry;
 use lakeserve_physical_optimizer::parallelism::local_parallelism;
 use lakeserve_physical_optimizer::{
-    ParallelDistinct, PhysicalOptimizerOptions, get_physical_optimizers,
+    JoinReorderOptions, ParallelDistinct, PhysicalOptimizerOptions, get_physical_optimizers,
     statistics_registry_with_history,
 };
 use lakeserve_source::datasource::DataSource;
@@ -342,6 +342,10 @@ pub(crate) fn physical_optimizer_options(
         before_requirements: std::iter::once(Arc::new(DistinctMetadataRows) as _)
             .chain(partitioning_rules.iter().cloned())
             .collect(),
+        join_reorder: JoinReorderOptions {
+            scan_read_weight: config.optimizer.scan_read_weight,
+            ..Default::default()
+        },
         history,
         ..Default::default()
     }
