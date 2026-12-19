@@ -39,6 +39,12 @@ pub struct Stream {
     pub share: f64,
     /// The fraction of the relation's rows that the dynamic filters of the plan's joins keep.
     pub kept: f64,
+    /// The share of the relation's scan that the dynamic filters of the plan's joins leave it
+    /// to read: the files and row groups whose bounds they do not rule out.
+    pub read: f64,
+    /// The cost of reading the relation's whole scan, where a filter of the plan prices what it
+    /// rules out of it (see [`crate::join_reorder::cost_model::CostModel::scan`]); else 0.
+    pub scan: f64,
 }
 
 impl DPPlan {
@@ -124,6 +130,30 @@ impl DPPlan {
     /// The fraction of the rows of `relation` that the plan's dynamic filters keep.
     pub fn kept(&self, relation: usize) -> f64 {
         self.stream(relation).map_or(1.0, |stream| stream.kept)
+    }
+
+    /// The share of the scan of `relation` that the plan's dynamic filters leave it to read.
+    pub fn read(&self, relation: usize) -> f64 {
+        self.stream(relation).map_or(1.0, |stream| stream.read)
+    }
+
+    /// The cost of reading the whole scan of `relation`, where a filter of the plan prices it.
+    pub fn scan(&self, relation: usize) -> f64 {
+        self.stream(relation).map_or(0.0, |stream| stream.scan)
+    }
+
+    /// The cost of the scan reads that the plan's dynamic filters rule out, which its cost is
+    /// net of: what each join's filter rules out of what the filters below it leave, summed.
+    pub fn unread(&self) -> f64 {
+        self.streams
+            .iter()
+            .map(|stream| stream.scan * (1.0 - stream.read))
+            .sum()
+    }
+
+    /// The cost of the plan's work, without what its filters save of its scans.
+    pub fn work(&self) -> f64 {
+        self.cost + self.unread()
     }
 
     pub fn with_width(mut self, width: f64) -> Self {

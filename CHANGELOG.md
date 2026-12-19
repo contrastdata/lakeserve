@@ -8,6 +8,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- The join reorder prices the files and row groups that a join's dynamic filter lets
+  the scans of its probe side skip, from the key bounds that planning reads in the files'
+  footers. A small dimension whose keys lie in a narrow range, such as a few days of dates,
+  now builds against the fact table that is clustered by that key, so that its filter
+  reaches the scan. Plans change only for scans whose row groups or files the key tells
+  apart. Set `optimizer.scan_read_weight = 0` to leave scans unpriced.
+
 - On a single server, the split `count(DISTINCT)` of large local Parquet scans also
   applies to filtered scans, and to grouping keys of several columns or of strings
   whose encoded keys take at most 8 bytes a row. A filtered scan relies on the row and

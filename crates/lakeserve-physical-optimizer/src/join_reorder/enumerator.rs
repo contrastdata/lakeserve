@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::JoinType;
@@ -15,6 +15,7 @@ use crate::join_reorder::dp_plan::{DPPlan, PlanType, Stream};
 use crate::join_reorder::graph::{QueryGraph, StableColumn};
 use crate::join_reorder::history::HistoryLookup;
 use crate::join_reorder::join_set::{JoinSet, JoinSetMap};
+use crate::join_reorder::pruning::UnitBounds;
 use crate::join_reorder::{JoinReorderOptions, memo};
 
 mod shape;
@@ -56,6 +57,9 @@ pub struct PlanEnumerator {
     /// The bytes of a row of each relation in its columns of fixed width, and whether all its
     /// columns have a fixed width, by relation id.
     fixed_widths: Vec<(usize, bool)>,
+    /// The bounds of each key column of a relation over the units of its scan, by relation id
+    /// and column index, where scans are priced and the bounds known.
+    unit_bounds: HashMap<(usize, usize), UnitBounds>,
     /// What the nearest aggregation above the region groups its rows by.
     grouping: Option<RegionGrouping>,
     /// The session's rules for collecting a build, which decide the mode of each join.
@@ -301,6 +305,11 @@ impl PlanEnumerator {
                 );
             }
         }
+        let unit_bounds = if options.scan_read_weight > 0.0 {
+            key_unit_bounds(&query_graph)
+        } else {
+            HashMap::new()
+        };
 
         Self {
             query_graph,
@@ -311,6 +320,7 @@ impl PlanEnumerator {
             known_widths,
             row_width,
             fixed_widths,
+            unit_bounds,
             grouping: None,
             collect_rules: CollectRules::of(&options),
             emit_count: 0,
@@ -899,6 +909,7 @@ impl PlanEnumerator {
         if probe_keys.iter().any(|key| key.relation_id != relation) {
             return None;
         }
+        let read = self.unit_read(build, &build_keys, &probe_keys);
         // The build's distinct keys: of one key, as the statistics of the build count them, and
         // of several, as their relation's statistics count their combinations.
         let distinct = match build_keys.as_slice() {
@@ -914,7 +925,17 @@ impl PlanEnumerator {
         } else {
             0.0
         };
-        let rows = self.query_graph.get_relation(relation)?.initial_cardinality;
+        let node = self.query_graph.get_relation(relation)?;
+        let rows = node.initial_cardinality;
+        let scan = self
+            .cost_model
+            .scan(node.base_cardinality, self.widths[relation]);
+        if read < 1.0 {
+            trace!(
+                "scan pricing: a build of {:?} leaves {read:.3} of relation {relation}'s scan, of cost {scan:.0}",
+                build.join_set
+            );
+        }
         // The columns the filter reads: keys that equal one probe column to several of the
         // build's, as an implied edge adds, read it once.
         let mut columns: Vec<_> = probe_keys.iter().map(|key| key.column_index).collect();
@@ -925,7 +946,35 @@ impl PlanEnumerator {
             kept: matched.min(1.0),
             rows: rows * probe.kept(relation),
             keys: columns.len(),
+            read,
+            scan,
         })
+    }
+
+    /// The share of the probe relation's scan that a dynamic filter of `build_keys` on
+    /// `probe_keys` leaves to read: the least that the bounds of one of the build's keys leave
+    /// of the units of its scan (see [`UnitBounds::kept`]); 1 where they are not known.
+    fn unit_read(
+        &self,
+        build: &DPPlan,
+        build_keys: &[&StableColumn],
+        probe_keys: &[&StableColumn],
+    ) -> f64 {
+        if self.unit_bounds.is_empty() {
+            return 1.0;
+        }
+        let statistics = build.output_statistics();
+        build_keys
+            .iter()
+            .zip(probe_keys)
+            .filter_map(|(build_key, probe_key)| {
+                let units = self
+                    .unit_bounds
+                    .get(&(probe_key.relation_id, probe_key.column_index))?;
+                let (low, high) = statistics.bounds(build_key)?;
+                units.kept(low, high)
+            })
+            .fold(1.0, f64::min)
     }
 
     /// The cost of joining `build` and `probe` by `edge_indices` into the rows of `joined`, with
@@ -1218,6 +1267,34 @@ fn relative_widths(query_graph: &QueryGraph) -> (Vec<f64>, Option<f64>, JoinSet)
         }
     }
     (relative, (!known.is_empty()).then_some(mean), known_widths)
+}
+
+/// The bounds of each key column of the graph's relations over the units of its scan, where
+/// the relation reads a Parquet scan that bounds it (see [`UnitBounds::of`]).
+fn key_unit_bounds(graph: &QueryGraph) -> HashMap<(usize, usize), UnitBounds> {
+    let mut bounds = HashMap::new();
+    let columns = graph
+        .edges
+        .iter()
+        .flat_map(|edge| edge.equi_pairs.iter())
+        .flat_map(|(a, b)| [a, b]);
+    for column in columns {
+        let key = (column.relation_id, column.column_index);
+        if bounds.contains_key(&key) {
+            continue;
+        }
+        let Some(relation) = graph.get_relation(column.relation_id) else {
+            continue;
+        };
+        let schema = relation.plan.schema();
+        let Some(field) = schema.fields().get(column.column_index) else {
+            continue;
+        };
+        if let Some(units) = UnitBounds::of(&relation.plan, field.name()) {
+            bounds.insert(key, units);
+        }
+    }
+    bounds
 }
 
 #[cfg(test)]

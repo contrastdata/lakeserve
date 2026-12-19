@@ -395,4 +395,45 @@ mod tests {
         assert_eq!(rows(&sales_of(early)?)?, 0);
         Ok(())
     }
+
+    /// A million snapshots of stock taken weekly over the days of five years from day 36,000:
+    /// 261 distinct days, as TPC-DS's `inv_date_sk` holds them.
+    fn weekly_stock() -> Arc<dyn ExecutionPlan> {
+        let schema = Schema::new(vec![Field::new("taken", DataType::Int64, false)]);
+        Arc::new(StatisticsExec::new(
+            Statistics {
+                num_rows: Precision::Exact(1_000_000),
+                total_byte_size: Precision::Absent,
+                column_statistics: vec![bounded(36_000, 37_824, 261)],
+            },
+            schema,
+        ))
+    }
+
+    #[test]
+    fn a_sampled_slice_of_days_joins_a_weekly_key_as_the_weeks_in_it() -> Result<()> {
+        // 28 days of one month: 4 of the 261 weeks, so about 4/261 of the stock (DSB query039,
+        // whose observed 28 days were once estimated to keep every snapshot, or a fiftieth of
+        // the right count with the dates' table domain).
+        let month = sampled_days(year_is(99), |day| (36_135..36_163).contains(&day))?;
+        let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+            weekly_stock(),
+            month,
+            vec![(
+                Arc::new(Column::new("taken", 0)),
+                Arc::new(Column::new("day", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?);
+        let joined = rows(&join)? as f64;
+        let truth = 1_000_000.0 * 4.0 / 261.0;
+        eprintln!("weekly stock joined with a sampled month: {joined} (truth about {truth:.0})");
+        assert!(joined > truth / 2.0 && joined < truth * 2.0, "{joined}");
+        Ok(())
+    }
 }
