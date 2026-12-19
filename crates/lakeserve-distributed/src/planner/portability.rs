@@ -323,6 +323,11 @@ pub(crate) static OPERATORS: &[Entry] = &[
     Entry::new(&["CteScanExec"]).split(Split::InProcess),
     Entry::new(&["MaterializedCteExec"]).split(Split::InProcess),
     Entry::new(&["MaterializedCteScanExec"]).split(Split::InProcess),
+    // The capture or replay references one coordinator's live registration
+    // and memory reservation. Another process cannot recreate that state.
+    Entry::new(&["LiveAggregateExec"])
+        .split(Split::InProcess)
+        .not_repeatable(),
     // Operators whose rows differ between two runs over the same rows.
     Entry::new(&["AsyncFuncExec", "async_func"])
         // Not repeatable: an asynchronous function may answer differently each time it is called.
@@ -696,6 +701,13 @@ mod tests {
             stale.is_empty(),
             "entries for operators that no longer exist: {stale:?}"
         );
+    }
+
+    #[test]
+    fn live_aggregate_stays_with_its_reservation() {
+        let entry = BY_NAME.get("LiveAggregateExec").unwrap();
+        assert!(matches!(entry.split, SplitRule::Is(Split::InProcess)));
+        assert!(matches!(entry.repeatable, Repeatable::No));
     }
 
     #[test]
