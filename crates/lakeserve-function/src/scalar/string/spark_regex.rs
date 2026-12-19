@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanBuilder, Int32Builder, StringViewBuilder, UInt32Array,
+    Array, ArrayRef, BooleanBuilder, ByteView, Int32Builder, MAX_INLINE_VIEW_LEN, StringViewArray,
+    StringViewBuilder, UInt32Array,
 };
 use datafusion::arrow::compute::{cast, interleave, take};
 use datafusion::arrow::datatypes::DataType;
@@ -94,12 +95,7 @@ impl ScalarUDFImpl for SparkRegex {
             ColumnarValue::Scalar(_) => None,
             ColumnarValue::Array(a) => {
                 let values = cast(a, &DataType::Utf8View)?;
-                let rows = as_string_view_array(&values)?
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.is_some_and(has_terminator))
-                    .map(|(i, _)| i as u32)
-                    .collect::<Vec<_>>();
+                let rows = terminated_rows(as_string_view_array(&values)?);
                 (!rows.is_empty()).then_some((values, rows))
             }
         };
@@ -153,6 +149,97 @@ fn has_terminator(s: &str) -> bool {
                 [0xc2, 0x85, ..] | [0xe2, 0x80, 0xa8 | 0xa9, ..]
             )
         })
+}
+
+/// All Java line terminators either fit in one ASCII byte or start with
+/// one of these two UTF-8 lead bytes. Let the exact check handle decoys.
+fn possible_terminator(bytes: &[u8]) -> bool {
+    memchr::memchr2(b'\n', b'\r', bytes).is_some() || memchr::memchr2(0xc2, 0xe2, bytes).is_some()
+}
+
+/// As in Arrow's adjacent substring search, amortize search setup over
+/// nearby values, and back off on layouts such as dictionary gathers.
+fn terminated_rows(values: &StringViewArray) -> Vec<u32> {
+    const CHUNK: usize = 64;
+    // There is no shared storage to search in an all-inline array.
+    if values.data_buffers().is_empty() {
+        return values
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_some_and(has_terminator))
+            .map(|(i, _)| i as u32)
+            .collect();
+    }
+
+    let mut rows = Vec::new();
+    // Occasional gaps should only cost one chunk. Repeated failures
+    // (scattered views or many line breaks) back off to one probe in 16.
+    let mut retry = 0;
+    let mut delay = 1;
+    for (i, views) in values.views().chunks(CHUNK).enumerate() {
+        if i >= retry {
+            if no_terminators(values, views) {
+                delay = 1;
+                continue;
+            }
+            retry = i + delay;
+            delay = (delay * 2).min(16);
+        }
+        let start = i * CHUNK;
+        for row in start..start + views.len() {
+            if values.is_valid(row) && has_terminator(values.value(row)) {
+                rows.push(row as u32);
+            }
+        }
+    }
+    rows
+}
+
+/// Only a negative result is conclusive. A hit can be in a gap between
+/// views, including a Parquet length prefix. In that case, or if the views
+/// aren't adjacent, the caller checks each string separately.
+fn no_terminators(values: &StringViewArray, views: &[u128]) -> bool {
+    // Allow small gaps for length prefixes, inline strings and filtered rows.
+    const MAX_GAP: usize = 32;
+    let mut buffer = 0;
+    let mut start = 0;
+    let mut end = 0;
+    for &raw in views {
+        let len = raw as u32;
+        if len <= MAX_INLINE_VIEW_LEN {
+            // Inline strings aren't in the backing buffer. Empty views
+            // (including the usual null representation) need no check.
+            if len != 0 && possible_terminator(&raw.to_le_bytes()[4..4 + len as usize]) {
+                return false;
+            }
+            continue;
+        }
+
+        let view = ByteView::from(raw);
+        let offset = view.offset as usize;
+        if end == 0 {
+            buffer = view.buffer_index;
+            start = offset;
+        } else if view.buffer_index != buffer || offset < end || offset - end > MAX_GAP {
+            return false;
+        }
+        let Some(next) = offset.checked_add(len as usize) else {
+            return false;
+        };
+        end = next;
+    }
+    // Bound the second scan on a hit. For wide strings the cost of
+    // starting an individual search is small compared to the scan itself.
+    if end - start > 32 * 1024 {
+        return false;
+    }
+    // A null slot can contain arbitrary bits. Only search a valid span.
+    end == 0
+        || values
+            .data_buffers()
+            .get(buffer as usize)
+            .and_then(|b| b.get(start..end))
+            .is_some_and(|bytes| !possible_terminator(bytes))
 }
 
 fn can_extract(args: &[ColumnarValue]) -> Result<bool> {
@@ -338,7 +425,7 @@ fn append_replacement(
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{StringArray, StringViewArray};
+    use datafusion::arrow::array::StringArray;
     use datafusion::arrow::datatypes::Field;
     use datafusion_common::cast::{as_boolean_array, as_int32_array};
 
@@ -593,6 +680,89 @@ mod tests {
                 expected[1..4]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn terminated_rows_across_chunk_boundaries() {
+        for term in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let text = format!("a long string with {term} in it");
+            for at in [0, 31, 63, 64, 127, 128, 192] {
+                let mut inputs = vec![Some("a long string with no line break"); 193];
+                inputs[8] = None;
+                inputs[42] = Some("short");
+                inputs[at] = Some(text.as_str());
+                assert_eq!(
+                    terminated_rows(&StringViewArray::from(inputs)),
+                    vec![at as u32]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminator_search_checks_only_referenced_values() -> Result<()> {
+        let clean = "one long ordinary value";
+        for terminator in [
+            "\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}", "€", "\u{a0}",
+        ] {
+            let mut builder = StringViewBuilder::new();
+            let other = format!("{clean}{terminator}");
+            let first = builder.append_block(clean.as_bytes().to_vec().into());
+            let second = builder.append_block(other.as_bytes().to_vec().into());
+            // Repeated, overlapping and out-of-order views. A hit can also
+            // be outside the range of a view or outside the selected slice.
+            for i in 0..128 {
+                match i {
+                    0 | 37 | 127 => builder.try_append_view(second, 0, other.len() as u32)?,
+                    4 => builder.append_null(),
+                    5 => builder.append_value(""),
+                    i if i % 2 == 0 => builder.try_append_view(first, 0, clean.len() as u32)?,
+                    _ => builder.try_append_view(second, 1, clean.len() as u32 - 1)?,
+                }
+            }
+            let values = builder.finish();
+            for (start, len) in [(0, 128), (1, 126), (38, 80), (37, 1), (0, 0)] {
+                let values = values.slice(start, len);
+                let expected = values
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.is_some_and(has_terminator))
+                    .map(|(i, _)| i as u32)
+                    .collect::<Vec<_>>();
+                assert_eq!(terminated_rows(&values), expected, "{terminator:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extraction_checks_inline_rows_even_when_buffers_are_clean() -> Result<()> {
+        let pattern = "^x:([^:]+):.*$";
+        let long = "x:long-key-which-is-shared:tail";
+        let mut inputs = vec![Some(long); 256];
+        inputs[0] = None;
+        inputs[65] = Some("x:k:x\r");
+        inputs[127] = Some("x:k:x\u{85}");
+        inputs[194] = Some("x:k:x\u{2028}");
+        inputs[255] = Some("x:k:x\nend");
+        let values = StringViewArray::from(inputs.clone());
+        let result = invoke(
+            SparkRegexKind::Replace,
+            vec![
+                ColumnarValue::Array(Arc::new(values)),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pattern.to_owned()))),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(Some("$1".to_owned()))),
+            ],
+        )?
+        .into_array(inputs.len())?;
+        let result = as_string_view_array(&result)?;
+        assert!(result.is_null(0));
+        assert_eq!(result.value(1), "long-key-which-is-shared");
+        assert_eq!(result.value(65), "k\r");
+        assert_eq!(result.value(127), "k\u{85}");
+        assert_eq!(result.value(194), "k\u{2028}");
+        assert_eq!(result.value(255), "x:k:x\nend");
         Ok(())
     }
 
