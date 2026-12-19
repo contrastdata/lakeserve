@@ -175,7 +175,9 @@ recent read. When the growth budget runs out, a remote page can still replace an
 existing entry. Local and remote pages share one size limit. The cache starts at 64 MiB or the
 limit if smaller, and grows as those fills arrive. The tuner targets the smallest
 simulated cache that saves at least 98% of the decompression time saved
-by the best size. The memory governor and the cost of
+by the best size. When that is less than the cache holds, the cache shrinks towards it by
+about 3% a second rather than at once, so a scan that takes several seconds still finds its
+pages when it runs again. The memory governor and the cost of
 rereading files evicted from the OS cache still bound growth. Set
 `parquet.decompressed_pages.local = false` at startup to keep local scans out of the cache.
 See [page cache metrics](monitoring.md#decompressed-parquet-pages) for occupancy and hits.

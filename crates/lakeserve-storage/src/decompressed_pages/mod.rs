@@ -564,7 +564,11 @@ mod tests {
         assert!(!pages.budget_fill(1, 1, true));
         pages.resize(u64::MAX);
         assert_eq!(pages.capacity(), 4 * FLOOR);
+        // Without measured reuse the capacity gives back a little per second, not all at once.
         pages.retune(Duration::from_secs(1), 0);
+        let held = pages.capacity();
+        assert!(held < 4 * FLOOR && held > 3 * FLOOR, "{held}");
+        pages.retune(Duration::from_secs(600), 0);
         assert_eq!(pages.capacity(), FLOOR);
     }
 
@@ -582,7 +586,7 @@ mod tests {
         pages.resize(FLOOR);
         pages.retune(Duration::from_secs(1), 0);
         assert_eq!(pages.capacity(), FLOOR);
-        pages.retune(Duration::from_secs(1), 0);
+        pages.retune(Duration::from_secs(600), 0);
         pages.resize(u64::MAX);
         assert_eq!(pages.capacity(), FLOOR);
     }

@@ -7,6 +7,12 @@
 //! the pages save, and recovers step by step otherwise. The compressed data remains available
 //! in the local file or disk block cache. Like InnoDB, trade decompression CPU against I/O.
 //! New entries can temporarily raise the target within the same ceiling.
+//!
+//! Below the target, the knee only says that no reuse has been seen yet: a scan longer than an
+//! interval reads each page once before anything reads it again. So the target falls towards a
+//! lower knee by a share of itself per second rather than at once, and the pages a scan filled
+//! are still there when it runs again. Memory that queries need is taken back by the governor
+//! and the refault ceiling, not by this decay.
 
 use std::time::Duration;
 
@@ -14,6 +20,9 @@ use std::time::Duration;
 const REREAD_NANOS_PER_BYTE: f64 = 1.0;
 /// Less than this share of a core lost per interval is noise.
 const MIN_SHARE_OF_CORE: f64 = 0.002;
+/// How long the target takes to fall to a lower knee, at most: it gives up this share of
+/// itself per second.
+const DECAY_PER_SECOND: f64 = 1.0 / 32.0;
 
 /// What happened in one interval.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -70,7 +79,12 @@ impl Sizer {
         } else {
             (self.ceiling + self.step(self.ceiling)).min(self.limit)
         };
-        self.target = signals.knee.clamp(self.floor, self.ceiling);
+        let kept =
+            self.target as f64 * (1.0 - DECAY_PER_SECOND).powf(signals.interval.as_secs_f64());
+        self.target = signals
+            .knee
+            .max(kept as u64)
+            .clamp(self.floor, self.ceiling);
         self.target
     }
 
@@ -114,11 +128,32 @@ mod tests {
             sizer.update(&second(0.0, 300 * MIB, 0, 64 * MIB)),
             300 * MIB
         );
-        assert_eq!(sizer.update(&second(0.0, 0, 0, 300 * MIB)), 64 * MIB);
+        // Without reuse the target falls towards the knee step by step, to the floor at most.
+        let held = sizer.update(&second(0.0, 0, 0, 300 * MIB));
+        assert!(held < 300 * MIB && held > 280 * MIB, "{held}");
+        for _ in 0..600 {
+            sizer.update(&second(0.0, 0, 0, held));
+        }
+        assert_eq!(sizer.target(), 64 * MIB);
         assert_eq!(
             sizer.update(&second(0.0, 4096 * MIB, 0, 64 * MIB)),
             1024 * MIB
         );
+    }
+
+    #[test]
+    fn pages_a_long_scan_filled_outlast_the_intervals_before_it_runs_again() {
+        let mut sizer = Sizer::new(64 * MIB, 16384 * MIB);
+        // A ten second scan fills a gigabyte a second and reads nothing twice.
+        for _ in 0..10 {
+            sizer.allow_reuse(1024 * MIB);
+            sizer.update(&second(0.0, 0, 0, sizer.target()));
+        }
+        assert!(sizer.target() >= 1024 * MIB, "{}", sizer.target());
+        // Refaults still halve the ceiling at once.
+        let before = sizer.target();
+        sizer.update(&second(0.0, 0, 1024 * MIB, before));
+        assert!(sizer.target() <= before / 2, "{}", sizer.target());
     }
 
     #[test]
