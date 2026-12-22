@@ -142,6 +142,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Under memory pressure, query threads now help return pages that other threads
+  freed. Previously those pages could stay resident long enough for the server
+  to cancel a later query that would fit on its own.
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.
