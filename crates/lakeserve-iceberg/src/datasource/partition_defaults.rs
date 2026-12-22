@@ -26,7 +26,7 @@ use datafusion_pruning::PruningPredicateBuilder;
 use lakeserve_common_datafusion::scan::{
     BloomPruning, ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds,
     IndexHints, ParquetPlanning, ParquetReaderFactoryProvider, ParquetScanMetadata, PlannedReads,
-    Sampling, ScanTable, ValueFrequencies, is_scoped_store_url, plan_parquet_files,
+    RowGroupBounds, Sampling, ScanTable, ValueFrequencies, is_scoped_store_url, plan_parquet_files,
 };
 use lakeserve_common_datafusion::schema_evolution::{
     FIELD_DEFAULT_METADATA_KEY, SchemaEvolutionCastColumnExpr, StructFieldMatching,
@@ -345,10 +345,12 @@ fn candidate_range(
 /// Drops the partition defaults consumed here, keeping what later planning and the scan read:
 /// the row groups that splits follow, the reads that tasks ship to workers, the samples and value
 /// frequencies that filter estimates read, the rows that the file's deletes leave, the buckets
-/// that a scan may be read in, and the bounds by which a join's keys may rule the file out.
+/// that a scan may be read in, the bounds by which a join's keys may rule the file out, and the
+/// bounds of its row groups by which the cost of a join prices what they rule out.
 fn retain_planning_extensions(file: &mut PartitionedFile, by_start: bool) {
     let buckets = file.extensions.get_arc::<FileBuckets>();
     let bounds = file.extensions.get_arc::<FileBounds>();
+    let row_group_bounds = file.extensions.get_arc::<RowGroupBounds>();
     let metadata = file.extensions.get_arc::<ParquetScanMetadata>();
     let reads = file.extensions.get_arc::<PlannedReads>();
     let samples = file.extensions.get_arc::<ColumnSamples>();
@@ -399,6 +401,9 @@ fn retain_planning_extensions(file: &mut PartitionedFile, by_start: bool) {
     }
     if let Some(bounds) = bounds {
         file.extensions.insert_arc(bounds);
+    }
+    if let Some(row_group_bounds) = row_group_bounds {
+        file.extensions.insert_arc(row_group_bounds);
     }
 }
 
@@ -599,7 +604,7 @@ mod tests {
     use datafusion_common::Result;
     use lakeserve_common_datafusion::scan::{
         FileBounds, FileBuckets, FileFieldIds, IndexHints, ParquetScanMetadata, PlannedReads,
-        ScanTable,
+        RowGroupBounds, ScanTable,
     };
 
     use super::{
@@ -795,13 +800,15 @@ mod tests {
             .with_extension(FileBuckets(vec![]))
             .with_extension(FileBounds(Arc::new(
                 datafusion_common::Statistics::default(),
-            )));
+            )))
+            .with_extension(RowGroupBounds(Arc::new([])));
         retain_planning_extensions(&mut file, true);
         assert!(file.extensions.get::<IdentityPartitionDefaults>().is_none());
         assert!(file.extensions.get::<ParquetScanMetadata>().is_some());
         assert!(file.extensions.get::<PlannedReads>().is_some());
         assert!(file.extensions.get::<FileBuckets>().is_some());
         assert!(file.extensions.get::<FileBounds>().is_some());
+        assert!(file.extensions.get::<RowGroupBounds>().is_some());
         Ok(())
     }
 

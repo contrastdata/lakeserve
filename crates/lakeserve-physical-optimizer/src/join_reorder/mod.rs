@@ -40,6 +40,7 @@ mod graph;
 mod history;
 mod join_set;
 mod memo;
+mod pruning;
 mod reconstructor;
 
 #[derive(Debug, Clone)]
@@ -64,6 +65,10 @@ pub struct JoinReorderOptions {
     /// The weight of the rows a join moves between partitions: both inputs of a partitioned
     /// join, the build side of a collected one.
     pub network_weight: f64,
+    /// The weight of the rows a scan reads, which a dynamic filter whose keys' bounds rule out
+    /// files or row groups of the scan does not read (see `pruning`): by default that of a row
+    /// a join probes. 0 leaves scans unpriced: every plan reads every scan in full.
+    pub scan_read_weight: f64,
     /// The bytes and rows below which join selection collects a build: the session's
     /// `hash_join_single_partition_threshold` and `_rows`.
     pub collect_bytes: usize,
@@ -91,6 +96,7 @@ impl Default for JoinReorderOptions {
             output_weight: 1.0,
             row_count_weight: 0.7,
             network_weight: 1.0,
+            scan_read_weight: 0.1,
             collect_bytes: 1024 * 1024,
             collect_rows: 128 * 1024,
             partitions: 1,
@@ -587,7 +593,7 @@ impl JoinReorder {
         let margin = Self::switch_margin(options);
         if margin > 0.0 {
             let costed = enumerator.costed(&baseline_plan, &baseline.dp_table)?;
-            if best.cost * margin > costed.cost {
+            if !best.cheaper_by(margin, &costed) {
                 debug!(
                     "JoinReorder: keeping the join order planned without observed joins (cost \
                      {:.0} by the history) over one {:.0} that is not {margin} times cheaper",

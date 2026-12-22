@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::common::stats::Precision;
-use datafusion::common::{ColumnStatistics, JoinType, NullEquality, Statistics};
+use datafusion::common::{ColumnStatistics, JoinType, NullEquality, ScalarValue, Statistics};
 use log::trace;
 
 use self::residuals::{Residual, join_residual, residuals};
@@ -111,6 +111,14 @@ impl SetStatistics {
             .distinct_count
             .get_value()?;
         Some((distinct as f64).clamp(1.0, self.rows().max(1.0)))
+    }
+
+    /// The least and greatest values of key column `column` in these rows, as the statistics of
+    /// the plan that joins the set bound them, if they do.
+    pub fn bounds(&self, column: &StableColumn) -> Option<(&ScalarValue, &ScalarValue)> {
+        let index = self.position((column.relation_id, column.column_index))?;
+        let column = &self.statistics.column_statistics[index];
+        Some((column.min_value.get_value()?, column.max_value.get_value()?))
     }
 
     fn position(&self, key: RelationKey) -> Option<usize> {
