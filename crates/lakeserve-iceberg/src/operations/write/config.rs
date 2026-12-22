@@ -26,6 +26,10 @@ pub struct WriterConfig {
     pub writer_properties: WriterProperties,
     pub target_file_size_bytes: u64,
     pub sort_order_id: Option<i32>,
+    /// The leading top-level columns, by name, that the rows of each data file are sorted by,
+    /// with whether each sorts descending and places NULLs first: each file's footer declares
+    /// them as its `sorting_columns`, by which readers know its rows' order.
+    pub sorted_by: Arc<[(String, bool, bool)]>,
     pub iceberg_schema: Arc<IcebergSchema>,
     pub partition_spec: UnboundPartitionSpec,
     pub variant_shredding: VariantShreddingConfig,

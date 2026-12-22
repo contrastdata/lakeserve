@@ -91,6 +91,7 @@ fn writer_in(
         default_bloom_filter_columns: Arc::from([]),
         target_file_size_bytes: target,
         sort_order_id: None,
+        sorted_by: Arc::from([]),
         metrics: MetricsConfig::from_properties(
             &iceberg_schema,
             &SortOrder::unsorted_order(),

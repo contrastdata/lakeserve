@@ -5,6 +5,11 @@
 //! whole file: a file of two sorted groups, `[7, 8]` then `[1, 2]`, would claim an order its rows
 //! are not in. [`proven_file_ordering`] keeps only the keys that every row group declares and
 //! that the row groups' statistics show hold from each group to the next.
+//!
+//! Listing tables and Iceberg tables both take their files' orderings from here: a declaration
+//! in the footer of the file itself, checked against its row groups, rather than one kept apart
+//! from the file (an Iceberg data file's `sort_order_id`, which writers have set for files whose
+//! rows are not in that order).
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -12,7 +17,7 @@ use std::sync::Arc;
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
-use datafusion::parquet::arrow::parquet_to_arrow_schema;
+use datafusion::parquet::arrow::{PARQUET_FIELD_ID_META_KEY, parquet_to_arrow_schema};
 use datafusion::parquet::file::metadata::{
     ParquetMetaData, ParquetMetaDataBuilder, RowGroupMetaData, SortingColumn,
 };
@@ -29,12 +34,14 @@ use datafusion_common::{Result, ScalarValue, Statistics};
 ///
 /// - each key is a top-level, non-repeated column of `schema` of a type whose Parquet statistics
 ///   order its values as a sort does, read from the file as a type of the same order (see
-///   [`orderable`] and [`same_order`]);
+///   [`orderable`] and [`same_order`]). A file column matches the table column of its Parquet
+///   field ID where the table's columns have IDs, as an Iceberg table's do, and the one of its
+///   name otherwise;
 /// - for each pair of consecutive row groups, the statistics bound the last row of the first at
 ///   or before the first row of the second, NULLs placed as the keys declare.
 ///
 /// A key whose bounds or NULL counts a row group's statistics do not give ends the prefix.
-pub(super) fn proven_file_ordering(
+pub fn proven_file_ordering(
     metadata: &ParquetMetaData,
     schema: &SchemaRef,
 ) -> Result<Option<LexOrdering>> {
@@ -80,6 +87,8 @@ fn common_sorting_columns<'a>(groups: &[&'a RowGroupMetaData]) -> Option<&'a [So
 /// A key of a file's ordering, with what its column's statistics are read as.
 struct SortKey {
     expr: PhysicalSortExpr,
+    /// The key's column in the table schema.
+    index: usize,
     field: Field,
 }
 
@@ -106,13 +115,6 @@ fn sort_keys(
         if descriptor.path().parts().len() != 1 || descriptor.max_rep_level() != 0 {
             break;
         }
-        let name = descriptor.name();
-        let Some((index, field)) = schema.column_with_name(name) else {
-            break;
-        };
-        if !orderable(field.data_type()) || keys.iter().any(|key| key.field.name() == name) {
-            break;
-        }
         // The scan casts the file's type to the table's: the cast must keep the order.
         let file_schema = match &mut file_schema {
             Some(schema) => schema,
@@ -121,24 +123,53 @@ fn sort_keys(
                 file_metadata.key_value_metadata(),
             )?),
         };
-        let Ok(file_field) = file_schema.field_with_name(name) else {
+        let Ok(file_field) = file_schema.field_with_name(descriptor.name()) else {
             break;
         };
-        if !same_order(file_field.data_type(), field.data_type()) {
+        let Some((index, field)) = table_column(schema, file_field) else {
+            break;
+        };
+        if !orderable(field.data_type())
+            || keys.iter().any(|key| key.index == index)
+            || !same_order(file_field.data_type(), field.data_type())
+        {
             break;
         }
         keys.push(SortKey {
             expr: PhysicalSortExpr::new(
-                Arc::new(Column::new(name, index)),
+                Arc::new(Column::new(field.name(), index)),
                 SortOptions {
                     descending: column.descending,
                     nulls_first: column.nulls_first,
                 },
             ),
-            field: field.clone(),
+            index,
+            // The file's column by its own name, read as the table's type.
+            field: Field::new(
+                file_field.name(),
+                field.data_type().clone(),
+                field.is_nullable(),
+            ),
         });
     }
     Ok(keys)
+}
+
+/// The column of the table schema `schema` that the file's column `file_field` holds: the one of
+/// its Parquet field ID if the table's columns have IDs (a column renamed or dropped and added
+/// again keeps or changes its ID, not its name), the one of its name otherwise.
+fn table_column<'a>(schema: &'a Schema, file_field: &Field) -> Option<(usize, &'a Field)> {
+    let id = |field: &Field| field.metadata().get(PARQUET_FIELD_ID_META_KEY).cloned();
+    if schema.fields().iter().any(|field| id(field).is_some()) {
+        let file_id = id(file_field)?;
+        return schema
+            .fields()
+            .iter()
+            .enumerate()
+            .find(|(_, field)| id(field).as_ref() == Some(&file_id))
+            .map(|(index, field)| (index, field.as_ref()));
+    }
+    schema.column_with_name(file_field.name())
 }
 
 /// Whether Parquet's statistics of a column of `data_type` bound its values in the order a sort

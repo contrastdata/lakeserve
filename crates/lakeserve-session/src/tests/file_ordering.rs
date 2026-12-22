@@ -1,6 +1,6 @@
-//! Sorts over Parquet files whose metadata proves their order: the plan drops a sort only where
-//! every row group and file is proven in order, and keeps an unordered scan for queries that do
-//! not sort.
+//! Sorts over Parquet files whose metadata proves their order, of listing and Iceberg tables: the
+//! plan drops a limited sort, ascending or descending, only where every row group and file is
+//! proven in order, and keeps an unordered scan for queries that do not sort.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -66,6 +66,11 @@ fn sorts(plan: &str) -> bool {
 fn ordered_scan(plan: &str) -> bool {
     plan.lines()
         .any(|line| line.contains("DataSourceExec") && line.contains("output_ordering"))
+}
+
+/// Whether the plan reads a scan backwards and reverses its runs of rows.
+fn reads_backwards(plan: &str) -> bool {
+    plan.contains("ReverseRunsExec")
 }
 
 fn numbers(range: impl IntoIterator<Item = i64>) -> Vec<String> {
@@ -139,14 +144,26 @@ async fn a_limited_sort_by_the_order_of_sorted_row_groups_is_dropped() -> Result
     assert!(!ordered_scan(&plan), "{plan}");
     assert_eq!(rows, ["10|", "11|1", "12|1"]);
 
-    // A file sorted ascending does not read descending.
+    // A file sorted ascending reads backwards for a descending sort.
     let (plan, rows) = run(
         &tables,
         &format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 3"),
     )
     .await?;
-    assert!(sorts(&plan), "{plan}");
+    assert!(!sorts(&plan), "{plan}");
+    assert!(reads_backwards(&plan), "{plan}");
     assert_eq!(rows, ["99", "98", "97"]);
+
+    // A range of the sort key keeps the rows the limit needs first, either way.
+    let sql = format!("SELECT k FROM {table} WHERE k >= 40 ORDER BY k LIMIT 3");
+    let (plan, rows) = run(&tables, &sql).await?;
+    assert!(!sorts(&plan), "{plan}");
+    assert_eq!(rows, ["40", "41", "42"]);
+    // Backwards only where the scan applies the filter itself, which takes the limit otherwise.
+    let sql = format!("SELECT v FROM {table} WHERE k < 60 AND k > 2 ORDER BY k DESC LIMIT 3");
+    let (plan, rows) = run(&tables, &sql).await?;
+    assert_eq!(sorts(&plan), plan.contains("FilterExec"), "{plan}");
+    assert_eq!(rows, ["590", "580", "570"]);
 
     // A sort by another column keeps its sort.
     let (plan, rows) = run(
@@ -243,6 +260,65 @@ async fn overlapping_files_read_in_one_partition_keep_the_sort() -> Result<()> {
     .await?;
     assert!(sorts(&plan), "{plan}");
     assert_eq!(rows, ["0", "1", "2"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_files_read_as_chains_of_files_that_do_not_overlap() -> Result<()> {
+    let tables = Tables::new()?;
+    let root = tables.dir.path();
+    // Two chains: a and b overlap, as do d and e, and c follows both.
+    let evens = |range: std::ops::Range<i64>| range.filter(|k| k % 2 == 0).map(Some);
+    let odds = |range: std::ops::Range<i64>| range.filter(|k| k % 2 == 1).map(Some);
+    write(
+        root,
+        "a.parquet",
+        &[keys(evens(0..100))?],
+        &[ASC_NULLS_LAST],
+    )?;
+    write(root, "b.parquet", &[keys(odds(0..100))?], &[ASC_NULLS_LAST])?;
+    write(
+        root,
+        "c.parquet",
+        &[range(100..125)?, range(125..150)?],
+        &[ASC_NULLS_LAST],
+    )?;
+    write(
+        root,
+        "d.parquet",
+        &[keys(evens(150..250))?],
+        &[ASC_NULLS_LAST],
+    )?;
+    write(
+        root,
+        "e.parquet",
+        &[keys(odds(150..250))?],
+        &[ASC_NULLS_LAST],
+    )?;
+    let table = format!("parquet.`{}`", root.display());
+
+    for partitions in [2, 4] {
+        set_target_partitions(&tables, partitions);
+        let sql = format!("SELECT k FROM {table} ORDER BY k LIMIT 1000");
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(!sorts(&plan), "{partitions}: {plan}");
+        assert_eq!(rows, numbers(0..250), "{partitions}: {plan}");
+        let sql = format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 1000");
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(!sorts(&plan), "{partitions}: {plan}");
+        assert!(reads_backwards(&plan), "{partitions}: {plan}");
+        assert_eq!(rows, numbers((0..250).rev()), "{partitions}: {plan}");
+        let sql = format!("SELECT k FROM {table} WHERE k >= 97 ORDER BY k LIMIT 4");
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(!sorts(&plan), "{partitions}: {plan}");
+        assert_eq!(rows, ["97", "98", "99", "100"], "{partitions}: {plan}");
+    }
+    // More chains than partitions keep the sort.
+    set_target_partitions(&tables, 1);
+    let sql = format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 3");
+    let (plan, rows) = run(&tables, &sql).await?;
+    assert!(sorts(&plan), "{plan}");
+    assert_eq!(rows, ["249", "248", "247"]);
     Ok(())
 }
 
@@ -357,5 +433,195 @@ async fn floating_point_keys_keep_the_sort() -> Result<()> {
     .await?;
     assert!(sorts(&plan), "{plan}");
     assert_eq!(rows, ["0.0", "1.0", "2.0", "3.0", "NaN"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limited_descending_sort_reads_ascending_files_backwards() -> Result<()> {
+    let tables = Tables::new()?;
+    let root = tables.dir.path();
+    write(
+        root,
+        "a.parquet",
+        &[range(0..25)?, range(25..50)?],
+        &[ASC_NULLS_LAST],
+    )?;
+    write(
+        root,
+        "b.parquet",
+        &[range(50..75)?, range(75..100)?],
+        &[ASC_NULLS_LAST],
+    )?;
+    // Ties: a row group of one key, then one that starts at it.
+    write(
+        root,
+        "c.parquet",
+        &[
+            keys([Some(100), Some(100), Some(100)])?,
+            keys([Some(100), Some(100), Some(101)])?,
+        ],
+        &[ASC_NULLS_LAST],
+    )?;
+    let table = format!("parquet.`{}`", root.display());
+    let mut descending = vec!["101".to_string()];
+    descending.extend(numbers([100; 5]));
+    descending.extend(numbers((0..100).rev()));
+
+    for (partitions, min_size) in [(1, None), (4, None), (4, Some(0))] {
+        set_target_partitions(&tables, partitions);
+        if let Some(min_size) = min_size {
+            // Files split into ranges of row groups.
+            tables
+                .session
+                .state_ref()
+                .write()
+                .config_mut()
+                .options_mut()
+                .optimizer
+                .repartition_file_min_size = min_size;
+        }
+        let case = format!("{partitions} partitions, min size {min_size:?}");
+        let sql = format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 1000");
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(!sorts(&plan), "{case}: {plan}");
+        assert!(reads_backwards(&plan), "{case}: {plan}");
+        assert_eq!(rows, descending, "{case}: {plan}");
+        let sql = format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 2");
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(!sorts(&plan), "{case}: {plan}");
+        assert_eq!(rows, ["101", "100"], "{case}: {plan}");
+        // A few rows: the files, which do not overlap, and their ranges, in one partition.
+        assert!(plan.contains("file_groups={1 group"), "{case}: {plan}");
+        let sql = format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 3 OFFSET 5");
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(!sorts(&plan), "{case}: {plan}");
+        assert_eq!(rows, ["100", "99", "98"], "{case}: {plan}");
+        // A subquery's limit, as for an ascending sort.
+        let sql = format!(
+            "SELECT sum(k), count(*) FROM (SELECT k FROM {table} ORDER BY k DESC LIMIT 30)"
+        );
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(!sorts(&plan), "{case}: {plan}");
+        assert_eq!(rows, ["2701|30"], "{case}: {plan}");
+        // Only another column, which a projection may take the keys out of the scan for.
+        let sql = format!("SELECT v FROM {table} ORDER BY k DESC LIMIT 3");
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(!sorts(&plan), "{case}: {plan}");
+        assert_eq!(rows, ["1010", "1000", "1000"], "{case}: {plan}");
+        // Without a limit the sort stays, over an unordered scan.
+        let sql = format!("SELECT k FROM {table} WHERE k > 95 ORDER BY k DESC");
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(sorts(&plan), "{case}: {plan}");
+        assert!(!reads_backwards(&plan), "{case}: {plan}");
+        assert_eq!(rows[..3], ["101", "100", "100"], "{case}: {plan}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_descending_sort_places_nulls_as_the_files_reversed() -> Result<()> {
+    let tables = Tables::new()?;
+    let root = tables.dir.path();
+    // NULLs last, ascending: backwards they come first.
+    let groups = [range(0..3)?, keys([Some(3), Some(4), None])?, keys([None])?];
+    write(root, "a.parquet", &groups, &[ASC_NULLS_LAST])?;
+    let table = format!("parquet.`{}`", root.display());
+
+    let sql = format!("SELECT k FROM {table} ORDER BY k DESC NULLS FIRST LIMIT 4");
+    let (plan, rows) = run(&tables, &sql).await?;
+    assert!(!sorts(&plan), "{plan}");
+    assert_eq!(rows, ["", "", "4", "3"]);
+    // Spark's descending sort places NULLs last, which the files do not.
+    let sql = format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 4");
+    let (plan, rows) = run(&tables, &sql).await?;
+    assert!(sorts(&plan), "{plan}");
+    assert_eq!(rows, ["4", "3", "2", "1"]);
+    Ok(())
+}
+
+/// An Iceberg table `t` with a sort order by `k`, whose deletes and updates are `mode`.
+async fn sorted_iceberg_table(tables: &Tables, mode: &str) -> Result<String> {
+    tables
+        .session
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::new(
+            lakeserve_iceberg::cache::IcebergMetadataCache::new(
+                &lakeserve_iceberg::cache::IcebergMetadataCacheOptions::default(),
+            ),
+        ));
+    tables
+        .sql(&format!(
+            "CREATE TABLE t (k BIGINT, v BIGINT) USING iceberg LOCATION '{}' \
+             TBLPROPERTIES ('format-version' = '2', 'write.update.mode' = '{mode}', \
+             'write.delete.mode' = '{mode}')",
+            tables.dir.path().join("t").display(),
+        ))
+        .await?;
+    tables.sql("ALTER TABLE t WRITE ORDERED BY k").await?;
+    Ok("t".to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_files_of_a_sorted_iceberg_table_read_in_order() -> Result<()> {
+    let tables = Tables::new()?;
+    let table = sorted_iceberg_table(&tables, "copy-on-write").await?;
+    // Each insert writes sorted files, inserted out of order.
+    for (start, end) in [(50, 100), (0, 50)] {
+        tables
+            .sql(&format!(
+                "INSERT INTO {table} SELECT {start} + {end} - 1 - id, 0 FROM range({start}, {end})"
+            ))
+            .await?;
+    }
+    let ids = tables
+        .sql(&format!("SELECT DISTINCT sort_order_id FROM {table}.files"))
+        .await?;
+    assert_eq!(rows_of(&ids)?, ["1"]);
+
+    for partitions in [1, 4] {
+        set_target_partitions(&tables, partitions);
+        let sql = format!("SELECT k FROM {table} ORDER BY k LIMIT 1000");
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(!sorts(&plan), "{partitions}: {plan}");
+        assert_eq!(rows, numbers(0..100), "{partitions}: {plan}");
+        let sql = format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 3");
+        let (plan, rows) = run(&tables, &sql).await?;
+        assert!(!sorts(&plan), "{partitions}: {plan}");
+        assert!(reads_backwards(&plan), "{partitions}: {plan}");
+        assert_eq!(rows, ["99", "98", "97"], "{partitions}: {plan}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_an_update_writes_out_of_order_keep_the_sort() -> Result<()> {
+    let tables = Tables::new()?;
+    let table = sorted_iceberg_table(&tables, "merge-on-read").await?;
+    tables
+        .sql(&format!(
+            "INSERT INTO {table} SELECT id, 0 FROM range(0, 100)"
+        ))
+        .await?;
+    // A merge-on-read update writes the new rows in the order of the rows they replace.
+    tables
+        .sql(&format!("UPDATE {table} SET k = 1000 - k WHERE k < 10"))
+        .await?;
+    let ids = tables
+        .sql(&format!(
+            "SELECT sort_order_id FROM {table}.files WHERE content = 0 ORDER BY record_count"
+        ))
+        .await?;
+    assert_eq!(rows_of(&ids)?, ["", "1"]);
+
+    let sql = format!("SELECT k FROM {table} ORDER BY k DESC LIMIT 3");
+    let (plan, rows) = run(&tables, &sql).await?;
+    assert!(sorts(&plan), "{plan}");
+    assert_eq!(rows, ["1000", "999", "998"]);
+    let sql = format!("SELECT k FROM {table} ORDER BY k LIMIT 3");
+    let (plan, rows) = run(&tables, &sql).await?;
+    assert!(sorts(&plan), "{plan}");
+    assert_eq!(rows, ["10", "11", "12"]);
     Ok(())
 }
