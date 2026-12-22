@@ -39,6 +39,12 @@ pub struct Stream {
     pub share: f64,
     /// The fraction of the relation's rows that the dynamic filters of the plan's joins keep.
     pub kept: f64,
+    /// The share of the relation's scan that the dynamic filters of the plan's joins leave it
+    /// to read: the files and row groups whose bounds they do not rule out.
+    pub read: f64,
+    /// The cost of reading the relation's whole scan, where a filter of the plan prices what it
+    /// rules out of it (see [`crate::join_reorder::cost_model::CostModel::scan`]); else 0.
+    pub scan: f64,
 }
 
 impl DPPlan {
@@ -124,6 +130,37 @@ impl DPPlan {
     /// The fraction of the rows of `relation` that the plan's dynamic filters keep.
     pub fn kept(&self, relation: usize) -> f64 {
         self.stream(relation).map_or(1.0, |stream| stream.kept)
+    }
+
+    /// The share of the scan of `relation` that the plan's dynamic filters leave it to read.
+    pub fn read(&self, relation: usize) -> f64 {
+        self.stream(relation).map_or(1.0, |stream| stream.read)
+    }
+
+    /// The cost of reading the whole scan of `relation`, where a filter of the plan prices it.
+    pub fn scan(&self, relation: usize) -> f64 {
+        self.stream(relation).map_or(0.0, |stream| stream.scan)
+    }
+
+    /// The cost of the scan reads that the plan's dynamic filters rule out, which its cost is
+    /// net of: what each join's filter rules out of what the filters below it leave, summed.
+    pub fn unread(&self) -> f64 {
+        self.streams
+            .iter()
+            .map(|stream| stream.scan * (1.0 - stream.read))
+            .sum()
+    }
+
+    /// The cost of the plan's work, without what its filters save of its scans.
+    pub fn work(&self) -> f64 {
+        self.cost + self.unread()
+    }
+
+    /// Whether the plan costs no more than `other` with its own work counted `margin` times. The
+    /// margin is for the estimates of the work, which the history changes; what filters save of
+    /// scans, by the files' bounds, counts at its value, and may exceed the work.
+    pub fn cheaper_by(&self, margin: f64, other: &Self) -> bool {
+        self.work() * margin - self.unread() <= other.cost
     }
 
     pub fn with_width(mut self, width: f64) -> Self {
@@ -258,5 +295,38 @@ mod tests {
         assert_eq!(leaf_type.right_set(), None);
         assert_eq!(leaf_type.edge_indices(), None);
         assert_eq!(leaf_type.relation_id(), Some(5));
+    }
+
+    /// A plan of `work` whose filters rule out `unread` of a scan that costs 1,000.
+    fn plan_of(work: f64, unread: f64) -> DPPlan {
+        let mut plan = DPPlan::new_leaf(0, 1000.0).unwrap();
+        plan.cost = work - unread;
+        plan.with_streams(vec![Stream {
+            relation: 0,
+            share: 0.0,
+            kept: 1.0,
+            read: 1.0 - unread / 1000.0,
+            scan: 1000.0,
+        }])
+    }
+
+    #[test]
+    fn a_margin_is_of_the_work_and_not_of_what_filters_save() {
+        // Without savings, a plan must be the margin cheaper.
+        assert!(plan_of(80.0, 0.0).cheaper_by(1.25, &plan_of(101.0, 0.0)));
+        assert!(!plan_of(80.0, 0.0).cheaper_by(1.25, &plan_of(99.0, 0.0)));
+
+        // Savings beyond the work make costs negative, which the margin would lower further:
+        // the plan of a tenth less work must still not pass, and that of a third less must.
+        let baseline = plan_of(120.0, 500.0);
+        assert!(baseline.cost < 0.0);
+        assert!(!plan_of(108.0, 500.0).cheaper_by(1.25, &baseline));
+        assert!(plan_of(80.0, 500.0).cheaper_by(1.25, &baseline));
+
+        // Savings count at their value on either side: a plan of the same work passes when it
+        // saves more of the scan than the margin asks, and one that loses them does not.
+        assert!(plan_of(120.0, 540.0).cheaper_by(1.25, &baseline));
+        assert!(!plan_of(120.0, 520.0).cheaper_by(1.25, &baseline));
+        assert!(!plan_of(80.0, 0.0).cheaper_by(1.25, &baseline));
     }
 }

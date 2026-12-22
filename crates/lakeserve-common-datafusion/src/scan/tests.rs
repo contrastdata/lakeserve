@@ -1423,3 +1423,67 @@ fn page_spans_share_their_files_ranges() {
     );
     assert_eq!(narrowest_page_span(&[&strings], 0), None);
 }
+
+/// A file written in order of a day keeps, by the field id of the day, the bounds of the day in
+/// each of its row groups under the scan's name of the column; a column that every row group
+/// spans is left out. Planning it again reads the bounds from the facts of its cached footer.
+#[tokio::test]
+async fn planning_attaches_the_row_group_bounds_of_clustered_columns() -> Result<()> {
+    let field = |name: &str, id: i32| {
+        Field::new(name, DataType::Int64, false).with_metadata(HashMap::from([(
+            datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_owned(),
+            id.to_string(),
+        )]))
+    };
+    let physical = Arc::new(Schema::new(vec![field("day", 1), field("shop", 2)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&physical),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..30_000)),
+            Arc::new(Int64Array::from_iter_values((0..30_000).map(|i| i % 7))),
+        ],
+    )?;
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(10_000))
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), physical, Some(properties))?;
+    writer.write(&batch)?;
+    let data = Bytes::from(writer.into_inner()?);
+    let store = Arc::new(InMemory::new());
+    let files = same_files(&store, &data, 1).await?;
+    let logical = Arc::new(Schema::new(vec![field("sold_day", 1), field("shop", 2)]));
+    let cache = CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+    let store = store as Arc<dyn ObjectStore>;
+    for _ in 0..2 {
+        let groups = plan_parquet_files(
+            vec![FileGroup::new(files.clone())],
+            &store,
+            &cache,
+            None,
+            ConfigNonZeroUsize::try_new(4)?,
+            ParquetPlanning {
+                field_id_schema: Some(Arc::clone(&logical)),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let file = groups[0].iter().next().expect("a planned file");
+        let bounds = file
+            .extensions
+            .get::<RowGroupBounds>()
+            .expect("the bounds of the day");
+        assert_eq!(
+            bounds.column("sold_day"),
+            Some(
+                &[
+                    Some((0, 9_999)),
+                    Some((10_000, 19_999)),
+                    Some((20_000, 29_999))
+                ][..]
+            )
+        );
+        assert_eq!(bounds.column("day"), None);
+        assert_eq!(bounds.column("shop"), None);
+    }
+    Ok(())
+}

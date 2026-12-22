@@ -613,6 +613,7 @@ pub struct OptimizerConfig {
     pub enable_single_distinct_to_group_by: SingleDistinctToGroupByMode,
     pub expand_views_at_output: bool,
     pub hash_join_key_summary_pushdown: bool,
+    pub scan_read_weight: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
