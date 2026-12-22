@@ -14,6 +14,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   deletes, no longer claim the table's sort order. See
   [Sorted tables](docs/iceberg.md#sorted-tables).
 
+- The join reorder prices the files and row groups that a join's dynamic filter lets
+  the scans of its probe side skip, from the key bounds that planning reads in the files'
+  footers. A small dimension whose keys lie in a narrow range, such as a few days of dates,
+  now builds against the fact table that is clustered by that key, so that its filter
+  reaches the scan. Plans change only for scans whose row groups or files the key tells
+  apart. Set `optimizer.scan_read_weight = 0` to leave scans unpriced.
+
+- On a cluster, [scan steering](docs/cluster.md#moving-work-as-a-stage-runs) uses a
+  worker's measured scan rate to estimate a peer's progress before its first report.
+  This helps repeated selective scans keep ranges on workers that cached their filters.
+
 - On a single server, the split `count(DISTINCT)` of large local Parquet scans also
   applies to filtered scans, and to grouping keys of several columns or of strings
   whose encoded keys take at most 8 bytes a row. A filtered scan relies on the row and
@@ -148,6 +159,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Under memory pressure, query threads now help return pages that other threads
+  freed. Previously those pages could stay resident long enough for the server
+  to cancel a later query that would fit on its own.
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.

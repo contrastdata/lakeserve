@@ -13,6 +13,7 @@ mod metadata_reads;
 mod ordering;
 mod planned_reads;
 mod reader;
+mod row_group_bounds;
 mod samples;
 mod table;
 
@@ -64,6 +65,7 @@ pub use reader::{
     file_metadata_cache_for, is_scoped_store_url, large_scan_reader_factory,
     parquet_reader_factory, planning_files_ahead, uncached_parquet_reader_factory,
 };
+pub use row_group_bounds::{ClusteredColumn, RowGroupBounds, ordinal};
 pub use samples::{ColumnSamples, Sampling, sampled_column, sampled_columns};
 pub use table::{ScanTable, scan_table};
 
@@ -569,6 +571,7 @@ fn planned_file(
     let FilePlan::Kept {
         metadata,
         ordering,
+        bounds,
         field_ids,
         suffix,
         worker_footer,
@@ -597,6 +600,9 @@ fn planned_file(
     }
     if let Some(metadata) = metadata {
         file.extensions.insert(metadata);
+    }
+    if let Some(bounds) = bounds {
+        file.extensions.insert(bounds);
     }
     file.extensions.insert(field_ids);
     if let Some(planned) = planned {
@@ -651,6 +657,8 @@ enum FilePlan {
         metadata: Option<ParquetScanMetadata>,
         /// The order of its rows that its footer proves (see [`proven_file_ordering`]).
         ordering: Option<Box<LexOrdering>>,
+        /// The bounds of its clustered integer columns in each row group.
+        bounds: Option<RowGroupBounds>,
         field_ids: FileFieldIds,
         /// The bytes at the end of the file that hold its footer and page index.
         suffix: Option<NonZeroUsize>,
@@ -907,13 +915,21 @@ impl FilePlanner {
                 .map(Box::new),
             _ => None,
         };
-        let metadata = match self.field_id_schema.as_deref() {
-            Some(schema) => scan_metadata(&metadata, Some((schema, &self.schema_columns))),
+        let logical = self
+            .field_id_schema
+            .as_deref()
+            .map(|schema| (schema, &self.schema_columns));
+        let bounds = facts.clustered.as_ref().and_then(|clustered| {
+            row_group_bounds::row_group_bounds(clustered, &metadata, logical)
+        });
+        let metadata = match logical {
+            Some(logical) => scan_metadata(&metadata, Some(logical)),
             None => facts.scan_metadata.clone(),
         };
         Ok(FilePlan::Kept {
             metadata,
             ordering,
+            bounds,
             field_ids: facts.field_ids.clone(),
             suffix: facts
                 .metadata_suffix

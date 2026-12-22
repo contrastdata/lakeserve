@@ -24,8 +24,8 @@ use datafusion_datasource::file_scan_config::FileRead;
 use crate::options::{MAX_STALENESS_OPTION, option_entries};
 use crate::scan::{
     ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds, FilterSample,
-    GroupsMemo, JoinPruned, ParquetScanMetadata, PlannedReads, RowGroupStatistics, ScanPart,
-    ScanTable, StatisticsForBounds, ValueFrequencies,
+    GroupsMemo, JoinPruned, ParquetScanMetadata, PlannedReads, RowGroupBounds, RowGroupStatistics,
+    ScanPart, ScanTable, StatisticsForBounds, ValueFrequencies,
 };
 
 /// The version of the rules that fingerprints are made by.
@@ -210,6 +210,7 @@ fn file_extensions(
         extensions.contains::<RowGroupStatistics>(),
         extensions.contains::<StatisticsForBounds>(),
         extensions.contains::<FileBounds>(),
+        extensions.contains::<RowGroupBounds>(),
         // The row positions themselves enter the fingerprint below.
         extensions.contains::<crate::scan::RequiredRowSelection>(),
         extensions.contains::<FileFieldIds>(),
@@ -501,6 +502,8 @@ mod tests {
         let expected = files(vec![vec![file("a")]]).unwrap();
         let costed = file("a").with_extension(ScanCost(7));
         assert_eq!(files(vec![vec![costed]]), Ok(expected));
+        let bounded = file("a").with_extension(RowGroupBounds(Arc::new([])));
+        assert_eq!(files(vec![vec![bounded]]), Ok(expected));
         // An extension that no rule knows may choose the rows of the file.
         let unknown = file("a").with_extension(7usize);
         assert!(files(vec![vec![unknown]]).is_err());
