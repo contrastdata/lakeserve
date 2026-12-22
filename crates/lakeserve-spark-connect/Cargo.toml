@@ -21,10 +21,12 @@ lakeserve-data-source = { path = "../lakeserve-data-source" }
 lakeserve-plan = { path = "../lakeserve-plan" }
 lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
 lakeserve-session = { path = "../lakeserve-session" }
+lakeserve-source = { path = "../lakeserve-source" }
 lakeserve-catalog = { path = "../lakeserve-catalog" }
 lakeserve-execution = { path = "../lakeserve-execution" }
 lakeserve-iceberg = { path = "../lakeserve-iceberg" }
 lakeserve-ingest = { path = "../lakeserve-ingest" }
+lakeserve-logical-plan = { path = "../lakeserve-logical-plan" }
 lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 flate2 = { workspace = true }
 url = { workspace = true }
@@ -66,7 +68,6 @@ hyper-util = { workspace = true, features = ["server", "tokio"] }
 [dev-dependencies]
 parquet = { workspace = true }
 lakeserve-telemetry = { path = "../lakeserve-telemetry" }
-lakeserve-source = { path = "../lakeserve-source" }
 arrow-schema = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

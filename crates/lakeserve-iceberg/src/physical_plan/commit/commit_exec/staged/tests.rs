@@ -23,7 +23,7 @@ fn target(version: &str) -> LakehouseExecutionContext {
         },
         ScanAuthority::ClientLakeSource,
     );
-    table.iceberg_schema_version = Some((uuid::Uuid::nil(), 1));
+    table.schema_version = Some((uuid::Uuid::nil(), 1));
     table.capability_fingerprint.0.push_str(version);
     table.rest_session = Some(IcebergRestTableSessionRef {
         fingerprint: version.into(),
@@ -82,7 +82,7 @@ fn a_refresh_cannot_change_the_binding_or_writer_requirements() -> Result<()> {
     let old = target("v1");
     let mut new = target("v2");
     assert!(same_target(&old, &new));
-    new.iceberg_schema_version = Some((uuid::Uuid::nil(), 2));
+    new.schema_version = Some((uuid::Uuid::nil(), 2));
     assert!(!same_target(&old, &new));
     let mut new = target("v2");
     new.catalog_table.push("different".into());

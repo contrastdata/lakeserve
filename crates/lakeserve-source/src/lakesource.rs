@@ -9,9 +9,13 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionConfig;
 use datafusion_common::{Result, not_impl_err};
-use lakeserve_common_datafusion::catalog::{CatalogPartitionField, LakehouseExecutionContext};
+use lakeserve_common_datafusion::catalog::{
+    CatalogPartitionField, LakehouseExecutionContext, TableSchemaVersion,
+};
 use lakeserve_common_datafusion::utils::object_path::url_to_object_path;
+use uuid::Uuid;
 
+use crate::append::ProducerCheckpoint;
 use crate::datasource::{
     DataSource, DeleteInfo, MergeInfo, RowLevelTarget, SourceInfo, UpdateInfo,
 };
@@ -22,7 +26,9 @@ use crate::lakerelation::LakeRelationProvider;
 #[derive(Debug, Clone)]
 pub struct LakeSourceMetadata {
     pub schema: SchemaRef,
-    pub iceberg_schema_version: Option<lakeserve_common_datafusion::catalog::IcebergSchemaVersion>,
+    /// Set this for the server to buffer small inserts into the table, along with a writer that
+    /// takes appends (see [`crate::append`]).
+    pub schema_version: Option<TableSchemaVersion>,
     pub properties: Vec<(String, String)>,
     /// Authoritative partitioning when available, including `Some(vec![])` for unpartitioned tables.
     pub partition_by: Option<Vec<CatalogPartitionField>>,
@@ -354,6 +360,24 @@ pub trait LakeSource: DataSource {
         None
     }
 
+    /// Whether a table's own metadata defines its schema, rather than its catalog entry. Writes
+    /// then call [`Self::infer_metadata`] even for tables whose catalog lists columns.
+    fn owns_schema(&self) -> bool {
+        false
+    }
+
+    /// The last batch that `producer` committed to the table (see
+    /// [`ProducerBatch`](crate::append::ProducerBatch)), or `None` for a new producer. The table
+    /// must still have the ID in the `schema_version` of `info`.
+    async fn producer_checkpoint(
+        &self,
+        _ctx: &dyn Session,
+        _info: SourceInfo,
+        _producer: Uuid,
+    ) -> Result<Option<ProducerCheckpoint>> {
+        not_impl_err!("{} tables do not support producers", self.name())
+    }
+
     /// Infers table metadata for planning without requiring callers to construct a read source.
     async fn infer_metadata(
         &self,
@@ -362,7 +386,7 @@ pub trait LakeSource: DataSource {
     ) -> Result<LakeSourceMetadata> {
         Ok(LakeSourceMetadata {
             schema: self.infer_schema(ctx, info).await?,
-            iceberg_schema_version: None,
+            schema_version: None,
             properties: vec![],
             partition_by: None,
         })

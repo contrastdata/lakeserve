@@ -3,7 +3,7 @@
 //! of a session the server owns.
 //!
 //! A statement whose plan is an append that may be buffered (see
-//! [`lakeserve_iceberg::buffered_append`]) runs its rows, cast and fitted to the table, in its own
+//! [`lakeserve_logical_plan::append`]) runs its rows, cast and fitted to the table, in its own
 //! session: anything that one statement's rows can fail on fails there, for that statement only.
 //! It then gives back its place among the admitted requests and hands the rows to the buffer,
 //! which commits them with the other statements' rows for the table and answers each once the
@@ -30,7 +30,7 @@ use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::config::InsertConfig;
-use lakeserve_common_datafusion::catalog::IcebergSchemaVersion;
+use lakeserve_common_datafusion::catalog::TableSchemaVersion;
 use lakeserve_common_datafusion::command::CommandOutput;
 use lakeserve_common_datafusion::error::{
     CommitStateUnknownError, CommonErrorCause, UnavailableError,
@@ -38,21 +38,22 @@ use lakeserve_common_datafusion::error::{
 use lakeserve_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_execution::options::LakeserveOptions;
-use lakeserve_iceberg::buffered_append::{CommitConflict, bufferable_append, buffered_append};
+use lakeserve_iceberg::buffered_append::{self, CommitConflict, buffered_append};
 use lakeserve_iceberg::file_counts::FileCounts;
 use lakeserve_iceberg::physical_plan::commit::commit_exec::{IcebergCommitExec, StagedAppend};
-use lakeserve_iceberg::producer::ProducerBatch;
 pub use lakeserve_ingest::BufferStats;
 use lakeserve_ingest::{
     Append, BatchPolicy, Buffer, BufferOptions, Committed, FittedRows, InsertError, InsertPressure,
     Pressure, Reserve, Staged, TableKey, Work,
 };
+use lakeserve_logical_plan::append::{AppendNode, BufferableAppend, as_write};
 use lakeserve_maintenance::{Policy, insert_pressure};
 use lakeserve_maintenance_service::{MaintenanceService, Sessions};
 use lakeserve_memory::Tracked;
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_plan::{NamedPlan, plan_replannable};
 use lakeserve_session::session_manager::SessionManager;
+use lakeserve_source::append::ProducerBatch;
 use uuid::Uuid;
 
 use crate::entrypoint::AdmissionControl;
@@ -166,7 +167,7 @@ impl AsyncInserts {
 
     /// Avoid mixing two attempts for one producer into the same writer. This
     /// is only admission control. After disconnects or across coordinators the
-    /// Iceberg commit still checks every sequence independently.
+    /// table's commit still checks every sequence independently.
     pub(crate) fn claim(&self, table: Uuid, producer: Uuid) -> Result<impl Drop + '_> {
         struct Claim<'a>(&'a AsyncInserts, (Uuid, Uuid));
         impl Drop for Claim<'_> {
@@ -456,7 +457,7 @@ pub(crate) fn table_work(
     ctx: &SessionContext,
     inserts: &AsyncInserts,
     table: &[String],
-    version: IcebergSchemaVersion,
+    version: TableSchemaVersion,
 ) -> Result<(TableKey, Arc<Work>)> {
     let name = ctx
         .extension::<CatalogManager>()?
@@ -484,6 +485,14 @@ struct Prepared {
     output: CommandOutput,
 }
 
+/// The append that `plan` makes, to an Iceberg table or to a source's, if a server may buffer it.
+pub(crate) fn bufferable_append(plan: &LogicalPlan) -> Option<BufferableAppend<'_>> {
+    match as_write::<AppendNode>(plan) {
+        Some(append) => append.bufferable(),
+        None => buffered_append::bufferable_append(plan),
+    }
+}
+
 fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prepared>> {
     let Ok(inserts) = ctx.extension::<AsyncInserts>() else {
         return Ok(None);
@@ -496,13 +505,13 @@ fn prepare(ctx: &SessionContext, plan: &LogicalPlan) -> Result<Option<Prepared>>
         .options()
         .for_table(append.properties)
         .map_err(DataFusionError::Plan)?;
-    let (key, work) = table_work(ctx, &inserts, &append.table, append.version)?;
+    let (key, work) = table_work(ctx, &inserts, append.table, append.version)?;
     Ok(Some(Prepared {
         inserts,
         key,
         policy,
         work,
-        input: append.input.as_ref().clone(),
+        input: append.input.clone(),
         output: append.output,
     }))
 }
@@ -700,10 +709,31 @@ impl SessionAppend {
     }
 }
 
+/// Rows prepared for one commit.
+enum StagedRows {
+    Files(Box<StagedAppend>),
+    /// The rows themselves, for a source that writes and commits them in one call.
+    Rows(Vec<RecordBatch>),
+}
+
+fn staged_rows(rows: Vec<RecordBatch>) -> Staged<StagedRows> {
+    let mut memory = RecordBatchMemoryCounter::new();
+    for batch in &rows {
+        memory.count_batch_with_array_overhead(batch);
+    }
+    Staged {
+        count: 0,
+        bytes: memory.memory_usage(),
+        data_bytes: 0,
+        unfilled_file_target: None,
+        files: StagedRows::Rows(rows),
+    }
+}
+
 #[async_trait]
 impl Append for SessionAppend {
     type Error = DataFusionError;
-    type Files = StagedAppend;
+    type Files = StagedRows;
     type Checkpoint = ProducerBatch;
 
     async fn admit(&self) -> Result<Box<dyn Send + Sync>> {
@@ -718,27 +748,44 @@ impl Append for SessionAppend {
         previous: Option<Self::Files>,
     ) -> Result<Staged<Self::Files>> {
         let ctx = with_work(&self.session().await?, work);
+        let previous = match previous {
+            Some(StagedRows::Rows(mut rows)) => {
+                rows.extend(batches);
+                return Ok(staged_rows(rows));
+            }
+            Some(StagedRows::Files(files)) => Some(*files),
+            None => None,
+        };
         let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
-        let physical = append_plan(&ctx, table, batches, previous.as_ref()).await?;
+        let plan = resolve_append(&ctx, table, batches.clone()).await?;
+        if as_write::<AppendNode>(&plan).is_some() {
+            return Ok(staged_rows(batches));
+        }
+        drop(batches);
+        let plan = buffered_append(plan, table.uuid, previous.as_ref())?;
+        let physical = physical_plan(&ctx, plan).await?;
         let files = StagedAppend::write(previous, &ctx, physical, rows).await?;
         Ok(Staged {
             count: files.file_count(),
             bytes: files.bytes(),
             data_bytes: files.data_bytes(),
             unfilled_file_target: files.unfilled_file_target(),
-            files,
+            files: StagedRows::Files(Box::new(files)),
         })
     }
 
     async fn publish(
         &self,
-        _table: &TableKey,
+        table: &TableKey,
         work: &Arc<Work>,
         files: Self::Files,
         checkpoints: Vec<ProducerBatch>,
     ) -> Result<i64> {
         let ctx = with_work(&self.session().await?, work);
-        run_commit(&ctx, files.into_commit(checkpoints)?).await
+        match files {
+            StagedRows::Files(files) => run_commit(&ctx, files.into_commit(checkpoints)?).await,
+            StagedRows::Rows(rows) => commit_rows(&ctx, table, rows, checkpoints).await,
+        }
     }
 
     async fn append(
@@ -762,12 +809,14 @@ pub(crate) async fn commit_rows(
     checkpoints: Vec<ProducerBatch>,
 ) -> Result<i64> {
     let rows = batches.iter().map(|b| b.num_rows() as u64).sum();
-    let plan = append_plan(ctx, table, batches, None).await?;
-    run_commit(
-        ctx,
-        IcebergCommitExec::with_checkpoints(plan, rows, checkpoints)?,
-    )
-    .await
+    let plan = resolve_append(ctx, table, batches).await?;
+    let plan = if let Some(append) = as_write::<AppendNode>(&plan) {
+        physical_plan(ctx, append.buffered(checkpoints)).await?
+    } else {
+        let plan = physical_plan(ctx, buffered_append(plan, table.uuid, None)?).await?;
+        IcebergCommitExec::with_checkpoints(plan, rows, checkpoints)?
+    };
+    run_commit(ctx, plan).await
 }
 
 async fn run_commit(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> Result<i64> {
@@ -779,12 +828,11 @@ async fn run_commit(ctx: &SessionContext, plan: Arc<dyn ExecutionPlan>) -> Resul
     committed_snapshot(&collect(stream).await?)
 }
 
-async fn append_plan(
+async fn resolve_append(
     ctx: &SessionContext,
     table: &TableKey,
     batches: Vec<RecordBatch>,
-    previous: Option<&StagedAppend>,
-) -> Result<Arc<dyn ExecutionPlan>> {
+) -> Result<LogicalPlan> {
     let (schema, batches) = one_schema(batches)?;
     let config = ctx
         .extension::<SparkSession>()?
@@ -797,11 +845,14 @@ async fn append_plan(
         .map_err(plan_error)?;
     if bufferable_append(&plan).is_none() {
         return Err(DataFusionError::Plan(format!(
-            "{} is no longer an Iceberg table that buffered inserts append to",
+            "{} is no longer a table that buffered inserts append to",
             table.name.join(".")
         )));
     }
-    let plan = buffered_append(plan, table.uuid, previous)?;
+    Ok(plan)
+}
+
+async fn physical_plan(ctx: &SessionContext, plan: LogicalPlan) -> Result<Arc<dyn ExecutionPlan>> {
     let (physical, ..) = plan_replannable(ctx, NamedPlan { plan, fields: None })
         .await
         .map_err(plan_error)?;

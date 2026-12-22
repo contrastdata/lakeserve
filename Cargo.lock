@@ -4509,6 +4509,7 @@ dependencies = [
  "lakeserve-distributed",
  "lakeserve-execution",
  "lakeserve-iceberg",
+ "lakeserve-logical-plan",
  "lakeserve-maintenance",
  "lakeserve-maintenance-service",
  "lakeserve-memory",
@@ -5300,6 +5301,7 @@ dependencies = [
  "serde",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -5326,6 +5328,7 @@ dependencies = [
  "lakeserve-execution",
  "lakeserve-iceberg",
  "lakeserve-ingest",
+ "lakeserve-logical-plan",
  "lakeserve-maintenance",
  "lakeserve-maintenance-service",
  "lakeserve-memory",
