@@ -893,6 +893,19 @@
     scan's pages; elsewhere it computes none. Workers take the coordinator's value.
   experimental: false
 
+- key: optimizer.scan_read_weight
+  type: number
+  default: "0.1"
+  description: |
+    The cost the join reorder gives each row a scan reads, against 0.1 for each row a join probes.
+    A join whose build keys lie in a narrow range passes their bounds to the scans of its probe
+    side, which skip the files and row groups whose bounds of the key lie outside it, as a fact
+    table clustered by date does for a few days of dates. With a positive weight, the reorder
+    counts the rows such a join saves its probe side from reading, from the bounds of the files
+    planning listed, and so puts that join where its filter reaches the scan it prunes.
+    `0` leaves scans unpriced.
+  experimental: false
+
 - key: spark.session_timeout_secs
   type: number
   default: "900"

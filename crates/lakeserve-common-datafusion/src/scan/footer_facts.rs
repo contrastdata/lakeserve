@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use datafusion::parquet::file::metadata::ParquetMetaData;
 
+use super::row_group_bounds::{FileClusteredColumns, clustered_columns};
 use super::{FileFieldIds, ParquetScanMetadata, footer_suffix, metadata_suffix, scan_metadata};
 
 /// What a footer tells planning of its file, of a given size.
@@ -18,6 +19,8 @@ pub(super) struct FooterFacts {
     pub field_ids: FileFieldIds,
     /// The file's row groups, for a scan that reads its columns by name.
     pub scan_metadata: Option<ParquetScanMetadata>,
+    /// The columns whose bounds tell the file's row groups apart.
+    pub clustered: Option<FileClusteredColumns>,
 }
 
 /// The facts of a footer, with a weak reference to it: the entry of a footer is found only while
@@ -50,6 +53,7 @@ pub(super) fn footer_facts(footer: &Arc<ParquetMetaData>, size: u64) -> Arc<Foot
         metadata_suffix: metadata_suffix(footer, size),
         field_ids: FileFieldIds::of(footer),
         scan_metadata: scan_metadata(footer, None),
+        clustered: clustered_columns(footer),
     });
     let mut kept = FACTS.lock().unwrap_or_else(PoisonError::into_inner);
     if kept.len() >= KEPT {
