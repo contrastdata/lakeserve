@@ -500,7 +500,7 @@ mod tests {
     #![expect(clippy::unwrap_used)]
     use super::*;
     use crate::spec::manifest::DataFileFormat;
-    use crate::spec::types::PrimitiveType;
+    use crate::spec::types::{Datum, PrimitiveType};
 
     fn unpartitioned_data(path: &str, seq: i64) -> (DataFile, i64) {
         (
