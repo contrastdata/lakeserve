@@ -823,7 +823,7 @@ mod tests {
             let replace = Case {
                 dynamic: true,
                 added_data: &added,
-                ..Case::new(SnapshotUpdateKind::Overwrite)
+                ..Case::new(SnapshotUpdateKind::CopyOnWrite)
             };
             let appended = of("appended", DataContentType::Data, day.clone());
             assert_eq!(
