@@ -10,7 +10,7 @@ use log::{trace, warn};
 
 use crate::join_reorder::cardinality_estimator::{CardinalityEstimator, SetStatistics};
 use crate::join_reorder::corrections::{Corrections, Observed};
-use crate::join_reorder::cost_model::{CostModel, ProbeFilter};
+use crate::join_reorder::cost_model::{CostModel, JoinRows, ProbeFilter};
 use crate::join_reorder::dp_plan::{DPPlan, PlanType, Stream};
 use crate::join_reorder::graph::{QueryGraph, StableColumn};
 use crate::join_reorder::history::HistoryLookup;
@@ -865,13 +865,15 @@ impl PlanEnumerator {
         Ok(new_cost)
     }
 
-    /// The dynamic filter that a join of `build` and `probe` by `edge_indices`, expected to hold
-    /// `expected` rows, applies to the probe side: the relation whose columns the probe keys
-    /// all are, the fraction of the probe rows that the filter keeps, the rows it looks up,
-    /// those of the relation that the filters of the probe side keep, and the keys it reads.
+    /// The dynamic filter that a join of `build` and `probe` by `edge_indices`, expected to
+    /// match `pairs` pairs of rows on its keys, applies to the probe side: the relation whose
+    /// columns the probe keys all are, the fraction of the probe rows that the filter keeps, the
+    /// rows it looks up, those of the relation that the filters of the probe side keep, and the
+    /// keys it reads.
     ///
     /// The filter keeps the probe rows whose keys the build holds: the rows that find a match
-    /// in the join's estimate, its rows over the build's rows per key. Estimating a filtered
+    /// in the join's estimate, its pairs over the build's rows per key. It reads the keys alone,
+    /// so it keeps the rows whose pairs the join's other conditions drop. Estimating a filtered
     /// probe side as its semijoin, by the estimates of the joins, keeps the filtered plan's
     /// intermediate results in agreement with the estimates of the joins above it, as
     /// bitvector-aware optimization does.
@@ -880,7 +882,7 @@ impl PlanEnumerator {
         build: &DPPlan,
         probe: &DPPlan,
         edge_indices: &[usize],
-        expected: f64,
+        pairs: f64,
     ) -> Option<ProbeFilter> {
         let (mut build_keys, mut probe_keys) = (vec![], vec![]);
         for &index in edge_indices {
@@ -921,7 +923,7 @@ impl PlanEnumerator {
             .or_else(|| self.cardinality_estimator.key_distinct(&build_keys))
             .map_or(build_rows, |distinct| distinct.min(build_rows));
         let matched = if build_rows > 0.0 && probe_rows > 0.0 {
-            expected * build_keys / (build_rows * probe_rows)
+            pairs * build_keys / (build_rows * probe_rows)
         } else {
             0.0
         };
@@ -988,13 +990,15 @@ impl PlanEnumerator {
         edge_indices: &[usize],
         joined: &SetStatistics,
     ) -> (f64, Vec<Stream>, PartitionMode) {
-        let expected = joined.expected();
-        let filter = self.probe_filter(build, probe, edge_indices, expected);
+        let filter = self.probe_filter(build, probe, edge_indices, joined.pairs());
         let shape = self.join_build(build, probe, edge_indices, joined.rows());
         let (cost, streams) = self.cost_model.join(
             build,
             probe,
-            expected,
+            JoinRows {
+                expected: joined.expected(),
+                pairs: joined.pairs(),
+            },
             filter,
             shape,
             self.query_graph.skips_probe_without_build(edge_indices),
@@ -1049,7 +1053,7 @@ impl PlanEnumerator {
         } else if rows == corrected {
             // A correction scales what the estimate expects as it scales its count.
             let expected = estimate.expected() * factor;
-            estimate.with_rows(rows).expecting(expected)
+            estimate.with_expected(rows, expected)
         } else {
             estimate.with_rows(rows)
         })

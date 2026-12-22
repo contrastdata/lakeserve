@@ -123,6 +123,9 @@ pub struct JoinEstimate {
     pub relations: u32,
     pub reorder_rows: f64,
     pub session_rows: Option<usize>,
+    /// The pairs of rows that the join matches on its keys, by the reorder's estimate: its rows,
+    /// and those its filter drops.
+    pub pairs: f64,
 }
 
 impl JoinEstimate {
@@ -136,6 +139,11 @@ impl JoinEstimate {
             (self.reorder_rows, session)
         };
         Some(high.max(1.0) / low.max(1.0))
+    }
+
+    /// How many pairs of rows the join matches on its keys for each row that its filter keeps.
+    pub fn pairs_per_row(&self) -> f64 {
+        self.pairs / self.reorder_rows.max(1.0)
     }
 }
 
@@ -441,6 +449,7 @@ impl JoinReorder {
                     relations: set.cardinality(),
                     reorder_rows: planned.cardinality,
                     session_rows: statistics.estimates().rows(join),
+                    pairs: planned.output_statistics().pairs(),
                 };
                 debug!("JoinReorder: {:?} join: {estimate:?}", planned.mode);
                 estimates.push(estimate);
