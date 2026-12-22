@@ -156,6 +156,13 @@ impl DPPlan {
         self.cost + self.unread()
     }
 
+    /// Whether the plan costs no more than `other` with its own work counted `margin` times. The
+    /// margin is for the estimates of the work, which the history changes; what filters save of
+    /// scans, by the files' bounds, counts at its value, and may exceed the work.
+    pub fn cheaper_by(&self, margin: f64, other: &Self) -> bool {
+        self.work() * margin - self.unread() <= other.cost
+    }
+
     pub fn with_width(mut self, width: f64) -> Self {
         self.width = width;
         self
@@ -288,5 +295,38 @@ mod tests {
         assert_eq!(leaf_type.right_set(), None);
         assert_eq!(leaf_type.edge_indices(), None);
         assert_eq!(leaf_type.relation_id(), Some(5));
+    }
+
+    /// A plan of `work` whose filters rule out `unread` of a scan that costs 1,000.
+    fn plan_of(work: f64, unread: f64) -> DPPlan {
+        let mut plan = DPPlan::new_leaf(0, 1000.0).unwrap();
+        plan.cost = work - unread;
+        plan.with_streams(vec![Stream {
+            relation: 0,
+            share: 0.0,
+            kept: 1.0,
+            read: 1.0 - unread / 1000.0,
+            scan: 1000.0,
+        }])
+    }
+
+    #[test]
+    fn a_margin_is_of_the_work_and_not_of_what_filters_save() {
+        // Without savings, a plan must be the margin cheaper.
+        assert!(plan_of(80.0, 0.0).cheaper_by(1.25, &plan_of(101.0, 0.0)));
+        assert!(!plan_of(80.0, 0.0).cheaper_by(1.25, &plan_of(99.0, 0.0)));
+
+        // Savings beyond the work make costs negative, which the margin would lower further:
+        // the plan of a tenth less work must still not pass, and that of a third less must.
+        let baseline = plan_of(120.0, 500.0);
+        assert!(baseline.cost < 0.0);
+        assert!(!plan_of(108.0, 500.0).cheaper_by(1.25, &baseline));
+        assert!(plan_of(80.0, 500.0).cheaper_by(1.25, &baseline));
+
+        // Savings count at their value on either side: a plan of the same work passes when it
+        // saves more of the scan than the margin asks, and one that loses them does not.
+        assert!(plan_of(120.0, 540.0).cheaper_by(1.25, &baseline));
+        assert!(!plan_of(120.0, 520.0).cheaper_by(1.25, &baseline));
+        assert!(!plan_of(80.0, 0.0).cheaper_by(1.25, &baseline));
     }
 }

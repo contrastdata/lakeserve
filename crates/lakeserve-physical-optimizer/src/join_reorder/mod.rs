@@ -593,9 +593,7 @@ impl JoinReorder {
         let margin = Self::switch_margin(options);
         if margin > 0.0 {
             let costed = enumerator.costed(&baseline_plan, &baseline.dp_table)?;
-            // The margin is for the estimates of the work that the history changes; what
-            // filters save of scans, by the files' bounds, counts at its value.
-            if best.work() * margin - best.unread() > costed.cost {
+            if !best.cheaper_by(margin, &costed) {
                 debug!(
                     "JoinReorder: keeping the join order planned without observed joins (cost \
                      {:.0} by the history) over one {:.0} that is not {margin} times cheaper",
