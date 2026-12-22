@@ -156,11 +156,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A filter on an Iceberg v3 `timestamp` or `timestamp_ns` column that another engine had promoted
   from `date` compared the days in older manifests with timestamps as plain numbers. Queries could
   skip files with matching rows, and a filtered `DELETE` could remove a file whose rows it should
-  have kept. In a table partitioned by such a column, deletes written after the promotion were not
-  applied to files written before it, `rewrite_data_files` with `remove-dangling-deletes` could
-  remove those deletes, and conflicting commits went undetected. Such days now count as their
-  midnight everywhere. Reading a day that `timestamp_ns` cannot hold, such as 9999-12-31, fails
-  with an error; the table's other columns stay readable.
+  have kept. Such bounds now count as their midnight, as the Iceberg spec defines and Apache
+  iceberg-rust and PyIceberg read them. A day that `timestamp_ns` cannot hold, such as 9999-12-31,
+  fails with an error where its value is read.
 - Under memory pressure, query threads now help return pages that other threads
   freed. Previously those pages could stay resident long enough for the server
   to cancel a later query that would fit on its own.

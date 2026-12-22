@@ -27,7 +27,7 @@ use crate::cache::IcebergMetadataCacheOptions;
 use crate::catalog_tables::load_iceberg_table;
 use crate::io::{StoreContext, load_manifest, load_manifest_list_with_version};
 use crate::operations::statistics_file::{statistics_entry, unreflected_rows};
-use crate::spec::delete_index::PartitionKeys;
+use crate::spec::delete_index::PartitionKey;
 use crate::spec::manifest::{DataContentType, ManifestStatus};
 use crate::spec::snapshots::Operation;
 use crate::spec::{ManifestContentType, ManifestFile, Snapshot, TableMetadata};
@@ -219,7 +219,6 @@ async fn count(
             .store_context()
             .clone()
             .with_manifest_schemas(metadata.schemas.clone().into());
-        let keys = PartitionKeys::new(&metadata.partition_specs, &metadata.schemas);
         for snapshot in snapshots {
             let list = load_manifest_list_with_version(
                 &store,
@@ -238,8 +237,7 @@ async fn count(
             let changes_of = incremental.then(|| snapshot.snapshot_id());
             for manifest in list.entries() {
                 if changes_of.is_none_or(|id| manifest.added_snapshot_id == id) {
-                    read_manifest(&mut counts, metadata, &keys, &store, manifest, changes_of)
-                        .await?;
+                    read_manifest(&mut counts, metadata, &store, manifest, changes_of).await?;
                 }
             }
         }
@@ -355,7 +353,6 @@ struct EntryFile<'a> {
 async fn read_manifest(
     counts: &mut TableFileCounts,
     metadata: &TableMetadata,
-    keys: &PartitionKeys,
     store: &StoreContext,
     manifest: &ManifestFile,
     changes_of: Option<i64>,
@@ -375,7 +372,7 @@ async fn read_manifest(
         let found = EntryFile {
             partition: PartitionId {
                 spec_id: file.partition_spec_id,
-                key: keys.of(file).bytes,
+                key: PartitionKey::new(file.partition_spec_id, &file.partition).bytes,
             },
             file,
             data_sequence: entry.sequence_number.unwrap_or(match entry.status {

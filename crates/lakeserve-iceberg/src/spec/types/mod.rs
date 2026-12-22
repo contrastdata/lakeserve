@@ -352,20 +352,16 @@ impl PrimitiveType {
         }
     }
 
-    /// The units in a day of a type that a date can be promoted to (Iceberg v3).
-    pub(crate) fn units_per_day(&self) -> Option<i64> {
-        const MICROS_PER_DAY: i64 = 86_400_000_000;
-        match self {
-            PrimitiveType::Timestamp => Some(MICROS_PER_DAY),
-            PrimitiveType::TimestampNs => Some(MICROS_PER_DAY * 1_000),
-            _ => None,
-        }
-    }
-
     /// A date promoted to this timestamp type by another engine (Iceberg v3): midnight of the
     /// day, in the type's unit.
     fn date_to_timestamp(&self, days: i32) -> Option<i64> {
-        i64::from(days).checked_mul(self.units_per_day()?)
+        const MICROS_PER_DAY: i64 = 86_400_000_000;
+        let per_day = match self {
+            PrimitiveType::Timestamp => MICROS_PER_DAY,
+            PrimitiveType::TimestampNs => MICROS_PER_DAY * 1_000,
+            _ => return None,
+        };
+        i64::from(days).checked_mul(per_day)
     }
 
     /// `literal`, a value of a column that reads as this type, in the units of the type: a

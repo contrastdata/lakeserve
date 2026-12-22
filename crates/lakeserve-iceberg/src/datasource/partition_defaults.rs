@@ -35,7 +35,7 @@ use lakeserve_common_datafusion::schema_evolution::{
 use serde::{Deserialize, Serialize};
 
 use crate::datasource::type_converter::{iceberg_field_id, iceberg_type_to_arrow};
-use crate::spec::{DataFile, Literal, PartitionSpec, PrimitiveLiteral, Transform, Type};
+use crate::spec::{DataFile, PartitionSpec, Transform};
 use crate::utils::conversions::to_scalar;
 
 /// Consumed during scan construction; defaults travel to workers in field metadata.
@@ -77,14 +77,6 @@ impl IdentityPartitionDefaults {
                 )
             })?;
             let scalar = match value {
-                // A day that the column's timestamps cannot represent fails the cast of a read
-                // that takes the column, and no other read of the file.
-                Some(Literal::Primitive(value @ PrimitiveLiteral::Int(day)))
-                    if matches!(field.field_type.as_ref(),
-                        Type::Primitive(primitive) if primitive.in_units(value).is_none()) =>
-                {
-                    ScalarValue::Date32(Some(*day))
-                }
                 Some(value) => to_scalar(value, &field.field_type)?,
                 None => ScalarValue::try_new_null(&iceberg_type_to_arrow(&field.field_type)?)?,
             };
