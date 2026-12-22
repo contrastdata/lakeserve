@@ -283,7 +283,7 @@ pub(super) fn create_table_request(
         publish_deadline: _,
     } = options;
     let format_version = requested_iceberg_format_version(&properties)?;
-    let fields = columns_to_nested_fields(&columns, format_version)?;
+    let fields = columns_to_nested_fields(&columns)?;
     let (name_to_id, _) = lakeserve_iceberg::spec::SchemaBuilder::build_name_indexes(
         &StructType::new(fields.clone()),
     );
@@ -337,7 +337,7 @@ pub(crate) fn table_definition(
     location: String,
 ) -> CatalogResult<TableDefinition> {
     let format_version = requested_iceberg_format_version(&options.properties)?;
-    let fields = columns_to_nested_fields(&options.columns, format_version)?;
+    let fields = columns_to_nested_fields(&options.columns)?;
     let (name_to_id, _) = lakeserve_iceberg::spec::SchemaBuilder::build_name_indexes(
         &StructType::new(fields.clone()),
     );

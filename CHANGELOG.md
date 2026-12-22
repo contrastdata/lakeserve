@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `CREATE TABLE` in an Iceberg REST or Glue catalog rejects a column `DEFAULT`, a generated
+  column and an identity column, as the other catalogs do. It created the table without
+  them before (a version 3 table kept the text of the `DEFAULT`), so that inserts wrote
+  NULL for the column.
+
 - Data files that an Iceberg table with a sort order writes declare the order in their Parquet
   footers (`sorting_columns`), and set `sort_order_id` only when their rows follow the table's
   order. Files that a merge-on-read `UPDATE` or `MERGE` writes, in the order of their position

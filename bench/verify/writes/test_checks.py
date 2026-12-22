@@ -5,6 +5,46 @@ import unittest
 import checks
 
 
+def table(statistics, schemas=({"schema-id": 0, "fields": [{"id": 1, "name": "a"}]},)):
+    """Metadata of a table of two snapshots with the statistics {snapshot id: properties}."""
+    return {"schemas": list(schemas), "current-schema-id": schemas[-1]["schema-id"],
+            "snapshots": [{"snapshot-id": 10 + n, "sequence-number": n, "timestamp-ms": n, "schema-id": 0,
+                           "summary": {}} for n in (1, 2)],
+            "statistics": [{"snapshot-id": s, "blob-metadata": [{"properties": p}]} for s, p in statistics.items()]}
+
+
+class WrittenStatisticsTests(unittest.TestCase):
+    first, second = (0, checks.THETA_BLOB, (1,)), (1, checks.THETA_BLOB, (1,))
+
+    def test_statistics_only_lakeserve_keeps_are_checked_against_the_rows(self):
+        metadata = table({11: {}, 12: {}})
+        lakeserve = {self.first: 5, self.second: 9}
+        self.assertEqual(checks.statistics_checks({self.first: 5}, lakeserve), [])
+        self.assertEqual(checks.written_statistics(metadata, {self.first: 5}, lakeserve), {12: {"a": 9}})
+        self.assertEqual(checks.distinct_count_checks({"a": 9}, {"a": 10}), [])
+        self.assertEqual(len(checks.distinct_count_checks({"a": 9}, {"a": 30})), 1)
+
+    def test_statistics_lakeserve_lacks_or_has_apart_are_differences(self):
+        self.assertEqual(len(checks.statistics_checks({self.first: 5}, {})), 1)
+        self.assertEqual(len(checks.statistics_checks({self.first: 500}, {self.first: 400})), 1)
+
+    def test_statistics_that_say_they_miss_rows_are_not_compared(self):
+        metadata = table({11: {}, 12: {"lakeserve.unreflected-rows": "3"}})
+        written = checks.written_statistics(metadata, {}, {self.first: 5, self.second: 5})
+        self.assertEqual(written, {11: {"a": 5}})
+
+    def test_columns_are_named_as_the_snapshot_names_them(self):
+        renamed = {"schema-id": 1, "fields": [{"id": 1, "name": "b"}]}
+        metadata = table({11: {}}, ({"schema-id": 0, "fields": [{"id": 1, "name": "a"}]}, renamed))
+        self.assertEqual(checks.written_statistics(metadata, {}, {self.first: 5}), {11: {"a": 5}})
+
+
+class SampleFilesTests(unittest.TestCase):
+    def test_every_commit_is_sampled(self):
+        files = [(f"a{n}", 1, 10) for n in range(9)] + [("z", 2, 11)]
+        self.assertEqual(checks.sample_files(files, 3), [("a0", 1), ("a1", 1), ("a2", 1), ("z", 2)])
+
+
 class VariantMetricsTests(unittest.TestCase):
     def setUp(self):
         schema = """<pyarrow._parquet.ParquetSchema object>
