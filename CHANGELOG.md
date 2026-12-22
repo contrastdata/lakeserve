@@ -159,6 +159,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- The join order now counts the rows that a join matches on its keys, not only those left
+  by its other conditions. A join whose range condition drops almost every match, such as
+  sales joined to each week's inventory before the week is known, looked cheap and could
+  run far too early. TPC-DS q72 again joins the week first.
+
 - Under memory pressure, query threads now help return pages that other threads
   freed. Previously those pages could stay resident long enough for the server
   to cancel a later query that would fit on its own.

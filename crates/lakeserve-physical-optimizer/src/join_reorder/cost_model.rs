@@ -30,13 +30,22 @@ pub struct JoinBuild {
     pub min_width: f64,
 }
 
+/// The rows a join is costed by.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinRows {
+    /// The rows it is expected to hold.
+    pub expected: f64,
+    /// The pairs of rows it is expected to match on its keys, of which its filter keeps those.
+    pub pairs: f64,
+}
+
 /// Cost model for evaluating the quality of a join plan.
 ///
 /// `HashJoinExec` builds its hash table from the left input and probes with the right input.
-/// The join-output term preserves the previous Cmout behavior, while build/probe terms let DP
-/// choose the physical child order that best matches execution cost. Each term counts the size
-/// of its rows, by their number and their width. A join is costed in the mode the reorder gives
-/// it (see [`crate::join_shape`]).
+/// The join-output term preserves the previous Cmout behavior, counting also the pairs of rows a
+/// join matches and its filter drops, while build/probe terms let DP choose the physical child
+/// order that best matches execution cost. Each term counts the size of its rows, by their number
+/// and their width. A join is costed in the mode the reorder gives it (see [`crate::join_shape`]).
 pub struct CostModel {
     build_side_weight: f64,
     probe_side_weight: f64,
@@ -60,7 +69,7 @@ impl CostModel {
         }
     }
 
-    /// The cost of joining `build` and `probe` into `cardinality` rows, and its streams
+    /// The cost of joining `build` and `probe` into `rows`, and its streams
     /// (see [`DPPlan::streams`]), where the build's dynamic filter keeps `filter`'s fraction of
     /// the rows of a relation of the probe side. The rows of the plans are those they are
     /// expected to hold (see [`DPPlan::expected`]).
@@ -92,7 +101,7 @@ impl CostModel {
         &self,
         build: &DPPlan,
         probe: &DPPlan,
-        cardinality: f64,
+        rows: JoinRows,
         filter: Option<ProbeFilter>,
         JoinBuild { mode, min_width }: JoinBuild,
         skips_probe: bool,
@@ -122,7 +131,14 @@ impl CostModel {
         let lookups = filter.map_or(0.0, |filter| {
             filter.rows * filter.keys.max(1) as f64 * self.filter_lookup_weight
         });
-        let output = self.size(cardinality, build.width + probe.width) * self.output_weight;
+        let JoinRows { expected, pairs } = rows;
+        // A join gathers the columns its filter reads of every pair of rows its keys match, and
+        // those of its output of the pairs the filter keeps: a pair it drops costs a row of no
+        // width. A join on a key of many rows is thus as dear as the pairs it matches, however
+        // few of them its other conditions leave.
+        let dropped = self.size((pairs - expected).max(0.0), 0.0);
+        let output =
+            (self.size(expected, build.width + probe.width) + dropped) * self.output_weight;
         let build_size = self.size(build_rows, build.width.max(min_width));
         let probe_size = self.size(probe_rows * kept, probe.width);
         // A join that collects its build moves only that side; a partitioned join moves both
@@ -225,9 +241,17 @@ mod tests {
         min_width: 0.0,
     };
 
+    /// The rows of a join whose keys match no more pairs than it holds.
+    fn rows(expected: f64) -> JoinRows {
+        JoinRows {
+            expected,
+            pairs: expected,
+        }
+    }
+
     impl CostModel {
         fn compute_cost(&self, build: &DPPlan, probe: &DPPlan, cardinality: f64) -> f64 {
-            self.join(build, probe, cardinality, None, COLLECTED, false)
+            self.join(build, probe, rows(cardinality), None, COLLECTED, false)
                 .0
         }
     }
@@ -285,7 +309,9 @@ mod tests {
                 min_width,
                 ..COLLECTED
             };
-            model.join(&build, &probe, 500.0, None, shape, false).0
+            model
+                .join(&build, &probe, rows(500.0), None, shape, false)
+                .0
         };
         // Doubling the width adds 30% to the hash build alone. A smaller minimum
         // leaves the estimate intact.
@@ -312,7 +338,7 @@ mod tests {
 
         // Sales joined with their items: the items probe every sale, and the sales stream
         // through the join.
-        let (cost, streams) = model.join(&items, &sales, 1_000_000.0, None, COLLECTED, false);
+        let (cost, streams) = model.join(&items, &sales, rows(1_000_000.0), None, COLLECTED, false);
         let sold = DPPlan::new_join(items.join_set, sales.join_set, vec![0], cost, 1_000_000.0)
             .with_width(2.0)
             .with_streams(streams);
@@ -322,10 +348,17 @@ mod tests {
         // A tenth of the sales on the dates of the build: the join of the dates probes a tenth of
         // them, and the join of the items below takes a tenth of what it spent on them.
         let unfiltered = model
-            .join(&dates, &sold, 100_000.0, None, COLLECTED, false)
+            .join(&dates, &sold, rows(100_000.0), None, COLLECTED, false)
             .0;
         let filtered = model
-            .join(&dates, &sold, 100_000.0, filter(1, 0.1), COLLECTED, false)
+            .join(
+                &dates,
+                &sold,
+                rows(100_000.0),
+                filter(1, 0.1),
+                COLLECTED,
+                false,
+            )
             .0;
         let probed = 1_000_000.0 * 0.9 * (0.7 + 0.3 * 2.0) * 0.1;
         assert!((unfiltered - filtered - sold.share(1) * 0.9 - probed).abs() < 1e-6);
@@ -333,14 +366,27 @@ mod tests {
         // On a relation of the build side of the join below, it saves the join's probe only:
         // that build is costed at its estimate.
         let filtered = model
-            .join(&dates, &sold, 100_000.0, filter(2, 0.1), COLLECTED, false)
+            .join(
+                &dates,
+                &sold,
+                rows(100_000.0),
+                filter(2, 0.1),
+                COLLECTED,
+                false,
+            )
             .0;
         assert!((unfiltered - filtered - probed).abs() < 1e-6);
 
         // The dates keep a tenth of the sales and the items below them a tenth of that: the items
         // take a tenth of what the sales still cost, not of what building the items cost.
-        let (cost, streams) =
-            model.join(&dates, &sold, 100_000.0, filter(1, 0.1), COLLECTED, false);
+        let (cost, streams) = model.join(
+            &dates,
+            &sold,
+            rows(100_000.0),
+            filter(1, 0.1),
+            COLLECTED,
+            false,
+        );
         let dated = DPPlan::new_join(dates.join_set, sold.join_set, vec![1], cost, 100_000.0)
             .with_width(3.0)
             .with_streams(streams);
@@ -374,7 +420,10 @@ mod tests {
             let (cost, streams) = model.join(
                 first,
                 &sales,
-                rows,
+                JoinRows {
+                    expected: rows,
+                    pairs: rows,
+                },
                 filter(&sales, first_kept),
                 COLLECTED,
                 false,
@@ -387,7 +436,10 @@ mod tests {
                 .join(
                     second,
                     &below,
-                    rows,
+                    JoinRows {
+                        expected: rows,
+                        pairs: rows,
+                    },
                     filter(&below, second_kept),
                     COLLECTED,
                     false,
@@ -408,12 +460,13 @@ mod tests {
         probe.cost = 5_000_000.0;
         // A build counted as one row, as estimates are, and expected to hold `expected`.
         let build = |expected: f64| {
-            DPPlan::new_leaf(1, 1.0)
-                .unwrap()
-                .with_statistics(Arc::new(SetStatistics::of_rows(1.0).expecting(expected)))
+            DPPlan::new_leaf(1, 1.0).unwrap().with_statistics(Arc::new(
+                SetStatistics::of_rows(1.0).with_expected(1.0, expected),
+            ))
         };
-        let cost =
-            |build: &DPPlan, mode, skips| model.join(build, &probe, 10.0, None, mode, skips).0;
+        let cost = |build: &DPPlan, mode, skips| {
+            model.join(build, &probe, rows(10.0), None, mode, skips).0
+        };
 
         // A build expected to hold a tenth of a row has one at most a tenth of the time: all the
         // probe side costs, beyond what building costs, counts a tenth.
@@ -434,7 +487,11 @@ mod tests {
         assert_eq!(cost(&one, COLLECTED, true), cost(&one, COLLECTED, false));
 
         // The probe side's streams carry the same share.
-        let streams = |skips| model.join(&tenth, &probe, 10.0, None, COLLECTED, skips).1;
+        let streams = |skips| {
+            model
+                .join(&tenth, &probe, rows(10.0), None, COLLECTED, skips)
+                .1
+        };
         let (skipped, read) = (streams(true), streams(false));
         assert!((skipped[0].share - read[0].share * 0.1).abs() < 1e-6);
     }
@@ -463,7 +520,10 @@ mod tests {
             let (cost, streams) = model.join(
                 first.0,
                 &sales,
-                rows,
+                JoinRows {
+                    expected: rows,
+                    pairs: rows,
+                },
                 filter(&sales, first.1, first.2),
                 COLLECTED,
                 false,
@@ -476,7 +536,10 @@ mod tests {
                 .join(
                     second.0,
                     &below,
-                    rows,
+                    JoinRows {
+                        expected: rows,
+                        pairs: rows,
+                    },
                     filter(&below, second.1, second.2),
                     COLLECTED,
                     false,
@@ -501,10 +564,10 @@ mod tests {
                 scan: 0.0,
             });
             model
-                .join(&dates, &sales, 1_000_000.0, filter, COLLECTED, false)
+                .join(&dates, &sales, rows(1_000_000.0), filter, COLLECTED, false)
                 .0
                 - model
-                    .join(&dates, &sales, 1_000_000.0, None, COLLECTED, false)
+                    .join(&dates, &sales, rows(1_000_000.0), None, COLLECTED, false)
                     .0
         };
         assert!((lookups(1) - 20_000.0).abs() < 1e-6);
@@ -518,12 +581,45 @@ mod tests {
         let build = DPPlan::new_leaf(1, 1000.0).unwrap();
 
         // output 1.3 * 1,000,000 + build + probe 0.1 * 1,000,000 + moved
-        let cost = |mode| model.join(&build, &probe, 1_000_000.0, None, mode, false).0;
+        let cost = |mode| {
+            model
+                .join(&build, &probe, rows(1_000_000.0), None, mode, false)
+                .0
+        };
         assert_eq!(cost(COLLECTED), 1_300_000.0 + 1000.0 + 100_000.0 + 1000.0);
         assert_eq!(
             cost(PARTITIONED),
             1_300_000.0 + 1000.0 + 100_000.0 + 1_001_000.0
         );
+    }
+
+    #[test]
+    fn a_join_costs_the_pairs_its_filter_drops() {
+        let model = CostModel::default();
+        let sales = DPPlan::new_leaf(0, 1000.0).unwrap();
+        let stock = DPPlan::new_leaf(1, 100_000.0).unwrap();
+        let cost = |pairs| {
+            let rows = JoinRows {
+                expected: 1000.0,
+                pairs,
+            };
+            model.join(&sales, &stock, rows, None, COLLECTED, false)
+        };
+        // Every pair the filter drops is read as a row of no width, where the join runs and in
+        // what its probe side streams.
+        let ((exact, exact_streams), (loose, loose_streams)) = (cost(1000.0), cost(2_000_000.0));
+        let dropped = 1_999_000.0 * 0.7;
+        assert!((loose - exact - dropped).abs() < 1e-3);
+        let share = |streams: &[Stream]| {
+            streams
+                .iter()
+                .find(|stream| stream.relation == 1)
+                .unwrap()
+                .share
+        };
+        assert!((share(&loose_streams) - share(&exact_streams) - dropped).abs() < 1e-3);
+        // Fewer pairs than rows are no credit.
+        assert_eq!(cost(0.0).0, exact);
     }
 
     #[test]
@@ -548,7 +644,14 @@ mod tests {
             })
         };
         let join = |build: &DPPlan, probe: &DPPlan, read| {
-            model.join(build, probe, 1_000_000.0, filter(read), COLLECTED, false)
+            model.join(
+                build,
+                probe,
+                rows(1_000_000.0),
+                filter(read),
+                COLLECTED,
+                false,
+            )
         };
         let (whole, _) = join(&dates, &sales, 1.0);
         let (quarter, streams) = join(&dates, &sales, 0.25);
@@ -611,7 +714,7 @@ mod tests {
             let (cost, streams) = model.join(
                 &dates,
                 &sales,
-                1_000_000.0,
+                rows(1_000_000.0),
                 filter(0, read),
                 COLLECTED,
                 false,
@@ -634,13 +737,14 @@ mod tests {
         let item = DPPlan::new_leaf(2, 0.5).unwrap();
         let above = |probe: &DPPlan| {
             model
-                .join(&item, probe, 0.5, filter(0, 1.0), COLLECTED, true)
+                .join(&item, probe, rows(0.5), filter(0, 1.0), COLLECTED, true)
                 .0
         };
         let saved = above(&whole) - above(&quarter);
         assert!((saved - 75_000.0).abs() < 1e-6, "{saved}");
         // Joined above the item, the dates' filter saves the same scan.
-        let (item_first, streams) = model.join(&item, &sales, 0.5, filter(0, 1.0), COLLECTED, true);
+        let (item_first, streams) =
+            model.join(&item, &sales, rows(0.5), filter(0, 1.0), COLLECTED, true);
         let items = DPPlan::new_join(
             JoinSet::new_singleton(2).unwrap(),
             JoinSet::new_singleton(0).unwrap(),
@@ -651,7 +755,7 @@ mod tests {
         .with_streams(streams);
         let dates_above = |read| {
             model
-                .join(&dates, &items, 0.5, filter(0, read), COLLECTED, false)
+                .join(&dates, &items, rows(0.5), filter(0, read), COLLECTED, false)
                 .0
         };
         let saved = dates_above(1.0) - dates_above(0.25);
