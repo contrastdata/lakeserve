@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- On a cluster, [scan steering](docs/cluster.md#moving-work-as-a-stage-runs) uses a
+  worker's measured scan rate to estimate a peer's progress before its first report.
+  This helps repeated selective scans keep ranges on workers that cached their filters.
+
 - On a single server, the split `count(DISTINCT)` of large local Parquet scans also
   applies to filtered scans, and to grouping keys of several columns or of strings
   whose encoded keys take at most 8 bytes a row. A filtered scan relies on the row and
