@@ -347,6 +347,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
+  list or cross joined subqueries are, are computed in one pass when only their filters on the
+  same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)
+  lists the conditions. At SF 10 on one server, TPC-DS q88 took a quarter of the time, q9 less
+  than half and q90 two thirds; q28 took two thirds where the table has distinct counts. Set
+  `lakeserve.optimizer.fuse_scalar_aggregates = false` to compute them apart.
+
 - A query that orders a Parquet path or an Iceberg table by the sorting columns its files
   declare, with a `LIMIT`, reads the files in that order, or backwards for the opposite
   direction, and stops after the rows it needs instead of sorting every row, when their

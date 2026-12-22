@@ -18,6 +18,7 @@ mod defer_integer_formatting;
 mod distinct_semi_join;
 mod extrema_membership;
 mod first_row_totals;
+pub mod fused_aggregates;
 mod input_file_metadata;
 mod join_condition_subquery;
 mod lateral_join;
@@ -98,6 +99,9 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(Arc::new(
                 simplify_expressions::SimplifyExpressions::default(),
             ));
+            // Conditions are in one form by now, so equal ones compare equal, and still above
+            // the joins, where the later rules push those of the fused aggregate down.
+            custom.push(Arc::new(fused_aggregates::FuseScalarAggregates::default()));
             continue;
         }
         if rule.name() == deduplicate::SimplifyDeduplicate::default().name() {

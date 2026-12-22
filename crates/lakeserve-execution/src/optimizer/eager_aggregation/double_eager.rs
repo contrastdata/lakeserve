@@ -52,10 +52,10 @@ use datafusion::logical_expr::{
     when,
 };
 use lakeserve_function::aggregate::checked_sum::CheckedSum;
+use lakeserve_function::infallible::cannot_fail;
 use lakeserve_function::scalar::math::spark_checked_arithmetic::SparkCheckedArithmetic;
 
 use super::cardinality::Cardinality;
-use super::fact_joins::cannot_fail;
 use super::{
     MIN_ROWS, PARTIAL_PREFIX, Pushable, Side, column_groups, join_input, pushable_aggregates,
     restore_output,

@@ -18,6 +18,8 @@ use lakeserve_execution::optimizer::partition_pre_aggregation::PartitionPreAggre
 use lakeserve_execution::optimizer::pre_aggregated_probe_side::PreAggregatedProbeSide;
 use lakeserve_execution::optimizer::predicate_transfer::PredicateTransfer;
 use lakeserve_execution::optimizer::window_group_limit::WindowGroupLimit;
+use lakeserve_execution::options::LakeserveOptions;
+use lakeserve_logical_optimizer::fused_aggregates::FuseScalarAggregates;
 use lakeserve_logical_optimizer::materialized_cte::ReviseMaterializedCtes;
 
 pub(crate) mod distinct_membership;
@@ -37,9 +39,20 @@ pub fn default_analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
 
 pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let rules = lakeserve_logical_optimizer::default_optimizer_rules();
+    let fuse = FuseScalarAggregates::new(grouped_distinct::column_distinct_count, |options| {
+        LakeserveOptions::of(options).is_ok_and(|options| options.optimizer.fuse_scalar_aggregates)
+    });
+    let fuse: Arc<dyn OptimizerRule + Send + Sync> = Arc::new(fuse);
     rules
         .into_iter()
         .filter(|r| r.name() != "push_down_leaf_projections")
+        .map(|rule| {
+            if rule.name() == fuse.name() {
+                Arc::clone(&fuse)
+            } else {
+                rule
+            }
+        })
         .collect()
 }
 
