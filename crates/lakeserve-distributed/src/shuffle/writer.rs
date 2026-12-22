@@ -180,7 +180,13 @@ impl ShuffleWriter {
                 std::future::pending::<()>().await;
             }
         };
-        let end = wait_for_inputs(&mut tasks, stop, all_unread).await;
+        let end = match wait_for_inputs(&mut tasks, stop, all_unread).await {
+            // The inputs of a query that ended may fail as they stop, before the writer sees it end.
+            InputsEnd::Failed(_) if query.is_cancelled() => {
+                InputsEnd::Stopped(Arc::new(exec_datafusion_err!("the query ended")))
+            }
+            end => end,
+        };
         #[cfg(test)]
         if matches!(end, InputsEnd::Unread(_)) {
             UNREAD.send_modify(|unread| unread.push(self.key.clone()));
