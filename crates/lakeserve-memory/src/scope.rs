@@ -88,5 +88,12 @@ impl Scope {
 impl Drop for Scope {
     fn drop(&mut self) {
         exchange_scope(self.previous);
+        // Polls, blocking tasks and detached work all leave a scope, even on
+        // cancellation. Check here, outside the allocator, once back outside
+        // the query that ran on this thread.
+        #[cfg(feature = "mimalloc")]
+        if self.previous.is_null() {
+            crate::mimalloc::collect_if_requested();
+        }
     }
 }
