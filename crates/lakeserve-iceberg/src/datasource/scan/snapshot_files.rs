@@ -25,11 +25,11 @@ use crate::io::{
     StoreContext, absolute_location, load_manifest_list_with_version, read_scan_manifest,
 };
 use crate::shared_load::SharedLoadCache;
-use crate::spec::delete_index::{DeleteFileIndex, DeleteFileRef, MatchedDeletes};
+use crate::spec::delete_index::{DeleteFileIndex, DeleteFileRef, MatchedDeletes, PartitionKeys};
 use crate::spec::manifest_list::ManifestFile;
 use crate::spec::{
     DataFile, FormatVersion, ManifestContentType, ManifestList, ManifestStatus, PartitionSpec,
-    Schema,
+    PrimitiveType, Schema,
 };
 
 /// A live data file with the values it inherits from its manifest filled in.
@@ -399,10 +399,11 @@ pub(crate) struct SnapshotFiles {
     /// column and the value: a query over the snapshot's files relation that does not depend on
     /// the filters it serves, kept once all the manifests it reads were decoded.
     value_rows: Mutex<HashMap<(i32, ScalarValue), FileRows>>,
-    /// What the snapshot's files hold of each value of a column, by its field ID, once a filter
+    /// What the snapshot's files hold of each value of a column, by its field ID and the type a
+    /// scan reads it as, which a promotion changes without a new snapshot, once a filter
     /// estimate asked of the column with every manifest decoded; `None` for a column that a
     /// partition of the snapshot is derived from, whose manifests answer by their partitions.
-    bounds_indexes: Mutex<HashMap<i32, Option<Arc<BoundsIndex>>>>,
+    bounds_indexes: Mutex<HashMap<(i32, PrimitiveType), Option<Arc<BoundsIndex>>>>,
     /// The files that the top-N of an unfiltered scan of the snapshot reads, by its order.
     top_n_files: Mutex<HashMap<TopNFiles, TopNSelection>>,
     /// The snapshot's live data files as columns, once every data manifest was cached.
@@ -487,19 +488,29 @@ impl SnapshotFiles {
         kept.insert((field_id, value), rows);
     }
 
-    /// The index of the bounds of the column with field ID `field_id` if kept: `Some(None)` if the
+    /// The index of the bounds of the column with field ID `field_id` and type `primitive` if
+    /// kept: `Some(None)` if the
     /// column is not indexed, as a partition of the snapshot is derived from it.
-    pub(super) fn bounds_index(&self, field_id: i32) -> Option<Option<Arc<BoundsIndex>>> {
+    pub(super) fn bounds_index(
+        &self,
+        field_id: i32,
+        primitive: &PrimitiveType,
+    ) -> Option<Option<Arc<BoundsIndex>>> {
         let kept = self
             .bounds_indexes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        kept.get(&field_id).cloned()
+        kept.get(&(field_id, primitive.clone())).cloned()
     }
 
     /// Keeps `index`, of the bounds of the column with field ID `field_id`, or that the column is
     /// not indexed.
-    pub(super) fn keep_bounds_index(&self, field_id: i32, index: Option<Arc<BoundsIndex>>) {
+    pub(super) fn keep_bounds_index(
+        &self,
+        field_id: i32,
+        primitive: PrimitiveType,
+        index: Option<Arc<BoundsIndex>>,
+    ) {
         let mut kept = self
             .bounds_indexes
             .lock()
@@ -507,7 +518,7 @@ impl SnapshotFiles {
         if kept.len() >= MAX_BOUNDS_INDEXES {
             kept.clear();
         }
-        kept.insert(field_id, index);
+        kept.insert((field_id, primitive), index);
     }
 
     /// The files that the top-N `top_n` of an unfiltered scan of the snapshot reads, if a scan
@@ -655,6 +666,8 @@ impl SnapshotFiles {
     /// manifests.
     pub async fn delete_index(
         &self,
+        schema: &Schema,
+        schema_history: &[Schema],
         partition_specs: &[PartitionSpec],
         format_version: FormatVersion,
         cache: &ManifestCache,
@@ -669,9 +682,16 @@ impl SnapshotFiles {
                 let live = (self.delete_manifests().iter())
                     .filter(|manifest| has_live_files(&manifest.manifest.entry))
                     .collect::<Vec<_>>();
-                let indexes =
-                    manifest_indexes(&live, partition_specs, format_version, cache, store_ctx)
-                        .await?;
+                let keys = partition_keys(schema, schema_history, partition_specs);
+                let indexes = manifest_indexes(
+                    &live,
+                    &keys,
+                    partition_specs,
+                    format_version,
+                    cache,
+                    store_ctx,
+                )
+                .await?;
                 let index =
                     DeleteFileIndex::merged(indexes.iter().map(AsRef::as_ref)).map_err(|e| {
                         DataFusionError::Plan(format!("failed to index Iceberg delete file: {e}"))
@@ -709,8 +729,10 @@ impl SnapshotFiles {
             .iter()
             .map(|m| &m.manifest.entry)
             .collect::<Vec<_>>();
-        let may_apply = SelectedPartitions::new(files, partition_specs, schema, schema_history)
-            .may_apply(&entries);
+        let keys = partition_keys(schema, schema_history, partition_specs);
+        let may_apply =
+            SelectedPartitions::new(files, partition_specs, schema, schema_history, &keys)
+                .may_apply(&entries);
         let mut all_live = true;
         let mut selected = Vec::new();
         for (manifest, may_apply) in deletes.iter().zip(may_apply) {
@@ -722,15 +744,29 @@ impl SnapshotFiles {
         }
         if all_live {
             let index = self
-                .delete_index(partition_specs, format_version, cache, store_ctx)
+                .delete_index(
+                    schema,
+                    schema_history,
+                    partition_specs,
+                    format_version,
+                    cache,
+                    store_ctx,
+                )
                 .await?;
             return Ok(index.map(ScanDeletes::All));
         }
         if selected.is_empty() {
             return Ok(None);
         }
-        let indexes =
-            manifest_indexes(&selected, partition_specs, format_version, cache, store_ctx).await?;
+        let indexes = manifest_indexes(
+            &selected,
+            &keys,
+            partition_specs,
+            format_version,
+            cache,
+            store_ctx,
+        )
+        .await?;
         Ok(Some(ScanDeletes::Manifests(indexes)))
     }
 }
@@ -768,10 +804,23 @@ impl ScanDeletes {
     }
 }
 
+/// The keys of the partitions of a table with `schema`, the schemas `history` and the specs
+/// `partition_specs`. A snapshot keeps the indexes built with them: its files were written under
+/// schemas that every scan of it knows.
+fn partition_keys(
+    schema: &Schema,
+    history: &[Schema],
+    partition_specs: &[PartitionSpec],
+) -> Arc<PartitionKeys> {
+    let schemas = std::iter::once(schema).chain(history);
+    Arc::new(PartitionKeys::new(partition_specs, schemas))
+}
+
 /// The indexes of the live delete files of `manifests`, in their order, which the snapshot keeps.
 /// Those it does not hold yet are read concurrently through the manifest cache.
 async fn manifest_indexes(
     manifests: &[&DeleteManifest],
+    keys: &Arc<PartitionKeys>,
     partition_specs: &[PartitionSpec],
     format_version: FormatVersion,
     cache: &ManifestCache,
@@ -793,6 +842,7 @@ async fn manifest_indexes(
                         index_delete_files(
                             &manifest.manifest.entry,
                             &files,
+                            keys,
                             partition_specs,
                             format_version,
                         )
@@ -813,6 +863,7 @@ async fn manifest_indexes(
 fn index_delete_files(
     entry: &ManifestFile,
     files: &[ResolvedDataFile],
+    keys: &Arc<PartitionKeys>,
     partition_specs: &[PartitionSpec],
     format_version: FormatVersion,
 ) -> Result<DeleteFileIndex> {
@@ -821,7 +872,7 @@ fn index_delete_files(
         .iter()
         .find(|spec| spec.spec_id() == partition_spec_id)
         .is_some_and(PartitionSpec::is_unpartitioned);
-    let mut index = DeleteFileIndex::new();
+    let mut index = DeleteFileIndex::with_keys(Arc::clone(keys));
     for file in files {
         let file_ref = DeleteFileRef {
             data_file: DataFile::clone(&file.data_file),

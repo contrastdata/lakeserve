@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::functions::math::nans::IsNanFunc;
@@ -10,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::spec::manifest_list::FieldSummary;
 use crate::spec::{
-    DataFile, Literal, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, Transform, Type,
+    DataFile, Datum, Literal, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, Transform,
+    Type,
 };
 use crate::utils::conversions::scalar_to_primitive_literal;
 use crate::utils::transform::apply_transform;
@@ -419,10 +422,10 @@ impl Predicate {
             let metrics = Domain::file(file, id, primitive).evaluate(operation, primitive);
             let partition = spec
                 .map(|spec| {
-                    partition_truth(spec, id, primitive, operation, |index, _| {
+                    partition_truth(spec, id, primitive, operation, |index, transform| {
                         file.partition
                             .get(index)
-                            .map(|value| Domain::value(value.as_ref()))
+                            .map(|value| Domain::value(value.as_ref(), transform, primitive))
                     })
                 })
                 .unwrap_or(Truth::UNKNOWN);
@@ -432,8 +435,10 @@ impl Predicate {
 
     pub(crate) fn partition(&self, spec: &PartitionSpec, values: &[Option<Literal>]) -> Truth {
         self.evaluate(&|id, primitive, operation| {
-            partition_truth(spec, id, primitive, operation, |index, _| {
-                values.get(index).map(|value| Domain::value(value.as_ref()))
+            partition_truth(spec, id, primitive, operation, |index, transform| {
+                values
+                    .get(index)
+                    .map(|value| Domain::value(value.as_ref(), transform, primitive))
             })
         })
     }
@@ -544,10 +549,11 @@ struct Domain {
     ordinary: bool,
 }
 
-/// What a file may hold of a column by its metrics, as [`Domain`], with the file's bounds.
+/// What a file may hold of a column by its metrics, as [`Domain`], with the file's bounds in the
+/// units of the column's type.
 pub(crate) struct FileDomain<'a> {
-    pub(crate) lower: Option<&'a PrimitiveLiteral>,
-    pub(crate) upper: Option<&'a PrimitiveLiteral>,
+    pub(crate) lower: Option<Cow<'a, PrimitiveLiteral>>,
+    pub(crate) upper: Option<Cow<'a, PrimitiveLiteral>>,
     pub(crate) null: bool,
     pub(crate) nan: bool,
     pub(crate) ordinary: bool,
@@ -567,17 +573,12 @@ impl<'a> FileDomain<'a> {
         let ordinary = nulls
             .zip(nans)
             .is_none_or(|(nulls, nans)| nulls.saturating_add(nans) < file.record_count);
+        let bound = |bounds: &'a HashMap<i32, Datum>| {
+            primitive.in_units(bounds.get(&id).map(|d| &d.literal).filter(|v| !nan(v))?)
+        };
         Self {
-            lower: file
-                .lower_bounds
-                .get(&id)
-                .map(|d| &d.literal)
-                .filter(|v| !nan(v)),
-            upper: file
-                .upper_bounds
-                .get(&id)
-                .map(|d| &d.literal)
-                .filter(|v| !nan(v)),
+            lower: bound(&file.lower_bounds),
+            upper: bound(&file.upper_bounds),
             null: nulls != Some(0),
             nan: nans != Some(0),
             ordinary,
@@ -590,14 +591,15 @@ impl Domain {
     fn file(file: &DataFile, id: i32, primitive: &PrimitiveType) -> Self {
         let domain = FileDomain::of(file, id, primitive);
         Self {
-            lower: domain.lower.cloned(),
-            upper: domain.upper.cloned(),
+            lower: domain.lower.map(Cow::into_owned),
+            upper: domain.upper.map(Cow::into_owned),
             null: domain.null,
             nan: domain.nan,
             ordinary: domain.ordinary,
         }
     }
-    fn value(value: Option<&Literal>) -> Self {
+    /// The one value that a file's partition by `transform` of a column of type `primitive` holds.
+    fn value(value: Option<&Literal>, transform: Transform, primitive: &PrimitiveType) -> Self {
         match value {
             None => Self {
                 lower: None,
@@ -606,13 +608,22 @@ impl Domain {
                 nan: false,
                 ordinary: false,
             },
-            Some(Literal::Primitive(value)) => Self {
-                lower: Some(value.clone()),
-                upper: Some(value.clone()),
-                null: false,
-                nan: nan(value),
-                ordinary: !nan(value),
-            },
+            Some(Literal::Primitive(value)) => {
+                // The other transforms of a date and of its midnight are equal.
+                let bound = if transform == Transform::Identity {
+                    primitive.in_units(value)
+                } else {
+                    Some(Cow::Borrowed(value))
+                }
+                .map(Cow::into_owned);
+                Self {
+                    lower: bound.clone(),
+                    upper: bound,
+                    null: false,
+                    nan: nan(value),
+                    ordinary: !nan(value),
+                }
+            }
             _ => Self {
                 lower: None,
                 upper: None,
@@ -1105,8 +1116,12 @@ mod tests {
                         Operation::Gt(PrimitiveLiteral::Long(bound)),
                         Operation::GtEq(PrimitiveLiteral::Long(bound)),
                     ] {
-                        let actual = Domain::value(Some(&Literal::Primitive(literal.clone())))
-                            .evaluate(&operation, &primitive);
+                        let actual = Domain::value(
+                            Some(&Literal::Primitive(literal.clone())),
+                            Transform::Identity,
+                            &primitive,
+                        )
+                        .evaluate(&operation, &primitive);
                         let predicate = Predicate::leaf(1, &primitive, operation);
                         for partition in &partitions {
                             let evidence = predicate.partition(&spec, &[Some(partition.clone())]);
@@ -1155,8 +1170,12 @@ mod tests {
             let value = Literal::Primitive(value);
             assert!(
                 decoded
-                    .evaluate(&|_, primitive, operation| Domain::value(Some(&value))
-                        .evaluate(operation, primitive))
+                    .evaluate(&|_, primitive, operation| Domain::value(
+                        Some(&value),
+                        Transform::Identity,
+                        primitive
+                    )
+                    .evaluate(operation, primitive))
                     .may_match()
             );
             assert_eq!(serde_json::to_vec(&decoded).expect("re-encode"), bytes);
@@ -1221,7 +1240,8 @@ mod tests {
                     Operation::Gt(PrimitiveLiteral::Int(bound)),
                     Operation::GtEq(PrimitiveLiteral::Int(bound)),
                 ] {
-                    let actual = Domain::value(Some(&value)).evaluate(&operation, &primitive);
+                    let actual = Domain::value(Some(&value), Transform::Identity, &primitive)
+                        .evaluate(&operation, &primitive);
                     let evidence = Predicate::leaf(1, &primitive, operation)
                         .partition(&spec, &[Some(partition.clone())]);
                     assert_eq!(
@@ -1297,7 +1317,8 @@ mod tests {
                         Operation::Gt(PrimitiveLiteral::Long(*bound)),
                         Operation::GtEq(PrimitiveLiteral::Long(*bound)),
                     ] {
-                        let actual = Domain::value(Some(&value)).evaluate(&operation, &primitive);
+                        let actual = Domain::value(Some(&value), Transform::Identity, &primitive)
+                            .evaluate(&operation, &primitive);
                         let evidence = Predicate::leaf(1, &primitive, operation)
                             .partition(&spec, &[Some(partition.clone())]);
                         assert_eq!(

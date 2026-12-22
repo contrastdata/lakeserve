@@ -665,6 +665,8 @@ impl IcebergScan {
         let snapshot_files = self.load_snapshot_files(&cache, &store_ctx).await?;
         if snapshot_files
             .delete_index(
+                &self.schema,
+                &self.schema_history,
                 &self.partition_specs,
                 self.format_version,
                 &cache.manifests,

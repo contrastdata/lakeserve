@@ -5,7 +5,9 @@ use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::manifest::{DataContentType, DataFile, DataFileFormat};
-use crate::spec::types::values::{Literal, PrimitiveLiteral};
+use crate::spec::types::Type;
+use crate::spec::types::values::{Datum, Literal, PrimitiveLiteral};
+use crate::spec::{PartitionSpec, Schema, Transform};
 
 /// A single delete file, augmented with the sequence number inherited from its
 /// parent manifest entry and the partition-spec-unpartitioned flag resolved from
@@ -85,19 +87,103 @@ pub struct PartitionKey {
 }
 
 impl PartitionKey {
-    /// Build a key with the same encoding before and after numeric type promotion.
+    /// Build a key with the same encoding before and after numeric type promotion. Keys that
+    /// must also hold across the promotion of a date to a timestamp come from [`PartitionKeys`].
     pub fn new(spec_id: i32, values: &[Option<Literal>]) -> Self {
+        Self::encode(spec_id, values, &[])
+    }
+
+    /// `units_per_day` are those of the values that are timestamps, by position.
+    fn encode(spec_id: i32, values: &[Option<Literal>], units_per_day: &[Option<i64>]) -> Self {
         let mut bytes: Vec<u8> = Vec::with_capacity(values.len() * 8);
-        for v in values {
-            match v {
-                None => bytes.push(0),
-                Some(lit) => {
+        for (index, v) in values.iter().enumerate() {
+            match (v, units_per_day.get(index).copied().flatten()) {
+                (None, _) => bytes.push(0),
+                (Some(Literal::Primitive(PrimitiveLiteral::Long(value))), Some(per_day)) => {
+                    bytes.push(1);
+                    if value.rem_euclid(per_day) == 0 {
+                        // Midnight is the day that a date holds.
+                        let day = PrimitiveLiteral::Long(value.div_euclid(per_day));
+                        encode_primitive(&day, &mut bytes);
+                    } else {
+                        bytes.push(0x0a);
+                        bytes.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+                (Some(lit), _) => {
                     bytes.push(1);
                     encode_literal(lit, &mut bytes);
                 }
             }
         }
         Self { spec_id, bytes }
+    }
+}
+
+/// Builds the partition keys of a table's files, the same for a file whose manifest predates the
+/// promotion of a date to a timestamp (Iceberg v3) as for one written after it.
+///
+/// An identity partition of such a column holds days in the older manifests and timestamps in the
+/// newer. A key holds a timestamp at midnight as its day, so that neither the key of a day nor an
+/// index of such keys depends on the schema it is read with, and every day has a key, including
+/// those that nanoseconds cannot represent.
+#[derive(Debug, Clone, Default)]
+pub struct PartitionKeys {
+    /// The units per day of the partition values that are timestamps, by spec and position.
+    /// Specs without one are left out.
+    units_per_day: HashMap<i32, Vec<Option<i64>>>,
+}
+
+impl PartitionKeys {
+    /// The keys of a table with these partition specs and `schemas`, all those that the files'
+    /// manifests may be written with.
+    pub fn new<'a>(
+        specs: &[PartitionSpec],
+        schemas: impl IntoIterator<Item = &'a Schema> + Clone,
+    ) -> Self {
+        // A date is promoted to one timestamp type, which no promotion leaves: any schema that
+        // has the column as a timestamp gives its unit.
+        let units_per_day = |source_id: i32| {
+            schemas.clone().into_iter().find_map(|schema| {
+                match schema.field_by_id(source_id)?.field_type.as_ref() {
+                    Type::Primitive(primitive) => primitive.units_per_day(),
+                    _ => None,
+                }
+            })
+        };
+        let units_per_day = specs
+            .iter()
+            .filter_map(|spec| {
+                let units = spec
+                    .fields()
+                    .iter()
+                    .map(|field| {
+                        (field.transform == Transform::Identity)
+                            .then(|| units_per_day(field.source_id().ok()?))
+                            .flatten()
+                    })
+                    .collect::<Vec<_>>();
+                units
+                    .iter()
+                    .any(Option::is_some)
+                    .then(|| (spec.spec_id(), units))
+            })
+            .collect();
+        Self { units_per_day }
+    }
+
+    /// The key of the partition `values` of the spec `spec_id`.
+    pub fn key(&self, spec_id: i32, values: &[Option<Literal>]) -> PartitionKey {
+        let units_per_day = self
+            .units_per_day
+            .get(&spec_id)
+            .map_or(&[][..], Vec::as_slice);
+        PartitionKey::encode(spec_id, values, units_per_day)
+    }
+
+    /// The key of the partition of `file`.
+    pub fn of(&self, file: &DataFile) -> PartitionKey {
+        self.key(file.partition_spec_id, &file.partition)
     }
 }
 
@@ -197,6 +283,8 @@ fn encode_primitive(p: &PrimitiveLiteral, out: &mut Vec<u8>) {
 /// that indexes merge without copying delete files.
 #[derive(Debug, Default)]
 pub struct DeleteFileIndex {
+    /// The keys of the table's partitions.
+    keys: Arc<PartitionKeys>,
     /// Unpartitioned equality delete files apply to every data file.
     global_eq: Vec<Arc<DeleteFileRef>>,
     /// Partitioned equality delete files keyed by the writer's partition tuple.
@@ -224,6 +312,14 @@ impl MatchedDeletes {
 impl DeleteFileIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty index of the delete files of a table whose partitions have the keys `keys`.
+    pub fn with_keys(keys: Arc<PartitionKeys>) -> Self {
+        Self {
+            keys,
+            ..Self::default()
+        }
     }
 
     /// Whether the index contains no delete files.
@@ -262,10 +358,8 @@ impl DeleteFileIndex {
                 if file_ref.is_unpartitioned_spec {
                     self.global_eq.push(file_ref);
                 } else {
-                    let key = PartitionKey::new(
-                        file_ref.partition_spec_id,
-                        &file_ref.data_file.partition,
-                    );
+                    let key =
+                        (self.keys).key(file_ref.partition_spec_id, &file_ref.data_file.partition);
                     self.eq_by_partition.entry(key).or_default().push(file_ref);
                 }
                 Ok(())
@@ -275,10 +369,8 @@ impl DeleteFileIndex {
                 if let Some(path) = path {
                     self.pos_by_path.entry(path).or_default().push(file_ref);
                 } else {
-                    let key = PartitionKey::new(
-                        file_ref.partition_spec_id,
-                        &file_ref.data_file.partition,
-                    );
+                    let key =
+                        (self.keys).key(file_ref.partition_spec_id, &file_ref.data_file.partition);
                     self.pos_by_partition.entry(key).or_default().push(file_ref);
                 }
                 Ok(())
@@ -287,11 +379,14 @@ impl DeleteFileIndex {
     }
 
     /// One index of the delete files of `indexes`, in their order, as inserting the files of
-    /// each in turn builds it.
+    /// each in turn builds it. They are of one table, as those of [`Self::for_data_file_in`].
     pub fn merged<'a>(
         indexes: impl IntoIterator<Item = &'a DeleteFileIndex>,
     ) -> Result<Self, DeleteIndexError> {
-        let mut merged = Self::new();
+        let mut indexes = indexes.into_iter().peekable();
+        let mut merged = indexes
+            .peek()
+            .map_or_else(Self::new, |index| Self::with_keys(Arc::clone(&index.keys)));
         for index in indexes {
             // Equality deletes and partition-scoped position deletes need no checks.
             merged.global_eq.extend(index.global_eq.iter().cloned());
@@ -333,7 +428,10 @@ impl DeleteFileIndex {
         data_sequence_number: i64,
     ) -> Result<MatchedDeletes, DeleteIndexError> {
         let mut matched = MatchedDeletes::default();
-        let key = PartitionKey::new(data_file.partition_spec_id, &data_file.partition);
+        let Some(keys) = indexes.first().map(|index| &index.borrow().keys) else {
+            return Ok(matched);
+        };
+        let key = keys.of(data_file);
 
         // Positional deletes that reference this path.
         let mut vectors = 0;
@@ -344,7 +442,7 @@ impl DeleteFileIndex {
             for r in refs {
                 vectors += usize::from(r.is_deletion_vector());
                 if data_sequence_number <= r.data_sequence_number
-                    && key == PartitionKey::new(r.partition_spec_id, &r.data_file.partition)
+                    && key == keys.key(r.partition_spec_id, &r.data_file.partition)
                 {
                     matched.positional.push(DeleteFileRef::clone(r));
                 }
@@ -482,9 +580,12 @@ fn equality_may_match(data: &DataFile, delete: &DataFile) -> bool {
         {
             return true;
         }
-        let less = |left: Option<&crate::spec::Datum>, right: Option<&crate::spec::Datum>| {
+        let less = |left: Option<&Datum>, right: Option<&Datum>| {
             left.zip(right).is_some_and(|(left, right)| {
-                crate::datasource::predicate::compare(&left.literal, &right.literal)
+                // One of the files may predate the promotion of a date to a timestamp.
+                (right.r#type.in_units(&left.literal))
+                    .zip(left.r#type.in_units(&right.literal))
+                    .and_then(|(left, right)| crate::datasource::predicate::compare(&left, &right))
                     .is_some_and(|order| order.is_lt())
             })
         };
@@ -497,6 +598,148 @@ mod tests {
     #![expect(clippy::unwrap_used)]
     use super::*;
     use crate::spec::manifest::DataFileFormat;
+    use crate::spec::types::{NestedField, PrimitiveType};
+
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+    /// The keys of a table with `d`, a DATE promoted to `primitive`, and spec 1 partitioned by it
+    /// and by its day.
+    fn promoted_keys(primitive: PrimitiveType) -> Arc<PartitionKeys> {
+        let schema = |id, primitive| {
+            Schema::builder()
+                .with_schema_id(id)
+                .with_fields([Arc::new(NestedField::optional(
+                    1,
+                    "d",
+                    Type::Primitive(primitive),
+                ))])
+                .build()
+                .unwrap()
+        };
+        let spec = PartitionSpec::builder()
+            .with_spec_id(1)
+            .add_field_with_id(1, 1000, "d", Transform::Identity)
+            .add_field_with_id(1, 1001, "d_day", Transform::Day)
+            .build();
+        let schemas = [schema(0, PrimitiveType::Date), schema(1, primitive)];
+        Arc::new(PartitionKeys::new(&[spec], &schemas))
+    }
+
+    fn values(values: [PrimitiveLiteral; 2]) -> Vec<Option<Literal>> {
+        values.map(|value| Some(Literal::Primitive(value))).to_vec()
+    }
+
+    #[test]
+    fn a_date_partition_keeps_its_key_when_promoted() {
+        use PrimitiveLiteral::{Int, Long};
+        for (primitive, per_day) in [
+            (PrimitiveType::Timestamp, MICROS_PER_DAY),
+            (PrimitiveType::TimestampNs, MICROS_PER_DAY * 1_000),
+        ] {
+            let keys = promoted_keys(primitive);
+            let key = |d, day| keys.key(1, &values([d, Int(day)]));
+            for day in [-1, 0, 1, 19723] {
+                let midnight = i64::from(day) * per_day;
+                assert_eq!(key(Int(day), day), key(Long(midnight), day));
+                assert_ne!(key(Int(day), day), key(Long(midnight + 1), day));
+                // A timestamp of as many units is not the day.
+                if day != 0 {
+                    assert_ne!(key(Int(day), day), key(Long(i64::from(day)), day));
+                }
+                // Neither is an index of the keys that a scan built before the promotion.
+                assert_eq!(
+                    key(Int(day), day),
+                    PartitionKeys::default().key(1, &values([Int(day), Int(day)]))
+                );
+            }
+            // A day that nanoseconds cannot represent has a key too.
+            assert_ne!(key(Int(2_932_896), 0), key(Int(2_932_895), 0));
+            assert_ne!(key(Int(2_932_896), 0), key(Long(2_932_896), 0));
+        }
+        // The keys of other partitions are as without a promotion.
+        let keys = promoted_keys(PrimitiveType::Timestamp);
+        let long = [Some(Literal::Primitive(Long(MICROS_PER_DAY)))];
+        assert_eq!(keys.key(0, &long), PartitionKey::new(0, &long));
+    }
+
+    #[test]
+    fn deletes_apply_across_the_promotion_of_a_date() {
+        use PrimitiveLiteral::{Int, Long};
+        let midnight = 19723 * MICROS_PER_DAY;
+        let mut index = DeleteFileIndex::with_keys(promoted_keys(PrimitiveType::Timestamp));
+        for (path, content, d) in [
+            ("pos", DataContentType::PositionDeletes, midnight),
+            ("eq", DataContentType::EqualityDeletes, midnight),
+            ("eq-19723", DataContentType::EqualityDeletes, 19723),
+        ] {
+            let partition = values([Long(d), Int(19723)]);
+            index
+                .insert(make_delete(content, path, partition, 1, None, 5, false))
+                .unwrap();
+        }
+        let (mut data, _) = unpartitioned_data("data.parquet", 1);
+        data.partition_spec_id = 1;
+        data.partition = values([Int(19723), Int(19723)]);
+        let paths = |refs: &[DeleteFileRef]| {
+            (refs.iter())
+                .map(|r| r.data_file.file_path.clone())
+                .collect::<Vec<_>>()
+        };
+        let merged = DeleteFileIndex::merged([&index]).unwrap();
+        for matched in [
+            index.for_data_file(&data, 1),
+            merged.for_data_file(&data, 1),
+        ] {
+            assert_eq!(paths(&matched.positional), ["pos"]);
+            assert_eq!(paths(&matched.equality), ["eq"]);
+        }
+    }
+
+    #[test]
+    fn equality_bounds_compare_across_the_promotion_of_a_date() {
+        let datum = |primitive: &PrimitiveType, day: i32| match primitive {
+            PrimitiveType::Date => Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(day)),
+            _ => Datum::new(
+                primitive.clone(),
+                PrimitiveLiteral::Long(i64::from(day) * MICROS_PER_DAY),
+            ),
+        };
+        let (date, timestamp) = (PrimitiveType::Date, PrimitiveType::Timestamp);
+        for (data_type, delete_type) in [(&date, &timestamp), (&timestamp, &date), (&date, &date)] {
+            for (delete_day, matches) in [(19722, false), (19723, true), (19724, false)] {
+                let bounded = |mut file: DataFile, primitive, day| {
+                    file.null_value_counts.insert(1, 0);
+                    file.lower_bounds.insert(1, datum(primitive, day));
+                    file.upper_bounds.insert(1, datum(primitive, day));
+                    file
+                };
+                let (data, _) = unpartitioned_data("data.parquet", 1);
+                let equality = DataContentType::EqualityDeletes;
+                let delete = make_delete(equality, "eq", vec![], 0, None, 5, true).data_file;
+                assert_eq!(
+                    equality_may_match(
+                        &bounded(data, data_type, 19723),
+                        &bounded(delete, delete_type, delete_day),
+                    ),
+                    matches,
+                    "{data_type} {delete_type} {delete_day}"
+                );
+            }
+        }
+        // A day that nanoseconds cannot represent rules out nothing.
+        let far = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(2_932_896));
+        let (mut data, _) = unpartitioned_data("data.parquet", 1);
+        data.null_value_counts.insert(1, 0);
+        data.lower_bounds.insert(1, far.clone());
+        data.upper_bounds.insert(1, far);
+        let equality = DataContentType::EqualityDeletes;
+        let mut delete = make_delete(equality, "eq", vec![], 0, None, 5, true).data_file;
+        delete.null_value_counts.insert(1, 0);
+        let one = Datum::new(PrimitiveType::TimestampNs, PrimitiveLiteral::Long(1));
+        delete.lower_bounds.insert(1, one.clone());
+        delete.upper_bounds.insert(1, one);
+        assert!(equality_may_match(&data, &delete));
+    }
 
     fn unpartitioned_data(path: &str, seq: i64) -> (DataFile, i64) {
         (

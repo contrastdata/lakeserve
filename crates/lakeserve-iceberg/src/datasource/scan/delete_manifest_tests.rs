@@ -255,6 +255,8 @@ struct Manifest {
     entries: Vec<(DataFile, Entry)>,
     /// Whether the manifest list leaves out the manifest's partition summaries.
     without_summaries: bool,
+    /// The schema the manifest is written with, if not the scan's.
+    schema: Option<Schema>,
 }
 
 #[derive(Clone, Copy)]
@@ -272,6 +274,7 @@ impl Manifest {
             sequence_number,
             entries: vec![],
             without_summaries: false,
+            schema: None,
         }
     }
 
@@ -298,7 +301,7 @@ async fn commit(
             Some(1),
             None,
             ManifestMetadata::new(
-                Arc::new(scan.schema.clone()),
+                Arc::new(manifest.schema.unwrap_or_else(|| scan.schema.clone())),
                 0,
                 spec(scan, manifest.spec_id),
                 FormatVersion::V2,
@@ -387,6 +390,8 @@ async fn planned_and_expected(
     let files = scan.load_snapshot_files(cache, &store_ctx).await?;
     let all = files
         .delete_index(
+            &scan.schema,
+            &scan.schema_history,
             &scan.partition_specs,
             scan.format_version,
             &cache.manifests,
@@ -525,6 +530,8 @@ async fn a_scan_reads_delete_manifests_concurrently() -> Result<()> {
     store.most_in_flight.store(0, Ordering::SeqCst);
     files
         .delete_index(
+            &scan.schema,
+            &scan.schema_history,
             &scan.partition_specs,
             scan.format_version,
             &cache.manifests,
@@ -809,5 +816,159 @@ async fn pruned_delete_indexes_find_what_the_full_index_finds() -> Result<()> {
     }
     // The tables gave pruning something to skip.
     assert!(skipped > 100, "skipped {skipped} manifests");
+    Ok(())
+}
+
+/// `id BIGINT, d` of the type `primitive`, partitioned by `d` in spec 1.
+fn dated_schema(id: i32, primitive: PrimitiveType) -> Schema {
+    Schema::builder()
+        .with_schema_id(id)
+        .with_fields([
+            NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "d", Type::Primitive(primitive)).into(),
+        ])
+        .build()
+        .expect("schema")
+}
+
+/// The scan of a table whose `d DATE` another engine promoted to `primitive`.
+fn promoted_scan(name: &str, primitive: PrimitiveType) -> Result<IcebergScan> {
+    let specs = vec![
+        PartitionSpec::unpartitioned_spec(),
+        PartitionSpec::builder()
+            .with_spec_id(1)
+            .add_field_with_id(2, 1000, "d", Transform::Identity)
+            .build(),
+    ];
+    let dates = dated_schema(0, PrimitiveType::Date);
+    let schema = dated_schema(1, primitive);
+    let mut scan = IcebergScan::new_empty(format!("memory:///{name}/"), schema.clone(), specs, 1)?;
+    scan.schema_history = vec![dates, schema].into();
+    Ok(scan)
+}
+
+const DAY: i64 = 86_400_000_000;
+
+#[tokio::test]
+async fn deletes_apply_to_files_of_a_date_since_promoted() -> Result<()> {
+    use DataContentType::{Data, EqualityDeletes, PositionDeletes};
+    let mut scan = promoted_scan("promoted", PrimitiveType::Timestamp)?;
+    let store = Arc::new(CountingStore::new(Duration::ZERO));
+    let mut data = Manifest::new(ManifestContentType::Data, 1, 1)
+        .with(file(Data, "2024.parquet", 1, vec![Some(19723)]))
+        .with(file(Data, "2025.parquet", 1, vec![Some(20089)]));
+    data.schema = Some(dated_schema(0, PrimitiveType::Date));
+    let deletes = |content, name: &str, at: i64| {
+        let partition = vec![Some(PrimitiveLiteral::Long(at))];
+        Manifest::new(ManifestContentType::Deletes, 1, 2).with(file_of(content, name, 1, partition))
+    };
+    let manifests = vec![
+        data,
+        deletes(PositionDeletes, "pos-2024", 19723 * DAY),
+        deletes(EqualityDeletes, "eq-2024", 19723 * DAY),
+        deletes(EqualityDeletes, "eq-2025-later", 20089 * DAY + 1),
+    ];
+    commit(&mut scan, &store, manifests).await?;
+    let (context, cache) = session(&store, &scan);
+    let d = |at: i64| lit(ScalarValue::TimestampMicrosecond(Some(at), None));
+    let of_2024 = "2024.parquet: pos [pos-2024@2] eq [eq-2024@2]";
+    let of_2025 = "2025.parquet: pos [] eq []";
+    for (filter, expected) in [
+        (None, vec![of_2024, of_2025]),
+        (Some(col("d").eq(d(19723 * DAY))), vec![of_2024]),
+        (Some(col("d").gt(d(19723 * DAY))), vec![of_2025]),
+        (Some(col("d").eq(d(19723))), vec![]),
+    ] {
+        let filters = filter.into_iter().collect::<Vec<_>>();
+        let (mut planned, _) = planned_and_expected(&scan, &context, &cache, &filters).await?;
+        planned.sort();
+        assert_eq!(planned, expected, "{filters:?}");
+    }
+    Ok(())
+}
+
+/// A promotion takes no new snapshot: what a scan kept with the snapshot before it, the scans
+/// after it use.
+#[tokio::test]
+async fn an_index_of_deletes_outlives_the_promotion_of_a_date() -> Result<()> {
+    use DataContentType::{Data, EqualityDeletes};
+    for primitive in [PrimitiveType::Timestamp, PrimitiveType::TimestampNs] {
+        let mut scan = promoted_scan("outlives", primitive)?;
+        let store = Arc::new(CountingStore::new(Duration::ZERO));
+        let dates = dated_schema(0, PrimitiveType::Date);
+        // 2024-01-01, and 9999-12-31, which nanoseconds do not reach.
+        let days = [19723, 2_932_896];
+        let manifest = |content, sequence, file_content, prefix: &str| {
+            let mut manifest = Manifest::new(content, 1, sequence);
+            for day in days {
+                let path = format!("{prefix}-{day}");
+                manifest = manifest.with(file(file_content, &path, 1, vec![Some(day)]));
+            }
+            manifest.schema = Some(dates.clone());
+            manifest
+        };
+        let manifests = vec![
+            manifest(ManifestContentType::Data, 1, Data, "data"),
+            manifest(ManifestContentType::Deletes, 2, EqualityDeletes, "eq"),
+        ];
+        commit(&mut scan, &store, manifests).await?;
+        let (context, cache) = session(&store, &scan);
+        let mut before = IcebergScan::new_empty(
+            scan.table_uri.clone(),
+            dates.clone(),
+            scan.partition_specs.clone(),
+            1,
+        )?;
+        before.snapshot = scan.snapshot.clone();
+        for scan in [&before, &scan] {
+            let (mut planned, _) = planned_and_expected(scan, &context, &cache, &[]).await?;
+            planned.sort();
+            assert_eq!(
+                planned,
+                [
+                    "data-19723: pos [] eq [eq-19723@2]",
+                    "data-2932896: pos [] eq [eq-2932896@2]"
+                ]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_listing_fails_on_an_unrepresentable_date_only_if_read() -> Result<()> {
+    use datafusion::physical_plan::{ExecutionPlan, collect};
+
+    use super::list_files::IcebergListFilesExec;
+
+    fn listing(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+        if plan.is::<IcebergListFilesExec>() {
+            return Some(Arc::clone(plan));
+        }
+        plan.children().into_iter().find_map(listing)
+    }
+
+    let mut scan = promoted_scan("unrepresentable", PrimitiveType::TimestampNs)?;
+    let store = Arc::new(CountingStore::new(Duration::ZERO));
+    let mut data = Manifest::new(ManifestContentType::Data, 1, 1).with(file(
+        DataContentType::Data,
+        "9999.parquet",
+        1,
+        vec![Some(2_932_896)],
+    ));
+    data.schema = Some(dated_schema(0, PrimitiveType::Date));
+    commit(&mut scan, &store, vec![data]).await?;
+    scan.partition_specs.remove(0);
+    let (context, _) = session(&store, &scan);
+    let scan = scan.with_streamed_files(true);
+    for (column, fails) in [(0, false), (1, true)] {
+        let state = context.state();
+        let plan = scan
+            .create_physical_plan(&state, Some(&vec![column]), &[], None, None)
+            .await?;
+        let listing = listing(&plan).expect("a listing");
+        let listed = collect(listing, context.task_ctx()).await;
+        assert_eq!(listed.is_err(), fails, "column {column}: {listed:?}");
+    }
     Ok(())
 }

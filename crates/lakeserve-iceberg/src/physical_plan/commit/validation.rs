@@ -17,8 +17,8 @@ use crate::operations::SnapshotUpdateKind;
 use crate::spec::delete_index::referenced_path;
 use crate::spec::snapshots::Operation;
 use crate::spec::{
-    DataContentType, DataFile, ManifestStatus, PartitionKey, PartitionSpec, Schema, Snapshot,
-    TableMetadata,
+    DataContentType, DataFile, ManifestStatus, PartitionKey, PartitionKeys, PartitionSpec, Schema,
+    Snapshot, TableMetadata,
 };
 use crate::table::files::manifest_entries;
 
@@ -192,6 +192,8 @@ pub(crate) struct History {
     pub deleted_data_files: Vec<DataFile>,
     /// Delete files added by `overwrite` and `delete` snapshots.
     pub added_delete_files: Vec<DataFile>,
+    /// The keys of the table's partitions.
+    pub keys: PartitionKeys,
 }
 
 impl History {
@@ -256,7 +258,10 @@ impl History {
             .buffered(8)
             .try_collect::<Vec<_>>()
             .await?;
-        let mut history = Self::default();
+        let mut history = Self {
+            keys: PartitionKeys::new(&metadata.partition_specs, &metadata.schemas),
+            ..Self::default()
+        };
         for entry in entries.into_iter().flatten() {
             let Some(operation) = entry.snapshot_id.and_then(|id| ids.get(&id)) else {
                 continue;
@@ -350,11 +355,12 @@ impl CommitValidation {
         specs: &[PartitionSpec],
         removed_data_files: &[DataFile],
     ) -> Result<()> {
+        let keys = &history.keys;
         let partitions = pending
             .dynamic_partition_overwrite
-            .then(|| ReplacedPartitions::new(pending.added_data_files, specs));
+            .then(|| ReplacedPartitions::new(pending.added_data_files, specs, keys));
         let selects = |file: &DataFile| match &partitions {
-            Some(partitions) => partitions.contains(file, specs),
+            Some(partitions) => partitions.contains(file, specs, keys),
             None => self.filter.may_match(file, specs),
         };
         let scope = match &partitions {
@@ -426,6 +432,7 @@ impl CommitValidation {
                         delete,
                         removed_data_files,
                         pending.added_data_files,
+                        keys,
                     )
                     .map(|file| file.file_path.clone());
                 }
@@ -433,7 +440,7 @@ impl CommitValidation {
                     Some(path) => removed.contains(path.as_str()).then_some(path),
                     None => removed_data_files
                         .iter()
-                        .find(|file| is_global(delete, specs) || applies(delete, file))
+                        .find(|file| is_global(delete, specs) || applies(delete, file, keys))
                         .map(|file| file.file_path.clone()),
                 }
             });
@@ -449,7 +456,7 @@ impl CommitValidation {
                     pending
                         .added_delete_files
                         .iter()
-                        .any(|delete| applies(delete, file))
+                        .any(|delete| applies(delete, file, keys))
                 }),
                 |files| format!("Cannot commit, missing data files: {files}"),
             )?;
@@ -486,30 +493,26 @@ struct ReplacedPartitions {
 }
 
 impl ReplacedPartitions {
-    fn new(added_data_files: &[DataFile], specs: &[PartitionSpec]) -> Self {
+    fn new(added_data_files: &[DataFile], specs: &[PartitionSpec], keys: &PartitionKeys) -> Self {
         let whole_table = added_data_files
             .iter()
             .any(|file| spec(specs, file).is_none_or(PartitionSpec::is_unpartitioned));
-        let mut keys = HashSet::new();
+        let mut replaced = HashSet::new();
         let mut descriptions = vec![];
         for file in added_data_files {
-            if keys.insert(PartitionKey::new(file.partition_spec_id, &file.partition)) {
+            if replaced.insert(keys.of(file)) {
                 descriptions.push(format!("{:?}", file.partition));
             }
         }
         Self {
-            keys,
+            keys: replaced,
             descriptions,
             whole_table,
         }
     }
 
-    fn contains(&self, file: &DataFile, specs: &[PartitionSpec]) -> bool {
-        self.whole_table
-            || is_global(file, specs)
-            || self
-                .keys
-                .contains(&PartitionKey::new(file.partition_spec_id, &file.partition))
+    fn contains(&self, file: &DataFile, specs: &[PartitionSpec], keys: &PartitionKeys) -> bool {
+        self.whole_table || is_global(file, specs) || self.keys.contains(&keys.of(file))
     }
 }
 
@@ -536,13 +539,10 @@ fn is_global(file: &DataFile, specs: &[PartitionSpec]) -> bool {
 }
 
 /// Whether a delete file can delete rows of a data file, by its referenced file or partition.
-fn applies(delete: &DataFile, data: &DataFile) -> bool {
+fn applies(delete: &DataFile, data: &DataFile, keys: &PartitionKeys) -> bool {
     match referenced_path(delete) {
         Some(path) => path == data.file_path,
-        None => {
-            PartitionKey::new(delete.partition_spec_id, &delete.partition)
-                == PartitionKey::new(data.partition_spec_id, &data.partition)
-        }
+        None => keys.of(delete) == keys.of(data),
     }
 }
 
@@ -552,13 +552,14 @@ fn migrated_delete_input<'a>(
     delete: &DataFile,
     inputs: &'a [DataFile],
     outputs: &[DataFile],
+    keys: &PartitionKeys,
 ) -> Option<&'a DataFile> {
-    let adds_in_scope = outputs.iter().any(|file| applies(delete, file));
+    let adds_in_scope = outputs.iter().any(|file| applies(delete, file, keys));
     let adds_other_spec = outputs
         .iter()
         .any(|file| file.partition_spec_id != delete.partition_spec_id);
     inputs.iter().find(|file| {
-        (adds_other_spec && applies(delete, file))
+        (adds_other_spec && applies(delete, file, keys))
             || (adds_in_scope && file.partition_spec_id != delete.partition_spec_id)
     })
 }
@@ -781,6 +782,65 @@ mod tests {
                     .is_err(),
                 conflicts,
                 "delete spec {delete_spec}, input paths {removed:?}"
+            );
+        }
+    }
+
+    /// A file whose manifest predates the promotion of its DATE partition conflicts with the
+    /// commits to its TIMESTAMP partition since.
+    #[test]
+    fn commits_conflict_across_the_promotion_of_a_date_partition() {
+        let specs = specs();
+        let schema = Schema::builder()
+            .with_fields([NestedField::optional(
+                2,
+                "part",
+                Type::Primitive(PrimitiveType::Timestamp),
+            )
+            .into()])
+            .build()
+            .expect("schema");
+        let of = |path, content, value| {
+            let mut file = file(path, "", content);
+            file.partition = vec![Some(Literal::Primitive(value))];
+            file
+        };
+        let day = PrimitiveLiteral::Int(19723);
+        for (offset, conflicts) in [(0, true), (1, false)] {
+            let timestamp = PrimitiveLiteral::Long(19723 * 86_400_000_000 + offset);
+            let history = |added_data_files, added_delete_files| History {
+                added_data_files,
+                added_delete_files,
+                keys: PartitionKeys::new(&specs, [&schema]),
+                ..Default::default()
+            };
+            let check = |case: Case, history: History, removed: &[DataFile]| {
+                case.check(&validation(SERIALIZABLE, None), &history, removed)
+                    .is_err()
+            };
+            // Replacing the partition while a writer of the old schema appended to it.
+            let added = [of("new", DataContentType::Data, timestamp.clone())];
+            let replace = Case {
+                dynamic: true,
+                added_data: &added,
+                ..Case::new(SnapshotUpdateKind::Overwrite)
+            };
+            let appended = of("appended", DataContentType::Data, day.clone());
+            assert_eq!(
+                check(replace, history(vec![appended], vec![]), &[]),
+                conflicts
+            );
+            // Rewriting an old file while its partition gained a position delete.
+            let old = of("old", DataContentType::Data, day.clone());
+            let removed = ["old".to_string()];
+            let rewrite = Case {
+                removed: &removed,
+                ..Case::new(SnapshotUpdateKind::RewriteDataFiles)
+            };
+            let delete = of("delete", DataContentType::PositionDeletes, timestamp);
+            assert_eq!(
+                check(rewrite, history(vec![], vec![delete]), &[old]),
+                conflicts
             );
         }
     }

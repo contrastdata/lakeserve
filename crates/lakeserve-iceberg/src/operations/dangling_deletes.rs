@@ -10,7 +10,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use crate::io::StoreContext;
 use crate::spec::delete_index::referenced_path;
 use crate::spec::{
-    DataContentType, DataFile, ManifestContentType, PartitionKey, PartitionSpec, TableMetadata,
+    DataContentType, DataFile, ManifestContentType, PartitionKey, PartitionKeys, PartitionSpec,
+    TableMetadata,
 };
 use crate::table::files::{
     EntrySelection, ManifestScope, SnapshotScope, manifest_entries, scan_manifests,
@@ -77,23 +78,28 @@ pub(crate) async fn dangling_delete_files(
         file: file.clone(),
         sequence_number: added_sequence_number,
     }));
-    Ok(dangling(&data, deletes, &metadata.partition_specs))
+    let keys = PartitionKeys::new(&metadata.partition_specs, &metadata.schemas);
+    Ok(dangling(&data, deletes, &metadata.partition_specs, &keys))
 }
 
 /// The files of `deletes` that delete no row of `data`: a deletion vector or a delete file
 /// of one data file whose data file is gone; a position delete file of a partition that has no
 /// data file as old as it; an equality delete file whose partition, or the table if its spec
 /// is unpartitioned, has no data file older than it.
-fn dangling(data: &[LiveFile], deletes: Vec<LiveFile>, specs: &[PartitionSpec]) -> Vec<DataFile> {
+fn dangling(
+    data: &[LiveFile],
+    deletes: Vec<LiveFile>,
+    specs: &[PartitionSpec],
+    keys: &PartitionKeys,
+) -> Vec<DataFile> {
     let paths = data
         .iter()
         .map(|live| live.file.file_path.as_str())
         .collect::<HashSet<_>>();
     let mut oldest_in_partition = HashMap::<PartitionKey, i64>::new();
     for live in data {
-        let key = PartitionKey::new(live.file.partition_spec_id, &live.file.partition);
         oldest_in_partition
-            .entry(key)
+            .entry(keys.of(&live.file))
             .and_modify(|oldest| *oldest = (*oldest).min(live.sequence_number))
             .or_insert(live.sequence_number);
     }
@@ -115,9 +121,7 @@ fn dangling(data: &[LiveFile], deletes: Vec<LiveFile>, specs: &[PartitionSpec]) 
             let oldest = if equality && unpartitioned(file) {
                 oldest
             } else {
-                oldest_in_partition
-                    .get(&PartitionKey::new(file.partition_spec_id, &file.partition))
-                    .copied()
+                oldest_in_partition.get(&keys.of(file)).copied()
             };
             match oldest {
                 None => true,
@@ -179,7 +183,7 @@ mod tests {
     }
 
     fn dangling_paths(data: &[LiveFile], deletes: Vec<LiveFile>) -> Vec<String> {
-        let mut paths = dangling(data, deletes, &specs())
+        let mut paths = dangling(data, deletes, &specs(), &PartitionKeys::default())
             .into_iter()
             .map(|file| file.file_path)
             .collect::<Vec<_>>();
@@ -222,6 +226,41 @@ mod tests {
             dangling_paths(&data, deletes),
             ["e/1-5", "e/2-2", "e/3-9", "p/1-4"]
         );
+    }
+
+    /// The data files hold the DATE that their partition was before its promotion, and the deletes
+    /// the TIMESTAMP that it is since.
+    #[test]
+    fn deletes_of_a_promoted_date_partition_do_not_dangle() {
+        use crate::spec::{NestedField, PrimitiveType, Schema, Type};
+        let schema = Schema::builder()
+            .with_fields([NestedField::optional(
+                1,
+                "part",
+                Type::Primitive(PrimitiveType::Timestamp),
+            )
+            .into()])
+            .build()
+            .expect("schema");
+        let keys = PartitionKeys::new(&specs(), [&schema]);
+        let delete = |path, content, value| {
+            let mut delete = file(content, path, 1, None);
+            delete.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Long(value)))];
+            live(delete, 4)
+        };
+        let midnight = 19723 * 86_400_000_000;
+        let dangling = dangling(
+            &[live(file(DATA, "d/1", 1, Some(19723)), 1)],
+            vec![
+                delete("p/1", POSITION_DELETES, midnight),
+                delete("e/1", EQUALITY_DELETES, midnight),
+                delete("e/2", EQUALITY_DELETES, midnight + 1),
+            ],
+            &specs(),
+            &keys,
+        );
+        let paths = dangling.iter().map(|file| file.file_path.as_str());
+        assert_eq!(paths.collect::<Vec<_>>(), ["e/2"]);
     }
 
     #[test]
