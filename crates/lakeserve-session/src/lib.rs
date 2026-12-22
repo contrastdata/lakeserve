@@ -53,6 +53,7 @@ mod tests {
     mod metadata_cleanup;
     mod plan_approval;
     mod pruning;
+    mod qualifying_groups;
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_memory;

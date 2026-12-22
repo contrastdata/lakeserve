@@ -141,6 +141,7 @@ use lakeserve_function::aggregate::product::ProductFunction;
 use lakeserve_function::aggregate::regr::{Regr, RegrType};
 use lakeserve_function::aggregate::schema_of_variant_agg::SchemaOfVariantAggFunction;
 use lakeserve_function::aggregate::skewness::SkewnessFunc;
+use lakeserve_function::aggregate::sum_subtotals::SumSubtotals;
 use lakeserve_function::aggregate::theta_sketch::{
     ThetaIntersectionAggFunction, ThetaSketchAggFunction, ThetaUnionAggFunction,
 };
