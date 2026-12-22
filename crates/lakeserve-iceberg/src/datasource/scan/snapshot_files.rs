@@ -403,12 +403,15 @@ pub(crate) struct SnapshotFiles {
     /// scan reads it as, which a promotion changes without a new snapshot, once a filter
     /// estimate asked of the column with every manifest decoded; `None` for a column that a
     /// partition of the snapshot is derived from, whose manifests answer by their partitions.
-    bounds_indexes: Mutex<HashMap<(i32, PrimitiveType), Option<Arc<BoundsIndex>>>>,
+    bounds_indexes: Mutex<HashMap<TypedColumn, Option<Arc<BoundsIndex>>>>,
     /// The files that the top-N of an unfiltered scan of the snapshot reads, by its order.
     top_n_files: Mutex<HashMap<TopNFiles, TopNSelection>>,
     /// The snapshot's live data files as columns, once every data manifest was cached.
     listing: OnceLock<Arc<SnapshotListing>>,
 }
+
+/// A column by its field ID and the type a scan reads it as.
+type TypedColumn = (i32, PrimitiveType);
 
 /// The files a top-N selects, with their data sequence numbers.
 pub(crate) type TopNSelection = Arc<[(Arc<DataFile>, i64)]>;
