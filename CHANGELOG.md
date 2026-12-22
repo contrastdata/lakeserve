@@ -8,13 +8,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
-- The join reorder prices the files and row groups that a join's dynamic filter lets
-  the scans of its probe side skip, from the key bounds that planning reads in the files'
-  footers. A small dimension whose keys lie in a narrow range, such as a few days of dates,
-  now builds against the fact table that is clustered by that key, so that its filter
-  reaches the scan. Plans change only for scans whose row groups or files the key tells
-  apart. Set `optimizer.scan_read_weight = 0` to leave scans unpriced.
-
 - On a cluster, [scan steering](docs/cluster.md#moving-work-as-a-stage-runs) uses a
   worker's measured scan rate to estimate a peer's progress before its first report.
   This helps repeated selective scans keep ranges on workers that cached their filters.
@@ -261,6 +254,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   followed those estimates on a statement's first run, before history corrected them.
 
 ### Added
+
+- The join reorder can price the files and row groups that a join's dynamic filter lets
+  the scans of its probe side skip, from the key bounds in the files' footers. Set
+  `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
+  keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
+  by that key. It is off by default.
 
 - Servers embedding Lakeserve can [run custom scans and partition-local operators on
   workers](docs/cluster.md#extension-operators). A scan defines the units of work that

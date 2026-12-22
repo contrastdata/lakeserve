@@ -66,8 +66,8 @@ pub struct JoinReorderOptions {
     /// join, the build side of a collected one.
     pub network_weight: f64,
     /// The weight of the rows a scan reads, which a dynamic filter whose keys' bounds rule out
-    /// files or row groups of the scan does not read (see `pruning`): by default that of a row
-    /// a join probes. 0 leaves scans unpriced: every plan reads every scan in full.
+    /// files or row groups of the scan does not read (see `pruning`). The default, 0, leaves
+    /// scans unpriced: every plan reads every scan in full.
     pub scan_read_weight: f64,
     /// The bytes and rows below which join selection collects a build: the session's
     /// `hash_join_single_partition_threshold` and `_rows`.
@@ -96,7 +96,7 @@ impl Default for JoinReorderOptions {
             output_weight: 1.0,
             row_count_weight: 0.7,
             network_weight: 1.0,
-            scan_read_weight: 0.1,
+            scan_read_weight: 0.0,
             collect_bytes: 1024 * 1024,
             collect_rows: 128 * 1024,
             partitions: 1,
