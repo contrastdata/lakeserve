@@ -546,6 +546,10 @@ config_namespace! {
         /// filters those rows. One whose references read the same rows, or filter on a value
         /// that the body computes, is planned in each place.
         pub materialize_ctes: bool, default = true
+        /// Whether aggregates without groups over the same tables and joins, as the inputs of a
+        /// cross join or the scalar subqueries of a `SELECT`, are computed in one pass over the
+        /// rows that any of them reads, each filtered to its own.
+        pub fuse_scalar_aggregates: bool, default = true
     }
 }
 
