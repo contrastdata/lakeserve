@@ -17,6 +17,9 @@ use datafusion::physical_plan::filter_pushdown::{ChildPushdownResult, FilterPush
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 use lakeserve_common_datafusion::scan::parquet_scan;
 
+mod extrema;
+pub use extrema::prune_extrema;
+
 /// Bound both the file a filter could avoid opening and the decoded keys
 /// the join would otherwise hash. A dictionary can fit many megabytes of
 /// string keys into a file of just a few kilobytes.
@@ -129,7 +132,8 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
 /// several shared bounds and evaluating their disjunction can still cost more than
 /// the scan saves, especially with many partitions or missing file statistics.
 /// Decline that producer before pushdown, using AggregateExec's own cleanup for
-/// a child that took no filters. The normal post pass still visits the whole plan.
+/// a child that took no filters. Local preparation can restore it once it
+/// knows the scan's queue and that the query needs to run (see [`prune_extrema`]).
 fn suppress_multi_aggregate_filters(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
@@ -160,8 +164,7 @@ fn suppress_multi_aggregate_filters(
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::common::{JoinType, NullEquality, Statistics};
-    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::common::{ColumnStatistics, JoinType, NullEquality, ScalarValue, Statistics};
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::object_store::ObjectStoreUrl;
@@ -171,6 +174,9 @@ mod tests {
     use datafusion::physical_expr::expressions::{CastExpr, IsNotNullExpr, col};
     use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::union::UnionExec;
+    use datafusion_datasource::file_groups::FileGroup;
+    use datafusion_datasource::{PartitionedFile, ScanCost};
+    use lakeserve_common_datafusion::scan::RowGroupStatistics;
 
     use super::*;
 
@@ -374,20 +380,25 @@ mod tests {
         Ok(())
     }
 
-    fn aggregate_plan(multiple: bool) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true)]));
+    fn aggregate_plan(multiple: bool, groups: Vec<FileGroup>) -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, true),
+            Field::new("w", DataType::Int64, true),
+        ]));
         let source = Arc::new(ParquetSource::new(Arc::clone(&schema)));
-        let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source).build();
+        let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+            .with_file_groups(groups)
+            .build();
         let functions = if multiple {
-            vec![min_udaf(), max_udaf()]
+            vec![(min_udaf(), "v"), (max_udaf(), "w")]
         } else {
-            vec![min_udaf()]
+            vec![(min_udaf(), "v")]
         };
         let aggregates = functions
             .into_iter()
-            .map(|function| {
+            .map(|(function, column)| {
                 let name = function.name().to_string();
-                AggregateExprBuilder::new(function, vec![col("v", &schema)?])
+                AggregateExprBuilder::new(function, vec![col(column, &schema)?])
                     .schema(Arc::clone(&schema))
                     .alias(name)
                     .build()
@@ -405,10 +416,119 @@ mod tests {
         )?))
     }
 
+    fn unit(i: i64, rows: usize, overlap: bool) -> PartitionedFile {
+        let column = |lo, hi| {
+            ColumnStatistics::new_unknown()
+                .with_min_value(Precision::Inexact(ScalarValue::Int64(Some(lo))))
+                .with_max_value(Precision::Inexact(ScalarValue::Int64(Some(hi))))
+        };
+        let low = 100 * i;
+        let second = if overlap {
+            column(0, 3199)
+        } else {
+            column(low, low + 99)
+        };
+        let stats = Statistics {
+            num_rows: Precision::Exact(rows),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![column(low, low + 99), second],
+        };
+        PartitionedFile::new(format!("{i}.parquet"), 1 << 20)
+            .with_extension(RowGroupStatistics(Arc::new(stats)))
+    }
+
+    // Eight streams of 32 row groups, each with bounds inherited from its file.
+    fn groups(rows: usize, overlap: bool) -> Vec<FileGroup> {
+        (0..8)
+            .map(|g| {
+                FileGroup::new(
+                    (0..32)
+                        .map(|i| unit(i, rows, overlap).with_range(g * 1024, (g + 1) * 1024))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
     #[test]
-    fn multi_aggregate_filters_are_not_pushed_down() -> Result<()> {
+    fn disjunction_needs_queued_work_that_no_bound_can_improve() -> Result<()> {
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = 8;
+        let pushed = |config: &ConfigOptions, groups| -> Result<bool> {
+            let plan =
+                PostFilterPushdown::default().optimize(aggregate_plan(true, groups)?, config)?;
+            assert!(plan.dynamic_expressions_produced().is_empty());
+            let plan = prune_extrema(plan, config)?;
+            Ok(!plan.dynamic_expressions_produced().is_empty())
+        };
+        assert!(pushed(&config, groups(16384, false))?);
+        assert!(!pushed(&config, groups(16384, true))?);
+        assert!(!pushed(&config, groups(64, false))?);
+        let mut missing = groups(16384, false);
+        missing.push(FileGroup::new(vec![PartitionedFile::new("unknown", 1)]));
+        assert!(!pushed(&config, missing)?);
+        config.execution.target_partitions = 192;
+        assert!(!pushed(&config, groups(16384, false))?);
+        config.execution.target_partitions = 8;
+        config.execution.enable_file_stream_work_stealing = false;
+        assert!(!pushed(&config, groups(16384, false))?);
+        config.execution.enable_file_stream_work_stealing = true;
+        config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
+        assert!(!pushed(&config, groups(16384, false))?);
+        Ok(())
+    }
+
+    #[test]
+    fn saving_many_cheap_reads_may_save_little_of_the_scan() -> Result<()> {
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = 2;
+        let pushed = |first_cost| -> Result<bool> {
+            let files = [0, 15]
+                .into_iter()
+                .chain(1..15)
+                .map(|i| {
+                    unit(i, 16384, false).with_extension(ScanCost(if i == 0 {
+                        first_cost
+                    } else {
+                        1
+                    }))
+                })
+                .collect();
+            let plan = aggregate_plan(true, vec![FileGroup::new(files)])?;
+            let plan = PostFilterPushdown::default().optimize(plan, &config)?;
+            let plan = prune_extrema(plan, &config)?;
+            Ok(!plan.dynamic_expressions_produced().is_empty())
+        };
+        assert!(pushed(1)?);
+        assert!(!pushed(20)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_bound_cannot_save_reads_in_flight() -> Result<()> {
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = 2;
+        // The high endpoint in unit 15 is needed to rule out unit 14's
+        // range. Counting all 16 repeats as savings would meet the half-scan
+        // threshold, but several will be open before that bound is known.
+        let files = (0..16)
+            .chain(std::iter::repeat_n(14, 16))
+            .enumerate()
+            .map(|(i, value)| {
+                unit(value, 16384, false).with_range(i as i64 * 1024, (i as i64 + 1) * 1024)
+            })
+            .collect();
+        let plan = aggregate_plan(true, vec![FileGroup::new(files)])?;
+        let plan = PostFilterPushdown::default().optimize(plan, &config)?;
+        let plan = prune_extrema(plan, &config)?;
+        assert!(plan.dynamic_expressions_produced().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_aggregate_filters_without_statistics_are_not_pushed_down() -> Result<()> {
         let plan = PostFilterPushdown::default()
-            .optimize(aggregate_plan(true)?, &ConfigOptions::default())?;
+            .optimize(aggregate_plan(true, vec![])?, &ConfigOptions::default())?;
         assert!(plan.dynamic_expressions_produced().is_empty());
         Ok(())
     }
@@ -417,7 +537,8 @@ mod tests {
     fn explicit_disable_is_respected_for_single_aggregates() -> Result<()> {
         let mut config = ConfigOptions::default();
         config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
-        let plan = PostFilterPushdown::default().optimize(aggregate_plan(false)?, &config)?;
+        let plan =
+            PostFilterPushdown::default().optimize(aggregate_plan(false, vec![])?, &config)?;
         assert!(plan.dynamic_expressions_produced().is_empty());
         Ok(())
     }
@@ -425,7 +546,7 @@ mod tests {
     #[test]
     fn single_aggregate_filters_remain_enabled() -> Result<()> {
         let plan = PostFilterPushdown::default()
-            .optimize(aggregate_plan(false)?, &ConfigOptions::default())?;
+            .optimize(aggregate_plan(false, vec![])?, &ConfigOptions::default())?;
         assert_eq!(plan.dynamic_expressions_produced().len(), 1);
         Ok(())
     }

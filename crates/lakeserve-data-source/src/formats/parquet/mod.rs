@@ -10,6 +10,7 @@ use crate::options::r#gen::{ParquetReadOptions, ParquetWriteOptions};
 // [CREDIT]: https://github.com/apache/datafusion/blob/53.1.0/datafusion/datasource-parquet/src/file_format.rs
 
 mod options;
+mod ordering;
 mod read;
 mod write;
 

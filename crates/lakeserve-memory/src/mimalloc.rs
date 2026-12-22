@@ -2,6 +2,8 @@
 //! own, and the controls of its purging.
 
 use core::alloc::{GlobalAlloc, Layout};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustfs_mimalloc_sys::{
     mi_collect, mi_free, mi_malloc_aligned, mi_option_set, mi_option_t, mi_realloc_aligned,
@@ -114,9 +116,31 @@ impl MiMalloc {
     }
 }
 
-/// Returns memory that has been free for mimalloc's purge delay to the OS, for the whole process;
-/// with `force`, all free memory now. mimalloc does this only when a thread collects, which a busy
-/// thread does now and then and an idle one never does: a server calls this periodically.
+// A forced collection can purge every arena, but it only drains the calling
+// thread's heap. A worker must process frees queued by consumers of its
+// output before the governor can purge the empty pages.
+static REQUESTED: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static COLLECTED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Service the latest outstanding request once on this thread. A worker that
+/// missed several requests while parked need only visit its heap once.
+#[inline]
+pub(crate) fn collect_if_requested() {
+    let requested = REQUESTED.load(Ordering::Relaxed);
+    if COLLECTED.get() != requested {
+        COLLECTED.set(requested);
+        // SAFETY: mi_collect visits the calling thread's heap. Let the governor
+        // force arena purges and release the large mappings.
+        unsafe { mi_collect(false) };
+    }
+}
+
+/// Purge shared arenas and large mappings after the purge delay, or immediately
+/// with `force`. Forcing also asks workers to return empty pages at their next
+/// scope boundary. The governor can purge those pages on subsequent passes.
 ///
 /// Forcing returns free memory down to mimalloc's 64 KiB slices even inside huge pages, which it
 /// otherwise returns only whole: a process above its memory limit gives back what huge pages
@@ -126,6 +150,11 @@ pub fn collect(force: bool) {
     // reach them all.
     let collections = if force { 1 } else { 4 };
     if force {
+        // Only a hint. No data is published, and the governor still measures
+        // the process before crediting freed memory. This thread is about to
+        // collect its own heap, so it has already answered the request.
+        let previous = REQUESTED.fetch_add(1, Ordering::Relaxed);
+        COLLECTED.set(previous.wrapping_add(1));
         set_minimal_purge_kib(SLICE_KIB);
     }
     for _ in 0..collections {
