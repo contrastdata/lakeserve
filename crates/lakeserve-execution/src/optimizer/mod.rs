@@ -1,4 +1,6 @@
 pub mod bucket_aware;
+pub(crate) mod columns;
+pub mod compression;
 pub mod duplicate_insensitive;
 pub mod eager_aggregation;
 pub mod group_limit;

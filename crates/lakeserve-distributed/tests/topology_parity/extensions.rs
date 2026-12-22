@@ -1,0 +1,320 @@
+//! An external scan and sequence operator, with the same execution plans locally and on the mesh.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use datafusion::arrow::array::{Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{Result, plan_err};
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{
+    EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
+};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::memory::MemoryStream;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream, common,
+};
+use datafusion::prelude::{SessionConfig, SessionContext};
+use lakeserve_distributed::{
+    DistributedScan, ExecutionCodec, ExecutionCodecs, ExecutionPlacement, ScanUnit,
+};
+use lakeserve_execution::options::default_session_options;
+
+use super::common::start_cluster_with_codecs;
+
+const SCAN: &str = "HistoryScan";
+const MATCH: &str = "AdjacentSteps";
+
+/// A partition holds a key's complete history. Its four times are encoded as 10 * key + time.
+#[derive(Debug)]
+enum History {
+    Scan {
+        keys: Vec<u8>,
+        units: Vec<ScanUnit>,
+        properties: Arc<PlanProperties>,
+    },
+    Match {
+        input: Arc<dyn ExecutionPlan>,
+        executions: Arc<AtomicUsize>,
+    },
+}
+
+impl History {
+    fn scan(keys: Vec<u8>) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "event",
+            DataType::Int64,
+            false,
+        )]));
+        let order = PhysicalSortExpr::new_default(Arc::new(Column::new("event", 0)));
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new_with_orderings(schema, [[order]]),
+            Partitioning::UnknownPartitioning(keys.len()),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        );
+        let units = keys
+            .iter()
+            .map(|key| ScanUnit {
+                locality: format!("key-{key}"),
+                bytes: 32,
+                rows: Some(4),
+            })
+            .collect();
+        Arc::new(Self::Scan {
+            keys,
+            units,
+            properties: Arc::new(properties),
+        })
+    }
+}
+
+impl DistributedScan for History {
+    fn units(&self) -> &[ScanUnit] {
+        match self {
+            Self::Scan { units, .. } => units,
+            _ => &[],
+        }
+    }
+
+    fn with_units(&self, indices: &[usize]) -> Result<Arc<dyn ExecutionPlan>> {
+        let Self::Scan { keys, .. } = self else {
+            return plan_err!("expected scan");
+        };
+        Ok(Self::scan(indices.iter().map(|&i| keys[i]).collect()))
+    }
+}
+
+impl DisplayAs for History {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl ExecutionPlan for History {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Scan { .. } => SCAN,
+            Self::Match { .. } => MATCH,
+        }
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        match self {
+            Self::Scan { properties, .. } => properties,
+            Self::Match { input, .. } => input.properties(),
+        }
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        match self {
+            Self::Scan { .. } => vec![],
+            Self::Match { input, .. } => vec![input],
+        }
+    }
+
+    fn apply_expressions(
+        &self,
+        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        match (self.as_ref(), children.as_slice()) {
+            (Self::Scan { .. }, []) => Ok(self),
+            (Self::Match { executions, .. }, [input]) => Ok(Arc::new(Self::Match {
+                input: Arc::clone(input),
+                executions: Arc::clone(executions),
+            })),
+            _ => plan_err!("invalid children"),
+        }
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        ctx: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        match self {
+            Self::Scan { keys, .. } => {
+                let start = i64::from(keys[partition]) * 10;
+                // Two segments on opposite sides of the match.
+                let batches = [start, start + 2].map(|n| {
+                    RecordBatch::try_new(
+                        self.schema(),
+                        vec![Arc::new(Int64Array::from(vec![n, n + 1]))],
+                    )
+                    .unwrap()
+                });
+                Ok(Box::pin(MemoryStream::try_new(
+                    batches.into(),
+                    self.schema(),
+                    None,
+                )?))
+            }
+            Self::Match { input, executions } => {
+                executions.fetch_add(1, Ordering::SeqCst);
+                let stream = input.execute(partition, ctx)?;
+                let matched = futures::stream::once(async move {
+                    let rows = common::collect(stream).await?;
+                    let [left, right] = rows.as_slice() else {
+                        return plan_err!("history split or duplicated");
+                    };
+                    if values(left)[1] + 1 != values(right)[0] {
+                        return plan_err!("out of order");
+                    }
+                    Ok(right.slice(0, 1))
+                });
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    self.schema(),
+                    matched,
+                )))
+            }
+        }
+    }
+}
+
+fn values(batch: &RecordBatch) -> &[i64] {
+    batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .values()
+}
+
+#[derive(Debug)]
+struct Codec(&'static str, u32, Arc<AtomicUsize>);
+
+impl ExecutionCodec for Codec {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+    fn version(&self) -> u32 {
+        self.1
+    }
+
+    fn placement<'a>(&self, plan: &'a dyn ExecutionPlan) -> Option<ExecutionPlacement<'a>> {
+        let history = plan.downcast_ref::<History>()?;
+        Some(match history {
+            History::Scan { .. } => ExecutionPlacement::Scan(history),
+            History::Match { .. } => ExecutionPlacement::PerPartition,
+        })
+    }
+
+    fn encode(&self, plan: &dyn ExecutionPlan) -> Result<Vec<u8>> {
+        match plan.downcast_ref::<History>().unwrap() {
+            History::Scan { keys, .. } => Ok(keys.clone()),
+            History::Match { .. } => Ok(vec![]),
+        }
+    }
+
+    fn decode(
+        &self,
+        bytes: &[u8],
+        inputs: &[Arc<dyn ExecutionPlan>],
+        _: &TaskContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        match (self.0, inputs) {
+            (SCAN, []) => Ok(History::scan(bytes.to_vec())),
+            (MATCH, [input]) => Ok(Arc::new(History::Match {
+                input: Arc::clone(input),
+                executions: Arc::clone(&self.2),
+            })),
+            _ => plan_err!("invalid history node"),
+        }
+    }
+}
+
+fn codecs(version: u32, executions: &Arc<AtomicUsize>) -> Arc<ExecutionCodecs> {
+    let scan = Arc::new(Codec(SCAN, version, Arc::clone(executions))) as Arc<dyn ExecutionCodec>;
+    let op = Arc::new(Codec(MATCH, 1, Arc::clone(executions))) as Arc<dyn ExecutionCodec>;
+    Arc::new(ExecutionCodecs::try_new([scan, op]).unwrap())
+}
+
+#[test]
+fn codec_names_are_unique_and_registration_order_is_irrelevant() {
+    let codec = |name| Arc::new(Codec(name, 1, Arc::default())) as Arc<dyn ExecutionCodec>;
+    assert!(ExecutionCodecs::try_new([codec("DataSourceExec")]).is_err());
+    assert!(ExecutionCodecs::try_new([codec(SCAN), codec(SCAN)]).is_err());
+    let first = ExecutionCodecs::try_new([codec(SCAN), codec(MATCH)]).unwrap();
+    let second = ExecutionCodecs::try_new([codec(MATCH), codec(SCAN)]).unwrap();
+    assert_eq!(first.fingerprint(), second.fingerprint());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordered_units_run_once_on_compatible_workers() -> Result<()> {
+    let local = Arc::new(AtomicUsize::new(0));
+    let counts = [0; 3].map(|_| Arc::new(AtomicUsize::new(0)));
+    let registry = codecs(1, &local);
+    let workers = vec![
+        codecs(1, &counts[0]),
+        codecs(1, &counts[1]),
+        codecs(2, &counts[2]),
+    ];
+    let (runner, _) = start_cluster_with_codecs(Arc::clone(&registry), workers).await;
+    let matches = Arc::new(History::Match {
+        input: History::scan((0..12).rev().collect()),
+        executions: Arc::clone(&local),
+    }) as Arc<dyn ExecutionPlan>;
+    let order = matches.properties().output_ordering().unwrap().clone();
+    let ordered: Arc<dyn ExecutionPlan> =
+        Arc::new(SortPreservingMergeExec::new(order, Arc::clone(&matches)));
+    let hash = Partitioning::Hash(vec![Arc::new(Column::new("event", 0))], 4);
+    let shuffled: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(matches, hash)?);
+    let rows =
+        |batches: &[RecordBatch]| batches.iter().flat_map(values).copied().collect::<Vec<_>>();
+    let mut options = default_session_options();
+    let ctx = SessionContext::new_with_config(SessionConfig::from(options.clone()));
+    let expected =
+        rows(&datafusion::physical_plan::collect(Arc::clone(&ordered), ctx.task_ctx()).await?);
+    assert_eq!(expected, (0..12).map(|k| 10 * k + 2).collect::<Vec<_>>());
+    for (plan, threshold, placement) in [
+        (Arc::clone(&ordered), "0", "fan_out(2)"),
+        (ordered, "100000", "single_worker"),
+        (shuffled, "0", "fan_out(2)"),
+    ] {
+        options.set("lakeserve.distributed.single_worker_threshold", threshold)?;
+        let ctx = SessionContext::new_with_config(SessionConfig::from(options.clone()));
+        let explain = runner.explain(&ctx, Arc::clone(&plan))?.unwrap();
+        assert!(explain.contains(placement), "{explain}");
+        let shuffle = plan.is::<RepartitionExec>();
+        let result = common::collect(runner.execute(&ctx, plan).await?).await?;
+        let mut actual = rows(&result);
+        if shuffle {
+            let (_, stage) = explain.split_once("\nStage of ").unwrap();
+            assert!(
+                stage.contains("RepartitionExec: partitioning=Hash"),
+                "{explain}"
+            );
+            actual.sort_unstable();
+        }
+        assert_eq!(actual, expected);
+        let [first, second, stale] = counts.each_ref().map(|n| n.swap(0, Ordering::SeqCst));
+        assert_eq!(first + second, 12);
+        assert_eq!(stale, 0);
+        assert_eq!(first > 0 && second > 0, threshold == "0");
+        assert_eq!(local.load(Ordering::SeqCst), 12);
+    }
+    // Even when a whole query would fit on one worker, a worker with another codec version cannot run it.
+    let (runner, _) = start_cluster_with_codecs(registry, vec![codecs(2, &counts[2])]).await;
+    let scan = History::scan(vec![1]);
+    let explain = runner.explain(&ctx, Arc::clone(&scan))?.unwrap();
+    assert!(
+        explain.starts_with("Placement: coordinator (no_workers)"),
+        "{explain}"
+    );
+    let result = common::collect(runner.execute(&ctx, scan).await?).await?;
+    assert_eq!(rows(&result), [10, 11, 12, 13]);
+    Ok(())
+}

@@ -1,0 +1,6 @@
+[
+  ["brand", "SELECT p_brand, sum(l_quantity) AS qty FROM tpch_sf1.lineitem JOIN tpch_sf1.part ON l_partkey = p_partkey GROUP BY p_brand ORDER BY p_brand"],
+  ["product_mix", "SELECT p_brand, p_type, p_container, sum(l_quantity) AS qty FROM tpch_sf1.lineitem JOIN tpch_sf1.part ON l_partkey = p_partkey GROUP BY p_brand, p_type, p_container ORDER BY qty DESC, p_brand, p_type, p_container LIMIT 100"],
+  ["supplier_rollup", "SELECT n_name, s_name, s_phone, count(*) AS n FROM tpch_sf1.lineitem JOIN tpch_sf1.supplier ON l_suppkey = s_suppkey JOIN tpch_sf1.nation ON s_nationkey = n_nationkey GROUP BY ROLLUP(n_name, s_name, s_phone) ORDER BY n DESC, n_name, s_name, s_phone LIMIT 100"],
+  ["sparse_matches", "SELECT p_brand, p_type, sum(l_quantity) AS qty FROM tpch_sf1.lineitem JOIN tpch_sf1.part ON l_partkey = p_partkey WHERE l_quantity = 1 AND l_discount = 0.01 GROUP BY p_brand, p_type ORDER BY qty DESC, p_brand, p_type LIMIT 100"]
+]

@@ -464,7 +464,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn row_group_ranges_start_small_locally_and_after_worker_encoding() {
-        use crate::codec::StageCodec;
+        use crate::extension::BUILTINS;
         use crate::proto::{decode_remote_physical_plan, encode_remote_physical_plan};
 
         let (ctx, plan) = scan(&[128; 16], 10, 16).await;
@@ -493,8 +493,8 @@ mod tests {
             )
         };
         let on_worker = |plan| {
-            let bytes = encode_remote_physical_plan(&StageCodec, plan).unwrap();
-            decode_remote_physical_plan(&ctx, &StageCodec, &bytes).unwrap()
+            let bytes = encode_remote_physical_plan(&BUILTINS, plan).unwrap();
+            decode_remote_physical_plan(&ctx, &BUILTINS, &bytes).unwrap()
         };
         // Losing the local extension in transit must not disable a dense scan.
         // Without it, estimates for the whole table need to be much stronger.

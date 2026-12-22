@@ -11,7 +11,7 @@ use lakeserve_common::config::AppConfig;
 use lakeserve_common::runtime::RuntimeHandle;
 use lakeserve_common_datafusion::session::repartition::RepartitionBufferConfig;
 use lakeserve_common_datafusion::session::topology::Deployment;
-use lakeserve_distributed::{WorkerOptions, run_worker_until};
+use lakeserve_distributed::{ExecutionCodec, ExecutionCodecs, WorkerOptions, run_worker_until};
 use lakeserve_execution::options::default_session_options;
 use lakeserve_session::runtime::RuntimeEnvFactory;
 
@@ -26,7 +26,13 @@ use crate::spill::place_spill_files;
     clippy::disallowed_methods,
     reason = "a worker's CPU slots stand for its own cores"
 )]
-pub(crate) fn run(mut config: Config, memory: u64, args: WorkerArgs) -> Result<(), Box<dyn Error>> {
+pub(crate) fn run(
+    mut config: Config,
+    memory: u64,
+    args: WorkerArgs,
+    codecs: Vec<Arc<dyn ExecutionCodec>>,
+) -> Result<(), Box<dyn Error>> {
+    let codecs = Arc::new(ExecutionCodecs::try_new(codecs)?);
     let secret = read_secret(&args.mesh_secret_file)?;
     let budget = MemoryBudget::new(&config, memory, NodeRole::Worker)?;
     let spill = place_spill_files(&mut config)?;
@@ -56,7 +62,7 @@ pub(crate) fn run(mut config: Config, memory: u64, args: WorkerArgs) -> Result<(
         if let Some(serving) = runtimes.serving() {
             node.block_cache.serve_peers_on(serving.clone());
         }
-        let session = worker_session(&app, runtimes.handle(), &node)?;
+        let session = worker_session(&app, runtimes.handle(), &node, codecs)?;
         let options = WorkerOptions {
             id: args.id.unwrap_or_else(host_name),
             coordinators: args.coordinator,
@@ -79,11 +85,13 @@ fn worker_session(
     config: &Arc<AppConfig>,
     runtime: RuntimeHandle,
     node: &Node,
+    codecs: Arc<ExecutionCodecs>,
 ) -> Result<SessionState> {
     let resources = &node.resources;
     let runtime_env =
         RuntimeEnvFactory::new(Arc::clone(config), runtime, resources.clone()).create(Ok)?;
     let mut session_config = SessionConfig::from(default_session_options())
+        .with_extension(codecs)
         .with_extension(Arc::new(RepartitionBufferConfig::new(
             config.execution.repartition_buffer_size,
         )))

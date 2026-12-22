@@ -145,6 +145,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Under memory pressure, query threads now help return pages that other threads
   freed. Previously those pages could stay resident long enough for the server
   to cancel a later query that would fit on its own.
+- On a single server, repeated `ORDER BY ... LIMIT` queries over one column
+  can now skip Parquet rows that cannot affect the result when the limit is
+  64 or less. Tracing used to prevent these scans from filling the condition cache.
 - A statement reading a table and a related table such as `events.files` now uses the
   same catalog entry for both, even if a commit lands while the statement is planned.
   Explicit time travel still selects its own version.
@@ -248,6 +251,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Servers embedding Lakeserve can [run custom scans and partition-local operators on
+  workers](docs/cluster.md#extension-operators). A scan defines the units of work that
+  the planner must keep together.
+
 - [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
@@ -322,6 +329,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reattach a path that has since been garbage-collected.
 
 ### Faster
+
+- A query that orders a Parquet path by the sorting columns its files declare, with a
+  `LIMIT` and no `WHERE` clause, reads the files in that order and stops after the rows it
+  needs instead of sorting every row, when their footers prove the order.
+  [Sorted files](docs/sql-data-sources.md#sorted-files) lists the conditions. Over 16 million
+  sorted rows on one server, top-10 queries took about a fifth less time, and queries with
+  `LIMIT 1000000` or `OFFSET 5000000` 12 to 24 times less. On a cluster these scans run on the
+  coordinator. Set `datafusion.optimizer.enable_sort_pushdown = false` to keep the sort.
 
 - Planning a query over unchanged local Parquet files whose footers are cached reuses what
   it derived from each footer, the schema it inferred, the statistics it merged and each
