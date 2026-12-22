@@ -613,8 +613,9 @@
   default: "true"
   description: |
     Allow a single-process server to share decompressed pages of immutable local Parquet
-    files with an entity tag. Requires parquet.decompressed_pages.enabled. Local scans can
-    retain a bounded amount of data on first read so the next scan can save decompression.
+    files, including those of Iceberg tables. Requires parquet.decompressed_pages.enabled.
+    Local scans can retain a bounded amount of data on first read so the next scan can save
+    decompression.
     They share the remote page budget and work with the disk block cache disabled.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
