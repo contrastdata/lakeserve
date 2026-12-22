@@ -13,6 +13,7 @@ pub mod monotonic_id;
 pub mod range;
 pub mod remote_checkpoint;
 pub mod repartition;
+pub mod reverse_runs;
 pub mod schema_pivot;
 pub mod serial_subqueries;
 pub mod show_string;

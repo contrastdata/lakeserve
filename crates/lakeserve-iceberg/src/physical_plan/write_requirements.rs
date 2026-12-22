@@ -458,6 +458,103 @@ pub fn table_write_requirements(
     layout.requirements(command, layout.distribution_mode(command)?)
 }
 
+/// The order of the rows of each data file that a writer whose input is in `ordering` writes,
+/// for the partition spec `spec`: `ordering` without the keys that hold one value in each data
+/// file, the transforms of `spec`'s fields, which order nothing within a file. A writer writes
+/// each file's rows in the order they arrive, so a file holds a subsequence of its input.
+fn data_file_ordering<'a>(
+    ordering: &'a [WriteSortKey],
+    spec: &PartitionSpec,
+) -> impl Iterator<Item = &'a WriteSortKey> {
+    let spec_fields = spec
+        .fields()
+        .iter()
+        .filter(|field| field.transform != Transform::Void)
+        .map(|field| (field.source_id, field.transform))
+        .collect::<Vec<_>>();
+    ordering.iter().filter(move |sort| {
+        !matches!(
+            &sort.key,
+            WriteKey::Field { source_id, transform }
+                if spec_fields.contains(&(*source_id, *transform))
+        )
+    })
+}
+
+/// What a writer whose input is in the order of `ordering` can declare of the order of the rows
+/// of the data files it writes for `context`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DataFileOrder {
+    /// The data files' `sort_order_id`: the table's sort order where each file's rows are in it,
+    /// the unsorted order where the table has no other, and none otherwise.
+    pub sort_order_id: Option<i32>,
+    /// The leading top-level columns, by their names in the writer's schema, that each file's
+    /// rows are sorted by, as its footer declares them in `sorting_columns`, with whether each
+    /// sorts descending and places NULLs first.
+    pub sorted_by: Vec<(String, bool, bool)>,
+}
+
+impl DataFileOrder {
+    pub fn new(ordering: &[WriteSortKey], context: &IcebergWriteContext) -> Self {
+        let unpartitioned = PartitionSpec::unpartitioned_spec();
+        let spec = context
+            .writer_partition_spec
+            .as_ref()
+            .unwrap_or(&unpartitioned);
+        Self::of(ordering, spec, &context.sort_order, &context.writer_schema)
+    }
+
+    /// What a writer of `ordering` declares of the files of `spec` of a table with sort order
+    /// `order` and schema `schema`.
+    fn of(
+        ordering: &[WriteSortKey],
+        spec: &PartitionSpec,
+        order: &SortOrder,
+        schema: &crate::spec::Schema,
+    ) -> Self {
+        let file_keys = data_file_ordering(ordering, spec).collect::<Vec<_>>();
+        let sort_keys = order
+            .fields
+            .iter()
+            .map(|field| WriteSortKey {
+                key: WriteKey::Field {
+                    source_id: field.source_id,
+                    transform: field.transform,
+                },
+                descending: field.direction == SortDirection::Descending,
+                nulls_first: field.null_order == NullOrder::First,
+            })
+            .collect::<Vec<_>>();
+        let sort_keys = data_file_ordering(&sort_keys, spec).collect::<Vec<_>>();
+        let sorted = order.fields.iter().all(|field| field.source_ids.is_empty())
+            && sort_keys.len() <= file_keys.len()
+            && sort_keys.iter().zip(&file_keys).all(|(a, b)| a == b);
+        let sort_order_id = (order.is_unsorted() || sorted)
+            .then(|| i32::try_from(order.order_id).ok())
+            .flatten();
+        let sorted_by = file_keys
+            .iter()
+            .map_while(|sort| match &sort.key {
+                WriteKey::Field {
+                    source_id,
+                    transform: Transform::Identity,
+                } => {
+                    let path = schema.field_path_by_id(*source_id)?;
+                    let [field] = path.as_slice() else {
+                        return None;
+                    };
+                    Some((field.name.clone(), sort.descending, sort.nulls_first))
+                }
+                _ => None,
+            })
+            .collect();
+        Self {
+            sort_order_id,
+            sorted_by,
+        }
+    }
+}
+
 /// The column a write's input carries for the transformed value of the writer spec's field
 /// at `index`, so the value is computed once for both the exchange and the writer.
 pub fn partition_value_column(index: usize) -> String {

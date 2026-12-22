@@ -53,6 +53,7 @@ mod tests {
     mod metadata_cleanup;
     mod plan_approval;
     mod pruning;
+    mod qualifying_groups;
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_memory;
@@ -63,6 +64,7 @@ mod tests {
     mod tables;
     mod time_travel;
     mod variant_writes;
+    mod view_subquery;
 
     fn create_session() -> Result<SessionContext, Box<dyn std::error::Error>> {
         create_session_of(memory_catalog()?, Arc::default())
