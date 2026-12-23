@@ -19,6 +19,7 @@ use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
     PlanProperties, SendableRecordBatchStream,
@@ -41,6 +42,36 @@ fn file_scan(mut input: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> {
         .downcast_ref::<DataSourceExec>()?
         .data_source()
         .downcast_ref::<FileScanConfig>()
+}
+
+/// How many files the scan of `input`, or the scans of the partitions that it unites, reads.
+fn scanned_files(
+    mut input: &Arc<dyn ExecutionPlan>,
+    mut partition: Option<usize>,
+) -> Option<usize> {
+    while let Some(projection) = input.downcast_ref::<ProjectionExec>() {
+        input = projection.input();
+    }
+    let Some(union) = input.downcast_ref::<UnionExec>() else {
+        let groups = &file_scan(input)?.file_groups;
+        return Some(match partition {
+            Some(index) => groups.get(index).map_or(0, |group| group.len()),
+            None => groups.iter().map(|group| group.len()).sum(),
+        });
+    };
+    let mut files = 0;
+    for input in union.inputs() {
+        if let Some(index) = &mut partition {
+            let partitions = input.output_partitioning().partition_count();
+            if *index < partitions {
+                return scanned_files(input, partition);
+            }
+            *index -= partitions;
+        } else {
+            files += scanned_files(input, None)?;
+        }
+    }
+    Some(files)
 }
 
 /// Manifest counts for a whole-file Parquet scan, optionally behind schema projections.
@@ -377,10 +408,7 @@ impl ExecutionPlan for IcebergMergeMetadataExec {
         }
         let files = match &self.data_file_path {
             Some(_) => Some(1),
-            None => file_scan(&self.input).map(|scan| match args.partition() {
-                Some(index) => scan.file_groups.get(index).map_or(0, |group| group.len()),
-                None => scan.file_groups.iter().map(|group| group.len()).sum(),
-            }),
+            None => scanned_files(&self.input, args.partition()),
         };
         if let (Some(files), Some(name)) = (files, &self.file_column_name)
             && let Ok(index) = self.output_schema.index_of(name)
@@ -512,7 +540,6 @@ mod tests {
     use datafusion::physical_expr::projection::ProjectionExprs;
     use datafusion::physical_plan::collect;
     use datafusion::physical_plan::statistics::StatisticsContext;
-    use datafusion::physical_plan::union::UnionExec;
     use lakeserve_source::datasource::{MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN};
 
     use super::*;
@@ -589,6 +616,19 @@ mod tests {
         ])?;
         assert_eq!(metadata_rows(Arc::clone(&union), None)?, Precision::Absent);
         assert_eq!(metadata_rows(union, Some(1))?, Precision::Absent);
+        Ok(())
+    }
+
+    #[test]
+    fn files_are_counted_in_all_union_branches() -> Result<()> {
+        let files = |names: &[&str]| {
+            let files = names.iter().map(|name| manifest_file(name, 7)).collect();
+            row_level_scan(files, None)
+        };
+        let union = UnionExec::try_new(vec![files(&["a", "b"]), files(&["c"])])?;
+        let count = |partition| scanned_files(&union, partition);
+        assert_eq!(count(None), Some(3));
+        assert_eq!([0, 1, 2].map(|index| count(Some(index))), [Some(1); 3]);
         Ok(())
     }
 
