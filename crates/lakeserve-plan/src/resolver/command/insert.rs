@@ -3,7 +3,7 @@ use std::sync::Arc;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
-use datafusion_common::{Column, DFSchema};
+use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::{
     BinaryExpr, Expr, LogicalPlan, LogicalPlanBuilder, Operator, UNNAMED_TABLE, col, lit,
 };
@@ -16,6 +16,9 @@ use lakeserve_common_datafusion::catalog::{
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
+use lakeserve_source::append::ProducerCheckpoint;
+use lakeserve_source::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
+use uuid::Uuid;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::command::write::{
@@ -153,9 +156,9 @@ impl PlanResolver<'_> {
                 quote_table_name(&table)
             )));
         };
-        let Some(version) = info
+        let Some((lakehouse_table, version)) = info
             .lakehouse_table
-            .and_then(|context| context.iceberg_schema_version)
+            .and_then(|context| context.schema_version.map(|version| (context, version)))
         else {
             return Ok(None);
         };
@@ -168,7 +171,36 @@ impl PlanResolver<'_> {
             version,
             schema: Arc::new(Schema::new(fields)),
             properties: info.properties,
+            format: info.format,
+            location: info.location,
+            lakehouse_table,
         }))
+    }
+
+    /// The last batch that `producer` committed to `target`.
+    pub async fn producer_checkpoint(
+        &self,
+        target: &AppendSchema,
+        producer: Uuid,
+    ) -> Result<Option<ProducerCheckpoint>> {
+        let info = SourceInfo {
+            paths: target.location.iter().cloned().collect(),
+            lakehouse_table: Some(target.lakehouse_table.clone()),
+            schema: None,
+            constraints: Default::default(),
+            partition_by: vec![],
+            bucket_by: None,
+            sort_order: vec![],
+            options: vec![OptionLayer::TablePropertyList {
+                items: target.properties.clone(),
+            }],
+            read_case_sensitive: self.config.case_sensitive,
+        };
+        self.ctx
+            .extension::<DataSourceRegistry>()?
+            .get_lake_source(&target.format)?
+            .producer_checkpoint(&self.ctx.state(), info, producer)
+            .await
     }
 
     /// The plan that appends `batches`, rows of `schema`, to `table`, matching the table's

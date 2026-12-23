@@ -196,7 +196,8 @@ impl PartialOrd for VendedStorageCredentials {
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub struct CapabilityFingerprint(pub String);
 
-pub type IcebergSchemaVersion = (uuid::Uuid, i32);
+/// A table's ID, which a replacement does not keep, and the ID of its current schema.
+pub type TableSchemaVersion = (uuid::Uuid, i32);
 
 /// The last instant a writer's uploaded files may be submitted for publication (Unix millis).
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -242,7 +243,7 @@ pub struct LakehouseExecutionContext {
     pub rest_session: Option<IcebergRestTableSessionRef>,
     pub capability_fingerprint: CapabilityFingerprint,
     #[serde(skip)]
-    pub iceberg_schema_version: Option<IcebergSchemaVersion>,
+    pub schema_version: Option<TableSchemaVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[educe(PartialEq(ignore), Hash(ignore), PartialOrd(ignore))]
     pub publish_deadline: Option<PublishDeadline>,
@@ -300,6 +301,13 @@ impl LakehouseTableBinding {
 }
 
 impl LakehouseExecutionContext {
+    /// Whether the table's storage is read with credentials issued to the caller's session.
+    pub fn has_session_credentials(&self) -> bool {
+        self.rest_session.as_ref().is_some_and(|session| {
+            session.storage_credential_count > 0 || session.vended_credentials.get().is_some()
+        })
+    }
+
     pub fn catalog_table_context(
         catalog_provider_id: CatalogProviderId,
         catalog_table: Vec<String>,
@@ -343,7 +351,7 @@ impl LakehouseExecutionContext {
             access_session: None,
             rest_session: None,
             capability_fingerprint: CapabilityFingerprint(fingerprint),
-            iceberg_schema_version: None,
+            schema_version: None,
             publish_deadline: None,
         }
     }

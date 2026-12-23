@@ -8,6 +8,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- Data files that an Iceberg table with a sort order writes declare the order in their Parquet
+  footers (`sorting_columns`), and set `sort_order_id` only when their rows follow the table's
+  order. Files that a merge-on-read `UPDATE` or `MERGE` writes, in the order of their position
+  deletes, no longer claim the table's sort order. See
+  [Sorted tables](docs/iceberg.md#sorted-tables).
+
 - The join reorder prices the files and row groups that a join's dynamic filter lets
   the scans of its probe side skip, from the key bounds that planning reads in the files'
   footers. A small dimension whose keys lie in a narrow range, such as a few days of dates,
@@ -159,6 +165,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   have kept. Such bounds now count as their midnight, as the Iceberg spec defines and Apache
   iceberg-rust and PyIceberg read them. A day that `timestamp_ns` cannot hold, such as 9999-12-31,
   fails with an error where its value is read.
+- The join order now counts the rows that a join matches on its keys, not only those left
+  by its other conditions. A join whose range condition drops almost every match, such as
+  sales joined to each week's inventory before the week is known, looked cheap and could
+  run far too early. TPC-DS q72 again joins the week first.
 - Under memory pressure, query threads now help return pages that other threads
   freed. Previously those pages could stay resident long enough for the server
   to cancel a later query that would fit on its own.
@@ -268,6 +278,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- A server built with extra sources can buffer small inserts into their tables as it does for
+  Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
+  implements one append call. See
+  [Sources that take appends](docs/architecture.md#sources-that-take-appends).
+
 - Servers embedding Lakeserve can [run custom scans and partition-local operators on
   workers](docs/cluster.md#extension-operators). A scan defines the units of work that
   the planner must keep together.
@@ -347,13 +362,24 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- A query that orders a Parquet path by the sorting columns its files declare, with a
-  `LIMIT` and no `WHERE` clause, reads the files in that order and stops after the rows it
-  needs instead of sorting every row, when their footers prove the order.
+- Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
+  list or cross joined subqueries are, are computed in one pass when only their filters on the
+  same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)
+  lists the conditions. At SF 10 on one server, TPC-DS q88 took a quarter of the time, q9 less
+  than half and q90 two thirds; q28 took two thirds where the table has distinct counts. Set
+  `lakeserve.optimizer.fuse_scalar_aggregates = false` to compute them apart.
+
+- A query that orders a Parquet path or an Iceberg table by the sorting columns its files
+  declare, with a `LIMIT`, reads the files in that order, or backwards for the opposite
+  direction, and stops after the rows it needs instead of sorting every row, when their
+  footers prove the order. A `WHERE` clause that only bounds the leading sort column
+  qualifies, and on a single server any `WHERE` clause does. Files whose keys overlap qualify
+  when they form at most as many chains of files that do not as the target partitions.
   [Sorted files](docs/sql-data-sources.md#sorted-files) lists the conditions. Over 16 million
-  sorted rows on one server, top-10 queries took about a fifth less time, and queries with
-  `LIMIT 1000000` or `OFFSET 5000000` 12 to 24 times less. On a cluster these scans run on the
-  coordinator. Set `datafusion.optimizer.enable_sort_pushdown = false` to keep the sort.
+  sorted rows on one server, `ORDER BY ts DESC` with `LIMIT 1000000` or `OFFSET 5000000` took 18
+  to 27 times less time and a descending top 10 about 30% less. Over a sorted Iceberg table the
+  same large limits took 6 to 8 times less. On a cluster these scans run on the coordinator. Set
+  `datafusion.optimizer.enable_sort_pushdown = false` to keep the sort.
 
 - Planning a query over unchanged local Parquet files whose footers are cached reuses what
   it derived from each footer, the schema it inferred, the statistics it merged and each

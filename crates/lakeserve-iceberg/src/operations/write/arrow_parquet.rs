@@ -37,7 +37,7 @@ use parquet::arrow::async_writer::AsyncFileWriter;
 use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
 use parquet::basic::{LogicalType, Type as PhysicalType};
 use parquet::errors::ParquetError;
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{ParquetMetaData, SortingColumn};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{SchemaDescriptor, Type, TypePtr};
@@ -1134,6 +1134,50 @@ impl<W: AsyncFileWriter + Send + 'static> ArrowParquetWriter<W> {
         };
         Ok((file, meta, index))
     }
+}
+
+/// `props` declaring, as the `sorting_columns` of each row group, that the rows of a file of
+/// `schema` are sorted by `sorted_by`: top-level columns by name, with whether each sorts
+/// descending and places NULLs first. The declaration names each column's leaf in the file's
+/// Parquet schema, and ends before a column without a leaf of its own.
+pub(crate) fn with_sorting_columns(
+    schema: &datafusion::arrow::datatypes::Schema,
+    props: WriterProperties,
+    sorted_by: &[(String, bool, bool)],
+) -> Result<WriterProperties, String> {
+    if sorted_by.is_empty() {
+        return Ok(props);
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| storage_field(field))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let storage_schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    let parquet_schema = parquet_schema(&storage_schema, &props)?;
+    let columns = sorted_by
+        .iter()
+        .map_while(|(name, descending, nulls_first)| {
+            let index = parquet_schema.columns().iter().position(|column| {
+                column.path().parts() == std::slice::from_ref(name) && column.max_rep_level() == 0
+            })?;
+            Some(SortingColumn {
+                column_idx: i32::try_from(index).ok()?,
+                descending: *descending,
+                nulls_first: *nulls_first,
+            })
+        })
+        .collect::<Vec<_>>();
+    if columns.is_empty() {
+        return Ok(props);
+    }
+    Ok(props
+        .into_builder()
+        .set_sorting_columns(Some(columns))
+        .build())
 }
 
 fn parquet_schema(

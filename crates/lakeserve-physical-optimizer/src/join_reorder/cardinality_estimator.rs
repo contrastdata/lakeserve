@@ -45,6 +45,10 @@ pub struct SetStatistics {
     /// and joined again would make each set above a very selective join several times larger
     /// than expected, the more so the earlier the join, and the reorder would put it last.
     expected: f64,
+    /// The pairs of rows that the equalities of the join that made the set are expected to match
+    /// (see [`Joined::pairs`]), at least `expected`. The rows of a set are those of every order
+    /// that joins it; the pairs are those of the order it was joined in.
+    pairs: f64,
 }
 
 impl SetStatistics {
@@ -59,6 +63,7 @@ impl SetStatistics {
             },
             lineage: vec![],
             expected: expected(rows),
+            pairs: expected(rows),
         }
     }
 
@@ -74,6 +79,12 @@ impl SetStatistics {
         self.expected
     }
 
+    /// The pairs of rows that the join that made the set matches on its equalities, of which its
+    /// filter keeps the rows of the set (see [`SetStatistics::pairs`]).
+    pub fn pairs(&self) -> f64 {
+        self.pairs.max(self.expected)
+    }
+
     /// The expected rows as a fraction of the counted ones: below one where the count was clamped
     /// up to a row, about one otherwise.
     fn fraction(&self) -> f64 {
@@ -85,20 +96,33 @@ impl SetStatistics {
         }
     }
 
-    /// These statistics, expecting `expected` rows of the ones they count.
-    pub fn expecting(self, expected: f64) -> Self {
-        Self {
-            expected: self::expected(expected),
-            ..self
+    /// The pairs of rows the join that made the set matches, where it holds `expected` rows
+    /// instead. More rows than the estimate take as many more pairs. Fewer may be of a filter
+    /// that keeps fewer pairs as well as of keys that match fewer, so they leave the pairs of a
+    /// filter as they are: a join is not cheap for what it drops after matching it.
+    fn pairs_of(&self, expected: f64) -> f64 {
+        if self.pairs <= self.expected {
+            expected
+        } else if self.expected > 0.0 {
+            self.pairs * (expected / self.expected).max(1.0)
+        } else {
+            self.pairs.max(expected)
         }
     }
 
     /// These statistics of `rows` rows, as an operator that keeps `rows` of them has them: what
-    /// the history observed of a set, or its corrected estimate.
+    /// the history observed of a set.
     pub fn with_rows(&self, rows: f64) -> Self {
+        self.with_expected(rows, rows)
+    }
+
+    /// These statistics of `rows` rows, of which `expected` are expected: a corrected estimate.
+    pub fn with_expected(&self, rows: f64, expected: f64) -> Self {
+        let expected = self::expected(expected);
         Self {
             statistics: scaled_statistics(&self.statistics, count(rows)),
-            expected: expected(rows),
+            pairs: self.pairs_of(expected),
+            expected,
             ..self.clone()
         }
     }
@@ -254,6 +278,7 @@ impl CardinalityEstimator {
         let Joined {
             rows,
             expected,
+            pairs,
             columns: column_statistics,
         } = join_statistics(
             join_type,
@@ -268,6 +293,7 @@ impl CardinalityEstimator {
             Joined {
                 rows,
                 expected: rows as f64,
+                pairs: rows as f64,
                 columns,
             }
         });
@@ -283,6 +309,7 @@ impl CardinalityEstimator {
             JoinType::Full => (1.0, 1.0),
         };
         let expected = expected * left_fraction * right_fraction;
+        let pairs = pairs * left_fraction * right_fraction;
         let keeps_left = !matches!(
             join_type,
             JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
@@ -317,6 +344,7 @@ impl CardinalityEstimator {
             },
             lineage,
             expected,
+            pairs,
         }
     }
 
@@ -495,6 +523,7 @@ fn leaf_statistics(relation: &RelationNode, columns: &[usize]) -> SetStatistics 
     let rows = rows.unwrap_or_else(|| count(relation.initial_cardinality));
     SetStatistics {
         expected: rows as f64,
+        pairs: rows as f64,
         columns: columns
             .iter()
             .map(|&index| (relation.relation_id, index))
@@ -830,5 +859,27 @@ mod tests {
             Precision::Inexact(10)
         );
         Ok(())
+    }
+
+    #[test]
+    fn the_pairs_a_join_matches_follow_what_is_observed_of_its_rows() {
+        let set = SetStatistics {
+            pairs: 1000.0,
+            ..SetStatistics::of_rows(100.0)
+        };
+        // More rows than estimated take as many more pairs, and fewer may be the filter's doing.
+        assert_eq!(set.with_rows(200.0).pairs(), 2000.0);
+        assert_eq!(set.with_rows(10.0).pairs(), 1000.0);
+        assert_eq!(set.with_rows(0.0).pairs(), 1000.0);
+        // A set counted as a row and expected to hold less has the pairs of what it expects.
+        let set = SetStatistics {
+            pairs: 1.0,
+            ..SetStatistics::of_rows(1.0).with_expected(1.0, 0.1)
+        };
+        assert_eq!(set.with_expected(2.0, 0.2).pairs(), 2.0);
+        // Without a filter the pairs are the rows.
+        let set = SetStatistics::of_rows(100.0);
+        assert_eq!(set.with_rows(10.0).pairs(), 10.0);
+        assert_eq!(set.with_expected(1000.0, 900.0).pairs(), 900.0);
     }
 }

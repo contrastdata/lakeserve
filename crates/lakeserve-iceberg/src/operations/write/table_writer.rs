@@ -736,7 +736,11 @@ impl IcebergTableWriter {
             .to_string();
         let output = ParquetObjectSink::new(Arc::clone(&self.store), path, self.memory.output());
         let pages = self.memory.new_pages();
-        let mut properties = self.config.writer_properties.clone();
+        let mut properties = super::arrow_parquet::with_sorting_columns(
+            schema.as_ref(),
+            self.config.writer_properties.clone(),
+            &self.config.sorted_by,
+        )?;
         for key in &self.lookup_dictionary {
             properties = super::encoding::lookup_dictionary(properties, key, sample);
         }

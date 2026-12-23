@@ -8,6 +8,7 @@ mod frequent_items;
 mod functions_nested_utils;
 mod functions_utils;
 mod hll_sketch;
+pub mod infallible;
 mod kll;
 pub mod scalar;
 mod schema_inference;

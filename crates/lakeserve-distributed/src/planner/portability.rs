@@ -304,6 +304,7 @@ pub(crate) static OPERATORS: &[Entry] = &[
         .split(Split::PerPartition)
         .effects(Effects::Staged),
     // Operators that act at once: the coordinator runs them.
+    immediate(&["AppendExec"]),
     immediate(&["BarrierExec"]),
     immediate(&["CatalogCommandExec"]),
     immediate(&["DataSinkExec"]),
@@ -383,6 +384,8 @@ pub(crate) static OPERATORS: &[Entry] = &[
     Entry::new(&["RangeExec"]),
     Entry::new(&["RecursiveQueryExec"]),
     Entry::new(&["RemoteDataSourceExec"]),
+    // Over a scan that reads its files in order, which stays where it was planned.
+    Entry::new(&["ReverseRunsExec"]),
     Entry::new(&["RowFetchExec"]),
     Entry::new(&["ScalarSubqueryExec"]),
     Entry::new(&["SchemaPivotExec"]),

@@ -2,6 +2,7 @@
 //! `sortWithinPartitions`, explicit repartitioning, `show` and the row-level writes of `DELETE`,
 //! `UPDATE` and `MERGE`. `lakeserve-physical-plan` holds their execution plans.
 
+pub mod append;
 pub mod barrier;
 pub mod merge;
 pub mod monotonic_id;

@@ -27,8 +27,8 @@ use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
-use lakeserve_iceberg::producer::{Checkpoint, ProducerBatch, checkpoint};
 use lakeserve_plan::resolver::PlanResolver;
+use lakeserve_source::append::{ProducerBatch, ProducerCheckpoint};
 use serde_json::json;
 use tonic::Status;
 use uuid::Uuid;
@@ -155,7 +155,7 @@ async fn execute(
     let config = ctx.extension::<SparkSession>()?.plan_config()?;
     let ineligible = || {
         bad(format!(
-            "{} is not an Iceberg table of a catalog, which ingest appends to",
+            "{} is not a table that ingest can append to, such as an Iceberg table of a catalog",
             table.join(".")
         ))
     };
@@ -168,7 +168,7 @@ async fn execute(
     let uuid = target.version.0;
     let id = match operation {
         Operation::Status(producer) => {
-            let last = checkpoint(&ctx, table, uuid, &target.properties, producer).await?;
+            let last = resolver.producer_checkpoint(&target, producer).await?;
             return Ok(json!({
                 "table_uuid": uuid, "producer": producer,
                 "checkpoint": last.map(|c| json!({"sequence": c.sequence, "rows": c.rows, "snapshot_id": c.snapshot_id})),
@@ -183,7 +183,7 @@ async fn execute(
         if id.table_uuid != uuid {
             return Err(conflict("table UUID does not match producer target"));
         }
-        let last = checkpoint(&ctx, table, uuid, &target.properties, id.producer).await?;
+        let last = resolver.producer_checkpoint(&target, id.producer).await?;
         match last {
             Some(c) if id.sequence == c.sequence => replay = Some(c),
             Some(c) if c.sequence.checked_add(1) == Some(id.sequence) => {}
@@ -223,7 +223,7 @@ async fn execute(
     // when its caller disconnects during a synchronous decode.
     enum Decoded {
         Append(Vec<RecordBatch>),
-        Replay(Checkpoint),
+        Replay(ProducerCheckpoint),
     }
     let (decoded, upload) = run_as_work(&work, size, move || {
         let data = data.contiguous(&mut upload)?;
