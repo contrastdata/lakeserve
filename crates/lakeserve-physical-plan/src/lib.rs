@@ -2,6 +2,7 @@
 //! catalog commands, lake procedures, scalar subqueries evaluated one at a time and data sources
 //! wrapped for the plans sent to workers.
 
+pub mod append;
 pub mod barrier;
 pub mod catalog_command;
 pub mod coalesce;

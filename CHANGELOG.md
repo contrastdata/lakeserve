@@ -273,6 +273,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- A server built with extra sources can buffer small inserts into their tables as it does for
+  Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
+  implements one append call. See
+  [Sources that take appends](docs/architecture.md#sources-that-take-appends).
+
 - Servers embedding Lakeserve can [run custom scans and partition-local operators on
   workers](docs/cluster.md#extension-operators). A scan defines the units of work that
   the planner must keep together.

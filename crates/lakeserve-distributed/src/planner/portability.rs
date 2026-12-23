@@ -304,6 +304,7 @@ pub(crate) static OPERATORS: &[Entry] = &[
         .split(Split::PerPartition)
         .effects(Effects::Staged),
     // Operators that act at once: the coordinator runs them.
+    immediate(&["AppendExec"]),
     immediate(&["BarrierExec"]),
     immediate(&["CatalogCommandExec"]),
     immediate(&["DataSinkExec"]),

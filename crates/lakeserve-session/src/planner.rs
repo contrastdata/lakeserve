@@ -38,6 +38,7 @@ use lakeserve_common_datafusion::logical_rewriter::{LogicalRewriter, rewrite_pla
 use lakeserve_data_source::formats::noop::NoopPhysicalPlanner;
 use lakeserve_data_source::listing::planner::ListingPhysicalPlanner;
 use lakeserve_iceberg::IcebergPhysicalPlanner;
+use lakeserve_logical_plan::append::AppendNode;
 use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_logical_plan::monotonic_id::MonotonicIdNode;
 use lakeserve_logical_plan::range::RangeNode;
@@ -49,6 +50,7 @@ use lakeserve_logical_plan::schema_pivot::SchemaPivotNode;
 use lakeserve_logical_plan::show_string::ShowStringNode;
 use lakeserve_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 use lakeserve_logical_plan::spark_partition_id::SparkPartitionIdNode;
+use lakeserve_physical_plan::append::AppendExec;
 use lakeserve_physical_plan::barrier::BarrierExec;
 use lakeserve_physical_plan::catalog_command::CatalogCommandExec;
 use lakeserve_physical_plan::lake_procedure::LakeProcedureExec;
@@ -492,6 +494,16 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 node.root_placement(),
             )?;
             Arc::new(procedure)
+        } else if let Some(node) = node.as_any().downcast_ref::<AppendNode>() {
+            let [input] = physical_inputs else {
+                return internal_err!("Append requires exactly one physical input");
+            };
+            Arc::new(AppendExec::new(
+                Arc::clone(input),
+                Arc::clone(node.table()),
+                node.output(),
+                node.producers().to_vec(),
+            ))
         } else if let Some(_node) = node.as_any().downcast_ref::<BarrierNode>() {
             let (plan, preconditions) = physical_inputs.split_last().ok_or_else(|| {
                 datafusion_common::DataFusionError::Internal(format!(

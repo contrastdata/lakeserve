@@ -301,7 +301,7 @@ impl PlanResolver<'_> {
                     let current = info
                         .as_mut()
                         .and_then(|i| i.lakehouse_table.as_mut())
-                        .and_then(|context| context.iceberg_schema_version.as_mut());
+                        .and_then(|context| context.schema_version.as_mut());
                     let Some(current) = current.filter(|v| v.0 == version.0) else {
                         return Err(PlanError::analysis(format!(
                             "[TABLE_OR_VIEW_NOT_FOUND] The table {} was dropped or replaced",
@@ -313,7 +313,7 @@ impl PlanResolver<'_> {
                 if !insert_partition.is_empty()
                     && let Some(context) = info.as_mut().and_then(|i| i.lakehouse_table.as_mut())
                 {
-                    context.iceberg_schema_version = None;
+                    context.schema_version = None;
                 }
 
                 // Return early if the target exists and the mode says to skip
@@ -734,8 +734,15 @@ impl PlanResolver<'_> {
                 // (e.g. `CREATE TABLE t USING fmt`), the catalog stores an empty column list.
                 // Discover the schema from the data source so that write operations
                 // (INSERT INTO) can validate the input schema.
-                if columns.is_empty() || format.eq_ignore_ascii_case("iceberg") {
-                    let registry = self.ctx.extension::<DataSourceRegistry>().map_err(|e| {
+                // A format that owns its schema is always asked.
+                let registry = self.ctx.extension::<DataSourceRegistry>();
+                let owns_schema = registry
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.get_lake_source_if_supported(&format).ok().flatten())
+                    .is_some_and(|source| source.owns_schema());
+                if columns.is_empty() || owns_schema {
+                    let registry = registry.map_err(|e| {
                         PlanError::invalid(format!(
                             "failed to access source registry for table `{table:?}`: {e}",
                         ))
@@ -771,7 +778,7 @@ impl PlanResolver<'_> {
                                 ))
                             })?;
                         columns = Self::merge_format_columns(columns, metadata.schema.as_ref());
-                        lakehouse_table.iceberg_schema_version = metadata.iceberg_schema_version;
+                        lakehouse_table.schema_version = metadata.schema_version;
                         Self::use_column_names(
                             &columns,
                             &mut partition_by,

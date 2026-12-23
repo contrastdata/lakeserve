@@ -3625,7 +3625,7 @@ async fn appends_to_a_table_with_vended_credentials_do_not_enter_the_shared_buff
                 .get()
                 .is_some()
         );
-        target.iceberg_schema_version = Some((uuid::Uuid::new_v4(), 0));
+        target.schema_version = Some((uuid::Uuid::new_v4(), 0));
         let plan = IcebergLakeSource
             .create_writer(
                 &SessionContext::new().state(),
