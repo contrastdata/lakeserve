@@ -1452,6 +1452,83 @@ fn test_round_trip_parquet_adaptive_row_filters() -> Result<()> {
     Ok(())
 }
 
+/// The readers of a worker's scan are given the size hint of the scan's options, so that they
+/// read a file's footer and page index at once.
+#[tokio::test]
+async fn test_worker_parquet_readers_get_the_metadata_size_hint() -> Result<()> {
+    use std::sync::Mutex;
+
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::ParquetFileReaderFactory;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::parquet::arrow::async_reader::AsyncFileReader;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::prelude::SessionConfig;
+    use futures::TryStreamExt;
+    use lakeserve_common_datafusion::scan::ParquetReaderFactoryProvider;
+
+    /// Notes the hint of each reader it is asked for, and creates none.
+    #[derive(Debug, Default)]
+    struct Hints(Mutex<Vec<Option<usize>>>);
+
+    impl ParquetFileReaderFactory for Hints {
+        fn create_reader(
+            &self,
+            _partition_index: usize,
+            _file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            _metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            if let Ok(mut hints) = self.0.lock() {
+                hints.push(metadata_size_hint);
+            }
+            plan_err!("no reader")
+        }
+    }
+
+    let url = ObjectStoreUrl::parse("s3://bucket")?;
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+    for hint in [Some(4096), None] {
+        let mut options = TableParquetOptions::default();
+        options.global.metadata_size_hint = hint;
+        let source = ParquetSource::new(Arc::clone(&schema)).with_table_parquet_options(options);
+        let config = FileScanConfigBuilder::new(url.clone(), Arc::new(source))
+            .with_file(PartitionedFile::new("a.parquet", 100_000))
+            .build();
+        let codec = RemoteExecutionCodec;
+        let bytes = crate::proto::encode_remote_physical_plan(
+            &codec,
+            DataSourceExec::from_data_source(config),
+        )?;
+
+        let hints = Arc::new(Hints::default());
+        let factory = Arc::clone(&hints);
+        let provider = ParquetReaderFactoryProvider {
+            create: Arc::new(move |_, _, _| Arc::clone(&factory) as _),
+            manages_io: false,
+            large_scans: None,
+            bytes_in_flight: None,
+            read_room: None,
+            cached_bytes: None,
+            probe_cache: None,
+        };
+        let worker = TaskContext::default()
+            .with_session_config(SessionConfig::new().with_extension(Arc::new(provider)));
+        worker.runtime_env().register_object_store(
+            url.as_ref(),
+            Arc::new(object_store::memory::InMemory::new()),
+        );
+        let decoded = crate::proto::decode_remote_physical_plan(&worker, &codec, &bytes)?;
+        let read = decoded.execute(0, Arc::new(worker))?;
+        assert!(read.try_collect::<Vec<_>>().await.is_err());
+        assert_eq!(
+            hints.0.lock().map(|h| h.clone()).unwrap_or_default(),
+            [hint]
+        );
+    }
+    Ok(())
+}
+
 /// The summaries of a join's keys that stand in for its filter in a build evaluated after it
 /// reach workers with the build's scan.
 #[test]
