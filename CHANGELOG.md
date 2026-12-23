@@ -362,6 +362,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Spark Connect clients on the same machine or private network receive results uncompressed.
+  PySpark accepts gzip on every call, and compressing kept one core busy: 10 million rows of
+  three numbers took 4.9 s to deliver, and now take 0.2 s. Clients elsewhere still receive
+  compressed results. Set `spark.response_compression = always` to compress for all of them,
+  for example if clients connect through a VPN slower than about 450 Mbit/s.
+
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
   same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)

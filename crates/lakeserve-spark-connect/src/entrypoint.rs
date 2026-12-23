@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -7,7 +8,7 @@ use std::time::Duration;
 use datafusion::common::Result;
 use futures::future::BoxFuture;
 use lakeserve_common::actor::ActorSystem;
-use lakeserve_common::config::{AppConfig, GRPC_MAX_MESSAGE_LENGTH_DEFAULT};
+use lakeserve_common::config::{AppConfig, GRPC_MAX_MESSAGE_LENGTH_DEFAULT, ResponseCompression};
 use lakeserve_common::runtime::RuntimeHandle;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_maintenance_service::MaintenanceService;
@@ -201,6 +202,10 @@ where
             .accept_compressed(CompressionEncoding::Zstd)
             .send_compressed(CompressionEncoding::Gzip)
             .send_compressed(CompressionEncoding::Zstd);
+        let service = ResponseEncoding {
+            inner: service,
+            compression: config.spark.response_compression,
+        };
         let descriptors = Some(crate::spark::connect::FILE_DESCRIPTOR_SET);
         // gRPC health stays open to load balancers; reflection, which lists the services to any
         // client, is served only by a server without a password.
@@ -296,6 +301,69 @@ where
     result.map_err(Into::into)
 }
 
+/// A gRPC service that compresses its responses only for the clients that `compression` names.
+///
+/// The gRPC library compresses a call's responses if the call says that it accepts that, as gRPC
+/// clients do whatever the network, and does so message by message on one thread.
+#[derive(Clone)]
+struct ResponseEncoding<S> {
+    inner: S,
+    compression: ResponseCompression,
+}
+
+impl<S: NamedService> NamedService for ResponseEncoding<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S: Service<Request<Body>>> Service<Request<Body>> for ResponseEncoding<S> {
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        let compresses = match self.compression {
+            ResponseCompression::Always => true,
+            ResponseCompression::Never => false,
+            ResponseCompression::Auto => !is_near(&request),
+        };
+        if !compresses {
+            request.headers_mut().remove("grpc-accept-encoding");
+        }
+        self.inner.call(request)
+    }
+}
+
+/// Whether the client that sent `request` is on this machine or a private network, which takes
+/// bytes faster than one thread compresses them. The address of a proxy says nothing of its
+/// clients.
+fn is_near(request: &Request<Body>) -> bool {
+    let forwarded = ["forwarded", "x-forwarded-for"]
+        .iter()
+        .any(|header| request.headers().contains_key(*header));
+    !forwarded && source(request).is_some_and(is_near_address)
+}
+
+fn is_near_address(address: IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => {
+            address.is_loopback() || address.is_private() || address.is_link_local()
+        }
+        IpAddr::V6(address) => {
+            address.is_loopback() || address.is_unique_local() || address.is_unicast_link_local()
+        }
+    }
+}
+
+/// The address that `request` came from.
+fn source(request: &Request<Body>) -> Option<IpAddr> {
+    let connection = request.extensions().get::<TcpConnectInfo>()?;
+    Some(connection.remote_addr()?.ip())
+}
+
 /// A gRPC service for clients that present the password, which is checked before the request's
 /// body is read: a call without it fails with `UNAUTHENTICATED`, and one whose password is not
 /// checked, as too many have been tried, with `UNAVAILABLE`, which Spark Connect clients retry
@@ -336,11 +404,7 @@ where
             let entry = |key: &str| headers.get(key).and_then(|value| value.to_str().ok());
             presented(entry("authorization"), entry("password"))
         };
-        let source = request
-            .extensions()
-            .get::<TcpConnectInfo>()
-            .and_then(TcpConnectInfo::remote_addr)
-            .map(|address| address.ip());
+        let source = source(&request);
         Box::pin(async move {
             match authenticator.check(plain, source).await {
                 Verdict::Admitted => inner.call(request).await,
@@ -386,4 +450,83 @@ async fn interrupt_executions(sessions: &SessionManager) -> usize {
         .into_iter()
         .filter(|interrupted| *interrupted)
         .count()
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use std::future::{Ready, ready};
+    use std::net::SocketAddr;
+
+    use super::*;
+
+    /// Answers whether the request still accepts compressed responses.
+    #[derive(Clone)]
+    struct Accepts;
+
+    impl Service<Request<Body>> for Accepts {
+        type Response = bool;
+        type Error = Infallible;
+        type Future = Ready<Result<bool, Infallible>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: Request<Body>) -> Self::Future {
+            ready(Ok(request.headers().contains_key("grpc-accept-encoding")))
+        }
+    }
+
+    async fn compresses(
+        compression: ResponseCompression,
+        client: Option<&str>,
+        header: Option<&'static str>,
+    ) -> bool {
+        let mut request = Request::new(Body::empty());
+        let headers = request.headers_mut();
+        headers.insert("grpc-accept-encoding", "gzip".parse().unwrap());
+        if let Some(header) = header {
+            headers.insert(header, "for=10.0.0.1".parse().unwrap());
+        }
+        if let Some(client) = client {
+            request.extensions_mut().insert(TcpConnectInfo {
+                local_addr: None,
+                remote_addr: Some(SocketAddr::new(client.parse().unwrap(), 50051)),
+            });
+        }
+        let inner = Accepts;
+        let mut service = ResponseEncoding { inner, compression };
+        service.call(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn responses_are_compressed_for_distant_clients() {
+        use ResponseCompression::{Always, Auto, Never};
+
+        for near in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.9",
+            "192.168.1.5",
+            "::ffff:10.1.2.3",
+            "169.254.0.7",
+            "fd00::12",
+            "fe80::1",
+        ] {
+            assert!(!compresses(Auto, Some(near), None).await, "{near}");
+            assert!(compresses(Always, Some(near), None).await, "{near}");
+            // A proxy near the server, which can serve clients anywhere.
+            for header in ["forwarded", "x-forwarded-for"] {
+                assert!(compresses(Auto, Some(near), Some(header)).await, "{near}");
+            }
+        }
+        for distant in ["8.8.8.8", "172.32.0.1", "::ffff:8.8.8.8", "2001:db8::1"] {
+            assert!(compresses(Auto, Some(distant), None).await, "{distant}");
+            assert!(!compresses(Never, Some(distant), None).await, "{distant}");
+        }
+        assert!(compresses(Auto, None, None).await);
+    }
 }
