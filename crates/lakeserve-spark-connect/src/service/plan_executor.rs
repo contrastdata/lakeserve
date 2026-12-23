@@ -14,7 +14,7 @@ use lakeserve_common_datafusion::history::timed;
 use lakeserve_common_datafusion::scan::ScanBytes;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
-use lakeserve_plan::{plan_replannable, resolve_logical_plan};
+use lakeserve_plan::{plan_statement, statement_plan};
 use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
 
@@ -225,26 +225,39 @@ async fn handle_execute_plan(
                 let span = Span::enter_with_parent("JobRunner::execute", &span);
                 return Ok(service.runner().execute(ctx, plan).in_span(span).await?);
             }
-            let named = resolve_logical_plan(ctx, spark.plan_config()?, plan).await?;
-            // An append of the statement's own rows may be committed with others.
-            if let Some(stream) = insert::buffered(ctx, &named.plan, execution).await? {
-                return Ok(stream);
-            }
             // Reuse the large-request planning identity for execution so planning CPU time counts
             // toward the statement's own fair share, unless the session already carries a `Work`.
-            let request_ctx = lakeserve_memory::current()
-                .and_then(|memory| memory.work().cloned())
-                .filter(|_| {
-                    ctx.state_ref()
-                        .read()
-                        .config()
-                        .get_extension::<lakeserve_memory::Work>()
-                        .is_none()
-                })
-                .map(|work| crate::insert::with_work(ctx, &work));
+            let with_request = || {
+                lakeserve_memory::current()
+                    .and_then(|memory| memory.work().cloned())
+                    .filter(|_| {
+                        ctx.state_ref()
+                            .read()
+                            .config()
+                            .get_extension::<lakeserve_memory::Work>()
+                            .is_none()
+                    })
+                    .map(|work| crate::insert::with_work(ctx, &work))
+            };
+            // A query keeps the state it is planned in from its logical plan on.
+            let mut request_ctx = match &plan {
+                spec::Plan::Query(_) => with_request(),
+                spec::Plan::Command(_) => None,
+            };
+            let config = spark.plan_config()?;
+            let plan = statement_plan(request_ctx.as_ref().unwrap_or(ctx), config, plan).await?;
+            // An append of the statement's own rows may be committed with others.
+            if let Some(resolved) = plan.resolved()
+                && let Some(stream) = insert::buffered(ctx, resolved, execution).await?
+            {
+                return Ok(stream);
+            }
+            if request_ctx.is_none() {
+                request_ctx = with_request();
+            }
             let run_ctx = request_ctx.as_ref().unwrap_or(ctx);
             // A run that fails for memory runs again on the plan made then, from what it saw.
-            let (plan, replan, scope, validation) = plan_replannable(run_ctx, named).await?;
+            let (plan, replan, scope, validation) = plan_statement(run_ctx, plan).await?;
             let span = Span::enter_with_parent("JobRunner::execute", &span);
             // The runner decides what to evaluate first, prune and distribute by the estimates
             // the query was planned with.
