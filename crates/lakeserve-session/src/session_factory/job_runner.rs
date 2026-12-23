@@ -168,6 +168,10 @@ impl JobRunner for RuntimeJobRunner {
             .await
     }
 
+    fn can_place_buffered_write(&self, config: &SessionConfig, bytes: u64) -> bool {
+        self.inner.can_place_buffered_write(config, bytes)
+    }
+
     fn topology(&self) -> Arc<Topology> {
         self.inner.topology()
     }

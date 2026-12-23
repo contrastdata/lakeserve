@@ -2,12 +2,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::Result;
+use datafusion::common::{Result, exec_datafusion_err, exec_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::spill_file::SpillFile;
-use datafusion::physical_plan::SpillManager;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{ExecutionPlan, SpillManager};
 use futures::StreamExt;
 use lakeserve_iceberg::operations::write::uncommitted::UncommittedFiles;
 use lakeserve_iceberg::physical_plan::action_schema::decode_actions_and_meta_from_batch;
@@ -27,6 +27,8 @@ pub(crate) struct WriteOutput {
     runtime: Arc<RuntimeEnv>,
     files: VecDeque<Held>,
     completions: WriterCompletions,
+    expected_rows: Option<u64>,
+    rows: u64,
     /// The data and delete files the output holds names: deleted unless it is passed on, as
     /// nothing else will commit them.
     written: UncommittedFiles,
@@ -39,8 +41,22 @@ impl WriteOutput {
             runtime,
             files: VecDeque::new(),
             completions: WriterCompletions::default(),
+            expected_rows: None,
+            rows: 0,
             written: UncommittedFiles::default(),
         }
+    }
+
+    /// A buffered append has already fitted its rows to the table. Every input
+    /// row must be accounted for, including after a replay on another worker.
+    pub(crate) fn expect_buffered(
+        &mut self,
+        stage: &Arc<dyn ExecutionPlan>,
+        rows: u64,
+    ) -> Result<()> {
+        self.completions = WriterCompletions::for_plan(stage)?;
+        self.expected_rows = Some(rows);
+        Ok(())
     }
 
     pub(crate) fn push(&mut self, batch: &RecordBatch) -> Result<()> {
@@ -49,6 +65,12 @@ impl WriteOutput {
         self.written.add_located(&self.runtime, &delete_files);
         for meta in metadata {
             self.completions.observe(&meta)?;
+            if self.expected_rows.is_some() {
+                self.rows = self
+                    .rows
+                    .checked_add(meta.row_count)
+                    .ok_or_else(|| exec_datafusion_err!("buffered writer row count overflow"))?;
+            }
         }
         if !self.runtime.disk_manager.tmp_files_enabled() {
             if batch.num_rows() > 0 {
@@ -65,6 +87,14 @@ impl WriteOutput {
 
     pub(crate) fn finish(mut self) -> Result<SendableRecordBatchStream> {
         self.completions.finish()?;
+        if let Some(expected) = self.expected_rows
+            && self.rows != expected
+        {
+            return exec_err!(
+                "buffered writer returned {} rows for {expected} input rows",
+                self.rows
+            );
+        }
         self.written.hand_on();
         let schema = Arc::clone(self.manager.schema());
         let stream = futures::stream::try_unfold(
@@ -94,7 +124,8 @@ impl WriteOutput {
     /// Forgets the output of an attempt that is run again, and deletes its files.
     pub(crate) fn reset(&mut self) {
         self.files.clear();
-        self.completions = WriterCompletions::default();
+        self.completions.reset();
+        self.rows = 0;
         self.written = UncommittedFiles::default();
     }
 }
@@ -123,6 +154,7 @@ mod tests {
         let batch = |partition| {
             encode_commit_meta(CommitMeta {
                 writer_id: "writer".into(),
+                row_count: 3,
                 writer_partition: partition,
                 writer_partitions: 2,
                 ..Default::default()
@@ -133,7 +165,16 @@ mod tests {
         output = WriteOutput::new(manager.clone(), session.runtime_env());
         output.push(&batch(0)?)?;
         assert!(output.finish().is_err());
+        // All partition markers alone cannot prove a complete buffered append.
+        for expected in [5, 7] {
+            output = WriteOutput::new(manager.clone(), session.runtime_env());
+            output.expected_rows = Some(expected);
+            output.push(&batch(0)?)?;
+            output.push(&batch(1)?)?;
+            assert!(output.finish().is_err());
+        }
         output = WriteOutput::new(manager, session.runtime_env());
+        output.expected_rows = Some(6);
         output.push(&batch(0)?)?;
         output.reset();
         output.push(&batch(1)?)?;

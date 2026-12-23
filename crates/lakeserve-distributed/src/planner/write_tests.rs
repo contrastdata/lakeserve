@@ -36,8 +36,15 @@ pub(super) fn writer(
     input: Arc<dyn ExecutionPlan>,
     partitioning: Partitioning,
 ) -> Arc<dyn ExecutionPlan> {
+    writer_with_options(input, partitioning, IcebergWriterExecOptions::default())
+}
+
+pub(super) fn writer_with_options(
+    input: Arc<dyn ExecutionPlan>,
+    partitioning: Partitioning,
+    mut options: IcebergWriterExecOptions,
+) -> Arc<dyn ExecutionPlan> {
     let table = "file:///distributed-write/".parse().unwrap();
-    let mut options = IcebergWriterExecOptions::default();
     if matches!(partitioning, Partitioning::Hash(..)) {
         options.requirements.distribution = WriteDistribution::Clustered(vec![WriteKey::Field {
             source_id: 1,

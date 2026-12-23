@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub use receiver::StreamReceiver;
 pub use sender::StreamSender;
 use tokio::runtime::Handle;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::connection::{Connection, Incoming, QUEUE_FRAMES, Sender};
@@ -42,6 +42,9 @@ pub struct ControlFrame {
 }
 
 struct IncomingStream {
+    /// If this task has input, only the peer producing this attempt's output can
+    /// ask for it, once. Dropping the output closes the offer.
+    input: Option<oneshot::Sender<StreamSender>>,
     frames: mpsc::UnboundedSender<MeshResult<Frame>>,
     /// Bytes the peer may still send on the stream.
     allowance: Arc<AtomicI64>,
@@ -232,6 +235,7 @@ impl Mux {
             let _ = frames.send(Err(MeshError::Closed));
         } else {
             let incoming = IncomingStream {
+                input: None,
                 frames,
                 allowance: Arc::clone(&allowance),
             };
@@ -267,6 +271,23 @@ async fn route(
         match frame.kind {
             FrameKind::Data | FrameKind::End | FrameKind::Error if frame.stream != 0 => {
                 inner.deliver(frame)
+            }
+            FrameKind::TaskInput => {
+                let sender = StreamSender::register(&inner, frame.stream);
+                // Send or drop outside the lock. Dropping a sender unregisters it.
+                let offer = <[u8; 8]>::try_from(frame.payload.as_ref())
+                    .ok()
+                    .and_then(|id| {
+                        inner
+                            .streams()
+                            .incoming
+                            .get_mut(&u64::from_le_bytes(id))?
+                            .input
+                            .take()
+                    });
+                if let Some(offer) = offer {
+                    let _ = offer.send(sender);
+                }
             }
             FrameKind::Credit => inner.credit(&frame),
             FrameKind::Cancel => inner.cancel(frame.stream),
@@ -332,6 +353,39 @@ mod tests {
         let request = producer.recv().await.unwrap();
         assert_eq!(request.frame.kind, FrameKind::StartTask);
         (receiver, request.stream.unwrap())
+    }
+
+    #[tokio::test]
+    async fn task_input_is_scoped_to_one_attempt_and_has_independent_credit() {
+        let ((consumer, _), (_worker, mut control)) = pair().await;
+        let (mut output, mut task) = start(&consumer, &mut control).await;
+        let offer = output.offer_input().unwrap();
+        let mut input = task.request_input().await.unwrap();
+        let mut upload = offer.await.unwrap();
+        let mut duplicate = task.request_input().await.unwrap();
+        assert!(duplicate.next().await.unwrap().is_err());
+        let full = Bytes::from(vec![7; INITIAL_WINDOW as usize]);
+        upload.send(full.clone()).await.unwrap();
+        assert!(
+            upload
+                .send(Bytes::from_static(b"blocked"))
+                .now_or_never()
+                .is_none()
+        );
+        task.send(Bytes::from_static(b"result")).await.unwrap();
+        assert_eq!(output.next().await.unwrap().unwrap(), &b"result"[..]);
+        assert_eq!(input.next().await.unwrap().unwrap(), full);
+        drop(input);
+        upload.cancellation().cancelled().await;
+        task.finish().await.unwrap();
+        assert!(output.next().await.is_none());
+
+        let (output, task) = start(&consumer, &mut control).await;
+        let offer = output.offer_input().unwrap();
+        drop(output);
+        assert!(offer.await.is_err());
+        let mut late = task.request_input().await.unwrap();
+        assert!(late.next().await.unwrap().is_err());
     }
 
     #[tokio::test]
@@ -402,6 +456,27 @@ mod tests {
         sender.finish().await.unwrap();
         assert!(receiver.next().await.is_none());
         assert!(receiver.trailer().is_empty());
+    }
+
+    #[tokio::test]
+    async fn parts_share_credit_and_arrive_as_one_message() {
+        let ((consumer, _), (_producer, mut control)) = pair().await;
+        let (mut receiver, mut sender) = start(&consumer, &mut control).await;
+        let head = Bytes::from_static(b"header");
+        let body = Bytes::from(vec![42; INITIAL_WINDOW as usize * 2]);
+        let parts = vec![head, Bytes::new(), body, Bytes::new()];
+        let expected = parts.concat();
+        let producer = tokio::spawn(async move {
+            sender.send_parts(parts).await.unwrap();
+            sender.send_parts(vec![]).await.unwrap();
+            sender.send(Bytes::from_static(b"next")).await.unwrap();
+            sender.finish().await.unwrap();
+        });
+        assert_eq!(receiver.next().await.unwrap().unwrap(), expected);
+        assert!(receiver.next().await.unwrap().unwrap().is_empty());
+        assert_eq!(receiver.next().await.unwrap().unwrap(), &b"next"[..]);
+        assert!(receiver.next().await.is_none());
+        producer.await.unwrap();
     }
 
     #[tokio::test]

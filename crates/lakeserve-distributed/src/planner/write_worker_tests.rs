@@ -8,6 +8,7 @@ use std::time::Duration;
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -30,7 +31,7 @@ use lakeserve_mesh::{Coordinator, FrameKind, MeshCompression, Secret};
 use tokio::runtime::Handle;
 use tokio::task::JoinSet;
 
-use super::write_tests::{commit, writer};
+use super::write_tests::{commit, writer, writer_with_options};
 use super::*;
 use crate::extension::BUILTINS;
 use crate::fingerprint::build_fingerprint;
@@ -146,7 +147,7 @@ fn assert_worker_writers(plan: &Arc<dyn ExecutionPlan>) {
 
 #[tokio::test]
 async fn real_workers_write_leaf_and_hash_stages_before_coordinator_commit() {
-    for hash in [false, true] {
+    for (hash, buffered) in [(false, false), (true, false), (true, true)] {
         let fixture = Fixture::new().await;
         let secret = Secret::new(b"writer-execution");
         let (coordinator, address) =
@@ -193,8 +194,41 @@ async fn real_workers_write_leaf_and_hash_stages_before_coordinator_commit() {
         } else {
             Arc::clone(&fixture.scan)
         };
-        let plan = commit(writer(input, partitioning));
-        let placed = distribute(&cluster, plan, context.state().config())
+        let mut state = context.state();
+        let plan = if buffered {
+            let batches = (0..4)
+                .map(|i| {
+                    RecordBatch::try_new(
+                        fixture.scan.schema(),
+                        vec![Arc::new(Int64Array::from_iter_values(i * 32..(i + 1) * 32))],
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let source: Arc<dyn ExecutionPlan> =
+                MemorySourceConfig::try_new_exec(&[batches], fixture.scan.schema(), None).unwrap();
+            state
+                .config_mut()
+                .options_mut()
+                .set("lakeserve.distributed.buffered_write_min_size", "1")
+                .unwrap();
+            let ordinary = commit(writer(Arc::clone(&source), partitioning.clone()));
+            assert!(matches!(
+                distribute(&cluster, ordinary, state.config()).unwrap(),
+                Distributed::Unplaced(..)
+            ));
+            commit(writer_with_options(
+                source,
+                partitioning,
+                lakeserve_iceberg::physical_plan::IcebergWriterExecOptions {
+                    buffered_writer_id: Some(uuid::Uuid::new_v4()),
+                    ..Default::default()
+                },
+            ))
+        } else {
+            commit(writer(input, partitioning))
+        };
+        let placed = distribute(&cluster, plan, state.config())
             .map(Distributed::into_plan)
             .unwrap()
             .unwrap();
@@ -241,6 +275,15 @@ fn retry() -> QueryPolicy {
 
 #[tokio::test]
 async fn failed_worker_attempts_do_not_publish_their_data_files() {
+    retry_writer(false).await;
+}
+
+#[tokio::test]
+async fn buffered_writer_replays_its_source_and_preserves_planned_completions() {
+    retry_writer(true).await;
+}
+
+async fn retry_writer(buffered: bool) {
     let fixture = Fixture::new().await;
     let secret = Secret::new(b"writer-fault");
     let (coordinator, address) =
@@ -269,11 +312,30 @@ async fn failed_worker_attempts_do_not_publish_their_data_files() {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 let request = control.frame.decode_message::<StartTask>().unwrap();
                 if crate::query::decode_policy(request.policy.as_ref()) == retry()
-                    && crate::query::decode_role(request.role) == Role::WorkerStage
+                    && crate::query::decode_role(request.role)
+                        == if buffered {
+                            Role::WorkerWhole
+                        } else {
+                            Role::WorkerStage
+                        }
                 {
                     with_policy.fetch_add(1, Ordering::SeqCst);
                 }
                 let plan = decode_remote_physical_plan(&context, &BUILTINS, &request.plan).unwrap();
+                let plan = if buffered {
+                    assert!(request.input_bytes > 1 << 20);
+                    assert!(request.plan.len() < 32 << 10);
+                    let input = control
+                        .stream
+                        .as_ref()
+                        .unwrap()
+                        .request_input()
+                        .await
+                        .unwrap();
+                    crate::write_input::bind(plan, input).unwrap()
+                } else {
+                    plan
+                };
                 let mut completions = WriterCompletions::for_plan(&plan).unwrap();
                 let mut output = execute_stream(plan, Arc::clone(&context)).unwrap();
                 let mut sender = control.stream;
@@ -302,8 +364,54 @@ async fn failed_worker_attempts_do_not_publish_their_data_files() {
     // A rerun after running out of memory: its workers' writers spill as the coordinator's do.
     let mut state = fixture.session(false, 0).state();
     retry().install(state.config_mut());
+    let n = if buffered { 160_000 } else { 128 };
+    let plan = if buffered {
+        let values = Arc::new(Int64Array::from_iter_values(0..n));
+        let batch = RecordBatch::try_new(fixture.scan.schema(), vec![values]).unwrap();
+        let source =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], fixture.scan.schema(), None).unwrap();
+        let plan = writer_with_options(
+            source,
+            Partitioning::RoundRobinBatch(3),
+            lakeserve_iceberg::physical_plan::IcebergWriterExecOptions {
+                buffered_writer_id: Some(uuid::Uuid::new_v4()),
+                ..Default::default()
+            },
+        );
+        let options = DistributedOptions {
+            buffered_write_min_size: Some(u64::MAX),
+            ..Default::default()
+        };
+        assert!(write::Buffered::of(&plan, &options).is_none());
+        assert!(write::Buffered::of(&plan, &DistributedOptions::default()).is_none());
+
+        // An isolated append, then a second writer with workers idle, then
+        // the same choice once both workers have filled their two cores.
+        let options = DistributedOptions {
+            buffered_write_min_size: Some(1),
+            ..Default::default()
+        };
+        assert!(keep_writer_here(&cluster, &plan, &options, 0, 2));
+        assert!(!keep_writer_here(&cluster, &plan, &options, 1, 2));
+        let busy = ["writer-0", "writer-1"].map(|id| cluster.load().start(id, 2));
+        assert!(keep_writer_here(&cluster, &plan, &options, 1, 2));
+        drop(busy);
+        assert!(!keep_writer_here(&cluster, &plan, &options, 1, 2));
+        state
+            .config_mut()
+            .options_mut()
+            .set("lakeserve.distributed.buffered_write_min_size", "1")
+            .unwrap();
+        plan
+    } else {
+        writer(Arc::clone(&fixture.scan), Partitioning::RoundRobinBatch(3))
+    };
+    let mut completions = if buffered {
+        WriterCompletions::for_plan(&plan).unwrap()
+    } else {
+        WriterCompletions::default()
+    };
     let context = SessionContext::new_with_state(state);
-    let plan = writer(Arc::clone(&fixture.scan), Partitioning::RoundRobinBatch(3));
     let placed = distribute(&cluster, plan, context.state().config())
         .map(Distributed::into_plan)
         .unwrap()
@@ -315,10 +423,10 @@ async fn failed_worker_attempts_do_not_publish_their_data_files() {
             .unwrap()
             .unwrap();
     assert!(!fail.load(Ordering::SeqCst));
-    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    let expected = if buffered { 2 } else { 3 };
+    assert_eq!(attempts.load(Ordering::SeqCst), expected);
     // Every request, the one rerun on another worker too, ran with the query's policy.
-    assert_eq!(with_policy.load(Ordering::SeqCst), 3);
-    let mut completions = WriterCompletions::default();
+    assert_eq!(with_policy.load(Ordering::SeqCst), expected);
     let mut paths = Vec::new();
     let mut rows = 0;
     for batch in batches {
@@ -331,12 +439,9 @@ async fn failed_worker_attempts_do_not_publish_their_data_files() {
         }
     }
     completions.finish().unwrap();
-    assert_eq!(rows, 128);
+    assert_eq!(rows, n as u64);
     assert_eq!(paths.iter().collect::<HashSet<_>>().len(), paths.len());
-    assert_eq!(
-        fixture.read_files(paths).await,
-        (0..128).collect::<Vec<_>>()
-    );
+    assert_eq!(fixture.read_files(paths).await, (0..n).collect::<Vec<_>>());
     workers.abort_all();
 }
 

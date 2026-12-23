@@ -52,7 +52,7 @@ use url::Url;
 
 use crate::equality_index::IndexConfig;
 use crate::io::StoreContext;
-use crate::operations::write::compression::leave_uncompressed;
+use crate::operations::write::compression::apply_compression;
 use crate::operations::write::config::WriterConfig;
 use crate::operations::write::encoding::leave_plain;
 use crate::operations::write::memory::WriterMemory;
@@ -221,7 +221,11 @@ impl IcebergWriterExec {
             options.parquet_properties(&properties, &default_bloom_filter_columns)?;
         let mut adaptive_compression = adaptive_compression(&properties)?;
         if adaptive_compression && let Some(encoding) = &options.sampled_encoding {
-            parquet_properties = leave_uncompressed(parquet_properties, &encoding.uncompressed);
+            parquet_properties = apply_compression(
+                parquet_properties,
+                &encoding.uncompressed,
+                &encoding.fast_zstd,
+            );
             parquet_properties = leave_plain(parquet_properties, &encoding.plain);
             adaptive_compression = false;
         }
@@ -285,7 +289,10 @@ impl IcebergWriterExec {
             .map(|(_, name)| name.to_owned())
             .collect();
         Ok(Self {
-            writer_id: uuid::Uuid::new_v4().to_string(),
+            writer_id: options
+                .buffered_writer_id
+                .unwrap_or_else(uuid::Uuid::new_v4)
+                .to_string(),
             input,
             table_url,
             partition_columns,
@@ -680,6 +687,27 @@ impl ExecutionPlan for IcebergWriterExec {
             let variant_shredding = write_context.variant_shredding.clone();
             let base_table_context = write_context.base_table.as_ref();
 
+            let (stream, parquet_properties) = if input_partitions == 1
+                && let Some(rows) = options
+                    .sampled_encoding
+                    .as_ref()
+                    .and_then(|e| e.deferred_rows)
+            {
+                let (stream, trial) = super::write_distribution::trial_on_writer(
+                    stream,
+                    rows,
+                    &context,
+                    &options,
+                    &write_context,
+                )
+                .await?;
+                (
+                    stream,
+                    apply_compression(parquet_properties, &trial.uncompressed, &trial.fast_zstd),
+                )
+            } else {
+                (stream, parquet_properties)
+            };
             let writer_config = WriterConfig {
                 table_schema: table_schema.clone(),
                 writer_properties: parquet_properties.clone(),

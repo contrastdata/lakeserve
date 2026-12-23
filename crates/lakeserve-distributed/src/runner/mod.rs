@@ -866,6 +866,15 @@ impl JobRunner for DistributedJobRunner {
         Ok(Some(text))
     }
 
+    fn can_place_buffered_write(&self, config: &SessionConfig, bytes: u64) -> bool {
+        self.cluster.is_some()
+            && LakeserveOptions::of(config.options())
+                .ok()
+                .and_then(|options| options.distributed.buffered_write_min_size)
+                .is_some_and(|minimum| bytes > 0 && bytes >= minimum)
+            && !self.topology().workers.is_empty()
+    }
+
     fn topology(&self) -> Arc<Topology> {
         crate::topology::snapshot(
             self.cluster.as_ref(),
@@ -880,11 +889,19 @@ impl JobRunner for DistributedJobRunner {
         config: &SessionConfig,
     ) -> Result<Classification> {
         match &self.cluster {
-            Some(cluster) => crate::planner::classify(
-                cluster,
-                plan,
-                &LakeserveOptions::of(config.options())?.distributed,
-            ),
+            Some(cluster) => {
+                let options = &LakeserveOptions::of(config.options())?.distributed;
+                if crate::planner::keep_writer_here(
+                    cluster,
+                    plan,
+                    options,
+                    self.local_queries.running(),
+                    self.here.cores,
+                ) {
+                    return Ok(Classification::local());
+                }
+                crate::planner::classify(cluster, plan, options)
+            }
             None => Ok(Classification::local()),
         }
     }
@@ -1057,7 +1074,27 @@ async fn place(
     } else {
         Arc::clone(&plan)
     };
-    let why = match distribute_summarizing(cluster, worker_plan, &session, summaries)? {
+    // Honor the placement used for memory admission, even if the load has
+    // changed while waiting. Without admission, decide at dispatch.
+    let options = &LakeserveOptions::of(session.options())?.distributed;
+    let grants = query_grants();
+    let local_writer = if grants.here.is_some() {
+        grants.worker.is_none() && crate::planner::Buffered::of(&worker_plan, options).is_some()
+    } else {
+        crate::planner::keep_writer_here(
+            cluster,
+            &worker_plan,
+            options,
+            local_queries.running(),
+            partitions,
+        )
+    };
+    let distributed = if local_writer {
+        Distributed::Unplaced(crate::placements::Unplaced::SmallWrite, None)
+    } else {
+        distribute_summarizing(cluster, worker_plan, &session, summaries)?
+    };
+    let why = match distributed {
         Distributed::Unplaced(why, detail) => {
             if let Some(detail) = detail {
                 log::debug!("no part of a query runs on the workers: {detail}");
