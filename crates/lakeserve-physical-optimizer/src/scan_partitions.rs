@@ -655,7 +655,10 @@ mod tests {
     use datafusion_datasource::{PartitionedFile, ScanCost};
     use lakeserve_common_datafusion::scan::{ParquetRowGroup, ParquetScanMetadata};
 
-    use super::{EXCHANGED_BUILD_ROWS, ExecutionPlan, FanOut, repartition_row_groups, rewrite};
+    use super::{
+        EXCHANGED_BUILD_ROWS, ExecutionPlan, FanOut, NESTED_LOOP_PARTITION_MEMORY, PlanResources,
+        repartition_row_groups, rewrite,
+    };
     use crate::statistics::SessionStatistics;
 
     /// A union of single-partition branches, each spread over 16 partitions by an exchange
@@ -1148,14 +1151,17 @@ mod tests {
         let mut config = ConfigOptions::default();
         config.execution.target_partitions = 4;
         config.optimizer.repartition_file_min_size = 1;
-        let mut small = config.clone();
-        small.extensions.insert(PlanResources {
-            memory_per_partition: Some(NESTED_LOOP_PARTITION_MEMORY - 1),
-        });
-        let mut large = config.clone();
-        large.extensions.insert(PlanResources {
-            memory_per_partition: Some(NESTED_LOOP_PARTITION_MEMORY),
-        });
+        let with_memory = |bytes: u64| -> Result<ConfigOptions> {
+            let mut config = config.clone();
+            config.extensions.insert(PlanResources::default());
+            config.set(
+                "lakeserve_plan_resources.memory_per_partition",
+                &bytes.to_string(),
+            )?;
+            Ok(config)
+        };
+        let small = with_memory(NESTED_LOOP_PARTITION_MEMORY - 1)?;
+        let large = with_memory(NESTED_LOOP_PARTITION_MEMORY)?;
         for (config, build, probe, spread) in [
             (&config, 40_000, 40_000, true),
             (&large, 40_000, 40_000, true),
