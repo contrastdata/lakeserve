@@ -12,6 +12,7 @@
 //! A scan can revisit its files several times between adjustments. Give those pages
 //! room as they arrive so that the next pass can hit before the first adjustment.
 
+mod batches;
 mod curve;
 mod sizing;
 mod sketch;
@@ -22,13 +23,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use datafusion::parquet::file::page_cache::PageCache;
+use datafusion::parquet::file::page_cache::{ArrayCache, PageCache};
 use lakeserve_memory::{Shared, detached};
 use object_store::ObjectMeta;
 use object_store::path::Path;
 use quick_cache::sync::Cache;
 use quick_cache::{OptionsBuilder, Weighter};
 
+use self::batches::DecodedBatches;
 use self::curve::Curve;
 use self::sizing::{Signals, Sizer};
 use self::sketch::FrequencySketch;
@@ -438,6 +440,13 @@ impl FilePages {
 }
 
 impl PageCache for FilePages {
+    fn arrays(&self) -> Option<Arc<dyn ArrayCache>> {
+        match self.version {
+            FileVersion::Local(file) => Some(DecodedBatches::shared()?.file(file)),
+            FileVersion::Remote { .. } => None,
+        }
+    }
+
     fn get(&self, offset: u64) -> Option<Bytes> {
         let key = self.key(offset)?;
         match self.pages.get(&key, self.fill) {
