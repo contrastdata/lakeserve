@@ -294,6 +294,9 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 incremental = true
+# For profiling only: this branch is never merged.
+debug = "line-tables-only"
+strip = false
 
 # fast-release with line tables, for profiling with perf (build with frame pointers:
 # RUSTFLAGS="-C force-frame-pointers=yes").
