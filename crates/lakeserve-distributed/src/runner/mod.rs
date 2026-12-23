@@ -44,13 +44,16 @@ use lakeserve_common_datafusion::session::topology::{
 use lakeserve_common_datafusion::statistics::planning_statistics_registry;
 use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::kept_rows::reusing_rows;
-use lakeserve_execution::memory_pool::{ServerMemoryPool, execute_query, query_task_context};
+use lakeserve_execution::memory_pool::{
+    ServerMemoryPool, execute_query, query_memory, query_task_context,
+};
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::pagination::paginate;
 use lakeserve_execution::reuse::query_context;
 use lakeserve_execution::reuse_rows::{keep_as_result, reuse_subplans};
 use lakeserve_iceberg::physical_plan::commit::commit_exec::CommitPermit;
 use lakeserve_iceberg::physical_plan::{IcebergCommitExec, IcebergWriterExec};
+use lakeserve_memory::QueryMemory;
 use lakeserve_physical_plan::barrier::BarrierExec;
 use lakeserve_session::error::SessionResult;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
@@ -966,6 +969,16 @@ impl SessionJobRunnerFactory for DistributedJobRunnerFactory {
     }
 }
 
+/// Ends a query that runs here when dropped, after its stream: a scan that is amid a row group
+/// for a query whose client left stops there.
+struct EndsQuery(Arc<QueryMemory>);
+
+impl Drop for EndsQuery {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 impl DistributedJobRunnerFactory {
     /// The runner of the session `session_id`.
     fn runner(&self, session_id: String) -> DistributedJobRunner {
@@ -993,11 +1006,9 @@ impl DistributedJobRunnerFactory {
                     Ok(((task, ranges, limit), plan))
                 },
                 |ctx, plan, (task, ranges, limit)| {
+                    let over = query_memory(&task).map(EndsQuery);
                     let stream = execute_query(Arc::clone(&plan), task)?;
-                    let stream = match (ranges, limit) {
-                        (None, None) => stream,
-                        hold => held_while(stream, hold),
-                    };
+                    let stream = held_while(stream, (ranges, limit, over));
                     Ok(observed(ctx, plan, stream))
                 },
             )),

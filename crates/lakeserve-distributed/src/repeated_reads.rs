@@ -11,7 +11,7 @@ use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::{
-    ParquetFilePrefetch, ParquetFileReaderFactory,
+    ParquetFilePrefetch, ParquetFileReaderFactory, ScanStop,
 };
 use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
@@ -381,6 +381,9 @@ impl ParquetFileReaderFactory for Factory {
     }
     fn files_ahead(&self) -> usize {
         self.inner.files_ahead()
+    }
+    fn scan_stop(&self) -> Option<Arc<dyn ScanStop>> {
+        self.inner.scan_stop()
     }
     fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
         self.inner.condition_cache()

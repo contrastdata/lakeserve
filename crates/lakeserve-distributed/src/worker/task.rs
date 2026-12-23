@@ -98,7 +98,7 @@ impl Worker {
     pub(super) fn end_query(&self, query: &str) {
         let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = queries.remove(query) {
-            running.ended.cancel();
+            running.end();
         }
         self.shared_builds.end_query(query);
     }
@@ -107,9 +107,20 @@ impl Worker {
     pub(super) fn end_all_queries(&self) {
         let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
         for (_, running) in queries.drain() {
-            running.ended.cancel();
+            running.end();
         }
         self.shared_builds.end_all();
+    }
+}
+
+impl RunningQuery {
+    /// Stops the query's writers, and its scans that are amid a row group. The writers first, so
+    /// that they end as stopped rather than as failed by their scans.
+    fn end(&self) {
+        self.ended.cancel();
+        if let Some(memory) = self.context.upgrade().and_then(|ctx| query_memory(&ctx)) {
+            memory.end();
+        }
     }
 }
 

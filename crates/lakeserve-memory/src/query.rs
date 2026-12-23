@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::slots::{self, QuerySlots};
@@ -20,6 +20,8 @@ pub struct QueryMemory {
     pub(crate) fetches: AtomicUsize,
     /// What the query held when it was cancelled.
     held_when_cancelled: OnceLock<usize>,
+    /// Whether the query has ended, so that nothing reads what its work still computes.
+    ended: AtomicBool,
     /// What the CPU slots know of the query: see [`slots`](crate::slots).
     slots: Arc<QuerySlots>,
     /// Keeps shared work registered until its last query has ended.
@@ -40,6 +42,7 @@ impl QueryMemory {
             reserved_peak: AtomicUsize::new(0),
             fetches: AtomicUsize::new(0),
             held_when_cancelled: OnceLock::new(),
+            ended: AtomicBool::new(false),
             slots,
             work,
         }
@@ -152,6 +155,17 @@ impl QueryMemory {
 
     pub fn is_cancelled(&self) -> bool {
         self.held_when_cancelled.get().is_some()
+    }
+
+    /// Notes that the query has ended: work of it that still runs may stop where it is.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether nothing needs what the query's work computes from now on, as the query has ended
+    /// or the server cancelled it.
+    pub fn is_over(&self) -> bool {
+        self.ended.load(Ordering::Relaxed) || self.is_cancelled()
     }
 
     /// Fails once the server cancelled the query.

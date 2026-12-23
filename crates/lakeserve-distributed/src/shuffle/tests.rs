@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use datafusion::arrow::array::{AsArray, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
-use datafusion::common::{DataFusionError, exec_datafusion_err};
+use datafusion::common::{DataFusionError, Result, exec_datafusion_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use lakeserve_common_datafusion::error::UnavailableError;
 use lakeserve_mesh::proto::{ShuffleInput, ShuffleRead};
 use lakeserve_mesh::{
@@ -35,12 +36,30 @@ use crate::ipc::BatchEncoder;
 use crate::peers::Peers;
 
 /// What a partition returns after its rows.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Rest {
     Ends,
     /// Nothing, ever again.
     Never,
     Fails,
+    /// Ends the query, then fails, as a scan that stops with its query does.
+    EndsQuery(CancellationToken),
+}
+
+impl Rest {
+    fn stream(self) -> BoxStream<'static, Result<RecordBatch>> {
+        let failed = || Err(exec_datafusion_err!("the input failed"));
+        match self {
+            Rest::Ends => futures::stream::empty().boxed(),
+            Rest::Never => futures::stream::pending().boxed(),
+            Rest::Fails => futures::stream::once(async move { failed() }).boxed(),
+            Rest::EndsQuery(query) => futures::stream::once(async move {
+                query.cancel();
+                failed()
+            })
+            .boxed(),
+        }
+    }
 }
 
 /// A partition of `rows`, then of `rest`; `yielded` is notified once the rows are taken.
@@ -67,14 +86,7 @@ impl PartitionStream for Rows {
         });
         let yielded = Arc::clone(&self.yielded);
         let rows = futures::stream::iter(rows).inspect(move |_| yielded.notify_one());
-        let rest = match self.rest {
-            Rest::Ends => futures::stream::empty().boxed(),
-            Rest::Never => futures::stream::pending().boxed(),
-            Rest::Fails => {
-                futures::stream::once(async { Err(exec_datafusion_err!("the input failed")) })
-                    .boxed()
-            }
-        };
+        let rest = self.rest.clone().stream();
         Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.schema),
             rows.chain(rest),
@@ -246,6 +258,19 @@ async fn a_writer_stops_when_its_query_ends_without_waiting_for_its_readers() {
         .unwrap()
         .unwrap();
     assert!(!inputs_ended);
+}
+
+#[tokio::test]
+async fn a_writer_whose_inputs_fail_as_its_query_ends_was_stopped() {
+    // The writer finds both, and looks at either first.
+    for _ in 0..32 {
+        let (_receiver, stream) = stream().await;
+        let (_stop, stop_writer) = stop();
+        let rest = Rest::EndsQuery(stop_writer.query.clone());
+        let (writer, _) = writer_then(vec![], rest, vec![attached(stream)]);
+        let ctx = Arc::new(TaskContext::default());
+        assert!(!writer.run(ctx, stop_writer).await.unwrap());
+    }
 }
 
 #[tokio::test]
@@ -630,17 +655,10 @@ impl PartitionStream for Source {
                 }
             },
         );
-        let (gate, rest) = (self.gate.clone(), self.rest);
+        let (gate, rest) = (self.gate.clone(), self.rest.clone());
         let rest = futures::stream::once(async move {
             pass(gate).await;
-            match rest {
-                Rest::Ends => futures::stream::empty().boxed(),
-                Rest::Never => futures::stream::pending().boxed(),
-                Rest::Fails => {
-                    futures::stream::once(async { Err(exec_datafusion_err!("the input failed")) })
-                        .boxed()
-                }
-            }
+            rest.stream()
         })
         .flatten();
         Box::pin(RecordBatchStreamAdapter::new(
