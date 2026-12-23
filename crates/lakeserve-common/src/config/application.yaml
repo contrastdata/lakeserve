@@ -21,6 +21,16 @@
     several times, on both nodes. `0` keeps the kernel's default.
   experimental: true
 
+- key: runtime.interactive_slice_us
+  type: number
+  default: "100"
+  description: |
+    Time slice in microseconds requested by primary and interactive operator worker threads.
+    On Linux with EEVDF slice support a short slice helps a waking worker run sooner while
+    a long scan occupies the CPUs. Background queries and blocking pools keep their own
+    scheduling. Set to zero to keep the kernel's default for interactive workers.
+  experimental: true
+
 - key: runtime.read_http_urls
   type: boolean
   default: "false"
@@ -859,6 +869,17 @@
     types pass through to the client.
     Workers take the coordinator's value.
   experimental: false
+
+- key: optimizer.skip_small_join_filters
+  type: boolean
+  default: "true"
+  description: |
+    Skip building dynamic join filters when every hash join collects its build on the left
+    and probes one whole local Parquet file of at most 64 KiB. Each probe must have no
+    scan predicate, an exact row count within one batch and at most 64 KiB of fixed-width
+    key columns. Nested loop joins keep the usual filter routing. Set to false to use the
+    session's join filtering policy without this size check.
+  experimental: true
 
 - key: optimizer.hash_join_key_summary_pushdown
   type: boolean
