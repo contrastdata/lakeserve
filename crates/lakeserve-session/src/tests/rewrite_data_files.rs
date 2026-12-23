@@ -680,6 +680,39 @@ async fn a_rewrite_without_work_commits_nothing() -> Result<()> {
 }
 
 #[tokio::test]
+async fn copy_on_write_changes_leave_out_rows_deleted_before() -> Result<()> {
+    for shape in Shape::all() {
+        let tables = shape.filled().await?;
+        tables
+            .sql(
+                "ALTER TABLE t SET TBLPROPERTIES ('write.delete.mode' = 'copy-on-write', \
+                 'write.update.mode' = 'copy-on-write')",
+            )
+            .await?;
+        let deleted =
+            |id: i64| shape.deletes != Deletes::None && (id % 7 == 3 && id < 120 || id % 11 == 5);
+        let expected = |update: bool| {
+            let mut rows = (0..140)
+                .filter(|&id| !deleted(id) && id % 40 != 30)
+                .map(|id| match update && (10..13).contains(&id) {
+                    true => format!("{id}|{}|new", id % 2),
+                    false => format!("{id}|{}|v{id}", id % 2),
+                })
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        };
+        tables.sql("DELETE FROM t WHERE id % 40 = 30").await?;
+        assert_eq!(content(&tables).await?, expected(false), "{shape:?}");
+        tables
+            .sql("UPDATE t SET v = 'new' WHERE id >= 10 AND id < 13")
+            .await?;
+        assert_eq!(content(&tables).await?, expected(true), "{shape:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn equality_lookup_survives_deletes_rewrite_and_rename() -> Result<()> {
     for (version, deletes) in [
         (2, Deletes::CopyOnWrite),
