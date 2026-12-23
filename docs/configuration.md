@@ -156,6 +156,8 @@ Read once at startup.
 | `parquet.decompressed_pages.enabled` | `true` | Keep decompressed pages in memory. Scans through the block cache keep a page from its second recent read; local scans can keep some from the first. The cache adapts to reuse and gives memory back to queries. | Stable |
 | `parquet.decompressed_pages.local` | `true` | Also cache pages of immutable local files on a single-process server. Requires `parquet.decompressed_pages.enabled` and works without a disk block cache. | Experimental |
 | `parquet.decompressed_pages.size_limit` | `0` | Most bytes of decompressed pages; `0` for a quarter of the server's memory. | Stable |
+| `parquet.decoded_batches.enabled` | `true` | Keep decoded flat columns of immutable local files on a single-process server from their second recent read, so that later scans neither read nor decode them. Requires `parquet.decompressed_pages.enabled` and `parquet.decompressed_pages.local`. Gives memory back to queries, and shrinks when the OS has to reread files. | Experimental |
+| `parquet.decoded_batches.size_limit` | `0` | Most bytes of decoded columns; `0` for a quarter of the server's memory. | Experimental |
 | `parquet.condition_cache_size_limit` | `104857600` (100 MiB) | Most bytes of the query condition cache. It records which 8192-row granules of a file version matched no rows of a fully evaluated filter, so later scans skip them. `0` disables it. | Stable |
 | `parquet.file_statistics_cache.type` | `global` | Cache of the file statistics of path-based tables: `none`, `global` or `session`. | Experimental |
 | `parquet.file_statistics_cache.ttl` | `1800` | Seconds a statistics entry is kept; `0` for no expiry. | Experimental |
