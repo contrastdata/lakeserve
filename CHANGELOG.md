@@ -370,6 +370,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Planning drops the columns of a view or CTE that the query never reads before the other
   analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105
   columns of a Parquet table took 4.6 ms instead of 5.9 ms.
+- Queries over wide views plan faster. A select list that names many columns of a wide input,
+  such as a view of every column of a Parquet file, looks each name up in an index of the
+  input's columns rather than comparing it with all of them.
 
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
