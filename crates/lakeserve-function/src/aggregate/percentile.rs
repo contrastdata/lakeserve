@@ -464,18 +464,22 @@ fn push_percentiles<V: PercentileValue>(
 
 /// The result for one group, whose `values` it reorders.
 fn evaluate_one<V: PercentileValue>(
-    values: &mut [V],
+    mut values: &mut [V],
     percentiles: &Percentiles,
     distinct: bool,
     data_type: &DataType,
 ) -> Result<ScalarValue> {
     if let Percentiles::One(percentile) = percentiles {
         // Called for each row of a window, so without the arrays that groups are given in
+        if distinct {
+            let len = move_distinct_first(values);
+            values = &mut values[..len];
+        }
         let value = (!values.is_empty()).then(|| {
             let rank = rank(values.len(), *percentile);
             let ranks = [rank.floor() as usize, rank.ceil() as usize];
-            let distinct = if ranks[0] == ranks[1] { 1 } else { 2 };
-            select_ranks(values, 0, &ranks[..distinct]);
+            let count = if ranks[0] == ranks[1] { 1 } else { 2 };
+            select_ranks(values, 0, &ranks[..count]);
             V::at(values, *percentile)
         });
         return V::to_scalar(value, data_type);
