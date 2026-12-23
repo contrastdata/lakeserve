@@ -362,6 +362,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- The end of a query's output reaches the client before the server drops the query's plan. What
+  a query's operators output is gathered only if it reads a versioned table, as only that is kept
+  for planning later queries. Both help short queries over many files on many cores most.
+
 - Listing a directory of local files, as every query over local files does, asks the file system
   for each file once instead of twice. The files, their order and their ETags are as before.
 
