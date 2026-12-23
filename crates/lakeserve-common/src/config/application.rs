@@ -825,6 +825,17 @@ pub struct SparkConfig {
     pub execution_heartbeat_interval_secs: u64,
     pub reattach_timeout_secs: u64,
     pub shutdown_grace_secs: u64,
+    pub response_compression: ResponseCompression,
+}
+
+/// Which responses a Spark Connect server compresses for clients that accept it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseCompression {
+    /// Those to clients that are not on the same machine or private network.
+    Auto,
+    Always,
+    Never,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

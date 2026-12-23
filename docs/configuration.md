@@ -281,6 +281,7 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 | `spark.execution_heartbeat_interval_secs` | `15` | Seconds between the empty responses that keep long operations alive. | Stable |
 | `spark.reattach_timeout_secs` | `300` | Seconds a reattachable execution waits for a client that went away, like Spark's `spark.connect.execute.manager.detachedTimeout`. A command keeps running meanwhile; a query stops once it has a response to send. Both hold memory and an admission place until interrupted. | Stable |
 | `spark.shutdown_grace_secs` | `5` | Seconds a stopping server (SIGINT or SIGTERM) lets running executions continue before interrupting them. See [stopping](cli.md#stopping). | Experimental |
+| `spark.response_compression` | `auto` | Whether results are compressed for clients that accept it, as PySpark always does: `always`, `never` or `auto`. Compression keeps one core busy per result and is slower than a fast network, so `auto` compresses only for clients outside the machine and its private networks, and for those a proxy forwards with a `Forwarded` or `X-Forwarded-For` header. Set `always` when clients with private addresses are on slow networks, such as a VPN, or when a proxy that adds neither header serves them: gzip is the faster of the two below about 450 Mbit/s. | Experimental |
 
 ## Insert
 
