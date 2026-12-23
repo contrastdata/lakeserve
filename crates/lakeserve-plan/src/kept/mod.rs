@@ -59,23 +59,35 @@ const MAX_PLAN_BYTES: u32 = 4 * 1024 * 1024;
 /// a query and to keep it is allocated for no query, so it is bounded; a larger one is planned in
 /// its own memory.
 const MAX_QUERY_BYTES: usize = 64 * 1024;
-/// How long a plan is kept that no query takes.
+/// The most queries whose first run is remembered.
+const MAX_SEEN: u64 = 16 * 1024;
+/// How long a plan is kept that no query takes, and a first run is remembered.
 const IDLE: Duration = Duration::from_secs(600);
 
 /// The kept plans of a server: an extension of its sessions, which all share it. The queries of
 /// a session without it are planned anew each time.
+///
+/// The plan of a query is kept from its second run on. Most queries of many servers never come
+/// again: the first run leaves only the hash of its key, and costs little more than without.
 #[derive(Debug)]
-pub struct KeptPlans(Cache<Arc<Key>, Arc<KeptPlan>>);
+pub struct KeptPlans {
+    plans: Cache<Arc<Key>, Arc<KeptPlan>>,
+    seen: Cache<u64, ()>,
+}
 
 impl Default for KeptPlans {
     fn default() -> Self {
-        Self(
-            Cache::builder()
+        Self {
+            plans: Cache::builder()
                 .max_capacity(MAX_BYTES)
                 .weigher(|_, plan: &Arc<KeptPlan>| plan.bytes)
                 .time_to_idle(IDLE)
                 .build(),
-        )
+            seen: Cache::builder()
+                .max_capacity(MAX_SEEN)
+                .time_to_idle(IDLE)
+                .build(),
+        }
     }
 }
 
@@ -88,20 +100,31 @@ impl SessionExtension for KeptPlans {
 impl KeptPlans {
     // What the cache lets go of is freed in these calls, and counts toward no query either.
     fn get(&self, key: &Key) -> Option<Arc<KeptPlan>> {
-        detached(|| self.0.get(key))
+        detached(|| self.plans.get(key))
     }
 
     fn insert(&self, key: Key, plan: KeptPlan) {
         if plan.bytes <= MAX_PLAN_BYTES {
-            detached(|| self.0.insert(Arc::new(key), Arc::new(plan)));
+            detached(|| self.plans.insert(Arc::new(key), Arc::new(plan)));
         }
+    }
+
+    /// Whether a query with `key` ran before; it did from now on.
+    fn ran_before(&self, key: &Key) -> bool {
+        detached(|| {
+            let before = self.seen.contains_key(&key.hash);
+            if !before {
+                self.seen.insert(key.hash, ());
+            }
+            before
+        })
     }
 
     /// How many plans are kept.
     #[cfg(test)]
     fn len(&self) -> u64 {
-        self.0.run_pending_tasks();
-        self.0.entry_count()
+        self.plans.run_pending_tasks();
+        self.plans.entry_count()
     }
 }
 
@@ -379,11 +402,12 @@ pub(crate) async fn statement_plan(
     };
     let query = Arc::new(query);
     let state = planning_state(session.clone());
-    let Some(key) = Key::try_new(Arc::clone(&query), config, &state)? else {
+    let key = Key::try_new(Arc::clone(&query), config, &state)?;
+    let mut kept = key.as_ref().and_then(|key| plans.get(key));
+    let Some(key) = key.filter(|key| kept.is_some() || plans.ran_before(key)) else {
         let query = spec::Plan::Query(Arc::unwrap_or_clone(query));
         return Ok(resolver.resolve_named_plan(query).await?.into());
     };
-    let mut kept = plans.get(&key);
     if let Some(plan) = &kept
         && !plan.is_current(&session).await
     {

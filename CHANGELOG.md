@@ -362,9 +362,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- A query that reads only files by their paths and comes again is no longer resolved and optimized
-  again: the server keeps its optimized logical plan, for all sessions with the same user and
-  settings, and reads the schema of the files again for each run. Set
+- A query that reads only files by their paths is resolved and optimized no more than twice while it
+  keeps coming: the server keeps its optimized logical plan from the second run on, for all sessions
+  with the same user and settings, and reads the schema of the files again for each run. Set
   `lakeserve.optimizer.keep_plans.enabled = false` to plan every query anew. See
   [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`

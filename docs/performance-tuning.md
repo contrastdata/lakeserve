@@ -207,10 +207,10 @@ A change to either `dynamic_scans_cold_us` or
 ## Repeated queries over files
 
 A server keeps the optimized logical plan of a query that reads only files by their paths, such as
-`` parquet.`/data/*.parquet` `` or `read_parquet(...)`, and takes it when an equal query comes again
-(`lakeserve.optimizer.keep_plans.enabled`, on by default). Over a view of a hundred columns that
-saves a few milliseconds a run. Sessions share a plan if they have the same user, settings, time
-zone and current database.
+`` parquet.`/data/*.parquet` `` or `read_parquet(...)`, when it runs for the second time, and takes
+it when an equal query comes again (`lakeserve.optimizer.keep_plans.enabled`, on by default). Over
+a view of a hundred columns that saves a few milliseconds a run. Sessions share a plan if they have
+the same user, settings, time zone and current database.
 
 The rows are always those of the files as they are: each run reads the schema of the files again,
 plans anew if it is another, and lists the files itself. Plans that no query takes for ten minutes
