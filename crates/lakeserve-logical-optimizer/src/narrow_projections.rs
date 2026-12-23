@@ -5,7 +5,9 @@ use datafusion::optimizer::AnalyzerRule;
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_expr::{Expr, LogicalPlan, Projection, SubqueryAlias};
+use datafusion_expr::{Expr, LogicalPlan, Projection, SubqueryAlias, TableScan};
+
+use crate::scalar_subquery_window::same_source;
 
 /// Drop the columns that a projection passes on and that the query above it never reads, before
 /// the other rules walk them.
@@ -18,6 +20,12 @@ use datafusion_expr::{Expr, LogicalPlan, Projection, SubqueryAlias};
 /// Only plain columns go, whether or not they are renamed. Any other expression stays for the
 /// rules that follow, so one that does not type-check still fails the query, and the projection
 /// pushdown decides about it as before.
+///
+/// A plan that reads a table more than once keeps all its columns. The rules that answer several
+/// reads with one, such as [`FuseScalarAggregates`], compare what is above them, and reads alike
+/// but for the columns named above each would no longer match.
+///
+/// [`FuseScalarAggregates`]: crate::fused_aggregates::FuseScalarAggregates
 #[derive(Debug)]
 pub struct NarrowProjections;
 
@@ -27,8 +35,28 @@ impl AnalyzerRule for NarrowProjections {
     }
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+        if reads_a_table_twice(&plan)? {
+            return Ok(plan);
+        }
         Ok(plan.transform_down_with_subqueries(narrow_input)?.data)
     }
+}
+
+fn reads_a_table_twice(plan: &LogicalPlan) -> Result<bool> {
+    let mut scans: Vec<TableScan> = vec![];
+    let mut twice = false;
+    plan.apply_with_subqueries(|node| {
+        let LogicalPlan::TableScan(scan) = node else {
+            return Ok(TreeNodeRecursion::Continue);
+        };
+        if scans.iter().any(|other| same_source(other, scan)) {
+            twice = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        scans.push(scan.clone());
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(twice)
 }
 
 /// Narrow what a projection or an aggregation reads to the columns that it names. Its own output
@@ -176,7 +204,10 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::functions_aggregate::count::count;
     use datafusion_common::DFSchema;
-    use datafusion_expr::{EmptyRelation, LogicalPlanBuilder, col, exists, lit, out_ref_col};
+    use datafusion_expr::logical_plan::builder::LogicalTableSource;
+    use datafusion_expr::{
+        EmptyRelation, LogicalPlanBuilder, TableSource, col, exists, lit, out_ref_col,
+    };
 
     use super::*;
 
@@ -229,6 +260,34 @@ mod tests {
             Some("Projection: t.a AS w, t.c + Int64(1) AS y, t.d AS z"),
             "{plan}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_that_reads_a_table_twice_keeps_every_column() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]);
+        let source = |schema: &Schema| {
+            Arc::new(LogicalTableSource::new(Arc::new(schema.clone()))) as Arc<dyn TableSource>
+        };
+        let count = |source: &Arc<dyn TableSource>, name: &str| {
+            LogicalPlanBuilder::scan(name, Arc::clone(source), None)?
+                .project([col("a").alias("x"), col("b").alias("y")])?
+                .aggregate(Vec::<Expr>::new(), [count(col("x")).alias(name)])?
+                .build()
+        };
+        let one = source(&schema);
+        let twice = LogicalPlanBuilder::from(count(&one, "t")?)
+            .cross_join(count(&one, "u")?)?
+            .build()?;
+        assert_eq!(analyze(twice.clone())?, twice.display_indent().to_string());
+        let apart = LogicalPlanBuilder::from(count(&one, "t")?)
+            .cross_join(count(&source(&schema), "u")?)?
+            .build()?;
+        let plan = analyze(apart)?;
+        assert!(!plan.contains("AS y"), "{plan}");
         Ok(())
     }
 
