@@ -736,30 +736,40 @@ mod tests {
         use datafusion_datasource::FileRange;
         use lakeserve_common_datafusion::scan::RowGroupStatistics;
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
-        let metadata = ParquetScanMetadata {
-            dictionaries: None,
-            row_groups: (0..128)
-                .map(|i| ParquetRowGroup {
-                    offset: 4 + i * 100,
-                    compressed_size: 100,
-                    num_rows: 10,
-                    column_sizes: vec![60],
-                })
-                .collect(),
-            columns: vec!["a".to_string()].into(),
+        let pack = |bounds, bytes| {
+            let metadata = ParquetScanMetadata {
+                dictionaries: None,
+                row_groups: (0..128)
+                    .map(|i| ParquetRowGroup {
+                        offset: 4 + i * 100,
+                        compressed_size: bytes,
+                        num_rows: 10,
+                        column_sizes: vec![bytes],
+                    })
+                    .collect(),
+                columns: vec!["a".to_string()].into(),
+            };
+            let mut file = PartitionedFile::new("f", 13000)
+                .with_extension(metadata)
+                .with_statistics(Arc::new(Statistics::new_unknown(&schema)));
+            file.range = Some(FileRange {
+                start: 103,
+                end: 12304,
+            });
+            let source = ParquetSource::new(Arc::clone(&schema)).with_statistics_bounds(bounds);
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                    .with_file_groups(vec![FileGroup::new(vec![file]), FileGroup::default()])
+                    .build();
+            repartition_row_groups(&config, 1).expect("local ranges")
         };
-        let mut file = PartitionedFile::new("f", 13000)
-            .with_extension(metadata)
-            .with_statistics(Arc::new(Statistics::new_unknown(&schema)));
-        file.range = Some(FileRange {
-            start: 103,
-            end: 12304,
-        });
-        let source = Arc::new(ParquetSource::new(schema));
-        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
-            .with_file_groups(vec![FileGroup::new(vec![file]), FileGroup::default()])
-            .build();
-        let groups = repartition_row_groups(&config, 1).expect("local ranges");
+        let count = |groups: &[FileGroup]| groups.iter().map(FileGroup::len).sum::<usize>();
+        // Only offsets 104 through 12204 belong to this range. A bounded scan
+        // retains the 122 original units. At 3 MiB each, at most two fit.
+        assert_eq!(count(&pack(true, 100)), 122);
+        assert_eq!(count(&pack(false, 3 << 20)), 61);
+        let groups = pack(false, 100);
+        assert_eq!(count(&groups), 16);
         assert_eq!(groups.len(), 2);
         let mut offsets = vec![];
         for unit in groups.iter().flat_map(FileGroup::iter) {
@@ -771,6 +781,10 @@ mod tests {
                 .get::<RowGroupStatistics>()
                 .expect("statistics");
             assert_eq!(stats.0.num_rows.get_value(), Some(&(10 * n)));
+            assert_eq!(
+                unit.extensions.get::<ScanCost>().map(|c| c.0),
+                Some(100 * n as u64)
+            );
             offsets.extend((range.start..range.end).step_by(100));
         }
         offsets.sort_unstable();
