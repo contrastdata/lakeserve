@@ -20,6 +20,7 @@ use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
 use datafusion::logical_expr::{LogicalPlan, TableScan};
 use lakeserve_common_datafusion::logical_rewriter::LogicalRewriter;
+use lakeserve_common_datafusion::options::lakeserve_option_or;
 
 use super::IcebergTableSource;
 
@@ -38,22 +39,13 @@ const READ_ONLY_EXTENSIONS: &[&str] = &[
 
 /// The session option of the fewest data files for which a scan of a read-only query of several
 /// scans reads its files as they are listed.
-const LISTED_JOIN_SCAN_OPTION: &str = "optimizer.listed_join_scan_min_files";
+const LISTED_JOIN_SCAN_OPTION: &str = "lakeserve.optimizer.listed_join_scan_min_files";
 
 /// The fewest data files of a scan's snapshot for which a scan of a read-only query of several
 /// scans reads its files as they are listed (`lakeserve.optimizer.listed_join_scan_min_files`);
 /// 0 if none does.
 fn listed_join_scan_min_files(options: &ConfigOptions) -> u64 {
-    options
-        .extensions
-        .iter()
-        .filter(|(prefix, _)| *prefix == "lakeserve")
-        .flat_map(|(_, extension)| extension.entries())
-        .find(|entry| {
-            entry.key.strip_prefix("lakeserve.").unwrap_or(&entry.key) == LISTED_JOIN_SCAN_OPTION
-        })
-        .and_then(|entry| entry.value?.parse().ok())
-        .unwrap_or(0)
+    lakeserve_option_or(options, LISTED_JOIN_SCAN_OPTION, 0)
 }
 
 #[derive(Debug)]

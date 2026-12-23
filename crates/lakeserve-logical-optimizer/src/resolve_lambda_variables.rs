@@ -2,14 +2,15 @@ use datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, Optimizer
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::Transformed;
-use datafusion_expr::LogicalPlan;
+use datafusion_expr::{Expr, LogicalPlan};
+use lakeserve_common_datafusion::logical_expr::plan_has_expression;
 
 #[derive(Debug, Default)]
 pub struct ResolveLambdaVariables;
 
 impl AnalyzerRule for ResolveLambdaVariables {
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        Ok(plan.resolve_lambda_variables()?.data)
+        Ok(resolve(plan)?.data)
     }
 
     fn name(&self) -> &str {
@@ -39,6 +40,22 @@ impl OptimizerRule for ResolveLambdaVariables {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        resolve(plan)
+    }
+}
+
+/// Resolves the lambda variables of `plan`, which is left as it is if it has none: resolving
+/// takes every expression of the plan apart and merges the schemas of the inputs of every node.
+fn resolve(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let has_lambdas = plan_has_expression(&plan, |expression| {
+        matches!(
+            expression,
+            Expr::HigherOrderFunction(_) | Expr::LambdaVariable(_)
+        )
+    })?;
+    if has_lambdas {
         plan.resolve_lambda_variables()
+    } else {
+        Ok(Transformed::no(plan))
     }
 }
