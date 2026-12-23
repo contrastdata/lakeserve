@@ -16,6 +16,7 @@ mod batches;
 mod curve;
 mod sizing;
 mod sketch;
+mod store;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
