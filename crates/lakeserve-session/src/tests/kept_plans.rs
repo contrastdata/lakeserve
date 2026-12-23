@@ -8,7 +8,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::parquet::arrow::ArrowWriter;
-use datafusion::physical_plan::collect;
+use datafusion::physical_plan::{collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -19,6 +19,7 @@ use lakeserve_sql_analyzer::parser::parse_one_statement;
 use lakeserve_sql_analyzer::statement::from_ast_statement;
 
 use super::tables::{Result, Tables, rows_of};
+use crate::optimizer::{default_analyzer_rules, default_optimizer_rules};
 
 /// A session of a server that keeps plans, and a directory `files` with one file of the columns
 /// `a`, 1 to 3, and `s`.
@@ -30,7 +31,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         let mut tables = Tables::new()?;
-        tables.session = without_listing_cache(&tables.session)?;
+        tables.session = server_session(&tables.session)?;
         let fixture = Self {
             tables,
             plans: Arc::default(),
@@ -101,8 +102,9 @@ impl Fixture {
     }
 }
 
-/// `session` with every listing of files made anew, as a test may change them.
-fn without_listing_cache(session: &SessionContext) -> Result<SessionContext> {
+/// `session` with the analyzer and optimizer rules of a server's, and with every listing of files
+/// made anew, as a test may change them.
+fn server_session(session: &SessionContext) -> Result<SessionContext> {
     let caches = CacheManagerConfig::default().with_list_files_cache_limit(0);
     let runtime = RuntimeEnvBuilder::new()
         .with_cache_manager(caches)
@@ -110,12 +112,18 @@ fn without_listing_cache(session: &SessionContext) -> Result<SessionContext> {
     Ok(SessionContext::new_with_state(
         SessionStateBuilder::new_from_existing(session.state())
             .with_runtime_env(runtime)
+            .with_analyzer_rules(default_analyzer_rules())
+            .with_optimizer_rules(default_optimizer_rules())
             .build(),
     ))
 }
 
 fn ints(values: std::ops::Range<i64>) -> ArrayRef {
     Arc::new(Int64Array::from_iter_values(values))
+}
+
+fn strings(rows: &[&str]) -> Vec<String> {
+    rows.iter().map(ToString::to_string).collect()
 }
 
 fn text(rows: usize) -> ArrayRef {
@@ -133,6 +141,12 @@ fn write_parquet(path: &Path, columns: Vec<(&str, ArrayRef)>) -> Result<()> {
     Ok(())
 }
 
+/// A query whose plan has a scalar subquery and a `WITH` table that is computed once for two
+/// references: parts that run apart from the rest.
+const PARTS: &str = "WITH g AS (SELECT s, sum(a) AS t FROM $t GROUP BY s) \
+     SELECT x.t, y.t, (SELECT max(a) FROM $t WHERE a < 100) AS m \
+     FROM g x, g y WHERE x.s = 's0' AND y.s = 's1'";
+
 const SUM: &str = "WITH v AS (SELECT a, s FROM $t) SELECT sum(a), count(*) AS n FROM v WHERE a > 1";
 
 #[tokio::test]
@@ -149,6 +163,91 @@ async fn a_repeated_query_takes_the_kept_plan_and_sees_new_files() -> Result<()>
         fixture.run(&other).await?,
         (false, vec!["24|3".to_string()])
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn parts_of_a_kept_plan_that_run_apart_see_changed_files() -> Result<()> {
+    let queries = [
+        (
+            "SELECT a FROM $t WHERE a = (SELECT max(a) FROM $t WHERE a < 100)",
+            vec!["3"],
+            vec!["21"],
+        ),
+        (PARTS, vec!["1|2|3"], vec!["25|27|21"]),
+        (
+            "SELECT count(*), sum(a) FROM $t WHERE a IN (SELECT a + 1 FROM $t)",
+            vec!["2|5"],
+            vec!["4|42"],
+        ),
+        ("SELECT count(DISTINCT s) FROM $t", vec!["3"], vec!["4"]),
+        (
+            "SELECT s, count(DISTINCT a) FROM $t GROUP BY s ORDER BY s",
+            vec!["s0|1", "s1|1", "s2|1"],
+            vec!["s0|2", "s1|2", "s2|1", "s3|1"],
+        ),
+    ];
+    let fixture = Fixture::new()?;
+    for (sql, before, _) in &queries {
+        assert_eq!(fixture.run(sql).await?, (false, strings(before)), "{sql}");
+        assert_eq!(fixture.run(sql).await?, (true, strings(before)), "{sql}");
+    }
+    // One file replaced in place, and one more.
+    fixture.write("one", vec![("a", ints(5..9)), ("s", text(4))])?;
+    fixture.write("two", vec![("a", ints(20..22)), ("s", text(2))])?;
+    for (sql, _, after) in &queries {
+        assert_eq!(fixture.run(sql).await?, (true, strings(after)), "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn queries_run_one_kept_plan_at_once() -> Result<()> {
+    const TASKS: usize = 8;
+    let fixture = Arc::new(Fixture::new()?);
+    let plan = from_ast_statement(parse_one_statement(&fixture.sql(PARTS))?)?;
+    let session = &fixture.tables.session;
+    let plan = statement_plan(session, Arc::default(), plan).await?;
+    let (plan, ..) = plan_statement(session, plan).await?;
+    let plan = displayable(plan.as_ref()).indent(false).to_string();
+    for part in ["MaterializedCteExec", "ScalarSubqueryExec"] {
+        assert!(plan.contains(part), "{plan}");
+    }
+
+    let start = Arc::new(tokio::sync::Barrier::new(TASKS));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..TASKS {
+        let session = server_session(&fixture.tables.session)?;
+        fixture.share_plans(&session);
+        let (fixture, start) = (Arc::clone(&fixture), Arc::clone(&start));
+        tasks.spawn(async move {
+            start.wait().await;
+            for _ in 0..20 {
+                let run = fixture.run_as(&session, PlanConfig::default(), PARTS);
+                let run = run.await.map_err(|e| e.to_string())?;
+                assert_eq!(run, (true, strings(&["1|2|3"])));
+            }
+            Ok::<_, String>(())
+        });
+    }
+    while let Some(task) = tasks.join_next().await {
+        task??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_query_too_large_is_not_kept() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let list = |values: i64| {
+        let values = (1..=values).map(|value| value.to_string());
+        format!(
+            "SELECT count(*) FROM $t WHERE a IN ({})",
+            values.collect::<Vec<_>>().join(", ")
+        )
+    };
+    assert!(fixture.is_kept(&list(10)).await?);
+    assert!(!fixture.is_kept(&list(5000)).await?);
     Ok(())
 }
 
