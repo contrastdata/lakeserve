@@ -63,10 +63,17 @@ impl FileBatch {
 #[derive(Clone)]
 struct BatchBytes;
 
-impl Weighter<FileBatch, ArrayRef> for BatchBytes {
-    fn weight(&self, _: &FileBatch, batch: &ArrayRef) -> u64 {
-        weight(batch.as_ref())
+impl Weighter<FileBatch, Kept> for BatchBytes {
+    fn weight(&self, _: &FileBatch, batch: &Kept) -> u64 {
+        batch.bytes
     }
+}
+
+/// A batch in the cache, and its [`weight`], which walks every string: a hit must not.
+#[derive(Clone)]
+struct Kept {
+    array: ArrayRef,
+    bytes: u64,
 }
 
 /// The bytes of a batch. The strings of views lie in the buffers of their pages, which other
@@ -82,7 +89,7 @@ fn weight(batch: &dyn Array) -> u64 {
 
 /// The server's shared cache of decoded batches.
 pub struct DecodedBatches {
-    batches: Cache<FileBatch, ArrayRef, BatchBytes>,
+    batches: Cache<FileBatch, Kept, BatchBytes>,
     sketch: FrequencySketch,
     limit: u64,
     /// What the memory governor lets the batches hold.
@@ -255,12 +262,11 @@ impl ArrayCache for FileBatches {
         let c = &self.batches.counters;
         if let Some(batch) = &found {
             c.hits.fetch_add(1, Ordering::Relaxed);
-            c.hit_bytes
-                .fetch_add(weight(batch.as_ref()), Ordering::Relaxed);
+            c.hit_bytes.fetch_add(batch.bytes, Ordering::Relaxed);
         } else {
             c.misses.fetch_add(1, Ordering::Relaxed);
         }
-        found
+        found.map(|batch| batch.array)
     }
 
     fn wants(&self, key: &BatchKey) -> bool {
@@ -273,8 +279,9 @@ impl ArrayCache for FileBatches {
             let counters = &self.batches.counters;
             counters.admitted.fetch_add(1, Ordering::Relaxed);
             detached(|| {
-                let batch = server_owned(batch.as_ref());
-                self.batches.batches.insert(key, batch);
+                let array = server_owned(batch.as_ref());
+                let bytes = weight(array.as_ref());
+                self.batches.batches.insert(key, Kept { array, bytes });
             });
         }
     }
