@@ -550,6 +550,23 @@ config_namespace! {
         /// cross join or the scalar subqueries of a `SELECT`, are computed in one pass over the
         /// rows that any of them reads, each filtered to its own.
         pub fuse_scalar_aggregates: bool, default = true
+        pub keep_plans: KeepPlansOptions, default = KeepPlansOptions::default()
+    }
+}
+
+config_namespace! {
+    /// Options of the optimized logical plans that a server keeps of its queries.
+    pub struct KeepPlansOptions {
+        /// Whether a query that reads only files by their paths takes the optimized logical plan
+        /// that the server kept when it last ran, in any session with the same user, settings
+        /// and current database, instead of resolving and optimizing its text again. The schema
+        /// of the files is read again for each run, and a plan over another is planned anew. The
+        /// files, the history and the load enter with the physical plan, which every run makes.
+        pub enabled: bool, default = true
+
+        /// Whether a query whose plan is kept is resolved and optimized all the same, and fails
+        /// if that gives another plan: for tests of the kept plans, as it saves no time.
+        pub verify: bool, default = false
     }
 }
 
