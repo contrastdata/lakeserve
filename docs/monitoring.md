@@ -227,7 +227,7 @@ of one column.
 | `lakeserve_parquet_decoded_batches_hit_bytes_total` | counter | | Bytes of those batches. | Experimental |
 | `lakeserve_parquet_decoded_batches_misses_total` | counter | | Lookups of batches the cache did not have. A scan can look a batch up twice: before it reads the file, and as it decodes. | Experimental |
 | `lakeserve_parquet_decoded_batches_admitted_total` | counter | | Batches kept, from their second recent read. | Experimental |
-| `lakeserve_parquet_decoded_batches_bytes` | gauge | | Bytes of decoded batches held. Strings in pages that several batches share count for each. | Experimental |
+| `lakeserve_parquet_decoded_batches_bytes` | gauge | | Bytes of decoded batches held. | Experimental |
 | `lakeserve_parquet_decoded_batches_capacity_bytes` | gauge | | Current capacity: what queries leave, less what the OS page cache needs for files. | Experimental |
 
 #### History statistics

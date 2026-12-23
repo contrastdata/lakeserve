@@ -1,5 +1,5 @@
-//! Retunes the caches of decompressed Parquet pages and decoded batches every second with the file refaults the OS
-//! counted meanwhile, on a thread of its own.
+//! Retunes the caches of decompressed Parquet pages and decoded batches every second with the
+//! file refaults the OS counted meanwhile, on a thread of its own.
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};

@@ -9,10 +9,9 @@
 //! the batches give way while they cost the OS page cache more file rereads than they save
 //! ([`DecodedBatches::retune`]).
 //!
-//! The strings of a batch of views stay in the buffers of their pages, which the cache of
-//! decompressed pages and other batches can share. Each batch counts the strings it points to,
-//! so shared buffers count more than once, and a buffer lives until the last batch that points
-//! into it goes. The governor measures the process, so it sees either error and corrects it.
+//! A batch is kept as a copy that shares no buffer with its pages. Those can belong to the query
+//! that decoded it, which would look as if it held all it leaves in the cache, and one string can
+//! hold on to the bytes of a whole column chunk.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,10 +19,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, make_array};
+use datafusion::arrow::array::{
+    Array, ArrayData, ArrayRef, ByteView, MAX_INLINE_VIEW_LEN, make_array,
+};
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{ArrowNativeType, DataType, ToByteSlice};
 use datafusion::parquet::file::page_cache::{ArrayCache, BatchKey};
+use datafusion_common::HashMap;
 use lakeserve_memory::{Shared, detached};
 use quick_cache::sync::Cache;
 use quick_cache::{OptionsBuilder, Weighter};
@@ -75,33 +77,15 @@ impl FileBatch {
 #[derive(Clone)]
 struct BatchBytes;
 
-impl Weighter<FileBatch, Kept> for BatchBytes {
-    fn weight(&self, _: &FileBatch, batch: &Kept) -> u64 {
-        batch.bytes
+impl Weighter<FileBatch, ArrayRef> for BatchBytes {
+    fn weight(&self, _: &FileBatch, batch: &ArrayRef) -> u64 {
+        batch.get_array_memory_size() as u64
     }
-}
-
-/// A batch in the cache, and its [`weight`], which walks every string: a hit must not.
-#[derive(Clone)]
-struct Kept {
-    array: ArrayRef,
-    bytes: u64,
-}
-
-/// The bytes of a batch. The strings of views lie in the buffers of their pages, which other
-/// batches can share: each counts its own strings, at most.
-fn weight(batch: &dyn Array) -> u64 {
-    let strings = match batch.data_type() {
-        DataType::Utf8View => batch.as_string_view().total_buffer_bytes_used(),
-        DataType::BinaryView => batch.as_binary_view().total_buffer_bytes_used(),
-        _ => return batch.get_array_memory_size() as u64,
-    };
-    (strings + 16 * batch.len() + batch.len() / 8 + 128) as u64
 }
 
 /// The server's shared cache of decoded batches.
 pub struct DecodedBatches {
-    batches: Cache<FileBatch, Kept, BatchBytes>,
+    batches: Cache<FileBatch, ArrayRef, BatchBytes>,
     sketch: FrequencySketch,
     limit: u64,
     /// What the memory governor lets the batches hold.
@@ -274,11 +258,12 @@ impl ArrayCache for FileBatches {
         let c = &self.batches.counters;
         if let Some(batch) = &found {
             c.hits.fetch_add(1, Ordering::Relaxed);
-            c.hit_bytes.fetch_add(batch.bytes, Ordering::Relaxed);
+            let bytes = batch.get_array_memory_size() as u64;
+            c.hit_bytes.fetch_add(bytes, Ordering::Relaxed);
         } else {
             c.misses.fetch_add(1, Ordering::Relaxed);
         }
-        found.map(|batch| batch.array)
+        found
     }
 
     fn wants(&self, key: &BatchKey, rows: usize) -> bool {
@@ -293,53 +278,101 @@ impl ArrayCache for FileBatches {
     fn offer(&self, key: &BatchKey, batch: &ArrayRef) {
         let key = self.key(key);
         if self.batches.admits(&key, KEEP_AT) {
-            let counters = &self.batches.counters;
-            counters.admitted.fetch_add(1, Ordering::Relaxed);
             detached(|| {
-                let array = server_owned(batch.as_ref());
-                let bytes = weight(array.as_ref());
-                self.batches.batches.insert(key, Kept { array, bytes });
+                if let Some(batch) = server_owned(batch.as_ref()) {
+                    let counters = &self.batches.counters;
+                    counters.admitted.fetch_add(1, Ordering::Relaxed);
+                    self.batches.batches.insert(key, batch);
+                }
             });
         }
     }
 }
 
-/// A copy of `batch` that counts toward no query, whichever drops it. Views keep pointing at the
-/// strings in their pages.
-fn server_owned(batch: &dyn Array) -> ArrayRef {
+/// A copy of `batch` that counts toward no query, whichever drops it; `None` if its strings do
+/// not fit in one buffer.
+fn server_owned(batch: &dyn Array) -> Option<ArrayRef> {
     let data = batch.to_data();
-    let buffers = data
-        .buffers()
-        .iter()
-        .enumerate()
-        .map(|(index, buffer)| match index {
-            0 => copy(buffer),
-            _ => buffer.clone(),
-        })
-        .collect();
+    let buffers = match data.data_type() {
+        DataType::Utf8View | DataType::BinaryView => owned_views(&data)?,
+        _ => data.buffers().iter().map(copy).collect(),
+    };
     let nulls = data.nulls().map(|nulls| {
         let bits = BooleanBuffer::new(copy(nulls.buffer()), nulls.offset(), nulls.len());
         NullBuffer::new(bits)
     });
     let builder = data.into_builder().buffers(buffers).nulls(nulls);
-    // SAFETY: the buffers have the bytes of those of a valid array, aligned for any type.
-    make_array(unsafe { builder.build_unchecked() })
+    // SAFETY: the buffers have the bytes of those of a valid array, aligned for any type, or
+    // views of the same strings where `owned_views` put them.
+    Some(make_array(unsafe { builder.build_unchecked() }))
 }
 
-fn copy(buffer: &Buffer) -> Buffer {
-    struct Aligned {
-        words: Vec<u128>,
-        bytes: usize,
+/// The views of `data`, and one buffer with the strings that are too long for them. Views of the
+/// same bytes, as of an entry of a dictionary, share them here too.
+fn owned_views(data: &ArrayData) -> Option<Vec<Buffer>> {
+    let (views, strings) = data.buffers().split_first()?;
+    let values = data.offset()..data.offset() + data.len();
+    let mut copied = Vec::new();
+    let mut offsets = HashMap::new();
+    let views = views
+        .typed_data::<u128>()
+        .iter()
+        .enumerate()
+        .map(|(index, &raw)| {
+            if !values.contains(&index) || data.is_null(index - values.start) {
+                return Some(0);
+            }
+            let view = ByteView::from(raw);
+            if view.length <= MAX_INLINE_VIEW_LEN {
+                return Some(raw);
+            }
+            let key = (view.buffer_index, view.offset, view.length);
+            let offset = match offsets.get(&key) {
+                Some(&offset) => offset,
+                None => {
+                    let start = view.offset as usize;
+                    let string = strings
+                        .get(view.buffer_index as usize)?
+                        .get(start..start + view.length as usize)?;
+                    let offset = u32::try_from(copied.len()).ok()?;
+                    copied.extend_from_slice(string);
+                    offsets.insert(key, offset);
+                    offset
+                }
+            };
+            let view = ByteView {
+                buffer_index: 0,
+                offset,
+                ..view
+            };
+            Some(view.as_u128())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // Offsets are signed in the format.
+    i32::try_from(copied.len()).ok()?;
+    let mut buffers = vec![owned(views)];
+    if !copied.is_empty() {
+        copied.shrink_to_fit();
+        buffers.push(owned(copied));
     }
+    Some(buffers)
+}
 
-    impl AsRef<[u8]> for Aligned {
+/// A buffer of `values` that counts toward no query, allocated outside any.
+fn owned<T: ArrowNativeType>(values: Vec<T>) -> Buffer {
+    struct Values<T>(Vec<T>);
+
+    impl<T: ArrowNativeType> AsRef<[u8]> for Values<T> {
         fn as_ref(&self) -> &[u8] {
-            // SAFETY: the words are initialized, any byte is a `u8`, and there are at least
-            // `bytes` of them.
-            unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast(), self.bytes) }
+            self.0.to_byte_slice()
         }
     }
 
+    Buffer::from(Bytes::from_owner(Shared::new(Values(values))))
+}
+
+/// A copy of `buffer`, aligned for any type, that counts toward no query.
+fn copy(buffer: &Buffer) -> Buffer {
     let words = buffer
         .chunks(16)
         .map(|chunk| {
@@ -348,14 +381,14 @@ fn copy(buffer: &Buffer) -> Buffer {
             u128::from_ne_bytes(word)
         })
         .collect();
-    let bytes = buffer.len();
-    Buffer::from(Bytes::from_owner(Shared::new(Aligned { words, bytes })))
+    owned::<u128>(words).slice_with_length(0, buffer.len())
 }
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use datafusion::arrow::array::{BooleanArray, Int64Array, StringViewArray};
+    use datafusion::arrow::array::{AsArray, BooleanArray, Int64Array, StringViewArray, make_view};
+    use datafusion::arrow::buffer::ScalarBuffer;
     use lakeserve_memory::{QueryMemory, in_scope};
 
     use super::*;
@@ -394,6 +427,53 @@ mod tests {
             });
         }
         assert!(query.allocated().signed().unsigned_abs() < 16 << 10);
+    }
+
+    #[test]
+    fn a_kept_batch_holds_no_memory_of_the_query_that_read_it() {
+        let batches = DecodedBatches::new(64 << 20).unwrap();
+        let file = batches.file(1);
+        let query = QueryMemory::new();
+        let strings = (0..8192).map(|i| match i % 4 {
+            0 => None,
+            1 => Some("short".to_string()),
+            2 => Some("the same long string".to_string()),
+            _ => Some(format!("{i} is too long to be inlined")),
+        });
+        let strings = strings.collect::<Vec<_>>();
+        in_scope(&query, || {
+            // A page that the query decompressed.
+            let mut page = "a header that no row reads, ".repeat(64 << 10).into_bytes();
+            let same = page.len() as u32;
+            page.extend_from_slice(b"the same long string");
+            let views = strings.iter().map(|string| match string.as_deref() {
+                None => 7,
+                Some("the same long string") => make_view(b"the same long string", 0, same),
+                Some(string) => {
+                    let offset = page.len() as u32;
+                    page.extend_from_slice(string.as_bytes());
+                    make_view(string.as_bytes(), 0, offset)
+                }
+            });
+            let views = ScalarBuffer::from(views.collect::<Vec<u128>>());
+            let nulls = NullBuffer::from_iter(strings.iter().map(Option::is_some));
+            let array = StringViewArray::new(views, vec![Buffer::from(page)], Some(nulls));
+            let array: ArrayRef = Arc::new(array.slice(5, 8000));
+            for _ in 0..KEEP_AT {
+                file.offer(&key(0), &array);
+            }
+            assert_eq!(&file.get(&key(0)).unwrap(), &array);
+        });
+        assert!(query.allocated().signed().unsigned_abs() < 16 << 10);
+        let kept = file.get(&key(0)).unwrap();
+        kept.to_data().validate_full().unwrap();
+        assert_eq!(
+            kept.as_string_view(),
+            &StringViewArray::from_iter(&strings[5..8005])
+        );
+        // The views, and the strings that differ, without the rest of the page.
+        let held = batches.memory_used();
+        assert!(held < 16 * 8192 + 40 * 2048 + 4096, "{held} bytes");
     }
 
     #[test]
