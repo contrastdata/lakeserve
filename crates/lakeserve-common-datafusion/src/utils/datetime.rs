@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use chrono::{DateTime, Datelike, Days, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use datafusion::arrow::array::timezone::Tz;
@@ -26,6 +27,17 @@ pub fn localize_with_fallback<Tz: TimeZone>(
             .and_then(|x| x.checked_add_days(Days::new(1)))
             .ok_or_else(|| exec_datafusion_err!("cannot localize datetime: {datetime}")),
     }
+}
+
+thread_local! {
+    static TODAY_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How often this thread has read today's date by [`SparkZone::current_date`]: a value computed
+/// while the count changed, such as a constant that the optimizer folded, may hold for the day
+/// only.
+pub fn today_reads() -> u64 {
+    TODAY_READS.get()
 }
 
 /// A time zone as Spark accepts it.
@@ -80,6 +92,7 @@ impl SparkZone {
     }
 
     pub fn current_date(&self) -> (i64, u32, u32) {
+        TODAY_READS.set(TODAY_READS.get().wrapping_add(1));
         let now = Utc::now();
         let date = match self {
             Self::Fixed(zone) => now.with_timezone(zone).date_naive(),
