@@ -37,8 +37,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Result, Statistics};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource,
@@ -47,9 +47,9 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
 use datafusion::physical_expr::utils::{collect_columns, conjunction, split_conjunction};
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::HashJoinExec;
-use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan};
+use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
+use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan, position};
 
 use crate::key_summaries::dynamic_filter_id;
 use crate::statistics::SessionStatistics;
@@ -97,12 +97,93 @@ pub(crate) fn order_dynamic_filters(
         staying.contains(&id)
     };
     plan.transform_up(|node| {
+        if let Some(join) = node.downcast_ref::<HashJoinExec>()
+            && let Some(probe) = sparse_probe(join, statistics)
+        {
+            let children = vec![Arc::clone(join.left()), probe];
+            return Ok(Transformed::yes(node.replace_children(
+                children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?));
+        }
         Ok(match ordered(&node, &mut stays) {
             Some(scan) => Transformed::yes(scan),
             None => Transformed::no(node),
         })
     })
     .map(|transformed| transformed.data)
+}
+
+/// A sparse dynamic filter can leave just a few probe keys per batch. Caching
+/// the columns also read by the residual then rounds those sparse reads up to
+/// whole batches. Let the decoder read the selected rows again in that case.
+/// Keep the cache for scans with several dynamic filters, where decoding a key
+/// once can also spare work evaluating another filter.
+fn sparse_probe(
+    join: &HashJoinExec,
+    statistics: &SessionStatistics<'_>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    join.filter()?;
+    let [(_, key)] = join.on() else { return None };
+    let column = key.downcast_ref::<Column>()?;
+    let (config, source) = parquet_scan(join.right())?;
+    if !source.adaptive_row_filters()
+        || source.max_predicate_cache_size() == Some(0)
+        || !join
+            .right()
+            .schema()
+            .field(column.index())
+            .data_type()
+            .is_integer()
+    {
+        return None;
+    }
+    let predicate = source.filter()?;
+    let terms = split_conjunction(&predicate);
+    let mut dynamic = terms
+        .iter()
+        .filter(|term| term.is::<DynamicFilterPhysicalExpr>());
+    if terms.len() < 2
+        || dynamic.next()?.expression_id()? != dynamic_filter_id(join)?
+        || dynamic.next().is_some()
+    {
+        return None;
+    }
+    let build = *statistics
+        .compute(join.left().as_ref())
+        .ok()?
+        .num_rows
+        .get_value()?;
+    let probe = statistics.compute(join.right().as_ref()).ok()?;
+    if !sparse_keys(build, &probe, column.index()) {
+        return None;
+    }
+    let mut options = source.table_parquet_options().clone();
+    options.global.max_predicate_cache_size = Some(0);
+    let source = source.clone().with_table_parquet_options(options);
+    let config = FileScanConfigBuilder::from(config.clone())
+        .with_source(Arc::new(source))
+        .build();
+    Some(DataSourceExec::from_data_source(config))
+}
+
+/// At most one build row per 64 possible probe keys. Scattered matches
+/// then leave runs of about 32 rows, the shortest runs the adaptive reader
+/// tries to skip. A large scan can have very few keys. In the absence of
+/// a distinct count, bound the estimate by both its rows and integer range.
+fn sparse_keys(build: usize, probe: &Statistics, index: usize) -> bool {
+    let Some(key) = probe.column_statistics.get(index) else {
+        return false;
+    };
+    let Some(&rows) = probe.num_rows.get_value() else {
+        return false;
+    };
+    let keys = key.distinct_count.get_value().copied().or_else(|| {
+        let min = position(key.min_value.get_value()?)?;
+        let max = position(key.max_value.get_value()?)?;
+        Some((max - min + 1.0) as usize)
+    });
+    build > 0 && keys.is_some_and(|n| build <= n.min(rows) / 64)
 }
 
 /// `node`, a Parquet scan with more than one dynamic filter, with each that does not stay ahead
@@ -286,7 +367,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::stats::Precision;
-    use datafusion::common::{JoinType, NullEquality, Statistics};
+    use datafusion::common::{JoinType, NullEquality};
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::physical_plan::ParquetSource;
@@ -511,6 +592,97 @@ mod tests {
             vec![unit],
         );
         assert!(same(&predicate(&order(plan)?), &[&date, &item]));
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_probes_need_enough_rows_and_keys() {
+        use datafusion::common::ScalarValue;
+
+        let mut probe = Statistics::new_unknown(&schema());
+        probe.num_rows = Precision::Inexact(64_000);
+        assert!(!sparse_keys(10, &probe, 0));
+        probe.column_statistics[0].min_value = Precision::Exact(ScalarValue::Int64(Some(-320)));
+        probe.column_statistics[0].max_value = Precision::Exact(ScalarValue::Int64(Some(319)));
+        assert!(sparse_keys(10, &probe, 0));
+        assert!(!sparse_keys(11, &probe, 0));
+        assert!(!sparse_keys(0, &probe, 0));
+        probe.column_statistics[0].distinct_count = Precision::Inexact(32);
+        assert!(!sparse_keys(10, &probe, 0));
+        probe.column_statistics[0].distinct_count = Precision::Inexact(640);
+        probe.num_rows = Precision::Inexact(639);
+        assert!(!sparse_keys(10, &probe, 0));
+        probe.num_rows = Precision::Absent;
+        assert!(!sparse_keys(10, &probe, 0));
+    }
+
+    #[test]
+    fn only_sparse_filtered_probes_bypass_the_cache() -> Result<()> {
+        use datafusion::common::JoinSide;
+        use datafusion::physical_plan::joins::utils::{ColumnIndex, JoinFilter};
+
+        let cache = |keys: i64, adaptive: bool, residual: bool| -> Result<Option<usize>> {
+            let schema = schema();
+            let source = ParquetSource::new(Arc::clone(&schema));
+            let mut options = source.table_parquet_options().clone();
+            options.global.adaptive_row_filters = adaptive;
+            options.global.max_predicate_cache_size = Some(1 << 20);
+            let source = source
+                .with_table_parquet_options(options)
+                .with_predicate(compare(&schema, "quantity", 10));
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.num_rows = Precision::Exact(100_000);
+            stats.column_statistics[0].distinct_count = Precision::Exact(10_000);
+            let scan =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                    .with_file_groups(vec![FileGroup::new(vec![unit(&[100, 2000, 3000, 500])])])
+                    .with_statistics(stats)
+                    .build();
+            let left = build("k", keys)?;
+            let filter = residual.then(|| {
+                JoinFilter::new(
+                    Arc::new(BinaryExpr::new(
+                        Arc::new(Column::new("k", 0)),
+                        Operator::Lt,
+                        Arc::new(Column::new("quantity", 1)),
+                    )),
+                    vec![
+                        ColumnIndex {
+                            index: 0,
+                            side: JoinSide::Left,
+                        },
+                        ColumnIndex {
+                            index: 3,
+                            side: JoinSide::Right,
+                        },
+                    ],
+                    Arc::new(Schema::new(vec![
+                        left.schema().field(0).clone(),
+                        schema.field(3).clone(),
+                    ])),
+                )
+            });
+            let join = HashJoinExec::try_new(
+                left,
+                DataSourceExec::from_data_source(scan),
+                vec![(Arc::new(Column::new("k", 0)), col("date", &schema)?)],
+                filter,
+                &JoinType::Inner,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            )?;
+            let plan = crate::filter_pushdown::PostFilterPushdown
+                .optimize(Arc::new(join), &ConfigOptions::default())?;
+            let probe = plan.downcast_ref::<HashJoinExec>().unwrap().right();
+            let (_, source) = parquet_scan(probe).unwrap();
+            Ok(source.max_predicate_cache_size())
+        };
+        assert_eq!(cache(2, true, true)?, Some(0));
+        assert_eq!(cache(1000, true, true)?, Some(1 << 20));
+        assert_eq!(cache(2, false, true)?, Some(1 << 20));
+        assert_eq!(cache(2, true, false)?, Some(1 << 20));
         Ok(())
     }
 
