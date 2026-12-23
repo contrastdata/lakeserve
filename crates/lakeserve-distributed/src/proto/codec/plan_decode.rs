@@ -354,10 +354,17 @@ impl RemoteExecutionCodec {
                     store,
                     &ctx.runtime_env().cache_manager,
                 );
+                let metadata_size_hint = options.global.metadata_size_hint;
                 let mut source = ParquetSource::new(table_schema)
                     .with_parquet_file_reader_factory(reader_factory)
                     .with_table_parquet_options(options)
                     .with_statistics_bounds(statistics_bounds);
+                // Files are sent without the size of their footer that planning learned. Without
+                // a hint, a reader asks for the footer's length, the footer and each part of the
+                // page index in turn.
+                if let Some(size_hint) = metadata_size_hint {
+                    source = source.with_metadata_size_hint(size_hint);
+                }
                 if let Some(predicate) = predicate {
                     source = source.with_predicate(predicate);
                 }
