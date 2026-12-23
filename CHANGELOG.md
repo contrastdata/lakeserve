@@ -362,6 +362,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- `median` and exact `percentile` collect the values of all groups in one vector and select the
+  ranks they need, instead of keeping a hash map of counts for each group and sorting it. On
+  one server a median by a few groups took a fifth of the time, several percentiles of one
+  column an eighth, and a median over 2 million groups 4%. A column with few distinct values
+  can take more memory than before: up to 2.4 times as much in the cases measured.
+
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
   same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)

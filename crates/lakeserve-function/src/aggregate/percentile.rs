@@ -313,6 +313,11 @@ trait PercentileValue: Clone + Default + Eq + Hash + Debug + Send + Sync + 'stat
     /// An array of type `data_type` of the results.
     fn to_result(values: Vec<Option<Self>>, data_type: &DataType) -> Result<ArrayRef>;
 
+    /// One result of type `data_type`.
+    fn to_scalar(value: Option<Self>, data_type: &DataType) -> Result<ScalarValue> {
+        ScalarValue::try_from_array(&Self::to_result(vec![value], data_type)?, 0)
+    }
+
     /// Memory held by the value itself outside the collection it is in.
     fn heap_size(&self) -> usize {
         0
@@ -433,6 +438,17 @@ fn evaluate_one<V: PercentileValue>(
     percentiles: &Percentiles,
     data_type: &DataType,
 ) -> Result<ScalarValue> {
+    if let Percentiles::One(percentile) = percentiles {
+        // Called for each row of a window, so without the arrays that groups are given in
+        let value = (!values.is_empty()).then(|| {
+            let rank = rank(values.len(), *percentile);
+            let ranks = [rank.floor() as usize, rank.ceil() as usize];
+            let distinct = if ranks[0] == ranks[1] { 1 } else { 2 };
+            select_ranks(values, 0, &ranks[..distinct]);
+            V::at(values, *percentile)
+        });
+        return V::to_scalar(value, data_type);
+    }
     let has_values = std::iter::once(!values.is_empty());
     let mut results = vec![];
     push_percentiles(values, percentiles.as_slice(), &mut vec![], &mut results);
@@ -526,6 +542,10 @@ impl PercentileValue for FloatBits {
         Ok(Arc::new(Float64Array::from_iter(
             values.into_iter().map(|value| value.map(Self::value)),
         )))
+    }
+
+    fn to_scalar(value: Option<Self>, _data_type: &DataType) -> Result<ScalarValue> {
+        Ok(ScalarValue::Float64(value.map(Self::value)))
     }
 }
 
