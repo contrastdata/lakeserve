@@ -159,7 +159,7 @@ impl PlanResolver<'_> {
         }
         let missing_input_schemas = state
             .missing_input(schema)
-            .map(|input| input.schemas())
+            .map(|input| input.schemas().to_vec())
             .unwrap_or_default();
         // A projected struct with an invalid nested path shadows any older struct
         // of the same name. Only an absent root can be recovered from a descendant.
