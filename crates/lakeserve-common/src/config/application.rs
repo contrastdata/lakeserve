@@ -322,6 +322,7 @@ pub struct ParquetConfig {
     pub file_metadata_cache: FileMetadataCacheConfig,
     pub condition_cache_size_limit: usize,
     pub decompressed_pages: DecompressedPagesConfig,
+    pub decoded_batches: DecodedBatchesConfig,
 }
 
 /// The Parquet format version of the files the server writes.
@@ -363,6 +364,14 @@ pub struct FileStatisticsCacheConfig {
 #[serde(deny_unknown_fields)]
 pub struct DecompressedPagesConfig {
     pub local: bool,
+    pub enabled: bool,
+    pub size_limit: u64,
+}
+
+/// The cache of decoded batches of local Parquet files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecodedBatchesConfig {
     pub enabled: bool,
     pub size_limit: u64,
 }

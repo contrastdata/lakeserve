@@ -27,6 +27,8 @@ const TABLE_METADATA_SHARE: f64 = 1.0 / 64.0;
 /// Decompressed Parquet pages hold at most this share of a node's memory unless configured; they
 /// take it only while queries leave it and it saves time.
 const PAGE_SHARE: f64 = 1.0 / 4.0;
+/// Decoded batches of local Parquet files hold at most this share too, on the same terms.
+const BATCH_SHARE: f64 = 1.0 / 4.0;
 /// The artifacts kept for later queries hold at most this share of the server's memory unless
 /// configured; like the pages, they take it only while queries leave it.
 const REUSE_SHARE: f64 = 1.0 / 16.0;
@@ -140,6 +142,8 @@ pub(crate) struct MemoryBudget {
     /// The most decompressed Parquet pages hold. They are not set aside: they fill what queries
     /// leave and give it back to them.
     pub parquet_pages: usize,
+    /// The most decoded batches of local Parquet files hold, on the same terms.
+    pub parquet_batches: usize,
     /// The most the artifacts kept for later queries hold. They are not set aside either.
     pub reuse: usize,
     /// What queries leave decoded metadata to grow into.
@@ -225,6 +229,11 @@ impl MemoryBudget {
                 pages if !pages.enabled => 0,
                 pages if pages.size_limit == 0 => (server * PAGE_SHARE) as usize,
                 pages => (pages.size_limit as f64).min(server) as usize,
+            },
+            parquet_batches: match &app.parquet.decoded_batches {
+                batches if !batches.enabled => 0,
+                batches if batches.size_limit == 0 => (server * BATCH_SHARE) as usize,
+                batches => (batches.size_limit as f64).min(server) as usize,
             },
             reuse: (server * config.memory.reuse_fraction) as usize,
             metadata_room: metadata_room as usize,
@@ -401,6 +410,21 @@ mod tests {
         let budget = MemoryBudget::new(&config, 16 << 30, NodeRole::Worker).unwrap();
         assert_eq!(budget.parquet_pages, budget.server);
         // They are not set aside: queries take what the pages do not hold.
+        assert_eq!(budget.execution, disabled.execution);
+    }
+
+    #[test]
+    fn decoded_batches_are_kept_only_when_enabled() {
+        let mut config = crate::config::tests::load();
+        let budget = MemoryBudget::new(&config, 16 << 30, NodeRole::Worker).unwrap();
+        assert_eq!(budget.parquet_batches, budget.server / 4);
+        config.app.parquet.decoded_batches.size_limit = 1 << 30;
+        let limited = MemoryBudget::new(&config, 16 << 30, NodeRole::Worker).unwrap();
+        assert_eq!(limited.parquet_batches, 1 << 30);
+        config.app.parquet.decoded_batches.enabled = false;
+        let disabled = MemoryBudget::new(&config, 16 << 30, NodeRole::Worker).unwrap();
+        assert_eq!(disabled.parquet_batches, 0);
+        // They are not set aside either.
         assert_eq!(budget.execution, disabled.execution);
     }
 

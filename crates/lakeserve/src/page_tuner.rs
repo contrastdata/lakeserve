@@ -1,4 +1,4 @@
-//! Retunes the cache of decompressed Parquet pages every second with the file refaults the OS
+//! Retunes the caches of decompressed Parquet pages and decoded batches every second with the file refaults the OS
 //! counted meanwhile, on a thread of its own.
 
 use std::sync::Arc;
@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use lakeserve_storage::DecompressedPages;
+use lakeserve_storage::{DecodedBatches, DecompressedPages};
 
 use crate::os::file_refault_bytes;
 
@@ -21,7 +21,10 @@ pub(crate) struct PageTuner {
 }
 
 impl PageTuner {
-    pub(crate) fn start(pages: Arc<DecompressedPages>) -> std::io::Result<Self> {
+    pub(crate) fn start(
+        pages: Arc<DecompressedPages>,
+        batches: Option<Arc<DecodedBatches>>,
+    ) -> std::io::Result<Self> {
         let (stop, stopped) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("page-tuner".to_string())
@@ -33,7 +36,11 @@ impl PageTuner {
                         (Some(before), Some(after)) => after.saturating_sub(before),
                         _ => 0,
                     };
-                    pages.retune(now.0.duration_since(last.0), refaults);
+                    let interval = now.0.duration_since(last.0);
+                    pages.retune(interval, refaults);
+                    if let Some(batches) = &batches {
+                        batches.retune(interval, refaults);
+                    }
                     last = now;
                 }
             })?;

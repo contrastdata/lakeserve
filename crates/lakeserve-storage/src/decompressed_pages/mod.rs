@@ -30,7 +30,7 @@ use object_store::path::Path;
 use quick_cache::sync::Cache;
 use quick_cache::{OptionsBuilder, Weighter};
 
-use self::batches::DecodedBatches;
+pub use self::batches::{DecodedBatches, DecodedBatchesStats};
 use self::curve::Curve;
 use self::sizing::{Signals, Sizer};
 use self::sketch::FrequencySketch;
@@ -97,6 +97,8 @@ pub struct DecompressedPages {
     sizer: Mutex<Sizer>,
     capacity: AtomicU64,
     counters: PageCounters,
+    /// The decoded batches of the local files whose pages these are, if they are kept too.
+    batches: Option<Arc<DecodedBatches>>,
 }
 
 /// What reads of pages found and did, since the cache started.
@@ -137,6 +139,12 @@ impl fmt::Debug for DecompressedPages {
 impl DecompressedPages {
     /// An empty cache of at most `limit` bytes; `None` if `limit` is zero.
     pub fn new(limit: u64) -> Option<Arc<Self>> {
+        Self::with_batches(limit, None)
+    }
+
+    /// An empty cache of at most `limit` bytes, whose local readers also keep decoded batches in
+    /// `batches`; `None` if `limit` is zero.
+    pub fn with_batches(limit: u64, batches: Option<Arc<DecodedBatches>>) -> Option<Arc<Self>> {
         if limit == 0 {
             return None;
         }
@@ -160,6 +168,7 @@ impl DecompressedPages {
             sizer: Mutex::new(sizer),
             capacity: AtomicU64::new(capacity),
             counters: PageCounters::default(),
+            batches,
         }))
     }
 
@@ -442,7 +451,7 @@ impl FilePages {
 impl PageCache for FilePages {
     fn arrays(&self) -> Option<Arc<dyn ArrayCache>> {
         match self.version {
-            FileVersion::Local(file) => Some(DecodedBatches::shared()?.file(file)),
+            FileVersion::Local(file) => Some(self.pages.batches.as_ref()?.file(file)),
             FileVersion::Remote { .. } => None,
         }
     }

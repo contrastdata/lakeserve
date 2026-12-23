@@ -1,13 +1,22 @@
 //! Decoded batches of the flat columns of local Parquet files kept in memory, so that a scan
-//! that reads them again neither decompresses nor decodes them.
+//! that reads them again neither reads, decompresses nor decodes them.
 //!
-//! Prototype: `LAKESERVE_DECODED_BATCHES` is how many bytes to keep (none by default), and
-//! `LAKESERVE_DECODED_BATCHES_READS` the read of a batch at which it is kept (the second by
-//! default, so that data read once costs nothing).
+//! A batch is kept at its second recent read, so data read once costs no memory. From then on a
+//! read of part of a batch decodes all of it.
+//!
+//! The memory governor bounds what queries leave for batches ([`DecodedBatches::resize`]), and
+//! the batches give way while they cost the OS page cache more file rereads than they save
+//! ([`DecodedBatches::retune`]).
+//!
+//! The strings of a batch of views stay in the buffers of their pages, which the cache of
+//! decompressed pages and other batches can share. Each batch counts the strings it points to,
+//! so shared buffers count more than once, and a buffer lives until the last batch that points
+//! into it goes. The governor measures the process, so it sees either error and corrects it.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, make_array};
@@ -18,9 +27,16 @@ use lakeserve_memory::{Shared, detached};
 use quick_cache::sync::Cache;
 use quick_cache::{OptionsBuilder, Weighter};
 
+use super::sizing::{Signals, Sizer};
 use super::sketch::FrequencySketch;
+use super::{FLOOR, lock};
 
-const TYPICAL_BATCH_BYTES: u64 = 64 << 10;
+/// The size of a batch, for estimates of how many the cache holds.
+const TYPICAL_BATCH_BYTES: u64 = 256 << 10;
+/// A batch read this often recently is kept.
+const KEEP_AT: u64 = 2;
+/// What a hit saves per byte of the batch: about the time to decompress and decode it.
+const SAVED_NANOS_PER_BYTE: f64 = 1.0;
 
 /// A batch of the file of an identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,50 +80,61 @@ fn weight(batch: &dyn Array) -> u64 {
     (strings + 16 * batch.len() + batch.len() / 8 + 128) as u64
 }
 
-pub(super) struct DecodedBatches {
+/// The server's shared cache of decoded batches.
+pub struct DecodedBatches {
     batches: Cache<FileBatch, ArrayRef, BatchBytes>,
     sketch: FrequencySketch,
-    keep_at: u64,
+    limit: u64,
+    /// What the memory governor lets the batches hold.
+    allowed: AtomicU64,
+    /// The lower of that and the sizer's target.
+    capacity: AtomicU64,
+    sizer: Mutex<Sizer>,
+    counters: BatchCounters,
+}
+
+/// What reads of batches found and did, since the cache started.
+#[derive(Default)]
+struct BatchCounters {
     hits: AtomicU64,
+    hit_bytes: AtomicU64,
+    /// `hit_bytes` when the cache was last retuned.
+    tuned_bytes: AtomicU64,
     misses: AtomicU64,
+    admitted: AtomicU64,
+}
+
+/// A snapshot of the cache, for metrics.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DecodedBatchesStats {
+    pub held_bytes: u64,
+    pub capacity_bytes: u64,
+    pub hits: u64,
+    pub hit_bytes: u64,
+    pub misses: u64,
+    pub admitted: u64,
 }
 
 impl fmt::Debug for DecodedBatches {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodedBatches")
-            .field("batches", &self.batches.len())
-            .field("bytes", &self.batches.weight())
-            .field("hits", &self.hits)
-            .field("misses", &self.misses)
-            .finish()
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
     }
 }
 
 impl DecodedBatches {
-    /// The server's batches, if it keeps any.
-    pub(super) fn shared() -> Option<&'static Arc<Self>> {
-        static SHARED: OnceLock<Option<Arc<DecodedBatches>>> = OnceLock::new();
-        let number = |name| std::env::var(name).ok()?.parse::<u64>().ok();
-        SHARED
-            .get_or_init(|| {
-                detached(|| {
-                    Self::new(
-                        number("LAKESERVE_DECODED_BATCHES")?,
-                        number("LAKESERVE_DECODED_BATCHES_READS").unwrap_or(2),
-                    )
-                })
-            })
-            .as_ref()
-    }
-
-    fn new(limit: u64, keep_at: u64) -> Option<Arc<Self>> {
+    /// An empty cache of at most `limit` bytes; `None` if `limit` is zero.
+    pub fn new(limit: u64) -> Option<Arc<Self>> {
         if limit == 0 {
             return None;
         }
+        let sizer = Sizer::new(FLOOR, limit);
+        let capacity = sizer.target();
         let batches = (limit / TYPICAL_BATCH_BYTES).max(1) as usize;
         let options = OptionsBuilder::new()
             .estimated_items_capacity(batches)
-            .weight_capacity(limit)
+            .weight_capacity(capacity)
             .build()
             .ok()?;
         Some(Arc::new(Self {
@@ -118,9 +145,11 @@ impl DecodedBatches {
                 Default::default(),
             ),
             sketch: FrequencySketch::new(batches),
-            keep_at,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            limit,
+            allowed: AtomicU64::new(limit),
+            capacity: AtomicU64::new(capacity),
+            sizer: Mutex::new(sizer),
+            counters: BatchCounters::default(),
         }))
     }
 
@@ -129,6 +158,75 @@ impl DecodedBatches {
             batches: Arc::clone(self),
             file,
         })
+    }
+
+    /// The bytes the batches hold.
+    pub fn memory_used(&self) -> u64 {
+        self.batches.weight()
+    }
+
+    /// The most the batches may ever hold.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// The most the memory governor lets the batches hold.
+    pub fn allowed(&self) -> u64 {
+        self.allowed.load(Ordering::Relaxed)
+    }
+
+    /// Lets the batches hold at most `allowed` bytes of memory, evicting those beyond it; returns
+    /// the bytes evicted.
+    pub fn resize(&self, allowed: u64) -> u64 {
+        self.allowed
+            .store(allowed.min(self.limit), Ordering::Relaxed);
+        let before = self.batches.weight();
+        self.apply_capacity(&lock(&self.sizer));
+        before.saturating_sub(self.batches.weight())
+    }
+
+    /// Lets the batches grow to their limit, unless in the last `interval` rereading
+    /// `refault_bytes` of files that the OS page cache dropped cost more than the batches saved.
+    pub fn retune(&self, interval: Duration, refault_bytes: u64) {
+        let hit_bytes = self.counters.hit_bytes.load(Ordering::Relaxed);
+        let tuned_bytes = self.counters.tuned_bytes.swap(hit_bytes, Ordering::Relaxed);
+        let mut sizer = lock(&self.sizer);
+        sizer.update(&Signals {
+            interval,
+            saved: hit_bytes.saturating_sub(tuned_bytes) as f64 * SAVED_NANOS_PER_BYTE,
+            knee: self.limit,
+            refault_bytes,
+            capacity: self.capacity.load(Ordering::Relaxed),
+        });
+        self.apply_capacity(&sizer);
+    }
+
+    pub fn stats(&self) -> DecodedBatchesStats {
+        let c = &self.counters;
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        DecodedBatchesStats {
+            held_bytes: self.batches.weight(),
+            capacity_bytes: load(&self.capacity),
+            hits: load(&c.hits),
+            hit_bytes: load(&c.hit_bytes),
+            misses: load(&c.misses),
+            admitted: load(&c.admitted),
+        }
+    }
+
+    /// Changes the capacity under the sizer's lock, so that a tick cannot undo what a query has
+    /// just reclaimed.
+    fn apply_capacity(&self, sizer: &Sizer) {
+        let capacity = self.allowed().min(sizer.target());
+        if self.capacity.swap(capacity, Ordering::Relaxed) != capacity {
+            detached(|| self.batches.set_capacity(capacity));
+        }
+    }
+
+    /// Counts a read of the batch under `key`, which the cache does not have; returns whether to
+    /// keep it.
+    fn admits(&self, key: &FileBatch) -> bool {
+        self.sketch.increment(key.hash64()) >= KEEP_AT && self.capacity.load(Ordering::Relaxed) > 0
     }
 }
 
@@ -139,42 +237,43 @@ struct FileBatches {
     file: u128,
 }
 
+impl FileBatches {
+    fn key(&self, batch: &BatchKey) -> FileBatch {
+        FileBatch {
+            file: self.file,
+            batch: *batch,
+        }
+    }
+}
+
 impl ArrayCache for FileBatches {
     fn get(&self, key: &BatchKey) -> Option<ArrayRef> {
-        let key = FileBatch {
-            file: self.file,
-            batch: *key,
-        };
-        let found = self.batches.batches.get(&key);
-        let counter = match found {
-            Some(_) => &self.batches.hits,
-            None => &self.batches.misses,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
+        let found = self.batches.batches.get(&self.key(key));
+        let c = &self.batches.counters;
+        if let Some(batch) = &found {
+            c.hits.fetch_add(1, Ordering::Relaxed);
+            c.hit_bytes
+                .fetch_add(weight(batch.as_ref()), Ordering::Relaxed);
+        } else {
+            c.misses.fetch_add(1, Ordering::Relaxed);
+        }
         found
     }
 
     fn wants(&self, key: &BatchKey) -> bool {
-        let key = FileBatch {
-            file: self.file,
-            batch: *key,
-        };
-        self.batches.sketch.increment(key.hash64()) >= self.batches.keep_at
+        self.batches.admits(&self.key(key))
     }
 
     fn offer(&self, key: &BatchKey, batch: &ArrayRef) {
-        let key = FileBatch {
-            file: self.file,
-            batch: *key,
-        };
-        if self.batches.sketch.increment(key.hash64()) < self.batches.keep_at {
-            return;
+        let key = self.key(key);
+        if self.batches.admits(&key) {
+            let counters = &self.batches.counters;
+            counters.admitted.fetch_add(1, Ordering::Relaxed);
+            detached(|| {
+                let batch = server_owned(batch.as_ref());
+                self.batches.batches.insert(key, batch);
+            });
         }
-        detached(|| {
-            self.batches
-                .batches
-                .insert(key, server_owned(batch.as_ref()))
-        });
     }
 }
 
@@ -245,7 +344,7 @@ mod tests {
 
     #[test]
     fn a_batch_is_kept_from_its_second_read_on_for_its_file_alone() {
-        let batches = DecodedBatches::new(64 << 20, 2).unwrap();
+        let batches = DecodedBatches::new(64 << 20).unwrap();
         let arrays: [ArrayRef; 3] = [
             Arc::new(Int64Array::from_iter(
                 (0..8192).map(|i| (i % 3 != 0).then_some(i)),
@@ -272,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_batch_read_in_part_is_wanted_whole_from_its_second_read_on() {
-        let file = DecodedBatches::new(64 << 20, 2).unwrap().file(1);
+        let file = DecodedBatches::new(64 << 20).unwrap().file(1);
         assert!(!file.wants(&key(0)));
         assert!(!file.wants(&key(1)));
         assert!(file.wants(&key(0)));
@@ -280,5 +379,37 @@ mod tests {
         let batch: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
         file.offer(&key(0), &batch);
         assert_eq!(&file.get(&key(0)).unwrap(), &batch);
+    }
+
+    #[test]
+    fn batches_yield_to_queries_and_to_the_os_page_cache() {
+        let batches = DecodedBatches::new(4 * FLOOR).unwrap();
+        let file = batches.file(1);
+        let array: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
+        let second = Duration::from_secs(1);
+        assert_eq!(batches.stats().capacity_bytes, FLOOR);
+        batches.retune(second, 0);
+        assert_eq!(batches.stats().capacity_bytes, 4 * FLOOR);
+        for _ in 0..KEEP_AT {
+            file.offer(&key(0), &array);
+        }
+        assert!(batches.memory_used() >= 64 << 10);
+        // Files reread for want of memory, and no batch read meanwhile.
+        batches.retune(second, 1 << 30);
+        assert_eq!(batches.stats().capacity_bytes, 2 * FLOOR);
+        assert!(file.get(&key(0)).is_some());
+        // A query takes all of it back, and nothing is kept or decoded for the cache until the
+        // governor lets it grow again.
+        assert!(batches.resize(0) >= 64 << 10);
+        assert_eq!(batches.memory_used(), 0);
+        batches.retune(second, 0);
+        assert_eq!(batches.stats().capacity_bytes, 0);
+        assert!(!file.wants(&key(0)));
+        file.offer(&key(0), &array);
+        assert!(file.get(&key(0)).is_none());
+        batches.resize(u64::MAX);
+        assert_eq!(batches.allowed(), 4 * FLOOR);
+        file.offer(&key(0), &array);
+        assert!(file.get(&key(0)).is_some());
     }
 }

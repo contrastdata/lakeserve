@@ -362,6 +362,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A single-process server keeps decoded columns of immutable local Parquet files in memory from
+  their second recent read, so that later scans neither read nor decode them. They take at most a
+  quarter of the server's memory, give it back to queries, and shrink when the OS has to reread
+  files. Set `parquet.decoded_batches.enabled = false` to keep none. See
+  [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches) for the metrics.
+
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
   same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)

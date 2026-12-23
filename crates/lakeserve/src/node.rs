@@ -30,7 +30,8 @@ use lakeserve_object_store::{ObjectStoreLayers, cleanup};
 use lakeserve_session::runtime::ServerResources;
 use lakeserve_storage::file_metadata_cache::MokaFileMetadataCache;
 use lakeserve_storage::{
-    BlockCache, BlockCacheConfig, DecompressedPages, object_store_layers, parquet_reader_factory,
+    BlockCache, BlockCacheConfig, DecodedBatches, DecompressedPages, object_store_layers,
+    parquet_reader_factory,
 };
 use lakeserve_telemetry::DefaultJoinSetTracer;
 use lakeserve_telemetry::telemetry::{init_telemetry_with_tracer, shutdown_telemetry};
@@ -260,6 +261,11 @@ impl Node {
                 .map(|path| (path, disk.files_kept_open(open_file_limit))),
             crate::spill::describe(config)
         );
+        let batches = if local_pages && budget.parquet_pages > 0 {
+            DecodedBatches::new(budget.parquet_batches as u64)
+        } else {
+            None
+        };
         let metadata = DecodedMetadata {
             iceberg: Arc::new(IcebergMetadataCache::new(&budget.iceberg_cache(config))),
             footers: Arc::new(MokaFileMetadataCache::new(
@@ -277,10 +283,11 @@ impl Node {
                 }))
             }),
             pages: if disk.path.is_some() || local_pages {
-                DecompressedPages::new(budget.parquet_pages as u64)
+                DecompressedPages::with_batches(budget.parquet_pages as u64, batches.clone())
             } else {
                 None
             },
+            batches,
         };
         let artifacts = ArtifactCache::new(budget.reuse);
         let huge_pages = HugePages::resolve(budget.huge_pages)
@@ -330,7 +337,7 @@ impl Node {
         let page_tuner = metadata
             .pages
             .as_ref()
-            .map(|pages| PageTuner::start(Arc::clone(pages)))
+            .map(|pages| PageTuner::start(Arc::clone(pages), metadata.batches.clone()))
             .transpose()?;
         let object_store_counters = Arc::default();
         if let Some(address) = metrics_address {
