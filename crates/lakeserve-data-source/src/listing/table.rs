@@ -59,6 +59,47 @@ impl ListingTableSource {
     pub fn file_sample(&self) -> Option<&FileSample> {
         self.file_sample.as_ref()
     }
+
+    /// Whether a plan made over `other` is one over this source: whether the two agree in all
+    /// that planning can read of them. Each field is named here, so that one added later is
+    /// compared too, or left out on purpose.
+    pub fn plans_as(&self, other: &Self) -> bool {
+        let Self {
+            config:
+                ListingTableSourceConfig {
+                    table_paths,
+                    schema,
+                    constraints,
+                    file_sort_order,
+                    collect_stat,
+                    target_partitions,
+                    read_format,
+                    path_glob_filter,
+                    compression,
+                },
+            file_sample,
+        } = self;
+        let config = &other.config;
+        *table_paths == config.table_paths
+            && same_schema(schema, &config.schema)
+            && *constraints == config.constraints
+            && *file_sort_order == config.file_sort_order
+            && *collect_stat == config.collect_stat
+            && *target_partitions == config.target_partitions
+            && read_format.reads_as(config.read_format.as_ref())
+            && *path_glob_filter == config.path_glob_filter
+            && *compression == config.compression
+            && *file_sample == other.file_sample
+    }
+}
+
+/// Whether the two table schemas have the same columns, of the same kinds and with the same
+/// metadata. The type is DataFusion's, and its fields are private: these are all it has.
+fn same_schema(a: &TableSchema, b: &TableSchema) -> bool {
+    a.file_schema() == b.file_schema()
+        && a.table_partition_cols() == b.table_partition_cols()
+        && a.virtual_columns() == b.virtual_columns()
+        && a.table_schema() == b.table_schema()
 }
 
 impl TableSource for ListingTableSource {
