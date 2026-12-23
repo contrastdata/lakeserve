@@ -14,6 +14,7 @@
 //! hold on to the bytes of a whole column chunk.
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -289,8 +290,8 @@ impl ArrayCache for FileBatches {
     }
 }
 
-/// A copy of `batch` that counts toward no query, whichever drops it; `None` if its strings do
-/// not fit in one buffer.
+/// A copy of `batch` that counts toward no query, whichever drops it; `None` if its strings are
+/// too long for one.
 fn server_owned(batch: &dyn Array) -> Option<ArrayRef> {
     let data = batch.to_data();
     let buffers = match data.data_type() {
@@ -307,55 +308,117 @@ fn server_owned(batch: &dyn Array) -> Option<ArrayRef> {
     Some(make_array(unsafe { builder.build_unchecked() }))
 }
 
-/// The views of `data`, and one buffer with the strings that are too long for them. Views of the
-/// same bytes, as of an entry of a dictionary, share them here too.
+/// The views of `data`, and buffers with the strings that are too long for them.
 fn owned_views(data: &ArrayData) -> Option<Vec<Buffer>> {
     let (views, strings) = data.buffers().split_first()?;
     let values = data.offset()..data.offset() + data.len();
-    let mut copied = Vec::new();
-    let mut offsets = HashMap::new();
-    let views = views
-        .typed_data::<u128>()
+    let mut views = views.typed_data::<u128>().to_vec();
+    for (index, view) in views.iter_mut().enumerate() {
+        // What no row reads can have any bits.
+        if !values.contains(&index) || data.is_null(index - values.start) {
+            *view = 0;
+        }
+    }
+    let strings = match adjacent_strings(&mut views, strings) {
+        Some(copied) => copied,
+        None => distinct_strings(&mut views, strings)?,
+    };
+    Some(std::iter::once(owned(views)).chain(strings).collect())
+}
+
+/// The part of a buffer that a run of views points into.
+struct Span {
+    buffer: u32,
+    bytes: Range<usize>,
+}
+
+/// Copies the strings of `views` as they lie, if they follow each other with little between them,
+/// as those of a plain page do, and points `views` at the copies. `None`, with `views` as they
+/// were, if they do not.
+fn adjacent_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer>> {
+    let mut spans: Vec<Span> = vec![];
+    let mut used = 0;
+    for view in long(views) {
+        let view = ByteView::from(*view);
+        let start = view.offset as usize;
+        let end = start + view.length as usize;
+        used += view.length as usize;
+        match spans.last_mut() {
+            Some(last) if last.buffer == view.buffer_index && last.bytes.end <= start => {
+                last.bytes.end = end;
+            }
+            Some(last) if last.buffer >= view.buffer_index => return None,
+            _ => spans.push(Span {
+                buffer: view.buffer_index,
+                bytes: start..end,
+            }),
+        }
+    }
+    if spans.iter().map(|span| span.bytes.len()).sum::<usize>() > used + used / 4 {
+        return None;
+    }
+    let copied = spans
         .iter()
-        .enumerate()
-        .map(|(index, &raw)| {
-            if !values.contains(&index) || data.is_null(index - values.start) {
-                return Some(0);
-            }
-            let view = ByteView::from(raw);
-            if view.length <= MAX_INLINE_VIEW_LEN {
-                return Some(raw);
-            }
-            let key = (view.buffer_index, view.offset, view.length);
-            let offset = match offsets.get(&key) {
-                Some(&offset) => offset,
-                None => {
-                    let start = view.offset as usize;
-                    let string = strings
-                        .get(view.buffer_index as usize)?
-                        .get(start..start + view.length as usize)?;
-                    let offset = u32::try_from(copied.len()).ok()?;
-                    copied.extend_from_slice(string);
-                    offsets.insert(key, offset);
-                    offset
-                }
-            };
-            let view = ByteView {
-                buffer_index: 0,
-                offset,
-                ..view
-            };
-            Some(view.as_u128())
+        .map(|span| {
+            let bytes = strings.get(span.buffer as usize)?.get(span.bytes.clone())?;
+            Some(owned(bytes.to_vec()))
         })
         .collect::<Option<Vec<_>>>()?;
+    let mut index = 0;
+    for raw in long(views) {
+        let view = ByteView::from(*raw);
+        while spans[index].buffer != view.buffer_index {
+            index += 1;
+        }
+        *raw = ByteView {
+            buffer_index: index as u32,
+            offset: view.offset - spans[index].bytes.start as u32,
+            ..view
+        }
+        .as_u128();
+    }
+    Some(copied)
+}
+
+/// Copies the strings of `views` to one buffer, and points `views` there. Views of the same bytes,
+/// as of an entry of a dictionary, share them there too. `None` if they do not fit.
+fn distinct_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer>> {
+    let mut copied = Vec::new();
+    let mut offsets = HashMap::new();
+    for raw in long(views) {
+        let view = ByteView::from(*raw);
+        let key = (view.buffer_index, view.offset, view.length);
+        let offset = match offsets.get(&key) {
+            Some(&offset) => offset,
+            None => {
+                let start = view.offset as usize;
+                let string = strings
+                    .get(view.buffer_index as usize)?
+                    .get(start..start + view.length as usize)?;
+                let offset = u32::try_from(copied.len()).ok()?;
+                copied.extend_from_slice(string);
+                offsets.insert(key, offset);
+                offset
+            }
+        };
+        *raw = ByteView {
+            buffer_index: 0,
+            offset,
+            ..view
+        }
+        .as_u128();
+    }
     // Offsets are signed in the format.
     i32::try_from(copied.len()).ok()?;
-    let mut buffers = vec![owned(views)];
-    if !copied.is_empty() {
-        copied.shrink_to_fit();
-        buffers.push(owned(copied));
-    }
-    Some(buffers)
+    copied.shrink_to_fit();
+    Some(vec![owned(copied)])
+}
+
+/// The views whose strings are not in them.
+fn long(views: &mut [u128]) -> impl Iterator<Item = &mut u128> {
+    views
+        .iter_mut()
+        .filter(|view| **view as u32 > MAX_INLINE_VIEW_LEN)
 }
 
 /// A buffer of `values` that counts toward no query, allocated outside any.
@@ -474,6 +537,58 @@ mod tests {
         // The views, and the strings that differ, without the rest of the page.
         let held = batches.memory_used();
         assert!(held < 16 * 8192 + 40 * 2048 + 4096, "{held} bytes");
+    }
+
+    #[test]
+    fn strings_that_lie_together_are_copied_as_they_lie() {
+        // Two plain pages, each string after its length, as one batch can span.
+        let strings = (0..1000)
+            .map(|i| match i % 7 {
+                0 => String::new(),
+                1 => "short".to_string(),
+                _ => format!("{i} is too long to be inlined"),
+            })
+            .collect::<Vec<_>>();
+        let mut pages = [vec![b'x'; 5000], vec![b'y'; 70]];
+        let views = strings.iter().enumerate().map(|(row, string)| {
+            let index = row / 600;
+            let page = &mut pages[index];
+            page.extend_from_slice(&(string.len() as u32).to_le_bytes());
+            let offset = page.len() as u32;
+            page.extend_from_slice(string.as_bytes());
+            make_view(string.as_bytes(), index as u32, offset)
+        });
+        let views = ScalarBuffer::from(views.collect::<Vec<u128>>());
+        // A buffer that no view points into comes first in the second array.
+        let [first, second] = pages.map(Buffer::from);
+        let shifted = views.iter().map(|&raw| match raw as u32 {
+            0..=MAX_INLINE_VIEW_LEN => raw,
+            _ => {
+                let view = ByteView::from(raw);
+                let buffer_index = view.buffer_index + 1;
+                ByteView {
+                    buffer_index,
+                    ..view
+                }
+                .as_u128()
+            }
+        });
+        let shifted = ScalarBuffer::from(shifted.collect::<Vec<_>>());
+        let unread = Buffer::from(vec![b'z'; 10]);
+        let arrays = [
+            StringViewArray::new(views, vec![first.clone(), second.clone()], None),
+            StringViewArray::new(shifted, vec![unread, first, second], None),
+        ];
+        for array in arrays {
+            let kept = server_owned(&array).unwrap();
+            kept.to_data().validate_full().unwrap();
+            assert_eq!(kept.as_string_view(), &array);
+            let copied = kept.as_string_view().data_buffers();
+            assert_eq!(copied.len(), 2);
+            let bytes = copied.iter().map(Buffer::len).sum::<usize>();
+            let used = array.total_buffer_bytes_used();
+            assert!((used..=used + used / 4).contains(&bytes), "{bytes}, {used}");
+        }
     }
 
     #[test]
