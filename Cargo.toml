@@ -262,25 +262,25 @@ datafusion-sql = { git = "https://github.com/contrastdata/contrast-datafusion", 
 # decompressed pages and can hand that cache the decoder's buffer. Pinned to the commit of
 # the Parquet reader changes until they are tagged. Every arrow-rs crate in the lock file is
 # patched, so no second copy from crates.io is linked.
-arrow = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-arith = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-array = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-buffer = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-cast = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-cmp = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-csv = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-data = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-ipc = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-json = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-ord = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-row = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-schema = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-select = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-arrow-string = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-parquet = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-parquet-variant = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-parquet-variant-compute = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
-parquet-variant-json = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "9b427613e0401c8dcf82d3b552bc6ec47b44f063" }
+arrow = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-arith = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-array = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-buffer = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-cast = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-cmp = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-csv = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-data = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-ipc = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-json = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-ord = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-row = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-schema = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-select = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+arrow-string = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+parquet = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+parquet-variant = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+parquet-variant-compute = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
+parquet-variant-json = { git = "https://github.com/contrastdata/contrast-arrow-rs", rev = "3861d1ae545a6a204169a3364c46fef9a31edf23" }
 
 [profile.release]
 strip = true
