@@ -4,6 +4,7 @@ use lakeserve_execution::options::LakeserveOptions;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
+use crate::resolver::inputs::PlanInputs;
 use crate::resolver::state::PlanResolverState;
 
 #[derive(Debug)]
@@ -33,6 +34,19 @@ impl PlanResolver<'_> {
     pub async fn resolve_named_plan(&self, plan: spec::Plan) -> PlanResult<NamedPlan> {
         self.resolve_plan_to_run(plan, &mut PlanResolverState::new())
             .await
+    }
+
+    /// Resolves the query `query` into a named plan, with what it read to do so.
+    pub(crate) async fn resolve_query_with_inputs(
+        &self,
+        query: spec::QueryPlan,
+    ) -> PlanResult<(NamedPlan, PlanInputs)> {
+        let mut state = PlanResolverState::new();
+        state.inputs = Some(PlanInputs::default());
+        let named = self
+            .resolve_plan_to_run(spec::Plan::Query(query), &mut state)
+            .await?;
+        Ok((named, state.inputs.unwrap_or_default()))
     }
 
     /// The named plan that `plan` runs, which `EXPLAIN` of it describes too.

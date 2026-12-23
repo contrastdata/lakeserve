@@ -23,6 +23,7 @@ lakeserve-logical-plan = { path = "../lakeserve-logical-plan" }
 lakeserve-physical-plan = { path = "../lakeserve-physical-plan" }
 lakeserve-execution = { path = "../lakeserve-execution" }
 lakeserve-storage = { path = "../lakeserve-storage" }
+lakeserve-memory = { path = "../lakeserve-memory" }
 
 datafusion = { workspace = true }
 datafusion-common = { workspace = true }
@@ -49,6 +50,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }
 log = { workspace = true }
+moka = { workspace = true }
 regex = { workspace = true }
 fancy-regex = { workspace = true }
 url = { workspace = true }

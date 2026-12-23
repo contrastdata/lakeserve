@@ -10,6 +10,7 @@ use lakeserve_source::datasource::OptionLayer;
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::inputs::PlanInputs;
 use crate::resolver::query::{CteInfo, CteKind, MissingInputBoundaries, MissingInputResolution};
 
 /// The field information for fields in the logical plan.
@@ -90,6 +91,8 @@ pub(super) struct PlanResolverState {
     pub(super) catalog_entries:
         HashMap<Vec<String>, lakeserve_catalog::error::CatalogResult<TableStatus>>,
     pub(super) read_only_query: bool,
+    /// What the query reads, if its plan may be kept.
+    pub(super) inputs: Option<PlanInputs>,
     next_id: usize,
     next_lateral_id: usize,
     next_origin: usize,
@@ -187,6 +190,7 @@ impl PlanResolverState {
             table_statuses: HashMap::new(),
             table_names: HashMap::new(),
             read_only_query: false,
+            inputs: None,
             next_id: 0,
             next_lateral_id: 0,
             next_origin: 0,
