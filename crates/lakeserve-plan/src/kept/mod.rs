@@ -9,7 +9,7 @@
 //! made for each run, and lists the files, reads their statistics and sees the history and the
 //! load as they are then.
 
-use std::fmt::Write;
+use std::fmt::{self, Write};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;
-use datafusion_common::config::{ConfigField, ConfigOptions, Visit};
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, plan_err};
 use datafusion_expr::{Expr, LogicalPlan, ScalarUDF, Signature, TableSource, Volatility};
@@ -55,6 +55,10 @@ const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MIN_PLAN_BYTES: u32 = 64 * 1024;
 /// The largest plan that is kept: a larger one would take the place of too many others.
 const MAX_PLAN_BYTES: u32 = 4 * 1024 * 1024;
+/// The largest query whose plan is kept, as the length of its `Debug` text. What it takes to plan
+/// a query and to keep it is allocated for no query, so it is bounded; a larger one is planned in
+/// its own memory.
+const MAX_QUERY_BYTES: usize = 64 * 1024;
 /// How long a plan is kept that no query takes.
 const IDLE: Duration = Duration::from_secs(600);
 
@@ -119,32 +123,47 @@ impl Hash for Key {
 }
 
 impl Key {
-    /// The key of `query` in a session that plans it in `state`; none if the query cannot be
-    /// hashed.
+    /// The key of `query` in a session that plans it in `state`; none if the query is larger than
+    /// [`MAX_QUERY_BYTES`].
     fn try_new(
         query: Arc<spec::QueryPlan>,
         config: Arc<PlanConfig>,
         state: &SessionState,
     ) -> PlanResult<Option<Self>> {
         let session = SessionKey::try_new(state)?;
-        let mut hasher = HashWriter(DefaultHasher::new());
-        session.hash(&mut hasher.0);
-        config.hash(&mut hasher.0);
-        if serde_json::to_writer(&mut hasher, query.as_ref()).is_err() {
+        let mut writer = HashWriter {
+            hasher: DefaultHasher::new(),
+            left: MAX_QUERY_BYTES,
+        };
+        session.hash(&mut writer.hasher);
+        config.hash(&mut writer.hasher);
+        // The text names every node and value, so queries that differ rarely hash alike, and it
+        // is written without allocating.
+        if write!(writer, "{query:?}").is_err() {
             return Ok(None);
         }
         Ok(Some(Self {
-            hash: hasher.0.finish(),
+            hash: writer.hasher.finish(),
             session,
             config,
             query,
         }))
     }
+
+    /// A copy that shares nothing with the query it was made for, to keep a plan with.
+    fn copy(&self) -> Self {
+        Self {
+            hash: self.hash,
+            session: self.session.clone(),
+            config: Arc::new(PlanConfig::clone(&self.config)),
+            query: Arc::new(spec::QueryPlan::clone(&self.query)),
+        }
+    }
 }
 
 /// What planning reads of a session besides its [`PlanConfig`]. The optimizer rules are those of
 /// the server, but for the one that asks whether the session set its option.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionKey {
     /// Every option and its value, as planning has them: after the load and the workers of the
     /// server had their say (see [`planning_state`]).
@@ -169,52 +188,25 @@ impl SessionKey {
     }
 }
 
-/// All options, extensions' included, as text. No key or value can be taken for another: each
-/// value stands with its length.
+/// All options, extensions' included, as text: by their derived `Debug`, which names every field
+/// of them, so that one added later is part of it, and quotes strings.
 fn options_text(options: &ConfigOptions) -> String {
-    struct Text(String);
-
-    impl Text {
-        fn push(&mut self, key: &str, value: Option<&str>) {
-            // Writing to a string does not fail.
-            let _ = match value {
-                Some(value) => write!(self.0, "{key}={}:{value};", value.len()),
-                None => write!(self.0, "{key};"),
-            };
-        }
-    }
-
-    impl Visit for Text {
-        fn some<V: std::fmt::Display>(&mut self, key: &str, value: V, _: &'static str) {
-            self.push(key, Some(&value.to_string()));
-        }
-
-        fn none(&mut self, key: &str, _: &'static str) {
-            self.push(key, None);
-        }
-    }
-
-    let mut text = Text(String::with_capacity(16 * 1024));
-    options.visit(&mut text, "", "");
-    for (prefix, extension) in options.extensions.iter() {
-        text.push(prefix, None);
-        for entry in extension.entries() {
-            text.push(&entry.key, entry.value.as_deref());
-        }
-    }
-    text.0
+    let mut text = String::with_capacity(32 * 1024);
+    // Writing to a string does not fail.
+    let _ = write!(text, "{options:?}");
+    text
 }
 
-/// Hashes what is written to it.
-struct HashWriter(DefaultHasher);
+/// Hashes what is written to it, and fails once that is more than the bytes `left`.
+struct HashWriter {
+    hasher: DefaultHasher,
+    left: usize,
+}
 
-impl std::io::Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.write(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
+impl Write for HashWriter {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.left = self.left.checked_sub(text.len()).ok_or(fmt::Error)?;
+        self.hasher.write(text.as_bytes());
         Ok(())
     }
 }
@@ -301,13 +293,14 @@ impl StatementPlan {
             }
             Made::Now { named, keep } => {
                 let NamedPlan { plan, fields } = named;
+                if let Some(keep) = keep {
+                    let (state, plan) = keep.optimize(&plan, &fields)?;
+                    return Ok((state, plan, fields));
+                }
                 let (state, plan) = execute_logical_plan(ctx, plan).await?.into_parts();
                 // A query that runs in other processes is planned in their partitions.
                 let state = planning_state(state);
-                let plan = match keep {
-                    Some(keep) => keep.optimize(&state, &plan, &fields)?,
-                    None => state.optimize(&plan)?,
-                };
+                let plan = state.optimize(&plan)?;
                 Ok((state, plan, fields))
             }
         }
@@ -323,33 +316,31 @@ impl From<NamedPlan> for StatementPlan {
 /// What the plan of a query is kept with.
 pub(crate) struct Keep {
     plans: Arc<KeptPlans>,
-    query: Arc<spec::QueryPlan>,
-    config: Arc<PlanConfig>,
+    key: Key,
+    /// The state to plan it in, whose options are those of the key.
+    state: SessionState,
     files: Vec<FileRead>,
     /// The plan that was kept, if this one is made to verify it.
     kept: Option<Arc<KeptPlan>>,
 }
 
 impl Keep {
-    /// Optimizes `plan` in `state` and keeps it, unless its constants hold for today only.
+    /// Optimizes `plan` and keeps it, unless its constants hold for today only. Returns it with
+    /// the state to plan it in.
     fn optimize(
         self,
-        state: &SessionState,
         plan: &LogicalPlan,
         fields: &Option<Vec<String>>,
-    ) -> Result<LogicalPlan> {
+    ) -> Result<(SessionState, LogicalPlan)> {
         // What is kept outlives the query, so it is allocated for none.
         detached(|| {
+            let state = self.state;
             let reads = today_reads();
             let plan = state.optimize(plan)?;
             if let Some(kept) = &self.kept {
                 kept.verify(&plan, fields.as_deref())?;
             }
-            // The key is made again: the load may have changed what the query is planned with.
-            if today_reads() == reads
-                && let Some(key) = Key::try_new(self.query, self.config, state)
-                    .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?
-            {
+            if today_reads() == reads {
                 let aliases = &state.execution_props().alias_generator;
                 let kept = KeptPlan {
                     last_alias: (aliases.next("").trim_start_matches('_').parse())
@@ -359,9 +350,9 @@ impl Keep {
                     fields: fields.clone(),
                     files: self.files,
                 };
-                self.plans.insert(key, kept);
+                self.plans.insert(self.key, kept);
             }
-            Ok(plan)
+            Ok((state, plan))
         })
     }
 }
@@ -388,10 +379,11 @@ pub(crate) async fn statement_plan(
     };
     let query = Arc::new(query);
     let state = planning_state(session.clone());
-    let mut kept = match Key::try_new(Arc::clone(&query), Arc::clone(&config), &state)? {
-        Some(key) => plans.get(&key),
-        None => None,
+    let Some(key) = Key::try_new(Arc::clone(&query), config, &state)? else {
+        let query = spec::Plan::Query(Arc::unwrap_or_clone(query));
+        return Ok(resolver.resolve_named_plan(query).await?.into());
     };
+    let mut kept = plans.get(&key);
     if let Some(plan) = &kept
         && !plan.is_current(&session).await
     {
@@ -401,22 +393,20 @@ pub(crate) async fn statement_plan(
         let state = Box::new(state);
         return Ok(StatementPlan(Made::Before { kept, state }));
     }
-    // The plan and its key may outlive the query, so they are allocated for none.
+    // The plan may outlive the query, so it is allocated for none.
     let (named, inputs, today) = Tracked::detached(async {
         let query = spec::QueryPlan::clone(&query);
-        until_today(pin!(resolver.resolve_query_with_inputs(query))).await
+        watching_today(pin!(resolver.resolve_query_with_inputs(query))).await
     })
     .await?;
     let keep = if !today && can_keep(&session, &named.plan, &inputs)? {
-        detached(|| {
-            Some(Box::new(Keep {
-                plans,
-                query: Arc::new(spec::QueryPlan::clone(&query)),
-                config: Arc::new(PlanConfig::clone(&config)),
-                files: inputs.files,
-                kept,
-            }))
-        })
+        Some(Box::new(Keep {
+            plans,
+            key: detached(|| key.copy()),
+            state,
+            files: inputs.files,
+            kept,
+        }))
     } else {
         None
     };
@@ -424,7 +414,7 @@ pub(crate) async fn statement_plan(
 }
 
 /// Runs `resolving`, and tells whether it read today's date.
-async fn until_today(
+async fn watching_today(
     mut resolving: Pin<&mut impl Future<Output = PlanResult<(NamedPlan, PlanInputs)>>>,
 ) -> PlanResult<(NamedPlan, PlanInputs, bool)> {
     let mut today = false;
