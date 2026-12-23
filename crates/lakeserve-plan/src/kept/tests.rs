@@ -15,33 +15,68 @@ fn plan(value: i64) -> Result<LogicalPlan> {
     .build()
 }
 
+/// Values that some option or other takes.
+const VALUES: [&str; 33] = [
+    "true",
+    "false",
+    "1",
+    "2",
+    "77",
+    "0.5",
+    "0.25",
+    "4194304",
+    "Asia/Tokyo",
+    "zstd",
+    "zstd(3)",
+    "lz4_frame",
+    "snappy",
+    "none",
+    "page",
+    "plain",
+    "2.0",
+    "ns",
+    "ms",
+    "mysql",
+    "tree",
+    "json",
+    "summary",
+    "dev",
+    "rows",
+    "timing",
+    "iso8601",
+    "last_win",
+    "with_history",
+    "midpoint",
+    "start_offset",
+    "off",
+    "other",
+];
+
+/// Sessions are told apart by this text alone, so no `Debug` may hide or shorten a value.
 #[test]
 fn the_text_of_options_has_each_of_them() -> PlanResult<()> {
-    let mut options = default_session_options();
+    let options = default_session_options();
+    let extensions = options.extensions.iter().map(|(prefix, _)| prefix);
+    assert_eq!(extensions.collect::<Vec<_>>(), ["lakeserve"]);
     let text = options_text(&options);
     let entries = option_entries(&options).collect::<Vec<_>>();
     assert!(entries.len() > 200, "{}", entries.len());
+    let mut unchanged = vec![];
     for entry in entries {
-        let key = entry
-            .key
-            .strip_prefix("lakeserve.")
-            .unwrap_or(entry.key.as_str());
-        let written = match &entry.value {
-            Some(value) => format!(";{key}={}:{value};", value.len()),
-            None => format!(";{key};"),
-        };
-        assert!(format!(";{text}").contains(&written), "{written}");
+        let changed = VALUES.iter().find_map(|value| {
+            let mut options = options.clone();
+            options.set(&entry.key, value).ok()?;
+            option_entries(&options)
+                .find(|changed| changed.key == entry.key)
+                .is_some_and(|changed| changed.value != entry.value)
+                .then(|| options_text(&options))
+        });
+        match changed {
+            Some(changed) => assert_ne!(changed, text, "{}", entry.key),
+            None => unchanged.push(entry.key),
+        }
     }
-    for (key, value) in [
-        ("datafusion.execution.target_partitions", "3"),
-        ("datafusion.execution.batch_size", "77"),
-        ("lakeserve.reuse.enabled", "false"),
-        ("lakeserve.max_staleness_secs", "5"),
-    ] {
-        let before = options_text(&options);
-        options.set(key, value)?;
-        assert_ne!(options_text(&options), before, "{key}");
-    }
+    assert_eq!(unchanged, Vec::<String>::new());
     Ok(())
 }
 
