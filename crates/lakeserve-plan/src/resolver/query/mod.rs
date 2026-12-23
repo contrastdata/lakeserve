@@ -28,7 +28,7 @@ mod missing_input;
 mod na;
 mod pivoting;
 mod project;
-mod read;
+pub(crate) mod read;
 mod recursion;
 mod repartition;
 mod sample;

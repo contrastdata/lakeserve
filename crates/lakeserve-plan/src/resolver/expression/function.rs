@@ -231,6 +231,10 @@ impl PlanResolver<'_> {
                 }
             }
         };
+        // Seen here too, as resolving evaluates some arguments, such as a limit, to constants.
+        if let Some(inputs) = &mut state.inputs {
+            inputs.others |= !crate::kept::is_repeatable(&func)?;
+        }
         let func = coerce_comparison_predicate(func, schema, &self.config)?;
         let func = coerce_ansi_float_widening(func, schema, &self.config)?;
 
