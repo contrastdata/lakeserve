@@ -1,11 +1,23 @@
 //! Copy-on-write deletes and updates of an Iceberg table rewrite the files that have changed rows,
 //! and only those.
 
+use std::sync::Arc;
+
+use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
+
 use super::tables::{Result, Tables, rows_of};
 
 /// A table of three files of 100 rows each, by commit, whose `id` is in the order of the file.
 async fn tables() -> Result<Tables> {
     let tables = Tables::new()?;
+    tables
+        .session
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::new(IcebergMetadataCache::new(
+            &IcebergMetadataCacheOptions::default(),
+        )));
     tables
         .sql(&format!(
             "CREATE TABLE t (id BIGINT, v BIGINT) USING iceberg LOCATION '{}' \
