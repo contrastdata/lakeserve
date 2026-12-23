@@ -1,0 +1,380 @@
+//! Which queries take the optimized plan that their server kept, and which are planned anew.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::cache::cache_manager::CacheManagerConfig;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::physical_plan::collect;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_execution::options::default_session_options;
+use lakeserve_plan::config::PlanConfig;
+use lakeserve_plan::{KeptPlans, plan_statement, statement_plan};
+use lakeserve_sql_analyzer::parser::parse_one_statement;
+use lakeserve_sql_analyzer::statement::from_ast_statement;
+
+use super::tables::{Result, Tables, rows_of};
+
+/// A session of a server that keeps plans, and a directory `files` with one file of the columns
+/// `a`, 1 to 3, and `s`.
+struct Fixture {
+    tables: Tables,
+    plans: Arc<KeptPlans>,
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let mut tables = Tables::new()?;
+        tables.session = without_listing_cache(&tables.session)?;
+        let fixture = Self {
+            tables,
+            plans: Arc::default(),
+        };
+        fixture.share_plans(&fixture.tables.session);
+        fixture.write("one", vec![("a", ints(1..4)), ("s", text(3))])?;
+        Ok(fixture)
+    }
+
+    /// Makes `session` one of the server's, with the options that a server's start with.
+    fn share_plans(&self, session: &SessionContext) {
+        let state = session.state_ref();
+        let mut state = state.write();
+        let config = state.config_mut();
+        let mut options = SessionConfig::from(default_session_options());
+        std::mem::swap(options.options_mut(), config.options_mut());
+        config.set_extension(Arc::clone(&self.plans));
+    }
+
+    fn write(&self, name: &str, columns: Vec<(&str, ArrayRef)>) -> Result<()> {
+        let dir = self.dir();
+        std::fs::create_dir_all(&dir)?;
+        write_parquet(&dir.join(format!("{name}.parquet")), columns)
+    }
+
+    fn dir(&self) -> std::path::PathBuf {
+        self.tables.dir.path().join("files")
+    }
+
+    /// `sql` with `$t` for a read of the files.
+    fn sql(&self, sql: &str) -> String {
+        sql.replace("$t", &format!("parquet.`{}`", self.dir().display()))
+            .replace("$d", &self.dir().display().to_string())
+    }
+
+    async fn run(&self, sql: &str) -> Result<(bool, Vec<String>)> {
+        self.run_as(&self.tables.session, PlanConfig::default(), sql)
+            .await
+    }
+
+    /// Runs `sql`, and tells whether it took a kept plan, with its rows.
+    async fn run_as(
+        &self,
+        session: &SessionContext,
+        config: PlanConfig,
+        sql: &str,
+    ) -> Result<(bool, Vec<String>)> {
+        let sql = self.sql(sql);
+        let plan = from_ast_statement(parse_one_statement(&sql)?)?;
+        let plan = statement_plan(session, Arc::new(config), plan)
+            .await
+            .map_err(|e| format!("{sql}: {e}"))?;
+        let taken = plan.resolved().is_none();
+        let (plan, ..) = plan_statement(session, plan)
+            .await
+            .map_err(|e| format!("{sql}: {e}"))?;
+        let rows = rows_of(&collect(plan, session.task_ctx()).await?)?;
+        Ok((taken, rows))
+    }
+
+    /// Whether the second run of `sql` takes the plan of the first; both give the same rows.
+    async fn is_kept(&self, sql: &str) -> Result<bool> {
+        let (first, rows) = self.run(sql).await?;
+        assert!(!first, "{sql}");
+        let (second, again) = self.run(sql).await?;
+        assert_eq!(rows, again, "{sql}");
+        Ok(second)
+    }
+}
+
+/// `session` with every listing of files made anew, as a test may change them.
+fn without_listing_cache(session: &SessionContext) -> Result<SessionContext> {
+    let caches = CacheManagerConfig::default().with_list_files_cache_limit(0);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_cache_manager(caches)
+        .build_arc()?;
+    Ok(SessionContext::new_with_state(
+        SessionStateBuilder::new_from_existing(session.state())
+            .with_runtime_env(runtime)
+            .build(),
+    ))
+}
+
+fn ints(values: std::ops::Range<i64>) -> ArrayRef {
+    Arc::new(Int64Array::from_iter_values(values))
+}
+
+fn text(rows: usize) -> ArrayRef {
+    Arc::new(StringArray::from_iter_values(
+        (0..rows).map(|row| format!("s{row}")),
+    ))
+}
+
+fn write_parquet(path: &Path, columns: Vec<(&str, ArrayRef)>) -> Result<()> {
+    let batch = RecordBatch::try_from_iter(columns)?;
+    let file = std::fs::File::create(path)?;
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(())
+}
+
+const SUM: &str = "WITH v AS (SELECT a, s FROM $t) SELECT sum(a), count(*) AS n FROM v WHERE a > 1";
+
+#[tokio::test]
+async fn a_repeated_query_takes_the_kept_plan_and_sees_new_files() -> Result<()> {
+    let fixture = Fixture::new()?;
+    assert_eq!(fixture.run(SUM).await?, (false, vec!["5|2".to_string()]));
+    assert_eq!(fixture.run(SUM).await?, (true, vec!["5|2".to_string()]));
+    // The plan holds the schema of the files, not the files.
+    fixture.write("two", vec![("a", ints(10..12)), ("s", text(2))])?;
+    assert_eq!(fixture.run(SUM).await?, (true, vec!["26|4".to_string()]));
+    // Another literal is another query.
+    let other = SUM.replace("a > 1", "a > 2");
+    assert_eq!(
+        fixture.run(&other).await?,
+        (false, vec!["24|3".to_string()])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn queries_over_files_are_kept() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for sql in [
+        "SELECT * FROM $t",
+        "SELECT * FROM read_parquet('$d/*.parquet')",
+        "SELECT count(*) FROM '$d/*.parquet'",
+        "SELECT DISTINCT s FROM $t ORDER BY s LIMIT 2",
+        "SELECT x.a FROM $t x JOIN $t y ON x.a = y.a + 1 ORDER BY x.a",
+        "SELECT a FROM $t WHERE a = (SELECT max(a) FROM $t)",
+        "SELECT a FROM $t x WHERE EXISTS (SELECT 1 FROM $t y WHERE y.a = x.a + 1) ORDER BY a",
+        "SELECT a FROM $t UNION ALL SELECT a + 10 FROM $t ORDER BY a",
+        "SELECT a, row_number() OVER (ORDER BY a DESC) FROM $t ORDER BY a",
+        "SELECT s, count(DISTINCT a) FROM $t GROUP BY s HAVING count(*) > 0 ORDER BY s",
+        "WITH g AS (SELECT s, sum(a) AS t FROM $t GROUP BY s) \
+         SELECT x.t, y.t FROM g x, g y WHERE x.s = 's0' AND y.s = 's1'",
+        // Parsing a timestamp is stable only for the sake of strings without a date.
+        "SELECT count(*) FROM $t WHERE to_timestamp('2020-01-01 12:30:00') < to_timestamp(s) \
+         OR a > 0",
+    ] {
+        let sql = match sql.contains("to_timestamp(s)") {
+            true => sql.replace("to_timestamp(s)", "try_to_timestamp(s)"),
+            false => sql.to_string(),
+        };
+        assert!(fixture.is_kept(&sql).await?, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sessions_share_a_plan_only_if_all_that_it_depends_on_agrees() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let default = PlanConfig::default;
+    let (first, _) = fixture.run(SUM).await?;
+    assert!(!first);
+    // Another session of the server.
+    let other = Tables::sharing(
+        Arc::clone(&fixture.tables.catalog),
+        Arc::clone(&fixture.tables.pins),
+    )?
+    .session;
+    fixture.share_plans(&other);
+    assert!(fixture.run_as(&other, default(), SUM).await?.0);
+
+    let configs = [
+        PlanConfig {
+            session_timezone: Arc::from("America/New_York"),
+            ..default()
+        },
+        PlanConfig {
+            ansi_mode: false,
+            ..default()
+        },
+        PlanConfig {
+            case_sensitive: true,
+            ..default()
+        },
+        PlanConfig {
+            session_user_id: "somebody else".to_string(),
+            ..default()
+        },
+    ];
+    for config in configs {
+        assert!(!fixture.run_as(&other, config.clone(), SUM).await?.0);
+        assert!(fixture.run_as(&other, config, SUM).await?.0);
+        assert!(fixture.run_as(&other, default(), SUM).await?.0);
+    }
+
+    let set = |key: &str, value: &str| -> Result<()> {
+        let state = other.state_ref();
+        let mut state = state.write();
+        Ok(state.config_mut().options_mut().set(key, value)?)
+    };
+    for (key, value, before) in [
+        ("datafusion.execution.time_zone", "Asia/Tokyo", ""),
+        ("datafusion.execution.batch_size", "100", "8192"),
+        ("datafusion.optimizer.max_passes", "2", "3"),
+        ("lakeserve.optimizer.materialize_ctes", "false", "true"),
+        ("lakeserve.reuse.rows", "false", "true"),
+    ] {
+        set(key, value)?;
+        assert!(!fixture.run_as(&other, default(), SUM).await?.0, "{key}");
+        assert!(fixture.run_as(&other, default(), SUM).await?.0, "{key}");
+        if before.is_empty() {
+            let state = other.state_ref();
+            let mut state = state.write();
+            state.config_mut().options_mut().execution.time_zone = None;
+        } else {
+            set(key, before)?;
+        }
+        assert!(fixture.run_as(&other, default(), SUM).await?.0, "{key}");
+    }
+
+    fixture.tables.sql("CREATE DATABASE elsewhere").await?;
+    let catalogs = other.extension::<CatalogManager>()?;
+    let database = "SELECT current_database(), count(*) FROM $t";
+    let (_, rows) = fixture.run_as(&other, default(), database).await?;
+    assert_eq!(rows, ["default|3"]);
+    catalogs.set_default_database(vec!["elsewhere"]).await?;
+    assert!(!fixture.run_as(&other, default(), SUM).await?.0);
+    let (taken, rows) = fixture.run_as(&other, default(), database).await?;
+    assert_eq!((taken, rows), (false, vec!["elsewhere|3".to_string()]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn files_of_another_schema_are_planned_anew() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let sql = "SELECT * FROM $t ORDER BY a";
+    assert!(fixture.is_kept(sql).await?);
+    // The same columns of another type.
+    fixture.write("one", vec![("a", text(2)), ("s", ints(5..7))])?;
+    let rows = vec!["s0|5".to_string(), "s1|6".to_string()];
+    assert_eq!(fixture.run(sql).await?, (false, rows.clone()));
+    assert_eq!(fixture.run(sql).await?, (true, rows));
+    // A directory that is a column.
+    let nested = fixture.dir().join("p=x");
+    std::fs::create_dir_all(&nested)?;
+    std::fs::rename(fixture.dir().join("one.parquet"), nested.join("a.parquet"))?;
+    let rows = vec!["s0|5|x".to_string(), "s1|6|x".to_string()];
+    assert_eq!(fixture.run(sql).await?, (false, rows.clone()));
+    assert_eq!(fixture.run(sql).await?, (true, rows));
+    // A second file with another column.
+    write_parquet(
+        &nested.join("b.parquet"),
+        vec![("a", text(1)), ("s", ints(7..8)), ("more", ints(9..10))],
+    )?;
+    let (taken, rows) = fixture.run(sql).await?;
+    assert!(!taken);
+    assert_eq!(rows.len(), 3);
+    assert!(rows.contains(&"s0|7|9|x".to_string()), "{rows:?}");
+    // Files that are gone fail the query as they would without the plan.
+    std::fs::remove_dir_all(fixture.dir())?;
+    assert!(fixture.run(sql).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn queries_that_may_mean_something_else_next_time_are_not_kept() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let tables = &fixture.tables;
+    let sql = fixture.sql("CREATE TEMPORARY VIEW temporary AS SELECT a FROM $t");
+    tables.sql(&sql).await?;
+    let sql = fixture.sql("CREATE VIEW persistent AS SELECT a FROM $t");
+    tables.sql(&sql).await?;
+    tables.create("stored", "a BIGINT", "parquet").await?;
+    tables.sql("INSERT INTO stored VALUES (1), (2)").await?;
+    for sql in [
+        "SELECT now() > DATE'2020-01-01' AND a > 0 FROM $t",
+        "SELECT count(*) FROM $t WHERE current_timestamp() > DATE'2020-01-01'",
+        "SELECT count(*) FROM $t WHERE current_date() > DATE'2020-01-01'",
+        "SELECT count(*) FROM $t WHERE current_date > DATE'2020-01-01'",
+        "SELECT count(*) FROM $t WHERE (SELECT max(current_date) FROM $t) > DATE'2020-01-01'",
+        "SELECT count(*) FROM $t WHERE rand() >= 0",
+        // Evaluated as the query resolves.
+        "SELECT approx_percentile(a, rand()) >= 1 FROM $t",
+        // Optimizing folds the first to a time of today, and the second once it is a constant.
+        "SELECT count(*) FROM $t WHERE to_timestamp('12:30:00') > to_timestamp('2020-01-01')",
+        "SELECT count(*) FROM (SELECT '12:30' AS c, a FROM $t) \
+         WHERE to_timestamp(c) > to_timestamp('2020-01-01')",
+        "SELECT count(*) >= 0 FROM $t TABLESAMPLE (50 PERCENT)",
+        "SELECT count(*) FROM temporary",
+        "SELECT count(*) FROM $t x JOIN temporary y ON x.a = y.a",
+        "SELECT count(*) FROM persistent",
+        "SELECT count(*) FROM stored",
+        "SELECT count(*) FROM $t WHERE a IN (SELECT a FROM stored)",
+        "SELECT count(*) FROM IDENTIFIER('stored')",
+        "SELECT * FROM (SELECT a, s FROM $t) PIVOT (sum(a) FOR (s) IN ('s0', 's1'))",
+        "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) \
+         SELECT count(*) FROM r",
+        "SELECT * FROM range(3)",
+    ] {
+        assert!(!fixture.is_kept(sql).await?, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_view_that_takes_the_name_of_a_cte_is_not_mistaken_for_it() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let sql = "WITH v AS (SELECT a FROM $t) SELECT count(*) FROM v";
+    assert!(fixture.is_kept(sql).await?);
+    fixture
+        .tables
+        .sql("CREATE TEMPORARY VIEW v AS SELECT 1 AS a")
+        .await?;
+    // The query's own name still comes first.
+    assert_eq!(fixture.run(sql).await?, (true, vec!["3".to_string()]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_registered_function_ends_the_use_of_kept_plans() -> Result<()> {
+    use datafusion::logical_expr::ScalarUDF;
+    use lakeserve_function::scalar::multi_expr::MultiExpr;
+
+    let fixture = Fixture::new()?;
+    assert!(fixture.is_kept(SUM).await?);
+    let catalogs = fixture.tables.session.extension::<CatalogManager>()?;
+    catalogs.register_function(ScalarUDF::from(MultiExpr::new()))?;
+    assert!(!fixture.run(SUM).await?.0);
+    assert!(!fixture.run(SUM).await?.0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sessions_can_turn_kept_plans_off_or_verify_them() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let set = |key: &str, value: &str| -> Result<()> {
+        let state = fixture.tables.session.state_ref();
+        let mut state = state.write();
+        Ok(state.config_mut().options_mut().set(key, value)?)
+    };
+    set("lakeserve.optimizer.keep_plans.enabled", "false")?;
+    assert!(!fixture.is_kept(SUM).await?);
+    set("lakeserve.optimizer.keep_plans.enabled", "true")?;
+    set("lakeserve.optimizer.keep_plans.verify", "true")?;
+    // Planned anew each time, and compared with the plan kept before.
+    assert!(!fixture.is_kept(SUM).await?);
+    assert!(
+        !fixture
+            .is_kept("SELECT a FROM $t WHERE a = (SELECT max(a) FROM $t)")
+            .await?
+    );
+    Ok(())
+}
