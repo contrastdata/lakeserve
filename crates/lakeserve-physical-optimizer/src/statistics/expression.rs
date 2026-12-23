@@ -10,9 +10,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, new_null_array};
-use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use datafusion::arrow::array::{
+    Array, ArrayRef, Date32Array, Decimal128Array, Float64Array, Int64Array, RecordBatch,
+    UInt64Array, new_null_array,
+};
+use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
 use datafusion::common::{Result, ScalarValue, Statistics};
 use datafusion::physical_expr::PhysicalExpr;
@@ -287,46 +290,44 @@ fn range_values(min: &ScalarValue, max: &ScalarValue, data_type: &DataType) -> O
         return None;
     }
     let step = (high - low) / (RANGE_VALUES - 1) as f64;
-    let values = (0..RANGE_VALUES)
-        .map(|i| {
-            let value = low + step * i as f64;
-            let whole = value.round() as i64;
-            match data_type {
-                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-                    ScalarValue::Int64(Some(whole)).cast_to(data_type).ok()
-                }
-                DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                    ScalarValue::UInt64(u64::try_from(whole).ok())
-                        .cast_to(data_type)
-                        .ok()
-                }
-                DataType::Float32 | DataType::Float64 => {
-                    ScalarValue::Float64(Some(value)).cast_to(data_type).ok()
-                }
-                DataType::Date32 => Some(ScalarValue::Date32(i32::try_from(whole).ok())),
-                DataType::Date64 => Some(ScalarValue::Date64(Some(whole))),
-                DataType::Timestamp(unit, zone) => Some(match unit {
-                    TimeUnit::Second => ScalarValue::TimestampSecond(Some(whole), zone.clone()),
-                    TimeUnit::Millisecond => {
-                        ScalarValue::TimestampMillisecond(Some(whole), zone.clone())
-                    }
-                    TimeUnit::Microsecond => {
-                        ScalarValue::TimestampMicrosecond(Some(whole), zone.clone())
-                    }
-                    TimeUnit::Nanosecond => {
-                        ScalarValue::TimestampNanosecond(Some(whole), zone.clone())
-                    }
-                }),
-                DataType::Decimal128(precision, scale) => Some(ScalarValue::Decimal128(
-                    Some((value * 10f64.powi(i32::from(*scale))).round() as i128),
-                    *precision,
-                    *scale,
-                )),
-                _ => None,
-            }
-        })
-        .collect::<Option<Vec<_>>>()?;
-    ScalarValue::iter_to_array(values).ok()
+    let values = (0..RANGE_VALUES).map(|i| low + step * i as f64);
+    let whole = values.clone().map(|value| value.round() as i64);
+    let numbers: ArrayRef = match data_type {
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => Arc::new(
+            whole
+                .map(|value| u64::try_from(value).ok())
+                .collect::<UInt64Array>(),
+        ),
+        DataType::Float32 | DataType::Float64 => Arc::new(Float64Array::from_iter_values(values)),
+        DataType::Date32 => {
+            return Some(Arc::new(
+                whole
+                    .map(|value| i32::try_from(value).ok())
+                    .collect::<Date32Array>(),
+            ));
+        }
+        DataType::Decimal128(precision, scale) => {
+            let unit = 10f64.powi(i32::from(*scale));
+            let unscaled = values.map(|value| (value * unit).round() as i128);
+            return Decimal128Array::from_iter_values(unscaled)
+                .with_precision_and_scale(*precision, *scale)
+                .ok()
+                .map(|array| Arc::new(array) as ArrayRef);
+        }
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Date64
+        | DataType::Timestamp(_, _) => Arc::new(Int64Array::from_iter_values(whole)),
+        _ => return None,
+    };
+    // A value that the type cannot hold leaves the range unknown.
+    let options = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    cast_with_options(&numbers, data_type, &options).ok()
 }
 
 /// The distinct values of `rows` rows of which a sample of `sampled` values holds `distinct`, of
@@ -345,7 +346,7 @@ pub(super) fn duj1(sampled: usize, distinct: usize, once: usize, rows: usize) ->
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::StringArray;
-    use datafusion::arrow::datatypes::DataType;
+    use datafusion::arrow::datatypes::{DataType, TimeUnit};
     use datafusion::common::internal_datafusion_err;
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::physical_plan::{
@@ -366,6 +367,65 @@ mod tests {
 
     use super::*;
     use crate::statistics::statistics_registry;
+
+    #[test]
+    fn range_values_run_from_the_least_to_the_greatest() -> Result<()> {
+        let zone: Option<Arc<str>> = Some("UTC".into());
+        let whole = [
+            (DataType::Int16, -3, 5000),
+            (DataType::Int32, 7, 7),
+            (DataType::Int64, -1_000_000_000_000, 1_000_000_000_000),
+            (DataType::UInt32, 0, 9),
+            (DataType::UInt64, 5, 1_000_000_000_000),
+            (DataType::Date32, 15_887, 15_917),
+            (DataType::Date64, 0, 86_400_000),
+            (
+                DataType::Timestamp(TimeUnit::Second, None),
+                0,
+                1_000_000_000,
+            ),
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, zone),
+                0,
+                1_000_000_000_000,
+            ),
+        ]
+        .map(|(data_type, low, high)| -> Result<_> {
+            let value = |value| ScalarValue::Int64(Some(value)).cast_to(&data_type);
+            Ok((value(low)?, value(high)?))
+        });
+        let fractions = [
+            (
+                ScalarValue::Float32(Some(-0.5)),
+                ScalarValue::Float32(Some(0.5)),
+            ),
+            (
+                ScalarValue::Float64(Some(0.0)),
+                ScalarValue::Float64(Some(1023.0)),
+            ),
+            (
+                ScalarValue::Decimal128(Some(-150), 10, 2),
+                ScalarValue::Decimal128(Some(9999), 10, 2),
+            ),
+        ];
+        for range in whole.into_iter().chain(fractions.map(Ok)) {
+            let (min, max) = range?;
+            let data_type = min.data_type();
+            let values = range_values(&min, &max, &data_type)
+                .ok_or_else(|| internal_datafusion_err!("no values of {data_type}"))?;
+            assert_eq!(values.data_type(), &data_type);
+            assert_eq!((values.len(), values.null_count()), (RANGE_VALUES, 0));
+            assert_eq!(ScalarValue::try_from_array(&values, 0)?, min);
+            let last = ScalarValue::try_from_array(&values, RANGE_VALUES - 1)?;
+            assert_eq!(last, max);
+        }
+        // A string has no place between two others, and nothing lies in an empty range.
+        let text = ScalarValue::from("a");
+        assert!(range_values(&text, &text, &DataType::Utf8).is_none());
+        let (one, two) = (ScalarValue::Int32(Some(1)), ScalarValue::Int32(Some(2)));
+        assert!(range_values(&two, &one, &DataType::Int32).is_none());
+        Ok(())
+    }
 
     #[test]
     fn projected_expressions_take_the_distinct_values_of_their_sampled_results() -> Result<()> {
