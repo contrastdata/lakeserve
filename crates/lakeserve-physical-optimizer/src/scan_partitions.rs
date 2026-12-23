@@ -26,6 +26,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{FileRange, PartitionedFile, ScanCost};
+use lakeserve_common_datafusion::options::PlanResources;
 use lakeserve_common_datafusion::scan::{
     ParquetScanMetadata, RowGroupStatistics, StatisticsForBounds, read_columns,
 };
@@ -71,6 +72,10 @@ const NESTED_LOOP_PAIRS: usize = 1 << 24;
 /// The fewest estimated build rows of such a join. With fewer, as the one row of a scalar
 /// subquery, a probe row costs little more to join than to exchange.
 const NESTED_LOOP_BUILD_ROWS: usize = 1000;
+/// The least memory for each partition with which the probe side of such a join is spread. Each
+/// partition that joins holds batches of its input and its output, of some 15 MiB, and freed
+/// memory of as much again that the allocator keeps.
+const NESTED_LOOP_PARTITION_MEMORY: u64 = 64 << 20;
 
 impl PhysicalOptimizerRule for OptimizeScanPartitions {
     fn optimize(
@@ -301,6 +306,7 @@ fn children_fan_out(
     if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
         let own = if probes_with_scan(join.right(), usize::MAX)
             && join.right().output_ordering().is_none()
+            && PlanResources::have_memory_per_partition(config, NESTED_LOOP_PARTITION_MEMORY)
             && compares_many_pairs(join, statistics)
         {
             FanOut::Always
@@ -1094,8 +1100,8 @@ mod tests {
     }
 
     /// The probe side of a nested loop join of many pairs is spread by an exchange, as its file's
-    /// two row groups fill two of its four byte ranges, and that of a join of few pairs, or of a
-    /// large table to the row of a scalar subquery, is not.
+    /// two row groups fill two of its four byte ranges, and that of a join of few pairs, of a large
+    /// table to the row of a scalar subquery, or with little memory, is not.
     #[test]
     fn nested_loops_over_many_pairs_spread_their_probe_side() -> Result<()> {
         use datafusion::common::config::ConfigOptions;
@@ -1142,14 +1148,24 @@ mod tests {
         let mut config = ConfigOptions::default();
         config.execution.target_partitions = 4;
         config.optimizer.repartition_file_min_size = 1;
-        for (build, probe, spread) in [
-            (40_000, 40_000, true),
-            (1000, 1000, false),
-            (1, 100_000_000, false),
+        let mut small = config.clone();
+        small.extensions.insert(PlanResources {
+            memory_per_partition: Some(NESTED_LOOP_PARTITION_MEMORY - 1),
+        });
+        let mut large = config.clone();
+        large.extensions.insert(PlanResources {
+            memory_per_partition: Some(NESTED_LOOP_PARTITION_MEMORY),
+        });
+        for (config, build, probe, spread) in [
+            (&config, 40_000, 40_000, true),
+            (&large, 40_000, 40_000, true),
+            (&small, 40_000, 40_000, false),
+            (&config, 1000, 1000, false),
+            (&config, 1, 100_000_000, false),
         ] {
             let plan = rewrite(
                 joined(build, probe)?,
-                &config,
+                config,
                 &SessionStatistics::default(),
                 FanOut::None,
             )?;
