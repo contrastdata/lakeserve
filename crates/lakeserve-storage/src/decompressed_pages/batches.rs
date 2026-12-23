@@ -31,7 +31,7 @@ use datafusion::parquet::file::page_cache::{ArrayCache, BatchKey};
 use datafusion_common::HashMap;
 use lakeserve_memory::{Shared, detached};
 
-use super::sizing::{Signals, Sizer};
+use super::sizing::Ceiling;
 use super::store::{History, Store};
 use super::{FLOOR, lock};
 
@@ -85,7 +85,7 @@ pub struct DecodedBatches {
     limit: u64,
     /// What the memory governor lets the batches hold.
     allowed: AtomicU64,
-    sizer: Mutex<Sizer>,
+    ceiling: Mutex<Ceiling>,
     counters: BatchCounters,
 }
 
@@ -125,16 +125,13 @@ impl DecodedBatches {
         if limit == 0 {
             return None;
         }
-        let mut sizer = Sizer::new(FLOOR, limit);
-        // Only batches read again are kept, so there is no first tick to wait for.
-        sizer.allow_reuse(limit);
         Some(Arc::new(Self {
-            batches: Store::new(sizer.target()),
+            batches: Store::new(limit),
             history: History::new((limit / SMALLEST_BATCH_BYTES).max(LEAST_REMEMBERED) as usize),
             clock: AtomicU64::new(0),
             limit,
             allowed: AtomicU64::new(limit),
-            sizer: Mutex::new(sizer),
+            ceiling: Mutex::new(Ceiling::new(FLOOR, limit)),
             counters: BatchCounters::default(),
         }))
     }
@@ -167,7 +164,7 @@ impl DecodedBatches {
         self.allowed
             .store(allowed.min(self.limit), Ordering::Relaxed);
         let before = self.batches.held();
-        self.apply_capacity(&lock(&self.sizer));
+        self.apply_capacity(&lock(&self.ceiling));
         before.saturating_sub(self.batches.held())
     }
 
@@ -177,15 +174,10 @@ impl DecodedBatches {
     pub fn retune(&self, interval: Duration, refault_bytes: u64) {
         let hit_bytes = self.counters.hit_bytes.load(Ordering::Relaxed);
         let tuned_bytes = self.counters.tuned_bytes.swap(hit_bytes, Ordering::Relaxed);
-        let mut sizer = lock(&self.sizer);
-        sizer.update(&Signals {
-            interval,
-            saved: hit_bytes.saturating_sub(tuned_bytes) as f64 * SAVED_NANOS_PER_BYTE,
-            knee: self.limit,
-            refault_bytes,
-            capacity: self.batches.capacity(),
-        });
-        self.apply_capacity(&sizer);
+        let saved = hit_bytes.saturating_sub(tuned_bytes) as f64 * SAVED_NANOS_PER_BYTE;
+        let mut ceiling = lock(&self.ceiling);
+        ceiling.update(interval, saved, refault_bytes, self.batches.held());
+        self.apply_capacity(&ceiling);
     }
 
     pub fn stats(&self) -> DecodedBatchesStats {
@@ -201,10 +193,10 @@ impl DecodedBatches {
         }
     }
 
-    /// Changes the capacity under the sizer's lock, so that a tick cannot undo what a query has
+    /// Changes the capacity under the ceiling's lock, so that a tick cannot undo what a query has
     /// just reclaimed.
-    fn apply_capacity(&self, sizer: &Sizer) {
-        let capacity = self.allowed().min(sizer.target());
+    fn apply_capacity(&self, ceiling: &Ceiling) {
+        let capacity = self.allowed().min(ceiling.capacity());
         if self.batches.capacity() != capacity {
             detached(|| self.batches.set_capacity(capacity, self.now()));
         }
@@ -641,7 +633,7 @@ mod tests {
         assert!(batches.memory_used() >= 64 << 10);
         // Files reread for want of memory, and no batch read meanwhile.
         batches.retune(second, 1 << 30);
-        assert_eq!(batches.stats().capacity_bytes, 2 * FLOOR);
+        assert_eq!(batches.stats().capacity_bytes, FLOOR);
         assert!(file.get(&key(0)).is_some());
         // A query takes all of it back, and nothing is kept or decoded for the cache until the
         // governor lets it grow again.
