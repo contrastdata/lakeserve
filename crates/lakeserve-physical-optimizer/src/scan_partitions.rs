@@ -522,7 +522,21 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
         {
             return None;
         }
-        for (index, group) in metadata.row_groups.iter().enumerate() {
+        // Opening a range sets up the reader and predicates for the whole file. On a
+        // file with many small row groups, amortize this work across adjacent groups.
+        // Keep at least eight work units per stream before splitting by byte cost.
+        // A scan that prunes by statistics as it opens each unit keeps that granularity.
+        let width = if bounds {
+            1
+        } else {
+            (metadata.row_groups.len() / scan.file_groups.len() / 8).clamp(1, 8)
+        };
+        let groups = &metadata.row_groups;
+        let mut next = 0;
+        while next < groups.len() {
+            let start = next;
+            let group = &groups[start];
+            next += 1;
             if file
                 .range
                 .as_ref()
@@ -530,13 +544,31 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
             {
                 continue;
             }
+            let mut size = group.compressed_size.max(1);
+            let mut rows = group.num_rows;
+            let mut cost = metadata.read_bytes(start, read.as_deref()).max(1);
+            while next - start < width && next < groups.len() {
+                let more = &groups[next];
+                if file
+                    .range
+                    .as_ref()
+                    .is_some_and(|range| !range.contains(more.offset))
+                {
+                    break;
+                }
+                let bytes = metadata.read_bytes(next, read.as_deref()).max(1);
+                if cost.saturating_add(bytes) > 8 << 20 {
+                    break;
+                }
+                size = size.checked_add(more.compressed_size.max(1))?;
+                rows = rows.checked_add(more.num_rows)?;
+                cost += bytes;
+                next += 1;
+            }
             let mut unit = file.clone();
             unit.range = Some(FileRange {
                 start: group.offset,
-                end: metadata
-                    .row_groups
-                    .get(index + 1)
-                    .map_or(file_end, |group| group.offset),
+                end: groups.get(next).map_or(file_end, |group| group.offset),
             });
             // Whole-file statistics are not valid for an individual row group, but the file's
             // bounds bound its rows: a scan that prunes files by bounds as they open (Iceberg's,
@@ -546,16 +578,15 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
             // The scan's aggregate statistics remain unchanged.
             unit.statistics = None;
             if let Some(statistics) = &file.statistics {
-                let statistics = shared_row_group_statistics(statistics, group.num_rows);
+                let statistics = shared_row_group_statistics(statistics, rows);
                 if bounds {
                     unit.statistics = Some(Arc::clone(&statistics));
                     unit.extensions.insert(StatisticsForBounds);
                 }
                 unit.extensions.insert(RowGroupStatistics(statistics));
             }
-            let cost = metadata.read_bytes(index, read.as_deref()).max(1);
             unit.extensions.insert(ScanCost(cost));
-            units.push((group.compressed_size.max(1), cost, unit));
+            units.push((size, cost, unit));
         }
     }
     if units.is_empty() {
@@ -696,6 +727,68 @@ mod tests {
             row_groups,
             columns: vec!["a".to_string(), "b".to_string()].into(),
         })
+    }
+
+    #[test]
+    #[expect(clippy::expect_used)]
+    fn neighboring_groups_share_a_range_without_crossing_the_input() {
+        use datafusion::common::Statistics;
+        use datafusion_datasource::FileRange;
+        use lakeserve_common_datafusion::scan::RowGroupStatistics;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let pack = |bounds, bytes| {
+            let metadata = ParquetScanMetadata {
+                dictionaries: None,
+                row_groups: (0..128)
+                    .map(|i| ParquetRowGroup {
+                        offset: 4 + i * 100,
+                        compressed_size: bytes,
+                        num_rows: 10,
+                        column_sizes: vec![bytes],
+                    })
+                    .collect(),
+                columns: vec!["a".to_string()].into(),
+            };
+            let mut file = PartitionedFile::new("f", 13000)
+                .with_extension(metadata)
+                .with_statistics(Arc::new(Statistics::new_unknown(&schema)));
+            file.range = Some(FileRange {
+                start: 103,
+                end: 12304,
+            });
+            let source = ParquetSource::new(Arc::clone(&schema)).with_statistics_bounds(bounds);
+            let config =
+                FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                    .with_file_groups(vec![FileGroup::new(vec![file]), FileGroup::default()])
+                    .build();
+            repartition_row_groups(&config, 1).expect("local ranges")
+        };
+        let count = |groups: &[FileGroup]| groups.iter().map(FileGroup::len).sum::<usize>();
+        // Only offsets 104 through 12204 belong to this range. A bounded scan
+        // retains the 122 original units. At 3 MiB each, at most two fit.
+        assert_eq!(count(&pack(true, 100)), 122);
+        assert_eq!(count(&pack(false, 3 << 20)), 61);
+        let groups = pack(false, 100);
+        assert_eq!(count(&groups), 16);
+        assert_eq!(groups.len(), 2);
+        let mut offsets = vec![];
+        for unit in groups.iter().flat_map(FileGroup::iter) {
+            let range = unit.range.as_ref().expect("range");
+            let n = (range.end - range.start) as usize / 100;
+            assert!((1..=8).contains(&n));
+            let stats = unit
+                .extensions
+                .get::<RowGroupStatistics>()
+                .expect("statistics");
+            assert_eq!(stats.0.num_rows.get_value(), Some(&(10 * n)));
+            assert_eq!(
+                unit.extensions.get::<ScanCost>().map(|c| c.0),
+                Some(100 * n as u64)
+            );
+            offsets.extend((range.start..range.end).step_by(100));
+        }
+        offsets.sort_unstable();
+        assert_eq!(offsets, (104..12304).step_by(100).collect::<Vec<_>>());
     }
 
     #[test]
