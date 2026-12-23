@@ -362,6 +362,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Queries over wide views plan faster. A select list that names many columns of a wide input,
+  such as a view of every column of a Parquet file, looks each name up in an index of the
+  input's columns rather than comparing it with all of them.
+
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
   same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)
