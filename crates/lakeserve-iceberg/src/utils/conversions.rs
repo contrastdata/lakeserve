@@ -29,6 +29,12 @@ pub fn to_scalar(literal: &Literal, iceberg_type: &Type) -> Result<ScalarValue> 
     match (literal, iceberg_type) {
         (Literal::Null, _) => ScalarValue::try_from(&iceberg_type_to_arrow(iceberg_type)?),
         (Literal::Primitive(prim), Type::Primitive(prim_type)) => {
+            if prim_type.in_units(prim).is_none() {
+                return datafusion::common::exec_err!(
+                    "the Iceberg date {} is out of the range of {prim_type}",
+                    primitive_literal_to_scalar(prim, &PrimitiveType::Date)
+                );
+            }
             Ok(primitive_literal_to_scalar(prim, prim_type))
         }
         (Literal::Struct(fields), Type::Struct(struct_ty)) => {

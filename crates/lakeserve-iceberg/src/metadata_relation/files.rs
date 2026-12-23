@@ -428,7 +428,8 @@ fn readable_metrics_scalar(file: &DataFile, fields: &[ReadableField]) -> Result<
         let bound = |values: &std::collections::HashMap<i32, crate::spec::Datum>| {
             values
                 .get(&field.id)
-                .map(|datum| Literal::Primitive(datum.literal.clone()))
+                .and_then(|datum| field.primitive.in_units(&datum.literal))
+                .map(|literal| Literal::Primitive(literal.into_owned()))
         };
         metric_values.push((
             field.name.clone(),

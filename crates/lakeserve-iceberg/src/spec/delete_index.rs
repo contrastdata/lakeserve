@@ -484,7 +484,10 @@ fn equality_may_match(data: &DataFile, delete: &DataFile) -> bool {
         }
         let less = |left: Option<&crate::spec::Datum>, right: Option<&crate::spec::Datum>| {
             left.zip(right).is_some_and(|(left, right)| {
-                crate::datasource::predicate::compare(&left.literal, &right.literal)
+                // One of the files may predate the promotion of a date to a timestamp.
+                (right.r#type.in_units(&left.literal))
+                    .zip(left.r#type.in_units(&right.literal))
+                    .and_then(|(left, right)| crate::datasource::predicate::compare(&left, &right))
                     .is_some_and(|order| order.is_lt())
             })
         };
@@ -497,6 +500,7 @@ mod tests {
     #![expect(clippy::unwrap_used)]
     use super::*;
     use crate::spec::manifest::DataFileFormat;
+    use crate::spec::types::{Datum, PrimitiveType};
 
     fn unpartitioned_data(path: &str, seq: i64) -> (DataFile, i64) {
         (
@@ -572,6 +576,52 @@ mod tests {
             partition_spec_id,
             is_unpartitioned_spec,
         }
+    }
+
+    #[test]
+    fn equality_bounds_compare_across_the_promotion_of_a_date() {
+        let datum = |primitive: &PrimitiveType, day: i32| match primitive {
+            PrimitiveType::Date => Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(day)),
+            _ => Datum::new(
+                primitive.clone(),
+                PrimitiveLiteral::Long(i64::from(day) * 86_400_000_000),
+            ),
+        };
+        let (date, timestamp) = (PrimitiveType::Date, PrimitiveType::Timestamp);
+        for (data_type, delete_type) in [(&date, &timestamp), (&timestamp, &date), (&date, &date)] {
+            for (delete_day, matches) in [(19722, false), (19723, true), (19724, false)] {
+                let bounded = |mut file: DataFile, primitive, day| {
+                    file.null_value_counts.insert(1, 0);
+                    file.lower_bounds.insert(1, datum(primitive, day));
+                    file.upper_bounds.insert(1, datum(primitive, day));
+                    file
+                };
+                let (data, _) = unpartitioned_data("data.parquet", 1);
+                let equality = DataContentType::EqualityDeletes;
+                let delete = make_delete(equality, "eq", vec![], 0, None, 5, true).data_file;
+                assert_eq!(
+                    equality_may_match(
+                        &bounded(data, data_type, 19723),
+                        &bounded(delete, delete_type, delete_day),
+                    ),
+                    matches,
+                    "{data_type} {delete_type} {delete_day}"
+                );
+            }
+        }
+        // A day that nanoseconds cannot represent rules out nothing.
+        let far = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(2_932_896));
+        let (mut data, _) = unpartitioned_data("data.parquet", 1);
+        data.null_value_counts.insert(1, 0);
+        data.lower_bounds.insert(1, far.clone());
+        data.upper_bounds.insert(1, far);
+        let equality = DataContentType::EqualityDeletes;
+        let mut delete = make_delete(equality, "eq", vec![], 0, None, 5, true).data_file;
+        delete.null_value_counts.insert(1, 0);
+        let one = Datum::new(PrimitiveType::TimestampNs, PrimitiveLiteral::Long(1));
+        delete.lower_bounds.insert(1, one.clone());
+        delete.upper_bounds.insert(1, one);
+        assert!(equality_may_match(&data, &delete));
     }
 
     #[test]

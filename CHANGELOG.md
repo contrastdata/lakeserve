@@ -159,11 +159,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A filter on an Iceberg v3 `timestamp` or `timestamp_ns` column that another engine had promoted
+  from `date` compared the days in older manifests with timestamps as plain numbers. Queries could
+  skip files with matching rows, and a filtered `DELETE` could remove a file whose rows it should
+  have kept. Such bounds now count as their midnight, as the Iceberg spec defines and Apache
+  iceberg-rust and PyIceberg read them. A day that `timestamp_ns` cannot hold, such as 9999-12-31,
+  fails with an error where its value is read.
 - The join order now counts the rows that a join matches on its keys, not only those left
   by its other conditions. A join whose range condition drops almost every match, such as
   sales joined to each week's inventory before the week is known, looked cheap and could
   run far too early. TPC-DS q72 again joins the week first.
-
 - Under memory pressure, query threads now help return pages that other threads
   freed. Previously those pages could stay resident long enough for the server
   to cancel a later query that would fit on its own.

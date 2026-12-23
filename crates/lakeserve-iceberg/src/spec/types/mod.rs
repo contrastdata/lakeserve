@@ -364,6 +364,25 @@ impl PrimitiveType {
         i64::from(days).checked_mul(per_day)
     }
 
+    /// `literal`, a value of a column that reads as this type, in the units of the type: a
+    /// manifest written before a date was promoted to a timestamp keeps its values in days.
+    /// `None` for a day that the timestamp cannot represent. Numbers stay as they are, as they
+    /// compare across widths.
+    pub(crate) fn in_units<'a>(
+        &self,
+        literal: &'a PrimitiveLiteral,
+    ) -> Option<Cow<'a, PrimitiveLiteral>> {
+        match (self, literal) {
+            (
+                PrimitiveType::Timestamp | PrimitiveType::TimestampNs,
+                PrimitiveLiteral::Int(days),
+            ) => Some(Cow::Owned(PrimitiveLiteral::Long(
+                self.date_to_timestamp(*days)?,
+            ))),
+            _ => Some(Cow::Borrowed(literal)),
+        }
+    }
+
     /// Decode a PrimitiveLiteral from the serialized bound bytes that appear in manifests.
     pub fn literal_from_bytes(&self, bytes: &[u8]) -> Result<PrimitiveLiteral, String> {
         use crate::spec::types::values::PrimitiveLiteral as PL;

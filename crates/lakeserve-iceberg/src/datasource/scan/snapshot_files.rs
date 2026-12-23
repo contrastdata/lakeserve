@@ -29,7 +29,7 @@ use crate::spec::delete_index::{DeleteFileIndex, DeleteFileRef, MatchedDeletes};
 use crate::spec::manifest_list::ManifestFile;
 use crate::spec::{
     DataFile, FormatVersion, ManifestContentType, ManifestList, ManifestStatus, PartitionSpec,
-    Schema,
+    PrimitiveType, Schema,
 };
 
 /// A live data file with the values it inherits from its manifest filled in.
@@ -399,15 +399,19 @@ pub(crate) struct SnapshotFiles {
     /// column and the value: a query over the snapshot's files relation that does not depend on
     /// the filters it serves, kept once all the manifests it reads were decoded.
     value_rows: Mutex<HashMap<(i32, ScalarValue), FileRows>>,
-    /// What the snapshot's files hold of each value of a column, by its field ID, once a filter
+    /// What the snapshot's files hold of each value of a column, by its field ID and the type a
+    /// scan reads it as, which a promotion changes without a new snapshot, once a filter
     /// estimate asked of the column with every manifest decoded; `None` for a column that a
     /// partition of the snapshot is derived from, whose manifests answer by their partitions.
-    bounds_indexes: Mutex<HashMap<i32, Option<Arc<BoundsIndex>>>>,
+    bounds_indexes: Mutex<HashMap<TypedColumn, Option<Arc<BoundsIndex>>>>,
     /// The files that the top-N of an unfiltered scan of the snapshot reads, by its order.
     top_n_files: Mutex<HashMap<TopNFiles, TopNSelection>>,
     /// The snapshot's live data files as columns, once every data manifest was cached.
     listing: OnceLock<Arc<SnapshotListing>>,
 }
+
+/// A column by its field ID and the type a scan reads it as.
+type TypedColumn = (i32, PrimitiveType);
 
 /// The files a top-N selects, with their data sequence numbers.
 pub(crate) type TopNSelection = Arc<[(Arc<DataFile>, i64)]>;
@@ -487,19 +491,29 @@ impl SnapshotFiles {
         kept.insert((field_id, value), rows);
     }
 
-    /// The index of the bounds of the column with field ID `field_id` if kept: `Some(None)` if the
-    /// column is not indexed, as a partition of the snapshot is derived from it.
-    pub(super) fn bounds_index(&self, field_id: i32) -> Option<Option<Arc<BoundsIndex>>> {
+    /// The index of the bounds of the column with field ID `field_id` and type `primitive` if
+    /// kept: `Some(None)` if the column is not indexed, as a partition of the snapshot is derived
+    /// from it.
+    pub(super) fn bounds_index(
+        &self,
+        field_id: i32,
+        primitive: &PrimitiveType,
+    ) -> Option<Option<Arc<BoundsIndex>>> {
         let kept = self
             .bounds_indexes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        kept.get(&field_id).cloned()
+        kept.get(&(field_id, primitive.clone())).cloned()
     }
 
     /// Keeps `index`, of the bounds of the column with field ID `field_id`, or that the column is
     /// not indexed.
-    pub(super) fn keep_bounds_index(&self, field_id: i32, index: Option<Arc<BoundsIndex>>) {
+    pub(super) fn keep_bounds_index(
+        &self,
+        field_id: i32,
+        primitive: PrimitiveType,
+        index: Option<Arc<BoundsIndex>>,
+    ) {
         let mut kept = self
             .bounds_indexes
             .lock()
@@ -507,7 +521,7 @@ impl SnapshotFiles {
         if kept.len() >= MAX_BOUNDS_INDEXES {
             kept.clear();
         }
-        kept.insert(field_id, index);
+        kept.insert((field_id, primitive), index);
     }
 
     /// The files that the top-N `top_n` of an unfiltered scan of the snapshot reads, if a scan
