@@ -154,6 +154,14 @@ impl ArrayCache for FileBatches {
         found
     }
 
+    fn wants(&self, key: &BatchKey) -> bool {
+        let key = FileBatch {
+            file: self.file,
+            batch: *key,
+        };
+        self.batches.sketch.increment(key.hash64()) >= self.batches.keep_at
+    }
+
     fn offer(&self, key: &BatchKey, batch: &ArrayRef) {
         let key = FileBatch {
             file: self.file,
@@ -260,5 +268,17 @@ mod tests {
             });
         }
         assert!(query.allocated().signed().unsigned_abs() < 16 << 10);
+    }
+
+    #[test]
+    fn a_batch_read_in_part_is_wanted_whole_from_its_second_read_on() {
+        let file = DecodedBatches::new(64 << 20, 2).unwrap().file(1);
+        assert!(!file.wants(&key(0)));
+        assert!(!file.wants(&key(1)));
+        assert!(file.wants(&key(0)));
+        // The read that wanted it offers it, and it is kept.
+        let batch: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
+        file.offer(&key(0), &batch);
+        assert_eq!(&file.get(&key(0)).unwrap(), &batch);
     }
 }
