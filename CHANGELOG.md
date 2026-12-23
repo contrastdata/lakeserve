@@ -365,6 +365,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A scan of few, large row groups keeps every core busy to its end. Once no row group is left to
+  open, idle partitions take batches of the ones that others still read, so an aggregation after a
+  selective filter no longer runs on one thread per matching row group. Each row group is still
+  read once. `SET datafusion.execution.enable_file_stream_batch_sharing = false` turns it off.
+
 - A query that reads only files by their paths is resolved and optimized no more than twice while it
   keeps coming: the server keeps its optimized logical plan from the second run on, for all sessions
   with the same user and settings, and reads the schema of the files again for each run. Set

@@ -170,7 +170,12 @@ fn rewrite_scan(
         // every file and balance it little better.
         && !scan.balanced_as_it_runs(config.execution.target_partitions, config)
         && let Some(groups) =
-            repartition_row_groups(scan, config.optimizer.repartition_file_min_size)
+            repartition_row_groups(
+                scan,
+                config.optimizer.repartition_file_min_size,
+                config.execution.enable_file_stream_work_stealing
+                    && config.execution.enable_file_stream_batch_sharing,
+            )
     {
         let scan = FileScanConfigBuilder::from(scan.clone())
             .with_file_groups(groups)
@@ -477,7 +482,22 @@ fn matching_files(scan: &FileScanConfig, source: &ParquetSource) -> Option<Vec<b
         .ok()
 }
 
-fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<FileGroup>> {
+/// The fewest rows of a row group per stream that reads it, where streams share the batches of a
+/// row group: 8 batches.
+const SHARED_ROWS_PER_STREAM: u64 = 8 * 8192;
+
+/// The least bytes that a scan reads of a row group whose batches streams share: as the scan's
+/// streams have it, which look at the cost of a row group before they open it.
+const SHARED_ROW_GROUP_COST: u64 = 256 * 1024;
+
+/// The file groups of `scan` with its row groups as units, as many as its streams have work for:
+/// one per row group, or, if streams `share_batches`, as many as the rows of the row groups keep
+/// busy. Some groups are empty then, and their streams help the others.
+fn repartition_row_groups(
+    scan: &FileScanConfig,
+    min_size: usize,
+    share_batches: bool,
+) -> Option<Vec<FileGroup>> {
     // Retain file-group partitioning and ordering contracts. Limit pushdown can
     // also make the identity/order of a file group observable.
     if scan.file_groups.len() <= 1
@@ -498,6 +518,7 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
         .map(|columns| columns.iter().map(String::as_str).collect());
     // Each row group with its size, which decides how many groups there are, and its cost.
     let mut units: Vec<(u64, u64, PartitionedFile)> = Vec::new();
+    let mut streams = 0usize;
     for (i, file) in scan
         .file_groups
         .iter()
@@ -555,6 +576,12 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
             }
             let cost = metadata.read_bytes(index, read.as_deref()).max(1);
             unit.extensions.insert(ScanCost(cost));
+            let sharers = if share_batches && cost >= SHARED_ROW_GROUP_COST {
+                usize::try_from(group.num_rows / SHARED_ROWS_PER_STREAM).unwrap_or(usize::MAX)
+            } else {
+                1
+            };
+            streams = streams.saturating_add(sharers.max(1));
             units.push((group.compressed_size.max(1), cost, unit));
         }
     }
@@ -581,7 +608,7 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
     let count = scan
         .file_groups
         .len()
-        .min(units.len())
+        .min(streams)
         .min(usize::try_from(by_size).unwrap_or(usize::MAX).max(files));
     // Even when the count does not decrease, align byte ranges to row groups to
     // eliminate empty ranges caused by unevenly sized row groups.
@@ -764,7 +791,7 @@ mod tests {
 
         // Filter on a non-output column. Keep both row groups when statistics are
         // missing or inexact, and only the assigned range of the matching file.
-        let groups = repartition_row_groups(&scan, 1024).unwrap_or_default();
+        let groups = repartition_row_groups(&scan, 1024, true).unwrap_or_default();
         assert_eq!(groups.len(), 3);
         let mut units = groups
             .iter()
@@ -811,7 +838,7 @@ mod tests {
                             .into(),
                     )
                     .build();
-            repartition_row_groups(&config, 1).unwrap_or_default()
+            repartition_row_groups(&config, 1, true).unwrap_or_default()
         };
         let a = col("a", &schema)?;
         let filter = Arc::new(BinaryExpr::new(Arc::clone(&a), Operator::Gt, lit(5i64)));
@@ -852,7 +879,7 @@ mod tests {
             ])
             .with_projection_indices(Some(vec![]))?
             .build();
-        let costs = repartition_row_groups(&scan, 1).map(|groups| {
+        let costs = repartition_row_groups(&scan, 1, true).map(|groups| {
             groups
                 .iter()
                 .map(|group| {
@@ -1080,7 +1107,7 @@ mod tests {
             FileGroup::new(vec![]),
         ]);
         // 1,200 bytes fill a fraction of one group of 10 MiB, but they are six files.
-        let groups = repartition_row_groups(&planned, 10 << 20).unwrap_or_default();
+        let groups = repartition_row_groups(&planned, 10 << 20, true).unwrap_or_default();
         assert_eq!(groups.len(), 4);
         let mut units: Vec<(String, i64)> = groups
             .iter()
@@ -1100,7 +1127,7 @@ mod tests {
             FileGroup::new(vec![]),
         ]);
         assert_eq!(
-            repartition_row_groups(&two, 10 << 20).map(|groups| groups.len()),
+            repartition_row_groups(&two, 10 << 20, true).map(|groups| groups.len()),
             Some(2)
         );
         // One file's two row groups stay together.
@@ -1109,9 +1136,52 @@ mod tests {
             FileGroup::new(vec![]),
         ]);
         assert_eq!(
-            repartition_row_groups(&one, 10 << 20).map(|groups| groups.len()),
+            repartition_row_groups(&one, 10 << 20, true).map(|groups| groups.len()),
             Some(1)
         );
+        Ok(())
+    }
+
+    /// Streams that share the batches of a row group get as many groups as its rows keep busy, up
+    /// to the groups the scan was planned in and those its bytes fill; the rest stay empty.
+    #[test]
+    fn large_row_groups_keep_several_streams_busy() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let groups = |rows: u64, bytes: u64, planned: usize, share_batches: bool| {
+            let file = PartitionedFile::new("x", 10 + bytes).with_extension(ParquetScanMetadata {
+                dictionaries: None,
+                row_groups: vec![ParquetRowGroup {
+                    offset: 4,
+                    compressed_size: bytes,
+                    num_rows: rows,
+                    column_sizes: vec![bytes / 2, bytes / 2],
+                }],
+                columns: vec!["a".to_string(), "b".to_string()].into(),
+            });
+            let mut planned = vec![FileGroup::default(); planned];
+            planned[0] = FileGroup::new(vec![file]);
+            let scan = FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(ParquetSource::new(Arc::clone(&schema))),
+            )
+            .with_file_groups(planned)
+            .build();
+            repartition_row_groups(&scan, 10 << 20, share_batches)
+                .unwrap_or_default()
+                .iter()
+                .map(FileGroup::len)
+                .collect::<Vec<_>>()
+        };
+        let mib = 1 << 20;
+        assert_eq!(groups(1 << 20, 100 * mib, 6, true), [1, 0, 0, 0, 0, 0]);
+        assert_eq!(groups(1 << 20, 100 * mib, 6, false), [1]);
+        // As many as the rows keep busy, or the bytes fill.
+        assert_eq!(groups(3 * (64 << 10), 100 * mib, 6, true), [1, 0, 0]);
+        assert_eq!(groups(1 << 20, 15 * mib, 6, true), [1, 0]);
+        assert_eq!(groups(1000, 100 * mib, 6, true), [1]);
         Ok(())
     }
 }
