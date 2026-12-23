@@ -24,16 +24,22 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
 use datafusion::common::Result;
 use datafusion::common::hash_utils::create_hashes;
+use datafusion::common::utils::memory::RecordBatchMemoryTracker;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::execution::memory_pool::MemoryLimit;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::REPARTITION_RANDOM_STATE;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use futures::{StreamExt, TryStreamExt};
+use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::parallelism::spread_partitions;
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
 use parquet::schema::types::ColumnPath;
 
 use super::{compressed, memory_scan_bytes, memory_writers, writer_count};
@@ -54,6 +60,9 @@ const KEY_WINDOWS: usize = 64;
 const VALUE_WINDOWS: usize = 16;
 const WINDOW_ROWS: usize = 512;
 const SAMPLE_BYTES: usize = 4 << 20;
+// A staggered sample needs rows near the end of the input. Limit how much
+// of the stream the writer can retain for that optional work.
+const MAX_PREFETCH_BYTES: usize = 4 * SAMPLE_BYTES;
 
 pub(in crate::physical_plan) struct MemoryWrite {
     pub(super) bytes: u64,
@@ -73,6 +82,11 @@ pub(in crate::physical_plan) fn plan_memory_write(
         return Ok(None);
     };
     let rows = input.rows;
+    // Replacing a resident scan with a worker stream loses its exact row
+    // count. Carry the same upper bound for sizing Parquet Bloom filters.
+    if options.buffered_writer_id.is_some() {
+        options.max_rows = Some(options.max_rows.unwrap_or(u64::MAX).min(rows as u64));
+    }
     let decoded = input.decoded;
     let properties = options.properties(context);
     let props = options.parquet_properties(&properties, &[])?;
@@ -103,41 +117,48 @@ pub(in crate::physical_plan) fn plan_memory_write(
     );
     let adaptive = adaptive_compression(&properties)? && codec != Compression::UNCOMPRESSED;
     let trial = largest >= MIN_SAMPLE_ROWS && adaptive;
-    let sample = if range || trial {
+    let cores = spread_partitions(session.config());
+    let distributes = !matches!(
+        options.requirements.distribution,
+        WriteDistribution::Unspecified
+    ) || !options.requirements.ordering.is_empty();
+    // Only defer if no layout decision needs the compressed size. Leave
+    // room both for expansion on disk and for Arrow buffers and metadata.
+    let defer = trial
+        && options.buffered_writer_id.is_some()
+        && !distributes
+        && sources.is_empty()
+        && input.partitions.len() == 1
+        && decoded <= target / 4
+        && decoded <= (MAX_PREFETCH_BYTES - SAMPLE_BYTES) as u64
+        && decoded.div_ceil(rows as u64) <= (SAMPLE_BYTES / MIN_SAMPLE_ROWS) as u64
+        && session
+            .config()
+            .get_extension::<JobService>()
+            .is_some_and(|s| {
+                s.runner()
+                    .can_place_buffered_write(session.config(), decoded)
+            });
+    let sample = if range || trial && !defer {
         input.values(range)
     } else {
         None
     };
     if adaptive {
         let mut encoding = SampledEncoding::default();
-        if trial
-            && let Some(sample) = sample.as_ref().filter(|s| s.num_rows() >= MIN_SAMPLE_ROWS)
-            && let Ok(schema) = ArrowSchemaConverter::new()
-                .with_coerce_types(props.coerce_types())
-                .convert(sample.schema().as_ref())
-        {
-            let props = integer_encodings(props, &schema, Some(sample));
-            let props = bounded_by_rows(props, &schema, Some(sample.num_rows() as u64));
-            // Hashing splits a large input into short per-key runs. The first
-            // run can be too small to test a dictionary for a large file.
-            if partitions.as_ref().is_some_and(|keys| keys.len() > 1) {
-                encoding.plain = plain_columns(&props, &schema, Some(sample));
-            }
+        if defer {
+            encoding.deferred_rows = Some(rows);
+        } else if trial && let Some(sample) = sample.as_ref() {
+            let multiple_keys = partitions.as_ref().is_some_and(|keys| keys.len() > 1);
             let default_level = options.compression_level(&properties).is_none();
-            let measured = measure(&props, sample, default_level);
-            encoding.uncompressed = measured.uncompressed;
-            encoding.fast_zstd = measured.fast_zstd;
-            if let Some(size) = measured.bytes {
+            if let Some(size) =
+                trial_encoding(props, sample, default_level, multiple_keys, &mut encoding)
+            {
                 bytes = (size as u64).saturating_mul(rows as u64) / sample.num_rows() as u64;
             }
         }
         options.sampled_encoding = Some(encoding);
     }
-    let cores = spread_partitions(session.config());
-    let distributes = !matches!(
-        options.requirements.distribution,
-        WriteDistribution::Unspecified
-    ) || !options.requirements.ordering.is_empty();
     let mut writers = if distributes {
         // Encoding and sorting also cost CPU for highly compressible rows.
         memory_writers(bytes.max(compressed(decoded, codec)), cores)
@@ -254,7 +275,7 @@ fn competes(keys: &HashMap<u64, Key>, writers: usize, capacity: usize) -> bool {
 /// The input in writer column order, stripped of aliases. Arrow slices share
 /// their backing buffers, so charge their logical bytes before concatenating.
 struct ResidentInput<'a> {
-    memory: &'a MemorySourceConfig,
+    partitions: &'a [Vec<RecordBatch>],
     schema: SchemaRef,
     indices: Vec<usize>,
     rows: usize,
@@ -310,7 +331,7 @@ impl<'a> ResidentInput<'a> {
         }
         let decoded = memory_scan_bytes(input.as_ref())?;
         Some(Self {
-            memory,
+            partitions: memory.partitions(),
             schema,
             indices,
             rows,
@@ -354,7 +375,7 @@ impl<'a> ResidentInput<'a> {
     ) -> Option<RecordBatch> {
         let rows = self.rows;
         let length = limit.min(rows / windows);
-        let mut batches = self.memory.partitions().iter().flatten();
+        let mut batches = self.partitions.iter().flatten();
         if length == 0 {
             return None;
         }
@@ -406,6 +427,115 @@ impl<'a> ResidentInput<'a> {
     }
 }
 
+fn trial_encoding(
+    props: WriterProperties,
+    sample: &RecordBatch,
+    default_level: bool,
+    multiple_keys: bool,
+    encoding: &mut SampledEncoding,
+) -> Option<usize> {
+    if sample.num_rows() < MIN_SAMPLE_ROWS {
+        return None;
+    }
+    let schema = ArrowSchemaConverter::new()
+        .with_coerce_types(props.coerce_types())
+        .convert(sample.schema().as_ref())
+        .ok()?;
+    let props = integer_encodings(props, &schema, Some(sample));
+    let props = bounded_by_rows(props, &schema, Some(sample.num_rows() as u64));
+    // Hashing splits a large input into short per-key runs. The first
+    // run can be too small to test a dictionary for a large file.
+    if multiple_keys {
+        encoding.plain = plain_columns(&props, &schema, Some(sample));
+    }
+    let measured = measure(&props, sample, default_level);
+    encoding.uncompressed = measured.uncompressed;
+    encoding.fast_zstd = measured.fast_zstd;
+    measured.bytes
+}
+
+/// Sample the original batches once the writer is placed. If the memory
+/// pool is busy, keep the table codec and let the writer stream normally.
+pub(in crate::physical_plan) async fn trial_on_writer(
+    input: SendableRecordBatchStream,
+    rows: usize,
+    context: &TaskContext,
+    options: &IcebergWriterExecOptions,
+    table: &IcebergWriteContext,
+) -> Result<(SendableRecordBatchStream, SampledEncoding)> {
+    let (stream, sample) = sample_stream(input, rows, context).await?;
+    let mut encoding = SampledEncoding::default();
+    if let Some(sample) = sample {
+        let props = options.properties(table);
+        let default_level = options.compression_level(&props).is_none();
+        trial_encoding(
+            options.parquet_properties(&props, &[])?,
+            &sample,
+            default_level,
+            false,
+            &mut encoding,
+        );
+    }
+    Ok((stream, encoding))
+}
+
+/// Keep the batch boundaries and poll the rest of the stream even after
+/// seeing all the rows. A late error must still fail the write.
+async fn sample_stream(
+    mut input: SendableRecordBatchStream,
+    rows: usize,
+    context: &TaskContext,
+) -> Result<(SendableRecordBatchStream, Option<RecordBatch>)> {
+    let held = MemoryConsumer::new("IcebergCompressionTrial").register(context.memory_pool());
+    if held.try_grow_optional(MAX_PREFETCH_BYTES).is_err() {
+        return Ok((input, None));
+    }
+    let mut memory = RecordBatchMemoryTracker::new();
+    let mut batches = Vec::new();
+    // Stop at a sample's worth of batches even for very small or empty
+    // batches. Array metadata can outweigh the actual rows.
+    let mut seen = 0;
+    let schema = input.schema();
+    while seen < rows
+        && let Some(batch) = input.try_next().await?
+    {
+        memory.count_batch_with_array_overhead(&batch);
+        let count = batch.num_rows();
+        batches.push(batch);
+        if memory.memory_usage() > MAX_PREFETCH_BYTES || batches.len() > MIN_SAMPLE_ROWS {
+            break;
+        }
+        seen += count;
+    }
+    let sample = if seen == rows {
+        let input = ResidentInput {
+            partitions: std::slice::from_ref(&batches),
+            schema: Arc::clone(&schema),
+            indices: (0..schema.fields().len()).collect(),
+            rows,
+            decoded: memory.memory_usage() as u64,
+        };
+        input.sample(
+            &schema,
+            &input.indices,
+            VALUE_WINDOWS,
+            MIN_SAMPLE_ROWS / VALUE_WINDOWS,
+        )
+    } else {
+        None
+    };
+    // The batch that crossed the cap is the one in flight. Don't request
+    // another until the writer has consumed the entire reserved prefix.
+    held.resize(memory.memory_usage().min(MAX_PREFETCH_BYTES));
+    let prefix = futures::stream::iter(batches).map(move |batch| {
+        memory.uncount_batch_with_array_overhead(&batch);
+        held.resize(memory.memory_usage().min(MAX_PREFETCH_BYTES));
+        Ok(batch)
+    });
+    let stream = RecordBatchStreamAdapter::new(schema, prefix.chain(input));
+    Ok((Box::pin(stream), sample))
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{ArrayRef, BinaryArray, Int64Array};
@@ -413,6 +543,97 @@ mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+
+    fn stream(batches: Vec<RecordBatch>) -> SendableRecordBatchStream {
+        Box::pin(RecordBatchStreamAdapter::new(
+            batches[0].schema(),
+            futures::stream::iter(batches.into_iter().map(Ok)),
+        ))
+    }
+
+    #[tokio::test]
+    async fn writer_trial_replays_slices_and_releases_shared_buffers() -> Result<()> {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..16384)) as ArrayRef,
+        )])?;
+        let batches = vec![batch.slice(0, 4001), batch.slice(4001, 12383)];
+        for limit in [1, MAX_PREFETCH_BYTES] {
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(limit)))
+                .build_arc()?;
+            let ctx = TaskContext::default().with_runtime(runtime);
+            let (mut replay, sample) = sample_stream(stream(batches.clone()), 16384, &ctx).await?;
+            assert_eq!(sample.is_some(), limit > 1);
+            assert_eq!(replay.try_next().await?, Some(batches[0].clone()));
+            let reserved = ctx.memory_pool().reserved();
+            if limit > 1 {
+                assert!((16384 * 8..2 * 16384 * 8).contains(&reserved));
+            } else {
+                assert_eq!(reserved, 0);
+            }
+            assert_eq!(replay.try_next().await?, Some(batches[1].clone()));
+            assert!(replay.try_next().await?.is_none());
+            assert_eq!(ctx.memory_pool().reserved(), 0);
+            let (cancelled, _) = sample_stream(stream(batches.clone()), 16384, &ctx).await?;
+            drop(cancelled);
+            assert_eq!(ctx.memory_pool().reserved(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_trial_preserves_errors_before_and_after_the_final_row() -> Result<()> {
+        let ctx = TaskContext::default();
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..4096)) as ArrayRef,
+        )])?;
+        for rows in [4096, 8192] {
+            let input = RecordBatchStreamAdapter::new(
+                batch.schema(),
+                futures::stream::iter([
+                    Ok(batch.clone()),
+                    datafusion_common::exec_err!("upstream failed"),
+                ]),
+            );
+            let result = sample_stream(Box::pin(input), rows, &ctx).await;
+            let error = match result {
+                Ok((mut replay, _)) => {
+                    assert_eq!(rows, 4096);
+                    assert_eq!(replay.try_next().await?, Some(batch.clone()));
+                    replay.try_next().await.err().ok_or_else(|| {
+                        datafusion_common::internal_datafusion_err!("missing stream failure")
+                    })?
+                }
+                Err(error) => {
+                    assert_eq!(rows, 8192);
+                    error
+                }
+            };
+            assert!(error.to_string().contains("upstream failed"));
+            assert_eq!(ctx.memory_pool().reserved(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_trial_skips_oversized_shared_buffers() -> Result<()> {
+        let ctx = TaskContext::default();
+        let values =
+            BinaryArray::from_iter_values((0..4096).map(|_| [123u8; MAX_PREFETCH_BYTES / 4096]));
+        let batch = RecordBatch::try_from_iter([("data", Arc::new(values) as ArrayRef)])?;
+        // Slices pin the entire backing buffer even when the slice is tiny.
+        let batches = vec![batch.slice(0, 1), batch.slice(1, 4095)];
+        let (replay, sample) = sample_stream(stream(batches.clone()), 4096, &ctx).await?;
+        assert!(sample.is_none());
+        assert_eq!(replay.try_collect::<Vec<_>>().await?, batches);
+        assert_eq!(ctx.memory_pool().reserved(), 0);
+        Ok(())
+    }
 
     #[test]
     fn wide_payloads_do_not_hide_recurring_keys() -> Result<()> {
@@ -521,8 +742,8 @@ mod tests {
         assert!(!competes(&keys, 2, 32));
     }
 
-    #[test]
-    fn codec_trials_span_the_projected_input_independent_of_batch_boundaries() -> Result<()> {
+    #[tokio::test]
+    async fn codec_trials_span_the_projected_input_independent_of_batch_boundaries() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("bytes", DataType::Binary, false),
@@ -575,6 +796,10 @@ mod tests {
                 else {
                     return datafusion_common::internal_err!("expected resident input");
                 };
+                let ctx = Arc::new(TaskContext::default());
+                let (_, on_writer) =
+                    sample_stream(input.execute(0, Arc::clone(&ctx))?, 32768, &ctx).await?;
+                assert_eq!(on_writer.as_ref(), Some(&sample));
                 assert_eq!(sample.num_rows(), MIN_SAMPLE_ROWS);
                 assert_eq!(sample.num_columns(), 1);
                 assert_eq!(

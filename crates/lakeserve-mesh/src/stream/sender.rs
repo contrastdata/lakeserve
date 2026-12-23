@@ -87,7 +87,7 @@ impl StreamSender {
             let mut frame = Frame::new(FrameKind::Data, self.id, first);
             frame.flags = FLAG_MORE;
             self.inner.sender.send_ahead(frame).await?;
-            return self.send_rest(rest).await;
+            return self.send_rest(rest, false).await;
         }
         let frame = Frame::new(FrameKind::Data, self.id, message);
         self.inner.sender.send_ahead(frame).await
@@ -125,17 +125,31 @@ impl StreamSender {
     /// Sends one message, waiting for credit as needed; long messages span several frames.
     pub async fn send(&mut self, message: Bytes) -> MeshResult<()> {
         self.sent = true;
-        self.send_rest(message).await
+        self.send_rest(message, false).await
     }
 
-    async fn send_rest(&mut self, message: Bytes) -> MeshResult<()> {
+    /// Sends the buffers as one message. Large Arrow buffers need not be
+    /// copied into a contiguous message before splitting into frames.
+    pub async fn send_parts(&mut self, parts: Vec<Bytes>) -> MeshResult<()> {
+        let mut parts = parts.into_iter().filter(|b| !b.is_empty()).peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                return self.send(part).await;
+            }
+            self.sent = true;
+            self.send_rest(part, true).await?;
+        }
+        self.send(Bytes::new()).await
+    }
+
+    async fn send_rest(&mut self, message: Bytes, continues: bool) -> MeshResult<()> {
         let mut rest = message;
         loop {
             let length = self.take_credit(rest.len().min(MAX_DATA_FRAME)).await?;
             let chunk = rest.split_to(length);
             let more = !rest.is_empty();
             let mut frame = Frame::new(FrameKind::Data, self.id, chunk);
-            if more {
+            if more || continues {
                 frame.flags = FLAG_MORE;
             }
             if let Some(meter) = &self.meter {

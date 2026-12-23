@@ -687,6 +687,27 @@ impl ExecutionPlan for IcebergWriterExec {
             let variant_shredding = write_context.variant_shredding.clone();
             let base_table_context = write_context.base_table.as_ref();
 
+            let (stream, parquet_properties) = if input_partitions == 1
+                && let Some(rows) = options
+                    .sampled_encoding
+                    .as_ref()
+                    .and_then(|e| e.deferred_rows)
+            {
+                let (stream, trial) = super::write_distribution::trial_on_writer(
+                    stream,
+                    rows,
+                    &context,
+                    &options,
+                    &write_context,
+                )
+                .await?;
+                (
+                    stream,
+                    apply_compression(parquet_properties, &trial.uncompressed, &trial.fast_zstd),
+                )
+            } else {
+                (stream, parquet_properties)
+            };
             let writer_config = WriterConfig {
                 table_schema: table_schema.clone(),
                 writer_properties: parquet_properties.clone(),

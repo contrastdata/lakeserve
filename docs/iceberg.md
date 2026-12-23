@@ -249,10 +249,13 @@ partition at a time. Many distinct keys in disjoint runs can still use fanout.
 The optional sort needs room in the query memory budget. Table sort orders and
 explicit distribution settings still apply.
 
-The sample also supplies range boundaries for ordered writes and estimates
-compressed size with the configured Parquet codec. For a sampled write,
-`write.parquet.adaptive-compression.enabled` makes one choice per column before
-the exchange. Before splitting rows by partition, Lakeserve can also drop a
+The planner uses the sample to estimate compressed size and to set range
+boundaries for ordered writes. For a sampled write,
+`write.parquet.adaptive-compression.enabled` makes one choice per column.
+When an exchange needs that choice, the planner makes it before the exchange.
+For a small append that needs only one writer, the
+[writer can run the compression trial](ingest.md#where-a-cluster-buffers).
+Before splitting rows by partition, Lakeserve can also drop a
 byte array dictionary if the sampled values take no more space without it.
 Samples below 4,096 rows keep the table codec. For larger samples, a column
 that saves less than 5% stays uncompressed.

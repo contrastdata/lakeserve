@@ -51,14 +51,17 @@ pub struct VariantShreddingOptionPresence {
     variant_inference_buffer_size: bool,
 }
 
-/// Per-write overrides for the table's Parquet defaults. Only column names,
-/// never sample rows, travel with the physical plan.
+/// Per-write overrides for the table's Parquet defaults. The plan carries
+/// column choices or a request to sample on the writer, never sample rows.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SampledEncoding {
     pub(crate) uncompressed: Vec<String>,
     pub(crate) plain: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) fast_zstd: Vec<String>,
+    /// A small single-writer append can run the trial where it writes the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) deferred_rows: Option<usize>,
 }
 
 /// Options for the Iceberg writer execution plan.

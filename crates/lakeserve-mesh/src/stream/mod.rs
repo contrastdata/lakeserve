@@ -459,6 +459,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parts_share_credit_and_arrive_as_one_message() {
+        let ((consumer, _), (_producer, mut control)) = pair().await;
+        let (mut receiver, mut sender) = start(&consumer, &mut control).await;
+        let head = Bytes::from_static(b"header");
+        let body = Bytes::from(vec![42; INITIAL_WINDOW as usize * 2]);
+        let parts = vec![head, Bytes::new(), body, Bytes::new()];
+        let expected = parts.concat();
+        let producer = tokio::spawn(async move {
+            sender.send_parts(parts).await.unwrap();
+            sender.send_parts(vec![]).await.unwrap();
+            sender.send(Bytes::from_static(b"next")).await.unwrap();
+            sender.finish().await.unwrap();
+        });
+        assert_eq!(receiver.next().await.unwrap().unwrap(), expected);
+        assert!(receiver.next().await.unwrap().unwrap().is_empty());
+        assert_eq!(receiver.next().await.unwrap().unwrap(), &b"next"[..]);
+        assert!(receiver.next().await.is_none());
+        producer.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn long_messages_arrive_whole_and_in_order_before_the_end() {
         let ((consumer, _), (_producer, mut control)) = pair().await;
         let (mut receiver, mut sender) = start(&consumer, &mut control).await;

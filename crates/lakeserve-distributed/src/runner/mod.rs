@@ -866,6 +866,15 @@ impl JobRunner for DistributedJobRunner {
         Ok(Some(text))
     }
 
+    fn can_place_buffered_write(&self, config: &SessionConfig, bytes: u64) -> bool {
+        self.cluster.is_some()
+            && LakeserveOptions::of(config.options())
+                .ok()
+                .and_then(|options| options.distributed.buffered_write_min_size)
+                .is_some_and(|minimum| bytes > 0 && bytes >= minimum)
+            && !self.topology().workers.is_empty()
+    }
+
     fn topology(&self) -> Arc<Topology> {
         crate::topology::snapshot(
             self.cluster.as_ref(),

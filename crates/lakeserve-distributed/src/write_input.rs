@@ -60,7 +60,10 @@ impl Source {
         while let Some(batch) = input.next().await {
             let batch = batch?;
             if batch.num_rows() > 0 {
-                sender.send(encoder.encode(&batch)?).await.map_err(error)?;
+                sender
+                    .send_parts(encoder.encode_parts(&batch)?)
+                    .await
+                    .map_err(error)?;
             }
         }
         Ok(())

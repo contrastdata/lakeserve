@@ -263,6 +263,14 @@ job keeps its planned writer count. Adding workers does not split one
 table's buffer or create extra files per worker. A single busy table still
 writes one job at a time.
 
+For small, unsorted appends to unpartitioned tables, the writer can also
+sample the input to choose Parquet compression. This is possible when a
+single writer can handle the job regardless of the compression ratio.
+The writer reserves up to 16 MiB to hold batches for sampling. If it
+cannot reserve the space, it streams the batches using the table's codec.
+When planning needs the sample to choose a layout, the coordinator still
+takes it before placement.
+
 The coordinator's [`mesh.compression`](configuration.md#mesh) controls compression
 of the batches it sends to a writer. It defaults to `none`. On a bandwidth-limited
 link, try `lz4` or `zstd` for repetitive data. Compression costs coordinator CPU
