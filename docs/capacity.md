@@ -115,6 +115,13 @@ waits. It takes every partition from one completed aggregate or executes its own
 plan. The waiting deadline is 500 ms from the offer. A fallback can therefore
 add latency. No rows are kept for later requests by this feature.
 
+Concurrent lookups can find the directory locked. The coordinator retries up
+to ten times with bounded spin hints. After a collision, a request can join an
+existing offer or run its own plan. Only a request that acquires the directory
+on its first attempt can open a new offer. Compare
+`lakeserve_inflight_contended_total` (initial collisions) with
+`lakeserve_inflight_busy_total` (lookups skipped after all retries).
+
 Check `lakeserve_inflight_joins_total` against `lakeserve_inflight_replays_total`,
 `lakeserve_inflight_fallbacks_total` and `lakeserve_inflight_timeouts_total`.
 Watch `lakeserve_inflight_active`, `lakeserve_inflight_waiting` and

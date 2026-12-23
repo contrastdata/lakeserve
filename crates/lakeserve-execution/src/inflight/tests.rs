@@ -234,6 +234,30 @@ fn pressure_refuses_a_reader_before_waiting() {
 }
 
 #[test]
+fn retried_lookup_can_join_but_never_opens_an_offer() {
+    let (book, pool) = (directory(), pool());
+    let owner = producer(&book, &pool, &new_source());
+    let retry = |key| {
+        book.lookup(
+            &mut lock(&book.directory),
+            shape::fixture(key, 2, 4096),
+            &pool,
+            false,
+        )
+    };
+    assert!(retry(2).is_none());
+    assert_eq!(lock(&book.directory).open.len(), 1);
+    let Some(Choice::Wait(reader)) = retry(1) else {
+        panic!("lost a matching reader")
+    };
+    assert_eq!(pool.reserved(), 4096);
+    drop((reader, owner));
+    assert_eq!(pool.reserved(), 0);
+    assert!(retry(1).is_none());
+    assert!(lock(&book.directory).open.is_empty());
+}
+
+#[test]
 fn bounded_discovery_and_contended_directory_bypass() {
     let (book, pool) = (directory(), pool());
     let plans: Vec<_> = (0..MAX_OPEN)
@@ -242,7 +266,9 @@ fn bounded_discovery_and_contended_directory_bypass() {
     assert!(book.start(shape::fixture(255, 2, 4096), &pool).is_none());
     {
         let _held = lock(&book.directory);
+        let before = INFLIGHT.busy.load(Relaxed);
         assert!(book.start(shape::fixture(1, 2, 4096), &pool).is_none());
+        assert!(INFLIGHT.busy.load(Relaxed) > before);
     }
     drop(plans);
     assert!(lock(&book.directory).open.is_empty());
@@ -258,6 +284,8 @@ fn grouped_scan(
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::functions_aggregate::sum::sum_udaf;
+    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_expr::expressions::col;
     use datafusion::physical_plan::aggregates::{AggregateExec, PhysicalGroupBy};
     use lakeserve_common_datafusion::scan::ScanTable;
@@ -275,12 +303,17 @@ fn grouped_scan(
         .with_file(file)
         .build();
     let by = PhysicalGroupBy::new_single(vec![(col("v", &schema()).unwrap(), "v".into())]);
+    let sum = AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema()).unwrap()])
+        .schema(schema())
+        .alias("sum_v")
+        .build()
+        .unwrap();
     Arc::new(
         AggregateExec::try_new(
             mode,
             by,
-            vec![],
-            vec![],
+            vec![Arc::new(sum)],
+            vec![None],
             DataSourceExec::from_data_source(scan),
             schema(),
         )
@@ -323,6 +356,48 @@ fn tiny_inputs_skip_fingerprinting() {
     let large = visits.load(Relaxed) - small;
     assert_eq!(small, 0);
     assert!(large > 0);
+}
+
+#[test]
+fn compatible_identity_does_not_depend_on_the_query_cache() {
+    use datafusion::physical_plan::aggregates::AggregateMode;
+    use datafusion::prelude::SessionConfig;
+    use lakeserve_common_datafusion::fingerprint::query_fingerprints;
+
+    use crate::options::default_session_options;
+
+    let options = default_session_options();
+    let plain = SessionConfig::from(options);
+    let cached = plain
+        .clone()
+        .with_extension(Arc::new(query_fingerprints(plain.options())));
+    let key = |config: &SessionConfig| {
+        let plan = grouped_scan(1, 1_000_000, "s3://bucket", AggregateMode::Single);
+        Shape::of(
+            &plan,
+            config,
+            "user",
+            false,
+            MAX_OUTPUT,
+            InflightMode::Compatible,
+        )
+        .unwrap()
+    };
+    let a = key(&plain);
+    let b = key(&cached);
+    assert_eq!(a.exact, b.exact);
+    assert!(a.covers(&b).is_some());
+    // Force the covering path even though the full plans were identical.
+    let mut reader = b;
+    reader.exact = Fingerprint::from_bytes([0; 16]);
+    assert!(a.covers(&reader).is_some());
+
+    let mut changed = plain;
+    changed
+        .options_mut()
+        .set("datafusion.execution.time_zone", "+08:00")
+        .unwrap();
+    assert!(a.covers(&key(&changed)).is_none());
 }
 
 #[test]

@@ -13,7 +13,7 @@ mod shape;
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
 use datafusion::arrow::array::RecordBatch;
@@ -168,9 +168,39 @@ impl Flights {
         }))
     }
 
+    // Concurrent arrivals often reach this lock together. A single failed
+    // try_lock can cost a full second scan. Back off briefly between probes
+    // without parking an executor thread or waiting for a producer to run.
     fn start(self: &Arc<Self>, shape: Shape, pool: &Arc<dyn MemoryPool>) -> Option<Choice> {
+        // At most 1,023 processor hints in total, even for a stalled holder.
+        const RETRIES: u32 = 10;
+        for step in 0..=RETRIES {
+            if step > 0 {
+                for _ in 0..(1 << (step - 1)) {
+                    std::hint::spin_loop();
+                }
+            }
+            match self.directory.try_lock() {
+                Ok(mut dir) => return self.lookup(&mut dir, shape, pool, step == 0),
+                Err(TryLockError::Poisoned(_)) => return None,
+                Err(TryLockError::WouldBlock) if step == 0 => {
+                    INFLIGHT.contended.fetch_add(1, Relaxed);
+                }
+                Err(TryLockError::WouldBlock) => {}
+            }
+        }
+        INFLIGHT.busy.fetch_add(1, Relaxed);
+        None
+    }
+
+    fn lookup(
+        self: &Arc<Self>,
+        dir: &mut Directory,
+        shape: Shape,
+        pool: &Arc<dyn MemoryPool>,
+        may_offer: bool,
+    ) -> Option<Choice> {
         let now = Instant::now();
-        let mut dir = self.directory.try_lock().ok()?;
         if dir
             .declined
             .iter()
@@ -223,7 +253,9 @@ impl Flights {
                 finished: false,
             }));
         }
-        if dir.open.len() >= MAX_OPEN {
+        // A retry can save work by joining an existing offer. On a miss,
+        // release the contended directory without installing a new producer.
+        if !may_offer || dir.open.len() >= MAX_OPEN {
             return None;
         }
         let token = Arc::new(());

@@ -426,6 +426,16 @@ impl Metrics {
         let flights = &lakeserve_execution::inflight::INFLIGHT;
         for (name, help, value) in [
             (
+                "lakeserve_inflight_contended_total",
+                "Live aggregate lookups that found the directory locked.",
+                load(&flights.contended),
+            ),
+            (
+                "lakeserve_inflight_busy_total",
+                "Live aggregate lookups skipped because the directory stayed locked.",
+                load(&flights.busy),
+            ),
+            (
                 "lakeserve_inflight_offers_total",
                 "Aggregates available to other running queries.",
                 load(&flights.offers),

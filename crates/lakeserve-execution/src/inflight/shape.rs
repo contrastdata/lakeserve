@@ -12,13 +12,13 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::EmissionType;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::fingerprint::NodeFingerprint;
+use datafusion::physical_plan::fingerprint::{NodeFingerprint, PlanFingerprints};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::prelude::SessionConfig;
-use lakeserve_common_datafusion::fingerprint::fingerprint_in;
+use lakeserve_common_datafusion::fingerprint::query_fingerprints;
 use lakeserve_common_datafusion::scan::{
     is_scoped_store_url, parquet_scan, scan_table, unit_bounds,
 };
@@ -121,7 +121,13 @@ impl Shape {
             };
             input = next;
         };
-        let digest = fingerprint_in(node, config);
+        // With row and join-build reuse off, the query has no fingerprint
+        // cache. Keep one just for this attempt so checking the family can
+        // use the same session salt and the nodes already visited below.
+        let fingerprints = config
+            .get_extension::<PlanFingerprints>()
+            .unwrap_or_else(|| Arc::new(query_fingerprints(config.options())));
+        let digest = fingerprints.of(node);
         if digest.partial || digest.any_valid {
             return None;
         }
@@ -159,7 +165,7 @@ impl Shape {
             return None;
         }
         let family = if matches!(mode, InflightMode::Compatible | InflightMode::Observe) {
-            Family::of(node, agg, common, config)
+            Family::of(node, agg, common, &fingerprints)
         } else {
             None
         };
@@ -237,7 +243,7 @@ impl Family {
         node: &Plan,
         agg: &AggregateExec,
         common: Fingerprint,
-        config: &SessionConfig,
+        fingerprints: &PlanFingerprints,
     ) -> Option<Self> {
         let groups = agg.group_expr().expr().len();
         if node.output_ordering().is_some()
@@ -339,7 +345,7 @@ impl Family {
             Some((source, range)) => (source, Some(range)),
             None => (Arc::clone(input), None),
         };
-        let raw = fingerprint_in(&source, config);
+        let raw = fingerprints.of(&source);
         if raw.any_valid || raw.partial {
             return None;
         }
