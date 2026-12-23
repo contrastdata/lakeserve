@@ -72,7 +72,7 @@ mod tests {
         let command = "SET some.password = secret";
         assert!(matches!(parse_plan(command)?, spec::Plan::Command(_)));
         assert!(!is_kept(command));
-        let invalid = "SELECT FROM WHERE not_a_query";
+        let invalid = "SELECT count(* FROM not_a_query";
         assert!(parse_plan(invalid).is_err());
         assert!(!is_kept(invalid));
         let long = format!("SELECT '{}'", "x".repeat(MAX_TEXT_LENGTH));
