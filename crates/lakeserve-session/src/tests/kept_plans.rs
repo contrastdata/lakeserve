@@ -320,8 +320,7 @@ async fn queries_that_may_mean_something_else_next_time_are_not_kept() -> Result
         "SELECT count(*) FROM $t WHERE a IN (SELECT a FROM stored)",
         "SELECT count(*) FROM IDENTIFIER('stored')",
         "SELECT * FROM (SELECT a, s FROM $t) PIVOT (sum(a) FOR (s) IN ('s0', 's1'))",
-        "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) \
-         SELECT count(*) FROM r",
+        "WITH RECURSIVE r AS (SELECT a FROM $t) SELECT count(*) FROM r",
         "SELECT * FROM range(3)",
     ] {
         assert!(!fixture.is_kept(sql).await?, "{sql}");
