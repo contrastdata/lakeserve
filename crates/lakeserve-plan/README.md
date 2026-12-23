@@ -68,7 +68,7 @@ Read in this order:
 
 `plan_executor.rs` in `lakeserve-spark-connect` and `resolve_and_execute_plan_replannable` go
 through `statement_plan` and `plan_statement`, which take the result of steps 1 to 3 from the
-server's `KeptPlans` when an equal query ran before (`src/kept/`). `kept/allowed.rs` names the
+server's `KeptPlans` when equal queries ran twice before (`src/kept/`). `kept/allowed.rs` names the
 queries it may be kept of, `kept::Key` what it depends on, and `resolver/inputs.rs` records the
 reads of files that a later run checks. A new spec node or expression must be allowed or refused
 there.

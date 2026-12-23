@@ -72,8 +72,22 @@ impl Fixture {
             .await
     }
 
-    /// Runs `sql`, and tells whether it took a kept plan, with its rows.
+    /// Runs `sql` as a query that ran before, whose plan is kept if it may be, and tells whether
+    /// it took a kept plan, with its rows.
     async fn run_as(
+        &self,
+        session: &SessionContext,
+        config: PlanConfig,
+        sql: &str,
+    ) -> Result<(bool, Vec<String>)> {
+        let plan = from_ast_statement(parse_one_statement(&self.sql(sql))?)?;
+        // Resolving it is enough to be remembered; an error is that of the run below.
+        let _ = statement_plan(session, Arc::new(config.clone()), plan).await;
+        self.run_once(session, config, sql).await
+    }
+
+    /// Runs `sql`, and tells whether it took a kept plan, with its rows.
+    async fn run_once(
         &self,
         session: &SessionContext,
         config: PlanConfig,
@@ -92,7 +106,7 @@ impl Fixture {
         Ok((taken, rows))
     }
 
-    /// Whether the second run of `sql` takes the plan of the first; both give the same rows.
+    /// Whether a run of `sql` takes the plan of the one before; both give the same rows.
     async fn is_kept(&self, sql: &str) -> Result<bool> {
         let (first, rows) = self.run(sql).await?;
         assert!(!first, "{sql}");
@@ -146,6 +160,23 @@ fn write_parquet(path: &Path, columns: Vec<(&str, ArrayRef)>) -> Result<()> {
 const PARTS: &str = "WITH g AS (SELECT s, sum(a) AS t FROM $t GROUP BY s) \
      SELECT x.t, y.t, (SELECT max(a) FROM $t WHERE a < 100) AS m \
      FROM g x, g y WHERE x.s = 's0' AND y.s = 's1'";
+
+#[tokio::test]
+async fn a_plan_is_kept_from_the_second_run_on() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let run = |sql| fixture.run_once(&fixture.tables.session, PlanConfig::default(), sql);
+    let rows = vec!["5|2".to_string()];
+    for taken in [false, false, true, true] {
+        assert_eq!(run(SUM).await?, (taken, rows.clone()));
+    }
+    // Another query starts anew, also between the runs of the first.
+    let other = SUM.replace("a > 1", "a > 2");
+    for taken in [false, false, true] {
+        assert_eq!(run(&other).await?.0, taken);
+        assert!(run(SUM).await?.0);
+    }
+    Ok(())
+}
 
 const SUM: &str = "WITH v AS (SELECT a, s FROM $t) SELECT sum(a), count(*) AS n FROM v WHERE a > 1";
 
@@ -205,6 +236,7 @@ async fn parts_of_a_kept_plan_that_run_apart_see_changed_files() -> Result<()> {
 async fn queries_run_one_kept_plan_at_once() -> Result<()> {
     const TASKS: usize = 8;
     let fixture = Arc::new(Fixture::new()?);
+    assert!(fixture.is_kept(PARTS).await?);
     let plan = from_ast_statement(parse_one_statement(&fixture.sql(PARTS))?)?;
     let session = &fixture.tables.session;
     let plan = statement_plan(session, Arc::default(), plan).await?;
