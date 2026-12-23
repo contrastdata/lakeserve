@@ -1,8 +1,9 @@
 //! Decoded batches of the flat columns of local Parquet files kept in memory, so that a scan
 //! that reads them again neither reads, decompresses nor decodes them.
 //!
-//! A batch is kept at its second recent read, so data read once costs no memory. From then on a
-//! read of part of a batch decodes all of it.
+//! A batch is kept at its second recent read, so data read once costs no memory. A read of part
+//! of a batch then decodes all of it, unless it needs only few rows: that costs the query far
+//! more than it reads, so it waits for more reads.
 //!
 //! The memory governor bounds what queries leave for batches ([`DecodedBatches::resize`]), and
 //! the batches give way while they cost the OS page cache more file rereads than they save
@@ -33,8 +34,16 @@ use super::{FLOOR, lock};
 
 /// The size of a batch, for estimates of how many the cache holds.
 const TYPICAL_BATCH_BYTES: u64 = 256 << 10;
+/// The least a batch takes, a byte or two a row, for how many the sketch must tell apart: those
+/// of all columns that are read, kept or not. With too few counters every batch looks read
+/// before.
+const SMALLEST_BATCH_BYTES: u64 = 16 << 10;
 /// A batch read this often recently is kept.
 const KEEP_AT: u64 = 2;
+/// Likewise a batch of which each read needs less than a [`SPARSE`]th of the rows, as when a
+/// top-k picks single rows of every column.
+const KEEP_SPARSE_AT: u64 = 4;
+const SPARSE: usize = 16;
 /// What a hit saves per byte of the batch: about the time to decompress and decode it.
 const SAVED_NANOS_PER_BYTE: f64 = 1.0;
 
@@ -153,7 +162,7 @@ impl DecodedBatches {
                 Default::default(),
                 Default::default(),
             ),
-            sketch: FrequencySketch::new(batches),
+            sketch: FrequencySketch::new((limit / SMALLEST_BATCH_BYTES).max(1) as usize),
             limit,
             allowed: AtomicU64::new(limit),
             capacity: AtomicU64::new(capacity),
@@ -233,10 +242,10 @@ impl DecodedBatches {
         }
     }
 
-    /// Counts a read of the batch under `key`, which the cache does not have; returns whether to
-    /// keep it.
-    fn admits(&self, key: &FileBatch) -> bool {
-        self.sketch.increment(key.hash64()) >= KEEP_AT && self.capacity.load(Ordering::Relaxed) > 0
+    /// Counts a read of the batch under `key`, which the cache does not have; returns whether it
+    /// is the `keep_at`th recent one, or a later one.
+    fn admits(&self, key: &FileBatch, keep_at: u64) -> bool {
+        self.sketch.increment(key.hash64()) >= keep_at && self.capacity.load(Ordering::Relaxed) > 0
     }
 }
 
@@ -269,13 +278,18 @@ impl ArrayCache for FileBatches {
         found.map(|batch| batch.array)
     }
 
-    fn wants(&self, key: &BatchKey) -> bool {
-        self.batches.admits(&self.key(key))
+    fn wants(&self, key: &BatchKey, rows: usize) -> bool {
+        let keep_at = if rows < key.batch_size / SPARSE {
+            KEEP_SPARSE_AT
+        } else {
+            KEEP_AT
+        };
+        self.batches.admits(&self.key(key), keep_at)
     }
 
     fn offer(&self, key: &BatchKey, batch: &ArrayRef) {
         let key = self.key(key);
-        if self.batches.admits(&key) {
+        if self.batches.admits(&key, KEEP_AT) {
             let counters = &self.batches.counters;
             counters.admitted.fetch_add(1, Ordering::Relaxed);
             detached(|| {
@@ -382,9 +396,9 @@ mod tests {
     #[test]
     fn a_batch_read_in_part_is_wanted_whole_from_its_second_read_on() {
         let file = DecodedBatches::new(64 << 20).unwrap().file(1);
-        assert!(!file.wants(&key(0)));
-        assert!(!file.wants(&key(1)));
-        assert!(file.wants(&key(0)));
+        assert!(!file.wants(&key(0), 4096));
+        assert!(!file.wants(&key(1), 4096));
+        assert!(file.wants(&key(0), 4096));
         // The read that wanted it offers it, and it is kept.
         let batch: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
         file.offer(&key(0), &batch);
@@ -414,12 +428,40 @@ mod tests {
         assert_eq!(batches.memory_used(), 0);
         batches.retune(second, 0);
         assert_eq!(batches.stats().capacity_bytes, 0);
-        assert!(!file.wants(&key(0)));
+        assert!(!file.wants(&key(0), 8192));
         file.offer(&key(0), &array);
         assert!(file.get(&key(0)).is_none());
         batches.resize(u64::MAX);
         assert_eq!(batches.allowed(), 4 * FLOOR);
         file.offer(&key(0), &array);
         assert!(file.get(&key(0)).is_some());
+    }
+
+    #[test]
+    fn a_batch_read_for_few_rows_waits_for_more_reads() {
+        let file = DecodedBatches::new(64 << 20).unwrap().file(1);
+        let wanted = (0..KEEP_SPARSE_AT).map(|_| file.wants(&key(0), 1));
+        assert_eq!(wanted.collect::<Vec<_>>(), [false, false, false, true]);
+    }
+
+    #[test]
+    fn the_first_reads_of_a_wide_table_keep_nothing() {
+        let batches = DecodedBatches::new(6 << 30).unwrap();
+        let file = batches.file(1);
+        // 105 columns of 10 million rows, as of the ClickBench table.
+        let mut wanted = 0;
+        for column in 0..105 {
+            for batch in 0..1221 {
+                let key = BatchKey {
+                    column,
+                    ..key(batch)
+                };
+                wanted += u64::from(file.wants(&key, 8192));
+            }
+        }
+        assert!(
+            wanted < 105 * 1221 / 50,
+            "{wanted} batches look read before"
+        );
     }
 }
