@@ -373,6 +373,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Queries over wide views plan faster. A select list that names many columns of a wide input,
   such as a view of every column of a Parquet file, looks each name up in an index of the
   input's columns rather than comparing it with all of them.
+- A server keeps the parsed plans of recent SQL queries by their exact text, so that a query sent
+  again over Spark Connect or HTTP is not parsed again. Names, settings and files are looked up each
+  time as before.
 
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
