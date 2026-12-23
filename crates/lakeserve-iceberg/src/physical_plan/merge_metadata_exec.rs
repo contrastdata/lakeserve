@@ -32,18 +32,23 @@ use crate::row_level_metadata::{
     MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN, RowLevelMetadataColumns,
 };
 
-/// Manifest counts for a whole-file Parquet scan, optionally behind schema projections.
-fn scanned_rows(
-    mut input: &Arc<dyn ExecutionPlan>,
-    partition: Option<usize>,
-) -> Option<Precision<usize>> {
+/// The scan of `input`, optionally behind schema projections.
+fn file_scan(mut input: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> {
     while let Some(projection) = input.downcast_ref::<ProjectionExec>() {
         input = projection.input();
     }
-    let config = input
+    input
         .downcast_ref::<DataSourceExec>()?
         .data_source()
-        .downcast_ref::<FileScanConfig>()?;
+        .downcast_ref::<FileScanConfig>()
+}
+
+/// Manifest counts for a whole-file Parquet scan, optionally behind schema projections.
+fn scanned_rows(
+    input: &Arc<dyn ExecutionPlan>,
+    partition: Option<usize>,
+) -> Option<Precision<usize>> {
+    let config = file_scan(input)?;
     if !config.file_source.is::<ParquetSource>() || config.limit.is_some() {
         return None;
     }
@@ -350,7 +355,8 @@ impl ExecutionPlan for IcebergMergeMetadataExec {
     }
 
     /// One row for each input row: the data columns keep their statistics unless row lineage
-    /// fills some of them, and the appended metadata columns have none.
+    /// fills some of them, and of the appended metadata columns the file path has as many values
+    /// as there are files.
     fn statistics_from_inputs(
         &self,
         input_stats: &[Arc<Statistics>],
@@ -368,6 +374,18 @@ impl ExecutionPlan for IcebergMergeMetadataExec {
                     statistics.column_statistics[output] = column.clone();
                 }
             }
+        }
+        let files = match &self.data_file_path {
+            Some(_) => Some(1),
+            None => file_scan(&self.input).map(|scan| match args.partition() {
+                Some(index) => scan.file_groups.get(index).map_or(0, |group| group.len()),
+                None => scan.file_groups.iter().map(|group| group.len()).sum(),
+            }),
+        };
+        if let (Some(files), Some(name)) = (files, &self.file_column_name)
+            && let Ok(index) = self.output_schema.index_of(name)
+        {
+            statistics.column_statistics[index].distinct_count = Precision::Inexact(files);
         }
         Ok(Arc::new(statistics))
     }
