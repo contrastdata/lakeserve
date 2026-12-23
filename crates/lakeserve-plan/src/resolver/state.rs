@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef};
-use datafusion_common::{DFSchemaRef, HashMap, HashSet, ScalarValue, TableReference};
+use datafusion_common::{DFSchema, DFSchemaRef, HashMap, HashSet, ScalarValue, TableReference};
 use datafusion_expr::{LogicalPlan, TableSource};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::TableStatus;
@@ -97,6 +97,8 @@ pub(super) struct PlanResolverState {
     relation_names: HashMap<TableReference, Vec<String>>,
     /// A map from the generated opaque field ID to field information.
     fields: HashMap<String, FieldInfo>,
+    /// The columns of the schema that names were last resolved against, by name.
+    root_names: Option<RootNames>,
     /// An output schema of each DataFrame plan ID, for checking references against it.
     plan_schemas: HashMap<i64, DFSchemaRef>,
     /// The outer query schema for the current subquery.
@@ -147,6 +149,16 @@ pub(super) struct PlanResolverState {
     table_names: HashMap<Vec<String>, TableIdentity>,
 }
 
+/// The columns of a schema by the names of their fields, so that resolving the names of a wide
+/// select list does not walk the schema for each.
+#[derive(Debug)]
+struct RootNames {
+    /// Holds the schema, so that no other takes its address.
+    schema: DFSchemaRef,
+    /// The positions of the fields of each name in lower case, once a second name asks.
+    positions: Option<HashMap<String, Vec<usize>>>,
+}
+
 type TableIdentity = (Option<String>, Vec<String>, String);
 
 type TableSourceKey = (Vec<String>, Vec<OptionLayer>);
@@ -180,6 +192,7 @@ impl PlanResolverState {
             next_origin: 0,
             relation_names: HashMap::new(),
             fields: HashMap::new(),
+            root_names: None,
             plan_schemas: HashMap::new(),
             outer_query_schema: None,
             enclosing_query_schemas: vec![],
@@ -313,6 +326,7 @@ impl PlanResolverState {
     /// when it becomes referenceable (e.g. an unnested `window` grouping column).
     pub fn set_field_name(&mut self, field_id: &str, name: impl Into<String>) {
         let name = name.into();
+        self.root_names = None;
         if let Some(info) = self.fields.get_mut(field_id) {
             info.name = name;
         } else {
@@ -389,6 +403,44 @@ impl PlanResolverState {
         self.fields
             .get(field_id)
             .ok_or_else(|| PlanError::internal(format!("unknown field: {field_id}")))
+    }
+
+    /// Prepares [`Self::root_positions`] for a name to resolve against `schema`. A select list
+    /// resolves each of its names against one schema, so the second name indexes it.
+    pub fn index_root_names(&mut self, schema: &DFSchemaRef) {
+        match &mut self.root_names {
+            Some(names) if Arc::ptr_eq(&names.schema, schema) => {
+                if names.positions.is_none() {
+                    let mut positions: HashMap<String, Vec<usize>> = HashMap::new();
+                    for (position, field) in schema.fields().iter().enumerate() {
+                        if let Some(info) = self.fields.get(field.name()) {
+                            positions
+                                .entry(info.name.to_ascii_lowercase())
+                                .or_default()
+                                .push(position);
+                        }
+                    }
+                    names.positions = Some(positions);
+                }
+            }
+            names => {
+                *names = Some(RootNames {
+                    schema: Arc::clone(schema),
+                    positions: None,
+                });
+            }
+        }
+    }
+
+    /// The positions in `schema` of the fields named `root` but for its ASCII case, in order, or
+    /// `None` if the schema is not indexed.
+    pub fn root_positions(&self, schema: &DFSchema, root: &str) -> Option<&[usize]> {
+        let names = self.root_names.as_ref()?;
+        if !std::ptr::eq(names.schema.as_ref(), schema) {
+            return None;
+        }
+        let positions = names.positions.as_ref()?.get(&root.to_ascii_lowercase());
+        Some(positions.map_or(&[], Vec::as_slice))
     }
 
     pub fn get_outer_query_schema(&self) -> Option<&DFSchemaRef> {
@@ -917,5 +969,38 @@ impl<'a> WithRelationsScope<'a> {
 impl Drop for WithRelationsScope<'_> {
     fn drop(&mut self) {
         self.state.subquery_references = std::mem::take(&mut self.previous_subquery_references);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion_common::arrow::datatypes::{DataType, Schema};
+
+    use super::*;
+
+    #[test]
+    fn root_names_are_found_whatever_their_case_and_follow_a_rename() -> PlanResult<()> {
+        let mut state = PlanResolverState::new();
+        let ids = state.register_field_names(["URL", "url", "Title"]);
+        let fields = ids
+            .iter()
+            .map(|id| Field::new(id, DataType::Utf8, true))
+            .collect::<Vec<_>>();
+        let schema = Arc::new(DFSchema::try_from(Schema::new(fields))?);
+        // One name does not pay for an index.
+        state.index_root_names(&schema);
+        assert_eq!(state.root_positions(&schema, "url"), None);
+        state.index_root_names(&schema);
+        assert_eq!(state.root_positions(&schema, "Url"), Some(&[0, 1][..]));
+        assert_eq!(state.root_positions(&schema, "absent"), Some(&[][..]));
+        // Another schema is not the one indexed, even an equal one.
+        let other = Arc::new(schema.as_ref().clone());
+        assert_eq!(state.root_positions(&other, "url"), None);
+        state.set_field_name(&ids[2], "url");
+        assert_eq!(state.root_positions(&schema, "url"), None);
+        state.index_root_names(&schema);
+        state.index_root_names(&schema);
+        assert_eq!(state.root_positions(&schema, "url"), Some(&[0, 1, 2][..]));
+        Ok(())
     }
 }
