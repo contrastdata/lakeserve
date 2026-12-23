@@ -12,6 +12,7 @@ use datafusion::logical_expr::utils::conjunction;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use futures::TryStreamExt;
+use lakeserve_common_datafusion::options::lakeserve_option_or;
 use lakeserve_common_datafusion::scan::{FilterSample, FilterSampler, is_sampled_type};
 
 use super::planned_files::PlannedFiles;
@@ -21,21 +22,14 @@ use crate::datasource::partition_defaults::create_data_scan_with_partition_defau
 
 /// The setting of the most rows of a table whose filters planning runs (see
 /// `lakeserve.optimizer.filter_sample_max_rows`).
-const MAX_ROWS_OPTION: &str = "optimizer.filter_sample_max_rows";
+const MAX_ROWS_OPTION: &str = "lakeserve.optimizer.filter_sample_max_rows";
 
 /// What the setting defaults to.
 const DEFAULT_MAX_ROWS: usize = 1 << 18;
 
 /// The most rows of a table whose filters planning runs, by `options`.
 fn max_rows(options: &ConfigOptions) -> usize {
-    options
-        .extensions
-        .iter()
-        .filter(|(prefix, _)| *prefix == "lakeserve")
-        .flat_map(|(_, extension)| extension.entries())
-        .find(|entry| entry.key.strip_prefix("lakeserve.").unwrap_or(&entry.key) == MAX_ROWS_OPTION)
-        .and_then(|entry| entry.value.as_deref()?.parse().ok())
-        .unwrap_or(DEFAULT_MAX_ROWS)
+    lakeserve_option_or(options, MAX_ROWS_OPTION, DEFAULT_MAX_ROWS)
 }
 
 impl IcebergScan {

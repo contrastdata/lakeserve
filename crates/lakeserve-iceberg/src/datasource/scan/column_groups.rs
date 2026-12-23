@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use datafusion::config::ConfigOptions;
+use lakeserve_common_datafusion::options::lakeserve_option_or;
 use lakeserve_common_datafusion::scan::{ColumnGroupCount, ColumnGroupStatistics};
 
 use super::IcebergScan;
@@ -14,9 +15,9 @@ use crate::operations::statistics_file::{listed_column_groups, snapshot_statisti
 use crate::spec::TableMetadata;
 
 /// The session option of whether planning estimates with the counts of groups of columns.
-const USE_OPTION: &str = "optimizer.column_group_statistics";
+const USE_OPTION: &str = "lakeserve.optimizer.column_group_statistics";
 /// The session option of whether planning logs the groups it estimated without a count.
-const LOG_OPTION: &str = "optimizer.log_wanted_column_groups";
+const LOG_OPTION: &str = "lakeserve.optimizer.log_wanted_column_groups";
 
 /// The groups of columns, by their field IDs, whose combinations the statistics of the snapshot,
 /// or of its nearest ancestor with statistics, count, with their counts.
@@ -33,22 +34,8 @@ pub(super) fn snapshot_column_groups(
 /// (`lakeserve.optimizer.column_group_statistics`, by default), and whether it logs the groups it
 /// estimated without a count of exactly them (`lakeserve.optimizer.log_wanted_column_groups`).
 pub(crate) fn column_group_options(options: &ConfigOptions) -> (bool, bool) {
-    let mut use_groups = true;
-    let mut log_wanted = false;
-    for (prefix, extension) in options.extensions.iter() {
-        if prefix != "lakeserve" {
-            continue;
-        }
-        for entry in extension.entries() {
-            let key = entry.key.strip_prefix("lakeserve.").unwrap_or(&entry.key);
-            let value = entry.value.as_deref().map(str::parse::<bool>);
-            match (key, value) {
-                (USE_OPTION, Some(Ok(value))) => use_groups = value,
-                (LOG_OPTION, Some(Ok(value))) => log_wanted = value,
-                _ => {}
-            }
-        }
-    }
+    let use_groups = lakeserve_option_or(options, USE_OPTION, true);
+    let log_wanted = lakeserve_option_or(options, LOG_OPTION, false);
     (use_groups, log_wanted)
 }
 

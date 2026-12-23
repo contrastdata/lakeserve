@@ -1,6 +1,7 @@
 //! The options of a server's sessions: the defaults that `RESET` restores, and the entries of
 //! DataFusion's options and of their extensions by full key.
 
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use datafusion::common::{Result, config_datafusion_err, config_err};
@@ -108,13 +109,23 @@ pub const MAX_STALENESS_OPTION: &str = "lakeserve.max_staleness_secs";
 pub(crate) const REUSE_OPTION: &str = "lakeserve.reuse.enabled";
 
 /// The value of the option of Lakeserve at the full key `key`, if `options` have the options of
-/// Lakeserve and the option is set. It reads the options of Lakeserve alone: every query asks.
+/// Lakeserve and the option is set. It formats that option alone: planning asks for some of them
+/// at every scan of a query.
 fn lakeserve_option(options: &ConfigOptions, key: &str) -> Option<String> {
     let key = key.strip_prefix(LAKESERVE)?.strip_prefix('.')?;
     let mut extensions = options.extensions.iter();
     let (_, lakeserve) = extensions.find(|(prefix, _)| *prefix == LAKESERVE)?;
-    let mut entries = lakeserve.entries().into_iter();
-    entries.find(|entry| entry.key == key)?.value
+    lakeserve.entry(key)?.value
+}
+
+/// The value of the option of Lakeserve at the full key `key`, such as
+/// `lakeserve.reuse.scan_files`, for the crates below the one of the options; `default` if
+/// `options` do not have the options of Lakeserve, or the option is not set.
+pub fn lakeserve_option_or<T: FromStr>(options: &ConfigOptions, key: &str, default: T) -> T {
+    let value = lakeserve_option(options, key);
+    value
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
 }
 
 /// The staleness that a session with `options` allows the tables its queries read, if any.
@@ -129,7 +140,7 @@ pub fn max_staleness(options: &ConfigOptions) -> Result<Option<std::time::Durati
 
 /// Whether the queries of a session with `options` reuse what earlier queries computed.
 pub fn reuses(options: &ConfigOptions) -> bool {
-    lakeserve_option(options, REUSE_OPTION).is_some_and(|enabled| enabled == "true")
+    lakeserve_option_or(options, REUSE_OPTION, false)
 }
 
 /// The entries of `options`, extensions' included, by the full keys `ConfigOptions::set` takes.
@@ -154,7 +165,7 @@ pub fn option_entries(options: &ConfigOptions) -> impl Iterator<Item = ConfigEnt
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use datafusion::common::extensions_options;
+    use datafusion::common::{config_namespace, extensions_options};
     use datafusion::config::ConfigExtension;
 
     use super::*;
@@ -173,6 +184,40 @@ mod tests {
         let mut options = ConfigOptions::default();
         options.extensions.insert(TestOptions::default());
         options
+    }
+
+    config_namespace! {
+        struct NestedOptions {
+            enabled: bool, default = true
+            limit: Option<usize>, default = None
+        }
+    }
+
+    extensions_options! {
+        struct LakeserveTestOptions {
+            nested: NestedOptions, default = NestedOptions::default()
+        }
+    }
+
+    impl ConfigExtension for LakeserveTestOptions {
+        const PREFIX: &'static str = LAKESERVE;
+    }
+
+    #[test]
+    fn options_of_lakeserve_are_read_by_their_keys() {
+        let (enabled, limit) = ("lakeserve.nested.enabled", "lakeserve.nested.limit");
+        let mut options = options();
+        assert!(!lakeserve_option_or(&options, enabled, false));
+        options.extensions.insert(LakeserveTestOptions::default());
+        assert!(lakeserve_option_or(&options, enabled, false));
+        assert_eq!(lakeserve_option_or(&options, limit, 3), 3);
+        options.set(enabled, "false").unwrap();
+        options.set(limit, "7").unwrap();
+        assert!(!lakeserve_option_or(&options, enabled, true));
+        assert_eq!(lakeserve_option_or(&options, limit, 3), 7);
+        // Neither a key without its prefix nor that of another extension is one of Lakeserve's.
+        assert!(lakeserve_option_or(&options, "nested.enabled", true));
+        assert_eq!(lakeserve_option_or(&options, "test.threshold", 1), 1);
     }
 
     #[test]
