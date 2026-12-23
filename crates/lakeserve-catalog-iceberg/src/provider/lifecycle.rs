@@ -336,7 +336,7 @@ pub(crate) fn table_definition(
     options: &CreateTableOptions,
     location: String,
 ) -> CatalogResult<TableDefinition> {
-    let format_version = requested_iceberg_format_version(&options.properties)?;
+    requested_iceberg_format_version(&options.properties)?;
     let fields = columns_to_nested_fields(&options.columns)?;
     let (name_to_id, _) = lakeserve_iceberg::spec::SchemaBuilder::build_name_indexes(
         &StructType::new(fields.clone()),
