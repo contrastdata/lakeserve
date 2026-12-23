@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 
 use crate::config::RuntimeConfig;
 use crate::error::{CommonError, CommonResult};
@@ -17,13 +17,15 @@ pub struct RuntimeManager {
 impl RuntimeManager {
     /// Builds the primary and IO runtimes; fails if either cannot be built.
     pub fn try_new(config: &RuntimeConfig) -> CommonResult<Self> {
-        let primary = Self::build_runtime(config.stack_size)?;
-        let slice = config.latency_slice_us;
-        let io = tokio::runtime::Builder::new_multi_thread()
+        let primary = runtime_builder(config.interactive_slice_us)
+            .thread_stack_size(config.stack_size)
+            .enable_all()
+            .build()
+            .map_err(|e| CommonError::internal(e.to_string()))?;
+        let io = runtime_builder(config.latency_slice_us)
             .thread_stack_size(config.stack_size)
             .thread_name("io")
             .enable_all()
-            .on_thread_park(move || ask_latency_slice_once(slice))
             .build()
             .map_err(|e| CommonError::internal(e.to_string()))?;
         Ok(Self { primary, io })
@@ -34,14 +36,29 @@ impl RuntimeManager {
         let io = self.io.handle().clone();
         RuntimeHandle { primary, io }
     }
+}
 
-    fn build_runtime(stack_size: usize) -> CommonResult<Runtime> {
-        tokio::runtime::Builder::new_multi_thread()
-            .thread_stack_size(stack_size)
-            .enable_all()
-            .build()
-            .map_err(|e| CommonError::internal(e.to_string()))
+/// Build a Tokio runtime whose async workers request a short scheduling slice when they
+/// first park. The blocking pool can grow later, from a worker already using that slice.
+pub fn runtime_builder(worker_slice_us: u64) -> Builder {
+    let mut builder = Builder::new_multi_thread();
+    if worker_slice_us != 0 {
+        // Linux can copy a custom slice into a new thread. Give new threads the runtime
+        // creator's original slice before Tokio distinguishes workers from blocking threads.
+        #[cfg(target_os = "linux")]
+        let Some(original) = current_slice() else {
+            // Without a baseline we cannot undo inheritance on the blocking pool.
+            return builder;
+        };
+        #[cfg(target_os = "linux")]
+        builder.on_thread_start(move || {
+            if current_slice().is_some_and(|slice| slice != original) {
+                ask_slice_ns(original);
+            }
+        });
+        builder.on_thread_park(move || ask_latency_slice_once(worker_slice_us));
     }
+    builder
 }
 
 #[derive(Debug, Clone)]
@@ -72,13 +89,17 @@ impl RuntimeHandle {
 /// own slice. A failure is logged once.
 #[cfg(target_os = "linux")]
 pub fn ask_latency_slice(micros: u64) {
+    if micros != 0 {
+        ask_slice_ns(micros.saturating_mul(1000));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ask_slice_ns(nanos: u64) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static WARNED: AtomicBool = AtomicBool::new(false);
-    if micros == 0 {
-        return;
-    }
-    if let Err(e) = set_slice(micros)
+    if let Err(e) = set_slice_ns(nanos)
         && !WARNED.swap(true, Ordering::Relaxed)
     {
         log::warn!("threads keep the kernel's time slice: {e}");
@@ -101,34 +122,44 @@ pub fn ask_latency_slice_once(micros: u64) {
     }
 }
 
-/// The calling thread's slice in nanoseconds, as Linux 6.12 and later report it.
+/// `struct sched_attr` of `sched_setattr(2)`, as of its first version.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+#[repr(C)]
+struct SchedAttr {
+    size: u32,
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+}
+
+/// The calling thread's fair scheduling slice in nanoseconds. Use the scheduler API
+/// directly since /proc/thread-self/sched depends on kernel debugging options.
 #[cfg(target_os = "linux")]
 pub fn current_slice() -> Option<u64> {
-    let sched = std::fs::read_to_string("/proc/thread-self/sched").ok()?;
-    sched
-        .lines()
-        .find(|line| line.starts_with("se.slice"))?
-        .split(':')
-        .nth(1)?
-        .trim()
-        .parse()
-        .ok()
+    let mut attr = SchedAttr::default();
+    // SAFETY: 0 selects the calling thread, and the writable buffer has the size passed.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getattr,
+            0,
+            &mut attr as *mut SchedAttr,
+            std::mem::size_of::<SchedAttr>(),
+            0,
+        )
+    };
+    (result == 0
+        && matches!(attr.policy as i32, libc::SCHED_OTHER | libc::SCHED_BATCH)
+        && attr.runtime > 0)
+        .then_some(attr.runtime)
 }
 
 #[cfg(target_os = "linux")]
-fn set_slice(micros: u64) -> std::io::Result<()> {
-    /// `struct sched_attr` of `sched_setattr(2)`, as of its first version.
-    #[repr(C)]
-    struct SchedAttr {
-        size: u32,
-        policy: u32,
-        flags: u64,
-        nice: i32,
-        priority: u32,
-        runtime: u64,
-        deadline: u64,
-        period: u64,
-    }
+fn set_slice_ns(nanos: u64) -> std::io::Result<()> {
     // SAFETY: neither call has memory-safety preconditions; the thread id makes both act on the
     // calling thread alone.
     let thread = unsafe { libc::syscall(libc::SYS_gettid) } as libc::id_t;
@@ -164,7 +195,7 @@ fn set_slice(micros: u64) -> std::io::Result<()> {
         flags,
         nice,
         priority: 0,
-        runtime: micros.saturating_mul(1000),
+        runtime: nanos,
         deadline: 0,
         period: 0,
     };
@@ -185,7 +216,7 @@ mod tests {
     #[test]
     fn a_thread_gets_the_slice_it_asks_for_and_keeps_its_nice_value() {
         std::thread::spawn(|| {
-            // SAFETY: as in `set_slice`.
+            // SAFETY: as in `set_slice_ns`.
             let nice = || unsafe {
                 libc::getpriority(libc::PRIO_PROCESS, libc::syscall(libc::SYS_gettid) as _)
             };
@@ -198,13 +229,12 @@ mod tests {
                 .split(['.', '-'])
                 .map(|part| part.parse::<u32>().ok());
             let (major, minor) = (version.next().flatten(), version.next().flatten());
-            match set_slice(250) {
+            match set_slice_ns(250_000) {
                 // A sandbox may refuse the call (seccomp).
                 Err(e) if e.raw_os_error() == Some(libc::EPERM) => return,
                 result => result.unwrap(),
             }
-            // Kernels before 6.12 keep their own slice; /proc shows it only where the kernel
-            // keeps scheduler statistics there.
+            // Older kernels and sandboxes may not expose a scheduling slice.
             if (major.unwrap(), minor.unwrap()) >= (6, 12)
                 && let Some(slice) = current_slice()
             {
@@ -221,21 +251,26 @@ mod tests {
         let Some(default) = current_slice() else {
             return;
         };
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let runtime = runtime_builder(250)
             .worker_threads(2)
             .enable_all()
-            .on_thread_park(|| ask_latency_slice_once(250))
             .build()
             .unwrap();
         let (worker, blocking) = runtime.block_on(async {
             // Both workers park once they find nothing to run.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            let worker = tokio::spawn(async { current_slice() }).await.unwrap();
-            let blocking = tokio::task::spawn_blocking(current_slice).await.unwrap();
-            (worker, blocking)
+            // Force the first blocking thread to be created by a worker, so the test
+            // also covers kernels where a child inherits its parent's requested slice.
+            tokio::spawn(async {
+                let worker = current_slice();
+                let blocking = tokio::task::spawn_blocking(current_slice).await.unwrap();
+                (worker, blocking)
+            })
+            .await
+            .unwrap()
         });
         assert_eq!(blocking, Some(default));
-        if set_slice(250).is_ok() && current_slice() == Some(250_000) {
+        if set_slice_ns(250_000).is_ok() && current_slice() == Some(250_000) {
             assert_eq!(worker, Some(250_000));
         }
     }

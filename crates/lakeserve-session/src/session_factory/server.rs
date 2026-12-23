@@ -343,6 +343,7 @@ pub(crate) fn physical_optimizer_options(
 ) -> PhysicalOptimizerOptions {
     PhysicalOptimizerOptions {
         enable_join_reorder: config.optimizer.enable_join_reorder,
+        skip_small_join_filters: config.optimizer.skip_small_join_filters,
         before_filter_pushdown,
         before_requirements: std::iter::once(Arc::new(DistinctMetadataRows) as _)
             .chain(partitioning_rules.iter().cloned())

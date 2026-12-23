@@ -12,7 +12,7 @@ use datafusion::execution::cache::condition_cache::ConditionCache;
 use datafusion::execution::memory_pool::MemoryLimit;
 use lakeserve_catalog_glue::GlueCatalogFactory;
 use lakeserve_common::config::AppConfig;
-use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager, ask_latency_slice_once};
+use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager, runtime_builder};
 use lakeserve_common_datafusion::history::{CardinalityHistory, HistoryOptions};
 use lakeserve_common_datafusion::scan::{
     CreateParquetReaderFactory, ParquetReaderFactoryProvider, ProbeCache,
@@ -77,24 +77,22 @@ impl Runtimes {
         serving: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let slice = config.runtime.latency_slice_us;
-        let mesh = tokio::runtime::Builder::new_multi_thread()
+        let mesh = runtime_builder(slice)
             .worker_threads(mesh_threads.max(1))
             .thread_name("mesh")
             .enable_all()
-            .on_thread_park(move || ask_latency_slice_once(slice))
             .build()?;
         let serving = match serving {
             true => Some(
-                tokio::runtime::Builder::new_multi_thread()
+                runtime_builder(slice)
                     .worker_threads(SERVING_THREADS)
                     .thread_name("peer-serve")
                     .enable_all()
-                    .on_thread_park(move || ask_latency_slice_once(slice))
                     .build()?,
             ),
             false => None,
         };
-        let operators = tokio::runtime::Builder::new_multi_thread()
+        let operators = runtime_builder(config.runtime.interactive_slice_us)
             .thread_stack_size(config.runtime.stack_size)
             .thread_name("operators")
             .enable_all()
@@ -516,6 +514,56 @@ mod tests {
     use lakeserve_memory::QueryMemory;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interactive_workers_use_their_own_slice() {
+        use lakeserve_common::runtime::{ask_latency_slice, current_slice};
+
+        let Some(default) = current_slice() else {
+            return;
+        };
+        // Containers can deny sched_setattr, and older kernels ignore the request.
+        let supported = std::thread::spawn(|| {
+            ask_latency_slice(250);
+            current_slice() == Some(250_000)
+        })
+        .join()
+        .unwrap();
+        if !supported {
+            return;
+        }
+        let mut config = crate::config::tests::load().app;
+        config.runtime.latency_slice_us = 0;
+        config.runtime.interactive_slice_us = 250;
+        let runtimes = Runtimes::try_new(&config, 1, false).unwrap();
+        runtimes.block_on(async {
+            // A worker first requests a slice when it parks between tasks.
+            let handle = runtimes.handle();
+            for pool in [handle.primary(), runtimes.operators()] {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        if pool.spawn(async { current_slice() }).await.unwrap() == Some(250_000) {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            for pool in [
+                handle.io(),
+                runtimes.mesh.handle(),
+                runtimes.background.handle(),
+            ] {
+                assert_eq!(
+                    pool.spawn(async { current_slice() }).await.unwrap(),
+                    Some(default)
+                );
+            }
+        });
+    }
 
     struct Arbiter(Arc<AtomicBool>);
 

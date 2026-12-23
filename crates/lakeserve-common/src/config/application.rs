@@ -177,6 +177,9 @@ pub struct RuntimeConfig {
     /// The time slice, in microseconds, that the mesh's, the I/O runtime's and the peer-serving
     /// threads ask the scheduler for; `0` keeps the kernel's.
     pub latency_slice_us: u64,
+    /// Scheduling slice for primary and interactive operator workers, in microseconds.
+    /// Zero leaves the kernel's slice in place.
+    pub interactive_slice_us: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -622,6 +625,7 @@ pub struct OptimizerConfig {
     pub enable_single_distinct_to_group_by: SingleDistinctToGroupByMode,
     pub expand_views_at_output: bool,
     pub hash_join_key_summary_pushdown: bool,
+    pub skip_small_join_filters: bool,
     pub scan_read_weight: f64,
 }
 
@@ -1054,6 +1058,28 @@ mod tests {
         });
         std::fs::remove_file(&path).unwrap();
         config.unwrap()
+    }
+
+    #[test]
+    fn interactive_slices_and_small_join_filters_are_independently_configurable() {
+        let defaults = load_with_file("interactive-defaults", "").unwrap();
+        assert_eq!(defaults.runtime.interactive_slice_us, 100);
+        assert!(defaults.optimizer.skip_small_join_filters);
+        let disabled = load_with_file(
+            "interactive-disabled",
+            "runtime.interactive_slice_us = 0\noptimizer.skip_small_join_filters = false",
+        )
+        .unwrap();
+        assert_eq!(disabled.runtime.interactive_slice_us, 0);
+        assert_eq!(
+            disabled.runtime.latency_slice_us,
+            defaults.runtime.latency_slice_us
+        );
+        assert!(!disabled.optimizer.skip_small_join_filters);
+        assert_eq!(
+            disabled.optimizer.hash_join_key_summary_pushdown,
+            defaults.optimizer.hash_join_key_summary_pushdown
+        );
     }
 
     #[test]
