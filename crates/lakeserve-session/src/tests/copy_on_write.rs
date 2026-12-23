@@ -86,8 +86,8 @@ async fn only_files_with_changed_rows_are_rewritten() -> Result<()> {
         ["299|44700|1350"]
     );
     assert_eq!(
-        change("DELETE FROM t WHERE id = 150 AND rand() < 2", 2).await?,
-        ["299|44700|1350"]
+        change("UPDATE t SET v = IF(rand() < 2, 7, 0) WHERE id = 150", 2).await?,
+        ["300|44850|1357"]
     );
     Ok(())
 }
