@@ -71,6 +71,12 @@ pub use table::{ScanTable, scan_table};
 
 use crate::schema_evolution::{StructFieldMatching, create_column_mapping};
 
+/// The modification time of files that are never rewritten in place, as those of an Iceberg
+/// table: a constant, so that caches keep what they hold of a file by its path and size, without
+/// asking the store for its version.
+pub const IMMUTABLE_FILE_MODIFIED: chrono::DateTime<chrono::Utc> =
+    chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+
 /// The scan has removed an exact predicate. Every file must reach its reader with its
 /// ParquetRowSelection, including when sent in a worker plan or a later work grant.
 /// Without this mark the selection is an optional hint and the SQL filter remains.

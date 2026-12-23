@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use datafusion::parquet::file::page_cache::PageCache;
+use lakeserve_common_datafusion::scan::IMMUTABLE_FILE_MODIFIED;
 use lakeserve_memory::{Shared, detached};
 use object_store::ObjectMeta;
 use object_store::path::Path;
@@ -182,10 +183,15 @@ impl DecompressedPages {
         })
     }
 
-    /// Only local files with a version from the listing can participate. A local ETag
-    /// includes the inode, modification time and size. Include the full timestamp too.
+    /// Only local files with a version from the listing, and those that are never rewritten,
+    /// can participate. A local ETag includes the inode, modification time and size. Include
+    /// the full timestamp too.
     pub(crate) fn local_file(self: &Arc<Self>, meta: &ObjectMeta) -> Option<Arc<dyn PageCache>> {
-        let tag = meta.e_tag.as_deref().filter(|tag| !tag.is_empty())?;
+        let tag = match meta.e_tag.as_deref().filter(|tag| !tag.is_empty()) {
+            Some(tag) => tag,
+            None if meta.last_modified == IMMUTABLE_FILE_MODIFIED => "",
+            None => return None,
+        };
         let key = format!(
             "file://{}\0{}\0{}\0{}\0{}",
             meta.location,
@@ -506,7 +512,7 @@ mod tests {
         let pages = DecompressedPages::new(64 << 20).unwrap();
         let mut meta = ObjectMeta {
             location: Path::from("f.parquet"),
-            last_modified: chrono::DateTime::UNIX_EPOCH,
+            last_modified: IMMUTABLE_FILE_MODIFIED + chrono::Duration::days(1),
             size: 2048,
             version: None,
             e_tag: None,
@@ -542,6 +548,26 @@ mod tests {
             assert_eq!(pages.stats().admitted, admitted);
             assert_eq!(pages.memory_used(), 0);
         }
+    }
+
+    #[test]
+    fn local_pages_of_files_never_rewritten_need_no_version() {
+        let pages = DecompressedPages::new(64 << 20).unwrap();
+        let meta = |path: &str, size| ObjectMeta {
+            location: Path::from(path),
+            last_modified: IMMUTABLE_FILE_MODIFIED,
+            size,
+            version: None,
+            e_tag: None,
+        };
+        let data = Bytes::from_static(b"data");
+        let first = pages.local_file(&meta("f.parquet", 2048)).unwrap();
+        assert_eq!(first.get(10), None);
+        first.offer(10, &data);
+        let get = |meta| pages.local_file(&meta).unwrap().get(10);
+        assert_eq!(get(meta("f.parquet", 2048)), Some(data));
+        assert_eq!(get(meta("f.parquet", 2049)), None);
+        assert_eq!(get(meta("g.parquet", 2048)), None);
     }
 
     #[test]

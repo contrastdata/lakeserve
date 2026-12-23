@@ -318,10 +318,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   that other files fill it shrinks to 1 GiB, and queries found little of what they read cached
   without any sign of why.
 - A single server keeps decompressed pages of immutable local Parquet files in memory across
-  queries, so repeated scans skip decompression. Files need an entity tag. The cache takes the
-  decoder's buffer without copying it, can keep a bounded share of pages on their first read and
-  shares the existing page budget with remote scans. It works with the disk block cache disabled.
-  Set `parquet.decompressed_pages.local = false` to turn it off.
+  queries, so repeated scans skip decompression. Path-based reads need an entity tag; files of
+  Iceberg tables qualify as they are. The cache takes the decoder's buffer without copying it, can
+  keep a bounded share of pages on their first read and shares the existing page budget with
+  remote scans. It works with the disk block cache disabled. Set
+  `parquet.decompressed_pages.local = false` to turn it off.
 - `POST /v1/ingest?table=<name>` (Experimental) appends newline-delimited JSON or an Arrow IPC
   stream, optionally gzip-compressed, to an Iceberg table through the insert buffer, and answers
   the rows and the snapshot that holds them. Inserts into tables with

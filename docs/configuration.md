@@ -180,9 +180,11 @@ rereading files evicted from the OS cache still bound growth. Set
 `parquet.decompressed_pages.local = false` at startup to keep local scans out of the cache.
 See [page cache metrics](monitoring.md#decompressed-parquet-pages) for occupancy and hits.
 
-Only files listed with an entity tag qualify. The key includes the path, size, modification time,
-entity tag, version and page offset. Publish replacements with a new identity and keep files
-unchanged while a scan is reading them. Cluster processes ignore the local setting.
+Files listed with an entity tag qualify, and so do the files of Iceberg tables, which Iceberg never
+rewrites in place. The key includes the path, size, modification time, entity tag, version and page
+offset; for a file of an Iceberg table only the path, size and page offset vary. Publish
+replacements with a new identity and keep files unchanged while a scan is reading them. Cluster
+processes ignore the local setting.
 
 ## Catalogs
 

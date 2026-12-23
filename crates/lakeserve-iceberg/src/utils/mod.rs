@@ -24,6 +24,7 @@ use std::sync::Arc;
 use datafusion::catalog::Session;
 use datafusion::execution::context::TaskContext;
 use datafusion_common::{DataFusionError, Result};
+use lakeserve_common_datafusion::scan::IMMUTABLE_FILE_MODIFIED;
 pub use lakeserve_common_datafusion::utils::object_path::url_to_object_path;
 use url::Url;
 
@@ -101,14 +102,15 @@ pub fn get_object_store_from_session(
 /// Object metadata for an Iceberg data or delete file, which Iceberg never rewrites in place.
 ///
 /// The modification time is a constant, so that caches that validate entries by `ObjectMeta`,
-/// such as the Parquet footer cache, keep them across queries.
+/// such as the Parquet footer cache, keep them across queries, and the cache of decompressed
+/// pages knows that the file needs no version.
 pub fn immutable_object_meta(
     location: object_store::path::Path,
     size: u64,
 ) -> object_store::ObjectMeta {
     object_store::ObjectMeta {
         location,
-        last_modified: chrono::DateTime::UNIX_EPOCH,
+        last_modified: IMMUTABLE_FILE_MODIFIED,
         size,
         e_tag: None,
         version: None,
