@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 
@@ -43,6 +44,11 @@ async fn is_object_in_arrow_ipc_file_format(
 
 #[async_trait::async_trait]
 impl ReadFormat for ArrowReadFormat {
+    fn reads_as(&self, other: &dyn ReadFormat) -> bool {
+        let Self = self;
+        (other as &dyn Any).is::<Self>()
+    }
+
     async fn infer_compression(
         &self,
         _ctx: &dyn Session,

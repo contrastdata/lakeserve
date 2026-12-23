@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -28,6 +29,13 @@ pub struct CsvReadFormat {
 
 #[async_trait::async_trait]
 impl ReadFormat for CsvReadFormat {
+    fn reads_as(&self, other: &dyn ReadFormat) -> bool {
+        let Self { options } = self;
+        (other as &dyn Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|other| *options == other.options)
+    }
+
     async fn infer_compression(
         &self,
         _ctx: &dyn Session,
