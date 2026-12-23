@@ -8,11 +8,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
-- Copy-on-write `DELETE` and `UPDATE` of Iceberg tables first find the files with changed rows,
-  reading only the columns of the condition, and then copy those files in the order of their
-  rows, instead of sorting all rows by file. Conditions with subqueries or volatile functions,
-  and `MERGE`, run as before.
-
 - Data files that an Iceberg table with a sort order writes declare the order in their Parquet
   footers (`sorting_columns`), and set `sort_order_id` only when their rows follow the table's
   order. Files that a merge-on-read `UPDATE` or `MERGE` writes, in the order of their position
@@ -366,6 +361,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reattach a path that has since been garbage-collected.
 
 ### Faster
+
+- Copy-on-write `DELETE` and `UPDATE` of Iceberg tables first find the files with changed rows,
+  reading only the columns of the condition, and then copy those files in about the order of
+  their rows, instead of sorting all rows by file. On one server, changing 1% of 10 million rows
+  in one file took a third of the time and a sixth of the memory. Conditions with subqueries or
+  volatile functions, and `MERGE`, run as before.
 
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
