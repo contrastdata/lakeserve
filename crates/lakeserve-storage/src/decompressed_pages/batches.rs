@@ -627,17 +627,20 @@ mod tests {
         assert_eq!(batches.stats().capacity_bytes, 4 * FLOOR);
         batches.retune(second, 0);
         assert_eq!(batches.stats().capacity_bytes, 4 * FLOOR);
+        // 80 MiB, more than the floor.
         for _ in 0..KEEP_AT {
-            file.offer(&key(0), &array);
+            for index in 0..1280 {
+                file.offer(&key(index), &array);
+            }
         }
-        assert!(batches.memory_used() >= 64 << 10);
+        assert!(batches.memory_used() >= 80 << 20);
         // Files reread for want of memory, and no batch read meanwhile.
         batches.retune(second, 1 << 30);
         assert_eq!(batches.stats().capacity_bytes, FLOOR);
-        assert!(file.get(&key(0)).is_some());
+        assert!((FLOOR / 2..=FLOOR).contains(&batches.memory_used()));
         // A query takes all of it back, and nothing is kept or decoded for the cache until the
         // governor lets it grow again.
-        assert!(batches.resize(0) >= 64 << 10);
+        assert!(batches.resize(0) >= FLOOR / 2);
         assert_eq!(batches.memory_used(), 0);
         batches.retune(second, 0);
         assert_eq!(batches.stats().capacity_bytes, 0);

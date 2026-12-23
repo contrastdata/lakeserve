@@ -130,6 +130,11 @@ impl Ceiling {
         let tolerated = interval.as_nanos() as f64 * TOLERATED_SHARE_OF_CORE;
         let lost = refault_bytes as f64 * CLOUD_REREAD_NANOS_PER_BYTE;
         if lost > tolerated && lost > saved {
+            if held <= self.floor {
+                // Something else takes the memory: there is nothing to give, nor to blame.
+                self.quiet = Duration::ZERO;
+                return;
+            }
             let held = held.min(self.capacity);
             if self.too_much.is_none() {
                 self.too_much = Some(held);
@@ -139,7 +144,7 @@ impl Ceiling {
                 self.wait = (self.wait * 2).min(LONGEST_WAIT);
             } else {
                 // Still too much, or already less than thought.
-                self.too_much = self.too_much.map(|size| size.min(held.max(self.floor)));
+                self.too_much = self.too_much.map(|size| size.min(held));
             }
             self.quiet = Duration::ZERO;
             self.capacity = (held / 2).max(self.floor);
@@ -279,11 +284,22 @@ mod tests {
         assert_eq!(ceiling.capacity(), 64 * MIB);
         // One long spell counts once.
         assert_eq!(ceiling.wait, FIRST_WAIT);
+        // 128 MiB were still too much.
         for _ in 0..9 {
             ceiling.update(SECOND, 0.0, 0, 64 * MIB);
         }
-        assert_eq!(ceiling.capacity(), 64 * MIB);
+        assert_eq!(ceiling.capacity(), 96 * MIB);
         ceiling.update(SECOND, 0.0, 0, 64 * MIB);
-        assert_eq!(ceiling.capacity(), 128 * MIB);
+        assert_eq!(ceiling.capacity(), 160 * MIB);
+    }
+
+    #[test]
+    fn rereads_that_batches_do_not_cause_do_not_limit_them() {
+        let mut ceiling = Ceiling::new(64 * MIB, 4096 * MIB);
+        for _ in 0..5 {
+            ceiling.update(SECOND, 0.0, 200 * MIB, 10 * MIB);
+        }
+        assert_eq!(ceiling.capacity(), 4096 * MIB);
+        assert_eq!(ceiling.too_much, None);
     }
 }
