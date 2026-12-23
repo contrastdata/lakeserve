@@ -362,6 +362,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Planning takes less time, which short queries notice most: about 13% less over the queries of
+  TPC-DS. Optimizer passes that rebuild a plan without changing what its nodes return no longer
+  derive the order, partitioning and equalities of every node above again.
+
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
   same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)
