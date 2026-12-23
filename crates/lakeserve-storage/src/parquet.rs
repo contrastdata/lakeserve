@@ -1049,11 +1049,26 @@ mod tests {
 
     #[tokio::test]
     async fn local_scans_share_pages_across_readers_until_the_file_is_replaced() {
+        share_pages_until_the_file_is_replaced(|meta| meta).await;
+    }
+
+    /// An Iceberg scan knows its files' names and sizes only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_scans_share_pages_of_files_that_a_manifest_names() {
+        share_pages_until_the_file_is_replaced(|meta| ObjectMeta {
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            e_tag: None,
+            ..meta
+        })
+        .await;
+    }
+
+    async fn share_pages_until_the_file_is_replaced(known: fn(ObjectMeta) -> ObjectMeta) {
         let (schema, file) = zstd_file();
         let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn ObjectStore> =
-            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
-        let path = Path::from("t.parquet");
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+        let path = Path::from_absolute_path(dir.path().join("t.parquet")).unwrap();
         store.put(&path, file.clone().into()).await.unwrap();
         let ctx = SessionContext::new();
         let conditions = Arc::new(ConditionCache::new(1 << 20));
@@ -1073,7 +1088,7 @@ mod tests {
                 ParquetSource::new(Arc::clone(&schema)).with_parquet_file_reader_factory(factory);
             let config =
                 FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
-                    .with_file(PartitionedFile::from(meta))
+                    .with_file(PartitionedFile::from(known(meta)))
                     .build();
             collect(DataSourceExec::from_data_source(config), ctx.task_ctx())
         };

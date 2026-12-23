@@ -373,6 +373,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   than half and q90 two thirds; q28 took two thirds where the table has distinct counts. Set
   `lakeserve.optimizer.fuse_scalar_aggregates = false` to compute them apart.
 
+- Repeated scans of local Iceberg tables on a single server skip decompression, as those of other
+  local Parquet files already did: their pages now go into the
+  [decompressed page cache](docs/configuration.md#caches), which can use up to a quarter of the
+  server's memory. Set `parquet.decompressed_pages.local = false` to turn it off.
+
 - A query that orders a Parquet path or an Iceberg table by the sorting columns its files
   declare, with a `LIMIT`, reads the files in that order, or backwards for the opposite
   direction, and stops after the rows it needs instead of sorting every row, when their
