@@ -159,6 +159,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `median(DISTINCT x)` and `percentile(DISTINCT x, p)` count equal values once. They ignored
+  `DISTINCT`. `percentile` of a dictionary-encoded string column returns a string instead of
+  NULL.
+
 - A filter on an Iceberg v3 `timestamp` or `timestamp_ns` column that another engine had promoted
   from `date` compared the days in older manifests with timestamps as plain numbers. Queries could
   skip files with matching rows, and a filtered `DELETE` could remove a file whose rows it should
