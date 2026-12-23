@@ -62,10 +62,13 @@ impl FileBatch {
             batch_size,
             batch,
         } = self.batch;
-        [row_group, column, batch_size, batch].into_iter().fold(
+        let hash = [row_group, column, batch_size, batch].into_iter().fold(
             (self.file as u64) ^ (self.file >> 64) as u64,
             |hash, part| (hash.rotate_left(23) ^ part as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-        )
+        );
+        // The sketch steps from hash to hash by the same factor: without this, the counters of a
+        // batch would be those of the next ones.
+        hash ^ (hash >> 32)
     }
 }
 
