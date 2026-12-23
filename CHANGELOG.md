@@ -367,6 +367,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   quarter of the server's memory, give it back to queries, and shrink when the OS has to reread
   files. Set `parquet.decoded_batches.enabled = false` to keep none. See
   [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches) for the metrics.
+- Planning drops the columns of a view or CTE that the query never reads before the other
+  analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105
+  columns of a Parquet table took 4.6 ms instead of 5.9 ms.
 
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
