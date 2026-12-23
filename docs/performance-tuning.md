@@ -214,7 +214,8 @@ zone and current database.
 
 The rows are always those of the files as they are: each run reads the schema of the files again,
 plans anew if it is another, and lists the files itself. Plans that no query takes for ten minutes
-are dropped, and so are the oldest past 32 MiB.
+are dropped, and so are the least used past 32 MiB. A very large query, such as one with thousands
+of literals, is planned each time.
 
 These queries are planned each time:
 
