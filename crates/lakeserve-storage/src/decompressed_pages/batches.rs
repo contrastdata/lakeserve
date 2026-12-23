@@ -129,7 +129,9 @@ impl DecodedBatches {
         if limit == 0 {
             return None;
         }
-        let sizer = Sizer::new(FLOOR, limit);
+        let mut sizer = Sizer::new(FLOOR, limit);
+        // Only batches read again are kept, so there is no first tick to wait for.
+        sizer.allow_reuse(limit);
         let capacity = sizer.target();
         let batches = (limit / TYPICAL_BATCH_BYTES).max(1) as usize;
         let options = OptionsBuilder::new()
@@ -186,7 +188,8 @@ impl DecodedBatches {
     }
 
     /// Lets the batches grow to their limit, unless in the last `interval` rereading
-    /// `refault_bytes` of files that the OS page cache dropped cost more than the batches saved.
+    /// `refault_bytes` of files that the OS page cache drops for want of memory cost more than
+    /// the batches saved.
     pub fn retune(&self, interval: Duration, refault_bytes: u64) {
         let hit_bytes = self.counters.hit_bytes.load(Ordering::Relaxed);
         let tuned_bytes = self.counters.tuned_bytes.swap(hit_bytes, Ordering::Relaxed);
@@ -387,7 +390,7 @@ mod tests {
         let file = batches.file(1);
         let array: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
         let second = Duration::from_secs(1);
-        assert_eq!(batches.stats().capacity_bytes, FLOOR);
+        assert_eq!(batches.stats().capacity_bytes, 4 * FLOOR);
         batches.retune(second, 0);
         assert_eq!(batches.stats().capacity_bytes, 4 * FLOOR);
         for _ in 0..KEEP_AT {

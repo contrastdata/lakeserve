@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use lakeserve_storage::{DecodedBatches, DecompressedPages};
 
-use crate::os::file_refault_bytes;
+use crate::os::file_reclaim;
 
 /// How often the cache is retuned: often enough to follow a workload, rarely enough that an
 /// interval holds many reads.
@@ -29,16 +29,25 @@ impl PageTuner {
         let thread = std::thread::Builder::new()
             .name("page-tuner".to_string())
             .spawn(move || {
-                let mut last = (Instant::now(), file_refault_bytes());
+                let mut last = (Instant::now(), file_reclaim());
                 while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(INTERVAL) {
-                    let now = (Instant::now(), file_refault_bytes());
-                    let refaults = match (last.1, now.1) {
-                        (Some(before), Some(after)) => after.saturating_sub(before),
-                        _ => 0,
+                    let now = (Instant::now(), file_reclaim());
+                    let (refaults, reclaimed) = match (last.1, now.1) {
+                        (Some(before), Some(after)) => (
+                            after.refaulted.saturating_sub(before.refaulted),
+                            after
+                                .reclaimed
+                                .zip(before.reclaimed)
+                                .map(|(after, before)| after.saturating_sub(before)),
+                        ),
+                        _ => (0, None),
                     };
                     let interval = now.0.duration_since(last.0);
                     pages.retune(interval, refaults);
                     if let Some(batches) = &batches {
+                        // Files dropped long ago and read again now, while the OS drops none,
+                        // do not lack the memory that the batches hold.
+                        let refaults = reclaimed.map_or(refaults, |bytes| refaults.min(bytes));
                         batches.retune(interval, refaults);
                     }
                     last = now;
