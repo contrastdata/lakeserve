@@ -5,6 +5,11 @@
 //! one thread, before it plans anything. Here a directory entry says what it is, and one `stat`
 //! relative to the open directory gives the rest. What is listed, in what order, and with which
 //! tags is the same: caches of footers, pages and plans compare them.
+//!
+//! One thing differs. `object_store` leaves out a file whose metadata it cannot read, whatever the
+//! reason, such as every file of a directory that may be read but not searched; a query then
+//! answers without them. Here only a file that is gone is left out: any other error is the
+//! listing's.
 
 use std::collections::VecDeque;
 use std::fs::{DirEntry, Metadata, ReadDir};
@@ -109,8 +114,10 @@ impl Walk {
     /// directory is entered.
     fn visit(&mut self, entry: &DirEntry) -> Result<Option<ObjectMeta>> {
         // From the directory itself, on file systems that keep it there.
-        let Ok(kind) = entry.file_type() else {
-            return Ok(None);
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error(&entry.path(), "read the type of", e)),
         };
         let metadata = if kind.is_symlink() {
             let path = entry.path();
@@ -146,9 +153,11 @@ impl Walk {
         if !is_listed(&location) {
             return Ok(None);
         }
-        // Relative to the open directory. A file that is gone by now is not listed.
-        let Some(metadata) = metadata.or_else(|| entry.metadata().ok()) else {
-            return Ok(None);
+        let metadata = match metadata.map_or_else(|| entry.metadata(), Ok) {
+            Ok(metadata) => metadata,
+            // A file that is gone by now is not listed.
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error(&entry.path(), "read the metadata of", e)),
         };
         let modified = metadata
             .modified()

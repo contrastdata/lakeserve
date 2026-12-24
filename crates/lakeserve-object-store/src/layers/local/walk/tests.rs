@@ -130,6 +130,34 @@ async fn a_listing_fails_where_the_local_file_system_fails_and_ends_there() {
 }
 
 #[tokio::test]
+async fn files_whose_metadata_cannot_be_read_fail_the_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    // The table itself, or a directory in it, may be read but not searched.
+    for locked in ["", "sub"] {
+        let root = dir.path().join(format!("table {locked}"));
+        create_dir_all(root.join("sub")).unwrap();
+        write(root.join("sub/a.parquet"), b"x").unwrap();
+        write(root.join("b.parquet"), b"x").unwrap();
+        let prefix = Path::from_absolute_path(&root).unwrap();
+        let mode =
+            |mode| std::fs::set_permissions(root.join(locked), PermissionsExt::from_mode(mode));
+        mode(0o444).unwrap();
+        // Root may search all directories.
+        let skipped = std::fs::metadata(root.join(locked).join("b.parquet")).is_ok()
+            || std::fs::metadata(root.join(locked).join("a.parquet")).is_ok();
+        let files = listed(list(&LocalFileSystem::new(), Some(&prefix))).await;
+        mode(0o755).unwrap();
+        if skipped {
+            continue;
+        }
+        // Not as `object_store` 0.14, which lists what is left without an error.
+        assert_eq!(files.last(), Some(&None), "{locked}: {files:?}");
+        assert!(names(&files).iter().all(|name| *name == "b.parquet"));
+        assert_eq!(names(&both(&root).await), ["a.parquet", "b.parquet"]);
+    }
+}
+
+#[tokio::test]
 async fn a_prefix_without_files_lists_none() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path().join("file"), b"x").unwrap();
@@ -146,6 +174,12 @@ async fn a_prefix_without_files_lists_none() {
     // A prefix that is a link, and one that only `object_store` lists.
     assert!(both(&dir.path().join("link")).await.len() > 1);
     assert_eq!(names(&both(&dir.path().join("staged#1")).await), ["f"]);
+    // As it does the root of the file system.
+    assert!(
+        LocalFileSystem::new()
+            .path_to_filesystem(&Path::default())
+            .is_err()
+    );
 }
 
 #[tokio::test]
