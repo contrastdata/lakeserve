@@ -53,7 +53,8 @@ else
 fi
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+staging=
+trap 'rm -rf "$tmp" ${staging:+"$staging"}' EXIT
 archive=lakeserve-$target.tar.gz
 echo "Downloading $base/$version/$archive"
 curl -fsSL "$base/$version/$archive" -o "$tmp/$archive"
@@ -64,11 +65,21 @@ if [ "$(sha256 "$tmp/$archive")" != "$(cut -d ' ' -f 1 < "$tmp/$archive.sha256")
 fi
 tar -xzf "$tmp/$archive" -C "$tmp"
 mkdir -p "$bin"
-mv "$tmp/lakeserve" "$bin/lakeserve"
-chmod 755 "$bin/lakeserve"
+if [ -d "$bin/lakeserve" ]; then
+  echo "the installation path $bin/lakeserve is a directory; nothing was installed" >&2
+  exit 1
+fi
+staging=$(mktemp -d "$bin/.lakeserve.XXXXXX")
+mv "$tmp/lakeserve" "$staging/lakeserve"
+chmod 755 "$staging/lakeserve"
+if ! installed_version=$("$staging/lakeserve" --version); then
+  echo "the downloaded Lakeserve binary could not run; nothing was installed" >&2
+  exit 1
+fi
+mv -f "$staging/lakeserve" "$bin/lakeserve"
 
 echo
-echo "Installed $("$bin/lakeserve" --version) in $bin"
+echo "Installed $installed_version in $bin"
 case ":$PATH:" in
   *":$bin:"*) ;;
   *) echo "Add $bin to your PATH, for example: echo 'export PATH=\"$bin:\$PATH\"' >> ~/.profile" ;;
