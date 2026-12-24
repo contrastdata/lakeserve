@@ -83,6 +83,9 @@ where
                 match stream.as_mut()?.next().await {
                     Some(Ok(batch)) => {
                         emitted = true;
+                        // It will not run, and holds the plan: what the plan built is to go before
+                        // the record of the query's memory, which goes with the stream.
+                        drop(rerun.take());
                         return Some((Ok(batch), (stream, rerun, emitted)));
                     }
                     Some(Err(e)) if !emitted && when.applies(&e) => {
@@ -100,9 +103,13 @@ where
                     Some(Err(e)) if emitted => {
                         return Some((Err(when.after_output(e)), (None, None, emitted)));
                     }
-                    Some(Err(e)) => return Some((Err(e), (None, None, emitted))),
+                    Some(Err(e)) => {
+                        // The plan it holds first, as above.
+                        drop(rerun.take());
+                        return Some((Err(e), (None, None, emitted)));
+                    }
                     None => {
-                        drop_in_background((stream, rerun));
+                        drop_in_background((rerun, stream));
                         return None;
                     }
                 }
@@ -114,8 +121,8 @@ where
 
 /// Drops `value` on a blocking thread when there is a runtime to spawn it on. The plan of a scan of
 /// thousands of files, with its files' statistics and metrics, is slow to drop: a finished query's
-/// stream hands it off so that the client sees the end of the output first.
-fn drop_in_background<T: Send + 'static>(value: T) {
+/// streams hand it off so that the client sees the end of the output first.
+pub(crate) fn drop_in_background<T: Send + 'static>(value: T) {
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => drop(runtime.spawn_blocking(move || drop(value))),
         Err(_) => drop(value),
