@@ -394,7 +394,7 @@ impl ExecutionPlan for RowFetchExec {
             row_id: self.row_id,
             mask: file_mask(self.file_bits),
             fills: self.fills.clone(),
-            columns: self.source.schema().fields().len() - 1,
+            source_schema: self.source.schema(),
             schema: Arc::clone(&self.schema),
             metrics: BaselineMetrics::new(&self.metrics, partition),
             fetch_time: MetricBuilder::new(&self.metrics).subset_time("fetch_time", partition),
@@ -419,8 +419,9 @@ struct RowFetch {
     /// The bits of a row id that hold its file's key.
     mask: i64,
     fills: Vec<(usize, usize)>,
-    /// The number of columns the source reads.
-    columns: usize,
+    /// The columns that `config` reads. They are the same for each of the scans that share the
+    /// work of a fetch, and take long to derive from a wide table.
+    source_schema: SchemaRef,
     schema: SchemaRef,
     metrics: BaselineMetrics,
     /// The time it takes to read the columns.
@@ -428,6 +429,11 @@ struct RowFetch {
 }
 
 impl RowFetch {
+    /// The number of columns the source reads, besides the row id that follows them.
+    fn columns(&self) -> usize {
+        self.source_schema.fields().len() - 1
+    }
+
     /// The rows of `input` with the columns read from their files.
     async fn run(
         self,
@@ -447,7 +453,7 @@ impl RowFetch {
             let _timer = self.fetch_time.timer();
             let groups = self.file_groups(&ids, &context).await?;
             let splits = column_splits(
-                self.columns,
+                self.columns(),
                 context.session_config().target_partitions() / groups.len().max(1),
             );
             let scans = splits
@@ -558,12 +564,14 @@ impl RowFetch {
     /// The scan of the fetched `columns` of the files of `groups`, each a partition, with the
     /// rows' ids.
     fn scan(&self, groups: Vec<FileGroup>, columns: &[usize]) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = self.config.projected_schema()?;
-        let indices: Vec<usize> = columns.iter().copied().chain([self.columns]).collect();
-        let Some(source) = self
-            .config
-            .file_source()
-            .try_pushdown_projection(&ProjectionExprs::from_indices(&indices, &schema))?
+        let indices: Vec<usize> = columns.iter().copied().chain([self.columns()]).collect();
+        let Some(source) =
+            self.config
+                .file_source()
+                .try_pushdown_projection(&ProjectionExprs::from_indices(
+                    &indices,
+                    &self.source_schema,
+                ))?
         else {
             return internal_err!("a row fetch reads some of its source's columns");
         };
@@ -583,7 +591,7 @@ impl RowFetch {
         fetched: &[(Vec<usize>, SchemaRef, Vec<RecordBatch>)],
     ) -> Result<RecordBatch> {
         // For each source column, its split and its index there.
-        let mut found_in = vec![(0, 0); self.columns];
+        let mut found_in = vec![(0, 0); self.columns()];
         // For each split, its rows in one batch and the index there of each of `rows`.
         let mut splits = Vec::with_capacity(fetched.len());
         for (split, (columns, schema, batches)) in fetched.iter().enumerate() {
