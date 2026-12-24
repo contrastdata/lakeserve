@@ -572,7 +572,7 @@ impl Drop for ReportsEnd {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use lakeserve_common_datafusion::history::{Feedback, HistoryOptions, observe};
 
     use super::*;
@@ -672,7 +672,7 @@ mod tests {
 
     /// A Parquet scan of `rows` rows of column `name`, whose values `values` gives, in a file
     /// of table `name` written to `dir`.
-    fn scan_of_written(
+    pub(crate) fn scan_of_written(
         dir: &std::path::Path,
         name: &str,
         rows: i64,

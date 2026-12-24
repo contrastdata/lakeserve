@@ -42,7 +42,7 @@ use crate::history::key::{
     ColumnRef, Conditions, JoinKey, describe_scan_in, join_key, render_in, row_preserving_input,
     unwrapped,
 };
-use crate::scan::ScanTable;
+use crate::scan::{ScanTable, scan_table};
 
 /// A relation the history keys as a whole: a scan, an aggregation, or a filter over a relation
 /// that is not a scan; with the table versions it reads.
@@ -592,6 +592,11 @@ fn observe_with(
     context: Option<&dyn KeyContext>,
 ) -> Vec<Observation> {
     let mut observations = vec![];
+    // What follows adds up the metrics of every operator, partition by partition: a scan of
+    // files without a table version, as of a directory, has no key to keep them under.
+    if context.is_none() && !reads_a_table(plan.as_ref()) {
+        return observations;
+    }
     let filters = AppliedFilters::of(plan.as_ref(), context);
     let shared = SharedCounts::of(plan.as_ref());
     // A filled dynamic filter that no producer in `plan` accounts for, such as one that a join of
@@ -609,6 +614,19 @@ fn observe_with(
         &mut observations,
     );
     observations
+}
+
+/// Whether a scan of `plan` reads a table version. Every key is made of the keys of such scans, or
+/// of what another stage read, which only a context knows.
+fn reads_a_table(plan: &dyn ExecutionPlan) -> bool {
+    let plan = unwrapped(plan);
+    plan.downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+        .is_some_and(|scan| scan_table(scan).is_some())
+        || plan
+            .children()
+            .into_iter()
+            .any(|child| reads_a_table(child.as_ref()))
 }
 
 /// The operators of a plan whose output row counters another operator of the plan holds too, by
