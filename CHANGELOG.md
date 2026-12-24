@@ -372,6 +372,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   groups, statistics and row groups from the first scan on. Each scan still lists the files, and
   plans them anew if one was added, removed or changed. `parquet.file_statistics_cache.type` set to
   `none` turns this off, and `session` keeps them for the session alone.
+- Listing a directory of local files, as every query over local files does, asks the file system
+  for each file once instead of twice. The files, their order and their ETags are as before. A
+  file whose metadata cannot be read, as in a directory without the permission to search it, now
+  fails the query, which left the file out before; one that is gone is still left out.
+
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
   same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)
