@@ -362,9 +362,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- A repeated aggregation whose groups hardly recur within a task no longer builds a table of them
-  in each of many tasks first. On a server with many cores and few rows a core, that was most of
-  the CPU of queries such as ClickBench's Q36 and Q39.
+- A repeated aggregation in which each of many tasks sees at least three groups in four rows no
+  longer builds a table of them in each task first. This helps where a server's cores are many for
+  the rows, so that the tasks end before their own tables tell them so.
 
 - The end of a query's output reaches the client before the server drops the query's plan. What
   a query's operators output is gathered only if it reads a versioned table, as only that is kept
