@@ -367,6 +367,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   with the same user and settings, and reads the schema of the files again for each run. Set
   `lakeserve.optimizer.keep_plans.enabled = false` to plan every query anew. See
   [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
+
+- Queries over the same Parquet files share what planning reads of them: the server keeps the files'
+  groups, statistics and row groups from the first scan on. Each scan still lists the files, and
+  plans them anew if one was added, removed or changed. `parquet.file_statistics_cache.type` set to
+  `none` turns this off, and `session` keeps them for the session alone.
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
   same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)

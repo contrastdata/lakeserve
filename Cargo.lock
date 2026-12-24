@@ -4765,6 +4765,7 @@ dependencies = [
  "glob",
  "lakeserve-build-scripts",
  "lakeserve-common-datafusion",
+ "lakeserve-memory",
  "lakeserve-physical-plan",
  "lakeserve-source",
  "log",
