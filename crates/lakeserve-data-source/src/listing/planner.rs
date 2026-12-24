@@ -25,18 +25,19 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion_common::stats::Precision;
 use datafusion_common::{SplitPoint, Statistics, TableReference, internal_err, project_schema};
-use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
     FileScanConfig, output_range_partitioning_from_split_points,
 };
 use datafusion_datasource::source::DataSourceExec;
+use datafusion_datasource::{ListingTableUrl, PartitionedFile};
 use futures::{Stream, StreamExt, TryStreamExt, future, stream};
 use lakeserve_physical_plan::barrier::BarrierExec;
 use lakeserve_source::datasource::create_sort_order;
 use object_store::ObjectStore;
 
 use crate::listing::delete::FileDeleteExec;
+use crate::listing::kept::{self, FilesKey};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::table::ListingTableSource;
 use crate::listing::utils::{
@@ -46,9 +47,10 @@ use crate::listing::utils::{
 use crate::listing::write::{FileWriteNode, FileWriteOptions};
 
 /// Result of a file listing operation for listing table scans.
-#[derive(Debug)]
-struct ListFilesResult {
-    file_groups: Vec<FileGroup>,
+#[derive(Debug, Clone)]
+pub(super) struct ListFilesResult {
+    /// The files with their statistics, as [`ReadFormat::plan_files`] planned them.
+    pub(super) file_groups: Vec<FileGroup>,
     statistics: Statistics,
     grouped_by_partition: bool,
     /// The boundaries between the file groups, empty unless `grouped_by_partition` is true.
@@ -285,7 +287,7 @@ fn try_create_output_ordering(
     )
 }
 
-async fn list_files_for_scan<'a>(
+pub(super) async fn list_files_for_scan<'a>(
     source: &'a ListingTableSource,
     ctx: &'a dyn Session,
     filters: &'a [Expr],
@@ -338,7 +340,10 @@ async fn list_files_for_scan<'a>(
 
     let meta_fetch_concurrency: usize =
         ctx.config_options().execution.meta_fetch_concurrency.into();
-    let file_list = stream::iter(file_list).flatten_unordered(meta_fetch_concurrency);
+    let threshold = ctx.config_options().optimizer.preserve_file_partitions;
+    let mut file_list = stream::iter(file_list)
+        .flatten_unordered(meta_fetch_concurrency)
+        .boxed();
 
     let statistics_cache = if source.config().collect_stat {
         ctx.runtime_env()
@@ -348,6 +353,29 @@ async fn list_files_for_scan<'a>(
     } else {
         None
     };
+    // A scan that may stop at its limit does not list all files, and one without the cache of
+    // statistics is to read them anew.
+    let key = statistics_cache
+        .as_ref()
+        .filter(|_| limit.is_none())
+        .map(|cache| FilesKey {
+            source,
+            store: &store,
+            statistics: &cache.files,
+            preserve_file_partitions: threshold,
+        });
+    if let Some(key) = &key {
+        // Without an earlier scan of the table, its files are planned as the listing finds them.
+        let candidates = kept::candidates(key);
+        if !candidates.is_empty() {
+            let mut listed: Vec<_> = file_list.try_collect().await?;
+            sort_by_path(&mut listed);
+            if let Some(planned) = kept::find(&candidates, &listed) {
+                return Ok(planned);
+            }
+            file_list = stream::iter(listed.into_iter().map(Ok)).boxed();
+        }
+    }
     // Local footer decoding is CPU-bound. The hundreds of concurrent requests
     // useful for a remote store just contend for the cache and runtime here.
     // Bound speculative work too, since a LIMIT may only need the first files.
@@ -398,7 +426,18 @@ async fn list_files_for_scan<'a>(
     let (file_group, inexact_stats) =
         get_files_with_limit(files, limit, source.config().collect_stat).await?;
 
-    let threshold = ctx.config_options().optimizer.preserve_file_partitions;
+    let listed = key.is_some().then(|| {
+        let mut listed: Vec<_> = file_group
+            .iter()
+            .map(|file| PartitionedFile {
+                statistics: None,
+                ordering: None,
+                ..file.clone()
+            })
+            .collect();
+        sort_by_path(&mut listed);
+        listed
+    });
 
     let (file_groups, grouped_by_partition, partition_split_points) =
         if threshold > 0 && !partition_cols.is_empty() {
@@ -428,13 +467,27 @@ async fn list_files_for_scan<'a>(
         source.config().collect_stat,
         inexact_stats,
     )?;
+    let file_groups = source
+        .config()
+        .read_format
+        .plan_files(ctx, &object_store_url, file_groups)
+        .await?;
 
-    Ok(ListFilesResult {
+    let planned = ListFilesResult {
         file_groups,
         statistics: stats,
         grouped_by_partition,
         partition_split_points,
-    })
+    };
+    if let Some((key, listed)) = key.zip(listed) {
+        kept::keep(&key, listed, &planned);
+    }
+    Ok(planned)
+}
+
+/// Sorts listed files by path: stores list them in any order.
+fn sort_by_path(files: &mut [PartitionedFile]) {
+    files.sort_by(|a, b| a.path().cmp(b.path()));
 }
 
 /// What [`datafusion_datasource::compute_all_files_statistics`] made of the statistics of the
@@ -534,7 +587,7 @@ async fn do_collect_statistics_and_ordering(
     ctx: &dyn Session,
     url: &ObjectStoreUrl,
     store: &Arc<dyn ObjectStore>,
-    part_file: &datafusion_datasource::PartitionedFile,
+    part_file: &PartitionedFile,
     cache: Option<&ScanStatisticsCache>,
     parallel: bool,
 ) -> datafusion_common::Result<(Arc<Statistics>, Option<LexOrdering>)> {
@@ -594,7 +647,7 @@ impl ScanStatisticsCache {
         }
     }
 
-    fn key(&self, file: &datafusion_datasource::PartitionedFile) -> TableScopedPath {
+    fn key(&self, file: &PartitionedFile) -> TableScopedPath {
         let table = file
             .table_reference
             .as_ref()
@@ -611,7 +664,7 @@ impl ScanStatisticsCache {
 }
 
 async fn get_files_with_limit(
-    files: impl Stream<Item = datafusion_common::Result<datafusion_datasource::PartitionedFile>>,
+    files: impl Stream<Item = datafusion_common::Result<PartitionedFile>>,
     limit: Option<usize>,
     collect_stats: bool,
 ) -> datafusion_common::Result<(FileGroup, bool)> {

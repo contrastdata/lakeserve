@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 lakeserve-common-datafusion = { path = "../lakeserve-common-datafusion" }
+lakeserve-memory = { path = "../lakeserve-memory" }
 lakeserve-source = { path = "../lakeserve-source" }
 lakeserve-physical-plan = { path = "../lakeserve-physical-plan" }
 
