@@ -371,7 +371,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   for planning later queries. Both help short queries over many files on many cores most.
 
 - Listing a directory of local files, as every query over local files does, asks the file system
-  for each file once instead of twice. The files, their order and their ETags are as before.
+  for each file once instead of twice. The files, their order and their ETags are as before. A
+  file whose metadata cannot be read, as in a directory without the permission to search it, now
+  fails the query, which left the file out before; one that is gone is still left out.
 
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
