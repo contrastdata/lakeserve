@@ -362,6 +362,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- `ORDER BY ... LIMIT` over a wide Parquet table prepares the reads of the rows it returns faster:
+  the schema of the table's columns is no longer derived again for each of the parallel reads.
+
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
   same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)
