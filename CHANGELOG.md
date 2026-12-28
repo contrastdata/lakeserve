@@ -159,6 +159,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- An aggregation near the server's memory limit no longer spills while the caches still hold
+  memory that they can give back. Several of its threads run out of room at the same time, and
+  one was refused when another had just made the room that they all needed.
+
 - A filter on an Iceberg v3 `timestamp` or `timestamp_ns` column that another engine had promoted
   from `date` compared the days in older manifests with timestamps as plain numbers. Queries could
   skip files with matching rows, and a filtered `DELETE` could remove a file whose rows it should
@@ -175,6 +179,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.
+- `ORDER BY` can use an aggregate that only it mentions in a query with `HAVING`, as in
+  `GROUP BY k HAVING count(*) > 1 ORDER BY sum(x)`. It used to fail with "cannot resolve new
+  ORDER BY aggregate through HAVING".
 - A statement reading a table and a related table such as `events.files` now uses the
   same catalog entry for both, even if a commit lands while the statement is planned.
   Explicit time travel still selects its own version.
@@ -362,9 +369,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- The end of a query's output reaches the client before the server drops the query's plan. What
-  a query's operators output is gathered only if it reads a versioned table, as only that is kept
-  for planning later queries. Both help short queries over many files on many cores most.
+- Planning drops the columns of a view or CTE that the query never reads before the other
+  analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105
+  columns of a Parquet table took 4.6 ms instead of 5.9 ms.
 
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
@@ -424,6 +431,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   on a single server. On scans with at least 32 partitions, some readers can wait up
   to 10 ms for the first readers to identify the groups. This lets them skip unrelated
   rows before decoding other columns. Each aggregate still includes every row of its group.
+
+- The end of a query's output reaches the client before the server drops the query's plan. What
+  a query's operators output is gathered only if it reads a versioned table, as only that is kept
+  for planning later queries. Both help short queries over many files on many cores most.
 
 - Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
   Scans with at least eight streams can start with two files or row groups when statistics
