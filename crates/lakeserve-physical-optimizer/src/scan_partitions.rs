@@ -529,7 +529,7 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
         let width = if bounds {
             1
         } else {
-            (metadata.row_groups.len() / scan.file_groups.len() / 8).clamp(1, 8)
+            (metadata.row_groups.len() / scan.file_groups.len() / 8).clamp(1, 16)
         };
         let groups = &metadata.row_groups;
         let mut next = 0;
@@ -736,10 +736,10 @@ mod tests {
         use datafusion_datasource::FileRange;
         use lakeserve_common_datafusion::scan::RowGroupStatistics;
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
-        let pack = |bounds, bytes| {
+        let pack = |bounds, bytes, groups: i64| {
             let metadata = ParquetScanMetadata {
                 dictionaries: None,
-                row_groups: (0..128)
+                row_groups: (0..groups)
                     .map(|i| ParquetRowGroup {
                         offset: 4 + i * 100,
                         compressed_size: bytes,
@@ -749,7 +749,7 @@ mod tests {
                     .collect(),
                 columns: vec!["a".to_string()].into(),
             };
-            let mut file = PartitionedFile::new("f", 13000)
+            let mut file = PartitionedFile::new("f", (groups as u64 + 2) * 100)
                 .with_extension(metadata)
                 .with_statistics(Arc::new(Statistics::new_unknown(&schema)));
             file.range = Some(FileRange {
@@ -766,16 +766,19 @@ mod tests {
         let count = |groups: &[FileGroup]| groups.iter().map(FileGroup::len).sum::<usize>();
         // Only offsets 104 through 12204 belong to this range. A bounded scan
         // retains the 122 original units. At 3 MiB each, at most two fit.
-        assert_eq!(count(&pack(true, 100)), 122);
-        assert_eq!(count(&pack(false, 3 << 20)), 61);
-        let groups = pack(false, 100);
-        assert_eq!(count(&groups), 16);
+        assert_eq!(count(&pack(true, 100, 512)), 122);
+        assert_eq!(count(&pack(false, 3 << 20, 512)), 61);
+        // The per-stream budget permits eight groups per unit at 128 groups.
+        // With 512, the cap of sixteen limits the width even on a narrow projection.
+        assert_eq!(count(&pack(false, 100, 128)), 16);
+        let groups = pack(false, 100, 512);
+        assert_eq!(count(&groups), 8);
         assert_eq!(groups.len(), 2);
         let mut offsets = vec![];
         for unit in groups.iter().flat_map(FileGroup::iter) {
             let range = unit.range.as_ref().expect("range");
             let n = (range.end - range.start) as usize / 100;
-            assert!((1..=8).contains(&n));
+            assert!((1..=16).contains(&n));
             let stats = unit
                 .extensions
                 .get::<RowGroupStatistics>()
