@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use lakeserve_common::actor::{Actor, ActorAction, ActorContext};
 use lakeserve_system_store::SystemEvent;
 use lakeserve_telemetry::events::SystemEventReporter;
@@ -19,6 +21,7 @@ impl Actor for SessionManagerActor {
         Self {
             options,
             sessions,
+            probes: HashMap::new(),
             shutdown_notifier: None,
             event_reporter,
         }
@@ -54,6 +57,10 @@ impl Actor for SessionManagerActor {
                 context,
                 forgotten,
             } => self.handle_session_evicted(ctx, session_id, &context, forgotten),
+            SessionManagerMessage::SessionReleased {
+                session_id,
+                context,
+            } => self.handle_session_released(ctx, session_id, &context),
             SessionManagerMessage::DeleteSession { session_id, result } => {
                 self.handle_delete_session(ctx, session_id, result)
             }

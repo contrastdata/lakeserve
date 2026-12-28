@@ -12,6 +12,7 @@ use lakeserve_common::telemetry::span_with_parent_or_root;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::history::timed;
 use lakeserve_common_datafusion::scan::ScanBytes;
+use lakeserve_common_datafusion::session::activity::ActivityTracker;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
 use lakeserve_plan::{plan_statement, statement_plan};
@@ -424,6 +425,10 @@ pub(crate) async fn handle_execute_sql(
     };
     match relation.try_into()? {
         spec::Plan::Command(command) => {
+            // Before it runs, as a command that fails may have changed the session by then.
+            if !command.leaves_session_unchanged() {
+                ctx.extension::<ActivityTracker>()?.keep();
+            }
             handle_execute_sql_command_plan(ctx, command, metadata).await
         }
         plan @ spec::Plan::Query(_) => {

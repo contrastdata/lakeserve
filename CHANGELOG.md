@@ -8,6 +8,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `POST /v1/query` without a `session` no longer leaves a session behind after a query, a
+  write to a table's rows or another statement that cannot have changed it. Such sessions counted
+  against `spark.max_sessions` for at least a minute, so that a client that never sent a session
+  back got `503` from about 17 requests a second. The response still names the session, and
+  sending it back works as before. `system.session.sessions` does not list these sessions once
+  they are closed. See [Sessions](docs/http-api.md#sessions).
+
 - `CREATE TABLE` in an Iceberg REST or Glue catalog rejects a column `DEFAULT`, a generated
   column and an identity column, as the other catalogs do. It created the table without
   them before (a version 3 table kept the text of the `DEFAULT`), so that inserts wrote

@@ -86,8 +86,14 @@ to completion before the response is sent.
 ## Sessions
 
 - A request without a valid `session` gets a new session with a new UUID.
+- The server closes that session with the response if the statement cannot have changed it: a
+  query, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `EXPLAIN`, `DESCRIBE` of a table or query,
+  `SHOW TABLES`, or a statement that does not parse. Clients that never send a session back
+  therefore leave none behind. Sending its ID back works all the same: it starts a new session
+  under that ID, which nothing is missing from. After any other statement, such as `SET`, `USE`
+  or `CREATE TEMPORARY VIEW`, the session stays, and so does one that a request has named.
 - HTTP sessions belong to the user `http`. They share IDs with Spark Connect sessions.
-- A session idle for `spark.session_timeout_secs` (900 seconds) is removed.
+- Any other session is removed once idle for `spark.session_timeout_secs` (900 seconds).
 - At most `spark.max_sessions` (1024) sessions exist, Spark Connect included. At the limit, a new
   session replaces the longest-idle one if it has been idle for 60 seconds; otherwise the request
   fails with `503`.

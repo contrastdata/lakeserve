@@ -234,6 +234,29 @@ impl SessionManager {
             .map_err(|e| SessionError::internal(format!("failed to delete session: {e}")))?
     }
 
+    /// Closes the session if no later request may need it, see [`ActivityTracker::kept`], and
+    /// does nothing otherwise. The server does not remember it as closed: a later request that
+    /// names it gets a new session under its ID, in which it finds nothing missing.
+    pub async fn release_session(&self, session_id: String) -> SessionResult<()> {
+        let session_id = self.session_key(session_id)?;
+        let Some(context) = self.sessions.lock()?.release(&session_id) else {
+            return Ok(());
+        };
+        // Sent from a task of its own, as a request cancelled meanwhile has taken the session out.
+        let handle = self.handle.clone();
+        tokio::spawn(async move {
+            handle
+                .send(SessionManagerMessage::SessionReleased {
+                    session_id,
+                    context,
+                })
+                .await
+        })
+        .await
+        .map_err(|e| SessionError::internal(format!("failed to release session: {e}")))??;
+        Ok(())
+    }
+
     /// The contexts of the sessions that are running.
     pub fn running_contexts(&self) -> SessionResult<Vec<SessionContext>> {
         Ok(self.sessions.lock()?.contexts().cloned().collect())
@@ -624,5 +647,86 @@ mod tests {
         let error = named(&manager, "a").await.err().unwrap().to_string();
         assert!(error.contains("INVALID_HANDLE.SESSION_CLOSED"), "{error}");
         assert!(named(&manager, "b").await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_released_session_makes_room_and_its_id_starts_a_new_one() {
+        let mut system = ActorSystem::new();
+        let manager = manager_with(&mut system, Box::new(Sessions), 1);
+        for n in 0..CLOSED_SESSIONS_KEPT + 10 {
+            let session_id = n.to_string();
+            named(&manager, &session_id).await.unwrap();
+            manager.release_session(session_id).await.unwrap();
+        }
+        assert!(manager.running_contexts().unwrap().is_empty());
+        let first = named(&manager, "0").await.unwrap();
+        // It is an ordinary session from here on, as a request named it again.
+        let again = named(&manager, "0").await.unwrap();
+        assert!(Arc::ptr_eq(&first.state_ref(), &again.state_ref()));
+        manager.release_session("0".to_string()).await.unwrap();
+        assert_eq!(manager.running_contexts().unwrap().len(), 1);
+        manager
+            .release_session("unknown".to_string())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn releasing_sessions_does_not_forget_the_closed_ones() {
+        let mut system = ActorSystem::new();
+        let manager = manager(&mut system);
+        named(&manager, "closed").await.unwrap();
+        manager.delete_session("closed".to_string()).await.unwrap();
+        for n in 0..=CLOSED_SESSIONS_KEPT {
+            named(&manager, &n.to_string()).await.unwrap();
+            manager.release_session(n.to_string()).await.unwrap();
+        }
+        let error = named(&manager, "closed").await.err().unwrap().to_string();
+        assert!(error.contains("INVALID_HANDLE.SESSION_CLOSED"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_was_changed_or_is_leased_is_not_released() {
+        let mut system = ActorSystem::new();
+        let manager = manager(&mut system);
+        let changed = named(&manager, "changed").await.unwrap();
+        changed.extension::<ActivityTracker>().unwrap().keep();
+        manager
+            .release_session("changed".to_string())
+            .await
+            .unwrap();
+        let used = named(&manager, "changed").await.unwrap();
+        assert!(Arc::ptr_eq(&changed.state_ref(), &used.state_ref()));
+        let (_, lease) = manager
+            .lease_session("leased".to_string(), "user".to_string())
+            .await
+            .unwrap();
+        manager.release_session("leased".to_string()).await.unwrap();
+        assert!(!lease.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_session_leaves_no_task_waiting_to_probe_it() {
+        let mut system = ActorSystem::new();
+        let manager = manager(&mut system);
+        let metrics = Handle::current().metrics();
+        session(&manager).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let tasks = metrics.num_alive_tasks();
+        for n in 0..100 {
+            let id = n.to_string();
+            named(&manager, &id).await.unwrap();
+            if n % 2 == 0 {
+                manager.release_session(id).await.unwrap();
+            } else {
+                manager.delete_session(id).await.unwrap();
+            }
+        }
+        // Far less than the timeout, after which the probes would have ended by themselves.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(metrics.num_alive_tasks(), tasks);
+        // The session that still runs keeps its probe.
+        tokio::time::sleep(TIMEOUT).await;
+        assert!(manager.running_contexts().unwrap().is_empty());
     }
 }

@@ -41,6 +41,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use lakeserve_common::storage_credentials::redact_storage_options;
+use lakeserve_session::session_manager::SessionManager;
 use log::{info, warn};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -501,14 +502,23 @@ async fn query(server: &SparkConnectServer, request: Request<Incoming>) -> Respo
             );
         }
     };
-    let session = request
+    let named = request
         .session
-        .filter(|session| Uuid::parse_str(session).is_ok())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+        .filter(|session| Uuid::parse_str(session).is_ok());
+    let unnamed = named.is_none();
+    let session = named.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let release = unnamed.then(|| ReleaseSession {
+        manager: server.session_manager(),
+        session: Some(session.clone()),
+    });
     let deadline = request
         .max_wait_ms
         .map(|wait| Instant::now() + Duration::from_millis(wait));
-    match run_sql_with_work(server, &session, request.sql, deadline, size, work).await {
+    let result = run_sql_with_work(server, &session, request.sql, deadline, size, work).await;
+    if let Some(release) = release {
+        release.now().await;
+    }
+    match result {
         Ok(table) => json_response(
             StatusCode::OK,
             json!({
@@ -519,6 +529,38 @@ async fn query(server: &SparkConnectServer, request: Request<Incoming>) -> Respo
             }),
         ),
         Err(status) => failed(&status, Some(&session)),
+    }
+}
+
+/// Lets go of the session of a request that named none, once the request is over or its client has
+/// gone, unless its statement may have changed the session. Clients that never send a session back
+/// would otherwise leave one behind with every request, until no more may run.
+struct ReleaseSession<'a> {
+    manager: &'a SessionManager,
+    session: Option<String>,
+}
+
+impl ReleaseSession<'_> {
+    /// Before the response, so that a client that sends the session back finds it gone.
+    async fn now(mut self) {
+        if let Some(session) = self.session.take() {
+            release_session(self.manager, session).await;
+        }
+    }
+}
+
+impl Drop for ReleaseSession<'_> {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            let manager = self.manager.clone();
+            tokio::spawn(async move { release_session(&manager, session).await });
+        }
+    }
+}
+
+async fn release_session(manager: &SessionManager, session: String) {
+    if let Err(e) = manager.release_session(session.clone()).await {
+        warn!("failed to release session {session}: {e}");
     }
 }
 

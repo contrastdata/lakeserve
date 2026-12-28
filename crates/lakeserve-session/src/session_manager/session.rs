@@ -49,10 +49,10 @@ impl ServerSessions {
                 .contains(session_id)
                 .then(|| Err(closed(session_id)));
         };
-        if let Err(e) = context
-            .extension::<ActivityTracker>()
-            .and_then(|tracker| tracker.track_activity())
-        {
+        if let Err(e) = context.extension::<ActivityTracker>().and_then(|tracker| {
+            tracker.keep();
+            tracker.track_activity()
+        }) {
             warn!("failed to track the activity of session {session_id}: {e}");
         }
         Some(Ok(context.clone()))
@@ -147,6 +147,23 @@ impl ServerSessions {
             None
         };
         Some((context, forgotten))
+    }
+
+    /// Takes the running session `session_id` out without remembering it as closed, so that a
+    /// request that names it starts a new session under its ID. Only does so for a session that
+    /// no later request may need, see [`ActivityTracker::kept`], and that is not leased.
+    pub(crate) fn release(&mut self, session_id: &str) -> Option<SessionContext> {
+        let tracker = self
+            .running
+            .get(session_id)?
+            .extension::<ActivityTracker>()
+            .ok()?;
+        if tracker.kept() || tracker.leased() {
+            return None;
+        }
+        tracker.mark_closed();
+        self.server_owned.remove(session_id);
+        self.running.remove(session_id)
     }
 }
 

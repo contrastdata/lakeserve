@@ -457,7 +457,8 @@ The loaded server configuration, one row per setting. Secrets show as `[REDACTED
 
 ### `system.session.sessions`
 
-Open sessions of every user, plus the last 1,000 closed. With `catalog.system.store = "disk"`,
+Open sessions of every user, plus the last 1,000 closed, without those that the HTTP endpoint
+[closes with their only response](http-api.md#sessions). With `catalog.system.store = "disk"`,
 rows from earlier processes are kept.
 
 | Column | Type | Meaning | Status |

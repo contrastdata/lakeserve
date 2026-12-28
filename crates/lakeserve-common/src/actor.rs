@@ -148,6 +148,8 @@ where
         while let Some(result) = self.tasks.try_join_next() {
             match result {
                 Ok(()) => {}
+                // Aborted on purpose, with the handle that `spawn` returns.
+                Err(e) if e.is_cancelled() => {}
                 Err(e) => error!("failed to join task spawned by actor: {e}"),
             }
         }
@@ -170,13 +172,18 @@ where
         });
     }
 
-    /// Spawn a task to send a message to the actor itself after a delay.
-    pub fn send_with_delay(&mut self, message: T::Message, delay: std::time::Duration) {
+    /// Spawn a task to send a message to the actor itself after a delay. Aborting the task before
+    /// then drops the message.
+    pub fn send_with_delay(
+        &mut self,
+        message: T::Message,
+        delay: std::time::Duration,
+    ) -> AbortHandle {
         let handle = self.handle.clone();
         self.spawn(async move {
             tokio::time::sleep(delay).await;
             let _ = handle.send(message).await;
-        });
+        })
     }
 }
 

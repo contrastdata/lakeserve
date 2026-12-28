@@ -29,6 +29,12 @@ pub enum SessionManagerMessage {
         /// The closed session that the server forgot to remember this one.
         forgotten: Option<String>,
     },
+    /// The server let go of a session that no later request may need; the actor finishes closing
+    /// it. The server does not remember it as closed.
+    SessionReleased {
+        session_id: String,
+        context: SessionContext,
+    },
     /// Closes the session, which the server remembers as closed.
     DeleteSession {
         session_id: String,
@@ -45,6 +51,7 @@ impl SpanAssociation for SessionManagerMessage {
             SessionManagerMessage::SessionCreated { .. } => "SessionCreated",
             SessionManagerMessage::ProbeIdleSession { .. } => "ProbeIdleSession",
             SessionManagerMessage::SessionEvicted { .. } => "SessionEvicted",
+            SessionManagerMessage::SessionReleased { .. } => "SessionReleased",
             SessionManagerMessage::DeleteSession { .. } => "DeleteSession",
             SessionManagerMessage::Shutdown { .. } => "Shutdown",
         };
@@ -56,6 +63,7 @@ impl SpanAssociation for SessionManagerMessage {
         match self {
             SessionManagerMessage::SessionCreated { session_id, .. }
             | SessionManagerMessage::SessionEvicted { session_id, .. }
+            | SessionManagerMessage::SessionReleased { session_id, .. }
             | SessionManagerMessage::ProbeIdleSession {
                 session_id,
                 instant: _,
