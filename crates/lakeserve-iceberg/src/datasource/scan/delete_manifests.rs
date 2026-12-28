@@ -54,6 +54,9 @@ struct SpecPartitions<'a> {
     keys: HashMap<PartitionKey, usize>,
     /// For each partition field, the range of the tuples' values.
     ranges: Vec<ValueRange>,
+    /// Whether deletes of other buckets of a timestamp may apply to the files (see
+    /// [`PartitionKeys::data_in_any_bucket`]).
+    any_bucket: bool,
 }
 
 /// One value of a selected tuple in the units of its column's type, which a manifest older than
@@ -168,7 +171,9 @@ impl<'a> SelectedPartitions<'a> {
                     tuples: Vec::new(),
                     keys: HashMap::new(),
                     ranges: Vec::new(),
+                    any_bucket: false,
                 });
+            spec.any_bucket |= partition_keys.data_in_any_bucket(file).is_some();
             spec.min_sequence_number = spec.min_sequence_number.min(*sequence_number);
             let key = partition_keys.of(file);
             match spec.keys.get(&key) {
@@ -253,7 +258,13 @@ impl<'a> SelectedPartitions<'a> {
             spec.fields()
                 .iter()
                 .zip(summaries)
-                .map(|(field, summary)| {
+                .enumerate()
+                .map(|(index, (field, summary))| {
+                    if selected.any_bucket
+                        && (self.partition_keys).is_bucketed_timestamp(spec.spec_id(), index)
+                    {
+                        return SummaryRange::unknown();
+                    }
                     let result_type = source_type(field, self.schema, self.history).and_then(
                         |source| match field.transform.result_type(source).ok()? {
                             Type::Primitive(primitive) => Some(primitive),

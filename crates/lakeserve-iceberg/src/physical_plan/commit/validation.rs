@@ -542,7 +542,7 @@ fn is_global(file: &DataFile, specs: &[PartitionSpec]) -> bool {
 fn applies(delete: &DataFile, data: &DataFile, keys: &PartitionKeys) -> bool {
     match referenced_path(delete) {
         Some(path) => path == data.file_path,
-        None => keys.of(delete) == keys.of(data),
+        None => keys.same_scope(delete, data),
     }
 }
 
@@ -842,6 +842,48 @@ mod tests {
                 check(rewrite, history(vec![], vec![delete]), &[old]),
                 conflicts
             );
+        }
+    }
+
+    /// Rewriting a file of a bucketed date while an equality delete of its values, which the
+    /// promotion of the date moved to another bucket, was committed.
+    #[test]
+    fn commits_conflict_across_the_buckets_of_a_promoted_date() {
+        let specs = [PartitionSpec::builder()
+            .with_spec_id(1)
+            .add_field(2, "d_bucket", Transform::Bucket(16))
+            .build()];
+        let schemas = [PrimitiveType::Date, PrimitiveType::Timestamp].map(|primitive| {
+            Schema::builder()
+                .with_fields([NestedField::optional(2, "d", Type::Primitive(primitive)).into()])
+                .build()
+                .expect("schema")
+        });
+        let of = |path, content, bucket| {
+            let mut file = file(path, "", content);
+            file.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(bucket)))];
+            file
+        };
+        let old = of("old", DataContentType::Data, 3);
+        let removed = ["old".to_string()];
+        for (equality_ids, conflicts) in [(vec![1, 2], true), (vec![1], false)] {
+            let mut delete = of("delete", DataContentType::EqualityDeletes, 9);
+            delete.equality_ids = equality_ids;
+            let history = History {
+                added_delete_files: vec![delete],
+                keys: PartitionKeys::new(&specs, &schemas),
+                ..Default::default()
+            };
+            let rewrite = Case {
+                removed: &removed,
+                ..Case::new(SnapshotUpdateKind::CopyOnWrite)
+            };
+            let checked = rewrite.check(
+                &validation(SERIALIZABLE, None),
+                &history,
+                std::slice::from_ref(&old),
+            );
+            assert_eq!(checked.is_err(), conflicts);
         }
     }
 

@@ -5,8 +5,8 @@ use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::manifest::{DataContentType, DataFile, DataFileFormat};
-use crate::spec::types::Type;
 use crate::spec::types::values::{Datum, Literal, PrimitiveLiteral};
+use crate::spec::types::{PrimitiveType, Type};
 use crate::spec::{PartitionSpec, Schema, Transform};
 
 /// A single delete file, augmented with the sequence number inherited from its
@@ -90,13 +90,23 @@ impl PartitionKey {
     /// Build a key with the same encoding before and after numeric type promotion. Keys that
     /// must also hold across the promotion of a date to a timestamp come from [`PartitionKeys`].
     pub fn new(spec_id: i32, values: &[Option<Literal>]) -> Self {
-        Self::encode(spec_id, values, &[])
+        Self::encode(spec_id, values, &[], &[])
     }
 
-    /// `units_per_day` are those of the values that are timestamps, by position.
-    fn encode(spec_id: i32, values: &[Option<Literal>], units_per_day: &[Option<i64>]) -> Self {
+    /// `units_per_day` are those of the values that are timestamps, by position. Of the values
+    /// that `any_bucket` holds for, the key tells only whether they are NULL.
+    fn encode(
+        spec_id: i32,
+        values: &[Option<Literal>],
+        units_per_day: &[Option<i64>],
+        any_bucket: &[BucketedTimestamp],
+    ) -> Self {
         let mut bytes: Vec<u8> = Vec::with_capacity(values.len() * 8);
         for (index, v) in values.iter().enumerate() {
+            if v.is_some() && any_bucket.iter().any(|bucketed| bucketed.index == index) {
+                bytes.push(2);
+                continue;
+            }
             match (v, units_per_day.get(index).copied().flatten()) {
                 (None, _) => bytes.push(0),
                 (Some(Literal::Primitive(PrimitiveLiteral::Long(value))), Some(per_day)) => {
@@ -127,11 +137,29 @@ impl PartitionKey {
 /// newer. A key holds a timestamp at midnight as its day, so that neither the key of a day nor an
 /// index of such keys depends on the schema it is read with, and every day has a key, including
 /// those that nanoseconds cannot represent.
+///
+/// A bucket cannot be converted so: a day and its midnight fall in different ones. Equality
+/// deletes whose keys include the column are matched by the values they delete instead, across the
+/// buckets of the column: see [`Self::same_scope`].
 #[derive(Debug, Clone, Default)]
 pub struct PartitionKeys {
     /// The units per day of the partition values that are timestamps, by spec and position.
     /// Specs without one are left out.
     units_per_day: HashMap<i32, Vec<Option<i64>>>,
+    /// The partition values that are buckets of a timestamp, by spec. Specs without one are left
+    /// out.
+    bucketed: HashMap<i32, Vec<BucketedTimestamp>>,
+}
+
+/// A partition value that is the bucket of a timestamp that a date can be promoted to.
+#[derive(Debug, Clone)]
+struct BucketedTimestamp {
+    /// The position of the value in the partition.
+    index: usize,
+    /// The field ID of the timestamp.
+    source_id: i32,
+    /// Whether a schema of the table has the column as a date.
+    was_date: bool,
 }
 
 impl PartitionKeys {
@@ -143,7 +171,7 @@ impl PartitionKeys {
     ) -> Self {
         // A date is promoted to one timestamp type, which no promotion leaves: any schema that
         // has the column as a timestamp gives its unit.
-        let units_per_day = |source_id: i32| {
+        let units_per_day_of = |source_id: i32| {
             schemas.clone().into_iter().find_map(|schema| {
                 match schema.field_by_id(source_id)?.field_type.as_ref() {
                     Type::Primitive(primitive) => primitive.units_per_day(),
@@ -159,7 +187,7 @@ impl PartitionKeys {
                     .iter()
                     .map(|field| {
                         (field.transform == Transform::Identity)
-                            .then(|| units_per_day(field.source_id().ok()?))
+                            .then(|| units_per_day_of(field.source_id().ok()?))
                             .flatten()
                     })
                     .collect::<Vec<_>>();
@@ -169,21 +197,108 @@ impl PartitionKeys {
                     .then(|| (spec.spec_id(), units))
             })
             .collect();
-        Self { units_per_day }
+        let was_date = |source_id: i32| {
+            schemas.clone().into_iter().any(|schema| {
+                schema.field_by_id(source_id).is_some_and(|field| {
+                    matches!(
+                        field.field_type.as_ref(),
+                        Type::Primitive(PrimitiveType::Date)
+                    )
+                })
+            })
+        };
+        let bucketed = specs
+            .iter()
+            .filter_map(|spec| {
+                let buckets = (spec.fields().iter().enumerate())
+                    .filter(|(_, field)| matches!(field.transform, Transform::Bucket(_)))
+                    .filter_map(|(index, field)| {
+                        let source_id = field.source_id().ok()?;
+                        units_per_day_of(source_id)?;
+                        Some(BucketedTimestamp {
+                            index,
+                            source_id,
+                            was_date: was_date(source_id),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                (!buckets.is_empty()).then(|| (spec.spec_id(), buckets))
+            })
+            .collect();
+        Self {
+            units_per_day,
+            bucketed,
+        }
     }
 
     /// The key of the partition `values` of the spec `spec_id`.
     pub fn key(&self, spec_id: i32, values: &[Option<Literal>]) -> PartitionKey {
-        let units_per_day = self
-            .units_per_day
-            .get(&spec_id)
-            .map_or(&[][..], Vec::as_slice);
-        PartitionKey::encode(spec_id, values, units_per_day)
+        PartitionKey::encode(spec_id, values, self.units_per_day(spec_id), &[])
+    }
+
+    fn units_per_day(&self, spec_id: i32) -> &[Option<i64>] {
+        (self.units_per_day.get(&spec_id)).map_or(&[][..], Vec::as_slice)
+    }
+
+    fn bucketed(&self, spec_id: i32) -> &[BucketedTimestamp] {
+        (self.bucketed.get(&spec_id)).map_or(&[][..], Vec::as_slice)
     }
 
     /// The key of the partition of `file`.
     pub fn of(&self, file: &DataFile) -> PartitionKey {
         self.key(file.partition_spec_id, &file.partition)
+    }
+
+    /// Whether the partition value at `index` of the spec `spec_id` is the bucket of a timestamp.
+    pub(crate) fn is_bucketed_timestamp(&self, spec_id: i32, index: usize) -> bool {
+        (self.bucketed(spec_id).iter()).any(|bucketed| bucketed.index == index)
+    }
+
+    /// The key of the partitions that hold the rows of `file`'s partition in any bucket of its
+    /// timestamps, or `None` if it has no such bucket.
+    fn any_bucket(&self, file: &DataFile) -> Option<PartitionKey> {
+        let spec_id = file.partition_spec_id;
+        let bucketed = self.bucketed(spec_id);
+        bucketed
+            .iter()
+            .any(|bucketed| matches!(file.partition.get(bucketed.index), Some(Some(_))))
+            .then(|| {
+                let units_per_day = self.units_per_day(spec_id);
+                PartitionKey::encode(spec_id, &file.partition, units_per_day, bucketed)
+            })
+    }
+
+    /// [`Self::any_bucket`] of a data file that may hold the days of a date since promoted to a
+    /// timestamp, by the table's schemas or, once those of the date are removed, by its bounds.
+    /// Its rows may be in other buckets than equal rows of newer files.
+    pub(crate) fn data_in_any_bucket(&self, data: &DataFile) -> Option<PartitionKey> {
+        (self.bucketed(data.partition_spec_id).iter())
+            .any(|bucketed| {
+                bucketed.was_date
+                    || (data.lower_bounds.get(&bucketed.source_id))
+                        .is_some_and(|bound| bound.r#type == PrimitiveType::Date)
+            })
+            .then(|| self.any_bucket(data))
+            .flatten()
+    }
+
+    /// [`Self::any_bucket`] of an equality delete file whose keys include every timestamp that
+    /// its partition buckets: the rows it deletes are those of its values, whatever their bucket.
+    /// The bucket of another delete file says which rows it is for, so it applies to no other.
+    pub(crate) fn deletes_in_any_bucket(&self, delete: &DataFile) -> Option<PartitionKey> {
+        (delete.content == DataContentType::EqualityDeletes
+            && (self.bucketed(delete.partition_spec_id).iter())
+                .all(|bucketed| delete.equality_ids.contains(&bucketed.source_id)))
+        .then(|| self.any_bucket(delete))
+        .flatten()
+    }
+
+    /// Whether the partition-scoped delete file `delete` is for the partition of `data`, or for
+    /// its rows in the buckets that a promotion of a date moved them to.
+    pub(crate) fn same_scope(&self, delete: &DataFile, data: &DataFile) -> bool {
+        self.of(delete) == self.of(data)
+            || (self.data_in_any_bucket(data))
+                .is_some_and(|key| self.deletes_in_any_bucket(delete) == Some(key))
     }
 }
 
@@ -289,6 +404,9 @@ pub struct DeleteFileIndex {
     global_eq: Vec<Arc<DeleteFileRef>>,
     /// Partitioned equality delete files keyed by the writer's partition tuple.
     eq_by_partition: HashMap<PartitionKey, Vec<Arc<DeleteFileRef>>>,
+    /// Those of them that apply in any bucket of a timestamp, by
+    /// [`PartitionKeys::deletes_in_any_bucket`].
+    eq_in_any_bucket: HashMap<PartitionKey, Vec<Arc<DeleteFileRef>>>,
     /// Partition-scoped position delete files (applied to every data file in the same
     /// partition whose sequence number is ≤ the delete's).
     pos_by_partition: HashMap<PartitionKey, Vec<Arc<DeleteFileRef>>>,
@@ -360,6 +478,10 @@ impl DeleteFileIndex {
                 } else {
                     let key =
                         (self.keys).key(file_ref.partition_spec_id, &file_ref.data_file.partition);
+                    if let Some(key) = self.keys.deletes_in_any_bucket(&file_ref.data_file) {
+                        let files = self.eq_in_any_bucket.entry(key).or_default();
+                        files.push(Arc::clone(&file_ref));
+                    }
                     self.eq_by_partition.entry(key).or_default().push(file_ref);
                 }
                 Ok(())
@@ -392,6 +514,7 @@ impl DeleteFileIndex {
             merged.global_eq.extend(index.global_eq.iter().cloned());
             for (target, source) in [
                 (&mut merged.eq_by_partition, &index.eq_by_partition),
+                (&mut merged.eq_in_any_bucket, &index.eq_in_any_bucket),
                 (&mut merged.pos_by_partition, &index.pos_by_partition),
             ] {
                 for (key, files) in source {
@@ -482,6 +605,23 @@ impl DeleteFileIndex {
                     && equality_may_match(data_file, &r.data_file)
                 {
                     matched.equality.push(DeleteFileRef::clone(r));
+                }
+            }
+        }
+
+        // Equality deletes of the values that the promotion of a date moved to another bucket.
+        if let Some(any_bucket) = keys.data_in_any_bucket(data_file) {
+            for refs in indexes
+                .iter()
+                .filter_map(|index| index.borrow().eq_in_any_bucket.get(&any_bucket))
+            {
+                for r in refs {
+                    if data_sequence_number < r.data_sequence_number
+                        && key != keys.key(r.partition_spec_id, &r.data_file.partition)
+                        && equality_may_match(data_file, &r.data_file)
+                    {
+                        matched.equality.push(DeleteFileRef::clone(r));
+                    }
                 }
             }
         }
@@ -692,6 +832,116 @@ mod tests {
         ] {
             assert_eq!(paths(&matched.positional), ["pos"]);
             assert_eq!(paths(&matched.equality), ["eq"]);
+        }
+    }
+
+    /// The keys of a table `id BIGINT, d TIMESTAMP` partitioned by `bucket(d), id` in spec 1, with
+    /// the schema of when `d` was a DATE if `dated`.
+    fn bucketed_keys(dated: bool) -> Arc<PartitionKeys> {
+        let schema = |id, primitive| {
+            Schema::builder()
+                .with_schema_id(id)
+                .with_fields([
+                    Arc::new(NestedField::optional(1, "d", Type::Primitive(primitive))),
+                    Arc::new(NestedField::optional(
+                        2,
+                        "id",
+                        Type::Primitive(PrimitiveType::Long),
+                    )),
+                ])
+                .build()
+                .unwrap()
+        };
+        let spec = PartitionSpec::builder()
+            .with_spec_id(1)
+            .add_field_with_id(1, 1000, "d_bucket", Transform::Bucket(16))
+            .add_field_with_id(2, 1001, "id", Transform::Identity)
+            .build();
+        let mut schemas = vec![schema(1, PrimitiveType::Timestamp)];
+        if dated {
+            schemas.insert(0, schema(0, PrimitiveType::Date));
+        }
+        Arc::new(PartitionKeys::new(&[spec], &schemas))
+    }
+
+    #[test]
+    fn equality_deletes_apply_across_the_buckets_of_a_promoted_date() {
+        let partition = |bucket: Option<i32>, id: i64| {
+            vec![
+                bucket.map(|bucket| Literal::Primitive(PrimitiveLiteral::Int(bucket))),
+                Some(Literal::Primitive(PrimitiveLiteral::Long(id))),
+            ]
+        };
+        let bounds = |file: &mut DataFile, datum: Datum| {
+            file.null_value_counts.insert(1, 0);
+            file.lower_bounds.insert(1, datum.clone());
+            file.upper_bounds.insert(1, datum);
+        };
+        let midnight = |day: i64| {
+            Datum::new(
+                PrimitiveType::Timestamp,
+                PrimitiveLiteral::Long(day * MICROS_PER_DAY),
+            )
+        };
+        let equality = DataContentType::EqualityDeletes;
+        let position = DataContentType::PositionDeletes;
+        let deletes = |keys: &Arc<PartitionKeys>| {
+            let mut index = DeleteFileIndex::with_keys(Arc::clone(keys));
+            for (path, content, bucket, id, equality_ids, day, sequence) in [
+                ("same", equality, Some(3), 7, vec![1, 2], 19723, 5),
+                ("moved", equality, Some(9), 7, vec![2, 1], 19723, 5),
+                // Its rows may equal others of their bucket only in `id`.
+                ("by-id", equality, Some(9), 7, vec![2], 19723, 5),
+                ("other-id", equality, Some(9), 8, vec![1, 2], 19723, 5),
+                ("other-day", equality, Some(9), 7, vec![1, 2], 19724, 5),
+                ("null", equality, None, 7, vec![1, 2], 19723, 5),
+                ("older", equality, Some(9), 7, vec![1, 2], 19723, 1),
+                ("position", position, Some(9), 7, vec![], 19723, 5),
+            ] {
+                let mut delete = make_delete(
+                    content,
+                    path,
+                    partition(bucket, id),
+                    1,
+                    None,
+                    sequence,
+                    false,
+                );
+                delete.data_file.equality_ids = equality_ids;
+                if content == equality {
+                    bounds(&mut delete.data_file, midnight(day));
+                }
+                index.insert(delete).unwrap();
+            }
+            index
+        };
+        let day = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(19723));
+        for (dated, bound, bucket, expected) in [
+            // By a schema of the table, whatever the bounds of the file are.
+            (true, day.clone(), Some(3), vec!["same", "moved"]),
+            (true, midnight(19723), Some(3), vec!["same", "moved"]),
+            // By the bounds, once the table dropped that schema.
+            (false, day, Some(3), vec!["same", "moved"]),
+            // A timestamp that never was a date is in the bucket of its deletes.
+            (false, midnight(19723), Some(3), vec!["same"]),
+            // The NULL of a date is the NULL of a timestamp.
+            (true, midnight(19723), None, vec!["null"]),
+        ] {
+            let keys = bucketed_keys(dated);
+            let index = deletes(&keys);
+            let (mut data, _) = unpartitioned_data("data.parquet", 1);
+            data.partition_spec_id = 1;
+            data.partition = partition(bucket, 7);
+            bounds(&mut data, bound);
+            let merged = DeleteFileIndex::merged([&index]).unwrap();
+            for index in [&index, &merged] {
+                let matched = index.for_data_file(&data, 1);
+                let paths = (matched.equality.iter())
+                    .map(|delete| delete.data_file.file_path.as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(paths, expected, "{dated} {bucket:?}");
+                assert!(matched.positional.is_empty());
+            }
         }
     }
 

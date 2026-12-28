@@ -96,12 +96,16 @@ fn dangling(
         .iter()
         .map(|live| live.file.file_path.as_str())
         .collect::<HashSet<_>>();
+    // By partition, and for files that a promotion of a date left in other buckets than newer
+    // ones, by that in any bucket.
     let mut oldest_in_partition = HashMap::<PartitionKey, i64>::new();
     for live in data {
-        oldest_in_partition
-            .entry(keys.of(&live.file))
-            .and_modify(|oldest| *oldest = (*oldest).min(live.sequence_number))
-            .or_insert(live.sequence_number);
+        for key in std::iter::once(keys.of(&live.file)).chain(keys.data_in_any_bucket(&live.file)) {
+            oldest_in_partition
+                .entry(key)
+                .and_modify(|oldest| *oldest = (*oldest).min(live.sequence_number))
+                .or_insert(live.sequence_number);
+        }
     }
     let oldest = data.iter().map(|live| live.sequence_number).min();
     let unpartitioned = |file: &DataFile| {
@@ -121,7 +125,10 @@ fn dangling(
             let oldest = if equality && unpartitioned(file) {
                 oldest
             } else {
-                oldest_in_partition.get(&keys.of(file)).copied()
+                std::iter::once(keys.of(file))
+                    .chain(keys.deletes_in_any_bucket(file))
+                    .filter_map(|key| oldest_in_partition.get(&key).copied())
+                    .min()
             };
             match oldest {
                 None => true,
@@ -261,6 +268,55 @@ mod tests {
         );
         let paths = dangling.iter().map(|file| file.file_path.as_str());
         assert_eq!(paths.collect::<Vec<_>>(), ["e/2"]);
+    }
+
+    /// The promotion of a bucketed date moves its values to other buckets, where the equality
+    /// deletes that name them still apply to the files of the date.
+    #[test]
+    fn deletes_of_a_promoted_date_in_another_bucket_do_not_dangle() {
+        use crate::spec::{NestedField, PrimitiveType, Schema, Type};
+        let schema = |id, primitive| {
+            Schema::builder()
+                .with_schema_id(id)
+                .with_fields([NestedField::optional(1, "d", Type::Primitive(primitive)).into()])
+                .build()
+                .expect("schema")
+        };
+        let specs = [PartitionSpec::builder()
+            .with_spec_id(1)
+            .add_field(1, "d_bucket", Transform::Bucket(16))
+            .build()];
+        let timestamps = schema(1, PrimitiveType::Timestamp);
+        let promoted = [schema(0, PrimitiveType::Date), timestamps.clone()];
+        for (schemas, expected) in [
+            (&promoted[..], vec!["e/no-key", "e/older", "p/1"]),
+            (
+                std::slice::from_ref(&timestamps),
+                vec!["e/1", "e/no-key", "e/older", "p/1"],
+            ),
+        ] {
+            let delete = |path, content, equality_ids, sequence| {
+                let mut delete = file(content, path, 1, Some(9));
+                delete.equality_ids = equality_ids;
+                live(delete, sequence)
+            };
+            let mut paths = dangling(
+                &[live(file(DATA, "d/1", 1, Some(3)), 2)],
+                vec![
+                    delete("p/1", POSITION_DELETES, vec![], 4),
+                    delete("e/1", EQUALITY_DELETES, vec![1], 4),
+                    delete("e/older", EQUALITY_DELETES, vec![1], 2),
+                    delete("e/no-key", EQUALITY_DELETES, vec![2], 4),
+                ],
+                &specs,
+                &PartitionKeys::new(&specs, schemas),
+            )
+            .into_iter()
+            .map(|file| file.file_path)
+            .collect::<Vec<_>>();
+            paths.sort();
+            assert_eq!(paths, expected);
+        }
     }
 
     #[test]

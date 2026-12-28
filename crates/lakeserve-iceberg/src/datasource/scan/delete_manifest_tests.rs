@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
@@ -18,6 +19,7 @@ use url::Url;
 
 use super::IcebergScan;
 use crate::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
+use crate::datasource::type_converter::iceberg_schema_to_arrow;
 use crate::io::StoreContext;
 use crate::spec::manifest::{
     DataContentType, ManifestEntry, ManifestMetadata, ManifestStatus, ManifestWriterBuilder,
@@ -883,6 +885,133 @@ async fn deletes_apply_to_files_of_a_date_since_promoted() -> Result<()> {
         let (mut planned, _) = planned_and_expected(&scan, &context, &cache, &filters).await?;
         planned.sort();
         assert_eq!(planned, expected, "{filters:?}");
+    }
+    Ok(())
+}
+
+/// A day and its midnight hash to different buckets, so the equality deletes of a table bucketed
+/// by the promoted column are in other partitions than the files of the date that they delete
+/// rows of. Reads the rows left.
+#[tokio::test]
+async fn equality_deletes_apply_across_the_buckets_of_a_promoted_date() -> Result<()> {
+    use datafusion::arrow::array::{
+        ArrayRef, Date32Array, Int64Array, RecordBatch, TimestampMicrosecondArray,
+    };
+    use datafusion::physical_plan::collect;
+    use parquet::arrow::ArrowWriter;
+
+    use crate::utils::transform::{bucket_int, bucket_long};
+
+    const BUCKETS: u32 = 16;
+    let (day, other) = (19723, 19724);
+    let old = bucket_int(day, BUCKETS);
+    let new = bucket_long(i64::from(day) * DAY, BUCKETS);
+    assert_ne!(old, new);
+
+    let mut scan = promoted_scan("bucketed", PrimitiveType::Timestamp)?;
+    let spec = PartitionSpec::builder()
+        .with_spec_id(1)
+        .add_field_with_id(2, 1000, "d_bucket", Transform::Bucket(BUCKETS))
+        .build();
+    scan.partition_specs = vec![PartitionSpec::unpartitioned_spec(), spec];
+    let store = Arc::new(CountingStore::new(Duration::ZERO));
+    let table_url = Url::parse(scan.table_uri()).expect("table URL");
+    let objects = StoreContext::new(Arc::clone(&store) as _, &table_url)?.prefixed;
+    let dates = dated_schema(0, PrimitiveType::Date);
+    let write = async |content, path: &str, bucket, ids: Vec<i64>, d: ArrayRef| {
+        let schema = match d.data_type() {
+            DataType::Date32 => &dates,
+            _ => &scan.schema,
+        };
+        let schema = Arc::new(iceberg_schema_to_arrow(schema)?);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(ids)), d],
+        )?;
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, None)?;
+        writer.write(&batch)?;
+        let bytes = writer.into_inner()?;
+        let mut file = file(content, path, 1, vec![Some(bucket)]);
+        file.record_count = batch.num_rows() as u64;
+        file.file_size_in_bytes = bytes.len() as u64;
+        if content == DataContentType::EqualityDeletes {
+            file.equality_ids = vec![1, 2];
+        }
+        objects.put(&Path::from(path), bytes.into()).await?;
+        Result::<_>::Ok(file)
+    };
+    let days = |days: Vec<i32>| Arc::new(Date32Array::from(days)) as ArrayRef;
+    let midnights = |days: Vec<i32>| {
+        let midnights = days.into_iter().map(|day| i64::from(day) * DAY);
+        Arc::new(TimestampMicrosecondArray::from_iter_values(midnights)) as ArrayRef
+    };
+    let (data, deletes) = (DataContentType::Data, DataContentType::EqualityDeletes);
+
+    let mut before = Manifest::new(ManifestContentType::Data, 1, 1).with(
+        write(
+            data,
+            "old.parquet",
+            old,
+            vec![1, 2, 3, 4],
+            days(vec![day; 4]),
+        )
+        .await?,
+    );
+    before.schema = Some(dates.clone());
+    let mut deleted_before = Manifest::new(ManifestContentType::Deletes, 1, 2)
+        .with(write(deletes, "eq-old.parquet", old, vec![1], days(vec![day])).await?);
+    deleted_before.schema = Some(dates.clone());
+    let manifests = vec![
+        before,
+        deleted_before,
+        Manifest::new(ManifestContentType::Data, 1, 3).with(
+            write(
+                data,
+                "new.parquet",
+                new,
+                vec![2, 5],
+                midnights(vec![day; 2]),
+            )
+            .await?,
+        ),
+        // Of row 2 in both files, and of a row 3 of another day.
+        Manifest::new(ManifestContentType::Deletes, 1, 4).with(
+            write(
+                deletes,
+                "eq-new.parquet",
+                new,
+                vec![2, 3],
+                midnights(vec![day, other]),
+            )
+            .await?,
+        ),
+    ];
+    commit(&mut scan, &store, manifests).await?;
+
+    let (context, cache) = session(&store, &scan);
+    let at = |day: i32| {
+        let midnight = i64::from(day) * DAY;
+        lit(ScalarValue::TimestampMicrosecond(Some(midnight), None))
+    };
+    for (filters, expected) in [
+        (vec![], vec![3, 4, 5]),
+        (vec![col("d").eq(at(day))], vec![3, 4, 5]),
+        (vec![col("d").eq(at(other))], vec![]),
+        (vec![col("id").eq(lit(2_i64))], vec![]),
+    ] {
+        let (planned, index) = planned_and_expected(&scan, &context, &cache, &filters).await?;
+        assert_eq!(planned, index, "{filters:?}");
+        let state = context.state();
+        let plan = scan
+            .create_physical_plan(&state, Some(&vec![0]), &filters, None, None)
+            .await?;
+        let mut ids = Vec::new();
+        for batch in collect(plan, context.task_ctx()).await? {
+            let column = batch.column(0).as_any().downcast_ref::<Int64Array>();
+            ids.extend_from_slice(column.expect("ids").values());
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{filters:?}");
     }
     Ok(())
 }
