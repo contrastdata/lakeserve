@@ -32,7 +32,7 @@ use datafusion_common::HashMap;
 use lakeserve_memory::{Shared, detached};
 
 use super::sizing::Ceiling;
-use super::store::{History, Store};
+use super::store::{History, Reads, Store};
 use super::{FLOOR, lock};
 
 /// The least a batch takes, a byte or two a row, for how many the history must remember: those
@@ -46,6 +46,26 @@ const KEEP_AT: u64 = 2;
 /// top-k picks single rows of every column.
 const KEEP_SPARSE_AT: u64 = 4;
 const SPARSE: usize = 16;
+
+/// For the experiment only; this branch is never merged.
+struct Knobs {
+    /// The percentage of the capacity up to which batches are kept at their first read.
+    first_share: u64,
+    /// The rows of a thousand from which a first read decodes the whole batch, if it is kept.
+    first_rows: usize,
+    keep_sparse_at: u64,
+}
+
+static KNOBS: std::sync::LazyLock<Knobs> = std::sync::LazyLock::new(|| {
+    let read = |name: &str, default: u64| {
+        std::env::var(name).map_or(default, |v| v.parse().unwrap_or(default))
+    };
+    Knobs {
+        first_share: read("EXP_FIRST_SHARE", 0),
+        first_rows: read("EXP_FIRST_ROWS", 1001) as usize,
+        keep_sparse_at: read("EXP_SPARSE_AT", KEEP_SPARSE_AT),
+    }
+});
 /// A batch is decoded whole for the cache only if it has at least this share of its capacity
 /// free, or if another yields to it: the size of the batch is not known before.
 const FREE_SHARE: u64 = 16;
@@ -206,6 +226,12 @@ impl DecodedBatches {
         self.clock.load(Ordering::Relaxed)
     }
 
+    /// Whether a batch of `bytes` read for the first time may be kept.
+    fn has_room_for_first(&self, bytes: u64) -> bool {
+        let most = self.batches.capacity() / 100 * KNOBS.first_share.min(100);
+        most > 0 && self.batches.held().saturating_add(bytes) <= most
+    }
+
     /// Counts a read.
     fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed) + 1
@@ -246,7 +272,7 @@ impl ArrayCache for FileBatches {
     fn wants(&self, key: &BatchKey, rows: usize) -> bool {
         let Self { batches, .. } = self;
         let keep_at = if rows < key.batch_size / SPARSE {
-            KEEP_SPARSE_AT
+            KNOBS.keep_sparse_at
         } else {
             KEEP_AT
         };
@@ -258,6 +284,10 @@ impl ArrayCache for FileBatches {
                 let free = capacity / FREE_SHARE;
                 reads.count + 1 >= keep_at && batches.batches.has_room(free, reads.gap, now)
             });
+        let wanted = wanted
+            || (rows * 1000 >= key.batch_size * KNOBS.first_rows
+                && batches.has_room_for_first(capacity / FREE_SHARE)
+                && batches.history.reads(hash, now).is_none());
         // If it is wanted, the read that decodes it offers it, and is counted then.
         if !wanted {
             batches.history.record(hash, batches.tick());
@@ -272,8 +302,14 @@ impl ArrayCache for FileBatches {
         let now = batches.tick();
         let reads = batches.history.reads(hash, now);
         batches.history.record(hash, now);
-        let Some(reads) = reads.filter(|reads| reads.count + 1 >= KEEP_AT) else {
-            return;
+        let reads = match reads {
+            Some(reads) if reads.count + 1 >= KEEP_AT => reads,
+            // It takes the place of no other.
+            None if batches.has_room_for_first(owned_bytes(batch.as_ref())) => Reads {
+                count: 0,
+                gap: u64::MAX,
+            },
+            _ => return,
         };
         if batches.batches.capacity() == 0
             || !batches
