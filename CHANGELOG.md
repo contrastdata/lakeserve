@@ -19,13 +19,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   deletes, no longer claim the table's sort order. See
   [Sorted tables](docs/iceberg.md#sorted-tables).
 
-- The join reorder prices the files and row groups that a join's dynamic filter lets
-  the scans of its probe side skip, from the key bounds that planning reads in the files'
-  footers. A small dimension whose keys lie in a narrow range, such as a few days of dates,
-  now builds against the fact table that is clustered by that key, so that its filter
-  reaches the scan. Plans change only for scans whose row groups or files the key tells
-  apart. Set `optimizer.scan_read_weight = 0` to leave scans unpriced.
-
 - On a cluster, [scan steering](docs/cluster.md#moving-work-as-a-stage-runs) uses a
   worker's measured scan rate to estimate a peer's progress before its first report.
   This helps repeated selective scans keep ranges on workers that cached their filters.
@@ -174,10 +167,21 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   have kept. Such bounds now count as their midnight, as the Iceberg spec defines and Apache
   iceberg-rust and PyIceberg read them. A day that `timestamp_ns` cannot hold, such as 9999-12-31,
   fails with an error where its value is read.
+- Tables partitioned by such a promoted column are now read and changed correctly too, although the
+  Iceberg spec does not allow the promotion where it changes a partition value. Filters on the
+  column could skip matching files, a filtered `DELETE` could remove a file whose rows it should
+  have kept, deletes written after the promotion were not applied to files written before it,
+  `rewrite_data_files` with `remove-dangling-deletes` could remove those deletes, conflicting
+  commits went undetected, and a join of tables bucketed by the column could miss matches. One
+  case remains: in a table bucketed by the column, equality deletes written after the promotion
+  do not apply to files written before it, whose rows are in other buckets.
 - The join order now counts the rows that a join matches on its keys, not only those left
   by its other conditions. A join whose range condition drops almost every match, such as
   sales joined to each week's inventory before the week is known, looked cheap and could
   run far too early. TPC-DS q72 again joins the week first.
+- On a cluster, workers apply `parquet.metadata_size_hint` when they read a Parquet file. They
+  asked for the length of the footer, the footer and each part of the page index in turn, which
+  made the first scan of many files from object storage wait on several requests for each.
 - Under memory pressure, query threads now help return pages that other threads
   freed. Previously those pages could stay resident long enough for the server
   to cancel a later query that would fit on its own.
@@ -228,6 +232,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   to commit. Closing admission used to refuse the final flush along with new requests.
 - `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
+- `median(DISTINCT x)` and `percentile(DISTINCT x, p)` count equal values once. They ignored
+  `DISTINCT`. `percentile` of a dictionary-encoded string column returns a string instead of
+  NULL.
+
 - MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
   for operators that change which rows are returned.
 - Large SQL requests (64 KiB or more), including `INSERT ... VALUES`, now run parsing and
@@ -290,6 +298,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- The join reorder can price the files and row groups that a join's dynamic filter lets
+  the scans of its probe side skip, from the key bounds in the files' footers. Set
+  `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
+  keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
+  by that key. It is off by default.
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
   implements one append call. See
@@ -417,6 +430,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   length. Functions and casts that make or read strings or other types keep the original
   target.
 
+- A single-process server keeps decoded columns of immutable local Parquet files in memory from
+  their second recent read, so that later scans neither read nor decode them. They take at most a
+  quarter of the server's memory, give it back to queries, and shrink when the OS has to reread
+  files. Set `parquet.decoded_batches.enabled = false` to keep none. See
+  [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches) for the metrics.
+
 - When planning parallel Parquet scans, Lakeserve can skip files whose exact statistics
   rule out a filter before splitting the remaining files into row groups. This saves work
   opening ranges and starting partitions. Listings also compute the schema fingerprint
@@ -501,6 +520,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   own share over what those filters keep, rather than counting them twice. The join reorder and
   every later rule read the same estimate, so join order, build sides and modes follow it.
 
+- Queries over the same Parquet files share what planning reads of them: the server keeps the files'
+  groups, statistics and row groups from the first scan on. Each scan still lists the files, and
+  plans them anew if one was added, removed or changed. `parquet.file_statistics_cache.type` set to
+  `none` turns this off, and `session` keeps them for the session alone.
+
 - When two tables have many of the same customers and items, they may still have few
   customer and item pairs in common. For joins on several columns, the planner now
   estimates that overlap when the combinations are sparse and both tables have nulls in
@@ -516,6 +540,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reuse the order it found without those counts on a later run with the same inputs.
   It also estimates each condition of a join filter once, saving work on complex `OR`
   expressions. Both changes apply locally and on a cluster.
+
+- Joins on inequalities alone, which compare every pair of rows, use every core when the table
+  they probe with has few row groups. They ran on as many cores as it had row groups. A server
+  with less than 64 MiB of query memory for each core runs them as before.
 
 - When choosing which side of a join to collect into one hash table, the planner checks the
   estimated row size against the space the fixed-width columns take in memory. Compressed file

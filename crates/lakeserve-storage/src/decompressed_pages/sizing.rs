@@ -80,6 +80,94 @@ impl Sizer {
     }
 }
 
+/// A byte of a file costs about this long to read again from a cloud disk (125 MB/s). A faster one
+/// costs less, and then the batches give way earlier than they need to.
+const CLOUD_REREAD_NANOS_PER_BYTE: f64 = 8.0;
+/// Rereads that take less than this share of a core are no reason to give way.
+const TOLERATED_SHARE_OF_CORE: f64 = 0.05;
+/// How long the cache stays below a size that made the OS drop files, at first and at most.
+const FIRST_WAIT: Duration = Duration::from_secs(10);
+const LONGEST_WAIT: Duration = Duration::from_secs(600);
+
+/// How much of the memory beside the OS page cache decoded batches may take: all, until the OS
+/// drops files for it that are read again and cost more than the batches save.
+///
+/// It then halves, and stays below the size where that began. It tries more after a while, and
+/// waits twice as long after each time that fails: files that it pushed out are slow to come
+/// back, and a scan between two tries should not pay for it every time.
+#[derive(Debug)]
+pub(super) struct Ceiling {
+    floor: u64,
+    limit: u64,
+    capacity: u64,
+    /// The bytes held when rereads last began to cost too much.
+    too_much: Option<u64>,
+    /// How long to stay below that.
+    wait: Duration,
+    /// How long rereads have cost little.
+    quiet: Duration,
+}
+
+impl Ceiling {
+    pub(super) fn new(floor: u64, limit: u64) -> Self {
+        Self {
+            floor: floor.min(limit),
+            limit,
+            capacity: limit,
+            too_much: None,
+            wait: FIRST_WAIT,
+            quiet: Duration::ZERO,
+        }
+    }
+
+    pub(super) fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// Takes note of an interval in which hits saved `saved` nanoseconds and `refault_bytes` of
+    /// files were read again, with `held` bytes held at its end.
+    pub(super) fn update(&mut self, interval: Duration, saved: f64, refault_bytes: u64, held: u64) {
+        let tolerated = interval.as_nanos() as f64 * TOLERATED_SHARE_OF_CORE;
+        let lost = refault_bytes as f64 * CLOUD_REREAD_NANOS_PER_BYTE;
+        if lost > tolerated && lost > saved {
+            if held <= self.floor {
+                // Something else takes the memory: there is nothing to give, nor to blame.
+                self.quiet = Duration::ZERO;
+                return;
+            }
+            let held = held.min(self.capacity);
+            if self.too_much.is_none() {
+                self.too_much = Some(held);
+            } else if self.quiet >= self.wait {
+                // It had tried more again.
+                self.too_much = Some(held);
+                self.wait = (self.wait * 2).min(LONGEST_WAIT);
+            } else {
+                // Still too much, or already less than thought.
+                self.too_much = self.too_much.map(|size| size.min(held));
+            }
+            self.quiet = Duration::ZERO;
+            self.capacity = (held / 2).max(self.floor);
+            return;
+        }
+        self.quiet += interval;
+        if self.quiet >= self.wait * 4 {
+            // More was fine for long enough: forget the past.
+            self.too_much = None;
+            self.wait = FIRST_WAIT;
+        }
+        let most = match self.too_much {
+            Some(size) if self.quiet < self.wait => (size / 4 * 3).max(self.floor),
+            _ => self.limit,
+        };
+        let step = (self.capacity / 4).max(self.floor);
+        self.capacity = self
+            .capacity
+            .max((self.capacity + step).min(most))
+            .min(self.limit);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +234,72 @@ mod tests {
             sizer.update(&second(1e9, 1024 * MIB, 100 * MIB, 192 * MIB)),
             256 * MIB
         );
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn batches_give_way_to_files_and_do_not_come_right_back() {
+        let mut ceiling = Ceiling::new(64 * MIB, 4096 * MIB);
+        assert_eq!(ceiling.capacity(), 4096 * MIB);
+        // Rereads that cost less than the hits save, or next to nothing, are fine.
+        ceiling.update(SECOND, 2e9, 100 * MIB, 3000 * MIB);
+        ceiling.update(SECOND, 0.0, MIB, 3000 * MIB);
+        assert_eq!(ceiling.capacity(), 4096 * MIB);
+        ceiling.update(SECOND, 1e8, 100 * MIB, 2048 * MIB);
+        assert_eq!(ceiling.capacity(), 1024 * MIB);
+        // It comes back to three quarters of what was too much, and no further for a while.
+        let mut capacities = vec![];
+        for _ in 0..9 {
+            ceiling.update(SECOND, 0.0, 0, 1024 * MIB);
+            capacities.push(ceiling.capacity() / MIB);
+        }
+        assert_eq!(capacities[..3], [1280, 1536, 1536]);
+        assert_eq!(capacities[8], 1536);
+        ceiling.update(SECOND, 0.0, 0, 1536 * MIB);
+        assert_eq!(ceiling.capacity(), 1920 * MIB);
+        // That is too much again: it now waits twice as long.
+        ceiling.update(SECOND, 0.0, 100 * MIB, 1920 * MIB);
+        assert_eq!(ceiling.capacity(), 960 * MIB);
+        for _ in 0..19 {
+            ceiling.update(SECOND, 0.0, 0, 960 * MIB);
+            assert!(ceiling.capacity() <= 1440 * MIB);
+        }
+        // From then on it grows, and with nothing reread for long it forgets.
+        for _ in 0..70 {
+            ceiling.update(SECOND, 0.0, 0, 1440 * MIB);
+        }
+        assert_eq!(ceiling.capacity(), 4096 * MIB);
+        assert_eq!(ceiling.wait, FIRST_WAIT);
+        assert_eq!(ceiling.too_much, None);
+    }
+
+    #[test]
+    fn batches_shrink_to_the_floor_while_files_are_reread() {
+        let mut ceiling = Ceiling::new(64 * MIB, 4096 * MIB);
+        for _ in 0..10 {
+            let held = ceiling.capacity();
+            ceiling.update(SECOND, 0.0, 200 * MIB, held);
+        }
+        assert_eq!(ceiling.capacity(), 64 * MIB);
+        // One long spell counts once.
+        assert_eq!(ceiling.wait, FIRST_WAIT);
+        // 128 MiB were still too much.
+        for _ in 0..9 {
+            ceiling.update(SECOND, 0.0, 0, 64 * MIB);
+        }
+        assert_eq!(ceiling.capacity(), 96 * MIB);
+        ceiling.update(SECOND, 0.0, 0, 64 * MIB);
+        assert_eq!(ceiling.capacity(), 160 * MIB);
+    }
+
+    #[test]
+    fn rereads_that_batches_do_not_cause_do_not_limit_them() {
+        let mut ceiling = Ceiling::new(64 * MIB, 4096 * MIB);
+        for _ in 0..5 {
+            ceiling.update(SECOND, 0.0, 200 * MIB, 10 * MIB);
+        }
+        assert_eq!(ceiling.capacity(), 4096 * MIB);
+        assert_eq!(ceiling.too_much, None);
     }
 }

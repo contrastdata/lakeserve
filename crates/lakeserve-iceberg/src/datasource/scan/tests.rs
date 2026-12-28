@@ -163,6 +163,53 @@ fn files_record_their_buckets_by_each_column_their_spec_buckets() -> Result<()> 
     Ok(())
 }
 
+/// A day and its midnight fall in different buckets, so files written before and after the
+/// promotion of a date cannot be read bucket by bucket.
+#[test]
+fn a_timestamp_that_was_a_date_records_no_bucket() -> Result<()> {
+    let schema = |id, primitive| {
+        Schema::builder()
+            .with_schema_id(id)
+            .with_fields([Arc::new(NestedField::optional(
+                1,
+                "d",
+                Type::Primitive(primitive),
+            ))])
+            .build()
+            .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))
+    };
+    let spec = PartitionSpec::builder()
+        .with_spec_id(1)
+        .add_field_with_id(1, 1000, "d_bucket", Transform::Bucket(16))
+        .build();
+    let mut file: DataFile = serde_json::from_value(serde_json::json!({
+        "content": "DATA", "file_path": "data.parquet", "file_format": "PARQUET",
+        "partition": [], "record_count": 2, "file_size_in_bytes": 100, "partition_spec_id": 1
+    }))
+    .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+    file.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(5)))];
+    let mut dated = file.clone();
+    dated.lower_bounds.insert(
+        1,
+        crate::spec::Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(19723)),
+    );
+    for primitive in [PrimitiveType::Timestamp, PrimitiveType::TimestampNs] {
+        let current = schema(1, primitive)?;
+        let mut scan = IcebergScan::new_empty(
+            "file:///tmp/promoted-buckets/",
+            current.clone(),
+            vec![spec.clone()],
+            1,
+        )?;
+        assert_eq!(scan.file_buckets(&file).0.len(), 1);
+        // The table no longer has the schema of the date, but the file's metrics tell.
+        assert!(scan.file_buckets(&dated).0.is_empty());
+        scan.schema_history = vec![schema(0, PrimitiveType::Date)?, current].into();
+        assert!(scan.file_buckets(&file).0.is_empty());
+    }
+    Ok(())
+}
+
 /// Serves the scan's table from an in-memory store whose single snapshot holds `files`,
 /// and returns the store so that a test can remove the metadata again.
 async fn commit_data_files(

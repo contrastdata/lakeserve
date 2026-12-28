@@ -400,8 +400,15 @@ impl IcebergScan {
         let file_columns = (0..self.arrow_schema.fields().len())
             .filter(|&index| !is_identity(index))
             .collect::<Vec<_>>();
+        // The columns read, and those whose bounds prune files: the projected and filtered.
+        let read = match &columns {
+            Some(columns) => columns.clone(),
+            None => (0..self.arrow_schema.fields().len()).collect(),
+        };
+        // Only those read: a partition value that the column's type cannot represent (see
+        // [`PrimitiveType::in_units`]) fails the reads that take it, and no others.
         let partition_columns = (0..self.arrow_schema.fields().len())
-            .filter(|&index| is_identity(index))
+            .filter(|index| is_identity(*index) && read.contains(index))
             .collect::<Vec<_>>();
         let file_schema = Arc::new(ArrowSchema::new_with_metadata(
             file_columns
@@ -420,11 +427,6 @@ impl IcebergScan {
                         .position(|&column| column == index)
                         .map(|position| file_columns.len() + position)
                 })
-        };
-        // The columns read, and those whose bounds prune files: the projected and filtered.
-        let read = match &columns {
-            Some(columns) => columns.clone(),
-            None => (0..self.arrow_schema.fields().len()).collect(),
         };
         // A UUID's metrics bound its bytes, not the strings it reads as.
         let column = |index: usize| {
