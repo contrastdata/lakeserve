@@ -336,6 +336,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   [`ALTER TABLE table MATERIALIZE INDEX name`](docs/iceberg.md#materializing-an-index)
   covers existing files in batches without rewriting Parquet. Use
   `system.materialize_index` for previews, byte limits and repair.
+  Substring searches (`LIKE '%word%'`, `contains`, `instr`) and simple `RLIKE`
+  patterns on an indexed column [can use the index too](docs/iceberg.md#text-indexes).
 - Iceberg tables can set their own [insert batching](docs/ingest.md#batching-by-table)
   window, byte and statement triggers and share of a coordinator's buffer. Writing
   and publishing stay in one job by default. Set `insert.adaptive = true` to let

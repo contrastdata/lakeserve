@@ -522,7 +522,15 @@ CALL system.materialize_index(
   that fact. The same postings then prove string equality and literal
   string prefixes such as `team LIKE 'sup%'` and `startswith(team, 'sup')`.
   For free text these two expressions still test the start of the entire
-  value. Regex and substring searches keep their own SQL semantics.
+  value.
+- `message LIKE '%timeout%'`, `contains(message, 'timeout')` and
+  `instr(message, 'timeout') > 0` can look through an index's word list if the
+  search text has at least 3 bytes, all in letters or numbers. So can an `RLIKE`
+  pattern made of letters, numbers and simple classes such as `[0-9]`, with or
+  without guards such as `(^|[^a-z])` and `([^a-z]|$)` at its ends. The results
+  stay those of the SQL expression. SQL checks files whose word list is too large
+  and searches that match too many words. Other patterns, `ILIKE` and negated
+  searches always use SQL.
 - On mixed columns the writer can also prove that a frequent word only
   ever appears as a complete value. If a file has `checkout`, `cart` and
   `valkey-cart`, the index can answer `service = 'checkout'` directly
