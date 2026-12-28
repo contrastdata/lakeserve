@@ -8,7 +8,19 @@ use tantivy::postings::{Postings, SegmentPostings, TermInfo};
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocSet, TERMINATED};
 
-use super::{FieldReader, MAX_POSITION_BYTES, MAX_POSTING_BYTES, MAX_POSTINGS};
+use super::{FieldReader, MAX_POSITION_BYTES, MAX_POSTING_BYTES, MAX_POSTINGS, PAGE};
+
+// Match the space tradeoff for single-word masks. Repeating a word
+// requires another offset in the key but reads no additional bytes.
+pub(super) fn cache_mask(terms: &[TermInfo], rows: usize) -> bool {
+    let bytes = terms
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| !terms[..*i].contains(t))
+        .map(|(_, t)| t.postings_range.len() + t.positions_range.len())
+        .sum::<usize>();
+    rows.div_ceil(8) <= PAGE.max(2 * bytes)
+}
 
 pub(super) fn within_budget(terms: &[TermInfo], mut bytes: usize) -> bool {
     // A basic segment has an empty positions range. Never treat missing

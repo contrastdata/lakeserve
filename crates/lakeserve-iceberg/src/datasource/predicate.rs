@@ -458,7 +458,7 @@ impl Predicate {
     }
 }
 
-fn source_field<'a>(
+pub(super) fn source_field<'a>(
     schema: &'a Schema,
     expr: &Expr,
 ) -> Option<&'a crate::spec::types::NestedFieldRef> {
@@ -501,7 +501,7 @@ fn source_field<'a>(
     }
 }
 
-fn scalar_string(value: &ScalarValue) -> Option<&str> {
+pub(super) fn scalar_string(value: &ScalarValue) -> Option<&str> {
     match value {
         ScalarValue::Utf8(Some(value))
         | ScalarValue::LargeUtf8(Some(value))

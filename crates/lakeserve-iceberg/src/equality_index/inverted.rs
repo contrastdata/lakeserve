@@ -7,23 +7,27 @@
 
 mod directory;
 mod frequent;
+mod pattern;
 mod phrase;
 
 use std::io;
 use std::ops::Range;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
 
 use datafusion::arrow::array::BooleanBufferBuilder;
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::execution::object_store::ObjectStoreUrl;
 pub(super) use frequent::{Dictionary, Frequent};
 use futures::FutureExt;
+use lakeserve_function::scalar::string::spark_regex::TokenPattern;
 use moka::future::Cache;
 use object_store::{GetRange, ObjectMeta, ObjectStore};
 use parquet::arrow::arrow_reader::RowSelection;
 use tantivy::directory::{OwnedBytes, RamDirectory};
 use tantivy::postings::TermInfo;
 use tantivy::schema::{Field, IndexRecordOption};
-use tantivy::{DocSet, Index, InvertedIndexReader, TERMINATED, Term};
+use tantivy::{Index, InvertedIndexReader, Term};
 
 use super::codec::Layout;
 use super::reader::{Block, FieldReader, IndexCache, Key, Page};
@@ -73,6 +77,14 @@ fn phrase_bytes(data_size: u64) -> usize {
 fn cache_postings(term: &TermInfo, rows: usize) -> bool {
     (CACHE_POSTINGS_FROM..rows).contains(&(term.doc_freq as usize))
         && rows.div_ceil(8) <= PAGE.max(term.postings_range.len().saturating_mul(2))
+}
+
+// A multi-term match always produces a bitmap. Charge only the actual
+// posting lists for admission. A large gap bridged to save one request
+// does not justify keeping a large sparse mask.
+fn cache_union(terms: &[TermInfo], rows: usize) -> bool {
+    let bytes = terms.iter().map(|t| t.postings_range.len()).sum::<usize>();
+    rows.div_ceil(8) <= PAGE.max(2 * bytes)
 }
 
 pub(super) fn initial_read(field: i32, data_size: u64) -> usize {
@@ -204,6 +216,12 @@ struct Remote {
     crc: u32,
 }
 
+// Only scoped to the decode future, including after a task handoff.
+// Independent point and phrase lookups still share compressed pages.
+tokio::task_local! {
+    static CACHING_UNION: bool;
+}
+
 fn valid_pages(data: &[u8], checksums: &[u8]) -> bool {
     let pages = data.chunks(PAGE);
     checksums.len() == pages.len() * 4
@@ -247,22 +265,32 @@ impl Remote {
             .cache
             .upgrade()
             .ok_or_else(|| io::Error::other("index cache closed"))?;
-        let page = cache
-            .try_get_with_by_ref(&key, async {
-                // Charge expanded dictionary bytes to the same bounded
-                // cache as a range read. Frequency hits need neither.
-                let bytes = match compressed {
-                    Some(data) => directory::inflate_terms(data, range.len()).ok_or(())?,
-                    // Do not retain a slice of a larger store allocation.
-                    None => key.read(range).await?.to_vec(),
-                };
-                if !valid_pages(&bytes, checksums) {
-                    return Err(());
-                }
-                Ok(Page::Range(OwnedBytes::new(bytes)))
-            })
-            .await
-            .map_err(|_| io::Error::other("unavailable index page"))?;
+        let cache_mask = CACHING_UNION.try_with(|v| *v).unwrap_or(false);
+        let load = async {
+            // Charge expanded dictionary bytes to the same bounded
+            // cache as a range read. Frequency hits need neither.
+            let bytes = match compressed {
+                Some(data) => directory::inflate_terms(data, range.len()).ok_or(())?,
+                // Do not retain a slice of a larger store allocation.
+                None => key.read(range).await?.to_vec(),
+            };
+            if !valid_pages(&bytes, checksums) {
+                return Err(());
+            }
+            Ok(Page::Range(OwnedBytes::new(bytes)))
+        };
+        // The cache already coalesces readers of this union. Use an
+        // existing range if present, but retaining both the merged span
+        // (including gaps) and its bitmap can evict many point lookups.
+        let page = if cache_mask {
+            match cache.get(&key).await {
+                Some(page) => Ok(page),
+                None => load.await,
+            }
+        } else {
+            cache.try_get_with_by_ref(&key, load).await.map_err(|_| ())
+        }
+        .map_err(|_| io::Error::other("unavailable index page"))?;
         match page {
             Page::Range(bytes) => Ok(bytes),
             _ => Err(io::Error::other("invalid cached index page")),
@@ -395,6 +423,7 @@ enum MatchKind {
     Value,
     TokenPrefix,
     ValuePrefix,
+    Pattern(Arc<TokenPattern>),
     Phrase,
 }
 
@@ -497,6 +526,21 @@ impl Lookup {
         Some(lookup)
     }
 
+    pub(crate) fn pattern(value: &str, matcher: TokenPattern) -> Option<Self> {
+        let mut lookup = Self::string(Analyzer::Text, value)?;
+        lookup.mode = MatchKind::Pattern(Arc::new(matcher));
+        Some(lookup)
+    }
+
+    pub(crate) fn scans_dictionary(&self) -> bool {
+        matches!(self.mode, MatchKind::Pattern(_))
+    }
+
+    pub(crate) fn implies(&self, other: &Self) -> bool {
+        matches!((&self.mode, &other.mode),
+            (MatchKind::Pattern(a), MatchKind::Pattern(b)) if a.implies(b))
+    }
+
     pub(crate) fn is_prefix(&self) -> bool {
         matches!(self.mode, MatchKind::TokenPrefix | MatchKind::ValuePrefix)
     }
@@ -522,7 +566,7 @@ impl Lookup {
 
 enum Lists {
     Single(Option<TermInfo>),
-    Prefix(Vec<TermInfo>),
+    Union(Arc<[TermInfo]>, usize),
     Phrase(Vec<TermInfo>),
 }
 
@@ -646,12 +690,25 @@ impl<'a> Reader<'a> {
         self.column(field, lookup).is_some()
     }
 
+    #[cfg(test)]
     pub(crate) async fn probe(&self, field: i32, lookup: &Lookup) -> Option<Matches> {
+        self.probe_with_budget(field, lookup, &AtomicUsize::new(0))
+            .await
+    }
+
+    pub(crate) async fn probe_with_budget(
+        &self,
+        field: i32,
+        lookup: &Lookup,
+        broad_patterns: &AtomicUsize,
+    ) -> Option<Matches> {
         let column = self.column(field, lookup)?;
         std::panic::AssertUnwindSafe(async {
             let rows = self.layout.rows;
             let text_equality = lookup.kind == Analyzer::Text && lookup.is_value();
-            let lists = if lookup.is_prefix() {
+            let lists = if let MatchKind::Pattern(matcher) = &lookup.mode {
+                self.expand_pattern(column, matcher, broad_patterns).await?
+            } else if lookup.is_prefix() {
                 let mut entries = expand_prefix(
                     &column.reader,
                     self.layout,
@@ -661,7 +718,7 @@ impl<'a> Reader<'a> {
                 if entries.len() <= 1 {
                     Lists::Single(entries.pop())
                 } else {
-                    Lists::Prefix(entries)
+                    Lists::Union(entries.into(), 0)
                 }
             } else if column.whole_tokens
                 && (text_equality && !lookup.single || lookup.mode == MatchKind::Phrase)
@@ -686,16 +743,30 @@ impl<'a> Reader<'a> {
             };
             // Field-local postings offsets can coincide. Include the Iceberg
             // field ID and keep deletes and query state out of the cache.
-            let postings = if let Lists::Single(Some(term)) = &lists
-                && cache_postings(term, rows)
-            {
-                let mut key = self.key.clone();
-                key.block =
-                    Block::Postings(self.crc, field, term.postings_range.clone(), term.doc_freq);
-                Some((Arc::clone(self.cache), key))
-            } else {
-                None
+            let block = match &lists {
+                Lists::Single(Some(term)) if cache_postings(term, rows) => Some(Block::Postings(
+                    self.crc,
+                    field,
+                    term.postings_range.clone(),
+                    term.doc_freq,
+                )),
+                Lists::Union(terms, _) if cache_union(terms, rows) => Some(Block::Union(
+                    self.crc,
+                    field,
+                    terms.iter().map(|t| t.postings_range.start).collect(),
+                )),
+                Lists::Phrase(terms) if phrase::cache_mask(terms, rows) => Some(Block::Phrase(
+                    self.crc,
+                    field,
+                    terms.iter().map(|t| t.postings_range.start).collect(),
+                )),
+                _ => None,
             };
+            let postings = block.map(|block| {
+                let mut key = self.key.clone();
+                key.block = block;
+                (Arc::clone(self.cache), key)
+            });
             Some(Matches {
                 reader: Arc::clone(column),
                 needs_recheck,
@@ -802,11 +873,28 @@ async fn expand_prefix(
     Some(expansion)
 }
 
+// The coordinator can drive many file futures in one task. Polling the
+// whole decode there serializes CPU work across the files. Dispatch only
+// large cache misses, under the scan's existing decode permits. Dropping
+// SpawnedTask cancels outstanding work, including on the probe deadline.
+async fn decode_work<T: Send + 'static>(
+    entries: usize,
+    task: impl Future<Output = Option<T>> + Send + 'static,
+) -> Option<T> {
+    let task = std::panic::AssertUnwindSafe(task).catch_unwind();
+    let result = if entries >= 16_384 {
+        SpawnedTask::spawn(task).await.ok()?
+    } else {
+        task.await
+    };
+    result.ok().flatten()
+}
+
 impl Matches {
     pub(crate) fn count(&self) -> Option<usize> {
         match &self.lists {
             Lists::Single(hit) => Some(hit.as_ref().map_or(0, |i| i.doc_freq as usize)),
-            Lists::Phrase(_) | Lists::Prefix(_) => None,
+            Lists::Phrase(_) | Lists::Union(..) => None,
         }
     }
 
@@ -814,10 +902,45 @@ impl Matches {
     /// file bitmap and the page-rounded posting read fit in half their
     /// respective limits. Phrase positions and prefix spans never qualify.
     pub(crate) fn compact_posting(&self) -> bool {
-        self.rows <= super::codec::MAX_ROWS / 2
+        self.fits_posting_share(2)
+    }
+
+    fn fits_posting_share(&self, shares: usize) -> bool {
+        self.rows <= super::codec::MAX_ROWS / shares
             && matches!(&self.lists, Lists::Single(Some(hit))
-                if hit.doc_freq as usize <= MAX_POSTINGS / 2
-                    && hit.postings_range.len() <= MAX_POSTING_BYTES / 2 - 2 * PAGE)
+                if hit.doc_freq as usize <= MAX_POSTINGS / shares
+                    && hit.postings_range.len() <= MAX_POSTING_BYTES / shares - 2 * PAGE)
+    }
+
+    /// An OR cannot cover the file if even the sum of document frequencies
+    /// falls short. In that case every list is needed. Open up to four in
+    /// order, splitting even the smaller count permit among them. Keep the
+    /// serial short circuit for potentially full, sparse and large groups.
+    pub(crate) async fn union(terms: Vec<Self>, bound: usize) -> Option<RowSelection> {
+        use futures::{StreamExt, stream};
+
+        let rows = terms.first()?.rows;
+        if terms.len() > 1
+            && bound > 1024
+            && bound < rows
+            && terms.iter().all(|term| term.fits_posting_share(8))
+        {
+            let mut reads = stream::iter(terms.into_iter().map(Self::selection)).buffered(4);
+            let mut union = reads.next().await??;
+            while let Some(next) = reads.next().await {
+                union = union.union(&next?);
+            }
+            return Some(union);
+        }
+        let mut terms = terms.into_iter();
+        let mut union = terms.next()?.selection().await?;
+        for term in terms {
+            union = union.union(&term.selection().await?);
+            if union.row_count() == rows {
+                break;
+            }
+        }
+        Some(union)
     }
 
     // A phrase or prefix can hold large compressed buffers even for
@@ -831,11 +954,12 @@ impl Matches {
     /// keep even a very common term in a handful of runs.
     pub(crate) async fn selection(mut self) -> Option<RowSelection> {
         let Some((cache, key)) = self.postings.take() else {
-            return self.checked_decode().await;
+            return self.checked_decode(false).await;
         };
+        let union = matches!(key.block, Block::Union(..));
         let page = cache
             .try_get_with(key, async {
-                let rows = self.checked_decode().await.ok_or(())?;
+                let rows = self.checked_decode(union).await.ok_or(())?;
                 Ok::<_, ()>(Page::Postings(Arc::new(rows)))
             })
             .await
@@ -846,21 +970,32 @@ impl Matches {
         }
     }
 
-    async fn checked_decode(self) -> Option<RowSelection> {
-        std::panic::AssertUnwindSafe(self.decode())
-            .catch_unwind()
-            .await
-            .ok()
-            .flatten()
+    #[cfg(test)]
+    pub(super) fn without_mask_cache(mut self) -> Self {
+        self.postings = None;
+        self
+    }
+
+    async fn checked_decode(self, caching_union: bool) -> Option<RowSelection> {
+        let terms = match &self.lists {
+            Lists::Single(hit) => hit.as_slice(),
+            Lists::Phrase(terms) => terms.as_slice(),
+            Lists::Union(terms, ..) => terms.as_ref(),
+        };
+        let entries = match terms {
+            [term] if term.doc_freq as usize == self.rows => 0,
+            _ => terms.iter().map(|t| t.doc_freq as usize).sum(),
+        };
+        decode_work(entries, CACHING_UNION.scope(caching_union, self.decode())).await
     }
 
     async fn decode(self) -> Option<RowSelection> {
         let info = match self.lists {
             Lists::Phrase(terms) => return phrase::selection(&self.reader, self.rows, terms).await,
-            Lists::Prefix(terms) => {
-                let range = terms.first()?.postings_range.start..terms.last()?.postings_range.end;
-                let decode = decode_prefix(&self.reader.reader, self.rows, terms);
-                return self.reader.with_postings(range, None, decode).await;
+            Lists::Union(terms, max_gap) => {
+                // Keep the parallel range reader out of the state carried by
+                // every point lookup while it waits for an index page.
+                return Box::pin(decode_union(&self.reader, self.rows, &terms, max_gap)).await;
             }
             Lists::Single(info) => info,
         };
@@ -916,17 +1051,29 @@ impl Matches {
     }
 }
 
-async fn decode_prefix(
-    reader: &InvertedIndexReader,
+async fn decode_union(
+    reader: &FieldReader,
     rows: usize,
-    terms: Vec<TermInfo>,
+    terms: &[TermInfo],
+    max_gap: usize,
 ) -> Option<RowSelection> {
     // Sorted by term, not by document. Overlapping words set the same bit.
     let mut bits = BooleanBufferBuilder::new(rows);
     bits.advance(rows);
-    for info in terms {
-        visit_postings(reader, &info, rows, |pos| bits.set_bit(pos, true)).await?;
+    // Prefixes occupy a single run. An infix may require several.
+    // Do not return a partial union if any page is unavailable.
+    let mut ranges = Vec::new();
+    for run in pattern::spans(terms, max_gap) {
+        ranges.push(run.first()?.postings_range.start..run.last()?.postings_range.end);
     }
+    reader
+        .with_posting_runs(ranges, async {
+            for info in terms {
+                visit_postings(&reader.reader, info, rows, |pos| bits.set_bit(pos, true)).await?;
+            }
+            Some(())
+        })
+        .await?;
     Some(RowSelection::from_boolean_buffer(bits.finish()))
 }
 
@@ -936,24 +1083,31 @@ async fn visit_postings(
     rows: usize,
     mut visit: impl FnMut(usize),
 ) -> Option<()> {
+    // No term frequency, positions or seeks here. Consume each decoded
+    // block directly, checking order across block boundaries as well.
     let mut postings = reader
-        .read_postings_from_terminfo(info, IndexRecordOption::Basic)
+        .read_block_postings_from_terminfo(info, IndexRecordOption::Basic)
         .ok()?;
-    let mut doc = postings.doc();
     let mut count = 0u32;
     let mut end = 0;
-    while doc != TERMINATED {
-        let pos = doc as usize;
-        if pos < end || pos >= rows {
+    while !postings.docs().is_empty() {
+        let docs = postings.docs();
+        count = count.checked_add(docs.len() as u32)?;
+        if count > info.doc_freq {
             return None;
         }
-        visit(pos);
-        end = pos + 1;
-        count += 1;
+        for &doc in docs {
+            let pos = doc as usize;
+            if pos < end || pos >= rows {
+                return None;
+            }
+            visit(pos);
+            end = pos + 1;
+        }
         if count.is_multiple_of(65_536) {
             tokio::task::yield_now().await;
         }
-        doc = postings.advance();
+        postings.advance();
     }
     if count != info.doc_freq || count != postings.doc_freq() {
         return None;
@@ -965,6 +1119,26 @@ async fn visit_postings(
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_parallel_decode_stops_its_pending_work() {
+        use std::time::Duration;
+
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+
+        let (began, started) = oneshot::channel();
+        let (held, closed) = oneshot::channel::<()>();
+        let work = decode_work(1 << 18, async move {
+            let _ = began.send(());
+            let _held = held;
+            std::future::pending::<Option<()>>().await
+        });
+        let deadline = Duration::from_millis(100);
+        assert!(timeout(deadline, work).await.is_err());
+        assert!(started.await.is_ok());
+        assert!(matches!(timeout(deadline, closed).await, Ok(Err(_))));
+    }
+
     #[test]
     fn larger_files_can_trade_bounded_index_reads_for_a_parquet_scan() {
         for bytes in [0, 64 << 20] {
@@ -975,6 +1149,33 @@ mod tests {
         assert_eq!(phrase_bytes(128 << 20), 4 << 20);
         assert_eq!(prefix_bytes(u64::MAX), 2 << 20);
         assert_eq!(phrase_bytes(u64::MAX), 12 << 20);
+    }
+
+    #[test]
+    fn gaps_and_positions_do_not_inflate_union_admission() {
+        let term = |start| TermInfo {
+            doc_freq: 1024,
+            postings_range: start..start + 8192,
+            positions_range: 0..65536,
+        };
+        let lists = [term(0), term(1 << 18)];
+        assert!(cache_union(&lists, 16 * PAGE));
+        assert!(!cache_union(&lists, 16 * PAGE + 1));
+    }
+
+    #[test]
+    fn repeated_phrase_words_do_not_inflate_the_cache_allowance() {
+        let term = TermInfo {
+            doc_freq: 1024,
+            postings_range: 0..4096,
+            positions_range: 0..4096,
+        };
+        let mut pair = [term.clone(), term];
+        assert!(phrase::cache_mask(&pair, 8 * PAGE));
+        assert!(!phrase::cache_mask(&pair, 8 * PAGE + 1));
+        pair[1].postings_range = 4096..8192;
+        pair[1].positions_range = 4096..8192;
+        assert!(phrase::cache_mask(&pair, 16 * PAGE));
     }
 
     #[test]
