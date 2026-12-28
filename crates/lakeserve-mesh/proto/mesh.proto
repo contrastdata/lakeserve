@@ -171,6 +171,9 @@ message StartTask {
   repeated SteeredScan steered = 19;
   // Return a TaskCost on the end frame for an individually accounted whole query.
   bool measure_work = 20;
+  // A nonzero size asks the worker to pull the task's Arrow input from the
+  // coordinator on this attempt's connection. The plan reads it at input 0.
+  uint64 input_bytes = 21;
 }
 
 // Time spent running in the worker's CPU slots and elapsed time on the worker.

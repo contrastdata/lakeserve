@@ -4,10 +4,10 @@
 //! Each coordinator numbers its own grants, so two can send the same id. The worker's pool holds
 //! each grant under an id of the worker's, and the worker keeps which coordinator's grant each is:
 //! a coordinator is told only of the grants of its own queries, held or ended, while what is free
-//! counts every coordinator's. A coordinator that never sent the worker a grant is told nothing of
-//! its memory.
+//! counts every coordinator's. Report available memory from the first heartbeat so an idle
+//! worker can compete with workers already known to fit a grant.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lakeserve_common_datafusion::session::policy::Grant;
@@ -38,8 +38,6 @@ struct Book {
     owners: HashMap<u64, (Arc<str>, u64)>,
     /// The grants that ended, by coordinator, with the coordinator's ids, until reported.
     ended: HashMap<Arc<str>, VecDeque<Ended>>,
-    /// The coordinators that sent the worker a grant.
-    granting: HashSet<Arc<str>>,
 }
 
 impl WorkerGrants {
@@ -62,7 +60,6 @@ impl WorkerGrants {
         book.last += 1;
         let id = book.last;
         let coordinator: Arc<str> = Arc::from(coordinator);
-        book.granting.insert(Arc::clone(&coordinator));
         book.owners.insert(id, (coordinator, grant.id));
         Some(Grant {
             id,
@@ -85,15 +82,11 @@ impl WorkerGrants {
 
     /// The worker's memory as `coordinator` is told of it, with the grants of its queries that
     /// ended and that it was not told of yet ([`Self::told`]); `None` if the worker's memory has
-    /// no budget or the coordinator never sent it a grant. The grants held are read before what
-    /// is free: one that starts between the two counts against what is free twice at most, never
-    /// not at all.
+    /// no budget. Read held grants before free memory. A grant that starts between the two
+    /// counts against free memory at most twice and never goes uncounted.
     pub(super) fn report(&self, coordinator: &str) -> Option<WorkerMemory> {
         let server = self.server.as_ref()?;
         let budget = server.budget()?;
-        if !self.book().granting.contains(coordinator) {
-            return None;
-        }
         let held = server.grants();
         let free = server.free()?;
         let room = server.room()?.max(free);
@@ -184,6 +177,9 @@ mod tests {
     fn each_coordinator_is_told_of_the_grants_of_its_own_queries() {
         let server = server(1000);
         let grants = WorkerGrants::new(Some(Arc::clone(&server)));
+        let idle = grants.report("c").unwrap();
+        assert_eq!((idle.free, idle.budget), (1000, 1000));
+        assert!(idle.grants.is_empty() && idle.ended.is_empty());
         // Both coordinators number their grants from one.
         let grant = |bytes| Grant { id: 1, bytes };
         let a = grants.register("a", grant(300)).unwrap();
@@ -197,8 +193,10 @@ mod tests {
         assert_eq!((report.free, report.budget), (750, 1000));
         assert_eq!(report.grants, [1]);
         assert_eq!(grants.report("b").unwrap().grants, [1]);
-        // A coordinator that never sent a grant is told nothing.
-        assert!(grants.report("c").is_none());
+        // A new coordinator sees available capacity but no other coordinator's grants.
+        let fresh = grants.report("c").unwrap();
+        assert_eq!(fresh.free, report.free);
+        assert!(fresh.grants.is_empty() && fresh.ended.is_empty());
 
         drop(of_b);
         // Coordinator a is not told of b's grant, which b is told of once.

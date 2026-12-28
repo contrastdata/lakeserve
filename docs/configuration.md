@@ -76,7 +76,8 @@ it derived from `memory`, `block_cache`, `admission` and `mesh` at startup, in l
 | `runtime.temporary_files.max_size` | `auto` | Most bytes all spill files take; `0` disables spilling, so a query that needs to spill fails. `auto` is 90% of the free space plus the block cache's usage on that disk (at most 64 GiB in the OS temporary directory), recomputed every 5 s. | Stable |
 | `runtime.temporary_files.compression` | `lz4_frame` | Codec of spill files (Arrow IPC): `uncompressed`, `lz4_frame` or `zstd`. Workers take the coordinator's value. | Stable |
 | `runtime.read_http_urls` | `false`; `true` for `lakeserve local` and a `lakeserve start` on loopback addresses | Read files at `http://` and `https://` URLs of web servers ([HTTP and HTTPS URLs](sql-data-sources.md#http-and-https-urls)). It lets any client make the server request any URL it reaches, including private addresses and cloud metadata endpoints. | Experimental |
-| `runtime.latency_slice_us` | `100` | Time slice, in microseconds, that the worker threads of the mesh's, the I/O and the peer-serving runtimes ask the Linux scheduler for (their blocking threads keep the kernel's). Under EEVDF (Linux 6.12 and later) a thread waking with a shorter slice preempts a query thread at once instead of waiting up to that thread's slice (about 3 ms) or the next tick, which shortens reads from peers' caches. `0` keeps the kernel's default, which on Linux 6.12 and later makes reads from peers' caches slower on busy nodes; earlier kernels ignore the setting. | Experimental |
+| `runtime.latency_slice_us` | `100` | Time slice in microseconds requested by mesh, I/O and peer-serving workers. On Linux 6.12 and later a short slice helps workers wake promptly for reads from peer caches. Set to `0` to keep the kernel's default. | Experimental |
+| `runtime.interactive_slice_us` | `100` | Time slice in microseconds requested by primary and interactive operator workers. On Linux 6.12 and later a shorter slice can reduce scheduling delays during large scans. This leaves background queries and blocking pools alone. Set to `0` to restore the kernel's default for interactive workers. Other platforms ignore both slice settings. | Experimental |
 | `runtime.stack_size` | `8388608` (8 MiB) | Stack bytes per runtime thread. Raise it if deeply nested expressions overflow the stack while planning. | Stable |
 
 ## Execution
@@ -156,6 +157,8 @@ Read once at startup.
 | `parquet.decompressed_pages.enabled` | `true` | Keep decompressed pages in memory. Scans through the block cache keep a page from its second recent read; local scans can keep some from the first. The cache adapts to reuse and gives memory back to queries. | Stable |
 | `parquet.decompressed_pages.local` | `true` | Also cache pages of immutable local files on a single-process server. Requires `parquet.decompressed_pages.enabled` and works without a disk block cache. | Experimental |
 | `parquet.decompressed_pages.size_limit` | `0` | Most bytes of decompressed pages; `0` for a quarter of the server's memory. | Stable |
+| `parquet.decoded_batches.enabled` | `true` | Keep decoded flat columns of immutable local files on a single-process server from their second recent read, so that later scans neither read nor decode them. Requires `parquet.decompressed_pages.enabled` and `parquet.decompressed_pages.local`. Gives memory back to queries, and shrinks when the OS has to reread files. | Experimental |
+| `parquet.decoded_batches.size_limit` | `0` | Most bytes of decoded columns; `0` for a quarter of the server's memory. | Experimental |
 | `parquet.condition_cache_size_limit` | `104857600` (100 MiB) | Most bytes of the query condition cache. It records which 8192-row granules of a file version matched no rows of a fully evaluated filter, so later scans skip them. `0` disables it. | Stable |
 | `parquet.file_statistics_cache.type` | `global` | Cache of the file statistics of path-based tables: `none`, `global` or `session`. | Experimental |
 | `parquet.file_statistics_cache.ttl` | `1800` | Seconds a statistics entry is kept; `0` for no expiry. | Experimental |
@@ -180,9 +183,10 @@ rereading files evicted from the OS cache still bound growth. Set
 `parquet.decompressed_pages.local = false` at startup to keep local scans out of the cache.
 See [page cache metrics](monitoring.md#decompressed-parquet-pages) for occupancy and hits.
 
-Only files listed with an entity tag qualify. The key includes the path, size, modification time,
-entity tag, version and page offset. Publish replacements with a new identity and keep files
-unchanged while a scan is reading them. Cluster processes ignore the local setting.
+The key includes the file's path, size, version and page offset. The version comes from the entity
+tag and modification time in the file listing. An Iceberg manifest gives neither, so each scan of
+a table reads its files' inode and times from disk instead. Publish replacements with a new
+identity and keep files unchanged while a scan is reading them. Cluster processes ignore the local setting.
 
 ## Catalogs
 
@@ -264,8 +268,9 @@ This server's own commits and DDL update the state at once. `REFRESH TABLE` drop
 | `optimizer.prefer_hash_join` | `true` | Whether hash joins are preferred to sort-merge joins when both inputs need repartitioning. Hash joins are faster but may need much more memory. Workers take the coordinator's value. | Stable |
 | `optimizer.use_statistics_registry` | `true` | Whether join reorder and join input selection use Lakeserve's cardinality estimates (key distinct counts, column ranges, sampled rows). Workers take the coordinator's value. | Stable |
 | `optimizer.expand_views_at_output` | `true` | Whether `Utf8View` and `BinaryView` results are returned as `LargeUtf8` and `LargeBinary`. Workers take the coordinator's value. | Stable |
+| `optimizer.skip_small_join_filters` | `true` | Skip building runtime join filters when probing tiny local Parquet files. Every hash join must collect its left input and probe one whole file with at most 64 KiB each of stored data and decoded fixed-width keys. The scan must have no predicate and an exact row count that fits in one batch. Nested loop joins retain ordinary filter routing. Set to `false` to restore the session's usual join filtering policy. | Experimental |
 | `optimizer.hash_join_key_summary_pushdown` | `true` | Whether hash joins pass summaries of their build keys with their dynamic filters, so scans skip files, row groups and pages that hold none of the keys. A join keeps them only where a scan it filters has files whose bounds on the key tell them apart (a table sorted, clustered or partitioned by it), as fine as that scan's pages. Workers take the coordinator's value. | Stable |
-| `optimizer.scan_read_weight` | `0.1` | The join reorder's cost of each row a scan reads, against `0.1` for each row a join probes. With a positive weight, a join whose build keys lie in a narrow range is credited with the files and row groups its dynamic filter lets the probe side's scans skip, by the bounds planning listed, as a date-clustered fact table skips all but a few days. `0` leaves scans unpriced. | Stable |
+| `optimizer.scan_read_weight` | `0` | The join reorder's cost of each row a scan reads, against `0.1` for each row a join probes. With a positive weight, a join whose build keys lie in a narrow range is credited with the files and row groups its dynamic filter lets the probe side's scans skip, by the bounds planning listed, as a date-clustered fact table skips all but a few days. The default, `0`, leaves scans unpriced; `0.1` prices a row read as one probed. | Stable |
 | `optimizer.history_statistics.enabled` | `true` | Whether the coordinator plans with row counts observed by earlier queries on Iceberg scans and inner equi-joins, while the tables changed by at most `max_drift`. Kept in memory only. | Stable |
 | `optimizer.history_statistics.size_limit` | `0` | Most bytes of those observations, least recently used dropped first; `0` for 1/256 of the server's memory, at most 64 MiB. | Stable |
 | `optimizer.history_statistics.validate_plans` | `true` | Whether a repeated query keeps a plan that uses those observations only while it is not slower. A query that runs again is also tried without the observed joins and without the observations, keeps the fastest (the observations win unless the others are 5% faster), and every 32nd run times another again, so its plan can change between runs. `false` always plans with the observations. | Stable |
@@ -402,7 +407,7 @@ The mesh carries data between the nodes of a cluster (see [deploying](deploying.
 
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
-| `mesh.compression` | `none` | Compression of the batches a worker sends to other nodes: `none`, `lz4` or `zstd`. | Experimental |
+| `mesh.compression` | `none` | Compression of Arrow batches sent by this node, including [buffered writes](ingest.md#where-a-cluster-buffers) sent by a coordinator. Choose `none`, `lz4` or `zstd`. | Experimental |
 
 ## PostgreSQL
 

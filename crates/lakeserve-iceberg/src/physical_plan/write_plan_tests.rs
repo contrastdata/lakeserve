@@ -938,6 +938,10 @@ impl JobRunner for ThreeWorkers {
 
     async fn stop(&self) {}
 
+    fn can_place_buffered_write(&self, _: &SessionConfig, _: u64) -> bool {
+        true
+    }
+
     fn topology(&self) -> Arc<Topology> {
         Arc::new(Topology::with_workers(
             ProcessResources::with_cores(4),
@@ -995,6 +999,65 @@ fn buffered_rows(dates: Vec<i32>, chunk: usize) -> Result<Arc<dyn ExecutionPlan>
         .map(|i| batch.slice(i, chunk.min(rows - i)))
         .collect();
     Ok(MemorySourceConfig::try_new_exec(&[batches], schema, None)?)
+}
+
+#[tokio::test]
+async fn only_small_buffered_jobs_on_workers_can_defer_the_trial() -> Result<()> {
+    use super::write_distribution::plan_memory_write;
+
+    for (workers, buffered, sorted, limit, defer) in [
+        (false, true, false, None, false),
+        (true, false, false, None, false),
+        (true, true, true, None, false),
+        (true, true, false, None, true),
+        (true, true, false, Some(100), true),
+    ] {
+        let fixture = if workers {
+            Fixture::with_config(
+                SessionConfig::new()
+                    .with_extension(Arc::new(JobService::new(Box::new(ThreeWorkers)))),
+            )
+        } else {
+            Fixture::new()
+        };
+        let metadata = fixture
+            .table(PartitionSpec::unpartitioned_spec(), sorted, "2")
+            .await;
+        let input = buffered_rows(vec![19000; 8192], 137)?;
+        let mut options = IcebergWriterExecOptions {
+            buffered_writer_id: buffered.then(uuid::Uuid::new_v4),
+            max_rows: limit,
+            target_file_size_bytes: Some(512 << 20),
+            ..Default::default()
+        };
+        let context = prepare_iceberg_write_context(
+            &Url::parse(TABLE).unwrap(),
+            Some(&metadata),
+            &options,
+            &[],
+            &PhysicalSinkMode::Append,
+            input.schema().as_ref(),
+        )?;
+        options.requirements = table_write_requirements(WriteCommand::Insert, &context, &options)?;
+        plan_memory_write(
+            &fixture.session.state(),
+            &input,
+            &context,
+            &mut options,
+            &[],
+        )?;
+        assert_eq!(
+            options.max_rows,
+            if buffered { limit.or(Some(8192)) } else { None }
+        );
+        let plan = serde_json::to_vec(&options).unwrap();
+        let decoded: IcebergWriterExecOptions = serde_json::from_slice(&plan).unwrap();
+        assert_eq!(
+            decoded.sampled_encoding.and_then(|e| e.deferred_rows),
+            defer.then_some(8192)
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -271,7 +271,9 @@ impl Recording {
     ) -> T {
         if location.as_ref().contains("/manifest-") {
             let gets = self.manifest_gets.fetch_add(1, Ordering::SeqCst) + 1;
-            gate.manifest_gets.send_replace(gets);
+            // The largest: a first read that is paused here must not hide the reads after it.
+            gate.manifest_gets
+                .send_modify(|issued| *issued = gets.max(*issued));
             if gets == 1 {
                 // The first manifest read stays open until the scan has issued another.
                 let mut gets = gate.manifest_gets.subscribe();

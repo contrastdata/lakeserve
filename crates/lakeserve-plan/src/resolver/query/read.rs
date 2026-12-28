@@ -31,6 +31,7 @@ use super::sample::SAMPLE_ROUNDING_EPSILON;
 use crate::error::{PlanError, PlanResult};
 use crate::function::{get_built_in_table_function, is_built_in_generator_function};
 use crate::resolver::PlanResolver;
+use crate::resolver::inputs::FileRead;
 use crate::resolver::state::PlanResolverState;
 
 /// The table functions that read files, as DuckDB names them, and the data source each reads;
@@ -42,6 +43,13 @@ const FILE_READ_FUNCTIONS: [(&str, Option<&str>); 5] = [
     ("read_json", Some("json")),
     ("read_iceberg", Some("iceberg")),
 ];
+
+/// Whether `name` is that of a table function that reads files.
+pub(crate) fn is_file_read_function(name: &spec::ObjectName) -> bool {
+    matches!(name.parts(), [name] if FILE_READ_FUNCTIONS
+        .iter()
+        .any(|(function, _)| name.as_ref().eq_ignore_ascii_case(function)))
+}
 
 /// The data source that the extension of `path`, a file or a glob, names, and whether it is
 /// `.tsv`, which CSV reads with tabs; a compression suffix such as `.gz` is passed over.
@@ -184,6 +192,10 @@ impl PlanResolver<'_> {
             };
         }
 
+        // What a catalog has under a name may change at any time.
+        if let Some(inputs) = &mut state.inputs {
+            inputs.others = true;
+        }
         let reference: Vec<String> = name.clone().into();
         let manager = self.ctx.extension::<CatalogManager>()?;
         let data_source_registry = self.ctx.extension::<DataSourceRegistry>()?;
@@ -848,7 +860,13 @@ impl PlanResolver<'_> {
         };
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let data_source = registry.get_data_source(&format)?;
+        let recorded = state.inputs.is_some().then(|| info.clone());
         let table_source = data_source.create_source(&self.ctx.state(), info).await?;
+        if let (Some(inputs), Some(info)) = (&mut state.inputs, recorded) {
+            inputs.others |= file_sample.is_some();
+            let source = Arc::clone(&table_source);
+            inputs.files.push(FileRead::new(format, info, source));
+        }
         let table_source = match file_sample {
             Some(sample) => data_source
                 .sample_files(&table_source, sample)

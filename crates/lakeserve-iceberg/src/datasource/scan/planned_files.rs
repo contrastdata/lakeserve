@@ -34,6 +34,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use lakeserve_common_datafusion::fingerprint::fingerprint_salt;
+use lakeserve_common_datafusion::options::lakeserve_option_or;
 use lakeserve_common_datafusion::scan::{
     FileBucket, FileBuckets, FilterSample, ParquetScanMetadata,
 };
@@ -478,19 +479,7 @@ impl FilesReuse {
 /// what its plans compute (`lakeserve.reuse.enabled`) and their planned files
 /// (`lakeserve.reuse.scan_files`), as it does by default.
 fn reuses(options: &datafusion::config::ConfigOptions) -> bool {
-    let mut reuses = true;
-    for (prefix, extension) in options.extensions.iter() {
-        if prefix != "lakeserve" {
-            continue;
-        }
-        for entry in extension.entries() {
-            let key = entry.key.strip_prefix("lakeserve.").unwrap_or(&entry.key);
-            if matches!(key, "reuse.enabled" | "reuse.scan_files")
-                && entry.value.as_deref() == Some("false")
-            {
-                reuses = false;
-            }
-        }
-    }
-    reuses
+    ["lakeserve.reuse.enabled", "lakeserve.reuse.scan_files"]
+        .iter()
+        .all(|key| lakeserve_option_or(options, key, true))
 }

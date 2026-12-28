@@ -45,7 +45,7 @@ use lakeserve_iceberg::utils::partition_transform::{
     partition_field_name,
 };
 use lakeserve_iceberg::{
-    FormatVersion, Literal, NestedField, Type, arrow_field_to_iceberg, iceberg_type_to_arrow,
+    FormatVersion, NestedField, Type, arrow_field_to_iceberg, iceberg_type_to_arrow,
 };
 use percent_encoding::percent_decode_str;
 use tokio::sync::OnceCell;
@@ -2551,7 +2551,6 @@ fn column_type(name: &str, data_type: &DataType, nullable: bool) -> CatalogResul
 
 fn columns_to_nested_fields(
     columns: &[CreateTableColumnOptions],
-    format_version: FormatVersion,
 ) -> CatalogResult<Vec<Arc<NestedField>>> {
     let mut fields = Vec::new();
     for col in columns.iter() {
@@ -2561,32 +2560,24 @@ fn columns_to_nested_fields(
             nullable,
             comment,
             default,
-            generated_always_as: _,
-            identity: _,
+            generated_always_as,
+            identity,
         } = col;
 
-        let field_type = column_type(name, data_type, *nullable)?;
+        // Every other way of creating an Iceberg table rejects these too: dropping one silently
+        // would have later inserts write NULL for it.
+        let unsupported = [
+            (default.is_some(), "column DEFAULT"),
+            (generated_always_as.is_some(), "generated columns"),
+            (identity.is_some(), "identity columns"),
+        ];
+        if let Some((_, feature)) = unsupported.iter().find(|(used, _)| *used) {
+            return Err(CatalogError::NotSupported(format!(
+                "{feature} in Iceberg CREATE TABLE: column '{name}'"
+            )));
+        }
 
-        // `default` is not supported until Iceberg V3.
-        let default_literal = if let Some(default) = default {
-            if format_version >= FormatVersion::V3 {
-                Some(Literal::try_from_str(default, &field_type)
-                    .map_err(|e| {
-                        CatalogError::InvalidArgument(format!(
-                            "Failed to convert default value to Iceberg literal for column '{name}': {e}"
-                        ))
-                    })?
-                    .ok_or_else(|| {
-                        CatalogError::InvalidArgument(format!(
-                            "column '{name}' has NULL/null default; null defaults are not supported here"
-                        ))
-                    })?)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let field_type = column_type(name, data_type, *nullable)?;
 
         // Use a placeholder field id of 0; after all fields are collected,
         // `SchemaEvolver::assign_schema_field_ids` assigns unique IDs including
@@ -2594,14 +2585,6 @@ fn columns_to_nested_fields(
         let mut field = NestedField::new(0, name.clone(), field_type, !nullable);
         if let Some(comment) = comment {
             field = field.with_doc(comment);
-        }
-
-        if format_version >= FormatVersion::V3
-            && let Some(default_literal) = default_literal
-        {
-            field = field
-                .with_initial_default(default_literal.clone())
-                .with_write_default(default_literal);
         }
 
         fields.push(Arc::new(field));

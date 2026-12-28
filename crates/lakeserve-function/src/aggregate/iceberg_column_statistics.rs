@@ -7,29 +7,87 @@
 use arrow::array::{Array, ArrayRef, AsArray, GenericByteViewArray, UInt32Array};
 use arrow::compute::take;
 use arrow::datatypes::{
-    ByteViewType, DataType, Date32Type, Decimal128Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    Time64MicrosecondType, TimeUnit, TimestampMicrosecondType, TimestampNanosecondType,
+    ByteViewType, DataType, Date32Type, Decimal128Type, Float32Type, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type, Time64MicrosecondType, TimeUnit, TimestampMicrosecondType,
+    TimestampNanosecondType,
 };
 use datafusion::logical_expr::Accumulator;
 use datafusion_common::{Result, ScalarValue, exec_err};
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
-use super::iceberg_frequent_items::{IcebergFrequentItemsAccumulator, decode};
-use super::iceberg_theta_sketch::{IcebergThetaSketchAccumulator, LG_NOM_ENTRIES, estimate};
+use super::iceberg_frequent_items::{IcebergFrequentItemsAccumulator, MAX_VALUE_BYTES, decode};
+use super::iceberg_theta_sketch::{IcebergThetaSketchAccumulator, LG_NOM_ENTRIES, theta_hash};
 use super::iceberg_value::{for_each_single_value, supported};
-use crate::theta_sketch::{uncompressed_sketch, union_sketches};
+use crate::theta_sketch::{deserialize_sketch, union_sketches};
 
 const NAME: &str = "iceberg_column_statistics";
 
 /// The most distinct values of a column that a sketcher remembers, the theta sketch's nominal
 /// entries: up to as many, the sketch holds each value exactly.
-const MAX_SEEN_VALUES: usize = 1 << LG_NOM_ENTRIES;
+const NOMINAL_ENTRIES: usize = 1 << LG_NOM_ENTRIES;
+
+/// A writer only needs an ordered theta sketch at finish. Keep a bounded
+/// buffer of hashes and use the same nominal-entry trim as partial sketches.
+/// Sorting and deduplicating before lowering theta is essential when a value
+/// recurs across batches. A rejected hash cannot become eligible later.
+#[derive(Debug)]
+struct ColumnHashes {
+    hashes: Vec<u64>,
+    theta: u64,
+    empty: bool,
+}
+
+impl ColumnHashes {
+    fn new() -> Self {
+        Self {
+            hashes: Vec::new(),
+            theta: i64::MAX as u64,
+            empty: true,
+        }
+    }
+
+    fn update_value(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.empty = false;
+        let hash = theta_hash(bytes);
+        if hash != 0 && hash < self.theta {
+            self.hashes.push(hash);
+            if self.hashes.len() == 2 * NOMINAL_ENTRIES {
+                self.trim();
+            }
+        }
+    }
+
+    fn extend(&mut self, values: &ArrayRef, scratch: &mut Vec<u8>) -> Result<()> {
+        for_each_single_value(values, scratch, |bytes| self.update_value(bytes))
+    }
+
+    fn trim(&mut self) {
+        crate::theta_sketch::trim_entries(&mut self.hashes, &mut self.theta, LG_NOM_ENTRIES);
+    }
+
+    fn size(&self) -> usize {
+        size_of::<Self>() + self.hashes.capacity() * size_of::<u64>()
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>> {
+        self.trim();
+        crate::theta_sketch::serialize_compact_sketch(
+            self.hashes,
+            self.theta,
+            crate::theta_sketch::default_seed_hash()?,
+            self.empty,
+        )
+    }
+}
 
 /// Sketches the values of one column.
 #[derive(Debug)]
 pub struct ColumnSketcher {
-    theta: IcebergThetaSketchAccumulator,
+    theta: ColumnHashes,
     frequent: Option<IcebergFrequentItemsAccumulator>,
     /// The values met, while they are few. A value met before would not change the theta sketch,
     /// so it skips the sketch's hash and probe: a column of few distinct values, as most columns
@@ -51,7 +109,7 @@ impl ColumnSketcher {
     /// A sketcher that counts every `stride`-th value's frequency, if given.
     pub fn new(data_type: &DataType, stride: Option<u64>) -> Result<Self> {
         Ok(Self {
-            theta: IcebergThetaSketchAccumulator::new()?,
+            theta: ColumnHashes::new(),
             frequent: stride
                 .map(IcebergFrequentItemsAccumulator::new)
                 .transpose()?,
@@ -62,6 +120,12 @@ impl ColumnSketcher {
     }
 
     pub fn update(&mut self, values: &ArrayRef) -> Result<()> {
+        if let Some(frequent) = &mut self.frequent
+            && frequent.counts_all()
+            && sketch_and_count(values, &mut self.theta, frequent)?
+        {
+            return Ok(());
+        }
         match &mut self.seen {
             Some(Seen::Values(seen)) => {
                 // The values met for the first time, which are all the theta sketch needs.
@@ -73,9 +137,9 @@ impl ColumnSketcher {
                 });
                 if !unseen.is_empty() {
                     let unseen = take(values.as_ref(), &UInt32Array::from(unseen), None)?;
-                    self.theta.update_batch(&[unseen])?;
+                    self.theta.extend(&unseen, &mut self.scratch)?;
                 }
-                if seen.len() > MAX_SEEN_VALUES {
+                if seen.len() > NOMINAL_ENTRIES {
                     self.seen = None;
                 }
             }
@@ -93,7 +157,7 @@ impl ColumnSketcher {
                         for_each_single_value(values, &mut self.scratch, |bytes| {
                             if !seen.contains(bytes) {
                                 theta.update_value(bytes);
-                                if seen.len() <= MAX_SEEN_VALUES {
+                                if seen.len() <= NOMINAL_ENTRIES {
                                     seen.insert(bytes.into());
                                 }
                             }
@@ -103,9 +167,9 @@ impl ColumnSketcher {
                 };
                 if !unseen.is_empty() {
                     let unseen = take(values.as_ref(), &UInt32Array::from(unseen), None)?;
-                    self.theta.update_batch(&[unseen])?;
+                    self.theta.extend(&unseen, &mut self.scratch)?;
                 }
-                if views.len() + seen.len() > MAX_SEEN_VALUES {
+                if views.len() + seen.len() > NOMINAL_ENTRIES {
                     self.seen = None;
                 }
             }
@@ -119,13 +183,13 @@ impl ColumnSketcher {
                     }
                 });
                 if changes.len() == values.len() - values.null_count() {
-                    self.theta.update_batch(std::slice::from_ref(values))?;
+                    self.theta.extend(values, &mut self.scratch)?;
                 } else if !changes.is_empty() {
                     let changes = take(values.as_ref(), &UInt32Array::from(changes), None)?;
-                    self.theta.update_batch(&[changes])?;
+                    self.theta.extend(&changes, &mut self.scratch)?;
                 }
             }
-            None => self.theta.update_batch(std::slice::from_ref(values))?,
+            None => self.theta.extend(values, &mut self.scratch)?,
         }
         if let Some(frequent) = &mut self.frequent {
             frequent.update_batch(std::slice::from_ref(values))?;
@@ -136,6 +200,7 @@ impl ColumnSketcher {
     /// The memory the sketches hold, as estimated.
     pub fn size(&self) -> usize {
         self.theta.size()
+            + self.scratch.capacity()
             + self.frequent.as_ref().map_or(0, Accumulator::size)
             + self.seen.as_ref().map_or(0, Seen::size)
     }
@@ -146,13 +211,99 @@ impl ColumnSketcher {
             _ => exec_err!("{NAME}: a sketch state must be binary"),
         };
         Ok(ColumnSketch {
-            theta: binary(self.theta.state()?)?,
+            theta: self.theta.finish()?,
             frequent: self
                 .frequent
                 .as_mut()
                 .map(|frequent| frequent.state().and_then(binary))
                 .transpose()?,
         })
+    }
+}
+
+/// A full frequency sample already identifies every distinct key. Feed
+/// theta on first sight, borrowing bytes from Arrow or using inline numbers.
+/// Sampled columns and other serializations still use the separate passes.
+fn sketch_and_count(
+    values: &ArrayRef,
+    theta: &mut ColumnHashes,
+    frequent: &mut IcebergFrequentItemsAccumulator,
+) -> Result<bool> {
+    macro_rules! bytes {
+        ($array:expr) => {
+            count_column(
+                $array
+                    .iter()
+                    .flatten()
+                    .map(|value| -> &[u8] { value.as_ref() }),
+                theta,
+                frequent,
+            )?
+        };
+    }
+    macro_rules! native {
+        ($type:ty) => {
+            count_column(
+                values
+                    .as_primitive::<$type>()
+                    .iter()
+                    .flatten()
+                    .map(|value| value.to_le_bytes()),
+                theta,
+                frequent,
+            )?
+        };
+    }
+
+    match values.data_type() {
+        DataType::Int32 => native!(Int32Type),
+        DataType::Int64 => native!(Int64Type),
+        DataType::Float32 => native!(Float32Type),
+        DataType::Float64 => native!(Float64Type),
+        DataType::Date32 => native!(Date32Type),
+        DataType::Time64(TimeUnit::Microsecond) => native!(Time64MicrosecondType),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => native!(TimestampMicrosecondType),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => native!(TimestampNanosecondType),
+        DataType::Utf8 => bytes!(values.as_string::<i32>()),
+        DataType::LargeUtf8 => bytes!(values.as_string::<i64>()),
+        DataType::Utf8View => bytes!(values.as_string_view()),
+        DataType::Binary => bytes!(values.as_binary::<i32>()),
+        DataType::LargeBinary => bytes!(values.as_binary::<i64>()),
+        DataType::BinaryView => bytes!(values.as_binary_view()),
+        DataType::FixedSizeBinary(_) => bytes!(values.as_fixed_size_binary()),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn count_column<K: Eq + std::hash::Hash + AsRef<[u8]> + Into<Vec<u8>>>(
+    mut values: impl Iterator<Item = K>,
+    theta: &mut ColumnHashes,
+    frequent: &mut IcebergFrequentItemsAccumulator,
+) -> Result<()> {
+    // Bound the temporary table even for an arbitrarily large input batch.
+    // Only reserve for a full chunk after observing many different values.
+    const CHUNK: usize = 8192;
+    loop {
+        let mut counts = HashMap::<K, u64>::new();
+        let upper = values.size_hint().1.unwrap_or(CHUNK).min(CHUNK);
+        for key in values.by_ref().take(CHUNK) {
+            if counts.len() == 512 && counts.capacity() < upper {
+                counts.reserve(upper - counts.len());
+            }
+            // Wide values still contribute to theta. Leave their weight at
+            // zero so they cannot displace a frequency counter.
+            let eligible = key.as_ref().len() <= MAX_VALUE_BYTES;
+            let count = counts.entry(key).or_insert_with_key(|key| {
+                theta.update_value(key.as_ref());
+                0
+            });
+            *count += u64::from(eligible);
+        }
+        if counts.is_empty() {
+            return Ok(());
+        }
+        frequent.add_counts(counts)?;
     }
 }
 
@@ -238,7 +389,7 @@ fn update_views<T: ByteViewType + ?Sized>(
     array: &GenericByteViewArray<T>,
     views: &mut HashSet<u128>,
     seen: &mut HashSet<Box<[u8]>>,
-    theta: &mut IcebergThetaSketchAccumulator,
+    theta: &mut ColumnHashes,
 ) -> Vec<u32> {
     let mut unseen = vec![];
     for (index, view) in array.views().iter().enumerate() {
@@ -253,7 +404,7 @@ fn update_views<T: ByteViewType + ?Sized>(
             let bytes: &[u8] = array.value(index).as_ref();
             if !seen.contains(bytes) {
                 theta.update_value(bytes);
-                if seen.len() <= MAX_SEEN_VALUES {
+                if seen.len() <= NOMINAL_ENTRIES {
                     seen.insert(bytes.into());
                 }
             }
@@ -336,14 +487,55 @@ pub struct ColumnSketch {
 }
 
 impl ColumnSketch {
+    /// Merge the sorted samples from two writers or from a parent and an append.
+    /// A hash is eligible only below both input thresholds. The next distinct
+    /// hash after the nominal entries is the new (exclusive) threshold, as in
+    /// DataSketches' ThetaUnion. Keep the result in Puffin's compact v3 form.
+    fn union_theta(&self, other: &Self) -> Result<Vec<u8>> {
+        let left = deserialize_sketch(&self.theta, NAME)?;
+        let right = deserialize_sketch(&other.theta, NAME)?;
+        let mut theta = left.theta64().min(right.theta64());
+        // A file from another writer may be unordered. Check the hashes too,
+        // since deserializing a v3 sketch validates the range but trusts the flag.
+        let ordered = |sketch: &datasketches::theta::CompactThetaSketch| {
+            sketch.is_ordered() && sketch.iter().is_sorted_by(|a, b| a.hash() < b.hash())
+        };
+        if !ordered(&left) || !ordered(&right) || left.seed_hash() != right.seed_hash() {
+            return union_sketches(
+                [self.theta.as_slice(), other.theta.as_slice()],
+                LG_NOM_ENTRIES,
+                NAME,
+            );
+        }
+        let mut a = left.iter().map(|item| item.hash()).peekable();
+        let mut b = right.iter().map(|item| item.hash()).peekable();
+        let mut entries =
+            Vec::with_capacity((left.num_retained() + right.num_retained()).min(NOMINAL_ENTRIES));
+        while let Some(&hash) = a.peek().into_iter().chain(b.peek()).min() {
+            if hash >= theta || entries.len() == NOMINAL_ENTRIES {
+                theta = theta.min(hash);
+                break;
+            }
+            entries.push(hash);
+            if a.peek() == Some(&hash) {
+                a.next();
+            }
+            if b.peek() == Some(&hash) {
+                b.next();
+            }
+        }
+        Ok(crate::theta_sketch::ordered_sketch_bytes(
+            &entries,
+            theta,
+            left.seed_hash(),
+            left.is_empty() && right.is_empty(),
+        ))
+    }
+
     /// Adds the values that `other` sketched. Frequencies stay counted only if both counted them,
     /// with the same stride.
     pub fn merge(&mut self, other: &ColumnSketch) -> Result<()> {
-        self.theta = union_sketches(
-            [self.theta.as_slice(), other.theta.as_slice()],
-            LG_NOM_ENTRIES,
-            NAME,
-        )?;
+        self.theta = self.union_theta(other)?;
         self.frequent = match (&self.frequent, &other.frequent) {
             (Some(left), Some(right)) => {
                 let mut sketch = decode(left)?;
@@ -358,10 +550,8 @@ impl ColumnSketch {
     /// The theta sketch as Iceberg Java writes it to a statistics file, and its estimate of the
     /// distinct values, truncated as Iceberg Java truncates it.
     pub fn theta_blob(&self) -> Result<(Vec<u8>, i64)> {
-        Ok((
-            uncompressed_sketch(&self.theta, NAME)?,
-            estimate(&self.theta)? as i64,
-        ))
+        let sketch = deserialize_sketch(&self.theta, NAME)?;
+        Ok((sketch.serialize(), sketch.estimate() as i64))
     }
 }
 
@@ -372,6 +562,8 @@ mod tests {
 
     use arrow::array::{Decimal128Array, Int32Array, Int64Array, StringViewArray};
 
+    use super::super::iceberg_frequent_items::ValueBytes;
+    use super::super::iceberg_theta_sketch::estimate;
     use super::*;
 
     fn sketch(values: std::ops::Range<i32>) -> ColumnSketch {
@@ -380,6 +572,186 @@ mod tests {
             .update(&(Arc::new(Int32Array::from_iter_values(values)) as ArrayRef))
             .unwrap();
         sketcher.finish().unwrap()
+    }
+
+    #[test]
+    fn full_counts_match_sample_bounds_across_batches_and_partitions() {
+        for cardinality in [1_i64, 192, 193, 256, 4096, 32000] {
+            let mut expected = HashMap::<i64, u64>::new();
+            let mut direct = IcebergThetaSketchAccumulator::new().unwrap();
+            let mut column = |start: i64| {
+                let mut writer = ColumnSketcher::new(&DataType::Int64, Some(1)).unwrap();
+                let values: ArrayRef =
+                    Arc::new(Int64Array::from_iter((start..start + 34000).map(|i| {
+                        if i % 17 == 5 {
+                            return None;
+                        }
+                        let value = if i >= 20000 && i % 5 == 0 {
+                            0
+                        } else {
+                            i % cardinality
+                        };
+                        *expected.entry(value).or_default() += 1;
+                        Some(value)
+                    })));
+                writer.update(&values.slice(0, 31233)).unwrap();
+                writer.update(&values.slice(31233, 2767)).unwrap();
+                direct.update_batch(&[values]).unwrap();
+                writer.finish().unwrap()
+            };
+            let mut result = column(0);
+            result.merge(&column(34000)).unwrap();
+            assert_eq!(
+                ScalarValue::Binary(Some(result.theta_blob().unwrap().0)),
+                direct.evaluate().unwrap()
+            );
+            let frequencies = decode(result.frequent.as_deref().unwrap()).unwrap();
+            assert_eq!(frequencies.total_weight(), expected.values().sum::<u64>());
+            assert!(
+                frequencies.maximum_error() as f64
+                    <= frequencies.epsilon() * frequencies.total_weight() as f64
+            );
+            if cardinality <= 192 {
+                assert_eq!(frequencies.maximum_error(), 0);
+            }
+            for (key, n) in expected {
+                let key = ValueBytes(key.to_le_bytes().to_vec());
+                assert!(frequencies.lower_bound(&key) <= n && n <= frequencies.upper_bound(&key));
+                if n > frequencies.maximum_error() {
+                    assert!(frequencies.estimate(&key) >= n);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_counts_use_iceberg_single_value_bytes() {
+        use arrow::array::{
+            BinaryViewArray, FixedSizeBinaryArray, Float32Array, Float64Array,
+            TimestampNanosecondArray,
+        };
+
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(Float32Array::from(vec![
+                Some(-0.0),
+                None,
+                Some(0.0),
+                Some(f32::NAN),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                f64::INFINITY,
+                f64::from_bits(0x7ff8_0000_0000_0001),
+                -1.25,
+            ])),
+            Arc::new(
+                TimestampNanosecondArray::from(vec![Some(-1), None, Some(0)]).with_timezone("UTC"),
+            ),
+            Arc::new(BinaryViewArray::from(vec![
+                Some(&b""[..]),
+                None,
+                Some(&b"\xff"[..]),
+            ])),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_iter([b"AB", b"CD", b"AB"].into_iter()).unwrap(),
+            ),
+        ];
+        for values in arrays {
+            let mut writer = ColumnSketcher::new(values.data_type(), Some(1)).unwrap();
+            writer.update(&values).unwrap();
+            let result = writer.finish().unwrap();
+            let mut theta = IcebergThetaSketchAccumulator::new().unwrap();
+            theta.update_batch(std::slice::from_ref(&values)).unwrap();
+            assert_eq!(
+                ScalarValue::Binary(Some(result.theta_blob().unwrap().0)),
+                theta.evaluate().unwrap()
+            );
+            let frequencies = decode(result.frequent.as_deref().unwrap()).unwrap();
+            let mut expected = HashMap::new();
+            for_each_single_value(&values, &mut vec![], |bytes| {
+                *expected.entry(bytes.to_vec()).or_insert(0_u64) += 1;
+            })
+            .unwrap();
+            assert_eq!(frequencies.total_weight(), expected.values().sum::<u64>());
+            for (bytes, weight) in expected {
+                assert_eq!(frequencies.estimate(&ValueBytes(bytes)), weight);
+            }
+        }
+    }
+
+    #[test]
+    fn view_frequencies_distinguish_null_empty_and_long_values() {
+        let long = "x".repeat(MAX_VALUE_BYTES);
+        let wider = "x".repeat(MAX_VALUE_BYTES + 1);
+        let values: ArrayRef = Arc::new(StringViewArray::from(vec![
+            None,
+            Some(""),
+            Some(long.as_str()),
+            Some(wider.as_str()),
+            Some(""),
+        ]));
+        for (stride, weight, empty) in [(1, 3, 2), (2, 1, 1)] {
+            let mut sketcher = ColumnSketcher::new(values.data_type(), Some(stride)).unwrap();
+            sketcher.update(&values.slice(0, 2)).unwrap();
+            sketcher.update(&values.slice(2, 3)).unwrap();
+            let value = sketcher.finish().unwrap();
+            assert_eq!(value.theta_blob().unwrap().1, 2);
+            let f = decode(value.frequent.as_deref().unwrap()).unwrap();
+            assert_eq!(f.total_weight(), weight);
+            assert_eq!(f.estimate(&ValueBytes(vec![])), empty);
+            assert_eq!(f.estimate(&ValueBytes(wider.as_bytes().to_vec())), 0);
+        }
+    }
+
+    #[test]
+    fn column_union_matches_datasketches_for_both_wire_formats() {
+        for (left, right) in [
+            (0..0, 0..0),
+            (1..2, 1..2),
+            (0..0, 1..5000),
+            (0..2048, 2048..4096),
+            (0..2048, 2048..4097),
+            (5..12000, 5000..18000),
+            (0..65000, 4000..4100),
+        ] {
+            let a = sketch(left);
+            let b = sketch(right);
+            let reference = union_sketches(
+                [a.theta.as_slice(), b.theta.as_slice()],
+                LG_NOM_ENTRIES,
+                NAME,
+            )
+            .unwrap();
+            let expected = deserialize_sketch(&reference, NAME).unwrap().serialize();
+            for (left, right) in [(&a, &b), (&b, &a)] {
+                let mut merged = left.clone();
+                merged.theta = left.theta_blob().unwrap().0;
+                merged.merge(right).unwrap();
+                assert_eq!(merged.theta_blob().unwrap().0, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn unordered_and_invalid_inputs_do_not_use_ordered_union() {
+        let mut left = sketch(0..500);
+        let right = sketch(200..2000);
+        let reference = left.union_theta(&right).unwrap();
+        left.theta = left.theta_blob().unwrap().0;
+        // Some readers trust the v3 ordering flag. Shuffle the first two hashes.
+        let (first, rest) = left.theta[16..].split_at_mut(8);
+        first.swap_with_slice(&mut rest[..8]);
+        for ordered in [true, false] {
+            if !ordered {
+                left.theta[5] &= !(1 << 4);
+            }
+            let mut merged = left.clone();
+            merged.merge(&right).unwrap();
+            assert_eq!(merged.theta_blob().unwrap().0, reference);
+        }
+        left.theta[6] ^= 1;
+        assert!(left.merge(&right).is_err());
+        left.theta.truncate(6);
+        assert!(left.merge(&right).is_err());
     }
 
     #[test]

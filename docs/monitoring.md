@@ -199,7 +199,8 @@ Present when `parquet.decompressed_pages.enabled` is true (default) and the node
 cache or a single-process server enables `parquet.decompressed_pages.local`. The counters cover
 both kinds of reads. To measure the share of bytes served from memory, divide the increase in
 `hit_bytes_total` by the combined increases in `hit_bytes_total` and `decompressed_bytes_total`.
-A hit still reads the compressed file data.
+A hit still reads the compressed file data. A scan that finds a column among the
+[decoded batches](#decoded-parquet-batches) asks for none of its pages.
 
 | Metric | Type | Labels | Meaning | Status |
 |---|---|---|---|---|
@@ -213,6 +214,21 @@ A hit still reads the compressed file data.
 | `lakeserve_parquet_decompressed_pages_bytes` | gauge | | Bytes of decompressed pages held. | Stable |
 | `lakeserve_parquet_decompressed_pages_capacity_bytes` | gauge | | Current capacity: the lower of the target and what queries leave. | Stable |
 | `lakeserve_parquet_decompressed_pages_target_bytes` | gauge | | Target based on measured savings and recent page fills. | Stable |
+
+#### Decoded Parquet batches
+
+Present on a single-process server that keeps decoded columns of local Parquet files
+(`parquet.decoded_batches.enabled`, on by default). A batch is up to `execution.batch_size` rows
+of one column.
+
+| Metric | Type | Labels | Meaning | Status |
+|---|---|---|---|---|
+| `lakeserve_parquet_decoded_batches_hits_total` | counter | | Batches found decoded in the cache. | Experimental |
+| `lakeserve_parquet_decoded_batches_hit_bytes_total` | counter | | Bytes of those batches. | Experimental |
+| `lakeserve_parquet_decoded_batches_misses_total` | counter | | Lookups of batches the cache did not have. A scan can look a batch up twice: before it reads the file, and as it decodes. | Experimental |
+| `lakeserve_parquet_decoded_batches_admitted_total` | counter | | Batches kept, from their second recent read. | Experimental |
+| `lakeserve_parquet_decoded_batches_bytes` | gauge | | Bytes of decoded batches held. | Experimental |
+| `lakeserve_parquet_decoded_batches_capacity_bytes` | gauge | | Current capacity: what queries leave, less what the OS page cache needs for files. | Experimental |
 
 #### History statistics
 
