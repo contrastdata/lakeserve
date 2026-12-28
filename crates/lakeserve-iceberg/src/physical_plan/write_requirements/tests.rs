@@ -404,3 +404,73 @@ fn transforms_satisfy_the_order_of_coarser_ones() {
     assert!(Bucket(4).satisfies_order_of(&Bucket(4)));
     assert!(!Bucket(4).satisfies_order_of(&Bucket(8)));
 }
+
+fn schema() -> crate::spec::Schema {
+    use crate::spec::{NestedField, PrimitiveType, Type};
+    let field = |id, name, ty| Arc::new(NestedField::optional(id, name, Type::Primitive(ty)));
+    crate::spec::Schema::builder()
+        .with_fields(vec![
+            field(ID, "id", PrimitiveType::Long),
+            field(TS, "ts", PrimitiveType::Timestamp),
+        ])
+        .build()
+        .unwrap()
+}
+
+fn file_order(table: &Table, command: WriteCommand) -> DataFileOrder {
+    let planned = table.planned(command);
+    DataFileOrder::of(&planned.ordering, &table.spec, &table.sort_order, &schema())
+}
+
+#[test]
+fn data_files_declare_the_order_their_rows_are_written_in() {
+    let sorted = DataFileOrder {
+        sort_order_id: Some(1),
+        sorted_by: vec![("id".to_string(), true, false)],
+    };
+    // An insert sorts each file's rows by the table's order, after the partition transforms,
+    // which hold one value in each file.
+    for table in [
+        Table::new(PartitionSpec::unpartitioned_spec(), sorted_by_id()),
+        Table::new(by_day(), sorted_by_id()),
+    ] {
+        assert_eq!(file_order(&table, WriteCommand::Insert), sorted);
+        assert_eq!(
+            file_order(&table, WriteCommand::CopyOnWrite(RowLevelCommand::Update)),
+            sorted
+        );
+    }
+    // A merge-on-read update writes new rows in the order of the rows they replace.
+    let table = Table::new(by_day(), sorted_by_id());
+    assert_eq!(
+        file_order(&table, WriteCommand::PositionDelta(RowLevelCommand::Update)),
+        DataFileOrder::default()
+    );
+    // A table without an order writes files of the unsorted order, which declare none.
+    assert_eq!(
+        file_order(&unpartitioned(), WriteCommand::Insert),
+        DataFileOrder {
+            sort_order_id: Some(0),
+            sorted_by: vec![],
+        }
+    );
+    // An order by a transform sorts by no column.
+    let by_day_of_ts = SortOrder {
+        order_id: 2,
+        fields: vec![SortField {
+            source_id: TS,
+            source_ids: vec![],
+            transform: Transform::Day,
+            direction: SortDirection::Ascending,
+            null_order: NullOrder::First,
+        }],
+    };
+    let table = Table::new(PartitionSpec::unpartitioned_spec(), by_day_of_ts);
+    assert_eq!(
+        file_order(&table, WriteCommand::Insert),
+        DataFileOrder {
+            sort_order_id: Some(2),
+            sorted_by: vec![],
+        }
+    );
+}

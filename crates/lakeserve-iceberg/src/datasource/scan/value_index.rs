@@ -11,6 +11,7 @@
 //! metrics as that test does ([`FileDomain::of`]), and tests the files it cannot order against the
 //! value as before.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::mem::{Discriminant, discriminant};
@@ -53,10 +54,10 @@ struct Sorted {
 
 impl Sorted {
     /// The literals of `rows`, with the rows of each.
-    fn new(rows: HashMap<&PrimitiveLiteral, u64>) -> Self {
+    fn new(rows: HashMap<Cow<'_, PrimitiveLiteral>, u64>) -> Self {
         let mut entries: Vec<(PrimitiveLiteral, u64)> = rows
             .into_iter()
-            .map(|(value, rows)| (value.clone(), rows))
+            .map(|(value, rows)| (value.into_owned(), rows))
             .collect();
         entries.sort_by(|left, right| order(&left.0, &right.0));
         let mut values: Vec<PrimitiveLiteral> = Vec::new();
@@ -133,12 +134,12 @@ impl BoundsIndex {
         let mut class_of_bounds = None;
         let mut unbounded = 0u64;
         // The rows of each bound, aggregated before the bounds are ordered: files share bounds.
-        let mut lowers: HashMap<&PrimitiveLiteral, u64> = HashMap::new();
-        let mut uppers: HashMap<&PrimitiveLiteral, u64> = HashMap::new();
-        let mut single: HashMap<&PrimitiveLiteral, u64> = HashMap::new();
+        let mut lowers: HashMap<Cow<PrimitiveLiteral>, u64> = HashMap::new();
+        let mut uppers: HashMap<Cow<PrimitiveLiteral>, u64> = HashMap::new();
+        let mut single: HashMap<Cow<PrimitiveLiteral>, u64> = HashMap::new();
         fn add<'a>(
-            rows_of: &mut HashMap<&'a PrimitiveLiteral, u64>,
-            value: &'a PrimitiveLiteral,
+            rows_of: &mut HashMap<Cow<'a, PrimitiveLiteral>, u64>,
+            value: Cow<'a, PrimitiveLiteral>,
             rows: u64,
         ) {
             let total = rows_of.entry(value).or_insert(0);
@@ -159,17 +160,22 @@ impl BoundsIndex {
                 continue;
             }
             // Bounds of another class than the others', or out of order, are tested as before.
-            let ordered = [domain.lower, domain.upper]
+            let ordered = [&domain.lower, &domain.upper]
                 .into_iter()
                 .flatten()
                 .all(|bound| *class_of_bounds.get_or_insert(class(bound)) == class(bound))
-                && domain
-                    .lower
-                    .zip(domain.upper)
+                && (domain.lower.as_ref())
+                    .zip(domain.upper.as_ref())
                     .is_none_or(|(lower, upper)| order(lower, upper) != Ordering::Greater);
             if !ordered {
                 tested.push(Arc::clone(file));
                 continue;
+            }
+            if !domain.null
+                && let (Some(lower), Some(upper)) = (&domain.lower, &domain.upper)
+                && order(lower, upper) == Ordering::Equal
+            {
+                add(&mut single, lower.clone(), rows);
             }
             match domain.lower {
                 Some(lower) => add(&mut lowers, lower, rows),
@@ -177,12 +183,6 @@ impl BoundsIndex {
             }
             if let Some(upper) = domain.upper {
                 add(&mut uppers, upper, rows);
-            }
-            if !domain.null
-                && let (Some(lower), Some(upper)) = (domain.lower, domain.upper)
-                && order(lower, upper) == Ordering::Equal
-            {
-                add(&mut single, lower, rows);
             }
         }
         Self {

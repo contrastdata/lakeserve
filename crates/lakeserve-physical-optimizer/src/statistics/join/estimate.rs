@@ -155,6 +155,9 @@ pub(crate) struct Joined {
     /// so that a join that keeps a fraction of a row in expectation tells how far below one row
     /// it is. A join above it keeps that fraction of the rows its count gives it.
     pub expected: f64,
+    /// The pairs of rows that the join's equalities are expected to match, which its filter
+    /// reads: more than `expected` where the filter drops some, and `expected` without one.
+    pub pairs: f64,
     /// The statistics of the columns of both sides (of the outer side for a semi or anti join).
     pub columns: Vec<ColumnStatistics>,
 }
@@ -279,6 +282,7 @@ pub(crate) fn join_statistics(
         rows,
         expected,
         columns,
+        ..
     } = joined;
     let (matched_rows, matched_expected, matched) = match join_type {
         JoinType::Inner => (rows, expected, columns.clone()),
@@ -310,6 +314,7 @@ pub(crate) fn join_statistics(
         return Some(Joined {
             rows,
             expected,
+            pairs: matched_expected,
             columns,
         });
     };
@@ -352,6 +357,7 @@ pub(crate) fn join_statistics(
     Some(Joined {
         rows: filtered,
         expected,
+        pairs: matched_expected,
         columns: scale_columns(&statistics, filtered, false).collect(),
     })
 }
@@ -430,6 +436,7 @@ fn equi_join_statistics(
             Joined {
                 rows,
                 expected,
+                pairs: expected,
                 columns,
             }
         }
@@ -479,6 +486,7 @@ fn equi_join_statistics(
             Joined {
                 rows,
                 expected,
+                pairs: expected,
                 columns,
             }
         }

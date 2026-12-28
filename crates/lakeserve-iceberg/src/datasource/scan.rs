@@ -535,7 +535,7 @@ impl IcebergScan {
         &self.table_uri
     }
 
-    pub(crate) fn iceberg_schema_version(&self) -> Option<(uuid::Uuid, i32)> {
+    pub(crate) fn schema_version(&self) -> Option<(uuid::Uuid, i32)> {
         Some((self.table_id.parse().ok()?, self.schema.schema_id()))
     }
 

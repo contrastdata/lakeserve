@@ -16,9 +16,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::arrow::datatypes::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use datafusion::catalog::Session;
-use datafusion::common::{DataFusionError, Result, not_impl_err, plan_err};
+use datafusion::common::{DataFusionError, Result, internal_err, not_impl_err, plan_err};
+use datafusion::execution::SessionState;
 use datafusion::logical_expr::{LogicalPlan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::prelude::SessionContext;
 use datafusion_expr::expr::Sort;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
@@ -36,6 +38,7 @@ use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_common_datafusion::variant::with_variant_extension_if_marked_storage;
 use lakeserve_data_source::options::ResolveOptions;
+use lakeserve_source::append::ProducerCheckpoint;
 use lakeserve_source::datasource::{
     DataSource, FileSample, OptionLayer, PhysicalSinkMode, SinkInfo, SinkMode, SourceInfo,
     find_path_in_options,
@@ -342,6 +345,38 @@ impl LakeSource for IcebergLakeSource {
         Ok(properties.into_iter().collect())
     }
 
+    fn owns_schema(&self) -> bool {
+        true
+    }
+
+    async fn producer_checkpoint(
+        &self,
+        ctx: &dyn Session,
+        info: SourceInfo,
+        producer: uuid::Uuid,
+    ) -> Result<Option<ProducerCheckpoint>> {
+        let Some(state) = ctx.as_any().downcast_ref::<SessionState>() else {
+            return internal_err!("producer checkpoints need a session state");
+        };
+        let Some((table, (uuid, _))) = info
+            .lakehouse_table
+            .as_ref()
+            .and_then(|table| Some((table.catalog_table(), table.schema_version?)))
+        else {
+            return internal_err!("producer checkpoints need a table of a catalog");
+        };
+        let properties = info
+            .options
+            .iter()
+            .find_map(|layer| match layer {
+                OptionLayer::TablePropertyList { items } => Some(items.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let ctx = SessionContext::new_with_state(state.clone());
+        crate::producer::checkpoint(&ctx, table, uuid, properties, producer).await
+    }
+
     async fn infer_metadata(
         &self,
         ctx: &dyn Session,
@@ -359,7 +394,7 @@ impl LakeSource for IcebergLakeSource {
         };
         Ok(LakeSourceMetadata {
             schema: scan.schema(),
-            iceberg_schema_version: scan.iceberg_schema_version(),
+            schema_version: scan.schema_version(),
             properties: vec![],
             partition_by: None,
         })
@@ -1085,9 +1120,7 @@ pub(crate) async fn plan_iceberg_write(
         return Err(replaced_table_error(&table_url));
     }
     if expected_table_uuid.is_some()
-        && let Some((_, schema_id)) = lakehouse_table
-            .as_ref()
-            .and_then(|t| t.iceberg_schema_version)
+        && let Some((_, schema_id)) = lakehouse_table.as_ref().and_then(|t| t.schema_version)
         && let Some(metadata) = table.as_ref().map(|t| t.metadata())
         && metadata.current_schema_id != schema_id
     {

@@ -37,6 +37,7 @@ use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan};
 use lakeserve_common_datafusion::statistics::decoded_size_estimate;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_execution::row_fetch::RowFetchExec;
+use lakeserve_physical_plan::reverse_runs::reads_backwards;
 
 use super::portability::{Split, entry, split};
 use crate::proto::scalar_subquery_value;
@@ -404,11 +405,14 @@ pub(super) fn leaf_qualifies<'a>(
     }
     let local = match split(plan.as_ref()) {
         Split::FileScan => {
-            // Regrouping files would break an ordering the scan promises across its files, or a
-            // limit it applies across them.
+            // Regrouping files would break an ordering the scan promises across its files, the
+            // order of a scan read backwards that an operator above reverses, or a limit it
+            // applies across them.
             return match parquet_scan(plan) {
                 Some((config, _))
-                    if config.output_ordering.is_empty() && config.limit.is_none() =>
+                    if config.output_ordering.is_empty()
+                        && !reads_backwards(config)
+                        && config.limit.is_none() =>
                 {
                     inputs.partitioned.push(PartitionedScan {
                         node: node_id(plan),

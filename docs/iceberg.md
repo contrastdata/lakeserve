@@ -95,6 +95,23 @@ for one store only. Reads of the tables of an `iceberg_rest` catalog with `vende
 true` use the credentials the catalog vends in the same way, unless the read gives its own. Any other option under `s3.`, `gcs.`, `adls.`, `azure.` or `client.` is an
 error. Writes with storage options are rejected.
 
+### Sorted tables
+
+A table with a sort order (`ALTER TABLE ... WRITE ORDERED BY`) writes each data file in that
+order, records it in the file's Parquet footer as sorting columns, and sets the file's
+`sort_order_id`. A query that orders the table by its leading sort columns with a `LIMIT`, in
+either direction, then reads the files in order and stops after the rows it needs, as
+[sorted Parquet files](sql-data-sources.md#sorted-files) do.
+
+Reads trust the footers, not `sort_order_id`, and check them against the row groups' statistics,
+so files that other engines wrote sorted also qualify when their footers declare it. Files whose
+rows do not follow the sort order, such as those a merge-on-read `UPDATE` writes in the order of
+its position deletes, have no `sort_order_id` and keep the sort. Files whose sort columns overlap
+keep the sort when they form more chains of files that do not overlap than the query's target
+partitions. Only identity sort fields on top-level columns are recorded in footers. Files that
+earlier versions of Lakeserve wrote declare no sorting columns;
+[`rewrite_data_files`](#rewrite_data_files) rewrites them with them.
+
 ## Table properties
 
 Unless a row says otherwise, Lakeserve reads these standard Iceberg properties when it plans or

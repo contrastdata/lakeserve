@@ -10,14 +10,13 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::catalog::LakehouseTableBinding;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_source::append::ProducerBatch;
 
 use super::*;
-use crate::buffered_append::has_session_credentials;
 use crate::operations::write::table_writer::file_close_threshold;
 use crate::physical_plan::IcebergWriterExec;
 use crate::physical_plan::action_schema::iceberg_action_schema;
 use crate::physical_plan::writer_completion::WriterCompletions;
-use crate::producer::ProducerBatch;
 use crate::properties::is_reserved_iceberg_table_property;
 
 #[cfg(test)]
@@ -175,7 +174,7 @@ fn write_properties(meta: &CommitMeta) -> Vec<&(String, String)> {
 }
 
 fn same_target(before: &LakehouseExecutionContext, after: &LakehouseExecutionContext) -> bool {
-    if has_session_credentials(before) || has_session_credentials(after) {
+    if before.has_session_credentials() || after.has_session_credentials() {
         return false;
     }
     if before == after {
@@ -189,7 +188,7 @@ fn same_target(before: &LakehouseExecutionContext, after: &LakehouseExecutionCon
     a.remote_signing_enabled == b.remote_signing_enabled
         && a.scan_planning_mode == b.scan_planning_mode
         && before.scan == after.scan
-        && before.iceberg_schema_version == after.iceberg_schema_version
+        && before.schema_version == after.schema_version
         && LakehouseTableBinding::from_execution(before).matches_access_context(after)
 }
 
@@ -225,7 +224,7 @@ fn buffered_writer(commit: &IcebergCommitExec) -> Result<BufferedWriter<'_>> {
         return internal_err!("buffered append has no catalog table identity");
     };
     if commit.output != CommandOutput::Appended
-        || has_session_credentials(table)
+        || table.has_session_credentials()
         || commit.snapshot_update_kind != SnapshotUpdateKind::FastAppend
         || commit.staged_table.is_some()
         || commit.expected_snapshot_id.is_some()

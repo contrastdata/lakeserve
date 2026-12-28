@@ -29,7 +29,9 @@ use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::collect_small_builds::CollectSmallBuilds;
 use crate::empty_inputs::PropagateEmptyInputs;
 use crate::explicit_repartition::RewriteExplicitRepartition;
-use crate::file_ordering::{BufferFileOrdering, DeclareFileOrdering, DropUnusedFileOrdering};
+use crate::file_ordering::{
+    BufferFileOrdering, DeclareFileOrdering, DropUnusedFileOrdering, ReverseFileOrdering,
+};
 use crate::filter_pushdown::PostFilterPushdown;
 pub use crate::filter_pushdown::prune_extrema;
 use crate::input_file_name::{
@@ -146,7 +148,9 @@ pub fn get_physical_optimizers(
     // and before the rules that choose how scans partition their output, which keep an ordered
     // scan's partitions: the enforcement of sorting then drops the sorts that the files' order
     // satisfies.
-    rules.push(Arc::new(DeclareFileOrdering));
+    rules.push(Arc::new(DeclareFileOrdering::new(
+        options.local_parallelism.is_some(),
+    )));
     rules.extend(options.before_requirements);
     rules.push(Arc::new(OffsetSafeRequirements {
         local_parallelism: options.local_parallelism,
@@ -163,9 +167,15 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(HashJoinBuffering::new()));
     rules.push(Arc::new(LimitPushdown::new()));
     rules.push(Arc::new(TopKRepartition::new()));
+    // Once limits are pushed down, which bound what a scan read backwards holds of each run, and
+    // before projections are pushed into scans again, which could take the keys it reverses the
+    // runs by out of a scan whose order nothing above reads any more, or rules that move parts
+    // of the plan out of it (such as CTE bodies) run.
+    rules.push(Arc::new(ReverseFileOrdering));
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(PushdownSort::new()));
-    // After limits are pushed down, which bounds what a scan that a merge reads in order buffers.
+    // After limits are pushed down, which bounds what a scan that a merge reads in order buffers,
+    // forwards or backwards.
     rules.push(Arc::new(BufferFileOrdering));
     rules.extend(options.before_filter_pushdown);
     rules.push(Arc::new(EnsureCooperative::new()));

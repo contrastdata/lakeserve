@@ -32,6 +32,7 @@ pub mod product;
 pub mod regr;
 pub mod schema_of_variant_agg;
 pub mod skewness;
+pub mod sum_subtotals;
 pub mod theta_sketch;
 pub mod try_avg;
 pub mod tuple_sketch;

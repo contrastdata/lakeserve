@@ -2,6 +2,7 @@
 //! catalog commands, lake procedures, scalar subqueries evaluated one at a time and data sources
 //! wrapped for the plans sent to workers.
 
+pub mod append;
 pub mod barrier;
 pub mod catalog_command;
 pub mod coalesce;
@@ -13,6 +14,7 @@ pub mod monotonic_id;
 pub mod range;
 pub mod remote_checkpoint;
 pub mod repartition;
+pub mod reverse_runs;
 pub mod schema_pivot;
 pub mod serial_subqueries;
 pub mod show_string;

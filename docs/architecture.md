@@ -56,6 +56,31 @@ fn main() -> std::process::ExitCode {
 
 Unregistered custom operators stay on the coordinator. Give each custom operator a unique name.
 
+### Sources that take appends
+
+A table format that commits its own writes can use the server's [insert buffer](ingest.md).
+It needs three things:
+
+1. An `AppendTable` (`lakeserve-source`), whose `append` commits a stream of rows and returns
+   the commit's ID.
+2. A `create_writer` that returns `AppendNode::try_new(info, table)?.into_plan()`
+   (`lakeserve-logical-plan`).
+3. A `LakeSource` whose `infer_metadata` sets `schema_version`: the table's UUID and the ID of its
+   schema. Return `true` from `owns_schema` if the catalog also lists the table's columns.
+
+`INSERT ... VALUES` and `/v1/ingest` rows from many clients then share commits, and the
+`lakeserve.ingest.*` table properties set the batching. `INSERT ... SELECT` streams the query's rows
+into one commit. The coordinator runs `append`, while workers can run the query. Other write modes
+fail.
+
+Everyone whose rows are in a commit gets its result, so `append` must commit all of the rows or
+none, check that the table was not replaced, and report an unknown outcome as
+`CommitStateUnknownError`. Its documentation has the full contract. To support
+[producer retries](ingest.md#producer-retries), also implement `producer_checkpoint` and advance
+the producers in the same commit. Backlog pressure from small files applies only to Iceberg tables.
+A source can refuse a commit with `UnavailableError`, which asks clients to retry. See the
+[integration test](../crates/lakeserve/tests/source_appends.rs).
+
 ## A query, end to end
 
 1. **Process.** `Server::run` in `crates/lakeserve/src/lib.rs` parses the command line

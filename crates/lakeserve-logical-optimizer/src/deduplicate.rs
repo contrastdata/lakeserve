@@ -247,7 +247,7 @@ fn cheap_scalar(expr: &Expr) -> bool {
     .is_ok_and(|expensive_expression| !expensive_expression)
 }
 
-fn repeatable_scalar(expr: &Expr) -> bool {
+pub(super) fn repeatable_scalar(expr: &Expr) -> bool {
     // This traversal does not inspect the unchanged subtree below the grouping.
     expr.exists(|expr| {
         Ok(expr.is_volatile_node()
@@ -286,7 +286,7 @@ fn contains_float(data_type: &DataType) -> bool {
     }
 }
 
-fn same_fields(left: &DFSchema, right: &DFSchema) -> bool {
+pub(super) fn same_fields(left: &DFSchema, right: &DFSchema) -> bool {
     left.iter().eq(right.iter()) && left.metadata() == right.metadata()
 }
 

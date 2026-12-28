@@ -54,6 +54,24 @@ fn test_round_trip_vector_avg_udaf() -> Result<()> {
 }
 
 #[test]
+fn test_round_trip_sum_subtotals() -> Result<()> {
+    let f = SumSubtotals::udaf();
+    let decoded = round_trip_udaf(f.as_ref().clone())?;
+    assert_eq!(decoded, f);
+    let registration = |function: &AggregateUDF| {
+        let mut state = Fingerprinter::part();
+        function.fingerprint_registration(&mut state);
+        state.finish()
+    };
+    assert_eq!(registration(&decoded), registration(&f));
+    assert_eq!(registration(&SumSubtotals::udaf()), registration(&f));
+    let ty = DataType::Decimal128(25, 2);
+    assert_eq!(decoded.return_type(std::slice::from_ref(&ty))?, ty);
+    assert!(decoded.return_type(&[DataType::Float64]).is_err());
+    Ok(())
+}
+
+#[test]
 fn test_round_trip_vector_sum_udaf() -> Result<()> {
     let decoded = round_trip_udaf(AggregateUDF::from(VectorSum::new()))?;
 

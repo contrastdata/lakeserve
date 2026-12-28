@@ -10,7 +10,8 @@ before its rows are in the table.
 
 An insert is buffered when all of these hold:
 
-- it appends to an Iceberg table of a catalog that exists when the statement runs;
+- it appends to an existing Iceberg table of a catalog, or to a table of a source that
+  [takes appends](architecture.md#sources-that-take-appends);
 - its rows come with the statement: `VALUES`, or a Spark Connect client's local relation
   (`spark.createDataFrame(...).writeTo(...).append()`), not a query over tables;
 - it has no write options of its own and its table does not use session-scoped storage credentials;
@@ -83,7 +84,7 @@ TBLPROPERTIES (
 );
 ```
 
-| Iceberg table property | When unset | Meaning |
+| Table property | When unset | Meaning |
 |---|---|---|
 | `lakeserve.ingest.batch-wait-ms` | Server spacing | Wait from the oldest waiting statement, including the first after idle. Zero allows an immediate commit. |
 | `lakeserve.ingest.write-bytes` | Server policy | Start writing files at this many fitted Arrow bytes. Zero keeps writing and publishing in one job. |

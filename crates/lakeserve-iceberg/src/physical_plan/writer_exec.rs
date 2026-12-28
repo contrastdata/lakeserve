@@ -67,7 +67,7 @@ use crate::physical_plan::merge_row_projection::IcebergMergeRowProjection;
 use crate::physical_plan::position_delete_writer::PositionDeleteAccumulator;
 use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::write_requirements::{
-    WriteDistribution, WriteKey, WriteRequirements, key_exprs, sort_exprs,
+    DataFileOrder, WriteDistribution, WriteKey, WriteRequirements, key_exprs, sort_exprs,
 };
 use crate::physical_plan::write_statistics::WriterSketches;
 use crate::physical_plan::writer_store::WriterStore;
@@ -581,6 +581,8 @@ impl ExecutionPlan for IcebergWriterExec {
         let delete_target_file_size_bytes = self.delete_target_file_size_bytes;
         let metrics = self.metrics.clone();
         let fanout = self.options.requirements.fanout;
+        let file_order =
+            DataFileOrder::new(&self.options.requirements.ordering, &self.write_context);
         let encoders = row_group_encoders(
             &self.write_context,
             &self.options.requirements,
@@ -682,7 +684,8 @@ impl ExecutionPlan for IcebergWriterExec {
                 table_schema: table_schema.clone(),
                 writer_properties: parquet_properties.clone(),
                 target_file_size_bytes,
-                sort_order_id: Some(write_context.sort_order.order_id as i32),
+                sort_order_id: file_order.sort_order_id,
+                sorted_by: file_order.sorted_by.clone().into(),
                 iceberg_schema: Arc::new(iceberg_schema.clone()),
                 partition_spec: write_context.unbound_writer_partition_spec(),
                 variant_shredding,

@@ -412,13 +412,13 @@ impl IcebergScan {
         snapshot_files: &SnapshotFiles,
         cache: &IcebergMetadataCache,
     ) -> Option<Arc<BoundsIndex>> {
-        if let Some(kept) = snapshot_files.bounds_index(field_id) {
-            return kept;
-        }
         let primitive = match self.schema.field_by_id(field_id)?.field_type.as_ref() {
             Type::Primitive(primitive) => primitive.clone(),
             _ => return None,
         };
+        if let Some(kept) = snapshot_files.bounds_index(field_id, &primitive) {
+            return kept;
+        }
         let partitioned = snapshot_files.data_manifests().iter().any(|manifest| {
             self.partition_specs
                 .iter()
@@ -431,7 +431,7 @@ impl IcebergScan {
                 })
         });
         if partitioned {
-            snapshot_files.keep_bounds_index(field_id, None);
+            snapshot_files.keep_bounds_index(field_id, primitive, None);
             return None;
         }
         let mut manifests = Vec::with_capacity(snapshot_files.data_manifests().len());
@@ -445,7 +445,7 @@ impl IcebergScan {
         let index = Arc::new(BoundsIndex::new(files, field_id, &primitive));
         // An index too large to keep answers the values it was built for.
         let kept = (index.bytes() <= MAX_INDEX_BYTES).then(|| Arc::clone(&index));
-        snapshot_files.keep_bounds_index(field_id, kept);
+        snapshot_files.keep_bounds_index(field_id, primitive, kept);
         Some(index)
     }
 

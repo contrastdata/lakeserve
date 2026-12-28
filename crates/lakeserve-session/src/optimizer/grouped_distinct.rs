@@ -196,7 +196,7 @@ fn grouping_distinct_counts(aggregate: &Aggregate) -> Vec<Option<usize>> {
 
 /// The distinct values that the Iceberg statistics count of a column of `plan`, where the column
 /// is read from an Iceberg table that records them.
-fn column_distinct_count(plan: &LogicalPlan, column: &Column) -> Option<usize> {
+pub(super) fn column_distinct_count(plan: &LogicalPlan, column: &Column) -> Option<usize> {
     let (scan, index) = scan_column(plan, column)?;
     let source = scan.source.downcast_ref::<IcebergTableSource>()?;
     source

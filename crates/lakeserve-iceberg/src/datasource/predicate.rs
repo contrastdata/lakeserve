@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use datafusion::functions::core::getfield::GetFieldFunc;
 use datafusion::functions::math::nans::IsNanFunc;
@@ -10,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::spec::manifest_list::FieldSummary;
 use crate::spec::{
-    DataFile, Literal, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, Transform, Type,
+    DataFile, Datum, Literal, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, Transform,
+    Type,
 };
 use crate::utils::conversions::scalar_to_primitive_literal;
 use crate::utils::transform::apply_transform;
@@ -544,10 +547,11 @@ struct Domain {
     ordinary: bool,
 }
 
-/// What a file may hold of a column by its metrics, as [`Domain`], with the file's bounds.
+/// What a file may hold of a column by its metrics, as [`Domain`], with the file's bounds in the
+/// units of the column's type.
 pub(crate) struct FileDomain<'a> {
-    pub(crate) lower: Option<&'a PrimitiveLiteral>,
-    pub(crate) upper: Option<&'a PrimitiveLiteral>,
+    pub(crate) lower: Option<Cow<'a, PrimitiveLiteral>>,
+    pub(crate) upper: Option<Cow<'a, PrimitiveLiteral>>,
     pub(crate) null: bool,
     pub(crate) nan: bool,
     pub(crate) ordinary: bool,
@@ -567,17 +571,12 @@ impl<'a> FileDomain<'a> {
         let ordinary = nulls
             .zip(nans)
             .is_none_or(|(nulls, nans)| nulls.saturating_add(nans) < file.record_count);
+        let bound = |bounds: &'a HashMap<i32, Datum>| {
+            primitive.in_units(bounds.get(&id).map(|d| &d.literal).filter(|v| !nan(v))?)
+        };
         Self {
-            lower: file
-                .lower_bounds
-                .get(&id)
-                .map(|d| &d.literal)
-                .filter(|v| !nan(v)),
-            upper: file
-                .upper_bounds
-                .get(&id)
-                .map(|d| &d.literal)
-                .filter(|v| !nan(v)),
+            lower: bound(&file.lower_bounds),
+            upper: bound(&file.upper_bounds),
             null: nulls != Some(0),
             nan: nans != Some(0),
             ordinary,
@@ -590,8 +589,8 @@ impl Domain {
     fn file(file: &DataFile, id: i32, primitive: &PrimitiveType) -> Self {
         let domain = FileDomain::of(file, id, primitive);
         Self {
-            lower: domain.lower.cloned(),
-            upper: domain.upper.cloned(),
+            lower: domain.lower.map(Cow::into_owned),
+            upper: domain.upper.map(Cow::into_owned),
             null: domain.null,
             nan: domain.nan,
             ordinary: domain.ordinary,
