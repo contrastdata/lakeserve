@@ -201,6 +201,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Join pruning no longer reports files or bytes saved by a rewrite that failed the plan
   sanity check. [`EXPLAIN ANALYZE` and the counters](docs/monitoring.md#join-pruning)
   show how long probe scan checks took and when the cost cutoff kept a scan intact.
+- When several reads of the same ranges of a local file finished at the same moment, the server could
+  keep what they read. It held that memory until it restarted, and a later read of the same
+  ranges returned the old bytes if the file had been replaced in place.
+
 - Query history recorded the rows of an operator whose row counters another operator of the same
   plan also holds, as a scan and the copy of it that planning runs apart do (the join reorder
   copies the scan of a dimension's filtered keys below an aggregation that way): each counted the

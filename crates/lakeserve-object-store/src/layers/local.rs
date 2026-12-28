@@ -63,20 +63,26 @@ impl fmt::Debug for Reads {
 struct Joined<'a> {
     reads: &'a Reads,
     key: ReadKey,
-    read: DiskRead,
+    /// The read, until this reader leaves it.
+    read: Option<DiskRead>,
 }
 
 impl Drop for Joined<'_> {
     fn drop(&mut self) {
         let mut reads = self.reads.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(read) = self.read.take() else {
+            return;
+        };
         // The map and this reader hold the read: no other reader is waiting for it.
-        if reads
-            .get(&self.key)
-            .is_some_and(|read| read.ptr_eq(&self.read))
-            && self.read.strong_count() == Some(2)
+        if reads.get(&self.key).is_some_and(|held| held.ptr_eq(&read))
+            && read.strong_count() == Some(2)
         {
             reads.remove(&self.key);
         }
+        // Let go while the map is locked: of two readers that leave at once, the second would
+        // still count the first, and neither would forget the read.
+        drop(read);
+        drop(reads);
     }
 }
 
@@ -100,9 +106,9 @@ impl Reads {
         let joined = Joined {
             reads: self,
             key,
-            read,
+            read: Some(read.clone()),
         };
-        let bytes = joined.read.clone().await;
+        let bytes = read.await;
         drop(joined);
         bytes.map(|bytes| bytes.as_ref().clone())
     }
@@ -627,6 +633,24 @@ mod tests {
                     .read_cached(&location, &[(4 << 20) - 1..(4 << 20) + 1])
                     .is_none()
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn readers_that_leave_a_read_at_once_forget_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = file(dir.path(), &[7; 64]);
+        let files = Arc::new(LocalFiles::new());
+        let path = files.inner.path_to_filesystem(&location).unwrap();
+        for round in 0..500 {
+            let reads = (0..8).map(|_| {
+                let (files, path) = (Arc::clone(&files), path.clone());
+                tokio::spawn(async move { files.reads.read(path, &[0..64]).await })
+            });
+            for read in futures::future::join_all(reads).await {
+                assert_eq!(read.unwrap().unwrap()[0].as_ref(), &[7; 64]);
+            }
+            assert!(files.reads.0.lock().unwrap().is_empty(), "round {round}");
         }
     }
 
