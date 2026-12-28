@@ -894,6 +894,12 @@ async fn deletes_apply_to_files_of_a_date_since_promoted() -> Result<()> {
 /// rows of. Reads the rows left.
 #[tokio::test]
 async fn equality_deletes_apply_across_the_buckets_of_a_promoted_date() -> Result<()> {
+    bucketed_by_a_promoted_date(true).await?;
+    // No file is in the bucket of the newer deletes: only the old one has their manifest read.
+    bucketed_by_a_promoted_date(false).await
+}
+
+async fn bucketed_by_a_promoted_date(newer_data: bool) -> Result<()> {
     use datafusion::arrow::array::{
         ArrayRef, Date32Array, Int64Array, RecordBatch, TimestampMicrosecondArray,
     };
@@ -961,7 +967,7 @@ async fn equality_deletes_apply_across_the_buckets_of_a_promoted_date() -> Resul
     let mut deleted_before = Manifest::new(ManifestContentType::Deletes, 1, 2)
         .with(write(deletes, "eq-old.parquet", old, vec![1], days(vec![day])).await?);
     deleted_before.schema = Some(dates.clone());
-    let manifests = vec![
+    let mut manifests = vec![
         before,
         deleted_before,
         Manifest::new(ManifestContentType::Data, 1, 3).with(
@@ -986,6 +992,9 @@ async fn equality_deletes_apply_across_the_buckets_of_a_promoted_date() -> Resul
             .await?,
         ),
     ];
+    if !newer_data {
+        manifests.remove(2);
+    }
     commit(&mut scan, &store, manifests).await?;
 
     let (context, cache) = session(&store, &scan);
@@ -993,14 +1002,17 @@ async fn equality_deletes_apply_across_the_buckets_of_a_promoted_date() -> Resul
         let midnight = i64::from(day) * DAY;
         lit(ScalarValue::TimestampMicrosecond(Some(midnight), None))
     };
-    for (filters, expected) in [
+    for (filters, mut expected) in [
         (vec![], vec![3, 4, 5]),
         (vec![col("d").eq(at(day))], vec![3, 4, 5]),
         (vec![col("d").eq(at(other))], vec![]),
         (vec![col("id").eq(lit(2_i64))], vec![]),
     ] {
+        if !newer_data {
+            expected.retain(|id| *id != 5);
+        }
         let (planned, index) = planned_and_expected(&scan, &context, &cache, &filters).await?;
-        assert_eq!(planned, index, "{filters:?}");
+        assert_eq!(planned, index, "{newer_data} {filters:?}");
         let state = context.state();
         let plan = scan
             .create_physical_plan(&state, Some(&vec![0]), &filters, None, None)
@@ -1011,7 +1023,7 @@ async fn equality_deletes_apply_across_the_buckets_of_a_promoted_date() -> Resul
             ids.extend_from_slice(column.expect("ids").values());
         }
         ids.sort_unstable();
-        assert_eq!(ids, expected, "{filters:?}");
+        assert_eq!(ids, expected, "{newer_data} {filters:?}");
     }
     Ok(())
 }

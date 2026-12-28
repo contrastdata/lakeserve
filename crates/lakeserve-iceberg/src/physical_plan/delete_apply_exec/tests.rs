@@ -665,7 +665,7 @@ async fn equality_deletes_of_days_apply_to_the_timestamps_they_became() -> Resul
         let bytes = writer.into_inner()?;
         let path = "file:///table/data/eq.parquet";
         let data_file = serde_json::from_value(serde_json::json!({
-            "content": "EQUALITY_DELETES", "file_path": path, "file_format": "PARQUET",
+            "content": "EQUALITYDELETES", "file_path": path, "file_format": "PARQUET",
             "partition": [], "record_count": batch.num_rows(),
             "file_size_in_bytes": bytes.len(), "partition_spec_id": 0, "equality_ids": [1]
         }))
