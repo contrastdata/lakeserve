@@ -12,6 +12,7 @@
 //! Anything the decision cannot read, such as a spec, a type or a bound it does not know, keeps
 //! the manifest.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,10 +20,10 @@ use std::sync::Arc;
 use ordered_float::OrderedFloat;
 
 use crate::datasource::predicate::compare;
-use crate::spec::delete_index::PartitionKey;
+use crate::spec::delete_index::{PartitionKey, PartitionKeys};
 use crate::spec::manifest_list::FieldSummary;
 use crate::spec::types::{Literal, PrimitiveLiteral, PrimitiveType, Type};
-use crate::spec::{DataFile, ManifestFile, PartitionSpec, Schema};
+use crate::spec::{DataFile, ManifestFile, PartitionField, PartitionSpec, Schema, Transform};
 
 /// How many partition values a scan compares with the summaries of delete manifests that span
 /// several partitions before it keeps the rest unchecked. The budget bounds the check at about
@@ -34,6 +35,8 @@ pub(crate) struct SelectedPartitions<'a> {
     specs: HashMap<i32, &'a PartitionSpec>,
     schema: &'a Schema,
     history: &'a [Schema],
+    /// The keys of the table's partitions.
+    partition_keys: &'a PartitionKeys,
     /// The lowest data sequence number of any selected file.
     min_sequence_number: i64,
     by_spec: HashMap<i32, SpecPartitions<'a>>,
@@ -43,12 +46,29 @@ pub(crate) struct SelectedPartitions<'a> {
 struct SpecPartitions<'a> {
     /// The lowest data sequence number of the spec's selected files.
     min_sequence_number: i64,
+    /// The types of the partition fields that identify a column, by position.
+    identities: Vec<Option<&'a PrimitiveType>>,
     /// Each distinct tuple, with the lowest data sequence number of its files.
-    tuples: Vec<(&'a [Option<Literal>], i64)>,
+    tuples: Vec<(Vec<TupleValue<'a>>, i64)>,
     /// The index in `tuples` of each tuple, by its canonical encoding.
     keys: HashMap<PartitionKey, usize>,
     /// For each partition field, the range of the tuples' values.
     ranges: Vec<ValueRange>,
+}
+
+/// One value of a selected tuple in the units of its column's type, which a manifest older than
+/// the promotion of a date does not have it in; `Err` if the type cannot represent it.
+type TupleValue<'a> = std::result::Result<Option<Cow<'a, Literal>>, ()>;
+
+fn tuple_value<'a>(value: Option<&'a Literal>, identity: Option<&PrimitiveType>) -> TupleValue<'a> {
+    match (value, identity) {
+        (Some(Literal::Primitive(literal)), Some(primitive)) => match primitive.in_units(literal) {
+            Some(Cow::Owned(literal)) => Ok(Some(Cow::Owned(Literal::Primitive(literal)))),
+            Some(Cow::Borrowed(_)) => Ok(value.map(Cow::Borrowed)),
+            None => Err(()),
+        },
+        _ => Ok(value.map(Cow::Borrowed)),
+    }
 }
 
 /// The values of one partition field among selected tuples.
@@ -116,7 +136,12 @@ impl<'a> SelectedPartitions<'a> {
         partition_specs: &'a [PartitionSpec],
         schema: &'a Schema,
         history: &'a [Schema],
+        partition_keys: &'a PartitionKeys,
     ) -> Self {
+        let specs: HashMap<i32, &PartitionSpec> = partition_specs
+            .iter()
+            .map(|spec| (spec.spec_id(), spec))
+            .collect();
         let mut by_spec = HashMap::<i32, SpecPartitions>::new();
         let mut min_sequence_number = i64::MAX;
         for (file, sequence_number) in files {
@@ -125,12 +150,27 @@ impl<'a> SelectedPartitions<'a> {
                 .entry(file.partition_spec_id)
                 .or_insert_with(|| SpecPartitions {
                     min_sequence_number: i64::MAX,
+                    identities: specs
+                        .get(&file.partition_spec_id)
+                        .map_or_else(Vec::new, |spec| {
+                            (spec.fields().iter())
+                                .map(|field| {
+                                    if field.transform != Transform::Identity {
+                                        return None;
+                                    }
+                                    match source_type(field, schema, history)? {
+                                        Type::Primitive(primitive) => Some(primitive),
+                                        _ => None,
+                                    }
+                                })
+                                .collect()
+                        }),
                     tuples: Vec::new(),
                     keys: HashMap::new(),
                     ranges: Vec::new(),
                 });
             spec.min_sequence_number = spec.min_sequence_number.min(*sequence_number);
-            let key = PartitionKey::new(file.partition_spec_id, &file.partition);
+            let key = partition_keys.of(file);
             match spec.keys.get(&key) {
                 Some(&index) => {
                     let lowest = &mut spec.tuples[index].1;
@@ -138,24 +178,30 @@ impl<'a> SelectedPartitions<'a> {
                 }
                 None => {
                     spec.keys.insert(key, spec.tuples.len());
-                    spec.tuples.push((&file.partition, *sequence_number));
-                    if spec.ranges.len() < file.partition.len() {
-                        spec.ranges
-                            .resize_with(file.partition.len(), ValueRange::default);
+                    let tuple = (file.partition.iter().enumerate())
+                        .map(|(index, value)| {
+                            let identity = spec.identities.get(index).copied().flatten();
+                            tuple_value(value.as_ref(), identity)
+                        })
+                        .collect::<Vec<_>>();
+                    if spec.ranges.len() < tuple.len() {
+                        spec.ranges.resize_with(tuple.len(), ValueRange::default);
                     }
-                    for (range, value) in spec.ranges.iter_mut().zip(&file.partition) {
-                        range.add(value.as_ref());
+                    for (range, value) in spec.ranges.iter_mut().zip(&tuple) {
+                        match value {
+                            Ok(value) => range.add(value.as_deref()),
+                            Err(()) => range.unknown = true,
+                        }
                     }
+                    spec.tuples.push((tuple, *sequence_number));
                 }
             }
         }
         Self {
-            specs: partition_specs
-                .iter()
-                .map(|spec| (spec.spec_id(), spec))
-                .collect(),
+            specs,
             schema,
             history,
+            partition_keys,
             min_sequence_number,
             by_spec,
         }
@@ -203,25 +249,22 @@ impl<'a> SelectedPartitions<'a> {
         else {
             return true;
         };
-        let fields = spec
-            .fields()
-            .iter()
-            .zip(summaries)
-            .map(|(field, summary)| {
-                let result_type = field.source_id().ok().and_then(|source_id| {
-                    let source = std::iter::once(self.schema)
-                        .chain(self.history.iter().rev())
-                        .find_map(|schema| schema.field_by_id(source_id))?;
-                    match field.transform.result_type(&source.field_type).ok()? {
-                        Type::Primitive(primitive) => Some(primitive),
-                        _ => None,
-                    }
-                });
-                result_type.map_or_else(SummaryRange::unknown, |primitive| {
-                    SummaryRange::new(summary, &primitive)
+        let fields =
+            spec.fields()
+                .iter()
+                .zip(summaries)
+                .map(|(field, summary)| {
+                    let result_type = source_type(field, self.schema, self.history).and_then(
+                        |source| match field.transform.result_type(source).ok()? {
+                            Type::Primitive(primitive) => Some(primitive),
+                            _ => None,
+                        },
+                    );
+                    result_type.map_or_else(SummaryRange::unknown, |primitive| {
+                        SummaryRange::new(summary, &primitive)
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
+                .collect::<Vec<_>>();
         if fields
             .iter()
             .zip(&selected.ranges)
@@ -234,7 +277,7 @@ impl<'a> SelectedPartitions<'a> {
             let values = (fields.iter())
                 .map(|field| field.lower.clone().map(Literal::Primitive))
                 .collect::<Vec<_>>();
-            let key = PartitionKey::new(manifest.partition_spec_id, &values);
+            let key = (self.partition_keys).key(manifest.partition_spec_id, &values);
             if let Some(&index) = selected.keys.get(&key)
                 && selected.tuples[index].1 <= manifest.sequence_number
             {
@@ -264,9 +307,26 @@ impl<'a> SelectedPartitions<'a> {
                 && fields
                     .iter()
                     .zip(tuple.iter())
-                    .all(|(field, value)| field.contains(value.as_ref()))
+                    .all(|(field, value)| match value {
+                        Ok(value) => field.contains(value.as_deref()),
+                        Err(()) => true,
+                    })
         })
     }
+}
+
+/// The type of the column that the partition field `field` is derived from: the one of `schema`,
+/// or else of the latest of `history` that has it.
+fn source_type<'a>(
+    field: &PartitionField,
+    schema: &'a Schema,
+    history: &'a [Schema],
+) -> Option<&'a Type> {
+    let source_id = field.source_id().ok()?;
+    std::iter::once(schema)
+        .chain(history.iter().rev())
+        .find_map(|schema| schema.field_by_id(source_id))
+        .map(|source| source.field_type.as_ref())
 }
 
 /// Whether the manifest list does not say that `manifest` has no live entries, as Iceberg
@@ -500,7 +560,7 @@ mod tests {
 
     fn may_apply(files: &[(Arc<DataFile>, i64)], manifests: &[ManifestFile]) -> Vec<bool> {
         let (schema, specs) = table();
-        SelectedPartitions::new(files, &specs, &schema, &[])
+        SelectedPartitions::new(files, &specs, &schema, &[], &PartitionKeys::default())
             .may_apply(&manifests.iter().collect::<Vec<_>>())
     }
 
@@ -707,7 +767,8 @@ mod tests {
         ];
         for (index, (file, manifest, expected)) in cases.into_iter().enumerate() {
             let files = [file];
-            let selected = SelectedPartitions::new(&files, &specs, &schema, &[]);
+            let keys = PartitionKeys::default();
+            let selected = SelectedPartitions::new(&files, &specs, &schema, &[], &keys);
             assert_eq!(selected.may_apply(&[&manifest]), [expected], "case {index}");
         }
     }
@@ -734,7 +795,8 @@ mod tests {
             at(5, -0.0, 0.0),
         ];
         let (schema, specs) = table();
-        let selected = SelectedPartitions::new(&files, &specs, &schema, &[]);
+        let keys = PartitionKeys::default();
+        let selected = SelectedPartitions::new(&files, &specs, &schema, &[], &keys);
         let manifests = manifests.iter().collect::<Vec<_>>();
         assert_eq!(
             selected.may_apply_within(&manifests, 0),
@@ -745,7 +807,8 @@ mod tests {
             data(Some(PrimitiveLiteral::Int(5)), Some(0.0), 1),
             data(Some(PrimitiveLiteral::Long(7)), Some(0.0), 1),
         ];
-        let selected = SelectedPartitions::new(&files, &specs, &schema, &[]);
+        let keys = PartitionKeys::default();
+        let selected = SelectedPartitions::new(&files, &specs, &schema, &[], &keys);
         assert_eq!(
             selected.may_apply_within(&manifests, 0),
             [true, false, false, true]
@@ -755,7 +818,8 @@ mod tests {
             data(Some(PrimitiveLiteral::String("6".into())), Some(0.0), 1),
             data(Some(PrimitiveLiteral::Long(5)), Some(0.0), 1),
         ];
-        let selected = SelectedPartitions::new(&files, &specs, &schema, &[]);
+        let keys = PartitionKeys::default();
+        let selected = SelectedPartitions::new(&files, &specs, &schema, &[], &keys);
         assert_eq!(
             selected.may_apply_within(&manifests, 0),
             [true, true, true, true]
@@ -787,7 +851,8 @@ mod tests {
         };
         let manifests = [even(10), even(20), even(21)];
         let (schema, specs) = table();
-        let selected = SelectedPartitions::new(&files, &specs, &schema, &[]);
+        let keys = PartitionKeys::default();
+        let selected = SelectedPartitions::new(&files, &specs, &schema, &[], &keys);
         let manifests = manifests.iter().collect::<Vec<_>>();
         assert_eq!(selected.may_apply(&manifests), [false, false, true]);
         // Each exact check compares two fields of 100 tuples; the second is past the budget.
@@ -826,7 +891,8 @@ mod tests {
             .collect::<Vec<_>>();
         let manifests = manifests.iter().collect::<Vec<_>>();
         let (schema, specs) = table();
-        let selected = SelectedPartitions::new(&files, &specs, &schema, &[]);
+        let keys = PartitionKeys::default();
+        let selected = SelectedPartitions::new(&files, &specs, &schema, &[], &keys);
         for budget in [1 << 20, 1 << 22, 1 << 24, usize::MAX] {
             let start = std::time::Instant::now();
             let kept = selected

@@ -198,7 +198,7 @@ fn generate_options_struct(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(quote! {
-        #[derive(Debug, Clone)]
+        #[derive(Debug, Clone, PartialEq)]
         pub struct #struct_name {
             #(#fields)*
         }

@@ -34,6 +34,14 @@ impl ClientUserDefinedTypes {
         }
     }
 
+    /// Whether the session's client gave no user-defined type.
+    pub fn is_empty(&self) -> bool {
+        self.types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
     /// Whether the session's client gave the user-defined type of this UDT metadata.
     pub fn contains(&self, metadata: &str) -> bool {
         self.types

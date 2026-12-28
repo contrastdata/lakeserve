@@ -449,6 +449,13 @@ pub trait DataSource: Send + Sync {
         None
     }
 
+    /// Whether a logical plan over the source `a` that this data source created is the plan over
+    /// `b` as well: they agree in everything that planning can read of them. A data source that
+    /// cannot tell says no, and no plan of its reads is kept for later queries.
+    fn plans_alike(&self, _a: &Arc<dyn TableSource>, _b: &Arc<dyn TableSource>) -> bool {
+        false
+    }
+
     /// Infers the logical schema for planning without requiring callers to construct a read source.
     async fn infer_schema(&self, ctx: &dyn Session, info: SourceInfo) -> Result<SchemaRef> {
         Ok(self.create_source(ctx, info).await?.schema())
