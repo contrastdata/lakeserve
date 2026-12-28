@@ -16,6 +16,7 @@ use datafusion::parquet::schema::types::SchemaDescriptor;
 use datafusion_common::config::TableParquetOptions;
 use datafusion_common::parsers::CompressionTypeVariant;
 use datafusion_common::{DataFusionError, Result, plan_err};
+use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use futures::{StreamExt, TryStreamExt};
 use lakeserve_common_datafusion::scan::{
@@ -389,26 +390,33 @@ impl ReadFormat for ParquetReadFormat {
             .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
     }
 
-    async fn scan(&self, ctx: &dyn Session, mut input: ListingScanInput) -> Result<FileScanConfig> {
+    async fn plan_files(
+        &self,
+        ctx: &dyn Session,
+        url: &ObjectStoreUrl,
+        file_groups: Vec<FileGroup>,
+    ) -> Result<Vec<FileGroup>> {
+        let options = self.options.clone().into_table_options()?;
+        fail_for_encryption_factory(&options)?;
+        plan_parquet_files(
+            file_groups,
+            &ctx.runtime_env().object_store(url)?,
+            &file_metadata_cache_for(&ctx.runtime_env().cache_manager, url),
+            options.global.metadata_size_hint,
+            ctx.config_options().execution.meta_fetch_concurrency,
+            ParquetPlanning::default(),
+        )
+        .await
+    }
+
+    async fn scan(&self, ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig> {
         let options = self.options.clone().into_table_options()?;
         fail_for_encryption_factory(&options)?;
 
         let mut source =
             ParquetSource::new(input.schema).with_table_parquet_options(options.clone());
 
-        let metadata_cache =
-            file_metadata_cache_for(&ctx.runtime_env().cache_manager, &input.object_store_url);
         let store = ctx.runtime_env().object_store(&input.object_store_url)?;
-
-        input.file_groups = plan_parquet_files(
-            input.file_groups,
-            &store,
-            &metadata_cache,
-            options.global.metadata_size_hint,
-            ctx.config_options().execution.meta_fetch_concurrency,
-            ParquetPlanning::default(),
-        )
-        .await?;
         let reader_factory = parquet_reader_factory(
             ctx.config(),
             &input.object_store_url,

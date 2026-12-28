@@ -89,7 +89,20 @@ pub trait ReadFormat: Any + Debug + Send + Sync + 'static {
         })
     }
 
-    /// Build a scan configuration for listing reads.
+    /// Attaches to the listed files what planning reads of them for any scan, such as their row
+    /// groups. It depends on the files and this format alone, not on what a query reads of them,
+    /// so the listing planner keeps the result for later scans of the same files.
+    async fn plan_files(
+        &self,
+        ctx: &dyn Session,
+        url: &ObjectStoreUrl,
+        file_groups: Vec<FileGroup>,
+    ) -> Result<Vec<FileGroup>> {
+        let _ = (ctx, url);
+        Ok(file_groups)
+    }
+
+    /// Build a scan configuration for listing reads, of files that [`Self::plan_files`] planned.
     async fn scan(&self, ctx: &dyn Session, input: ListingScanInput) -> Result<FileScanConfig>;
 
     /// Whether validating an explicit schema requires the physical file schema.
