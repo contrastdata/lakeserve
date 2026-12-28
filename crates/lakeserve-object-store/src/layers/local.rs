@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod walk;
+
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -282,6 +285,12 @@ impl ObjectStore for LocalFiles {
         self.inner.delete_stream(locations)
     }
 
+    #[cfg(unix)]
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        walk::list(&self.inner, prefix)
+    }
+
+    #[cfg(not(unix))]
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         self.inner.list(prefix)
     }
