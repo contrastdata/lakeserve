@@ -488,17 +488,19 @@ struct TopNFacts {
 }
 
 impl TopNFiles {
-    fn facts(&self, file: &DataFile, floating: bool) -> TopNFacts {
+    fn facts(&self, file: &DataFile, primitive: Option<&PrimitiveType>) -> TopNFacts {
         let id = self.field_id;
         let nulls = file.null_value_counts().get(&id).copied();
         // Bounds leave NaNs out, which sort after every number: they bound a file's values only
         // where the metrics count no NaN.
+        let floating = matches!(
+            primitive,
+            Some(PrimitiveType::Float | PrimitiveType::Double)
+        );
         let ordinary = !floating || file.nan_value_counts().get(&id) == Some(&0);
         let bound = |bounds: &HashMap<i32, Datum>| {
-            bounds
-                .get(&id)
-                .map(|datum| datum.literal.clone())
-                .filter(|_| ordinary)
+            let literal = &bounds.get(&id).filter(|_| ordinary)?.literal;
+            Some(primitive?.in_units(literal)?.into_owned())
         };
         let (lower, upper) = (bound(file.lower_bounds()), bound(file.upper_bounds()));
         let rows = nulls.map(|nulls| file.record_count().saturating_sub(nulls));
@@ -535,15 +537,16 @@ impl TopNFiles {
         schema: &Schema,
         mut keeps_all: impl FnMut(&Arc<DataFile>, i64) -> Result<bool>,
     ) -> Result<Vec<(Arc<DataFile>, i64)>> {
-        let floating = schema.field_by_id(self.field_id).is_some_and(|field| {
-            matches!(
-                field.field_type.as_ref(),
-                Type::Primitive(PrimitiveType::Float | PrimitiveType::Double)
-            )
-        });
+        let primitive =
+            schema
+                .field_by_id(self.field_id)
+                .and_then(|field| match field.field_type.as_ref() {
+                    Type::Primitive(primitive) => Some(primitive),
+                    _ => None,
+                });
         let facts: Vec<TopNFacts> = files
             .iter()
-            .map(|(file, _)| self.facts(file, floating))
+            .map(|(file, _)| self.facts(file, primitive))
             .collect();
         // Any files taken bound the first rows by their worst value; those that come first
         // bound them most tightly. Few are taken: a heap orders only those.
@@ -749,6 +752,49 @@ mod tests {
         assert_eq!(
             selected(&top_n(true, false, 10), tied, &schema),
             ["3", "x", "tie"]
+        );
+    }
+
+    #[test]
+    fn a_top_n_orders_promoted_dates_by_midnight() {
+        let micros = 86_400_000_000;
+        let dated = |path: &str, day: i32| {
+            let mut dated = task(path, 0, 0, 10, 0);
+            let file = Arc::make_mut(&mut dated.data_file);
+            let day = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(day));
+            file.lower_bounds.insert(1, day.clone());
+            file.upper_bounds.insert(1, day);
+            dated
+        };
+        let tasks = || {
+            vec![
+                dated("day 5", 5),
+                task("day 3", 3 * micros, 3 * micros, 10, 0),
+                task("day 4", 4 * micros, 4 * micros, 10, 0),
+            ]
+        };
+        let timestamps = schema(PrimitiveType::Timestamp);
+        assert_eq!(
+            selected(&top_n(true, false, 1), tasks(), &timestamps),
+            ["day 5"]
+        );
+        assert_eq!(
+            selected(&top_n(false, false, 1), tasks(), &timestamps),
+            ["day 3"]
+        );
+        // A day that nanoseconds cannot represent may come anywhere.
+        let far = vec![
+            dated("far", 2_932_896),
+            task("0", 0, 0, 10, 0),
+            task("1", 1, 1, 10, 0),
+        ];
+        assert_eq!(
+            selected(
+                &top_n(false, false, 1),
+                far,
+                &schema(PrimitiveType::TimestampNs)
+            ),
+            ["far", "0"]
         );
     }
 

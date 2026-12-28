@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::prelude::SessionContext;
-use lakeserve_common_datafusion::catalog::IcebergSchemaVersion;
+use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, TableSchemaVersion};
 
 use crate::config::PlanConfig;
 
@@ -21,15 +21,18 @@ mod tree;
 
 /// The target of an upload, as resolved before reading its body.
 pub struct AppendSchema {
-    pub version: IcebergSchemaVersion,
+    pub version: TableSchemaVersion,
     pub schema: SchemaRef,
     pub properties: Vec<(String, String)>,
+    format: String,
+    location: Option<String>,
+    lakehouse_table: LakehouseExecutionContext,
 }
 
 pub struct PlanResolver<'a> {
     ctx: &'a SessionContext,
     config: Arc<PlanConfig>,
-    buffered_target: Option<IcebergSchemaVersion>,
+    buffered_target: Option<TableSchemaVersion>,
 }
 
 impl<'a> PlanResolver<'a> {
@@ -41,7 +44,7 @@ impl<'a> PlanResolver<'a> {
         }
     }
 
-    pub fn with_buffered_target(mut self, version: IcebergSchemaVersion) -> Self {
+    pub fn with_buffered_target(mut self, version: TableSchemaVersion) -> Self {
         self.buffered_target = Some(version);
         self
     }

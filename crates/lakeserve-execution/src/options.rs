@@ -114,6 +114,9 @@ config_namespace! {
     pub struct DistributedOptions {
         /// Queries whose scans decode at most this many bytes may run whole on one worker.
         pub single_worker_threshold: u64, default = 128 << 20
+        /// Minimum fitted Arrow bytes in a buffered job to stream its writer to a
+        /// worker. Setting this explicitly requires shared storage on every worker.
+        pub buffered_write_min_size: Option<u64>, default = None
         /// Whether a query or stage small enough for one worker is spread over the owners of its
         /// ranges when that is estimated to cost less, by where its ranges were last read and how
         /// busy the workers are. Without it, it runs whole on the worker owning the most of it.
@@ -546,6 +549,10 @@ config_namespace! {
         /// filters those rows. One whose references read the same rows, or filter on a value
         /// that the body computes, is planned in each place.
         pub materialize_ctes: bool, default = true
+        /// Whether aggregates without groups over the same tables and joins, as the inputs of a
+        /// cross join or the scalar subqueries of a `SELECT`, are computed in one pass over the
+        /// rows that any of them reads, each filtered to its own.
+        pub fuse_scalar_aggregates: bool, default = true
     }
 }
 

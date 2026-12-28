@@ -39,9 +39,10 @@ use std::sync::Arc;
 use datafusion::common::{Column, Result};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan};
+use lakeserve_function::infallible::cannot_fail;
 
 use super::cardinality::Cardinality;
-use super::fact_joins::{JoinGraph, cannot_fail, join_graph, join_inputs};
+use super::fact_joins::{JoinGraph, join_graph, join_inputs};
 use super::{
     MIN_ROWS, PARTIAL_PREFIX, final_aggregate, pushable_aggregates, restore_output, table_scan,
 };

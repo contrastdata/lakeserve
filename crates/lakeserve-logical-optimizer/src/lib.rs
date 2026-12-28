@@ -18,11 +18,14 @@ mod defer_integer_formatting;
 mod distinct_semi_join;
 mod extrema_membership;
 mod first_row_totals;
+pub mod fused_aggregates;
 mod input_file_metadata;
 mod join_condition_subquery;
 mod lateral_join;
 pub mod materialized_cte;
+mod narrow_projections;
 mod outer_subquery;
+mod qualifying_groups;
 mod ranked_group_join;
 mod resolve_lambda_variables;
 mod rewrite_binary_grouping;
@@ -51,6 +54,8 @@ pub fn default_analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
         rules: built_in_rules,
     } = Analyzer::default();
     let mut rules: Vec<Arc<dyn AnalyzerRule + Send + Sync>> = vec![
+        // First, so that no other rule walks the columns of a wide view that the query never reads.
+        Arc::new(narrow_projections::NarrowProjections),
         Arc::new(ResolveLambdaVariables),
         Arc::new(subquery_aliases::NormalizeSubqueryAliases),
         Arc::new(join_condition_subquery::ProjectJoinConditionSubqueries),
@@ -76,6 +81,8 @@ pub fn single_distinct_to_group_by() -> SingleDistinctToGroupBy {
 }
 
 pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+    use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+
     let Optimizer { rules } = Optimizer::default();
     // Custom rules are prepended so they run before DataFusion's built-in rules.
     // `DecorrelateLateralProjection` must run before `DecorrelateLateralJoin`
@@ -95,11 +102,18 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             custom.push(Arc::new(
                 simplify_expressions::SimplifyExpressions::default(),
             ));
+            // Conditions are in one form by now, so equal ones compare equal, and still above
+            // the joins, where the later rules push those of the fused aggregate down.
+            custom.push(Arc::new(fused_aggregates::FuseScalarAggregates::default()));
             continue;
         }
         if rule.name() == deduplicate::SimplifyDeduplicate::default().name() {
             custom.push(Arc::new(deduplicate::SimplifyDeduplicate::default()));
             continue;
+        }
+        if rule.name() == DecorrelatePredicateSubquery::new().name() {
+            // The IN predicate still identifies the key of the qualifying groups.
+            custom.push(Arc::new(qualifying_groups::ReuseQualifyingGroups));
         }
         if rule.name() == ScalarSubqueryToJoin::new().name() {
             // SimplifyExpressions must first fold LIMIT/OFFSET casts into

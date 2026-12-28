@@ -226,6 +226,26 @@ and its rows stand in for its scans. A body that reads a scalar subquery waits f
 body whose rows pass `lakeserve.distributed.repeated_parts_max_bytes` is not evaluated first: the
 coordinator computes that CTE as the query runs.
 
+## Aggregates over the same rows
+
+A query that computes several totals of the same tables under different filters, as a dashboard
+that counts one table for several periods does, reads the tables once
+(`lakeserve.optimizer.fuse_scalar_aggregates`, on by default). It applies to aggregates without a
+`GROUP BY` that are scalar subqueries of one `SELECT` list, or subqueries joined without a
+condition. They must read the same tables, joined alike. The one scan reads the rows that any of
+them needs, and each function counts only its own.
+
+Aggregates stay apart when:
+
+- their filters are on different columns, so that each may skip files the others read;
+- they have more than 16 different filters;
+- one is `COUNT(DISTINCT ...)`, or another distinct aggregate, of a column that the table's
+  statistics do not count at most 65,536 values of;
+- one is a `COUNT`, `MIN` or `MAX` of a whole table, which statistics may answer;
+- a filter or an argument could fail on the rows of another, such as a division.
+
+`EXPLAIN` shows one aggregation whose functions have a `FILTER`.
+
 ## Bucketed tables and window limits
 
 - **Bucket-aware joins** (`lakeserve.optimizer.bucket_aware_joins`) read each bucket of a table

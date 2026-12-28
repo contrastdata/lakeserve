@@ -495,6 +495,39 @@ async fn check_join_shapes() -> Result<()> {
     Ok(())
 }
 
+/// The most pairs of rows that a join of the benchmarks' plans may match on its keys for each row
+/// that its filter keeps, if it matches at least [`MANY_PAIRS`].
+const PAIRS_PER_ROW: f64 = 10.0;
+
+/// The pairs of rows whose matching takes time that matters at the scale of the plans.
+const MANY_PAIRS: f64 = 1e6;
+
+#[test]
+fn no_benchmark_join_matches_many_more_pairs_than_it_keeps() -> Result<()> {
+    on_server_stack(check_matched_pairs)
+}
+
+/// The joins whose filters drop nearly all of the many pairs their keys match, of every statement
+/// of both suites. An approved plan shows a join order, not what it costs: q72 was approved with a
+/// join of its sales to every week's inventory of their items, whose filter dropped 19 of 20.
+async fn check_matched_pairs() -> Result<()> {
+    let mut found = vec![];
+    for suite in [Suite::TpcDs, Suite::TpcH] {
+        let plans = ServerPlans::new(suite).await?;
+        for (name, sql) in suite.statements()? {
+            plans.plans_by_rule(&sql).await?;
+            for estimate in plans.estimates()? {
+                let pairs = estimate.pairs_per_row();
+                if estimate.pairs >= MANY_PAIRS && pairs > PAIRS_PER_ROW {
+                    found.push(format!("{suite:?} {name}: {pairs:.1}: {estimate:?}"));
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+    Ok(())
+}
+
 /// The final plan of the statement `PLAN_QUERY` names (`6`, `14a`) of `PLAN_SUITE` (`tpcds`, the
 /// default, or `tpch`), with the plan after each rule that changes it if `PLAN_RULES` is set.
 #[test]

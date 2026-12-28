@@ -157,6 +157,65 @@ mod tests {
         Ok(())
     }
 
+    /// A `d TIMESTAMP` column that was a DATE when the files' manifests were written.
+    #[test]
+    fn dates_promoted_to_timestamps_select_files_by_midnight() -> Result<()> {
+        for (primitive, per_day) in [
+            (PrimitiveType::Timestamp, 86_400_000_000i64),
+            (PrimitiveType::TimestampNs, 86_400_000_000_000),
+        ] {
+            let schema = Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "d", Type::Primitive(primitive.clone())).into(),
+                ])
+                .build()
+                .expect("schema");
+            let midnight = |day: i64| {
+                lit(match primitive {
+                    PrimitiveType::Timestamp => {
+                        ScalarValue::TimestampMicrosecond(Some(day * per_day), None)
+                    }
+                    _ => ScalarValue::TimestampNanosecond(Some(day * per_day), None),
+                })
+            };
+            let of_day = |day: i32| {
+                let date = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(day));
+                let mut file = data_file("bounds", 0, 0);
+                file.lower_bounds.insert(1, date.clone());
+                file.upper_bounds.insert(1, date);
+                vec![file]
+            };
+            // 2024-01-01 is day 19723, and 2025-01-01 day 20089.
+            let equal = select(col("d").eq(midnight(19723)), &schema, &[], of_day(19723))?;
+            assert_eq!(equal.candidates.len(), 1, "{primitive}");
+            let later = select(col("d").lt(midnight(19723)), &schema, &[], of_day(20089))?;
+            assert!(later.candidates.is_empty(), "{primitive}");
+            let earlier = select(col("d").lt(midnight(20089)), &schema, &[], of_day(19723))?;
+            assert_eq!(earlier.candidates.len(), 1, "{primitive}");
+            assert!(earlier.all_rows_match, "{primitive}");
+        }
+        // Nanoseconds do not reach 9999-12-31: the day bounds nothing.
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "d", Type::Primitive(PrimitiveType::TimestampNs)).into(),
+            ])
+            .build()
+            .expect("schema");
+        let mut file = data_file("far", 0, 0);
+        let day = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(2_932_896));
+        file.lower_bounds.insert(1, day.clone());
+        file.upper_bounds.insert(1, day);
+        for predicate in [
+            col("d").lt(lit(ScalarValue::TimestampNanosecond(Some(0), None))),
+            col("d").gt(lit(ScalarValue::TimestampNanosecond(Some(0), None))),
+        ] {
+            let selected = select(predicate, &schema, &[], vec![file.clone()])?;
+            assert_eq!(selected.candidates.len(), 1);
+            assert!(!selected.all_rows_match);
+        }
+        Ok(())
+    }
+
     #[test]
     fn null_and_missing_statistics_cannot_prove_a_complete_match() -> Result<()> {
         for null_count in [None, Some(1)] {

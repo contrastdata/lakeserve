@@ -115,12 +115,22 @@ impl Answers {
                 if nulls == file.record_count() {
                     return true;
                 }
-                let exact = schema
-                    .field_by_id(*id)
-                    .is_some_and(|field| bounds_are_exact(&field.field_type, file, *id));
-                exact
-                    && file.lower_bounds().contains_key(id)
-                    && file.upper_bounds().contains_key(id)
+                let Some(field) = schema.field_by_id(*id) else {
+                    return false;
+                };
+                let known = |bounds: &HashMap<i32, crate::spec::Datum>| {
+                    bounds
+                        .get(id)
+                        .is_some_and(|datum| match field.field_type.as_ref() {
+                            Type::Primitive(primitive) => {
+                                primitive.in_units(&datum.literal).is_some()
+                            }
+                            _ => false,
+                        })
+                };
+                bounds_are_exact(&field.field_type, file, *id)
+                    && known(file.lower_bounds())
+                    && known(file.upper_bounds())
             })
     }
 }

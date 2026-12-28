@@ -26,7 +26,6 @@ use lakeserve_common::spec::{self, Expr, InsertMode, QueryNode};
 use lakeserve_common_datafusion::command::CommandOutput;
 use lakeserve_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
 use lakeserve_execution::options::LakeserveOptions;
-use lakeserve_iceberg::buffered_append::bufferable_append;
 use lakeserve_ingest::{BufferStats, FittedRows, TableKey, Work};
 use lakeserve_sql_analyzer::parser::parse_one_statement;
 use lakeserve_sql_analyzer::statement::from_ast_statement;
@@ -34,7 +33,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::insert::{commit_rows, run_plan, with_work};
+use crate::insert::{bufferable_append, commit_rows, run_plan, with_work};
 
 /// Maximum characters of a statement kept in error messages naming lost inserts.
 const STATEMENT_PREVIEW_CHARS: usize = 120;
@@ -156,7 +155,7 @@ impl LocalInserts {
     }
 
     /// Commits any buffered rows before running a non-bufferable statement that bypassed the SQL
-    /// pre-check (for example, a write to a non-Iceberg table or a different table UUID/schema).
+    /// pre-check (for example, a write that cannot be buffered or a different table UUID/schema).
     pub(crate) async fn flush(&self) -> Result<()> {
         let mut state = self.state.lock().await;
         if let Some(error) = state.failed_background.take() {
@@ -348,7 +347,7 @@ pub(crate) async fn buffered_local(
     let (uuid, schema_id) = append.version;
     let name = ctx
         .extension::<CatalogManager>()?
-        .resolve_fully_qualified_object_name(&append.table)
+        .resolve_fully_qualified_object_name(append.table)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let key = TableKey {
         uuid,
@@ -357,7 +356,7 @@ pub(crate) async fn buffered_local(
     };
     let output = append.output;
     let schema = output.schema();
-    let input = append.input.as_ref().clone();
+    let input = append.input.clone();
     let ctx = ctx.clone();
 
     let answer = async move {

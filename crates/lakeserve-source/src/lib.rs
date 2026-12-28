@@ -3,6 +3,7 @@
 //! such as Iceberg, which adds the [`lakerelation`] and [`lakeprocedure`] providers of a table's
 //! metadata tables and procedures.
 
+pub mod append;
 pub mod datasource;
 pub mod lakeprocedure;
 pub mod lakerelation;

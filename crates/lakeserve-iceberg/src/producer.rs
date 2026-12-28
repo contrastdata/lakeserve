@@ -8,7 +8,7 @@ use datafusion::common::{Result, plan_err};
 use datafusion::prelude::SessionContext;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
-use serde::{Deserialize, Serialize};
+use lakeserve_source::append::{ProducerBatch, ProducerCheckpoint as Checkpoint};
 use uuid::Uuid;
 
 use crate::cache::IcebergMetadataCache;
@@ -25,23 +25,6 @@ const MAX_PRODUCERS: usize = 1024;
 /// catalog display properties and plans which get cloned for every insert.
 pub fn is_checkpoint_property(key: &str) -> bool {
     key.starts_with(PREFIX)
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Checkpoint {
-    pub sequence: u64,
-    pub digest: String,
-    pub rows: u64,
-    pub snapshot_id: i64,
-}
-
-/// Metadata that travels with a single statement even when jobs share a snapshot.
-#[derive(Debug)]
-pub struct ProducerBatch {
-    pub producer: Uuid,
-    pub sequence: u64,
-    pub digest: String,
-    pub rows: u64,
 }
 
 fn read(value: &str) -> Result<Checkpoint> {

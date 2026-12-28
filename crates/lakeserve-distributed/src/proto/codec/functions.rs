@@ -1106,6 +1106,7 @@ impl RemoteExecutionCodec {
                 "theta_union_agg" => Ok(Arc::new(AggregateUDF::from(ThetaUnionAggFunction::new()))),
                 "try_avg" => Ok(Arc::new(AggregateUDF::from(TryAvgFunction::new()))),
                 "spark_checked_sum" => Ok(CheckedSum::udaf()),
+                "sum_subtotals" => Ok(SumSubtotals::udaf()),
                 "try_sum" => Ok(Arc::new(AggregateUDF::from(SparkTrySum::new()))),
                 "vector_avg" => Ok(Arc::new(AggregateUDF::from(VectorAvg::new()))),
                 "vector_sum" => Ok(Arc::new(AggregateUDF::from(VectorSum::new()))),
@@ -1191,6 +1192,7 @@ impl RemoteExecutionCodec {
             || node.inner().is::<TupleSketchAggregate>()
             || node.inner().is::<TryAvgFunction>()
             || node.inner().is::<CheckedSum>()
+            || node.inner().is::<SumSubtotals>()
             || node.inner().is::<SparkTrySum>()
             || node.inner().is::<VectorAvg>()
             || node.inner().is::<VectorSum>()

@@ -332,6 +332,7 @@ class ScenarioRun:
                 self.fail("statistics", f"{key}, {engine}: {detail}")
         for detail in checks.statistics_checks(*described):
             self.fail("statistics", f"{key}: {detail}")
+        self.compare_written_statistics(lakeserve, key, checks.written_statistics(l_meta, *described))
         added = [checks.new_snapshots(m, c.before.get(key, set())) for m, c in ((s_meta, spark), (l_meta, lakeserve))]
         for check, details in checks.summary_checks(*added).items():
             for detail in details:
@@ -352,14 +353,29 @@ class ScenarioRun:
         if self.scenario.lineage and key == "t":
             self.compare_lineage(spark, lakeserve)
 
+    def compare_written_statistics(self, copy, key, written):
+        """The distinct counts Lakeserve's writes left against those Spark counts in the snapshots."""
+        for snapshot, columns in written.items():
+            counts = ", ".join(f"count(DISTINCT `{c.replace('`', '``')}`)" for c in columns)
+            outcome = execute(self.spark_session, f"SELECT {counts} FROM {copy.ctx.names[key]} "
+                              f"VERSION AS OF {snapshot}", None, self.args.timeout)
+            if not outcome.ok:
+                self.fail("statistics", f"{key}: cannot count snapshot {snapshot}: {outcome.brief()}")
+                continue
+            for detail in checks.distinct_count_checks(columns, dict(zip(columns, outcome.rows[0]))):
+                self.fail("statistics", f"{key}, snapshot {snapshot}, {detail}")
+
     def files(self, copy, key, metadata):
         """What the files and partitions tables (read by Spark) and the files' footers show."""
         session = self.spark_session
         name = copy.ctx.names[key]
         files = execute(session, f"SELECT * EXCEPT (readable_metrics) FROM {name}.files", None, self.args.timeout)
         partitions = execute(session, f"SELECT * FROM {name}.partitions", None, self.args.timeout)
-        if not files.ok or not partitions.ok:
+        entries = execute(session, f"SELECT data_file.file_path, snapshot_id FROM {name}.entries WHERE status < 2",
+                          None, self.args.timeout)
+        if not files.ok or not partitions.ok or not entries.ok:
             return None
+        added_by = {path: snapshot for path, snapshot in entries.rows}
         location = metadata["location"].rstrip("/") + "/"
         out = {"kinds": set(), "sort_orders": set(), "outside": [], "metrics": {}, "parquet": {}}
         samples = {}
@@ -376,7 +392,8 @@ class ScenarioRun:
             if not aws.under(row["file_path"], location):
                 out["outside"].append(row["file_path"])
             if fmt == "PARQUET":
-                samples.setdefault(kind, []).append((row["file_path"], row["file_size_in_bytes"]))
+                samples.setdefault(kind, []).append((row["file_path"], row["file_size_in_bytes"],
+                                                     added_by.get(row["file_path"], 0)))
                 if row["content"] == 0 and variant_ids:
                     self.raw_variant_file_metrics.append({"engine": copy.engine, "file": row["file_path"],
                         "metrics": {metric: row.get(metric) for metric in checks.METRICS + ["nan_value_counts"]}})
@@ -397,7 +414,7 @@ class ScenarioRun:
                         self.fail("metrics", f"{key}, {copy.engine}: cannot validate Variant metrics: {error}")
         out["validated_variant_sizes"] = validated_variant_sizes - invalid_variant_sizes
         for kind, paths in samples.items():
-            for path, size in sorted(paths)[: self.args.footers]:
+            for path, size in checks.sample_files(paths, self.args.footers):
                 try:
                     found = checks.parquet_columns(lambda r, p=path: aws.get_object(p, r), size)
                 except Exception as error:  # noqa: BLE001 - an unreadable file is a difference
@@ -542,7 +559,7 @@ def main():
                         help="seconds Lakeserve may take to see another writer's commit")
     parser.add_argument("--scenario-timeout", type=float, default=900,
                         help="seconds without any scenario finishing after which the run reports the rest")
-    parser.add_argument("--footers", type=int, default=3, help="Parquet footers read per kind of file")
+    parser.add_argument("--footers", type=int, default=3, help="Parquet footers read per commit and kind of file")
     parser.add_argument("--only", help="regular expression: run the scenarios whose names match")
     parser.add_argument("--list", action="store_true", help="list the scenarios and exit")
     parser.add_argument("--keep", action="store_true", help="keep the database and tables")

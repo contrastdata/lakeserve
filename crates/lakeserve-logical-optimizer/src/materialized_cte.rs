@@ -473,7 +473,7 @@ fn same_conjuncts(a: &[Expr], b: &[Expr]) -> bool {
 /// the first read filters on and that every read has conjuncts on, the disjunction of the reads'
 /// conjuncts on those columns. Only deterministic conjuncts without subqueries count, which makes
 /// a read wider, not narrower. `None` if a read has none.
-fn within(reads: &[Vec<Expr>]) -> Option<Expr> {
+pub(super) fn within(reads: &[Vec<Expr>]) -> Option<Expr> {
     let reads = reads
         .iter()
         .map(|read| {

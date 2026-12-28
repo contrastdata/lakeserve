@@ -20,6 +20,22 @@ class ArrivalTests(unittest.TestCase):
                 env = start.call_args.kwargs['env']
                 self.assertEqual(env.get('LAKESERVE_INSERT__ADAPTIVE'), value)
 
+    def test_cluster_writer_threshold_is_a_server_setting(self):
+        argv = ['buffered.py', 'lakeserve', '--mode', 'cluster', '--workers', '3', '--worker-min-bytes', '0']
+        with mock.patch.object(buffered.sys, 'argv', argv), mock.patch.object(buffered.servers, 'start') as start, \
+                mock.patch.object(buffered, 'measure', return_value={}), mock.patch('builtins.print'):
+            def enter():
+                self.assertEqual(start.call_args.kwargs['workers'], 3)
+                config = start.call_args.args[2].read_text()
+                self.assertIn('[session.lakeserve.distributed]\nbuffered_write_min_size = 0', config)
+            start.return_value.__enter__.side_effect = enter
+            buffered.main()
+
+    def test_snapshots_belong_to_a_table(self):
+        samples = [(.1, (0, 17), .1), (.1, (1, 17), .2), (.1, (0, 17), .3)]
+        windows = buffered.commit_windows(samples, 10, 1, {(0, 17): 1, (1, 17): 2}, None)
+        self.assertEqual([(w['rows'], w['files']) for w in windows], [(10, 2), (20, 1)])
+
     def test_trace_allows_bursts_and_rejects_invalid_timestamps(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / 'trace.json'
@@ -58,6 +74,23 @@ class ArrivalTests(unittest.TestCase):
         self.assertEqual(conn.request.call_count, 2)
         conn.request.assert_called_with('POST', '/v1/ingest', b'next', {})
         conn.close.assert_called_once()
+
+    def test_early_close_requires_an_explicit_refusal(self):
+        conn = mock.Mock()
+        conn.request.side_effect = BrokenPipeError
+        response = conn.getresponse.return_value
+        response.status = 503
+        response.read.return_value = b'{"retry_after_ms":1000}'
+        response.getheader.return_value = '1'
+        self.assertIsNone(buffered.request(0, '/v1/ingest', b'rows', conn=conn, count_refusals=True))
+        conn.request.assert_called_once()
+        conn.close.assert_called_once()
+        response.status = 200
+        with self.assertRaises(BrokenPipeError):
+            buffered.request(0, '/v1/ingest', b'rows', conn=conn, count_refusals=True)
+        conn.getresponse.side_effect = buffered.http.client.RemoteDisconnected
+        with self.assertRaises(buffered.http.client.RemoteDisconnected):
+            buffered.request(0, '/v1/ingest', b'rows', conn=conn, count_refusals=True)
 
     def test_only_explicitly_retryable_refusals_can_be_counted(self):
         def send(status=503, header='1', enabled=True, **error):
