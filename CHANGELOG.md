@@ -175,6 +175,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.
+- `ORDER BY` can use an aggregate that only it mentions in a query with `HAVING`, as in
+  `GROUP BY k HAVING count(*) > 1 ORDER BY sum(x)`. It used to fail with "cannot resolve new
+  ORDER BY aggregate through HAVING".
 - A statement reading a table and a related table such as `events.files` now uses the
   same catalog entry for both, even if a commit lands while the statement is planned.
   Explicit time travel still selects its own version.
@@ -362,9 +365,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- Joins on inequalities alone, which compare every pair of rows, use every core when the table
-  they probe with has few row groups. They ran on as many cores as it had row groups. A server
-  with less than 64 MiB of query memory for each core runs them as before.
+- Planning drops the columns of a view or CTE that the query never reads before the other
+  analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105
+  columns of a Parquet table took 4.6 ms instead of 5.9 ms.
 
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
@@ -474,6 +477,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reuse the order it found without those counts on a later run with the same inputs.
   It also estimates each condition of a join filter once, saving work on complex `OR`
   expressions. Both changes apply locally and on a cluster.
+
+- Joins on inequalities alone, which compare every pair of rows, use every core when the table
+  they probe with has few row groups. They ran on as many cores as it had row groups. A server
+  with less than 64 MiB of query memory for each core runs them as before.
 
 - When choosing which side of a join to collect into one hash table, the planner checks the
   estimated row size against the space the fixed-width columns take in memory. Compressed file
