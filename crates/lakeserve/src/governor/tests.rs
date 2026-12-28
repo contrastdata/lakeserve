@@ -565,6 +565,98 @@ fn pages_that_free_no_memory_make_no_room() {
     assert_eq!(shared.used(Held::reserved(0)), 1536 * MIB);
 }
 
+/// Pages of which another thread evicts what it is asked for just before `resize` does.
+struct PagesEvictedMeanwhile(ShrinkingPages);
+
+impl ElasticMemory for PagesEvictedMeanwhile {
+    fn held(&self) -> usize {
+        self.0.held()
+    }
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+    fn limit(&self) -> usize {
+        self.0.limit()
+    }
+    fn resize(&self, capacity: usize) -> usize {
+        self.0.resize(capacity);
+        self.0.resize(capacity)
+    }
+}
+
+#[test]
+fn a_query_is_not_refused_what_pages_gave_back_meanwhile() {
+    let pages = Pages::new(1024 * MIB, 2048 * MIB);
+    let process = Process::new(1536 * MIB, 1536 * MIB);
+    let elastic = PagesEvictedMeanwhile(ShrinkingPages {
+        pages: Arc::clone(&pages),
+        process: process.clone(),
+        freed: true,
+    });
+    let options = GovernorOptions {
+        metadata_room: 0,
+        ..options()
+    };
+    let shared = process.with_elastic(options, Box::new(|| 0), Some(Arc::new(elastic)));
+    // 440 MiB beyond the budget, all given back, though not by this request.
+    assert!(arbiter(&shared).admit(Held::reserved(0), 3000 * MIB, true));
+    assert_eq!(pages.held(), 584 * MIB);
+}
+
+/// Pages that take longer to say what they hold each time they are asked.
+struct SlowPages {
+    pages: ShrinkingPages,
+    asked: AtomicUsize,
+}
+
+impl ElasticMemory for SlowPages {
+    fn held(&self) -> usize {
+        let asked = self.asked.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(20 * asked as u64));
+        self.pages.held()
+    }
+    fn capacity(&self) -> usize {
+        self.pages.capacity()
+    }
+    fn limit(&self) -> usize {
+        self.pages.limit()
+    }
+    fn resize(&self, capacity: usize) -> usize {
+        self.pages.resize(capacity)
+    }
+}
+
+#[test]
+fn threads_that_lack_the_same_memory_have_pages_give_it_once() {
+    const THREADS: usize = 4;
+    let pages = Pages::new(1024 * MIB, 2048 * MIB);
+    let process = Process::new(1536 * MIB, 1536 * MIB);
+    let elastic = SlowPages {
+        pages: ShrinkingPages {
+            pages: Arc::clone(&pages),
+            process: process.clone(),
+            freed: true,
+        },
+        asked: AtomicUsize::new(0),
+    };
+    let options = GovernorOptions {
+        metadata_room: 0,
+        ..options()
+    };
+    let shared = process.with_elastic(options, Box::new(|| 0), Some(Arc::new(elastic)));
+    let start = std::sync::Barrier::new(THREADS);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                start.wait();
+                // 40 MiB beyond the budget until the pages give them back.
+                assert!(shared.make_room(Held::reserved(0), 2600 * MIB));
+            });
+        }
+    });
+    assert_eq!(pages.held(), 984 * MIB);
+}
+
 #[test]
 fn pages_shrink_above_the_budget_and_grow_back_below_it() {
     let pages = Pages::new(1024 * MIB, 2048 * MIB);

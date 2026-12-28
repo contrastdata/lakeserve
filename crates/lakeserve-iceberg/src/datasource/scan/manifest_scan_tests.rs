@@ -981,7 +981,10 @@ async fn a_snapshot_keeps_the_rows_its_files_hold_of_a_value_once_counted_exactl
     let kept = async || -> Result<bool> {
         let snapshot_files = f.scan.load_snapshot_files(&cache, &store_ctx).await?;
         Ok(snapshot_files.value_rows(1, &two[0]).is_some()
-            || matches!(snapshot_files.bounds_index(1), Some(Some(_))))
+            || matches!(
+                snapshot_files.bounds_index(1, &PrimitiveType::Int),
+                Some(Some(_))
+            ))
     };
     // No manifest is decoded: each counts all its rows, which is not kept.
     assert_eq!(may_hold().await?, 8);
