@@ -230,6 +230,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
 - MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
   for operators that change which rows are returned.
+- The rows of an `ORDER BY` in a query that reads a common table expression more than once could
+  come back out of order when the result had several batches.
+
 - Large SQL requests (64 KiB or more), including `INSERT ... VALUES`, now run parsing and
   planning under their own per-request CPU-slot identity (carried into execution) so noisy
   neighbours do not starve other large queries. Small requests still bypass the planning gate.
@@ -424,6 +427,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the original plan’s key. When the selected rows come from one file,
   readers can fetch different row groups in parallel.
 
+- `ORDER BY ... LIMIT` with a large limit, ordered `array_agg` and `string_agg`, grouped `max_by`,
+  `min_by`, `first_value` and `last_value`, `date_trunc` in UTC, and `CASE` with literal results
+  take less time. On one server the first million rows of an order took 0.5 s instead of 9 s, and
+  `string_agg` with an order over many groups 0.5 s instead of 14 s. Rows with equal keys can come
+  in another order within an ordered `array_agg` or `string_agg`.
+
 - Decimal division uses 128-bit arithmetic when the scaled values fit. Dividing by a
   constant can take a single multiplication when the result is exact at the requested
   scale. Spark rounding and overflow behaviour are unchanged.
@@ -472,6 +481,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   and blocks in one batch. It weighs the ranges read to rule files out against those read
   for files it keeps. Small or missing filters no longer count against useful reads on other
   files. Remote files keep their existing prefetch behaviour.
+
+- Joins on a range, such as `t.ts BETWEEN r.start AND r.end` or overlapping intervals, find the
+  matching rows by binary search instead of comparing every pair. On one server, 100,000 points
+  joined to 100,000 intervals took 0.05 s instead of 9.3 s.
 
 - Join estimates count a join's conditions besides its equalities, such as `a.x < b.y`,
   `a.d > b.d + 5` or an `OR` of terms over both sides, where they used to estimate the join as its
