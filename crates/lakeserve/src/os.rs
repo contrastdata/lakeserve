@@ -173,11 +173,20 @@ fn cgroup_memory_limit(cgroup: &str, memory_max: impl Fn(&str) -> Option<String>
     }
 }
 
-/// Bytes of files that the OS page cache dropped and read again since boot, as its cgroup v2
-/// counts them for the process (`workingset_refault_file`), or the whole system outside one;
-/// `None` where Linux's counters are not available.
+/// What the OS page cache did with files since boot, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileReclaim {
+    /// Dropped at some time and read again (`workingset_refault_file`).
+    pub(crate) refaulted: u64,
+    /// Dropped to make room (`pgsteal_file`, or `pgsteal` in a cgroup, which counts anonymous
+    /// memory too), if the kernel says.
+    pub(crate) reclaimed: Option<u64>,
+}
+
+/// What the OS page cache did with files, as its cgroup v2 counts it for the process, or the
+/// whole system outside one; `None` where Linux's counters are not available.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn file_refault_bytes() -> Option<u64> {
+pub(crate) fn file_reclaim() -> Option<FileReclaim> {
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
     let dir = cgroup
         .as_deref()
@@ -187,19 +196,24 @@ pub(crate) fn file_refault_bytes() -> Option<u64> {
     let stat = dir
         .and_then(|dir| std::fs::read_to_string(format!("/sys/fs/cgroup{dir}/memory.stat")).ok())
         .or_else(|| std::fs::read_to_string("/proc/vmstat").ok())?;
-    Some(refaulted_pages(&stat)? * rustix::param::page_size() as u64)
+    let page = rustix::param::page_size() as u64;
+    let pages = |name| counter(&stat, name).map(|pages| pages * page);
+    Some(FileReclaim {
+        refaulted: pages("workingset_refault_file")?,
+        reclaimed: pages("pgsteal_file").or_else(|| pages("pgsteal")),
+    })
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn file_refault_bytes() -> Option<u64> {
+pub(crate) fn file_reclaim() -> Option<FileReclaim> {
     None
 }
 
-/// `workingset_refault_file` of a `memory.stat` or `/proc/vmstat`, in pages.
+/// The counter `name` of a `memory.stat` or `/proc/vmstat`.
 #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
-fn refaulted_pages(stat: &str) -> Option<u64> {
+fn counter(stat: &str, name: &str) -> Option<u64> {
     stat.lines()
-        .find_map(|line| line.strip_prefix("workingset_refault_file "))?
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))?
         .trim()
         .parse()
         .ok()
@@ -566,11 +580,11 @@ mod tests {
 
     #[test]
     fn file_refaults_are_read_from_memory_stat() {
-        let stat =
-            "workingset_refault_anon 3\nworkingset_refault_file 1234\nworkingset_activate_file 9\n";
-        assert_eq!(refaulted_pages(stat), Some(1234));
-        assert_eq!(refaulted_pages("pgfault 1\n"), None);
-        assert_eq!(file_refault_bytes().is_some(), cfg!(target_os = "linux"));
+        let stat = "workingset_refault_anon 3\nworkingset_refault_file 1234\npgsteal_kswapd 7\npgsteal 9\n";
+        assert_eq!(counter(stat, "workingset_refault_file"), Some(1234));
+        assert_eq!(counter(stat, "pgsteal"), Some(9));
+        assert_eq!(counter(stat, "pgsteal_file"), None);
+        assert_eq!(file_reclaim().is_some(), cfg!(target_os = "linux"));
     }
 
     #[cfg(target_os = "linux")]

@@ -639,6 +639,33 @@ impl Metrics {
                 write_metric(out, "counter", name, help, value);
             }
         }
+        if let Some(batches) = &self.metadata.batches {
+            let stats = batches.stats();
+            for (name, help, value) in [
+                (
+                    "lakeserve_parquet_decoded_batches_hits_total",
+                    "Batches of columns scans found decoded in the cache.",
+                    stats.hits,
+                ),
+                (
+                    "lakeserve_parquet_decoded_batches_hit_bytes_total",
+                    "Bytes of the batches scans found decoded in the cache.",
+                    stats.hit_bytes,
+                ),
+                (
+                    "lakeserve_parquet_decoded_batches_misses_total",
+                    "Lookups of batches that the cache did not have.",
+                    stats.misses,
+                ),
+                (
+                    "lakeserve_parquet_decoded_batches_admitted_total",
+                    "Decoded batches admitted to the cache.",
+                    stats.admitted,
+                ),
+            ] {
+                write_metric(out, "counter", name, help, value);
+            }
+        }
         if let Some(artifacts) = &self.artifacts {
             render_reuse_counters(out, &artifacts.stats());
         }
@@ -695,6 +722,11 @@ impl Metrics {
         let iceberg = &self.metadata.iceberg;
         let footers = &self.metadata.footers;
         let pages = self.metadata.pages.as_ref().map(|pages| pages.stats());
+        let batches = self
+            .metadata
+            .batches
+            .as_ref()
+            .map(|batches| batches.stats());
         let artifacts = self.artifacts.as_ref().map(|artifacts| artifacts.stats());
         for (name, help, value) in [
             (
@@ -811,6 +843,16 @@ impl Metrics {
                 "lakeserve_parquet_decompressed_pages_target_bytes",
                 "Target bytes of decompressed pages based on measured savings and recent local fills.",
                 pages.map(|stats| stats.target_bytes as usize),
+            ),
+            (
+                "lakeserve_parquet_decoded_batches_bytes",
+                "Bytes of decoded batches of Parquet columns held.",
+                batches.map(|stats| stats.held_bytes as usize),
+            ),
+            (
+                "lakeserve_parquet_decoded_batches_capacity_bytes",
+                "Bytes of decoded batches the server may hold now: what queries leave, less what the OS page cache needs.",
+                batches.map(|stats| stats.capacity_bytes as usize),
             ),
         ]
         .into_iter()

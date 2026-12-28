@@ -232,6 +232,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   to commit. Closing admission used to refuse the final flush along with new requests.
 - `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
+- `median(DISTINCT x)` and `percentile(DISTINCT x, p)` count equal values once. They ignored
+  `DISTINCT`. `percentile` of a dictionary-encoded string column returns a string instead of
+  NULL.
+
 - MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
   for operators that change which rows are returned.
 - The rows of an `ORDER BY` in a query that reads a common table expression more than once could
@@ -397,6 +401,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   than half and q90 two thirds; q28 took two thirds where the table has distinct counts. Set
   `lakeserve.optimizer.fuse_scalar_aggregates = false` to compute them apart.
 
+- Repeated scans of local Iceberg tables on a single server skip decompression, as those of other
+  local Parquet files already did: their pages now go into the
+  [decompressed page cache](docs/configuration.md#caches), which can use up to a quarter of the
+  server's memory. Set `parquet.decompressed_pages.local = false` to turn it off.
+
 - A query that orders a Parquet path or an Iceberg table by the sorting columns its files
   declare, with a `LIMIT`, reads the files in that order, or backwards for the opposite
   direction, and stops after the rows it needs instead of sorting every row, when their
@@ -428,6 +437,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   aggregation whose functions or casts make numbers or times, such as a date part or a
   length. Functions and casts that make or read strings or other types keep the original
   target.
+
+- A single-process server keeps decoded columns of immutable local Parquet files in memory from
+  their second recent read, so that later scans neither read nor decode them. They take at most a
+  quarter of the server's memory, give it back to queries, and shrink when the OS has to reread
+  files. Set `parquet.decoded_batches.enabled = false` to keep none. See
+  [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches) for the metrics.
 
 - When planning parallel Parquet scans, Lakeserve can skip files whose exact statistics
   rule out a filter before splitting the remaining files into row groups. This saves work
@@ -523,6 +538,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   own share over what those filters keep, rather than counting them twice. The join reorder and
   every later rule read the same estimate, so join order, build sides and modes follow it.
 
+- Queries over the same Parquet files share what planning reads of them: the server keeps the files'
+  groups, statistics and row groups from the first scan on. Each scan still lists the files, and
+  plans them anew if one was added, removed or changed. `parquet.file_statistics_cache.type` set to
+  `none` turns this off, and `session` keeps them for the session alone.
+
 - When two tables have many of the same customers and items, they may still have few
   customer and item pairs in common. For joins on several columns, the planner now
   estimates that overlap when the combinations are sparse and both tables have nulls in
@@ -538,6 +558,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reuse the order it found without those counts on a later run with the same inputs.
   It also estimates each condition of a join filter once, saving work on complex `OR`
   expressions. Both changes apply locally and on a cluster.
+
+- Joins on inequalities alone, which compare every pair of rows, use every core when the table
+  they probe with has few row groups. They ran on as many cores as it had row groups. A server
+  with less than 64 MiB of query memory for each core runs them as before.
 
 - When choosing which side of a join to collect into one hash table, the planner checks the
   estimated row size against the space the fixed-width columns take in memory. Compressed file

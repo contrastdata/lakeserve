@@ -2,19 +2,21 @@
 //! decompress it again.
 //!
 //! The key is the page offset and the version of the file. Remote readers learn that version
-//! through the block cache. Local readers use the identity in the file listing. Remote readers
-//! admit a page on the second recent read, as counted by TinyLFU's frequency sketch. Local
-//! readers can retain a limited amount of data from the first read. A scan that skips
-//! filling the block cache also skips filling this one.
+//! through the block cache. Local readers use the identity in the file listing, or the one on
+//! disk for a file that no listing gave. Remote readers admit a page on the second recent read,
+//! as counted by TinyLFU's frequency sketch. Local readers can retain a limited amount of data
+//! from the first read. A scan that skips filling the block cache also skips filling this one.
 //!
 //! The memory governor bounds what queries leave for pages ([`DecompressedPages::resize`]).
 //! Within that bound the cache adjusts to the time it saves ([`DecompressedPages::retune`]).
 //! A scan can revisit its files several times between adjustments. Give those pages
 //! room as they arrive so that the next pass can hit before the first adjustment.
 
+mod batches;
 mod curve;
 mod sizing;
 mod sketch;
+mod store;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,13 +24,16 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use datafusion::parquet::file::page_cache::PageCache;
+use datafusion::parquet::file::page_cache::{ArrayCache, PageCache};
 use lakeserve_memory::{Shared, detached};
 use object_store::ObjectMeta;
+#[cfg(unix)]
+use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use quick_cache::sync::Cache;
 use quick_cache::{OptionsBuilder, Weighter};
 
+pub use self::batches::{DecodedBatches, DecodedBatchesStats};
 use self::curve::Curve;
 use self::sizing::{Signals, Sizer};
 use self::sketch::FrequencySketch;
@@ -95,6 +100,8 @@ pub struct DecompressedPages {
     sizer: Mutex<Sizer>,
     capacity: AtomicU64,
     counters: PageCounters,
+    /// The decoded batches of the local files whose pages these are, if they are kept too.
+    batches: Option<Arc<DecodedBatches>>,
 }
 
 /// What reads of pages found and did, since the cache started.
@@ -135,6 +142,12 @@ impl fmt::Debug for DecompressedPages {
 impl DecompressedPages {
     /// An empty cache of at most `limit` bytes; `None` if `limit` is zero.
     pub fn new(limit: u64) -> Option<Arc<Self>> {
+        Self::with_batches(limit, None)
+    }
+
+    /// An empty cache of at most `limit` bytes, whose local readers also keep decoded batches in
+    /// `batches`; `None` if `limit` is zero.
+    pub fn with_batches(limit: u64, batches: Option<Arc<DecodedBatches>>) -> Option<Arc<Self>> {
         if limit == 0 {
             return None;
         }
@@ -158,6 +171,7 @@ impl DecompressedPages {
             sizer: Mutex::new(sizer),
             capacity: AtomicU64::new(capacity),
             counters: PageCounters::default(),
+            batches,
         }))
     }
 
@@ -182,18 +196,24 @@ impl DecompressedPages {
         })
     }
 
-    /// Only local files with a version from the listing can participate. A local ETag
-    /// includes the inode, modification time and size. Include the full timestamp too.
+    /// The pages of the local file `meta`, at the version its listing gave or, for a file known
+    /// only by name and size, as from an Iceberg manifest, the version on disk now. Called before
+    /// a scan reads the file's data, so that no page is kept under a later version than its own.
+    /// `None` if the version cannot be told.
     pub(crate) fn local_file(self: &Arc<Self>, meta: &ObjectMeta) -> Option<Arc<dyn PageCache>> {
-        let tag = meta.e_tag.as_deref().filter(|tag| !tag.is_empty())?;
-        let key = format!(
-            "file://{}\0{}\0{}\0{}\0{}",
-            meta.location,
-            meta.size,
-            meta.last_modified.timestamp_nanos_opt()?,
-            tag,
-            meta.version.as_deref().unwrap_or_default()
-        );
+        // A local ETag includes the inode, modification time and size. Include the full
+        // timestamp too.
+        let key = match meta.e_tag.as_deref().filter(|tag| !tag.is_empty()) {
+            Some(tag) => format!(
+                "file://{}\0{}\0{}\0{}\0{}",
+                meta.location,
+                meta.size,
+                meta.last_modified.timestamp_nanos_opt()?,
+                tag,
+                meta.version.as_deref().unwrap_or_default()
+            ),
+            None => format!("file://{}\0{}", meta.location, version_on_disk(meta)?),
+        };
         let file = twox_hash::XxHash3_128::oneshot(key.as_bytes());
         Some(Arc::new(FilePages {
             pages: Arc::clone(self),
@@ -438,6 +458,13 @@ impl FilePages {
 }
 
 impl PageCache for FilePages {
+    fn arrays(&self) -> Option<Arc<dyn ArrayCache>> {
+        match self.version {
+            FileVersion::Local(file) => Some(self.pages.batches.as_ref()?.file(file)),
+            FileVersion::Remote { .. } => None,
+        }
+    }
+
     fn get(&self, offset: u64) -> Option<Bytes> {
         let key = self.key(offset)?;
         match self.pages.get(&key, self.fill) {
@@ -486,6 +513,36 @@ impl PageCache for FilePages {
         }
         Bytes::from(buffer)
     }
+}
+
+/// The identity of the file at `meta`'s path of the local filesystem, which changes when the file
+/// is replaced or rewritten; `None` if there is no file of `meta`'s size there.
+#[cfg(unix)]
+fn version_on_disk(meta: &ObjectMeta) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = LocalFileSystem::new()
+        .path_to_filesystem(&meta.location)
+        .ok()?;
+    let file = std::fs::metadata(path)
+        .ok()
+        .filter(|file| file.is_file() && file.len() == meta.size)?;
+    // The change time also tells apart a rewrite that restores the modification time.
+    Some(format!(
+        "{}\0{}\0{}\0{}.{}\0{}.{}",
+        file.dev(),
+        file.ino(),
+        file.len(),
+        file.mtime(),
+        file.mtime_nsec(),
+        file.ctime(),
+        file.ctime_nsec(),
+    ))
+}
+
+#[cfg(not(unix))]
+fn version_on_disk(_: &ObjectMeta) -> Option<String> {
+    None
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -542,6 +599,48 @@ mod tests {
             assert_eq!(pages.stats().admitted, admitted);
             assert_eq!(pages.memory_used(), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_without_a_tag_take_their_version_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.parquet");
+        std::fs::write(&file, b"first").unwrap();
+        // What an Iceberg manifest tells about a file.
+        let mut meta = ObjectMeta {
+            location: Path::from_filesystem_path(&file).unwrap(),
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            size: 5,
+            version: None,
+            e_tag: None,
+        };
+        let pages = DecompressedPages::new(64 << 20).unwrap();
+        let page = Bytes::from_static(b"page");
+        let reader = pages.local_file(&meta).unwrap();
+        assert!(reader.get(4).is_none());
+        reader.offer(4, &page);
+        assert_eq!(pages.local_file(&meta).unwrap().get(4), Some(page));
+
+        // Another file of the same size under the same name, with the same modification time.
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"other").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&other, &file).unwrap();
+        assert!(pages.local_file(&meta).unwrap().get(4).is_none());
+
+        // A file that is not the one the manifest names, or that is gone, has no version.
+        meta.size = 6;
+        assert!(pages.local_file(&meta).is_none());
+        meta.size = 5;
+        std::fs::remove_file(&file).unwrap();
+        assert!(pages.local_file(&meta).is_none());
     }
 
     #[test]

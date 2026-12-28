@@ -17,11 +17,11 @@ use datafusion::physical_plan::fingerprint::{
 };
 use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion::prelude::SessionConfig;
-use datafusion_common::config::ConfigOptions;
+use datafusion_common::config::{ConfigExtension, ConfigOptions};
 use datafusion_datasource::ScanCost;
 use datafusion_datasource::file_scan_config::FileRead;
 
-use crate::options::{MAX_STALENESS_OPTION, option_entries};
+use crate::options::{MAX_STALENESS_OPTION, PlanResources, option_entries};
 use crate::scan::{
     ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds, FilterSample,
     GroupsMemo, JoinPruned, ParquetScanMetadata, PlannedReads, RowGroupBounds, RowGroupStatistics,
@@ -44,6 +44,8 @@ const REUSE_OPTIONS: &str = "lakeserve.reuse.";
 
 /// The salt of the fingerprints of the plans that a session with `options` runs: the options
 /// stand for what a plan reads of its session as it runs, such as the time zone of a function.
+/// The resources that a query is planned for lay its plan out, as its partitions do, which they
+/// depend on.
 pub fn fingerprint_salt(options: &ConfigOptions) -> Fingerprint {
     let mut state = Fingerprinter::part();
     state.write_u64(RULES);
@@ -52,6 +54,7 @@ pub fn fingerprint_salt(options: &ConfigOptions) -> Fingerprint {
         .filter(|entry| {
             !LAYOUT_OPTIONS.contains(&entry.key.as_str())
                 && !entry.key.starts_with(REUSE_OPTIONS)
+                && !entry.key.starts_with(PlanResources::PREFIX)
                 && entry.key != MAX_STALENESS_OPTION
         })
         .collect::<Vec<_>>();
@@ -679,5 +682,10 @@ mod tests {
             expected
         );
         assert_eq!(with("datafusion.execution.batch_size", "17"), expected);
+        let mut planned = ConfigOptions::new();
+        planned.extensions.insert(PlanResources {
+            memory_per_partition: Some(1),
+        });
+        assert_eq!(fingerprint_salt(&planned), expected);
     }
 }

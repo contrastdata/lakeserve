@@ -15,7 +15,7 @@ use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::prelude::SessionConfig;
 
 use crate::extension::SessionExtension;
-use crate::options::AutoDistinctRewrite;
+use crate::options::{AutoDistinctRewrite, PlanResources};
 use crate::session::job::JobService;
 use crate::session::topology::{Deployment, Topology};
 
@@ -83,6 +83,16 @@ pub fn planning_state(mut state: SessionState) -> SessionState {
     if let Some(sizing) = sizing_topology(state.config()) {
         state.config_mut().options_mut().execution.target_partitions =
             sizing.plan_partitions(sizing.default_class());
+    }
+    if let Some(memory) = topology
+        .as_ref()
+        .and_then(|topology| topology.least_memory(topology.default_class()))
+    {
+        let options = state.config_mut().options_mut();
+        let partitions = options.execution.target_partitions.max(1) as u64;
+        options.extensions.insert(PlanResources {
+            memory_per_partition: Some(memory / partitions),
+        });
     }
     // Take the load and memory decision once on the query's planning state. Later queries in this
     // session can use the parallel distinct merge again when the local executor is idle.
@@ -256,6 +266,73 @@ mod tests {
         assert!(distinct_merge_may_spill(&state(6)));
         assert!(!distinct_merge_may_spill(&state(4)));
         Ok(())
+    }
+
+    #[test]
+    fn plans_know_the_least_memory_per_partition_where_they_run() {
+        struct Limited(Vec<Option<u64>>);
+
+        #[async_trait::async_trait]
+        impl JobRunner for Limited {
+            async fn execute(
+                &self,
+                _: &SessionContext,
+                _: Arc<dyn ExecutionPlan>,
+            ) -> Result<SendableRecordBatchStream> {
+                unimplemented!()
+            }
+
+            fn explain(
+                &self,
+                _: &SessionContext,
+                _: Arc<dyn ExecutionPlan>,
+            ) -> Result<Option<String>> {
+                Ok(None)
+            }
+
+            async fn stop(&self) {}
+
+            fn topology(&self) -> Arc<Topology> {
+                let process = |query_memory| ProcessResources {
+                    query_memory,
+                    ..ProcessResources::with_cores(4)
+                };
+                let workers: Vec<_> = self.0.iter().map(|&memory| process(memory)).collect();
+                Arc::new(Topology {
+                    has_mesh: !workers.is_empty(),
+                    workers: Arc::from(workers),
+                    ..Topology::local(process(Some(400)), 0)
+                })
+            }
+
+            fn classify(
+                &self,
+                _: &Arc<dyn ExecutionPlan>,
+                _: &SessionConfig,
+            ) -> Result<Classification> {
+                Ok(Classification {
+                    class: self.topology().default_class(),
+                })
+            }
+        }
+
+        let memory = |workers: Vec<Option<u64>>| {
+            let config = SessionConfig::new()
+                .with_target_partitions(2)
+                .with_extension(Arc::new(JobService::new(Box::new(Limited(workers)))));
+            let state = SessionStateBuilder::new().with_config(config).build();
+            planning_state(state)
+                .config_options()
+                .extensions
+                .get::<PlanResources>()
+                .and_then(|resources| resources.memory_per_partition)
+        };
+        // Here, in the session's two partitions.
+        assert_eq!(memory(vec![]), Some(200));
+        // On the workers, in the partitions of their four cores.
+        assert_eq!(memory(vec![Some(4000), Some(800)]), Some(200));
+        assert_eq!(memory(vec![Some(4000), None]), Some(1000));
+        assert_eq!(memory(vec![None]), None);
     }
 
     #[test]

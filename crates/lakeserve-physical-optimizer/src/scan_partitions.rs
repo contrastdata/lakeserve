@@ -15,7 +15,7 @@ use datafusion::physical_optimizer::{
 };
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::union::UnionExec;
@@ -26,6 +26,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{FileRange, PartitionedFile, ScanCost};
+use lakeserve_common_datafusion::options::PlanResources;
 use lakeserve_common_datafusion::scan::{
     ParquetScanMetadata, RowGroupStatistics, StatisticsForBounds, read_columns,
 };
@@ -49,6 +50,10 @@ use crate::statistics::{SessionStatistics, session_statistics};
 /// groups as it runs, and the few that a narrow range of keys keeps, of a table its files order
 /// by them, would leave the probing to as few threads, which the partitioned join's exchange
 /// spread over all.
+///
+/// So does a scan below the probe side of a nested loop join that compares many pairs of rows (see
+/// [`compares_many_pairs`]), which cost far more than the exchange: byte ranges of a file with
+/// fewer row groups are empty, and leave the join to the few streams that have rows.
 #[derive(Debug)]
 pub struct OptimizeScanPartitions;
 
@@ -61,6 +66,16 @@ const FAN_OUT_FACTOR: usize = 2;
 /// query's partitions: DataFusion's own threshold for collecting a build, below which probing is
 /// cheap next to the scan.
 const EXCHANGED_BUILD_ROWS: usize = 128 * 1024;
+/// The fewest estimated pairs of rows that a nested loop join compares for its probe side to be
+/// spread: some 50 ms of work for one thread.
+const NESTED_LOOP_PAIRS: usize = 1 << 24;
+/// The fewest estimated build rows of such a join. With fewer, as the one row of a scalar
+/// subquery, a probe row costs little more to join than to exchange.
+const NESTED_LOOP_BUILD_ROWS: usize = 1000;
+/// The least memory for each partition with which the probe side of such a join is spread. Each
+/// partition that joins holds batches of its input and its output, of some 15 MiB, and freed
+/// memory of as much again that the allocator keeps.
+const NESTED_LOOP_PARTITION_MEMORY: u64 = 64 << 20;
 
 impl PhysicalOptimizerRule for OptimizeScanPartitions {
     fn optimize(
@@ -118,7 +133,9 @@ fn rewrite(
         || plan.is::<UnionExec>()
         || plan
             .downcast_ref::<HashJoinExec>()
-            .is_some_and(|join| join.mode == PartitionMode::CollectLeft);
+            .is_some_and(|join| join.mode == PartitionMode::CollectLeft)
+        // Its build side is one partition.
+        || plan.is::<NestedLoopJoinExec>();
     let children = children
         .into_iter()
         .zip(fan_out_below)
@@ -286,6 +303,18 @@ fn children_fan_out(
         };
         return vec![FanOut::None, fan_out.max(own)];
     }
+    if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
+        let own = if probes_with_scan(join.right(), usize::MAX)
+            && join.right().output_ordering().is_none()
+            && PlanResources::have_memory_per_partition(config, NESTED_LOOP_PARTITION_MEMORY)
+            && compares_many_pairs(join, statistics)
+        {
+            FanOut::Always
+        } else {
+            FanOut::None
+        };
+        return vec![FanOut::None, own];
+    }
     if streams(plan) {
         return vec![fan_out; count];
     }
@@ -358,6 +387,21 @@ fn multiplies_rows(join: &HashJoinExec, statistics: &SessionStatistics<'_>) -> b
         return false;
     };
     output >= FAN_OUT_MIN_ROWS && output >= probe.saturating_mul(FAN_OUT_FACTOR)
+}
+
+/// Whether `join` is estimated to compare at least [`NESTED_LOOP_PAIRS`] pairs of rows, and each
+/// row of its probe side with at least [`NESTED_LOOP_BUILD_ROWS`].
+fn compares_many_pairs(join: &NestedLoopJoinExec, statistics: &SessionStatistics<'_>) -> bool {
+    let rows = |plan: &Arc<dyn ExecutionPlan>| {
+        statistics
+            .compute(plan.as_ref())
+            .ok()
+            .and_then(|statistics| statistics.num_rows.get_value().copied())
+    };
+    let (Some(build), Some(probe)) = (rows(join.left()), rows(join.right())) else {
+        return false;
+    };
+    build >= NESTED_LOOP_BUILD_ROWS && build.saturating_mul(probe) >= NESTED_LOOP_PAIRS
 }
 
 fn scan_partition_count(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
@@ -642,7 +686,10 @@ mod tests {
     use datafusion_datasource::{PartitionedFile, ScanCost};
     use lakeserve_common_datafusion::scan::{ParquetRowGroup, ParquetScanMetadata};
 
-    use super::{EXCHANGED_BUILD_ROWS, ExecutionPlan, FanOut, repartition_row_groups, rewrite};
+    use super::{
+        EXCHANGED_BUILD_ROWS, ExecutionPlan, FanOut, NESTED_LOOP_PARTITION_MEMORY, PlanResources,
+        repartition_row_groups, rewrite,
+    };
     use crate::statistics::SessionStatistics;
 
     /// A union of single-partition branches, each spread over 16 partitions by an exchange
@@ -1144,6 +1191,89 @@ mod tests {
                 FanOut::None,
             )?;
             assert_eq!(exchanges(&plan)?, exchanged, "{rows} build rows");
+        }
+        Ok(())
+    }
+
+    /// The probe side of a nested loop join of many pairs is spread by an exchange, as its file's
+    /// two row groups fill two of its four byte ranges, and that of a join of few pairs, of a large
+    /// table to the row of a scalar subquery, or with little memory, is not.
+    #[test]
+    fn nested_loops_over_many_pairs_spread_their_probe_side() -> Result<()> {
+        use datafusion::common::config::ConfigOptions;
+        use datafusion::common::stats::Precision;
+        use datafusion::common::{JoinType, Statistics};
+        use datafusion::physical_plan::ExecutionPlanProperties;
+        use datafusion::physical_plan::joins::NestedLoopJoinExec;
+        use datafusion_datasource::FileRange;
+        use datafusion_datasource::source::DataSourceExec;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let joined = |build: usize, probe: usize| -> Result<Arc<dyn ExecutionPlan>> {
+            let ranges = (0..4).map(|index| {
+                let mut range = file("x", [50, 50]);
+                range.range = Some(FileRange {
+                    start: index * 75,
+                    end: (index + 1) * 75,
+                });
+                FileGroup::new(vec![range])
+            });
+            let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
+                FileScanConfigBuilder::new(
+                    ObjectStoreUrl::local_filesystem(),
+                    Arc::new(ParquetSource::new(Arc::clone(&schema))),
+                )
+                .with_file_groups(ranges.collect())
+                .with_statistics(
+                    Statistics::new_unknown(&schema).with_num_rows(Precision::Inexact(probe)),
+                )
+                .build(),
+            );
+            let build = crate::statistics::tests::table("k", build, &[build]);
+            Ok(Arc::new(NestedLoopJoinExec::try_new(
+                build,
+                scan,
+                None,
+                &JoinType::Inner,
+                None,
+            )?))
+        };
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = 4;
+        config.optimizer.repartition_file_min_size = 1;
+        let with_memory = |bytes: u64| -> Result<ConfigOptions> {
+            let mut config = config.clone();
+            config.extensions.insert(PlanResources::default());
+            config.set(
+                "lakeserve_plan_resources.memory_per_partition",
+                &bytes.to_string(),
+            )?;
+            Ok(config)
+        };
+        let small = with_memory(NESTED_LOOP_PARTITION_MEMORY - 1)?;
+        let large = with_memory(NESTED_LOOP_PARTITION_MEMORY)?;
+        for (config, build, probe, spread) in [
+            (&config, 40_000, 40_000, true),
+            (&large, 40_000, 40_000, true),
+            (&small, 40_000, 40_000, false),
+            (&config, 1000, 1000, false),
+            (&config, 1, 100_000_000, false),
+        ] {
+            let plan = rewrite(
+                joined(build, probe)?,
+                config,
+                &SessionStatistics::default(),
+                FanOut::None,
+            )?;
+            assert_eq!(exchanges(&plan)?, usize::from(spread), "{build} x {probe}");
+            assert_eq!(
+                plan.output_partitioning().partition_count(),
+                if spread { 4 } else { 2 },
+                "{build} x {probe}"
+            );
         }
         Ok(())
     }
