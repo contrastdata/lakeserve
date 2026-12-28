@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{
@@ -308,6 +309,13 @@ impl ParquetReadFormat {
 
 #[async_trait::async_trait]
 impl ReadFormat for ParquetReadFormat {
+    fn reads_as(&self, other: &dyn ReadFormat) -> bool {
+        let Self { options } = self;
+        (other as &dyn Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|other| *options == other.options)
+    }
+
     async fn infer_compression(
         &self,
         _ctx: &dyn Session,

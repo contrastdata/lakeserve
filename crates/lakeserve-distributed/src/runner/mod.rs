@@ -4,13 +4,14 @@ mod admission;
 #[cfg(test)]
 mod analyze_tests;
 mod background;
+mod bitmap;
 mod group_limits;
 mod join_pruning;
 mod local;
 mod materialized_ctes;
 pub(crate) mod ranked_distinct;
 mod repeated_parts;
-mod rerun;
+pub(crate) mod rerun;
 #[cfg(test)]
 mod reuse_tests;
 #[cfg(test)]
@@ -1004,18 +1005,21 @@ impl DistributedJobRunnerFactory {
                         }
                         .install(config);
                     }
+                    if let Some(config) = state.config() {
+                        bitmap::prefer_bitmap(&plan, config);
+                    }
                     let task = query_task_context(state)?;
                     let (plan, ranges) = crate::repeated_reads::share(&task, plan)?;
                     let (plan, limit) = crate::progressive_limit::install(&task, plan)?;
                     Ok(((task, ranges, limit), plan))
                 },
                 |ctx, plan, (task, ranges, limit)| {
-                    let stream = execute_query(Arc::clone(&plan), task)?;
+                    let stream = execute_query(Arc::clone(&plan), Arc::clone(&task))?;
                     let stream = match (ranges, limit) {
                         (None, None) => stream,
                         hold => held_while(stream, hold),
                     };
-                    Ok(observed(ctx, plan, stream))
+                    Ok(observed(ctx, plan, task, stream))
                 },
             )),
             cluster: self.cluster.clone(),

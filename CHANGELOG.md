@@ -400,6 +400,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   same large limits took 6 to 8 times less. On a cluster these scans run on the coordinator. Set
   `datafusion.optimizer.enable_sort_pushdown = false` to keep the sort.
 
+- Queries over wide views plan faster. A select list that names many columns of a wide input,
+  such as a view of every column of a Parquet file, looks each name up in an index of the
+  input's columns rather than comparing it with all of them.
+
 - Planning a query over unchanged local Parquet files whose footers are cached reuses what
   it derived from each footer, the schema it inferred, the statistics it merged and each
   file's row-group statistics, instead of deriving them for every query. With the changes
@@ -433,9 +437,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `string_agg` with an order over many groups 0.5 s instead of 14 s. Rows with equal keys can come
   in another order within an ordered `array_agg` or `string_agg`.
 
+- A server keeps the parsed plans of recent SQL queries by their exact text, so that a query sent
+  again over Spark Connect or HTTP is not parsed again. Names, settings and files are looked up each
+  time as before.
+
 - Decimal division uses 128-bit arithmetic when the scaled values fit. Dividing by a
   constant can take a single multiplication when the result is exact at the requested
   scale. Spark rounding and overflow behaviour are unchanged.
+
+- A query that reads only files by their paths is resolved and optimized no more than twice while it
+  keeps coming: the server keeps its optimized logical plan from the second run on, for all sessions
+  with the same user and settings, and reads the schema of the files again for each run. Set
+  `lakeserve.optimizer.keep_plans.enabled = false` to plan every query anew. See
+  [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
 
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
@@ -451,6 +465,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   on a single server. On scans with at least 32 partitions, some readers can wait up
   to 10 ms for the first readers to identify the groups. This lets them skip unrelated
   rows before decoding other columns. Each aggregate still includes every row of its group.
+
+- The end of a query's output reaches the client before the server drops the query's plan. What
+  a query's operators output is gathered only if it reads a versioned table, as only that is kept
+  for planning later queries. Both help short queries over many files on many cores most.
 
 - Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
   Scans with at least eight streams can start with two files or row groups when statistics
@@ -534,10 +552,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Under sustained load the coordinator can send a whole run to a less busy worker once the
   expected savings cover the cost of warming its cache.
 
+- Listing a directory of local files, as every query over local files does, asks the file system
+  for each file once instead of twice. The files, their order and their ETags are as before. A
+  file whose metadata cannot be read, as in a directory without the permission to search it, now
+  fails the query, which left the file out before; one that is gone is still left out.
+
 - Planning a join estimates the selectivity of a scan's dynamic filter for ordering only
   when its column sizes could move it ahead of another filter. On a cluster, a query that
   reads fewer bytes than `build_once_min_bytes` skips the search for repeated parts to
   evaluate up front.
+
+- `ORDER BY ... LIMIT` over a wide Parquet table prepares the reads of the rows it returns faster:
+  the schema of the table's columns is no longer derived again for each of the parallel reads.
 
 - A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
   to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four

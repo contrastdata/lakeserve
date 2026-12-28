@@ -101,6 +101,7 @@ Diagnostic keys.
 
 | Property | Default | Applies to | Meaning | Status |
 |---|---|---|---|---|
+| `lakeserve.optimizer.keep_plans.verify` | `false` | Both | For tests: a query whose optimized plan was kept (`lakeserve.optimizer.keep_plans.enabled`) is resolved and optimized all the same, and fails if that gives another plan or other column names. Saves no time. | Internal |
 | `lakeserve.optimizer.history_plan` | `auto` | Both | How queries use `optimizer.history_statistics`: `auto` (the server decides, timing alternatives with `validate_plans`), or pinned to `with_history`, `without_observed_joins` or `without_history` to reproduce or test a plan. EXPLAIN shows the next run's plan. | Internal |
 | `lakeserve.optimizer.log_wanted_column_groups` | `false` | Both | Whether planning logs, once per scan, each column group it estimated a join or aggregation on without a joint count: `wanted column group: table=<location> columns=<a,b> use=<join\|aggregate>`. | Internal |
 
