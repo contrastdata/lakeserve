@@ -136,6 +136,7 @@ impl IcebergPlanBuilder {
     async fn plan_writer(&self, session: &dyn Session) -> Result<Arc<dyn ExecutionPlan>> {
         let config = &self.table_config;
         let mut options = config.options.clone();
+        options.buffered_writer_id = self.expected_table_uuid.map(|_| uuid::Uuid::new_v4());
         options.requirements =
             table_write_requirements(WriteCommand::Insert, &config.write_context, &options)?;
         if self.staged_table.is_some()

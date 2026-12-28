@@ -27,7 +27,7 @@ class ParquetFooterTests(unittest.TestCase):
         copy = run.Copy(engine, SimpleNamespace(names={"t": "db.table"}), None)
         metadata = {"location": f"file:{self.root}", "current-schema-id": 0,
                     "schemas": [{"schema-id": 0, "fields": []}]}
-        with patch.object(run, "execute", side_effect=[run.Outcome(rows=rows), run.Outcome(rows=[])]):
+        with patch.object(run, "execute", side_effect=[run.Outcome(rows=rows), run.Outcome(rows=[]), run.Outcome(rows=[])]):
             return self.runner.files(copy, "t", metadata)
 
     def parquet(self, name, codec="zstd", content=0):

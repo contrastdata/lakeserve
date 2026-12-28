@@ -59,7 +59,7 @@ use crate::utils::external_error;
 
 mod memory;
 use memory::MemoryWrite;
-pub(super) use memory::plan_memory_write;
+pub(super) use memory::{plan_memory_write, trial_on_writer};
 
 /// Sorted and clustered writes above this many bytes per core use every core, since sorting
 /// and splitting run once per writer.

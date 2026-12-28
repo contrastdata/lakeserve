@@ -154,6 +154,36 @@ pub struct WrittenStatistics {
     pub sketches: Option<SnapshotSketches>,
 }
 
+// The writer action carries only the sketches for the new rows. Parent
+// identity and staleness belong to the snapshot selected at commit.
+#[derive(serde::Serialize, Deserialize)]
+struct WireColumn {
+    #[serde(rename = "field-id")]
+    field_id: i32,
+    theta: String,
+    frequent: Option<String>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct WireGroup {
+    fields: Vec<i32>,
+    theta: String,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct WireSketches {
+    stride: Option<u64>,
+    columns: Vec<WireColumn>,
+    #[serde(default)]
+    groups: Vec<WireGroup>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+struct WireStatistics {
+    replace: bool,
+    sketches: Option<WireSketches>,
+}
+
 impl WrittenStatistics {
     /// Adds the rows another writer partition of the same write sketched.
     pub fn merge(&mut self, other: &WrittenStatistics) -> Result<()> {
@@ -169,22 +199,31 @@ impl WrittenStatistics {
 
     /// The JSON that carries these statistics from a writer to the commit.
     pub fn to_json(&self) -> Result<String> {
-        let sketches = self.sketches.as_ref().map(|sketches| {
-            serde_json::json!({
-                "stride": sketches.stride,
-                "columns": sketches.columns.iter().map(|(field_id, sketch)| serde_json::json!({
-                    "field-id": field_id,
-                    "theta": BASE64.encode(&sketch.theta),
-                    "frequent": sketch.frequent.as_ref().map(|bytes| BASE64.encode(bytes)),
-                })).collect::<Vec<_>>(),
-                "groups": sketches.groups.iter().map(|(fields, sketch)| serde_json::json!({
-                    "fields": fields,
-                    "theta": BASE64.encode(&sketch.theta),
-                })).collect::<Vec<_>>(),
-            })
+        let sketches = self.sketches.as_ref().map(|sketches| WireSketches {
+            stride: sketches.stride,
+            columns: sketches
+                .columns
+                .iter()
+                .map(|(id, sketch)| WireColumn {
+                    field_id: *id,
+                    theta: BASE64.encode(&sketch.theta),
+                    frequent: sketch.frequent.as_ref().map(|bytes| BASE64.encode(bytes)),
+                })
+                .collect(),
+            groups: sketches
+                .groups
+                .iter()
+                .map(|(ids, sketch)| WireGroup {
+                    fields: ids.clone(),
+                    theta: BASE64.encode(&sketch.theta),
+                })
+                .collect(),
         });
-        serde_json::to_string(&serde_json::json!({"replace": self.replace, "sketches": sketches}))
-            .map_err(external_error)
+        serde_json::to_string(&WireStatistics {
+            replace: self.replace,
+            sketches,
+        })
+        .map_err(external_error)
     }
 
     /// The statistics of `json`, or none of a write whose writer sent statistics that can't be
@@ -200,34 +239,10 @@ impl WrittenStatistics {
     }
 
     pub fn from_json(json: &str) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct Column {
-            #[serde(rename = "field-id")]
-            field_id: i32,
-            theta: String,
-            frequent: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct Group {
-            fields: Vec<i32>,
-            theta: String,
-        }
-        #[derive(Deserialize)]
-        struct Sketches {
-            stride: Option<u64>,
-            columns: Vec<Column>,
-            #[serde(default)]
-            groups: Vec<Group>,
-        }
-        #[derive(Deserialize)]
-        struct Written {
-            replace: bool,
-            sketches: Option<Sketches>,
-        }
         let invalid = |error: &dyn std::fmt::Display| {
             DataFusionError::Internal(format!("invalid written statistics: {error}"))
         };
-        let written: Written = serde_json::from_str(json).map_err(|e| invalid(&e))?;
+        let written: WireStatistics = serde_json::from_str(json).map_err(|e| invalid(&e))?;
         let sketches = written
             .sketches
             .map(|sketches| {
@@ -376,7 +391,14 @@ pub(crate) fn listed_column_groups(file: &StatisticsFile) -> Vec<(Vec<i32>, u64)
 
 /// The Puffin file of `blobs`, uncompressed, and the size of its footer.
 pub fn encode_puffin(blobs: &[(BlobMetadata, Vec<u8>)]) -> Result<(Vec<u8>, i64)> {
-    let mut bytes = PUFFIN_MAGIC.to_vec();
+    // Include room for the per-blob footer entries. Otherwise the first
+    // footer byte can force a reallocation of the entire sketch payload.
+    let mut bytes = Vec::with_capacity(
+        PUFFIN_MAGIC.len()
+            + blobs.iter().map(|(_, data)| data.len()).sum::<usize>()
+            + 256 * blobs.len(),
+    );
+    bytes.extend_from_slice(PUFFIN_MAGIC);
     for (_, payload) in blobs {
         bytes.extend_from_slice(payload);
     }
@@ -392,31 +414,50 @@ pub(crate) fn finish_puffin<'a>(
     mut bytes: Vec<u8>,
     blobs: impl IntoIterator<Item = (&'a BlobMetadata, usize)>,
 ) -> Result<(Vec<u8>, i64)> {
-    let mut offset = PUFFIN_MAGIC.len();
-    let mut entries = Vec::new();
-    for (blob, length) in blobs {
-        entries.push(serde_json::json!({
-            "type": blob.r#type,
-            "fields": blob.fields,
-            "snapshot-id": blob.snapshot_id,
-            "sequence-number": blob.sequence_number,
-            "offset": offset,
-            "length": length,
-            "properties": blob.properties,
-        }));
-        offset += length;
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct Entry<'a> {
+        r#type: &'a str,
+        fields: &'a [i32],
+        snapshot_id: i64,
+        sequence_number: i64,
+        offset: usize,
+        length: usize,
+        properties: &'a HashMap<String, String>,
     }
+    #[derive(serde::Serialize)]
+    struct Footer<'a> {
+        blobs: Vec<Entry<'a>>,
+        properties: HashMap<&'static str, &'static str>,
+    }
+    let mut offset = PUFFIN_MAGIC.len();
+    let blobs = blobs
+        .into_iter()
+        .map(|(blob, length)| {
+            let result = Entry {
+                r#type: &blob.r#type,
+                fields: &blob.fields,
+                snapshot_id: blob.snapshot_id,
+                sequence_number: blob.sequence_number,
+                offset,
+                length,
+                properties: &blob.properties,
+            };
+            offset += length;
+            result
+        })
+        .collect();
     debug_assert_eq!(bytes.len(), offset);
-    let footer = serde_json::to_vec(&serde_json::json!({
-        "blobs": entries,
-        "properties": {"created-by": "Lakeserve"},
-    }))
-    .map_err(external_error)?;
-    let payload_size = i32::try_from(footer.len())
-        .map_err(|_| DataFusionError::Execution("the Puffin footer is too large".into()))?;
     let footer_start = bytes.len();
     bytes.extend_from_slice(PUFFIN_MAGIC);
-    bytes.extend_from_slice(&footer);
+    let footer = Footer {
+        blobs,
+        properties: HashMap::from([("created-by", "Lakeserve")]),
+    };
+    serde_json::to_writer(&mut bytes, &footer).map_err(external_error)?;
+    let payload_size = i32::try_from(bytes.len() - footer_start - PUFFIN_MAGIC.len())
+        .map_err(|_| DataFusionError::Execution("the Puffin footer is too large".into()))?;
+
     bytes.extend_from_slice(&payload_size.to_le_bytes());
     bytes.extend_from_slice(&[0; 4]);
     bytes.extend_from_slice(PUFFIN_MAGIC);
@@ -589,7 +630,6 @@ pub(crate) async fn snapshot_statistics(
     let Some(sketches) = &written.sketches else {
         return Ok(None);
     };
-    let sketches = sketches.clone();
     let parent = metadata.current_snapshot();
     let empty = parent.is_none_or(|parent| {
         parent
@@ -600,7 +640,7 @@ pub(crate) async fn snapshot_statistics(
             == Some("0")
     });
     if written.replace || empty {
-        return Ok(Some(replacing_sketches(sketches, rows)));
+        return Ok(Some(replacing_sketches(sketches.clone(), rows)));
     }
     let Some(parent) = parent else {
         return Ok(None);
@@ -669,7 +709,7 @@ pub(crate) async fn snapshot_statistics(
     {
         base.unreflected_rows = base.unreflected_rows.saturating_add(rows);
     }
-    base.merge_appended(&sketches)?;
+    base.merge_appended(sketches)?;
     for (id, mut sketch) in added {
         if !same_stride {
             sketch.frequent = None;

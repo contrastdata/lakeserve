@@ -36,6 +36,7 @@ mod tests {
     use lakeserve_system_store::catalog::SystemCatalog;
 
     mod column_groups;
+    mod copy_on_write;
     mod date_arithmetic;
     mod empty_inputs;
     mod expire_snapshots;
@@ -46,6 +47,7 @@ mod tests {
     mod functions;
     mod insert;
     mod insert_partition;
+    mod kept_plans;
     mod listing_reads;
     mod local_drop;
     mod materialize_index;

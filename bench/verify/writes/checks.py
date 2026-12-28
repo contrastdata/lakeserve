@@ -251,6 +251,8 @@ def describe_statistics(metadata, fetch):
         if listed != found:
             errors.append(f"{path}: the metadata lists {listed}, the file {found}")
         for blob in blobs:
+            if blob["type"] not in SPEC_BLOBS:  # a writer's own, which has no ndv to compare
+                continue
             ndv = int((blob.get("properties") or {}).get("ndv", -1))
             # Iceberg Java compresses its sketches with zstd: their ndv is taken as written.
             if blob["type"] == THETA_BLOB and not blob.get("compression-codec"):
@@ -270,15 +272,56 @@ def describe_statistics(metadata, fetch):
 
 
 def statistics_checks(spark, lakeserve):
-    """Differences between the copies' statistics: blobs one lacks, and ndvs apart."""
+    """Differences between the copies' statistics: blobs Lakeserve lacks, and ndvs apart. Those
+    that only Lakeserve has are its writes' (`iceberg.statistics_on_write`), which Spark's do not
+    keep: `written_statistics` tells what to compare them with."""
     details = []
-    for key in sorted(set(spark) | set(lakeserve)):
-        s, l = spark.get(key), lakeserve.get(key)
-        if s is None or l is None:
+    for key in sorted(spark):
+        s, l = spark[key], lakeserve.get(key)
+        if l is None:
             details.append(f"statistics {key}: Spark {s}, Lakeserve {l}")
         elif abs(s - l) > NDV_TOLERANCE * max(s, l):
             details.append(f"statistics {key}: Spark's ndv {s}, Lakeserve's {l}")
     return details
+
+
+def written_statistics(metadata, spark, lakeserve):
+    """The distinct counts that only Lakeserve's copy has, {snapshot id: {column: ndv}}, of the
+    snapshots whose rows they claim to reflect in full: after a row-level write the statistics are
+    the parent's, and tell in a property how many changed rows they miss."""
+    snapshots = snapshots_by_sequence(metadata)
+    stale = {stats["snapshot-id"] for stats in metadata.get("statistics", [])
+             for blob in stats.get("blob-metadata", [])
+             if int((blob.get("properties") or {}).get("lakeserve.unreflected-rows", 0)) > 0}
+    names = {schema["schema-id"]: {f["id"]: f["name"] for f in schema["fields"]}
+             for schema in metadata["schemas"]}
+    out = {}
+    for (ordinal, kind, fields), ndv in sorted(lakeserve.items()):
+        snapshot = snapshots[ordinal]
+        if (ordinal, kind, fields) in spark or kind != THETA_BLOB or snapshot["snapshot-id"] in stale:
+            continue
+        columns = names[snapshot.get("schema-id", metadata["current-schema-id"])]
+        for field in fields:
+            out.setdefault(snapshot["snapshot-id"], {})[columns[field]] = ndv
+    return out
+
+
+def distinct_count_checks(expected, counted):
+    """Where {column: ndv} is apart from the counts of the same columns. One value apart is not:
+    a sketch tells -0.0 from 0.0, which COUNT(DISTINCT) does not."""
+    return [f"{column}: ndv {ndv}, but the snapshot has {counted[column]} distinct values"
+            for column, ndv in expected.items()
+            if abs(ndv - counted[column]) > max(1, NDV_TOLERANCE * counted[column])]
+
+
+def sample_files(files, per_commit):
+    """The paths and sizes of the files whose footers are read, of (path, size, snapshot id that
+    added it): some of each commit's. The files' names are random, so a sample of the table's
+    could miss a commit's on one copy and not on the other, and with it a schema."""
+    commits = {}
+    for path, size, snapshot in sorted(files, key=lambda f: f[0]):
+        commits.setdefault(snapshot, []).append((path, size))
+    return [file for commit in commits.values() for file in commit[:per_commit]]
 
 
 def new_snapshots(metadata, before):

@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use datafusion::functions_aggregate::min_max::max_udaf;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{DFSchemaRef, Result, plan_err};
+use datafusion_common::{Column, DFSchemaRef, NullEquality, Result, plan_err};
 use datafusion_expr::expr::{WindowFunction, WindowFunctionParams};
 use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowFunctionDefinition, col, lit,
+    Expr, JoinType, LogicalPlan, LogicalPlanBuilder, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowFunctionDefinition, col, lit,
 };
+use lakeserve_logical_plan::row_level::row_level_expr_contains_subquery;
 use lakeserve_source::datasource::{
     MERGE_FILE_COLUMN, MERGE_ROW_INDEX_COLUMN, MERGE_SOURCE_METRIC_COLUMN, OPERATION_COLUMN,
     RowLevelCommand, RowLevelOperationType, RowLevelWriteMode,
@@ -147,9 +148,68 @@ pub(crate) fn select_copy_on_write_candidates(
 }
 
 /// Retain every row of a touched file, including delete intents, and new inserts.
-/// Changed rows sort before copies, so a running maximum selects whole files
-/// without buffering every row in the execution partition.
 pub(crate) fn select_copy_on_write_rows(plan: LogicalPlan) -> Result<LogicalPlan> {
+    if reads_target_rows_only(&plan)? {
+        join_touched_files(plan)
+    } else {
+        mark_touched_files(plan)
+    }
+}
+
+/// Whether `plan` only computes expressions over the target's rows, the same ones each time, so
+/// that reading it a second time for a few of its columns costs little.
+fn reads_target_rows_only(plan: &LogicalPlan) -> Result<bool> {
+    let mut target_only = true;
+    plan.apply(|node| {
+        target_only &= matches!(
+            node,
+            LogicalPlan::Projection(_)
+                | LogicalPlan::Filter(_)
+                | LogicalPlan::SubqueryAlias(_)
+                | LogicalPlan::TableScan(_)
+        );
+        node.apply_expressions(|expr| {
+            target_only &= !expr.is_volatile() && !row_level_expr_contains_subquery(expr)?;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(if target_only {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    })?;
+    Ok(target_only)
+}
+
+/// Finds the touched files from the changed rows alone, which reads only the columns that tell
+/// them, and then the rows of those files. Unlike with [`mark_touched_files`], the rows are not
+/// sorted and stay in the order of their file.
+fn join_touched_files(plan: LogicalPlan) -> Result<LogicalPlan> {
+    const TOUCHED_FILES: &str = "__touched_files";
+    let touched = LogicalPlanBuilder::from(plan.clone())
+        .filter(col(OPERATION_COLUMN).not_eq(lit(RowLevelOperationType::Copy.as_i32())))?
+        .project([col(MERGE_FILE_COLUMN)])?
+        .distinct()?
+        .alias(TOUCHED_FILES)?
+        .build()?;
+    // Inserted rows have a null file path, which both sides then have.
+    LogicalPlanBuilder::from(plan)
+        .join_detailed(
+            touched,
+            JoinType::LeftSemi,
+            (
+                vec![Column::from_name(MERGE_FILE_COLUMN)],
+                vec![Column::new(Some(TOUCHED_FILES), MERGE_FILE_COLUMN)],
+            ),
+            None,
+            NullEquality::NullEqualsNull,
+        )?
+        .build()
+}
+
+/// Marks the rows of touched files in one pass over `plan`. Changed rows sort before copies, so a
+/// running maximum selects whole files without buffering every row in the execution partition.
+fn mark_touched_files(plan: LogicalPlan) -> Result<LogicalPlan> {
     let columns = plan
         .schema()
         .columns()

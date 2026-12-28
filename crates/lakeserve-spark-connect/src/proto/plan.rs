@@ -4,13 +4,13 @@ use lakeserve_common::spec;
 use lakeserve_common::unsupported::{self, UserCodeKind};
 use lakeserve_sql_analyzer::expression::{from_ast_expression, from_ast_object_name};
 use lakeserve_sql_analyzer::parser::{
-    parse_expression, parse_object_name, parse_one_statement, rewrite_positional_parameter_markers,
+    parse_expression, parse_object_name, rewrite_positional_parameter_markers,
 };
-use lakeserve_sql_analyzer::statement::from_ast_statement;
 
 use crate::error::{ProtoFieldExt, SparkError, SparkResult};
 use crate::proto::data_type::{DEFAULT_FIELD_NAME, parse_spark_data_type};
 use crate::proto::expression::udf_kind;
+use crate::proto::statement::parse_plan;
 use crate::spark::connect as sc;
 use crate::spark::connect::catalog::CatType;
 use crate::spark::connect::relation::RelType;
@@ -551,7 +551,7 @@ impl TryFrom<RelType> for RelationNode {
                         positional_arguments.len()
                     )));
                 }
-                match from_ast_statement(parse_one_statement(query.as_str())?)? {
+                match parse_plan(&query)? {
                     spec::Plan::Query(input) => {
                         Ok(RelationNode::Query(spec::QueryNode::WithParameters {
                             input: Box::new(input),

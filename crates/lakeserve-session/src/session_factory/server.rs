@@ -43,6 +43,7 @@ use lakeserve_physical_optimizer::{
     JoinReorderOptions, ParallelDistinct, PhysicalOptimizerOptions, get_physical_optimizers,
     statistics_registry_with_history,
 };
+use lakeserve_plan::KeptPlans;
 use lakeserve_source::datasource::DataSource;
 use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
 use lakeserve_telemetry::telemetry::global_system_store_reader;
@@ -107,6 +108,8 @@ pub struct ServerSessionFactory {
     parquet_reader_factory: Option<ParquetReaderFactoryProvider>,
     local_parquet_reader_factory: Option<Arc<LocalParquetReaderFactory>>,
     plan_artifacts: Option<Arc<ArtifactCache>>,
+    /// The optimized logical plans of the sessions' queries.
+    kept_plans: Arc<KeptPlans>,
     /// Logical optimizer rules that run after the defaults: the server's, then the resources'.
     optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
     /// Physical optimizer rules that run before the last filter pushdown: the server's, then the
@@ -185,6 +188,7 @@ impl ServerSessionFactory {
             parquet_reader_factory,
             local_parquet_reader_factory,
             plan_artifacts,
+            kept_plans: Arc::default(),
             optimizer_rules,
             physical_optimizer_rules,
             partitioning_rules,
@@ -234,6 +238,7 @@ impl ServerSessionFactory {
             ))
             .with_extension(Arc::clone(&self.iceberg_cache))
             .with_extension(Arc::clone(&self.commit_turns))
+            .with_extension(Arc::clone(&self.kept_plans))
             .with_extension(Arc::new(ActivityTracker::new()))
             .with_extension(Arc::new(JobService::new(job_runner)))
             .with_extension(Arc::new(Parallelism::new(self.parallelism_configured)))

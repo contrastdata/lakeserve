@@ -1,32 +1,38 @@
+use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
 
 use datafusion::arrow;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
-use datafusion::arrow::datatypes::{
-    DataType, Field, IntervalDayTime, IntervalMonthDayNano, IntervalUnit, Schema, TimeUnit,
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, LargeStringArray, ListArray,
+    RecordBatch, RecordBatchOptions, StringArray, StringViewArray,
 };
-use datafusion::common::cast::{
-    as_duration_microsecond_array, as_duration_millisecond_array, as_duration_nanosecond_array,
-    as_duration_second_array, as_float64_array, as_int64_array, as_interval_dt_array,
-    as_interval_mdn_array, as_interval_ym_array, as_string_array,
+use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
+use datafusion::arrow::datatypes::{
+    DataType, DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+    DurationSecondType, Field, IntervalDayTime, IntervalDayTimeType, IntervalMonthDayNano,
+    IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType, Schema, TimeUnit,
 };
 use datafusion::common::{HashMap, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
-use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{
+    Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility,
+};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion_common::DataFusionError;
+use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use lakeserve_common_datafusion::literal::LiteralValue;
 
 use super::float_order;
+use super::utils::filtered_null_mask;
 
-/// The exact percentile (quantile) of a set of values: all values are collected and sorted,
-/// then the percentile is interpolated linearly (numeric types) or taken at its position
-/// (string types). Percentile 0.5 is the `median`.
+/// The exact percentile (quantile) of a set of values: all values are collected, those at the
+/// ranks that the percentile lies between are selected, and it is interpolated linearly between
+/// them (numeric types) or taken at its position (string types). Percentile 0.5 is the `median`.
 ///
 /// Supported types:
 /// - Numeric types (Int, Float, etc.) -> returns Float64 with linear interpolation
@@ -102,45 +108,61 @@ impl AggregateUDFImpl for PercentileFunction {
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let data_type = &acc_args.exprs[0].data_type(acc_args.schema)?;
-
-        let expr: &Arc<dyn PhysicalExpr> = acc_args.exprs.get(1).ok_or_else(|| {
-            DataFusionError::Execution(
-                "percentile() requires a second argument (percentile value)".into(),
-            )
-        })?;
-
-        let percentiles = match extract_percentiles_array(expr) {
-            Ok(percentiles) => Percentiles::Many(percentiles),
-            Err(_) => Percentiles::One(extract_literal(expr).map_err(|e| {
-                DataFusionError::Execution(format!(
-                    "Failed to extract percentile value in percentile(): {}",
-                    e
-                ))
-            })?),
-        };
-        for percentile in percentiles.as_slice() {
-            if !(0.0..=1.0).contains(percentile) {
-                return Err(DataFusionError::Execution(format!(
-                    "Percentile value {} is out of range [0.0, 1.0]",
-                    percentile
-                )));
+        let (percentiles, data_type) = percentile_args(&acc_args)?;
+        Ok(match &data_type {
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {
+                Box::new(PercentileAccumulator::<String>::new(percentiles, data_type))
             }
-        }
-
-        let accumulator: Box<dyn Accumulator> = match data_type {
-            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => Box::new(
-                PercentileAccumulator::<String>::new(percentiles, data_type.clone()),
-            ),
-            DataType::Interval(_) | DataType::Duration(_) => Box::new(
-                PercentileAccumulator::<i64>::new(percentiles, data_type.clone()),
-            ),
+            DataType::Interval(_) | DataType::Duration(_) => {
+                Box::new(PercentileAccumulator::<i64>::new(percentiles, data_type))
+            }
             _ => Box::new(PercentileAccumulator::<FloatBits>::new(
                 percentiles,
-                DataType::Float64,
+                data_type,
             )),
-        };
-        Ok(accumulator)
+        })
+    }
+
+    fn create_sliding_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        let (percentiles, data_type) = percentile_args(&acc_args)?;
+        Ok(match &data_type {
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => Box::new(
+                SlidingPercentileAccumulator::<String>::new(percentiles, data_type),
+            ),
+            DataType::Interval(_) | DataType::Duration(_) => Box::new(
+                SlidingPercentileAccumulator::<i64>::new(percentiles, data_type),
+            ),
+            _ => Box::new(SlidingPercentileAccumulator::<FloatBits>::new(
+                percentiles,
+                data_type,
+            )),
+        })
+    }
+
+    fn groups_accumulator_supported(&self, _args: AccumulatorArgs) -> bool {
+        true
+    }
+
+    fn create_groups_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn GroupsAccumulator>> {
+        let (percentiles, data_type) = percentile_args(&acc_args)?;
+        Ok(match &data_type {
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => Box::new(
+                PercentileGroupsAccumulator::<String>::new(percentiles, data_type),
+            ),
+            DataType::Interval(_) | DataType::Duration(_) => Box::new(
+                PercentileGroupsAccumulator::<i64>::new(percentiles, data_type),
+            ),
+            _ => Box::new(PercentileGroupsAccumulator::<FloatBits>::new(
+                percentiles,
+                data_type,
+            )),
+        })
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<arrow::datatypes::FieldRef>> {
@@ -158,6 +180,44 @@ impl AggregateUDFImpl for PercentileFunction {
     }
 }
 
+/// The percentiles that a call asks for, and the type its values are given as: the input type
+/// for strings, intervals and durations, else `Float64`.
+fn percentile_args(acc_args: &AccumulatorArgs) -> Result<(Percentiles, DataType)> {
+    let expr: &Arc<dyn PhysicalExpr> = acc_args.exprs.get(1).ok_or_else(|| {
+        DataFusionError::Execution(
+            "percentile() requires a second argument (percentile value)".into(),
+        )
+    })?;
+
+    let percentiles = match extract_percentiles_array(expr) {
+        Ok(percentiles) => Percentiles::Many(percentiles),
+        Err(_) => Percentiles::One(extract_literal(expr).map_err(|e| {
+            DataFusionError::Execution(format!(
+                "Failed to extract percentile value in percentile(): {}",
+                e
+            ))
+        })?),
+    };
+    for percentile in percentiles.as_slice() {
+        if !(0.0..=1.0).contains(percentile) {
+            return Err(DataFusionError::Execution(format!(
+                "Percentile value {} is out of range [0.0, 1.0]",
+                percentile
+            )));
+        }
+    }
+
+    let data_type = match acc_args.exprs[0].data_type(acc_args.schema)? {
+        data_type @ (DataType::Utf8
+        | DataType::Utf8View
+        | DataType::LargeUtf8
+        | DataType::Interval(_)
+        | DataType::Duration(_)) => data_type,
+        _ => DataType::Float64,
+    };
+    Ok((percentiles, data_type))
+}
+
 /// One percentile, which gives one value, or a list of them, which gives a list.
 #[derive(Debug)]
 enum Percentiles {
@@ -172,33 +232,239 @@ impl Percentiles {
             Percentiles::Many(percentiles) => percentiles,
         }
     }
+
+    fn heap_size(&self) -> usize {
+        match self {
+            Percentiles::One(_) => 0,
+            Percentiles::Many(percentiles) => percentiles.allocated_size(),
+        }
+    }
+
+    /// One row for each group, from the values at the percentiles of each group in turn, which
+    /// are `None` for a group without values: NULL, whether the result is a value or a list.
+    /// `has_values` tells which groups have values, as a list of no percentiles does not.
+    fn results<V: PercentileValue>(
+        &self,
+        values: Vec<Option<V>>,
+        has_values: impl Iterator<Item = bool>,
+        data_type: &DataType,
+    ) -> Result<ArrayRef> {
+        match self {
+            Percentiles::One(_) => V::to_result(values, data_type),
+            Percentiles::Many(percentiles) => {
+                let nulls = NullBuffer::from_iter(has_values);
+                let lengths = nulls
+                    .iter()
+                    .map(|valid| if valid { percentiles.len() } else { 0 });
+                let offsets = list_offsets(lengths)?;
+                let values = values.into_iter().filter(Option::is_some).collect();
+                Ok(Arc::new(ListArray::try_new(
+                    list_item(data_type.clone()),
+                    offsets,
+                    V::to_result(values, data_type)?,
+                    Some(nulls).filter(|nulls| nulls.null_count() > 0),
+                )?))
+            }
+        }
+    }
 }
 
-/// A value of the input, as it is counted, sorted and kept in the state.
-trait PercentileValue: Clone + Eq + Hash + Debug + Send + Sync + 'static {
-    /// The type of the items of the state list.
-    const STATE_TYPE: DataType;
+fn list_item(data_type: DataType) -> Arc<Field> {
+    Arc::new(Field::new("item", data_type, true))
+}
 
-    /// Calls `f` with each non-null value of an input array of type `data_type`.
-    fn for_each_input(array: &ArrayRef, data_type: &DataType, f: impl FnMut(Self)) -> Result<()>;
+/// The offsets of lists of the given lengths, or an error if there are more items than a list
+/// array can address.
+fn list_offsets(lengths: impl Iterator<Item = usize>) -> Result<OffsetBuffer<i32>> {
+    let mut end = 0_usize;
+    let mut offsets = Vec::with_capacity(lengths.size_hint().0 + 1);
+    offsets.push(0_i32);
+    for length in lengths {
+        end += length;
+        offsets.push(i32::try_from(end).map_err(|_| {
+            DataFusionError::Execution(format!(
+                "percentile() cannot pass on more than {} values at once",
+                i32::MAX
+            ))
+        })?);
+    }
+    Ok(OffsetBuffer::new(offsets.into()))
+}
 
-    /// Calls `f` with each non-null item of a state list.
-    fn for_each_state(array: &ArrayRef, f: impl FnMut(Self)) -> Result<()>;
+/// A value of the input, as it is collected, ordered and kept in the state.
+trait PercentileValue: Clone + Default + Eq + Hash + Debug + Send + Sync + 'static {
+    /// An array of values, which is the type of the items of the state list.
+    type Array: Array + 'static;
 
-    fn state_item(&self) -> ScalarValue;
+    /// The values of an input array of type `data_type`.
+    fn from_input(array: &ArrayRef, data_type: &DataType) -> Result<ArrayRef>;
 
-    fn sort(values: &mut [Self]);
+    fn get(array: &Self::Array, index: usize) -> Self;
 
-    /// The value at `percentile` of `sorted`, which is not empty.
-    fn at(sorted: &[Self], percentile: f64) -> Self;
+    fn to_state(values: Vec<Self>) -> ArrayRef;
 
-    /// The result for `value` (NULL for `None`) of type `data_type`.
-    fn to_scalar(value: Option<Self>, data_type: &DataType) -> Result<ScalarValue>;
+    /// The order of the values. Equal values cannot be told apart.
+    fn compare(&self, other: &Self) -> Ordering;
 
-    /// Memory held by the counted values outside the map.
-    fn heap_size(_counts: &HashMap<Self, usize>) -> usize {
+    /// The value at `percentile` of `values`, which is not empty and has at the ranks around
+    /// `percentile` the values that sorting puts there.
+    fn at(values: &[Self], percentile: f64) -> Self;
+
+    /// An array of type `data_type` of the results.
+    fn to_result(values: Vec<Option<Self>>, data_type: &DataType) -> Result<ArrayRef>;
+
+    /// One result of type `data_type`.
+    fn to_scalar(value: Option<Self>, data_type: &DataType) -> Result<ScalarValue> {
+        ScalarValue::try_from_array(&Self::to_result(vec![value], data_type)?, 0)
+    }
+
+    /// Memory held by the value itself outside the collection it is in.
+    fn heap_size(&self) -> usize {
         0
     }
+
+    fn heap_size_of<'a>(values: impl Iterator<Item = &'a Self>) -> usize {
+        if std::mem::needs_drop::<Self>() {
+            values.map(Self::heap_size).sum()
+        } else {
+            0
+        }
+    }
+}
+
+/// The values of an array that [`PercentileValue::from_input`] gave, or of a state's items.
+fn value_array<V: PercentileValue>(array: &ArrayRef) -> Result<&V::Array> {
+    array.as_any().downcast_ref::<V::Array>().ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "unexpected type of percentile values: {}",
+            array.data_type()
+        ))
+    })
+}
+
+/// Calls `f` with each row of `array` that is not null in `nulls`, and its value.
+fn for_each_value<V: PercentileValue>(
+    array: &V::Array,
+    nulls: Option<&NullBuffer>,
+    mut f: impl FnMut(usize, V),
+) {
+    match nulls.filter(|nulls| nulls.null_count() > 0) {
+        Some(nulls) => nulls
+            .valid_indices()
+            .for_each(|row| f(row, V::get(array, row))),
+        None => (0..array.len()).for_each(|row| f(row, V::get(array, row))),
+    }
+}
+
+/// Calls `f` with each non-null value of an input array of type `data_type`.
+fn for_each_input<V: PercentileValue>(
+    array: &ArrayRef,
+    data_type: &DataType,
+    mut f: impl FnMut(V),
+) -> Result<()> {
+    let array = V::from_input(array, data_type)?;
+    for_each_value(value_array::<V>(&array)?, array.nulls(), |_, value| {
+        f(value)
+    });
+    Ok(())
+}
+
+/// Calls `f` with each value of the lists of a state, and the row of its list.
+fn for_each_state<V: PercentileValue>(
+    states: &[ArrayRef],
+    mut f: impl FnMut(usize, V),
+) -> Result<()> {
+    let Some(lists) = states.first().and_then(|state| state.as_list_opt::<i32>()) else {
+        return Ok(());
+    };
+    let items = value_array::<V>(lists.values())?;
+    for row in 0..lists.len() {
+        if lists.is_null(row) {
+            continue;
+        }
+        let offsets = lists.value_offsets();
+        for index in offsets[row] as usize..offsets[row + 1] as usize {
+            if items.is_valid(index) {
+                f(row, V::get(items, index));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Moves to each of `ranks`, which are distinct and ascending, the value that sorting `values`
+/// puts there. `values` starts at rank `start`. The cost grows with the logarithm of the number
+/// of ranks, up to that of a sort.
+fn select_ranks<V: PercentileValue>(values: &mut [V], start: usize, ranks: &[usize]) {
+    let middle = ranks.len() / 2;
+    let Some(&rank) = ranks.get(middle) else {
+        return;
+    };
+    let (below, _, above) = values.select_nth_unstable_by(rank - start, V::compare);
+    select_ranks(below, start, &ranks[..middle]);
+    select_ranks(above, rank + 1, &ranks[middle + 1..]);
+}
+
+/// Pushes to `results` the value at each of `percentiles` of `values`, which it reorders: `None`
+/// for each if there are no values. `ranks` is scratch space.
+fn push_percentiles<V: PercentileValue>(
+    values: &mut [V],
+    percentiles: &[f64],
+    ranks: &mut Vec<usize>,
+    results: &mut Vec<Option<V>>,
+) {
+    if values.is_empty() {
+        results.extend(percentiles.iter().map(|_| None));
+        return;
+    }
+    ranks.clear();
+    for &percentile in percentiles {
+        let rank = rank(values.len(), percentile);
+        ranks.extend([rank.floor() as usize, rank.ceil() as usize]);
+    }
+    ranks.sort_unstable();
+    ranks.dedup();
+    select_ranks(values, 0, ranks);
+    results.extend(
+        percentiles
+            .iter()
+            .map(|&percentile| Some(V::at(values, percentile))),
+    );
+}
+
+/// The result for one group, whose `values` it reorders.
+fn evaluate_one<V: PercentileValue>(
+    values: &mut [V],
+    percentiles: &Percentiles,
+    data_type: &DataType,
+) -> Result<ScalarValue> {
+    if let Percentiles::One(percentile) = percentiles {
+        // Called for each row of a window, so without the arrays that groups are given in
+        let value = (!values.is_empty()).then(|| {
+            let rank = rank(values.len(), *percentile);
+            let ranks = [rank.floor() as usize, rank.ceil() as usize];
+            let distinct = if ranks[0] == ranks[1] { 1 } else { 2 };
+            select_ranks(values, 0, &ranks[..distinct]);
+            V::at(values, *percentile)
+        });
+        return V::to_scalar(value, data_type);
+    }
+    let has_values = std::iter::once(!values.is_empty());
+    let mut results = vec![];
+    push_percentiles(values, percentiles.as_slice(), &mut vec![], &mut results);
+    ScalarValue::try_from_array(&percentiles.results(results, has_values, data_type)?, 0)
+}
+
+/// The state of one group.
+fn state_one<V: PercentileValue>(values: Vec<V>) -> Result<Vec<ScalarValue>> {
+    let offsets = list_offsets(std::iter::once(values.len()))?;
+    let items = V::to_state(values);
+    Ok(vec![ScalarValue::List(Arc::new(ListArray::try_new(
+        list_item(items.data_type().clone()),
+        offsets,
+        items,
+        None,
+    )?))])
 }
 
 /// The rank of `percentile` in `len` sorted values, from 0 to `len - 1`.
@@ -213,7 +479,8 @@ enum Interpolated<T> {
     Between(f64),
 }
 
-/// Spark's linear interpolation at the rank of `percentile` in `sorted`, which is not empty.
+/// Spark's linear interpolation at the rank of `percentile` in `sorted`, which is not empty and
+/// needs to be sorted only at the ranks around it.
 fn interpolate<T: Clone>(
     sorted: &[T],
     percentile: f64,
@@ -234,7 +501,7 @@ fn interpolate<T: Clone>(
 /// The bits of a numeric value cast to `Float64`, interpolated linearly. Zero and negative zero,
 /// and NaNs of other bits, are counted apart, so that the values sorted are those of the rows,
 /// whatever order they come in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct FloatBits(u64);
 
 impl FloatBits {
@@ -244,26 +511,24 @@ impl FloatBits {
 }
 
 impl PercentileValue for FloatBits {
-    const STATE_TYPE: DataType = DataType::Float64;
+    type Array = Float64Array;
 
-    fn for_each_input(array: &ArrayRef, _data_type: &DataType, f: impl FnMut(Self)) -> Result<()> {
-        let array = arrow::compute::cast(array, &DataType::Float64)?;
-        Self::for_each_state(&array, f)
+    fn from_input(array: &ArrayRef, _data_type: &DataType) -> Result<ArrayRef> {
+        Ok(arrow::compute::cast(array, &DataType::Float64)?)
     }
 
-    fn for_each_state(array: &ArrayRef, mut f: impl FnMut(Self)) -> Result<()> {
-        for value in as_float64_array(array)?.iter().flatten() {
-            f(Self(value.to_bits()));
-        }
-        Ok(())
+    fn get(array: &Float64Array, index: usize) -> Self {
+        Self(array.value(index).to_bits())
     }
 
-    fn state_item(&self) -> ScalarValue {
-        ScalarValue::Float64(Some(self.value()))
+    fn to_state(values: Vec<Self>) -> ArrayRef {
+        Arc::new(Float64Array::from_iter_values(
+            values.into_iter().map(Self::value),
+        ))
     }
 
-    fn sort(values: &mut [Self]) {
-        values.sort_by(|a, b| float_order(a.value(), b.value()));
+    fn compare(&self, other: &Self) -> Ordering {
+        float_order(self.value(), other.value())
     }
 
     fn at(sorted: &[Self], percentile: f64) -> Self {
@@ -273,6 +538,12 @@ impl PercentileValue for FloatBits {
         }
     }
 
+    fn to_result(values: Vec<Option<Self>>, _data_type: &DataType) -> Result<ArrayRef> {
+        Ok(Arc::new(Float64Array::from_iter(
+            values.into_iter().map(|value| value.map(Self::value)),
+        )))
+    }
+
     fn to_scalar(value: Option<Self>, _data_type: &DataType) -> Result<ScalarValue> {
         Ok(ScalarValue::Float64(value.map(Self::value)))
     }
@@ -280,42 +551,38 @@ impl PercentileValue for FloatBits {
 
 /// A string, cast to `Utf8`; the result is the value nearest the rank, not interpolated.
 impl PercentileValue for String {
-    const STATE_TYPE: DataType = DataType::Utf8;
+    type Array = StringArray;
 
-    fn for_each_input(array: &ArrayRef, _data_type: &DataType, f: impl FnMut(Self)) -> Result<()> {
-        let array = arrow::compute::cast(array, &DataType::Utf8)?;
-        Self::for_each_state(&array, f)
+    fn from_input(array: &ArrayRef, _data_type: &DataType) -> Result<ArrayRef> {
+        Ok(arrow::compute::cast(array, &DataType::Utf8)?)
     }
 
-    fn for_each_state(array: &ArrayRef, mut f: impl FnMut(Self)) -> Result<()> {
-        for value in as_string_array(array)?.iter().flatten() {
-            f(value.to_string());
-        }
-        Ok(())
+    fn get(array: &StringArray, index: usize) -> Self {
+        array.value(index).to_string()
     }
 
-    fn state_item(&self) -> ScalarValue {
-        ScalarValue::Utf8(Some(self.clone()))
+    fn to_state(values: Vec<Self>) -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(values))
     }
 
-    fn sort(values: &mut [Self]) {
-        values.sort();
+    fn compare(&self, other: &Self) -> Ordering {
+        self.cmp(other)
     }
 
     fn at(sorted: &[Self], percentile: f64) -> Self {
         sorted[rank(sorted.len(), percentile).round() as usize].clone()
     }
 
-    fn to_scalar(value: Option<Self>, data_type: &DataType) -> Result<ScalarValue> {
+    fn to_result(values: Vec<Option<Self>>, data_type: &DataType) -> Result<ArrayRef> {
         Ok(match data_type {
-            DataType::Utf8View => ScalarValue::Utf8View(value),
-            DataType::LargeUtf8 => ScalarValue::LargeUtf8(value),
-            _ => ScalarValue::Utf8(value),
+            DataType::Utf8View => Arc::new(StringViewArray::from_iter(values)),
+            DataType::LargeUtf8 => Arc::new(LargeStringArray::from_iter(values)),
+            _ => Arc::new(StringArray::from_iter(values)),
         })
     }
 
-    fn heap_size(counts: &HashMap<Self, usize>) -> usize {
-        counts.keys().map(String::capacity).sum()
+    fn heap_size(&self) -> usize {
+        self.capacity()
     }
 }
 
@@ -333,71 +600,50 @@ fn unsupported_interval_type(data_type: &DataType) -> DataFusionError {
 /// An interval or duration as one integer: months, milliseconds (day-time), nanoseconds
 /// (month-day-nano) or the duration's unit. The result is interpolated and rounded.
 impl PercentileValue for i64 {
-    const STATE_TYPE: DataType = DataType::Int64;
+    type Array = Int64Array;
 
-    fn for_each_input(
-        array: &ArrayRef,
-        data_type: &DataType,
-        mut f: impl FnMut(Self),
-    ) -> Result<()> {
-        match data_type {
-            DataType::Interval(IntervalUnit::YearMonth) => {
-                for value in as_interval_ym_array(array)?.iter().flatten() {
-                    f(value as i64);
-                }
-            }
-            DataType::Interval(IntervalUnit::DayTime) => {
-                for value in as_interval_dt_array(array)?.iter().flatten() {
-                    f(value.days as i64 * MILLIS_PER_DAY + value.milliseconds as i64);
-                }
-            }
-            DataType::Interval(IntervalUnit::MonthDayNano) => {
-                for value in as_interval_mdn_array(array)?.iter().flatten() {
-                    f(value.months as i64 * NANOS_PER_MONTH
+    fn from_input(array: &ArrayRef, data_type: &DataType) -> Result<ArrayRef> {
+        let values: Int64Array = match data_type {
+            DataType::Interval(IntervalUnit::YearMonth) => array
+                .as_primitive::<IntervalYearMonthType>()
+                .unary(i64::from),
+            DataType::Interval(IntervalUnit::DayTime) => array
+                .as_primitive::<IntervalDayTimeType>()
+                .unary(|value| value.days as i64 * MILLIS_PER_DAY + value.milliseconds as i64),
+            DataType::Interval(IntervalUnit::MonthDayNano) => array
+                .as_primitive::<IntervalMonthDayNanoType>()
+                .unary(|value| {
+                    value.months as i64 * NANOS_PER_MONTH
                         + value.days as i64 * NANOS_PER_DAY
-                        + value.nanoseconds);
-                }
-            }
+                        + value.nanoseconds
+                }),
             DataType::Duration(TimeUnit::Second) => {
-                as_duration_second_array(array)?
-                    .iter()
-                    .flatten()
-                    .for_each(f);
+                array.as_primitive::<DurationSecondType>().unary(|v| v)
             }
             DataType::Duration(TimeUnit::Millisecond) => {
-                as_duration_millisecond_array(array)?
-                    .iter()
-                    .flatten()
-                    .for_each(f);
+                array.as_primitive::<DurationMillisecondType>().unary(|v| v)
             }
             DataType::Duration(TimeUnit::Microsecond) => {
-                as_duration_microsecond_array(array)?
-                    .iter()
-                    .flatten()
-                    .for_each(f);
+                array.as_primitive::<DurationMicrosecondType>().unary(|v| v)
             }
             DataType::Duration(TimeUnit::Nanosecond) => {
-                as_duration_nanosecond_array(array)?
-                    .iter()
-                    .flatten()
-                    .for_each(f);
+                array.as_primitive::<DurationNanosecondType>().unary(|v| v)
             }
             _ => return Err(unsupported_interval_type(data_type)),
-        }
-        Ok(())
+        };
+        Ok(Arc::new(values))
     }
 
-    fn for_each_state(array: &ArrayRef, f: impl FnMut(Self)) -> Result<()> {
-        as_int64_array(array)?.iter().flatten().for_each(f);
-        Ok(())
+    fn get(array: &Int64Array, index: usize) -> Self {
+        array.value(index)
     }
 
-    fn state_item(&self) -> ScalarValue {
-        ScalarValue::Int64(Some(*self))
+    fn to_state(values: Vec<Self>) -> ArrayRef {
+        Arc::new(Int64Array::from(values))
     }
 
-    fn sort(values: &mut [Self]) {
-        values.sort_unstable();
+    fn compare(&self, other: &Self) -> Ordering {
+        self.cmp(other)
     }
 
     fn at(sorted: &[Self], percentile: f64) -> Self {
@@ -407,18 +653,19 @@ impl PercentileValue for i64 {
         }
     }
 
-    fn to_scalar(value: Option<Self>, data_type: &DataType) -> Result<ScalarValue> {
+    fn to_result(values: Vec<Option<Self>>, data_type: &DataType) -> Result<ArrayRef> {
+        let values = Int64Array::from(values);
         Ok(match data_type {
             DataType::Interval(IntervalUnit::YearMonth) => {
-                ScalarValue::IntervalYearMonth(value.map(|v| v as i32))
+                Arc::new(values.unary::<_, IntervalYearMonthType>(|v| v as i32))
             }
             DataType::Interval(IntervalUnit::DayTime) => {
-                ScalarValue::IntervalDayTime(value.map(|v| {
+                Arc::new(values.unary::<_, IntervalDayTimeType>(|v| {
                     IntervalDayTime::new((v / MILLIS_PER_DAY) as i32, (v % MILLIS_PER_DAY) as i32)
                 }))
             }
             DataType::Interval(IntervalUnit::MonthDayNano) => {
-                ScalarValue::IntervalMonthDayNano(value.map(|v| {
+                Arc::new(values.unary::<_, IntervalMonthDayNanoType>(|v| {
                     let remaining = v % NANOS_PER_MONTH;
                     IntervalMonthDayNano::new(
                         (v / NANOS_PER_MONTH) as i32,
@@ -427,10 +674,18 @@ impl PercentileValue for i64 {
                     )
                 }))
             }
-            DataType::Duration(TimeUnit::Second) => ScalarValue::DurationSecond(value),
-            DataType::Duration(TimeUnit::Millisecond) => ScalarValue::DurationMillisecond(value),
-            DataType::Duration(TimeUnit::Microsecond) => ScalarValue::DurationMicrosecond(value),
-            DataType::Duration(TimeUnit::Nanosecond) => ScalarValue::DurationNanosecond(value),
+            DataType::Duration(TimeUnit::Second) => {
+                Arc::new(values.reinterpret_cast::<DurationSecondType>())
+            }
+            DataType::Duration(TimeUnit::Millisecond) => {
+                Arc::new(values.reinterpret_cast::<DurationMillisecondType>())
+            }
+            DataType::Duration(TimeUnit::Microsecond) => {
+                Arc::new(values.reinterpret_cast::<DurationMicrosecondType>())
+            }
+            DataType::Duration(TimeUnit::Nanosecond) => {
+                Arc::new(values.reinterpret_cast::<DurationNanosecondType>())
+            }
             _ => return Err(unsupported_interval_type(data_type)),
         })
     }
@@ -460,18 +715,75 @@ impl<V: Eq + Hash> ValueCounts<V> {
     }
 }
 
-/// The exact percentiles of the values of one group. The state is the list of the values,
-/// sorted, with items of type [`PercentileValue::STATE_TYPE`].
+/// The exact percentiles of the values of one group. The state is the list of the values, whose
+/// items are in a [`PercentileValue::Array`].
 #[derive(Debug)]
 struct PercentileAccumulator<V> {
-    values: ValueCounts<V>,
+    values: Vec<V>,
+    /// Memory held by the values outside of `values`.
+    heap_size: usize,
     percentiles: Percentiles,
-    /// The input type for intervals and durations, else the result type (of a list's items for
-    /// many percentiles).
+    /// The type of the result, or of its items for many percentiles.
     data_type: DataType,
 }
 
 impl<V: PercentileValue> PercentileAccumulator<V> {
+    fn new(percentiles: Percentiles, data_type: DataType) -> Self {
+        Self {
+            values: vec![],
+            heap_size: 0,
+            percentiles,
+            data_type,
+        }
+    }
+
+    fn push(&mut self, value: V) {
+        self.heap_size += value.heap_size();
+        self.values.push(value);
+    }
+}
+
+impl<V: PercentileValue> Accumulator for PercentileAccumulator<V> {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let Some(array) = values.first() else {
+            return Ok(());
+        };
+        let data_type = self.data_type.clone();
+        for_each_input(array, &data_type, |value| self.push(value))
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        evaluate_one(&mut self.values, &self.percentiles, &self.data_type)
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+            + self.values.allocated_size()
+            + self.heap_size
+            + self.percentiles.heap_size()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        self.heap_size = 0;
+        state_one(std::mem::take(&mut self.values))
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        for_each_state(states, |_, value| self.push(value))
+    }
+}
+
+/// The exact percentiles of the values in a window frame that both ends of may move. The state is
+/// that of a [`PercentileAccumulator`].
+#[derive(Debug)]
+struct SlidingPercentileAccumulator<V> {
+    values: ValueCounts<V>,
+    percentiles: Percentiles,
+    /// The type of the result, or of its items for many percentiles.
+    data_type: DataType,
+}
+
+impl<V: PercentileValue> SlidingPercentileAccumulator<V> {
     fn new(percentiles: Percentiles, data_type: DataType) -> Self {
         Self {
             values: ValueCounts {
@@ -483,92 +795,218 @@ impl<V: PercentileValue> PercentileAccumulator<V> {
         }
     }
 
-    fn sorted_values(&self) -> Vec<V> {
+    fn values(&self) -> Vec<V> {
         let mut values = Vec::with_capacity(self.values.total);
         for (value, &count) in &self.values.counts {
             values.extend(std::iter::repeat_n(value.clone(), count));
         }
-        V::sort(&mut values);
         values
     }
 }
 
-impl<V: PercentileValue> Accumulator for PercentileAccumulator<V> {
+impl<V: PercentileValue> Accumulator for SlidingPercentileAccumulator<V> {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let Some(array) = values.first() else {
             return Ok(());
         };
-        V::for_each_input(array, &self.data_type, |value| self.values.add(value))
+        for_each_input(array, &self.data_type, |value| self.values.add(value))
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let sorted = self.sorted_values();
-        match &self.percentiles {
-            Percentiles::One(percentile) => {
-                let value = (!sorted.is_empty()).then(|| V::at(&sorted, *percentile));
-                V::to_scalar(value, &self.data_type)
-            }
-            Percentiles::Many(_) if sorted.is_empty() => {
-                Ok(ScalarValue::new_null_list(self.data_type.clone(), true, 1))
-            }
-            Percentiles::Many(percentiles) => {
-                let results = percentiles
-                    .iter()
-                    .map(|&percentile| {
-                        V::to_scalar(Some(V::at(&sorted, percentile)), &self.data_type)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(ScalarValue::List(ScalarValue::new_list_nullable(
-                    &results,
-                    &self.data_type,
-                )))
-            }
-        }
+        evaluate_one(&mut self.values(), &self.percentiles, &self.data_type)
     }
 
     fn size(&self) -> usize {
         std::mem::size_of_val(self)
             + self.values.counts.capacity() * std::mem::size_of::<(V, usize)>()
-            + V::heap_size(&self.values.counts)
-            + match &self.percentiles {
-                Percentiles::One(_) => 0,
-                Percentiles::Many(percentiles) => {
-                    percentiles.capacity() * std::mem::size_of::<f64>()
-                }
-            }
+            + V::heap_size_of(self.values.counts.keys())
+            + self.percentiles.heap_size()
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let values = self
-            .sorted_values()
-            .iter()
-            .map(V::state_item)
-            .collect::<Vec<_>>();
-        Ok(vec![ScalarValue::List(ScalarValue::new_list_nullable(
-            &values,
-            &V::STATE_TYPE,
-        ))])
+        state_one(self.values())
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        let Some(lists) = states.first().and_then(|state| state.as_list_opt::<i32>()) else {
-            return Ok(());
-        };
-        for values in lists.iter().flatten() {
-            V::for_each_state(&values, |value| self.values.add(value))?;
-        }
-        Ok(())
+        for_each_state(states, |_, value| self.values.add(value))
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let Some(array) = values.first() else {
             return Ok(());
         };
-        V::for_each_input(array, &self.data_type, |value| self.values.remove(value))
+        for_each_input(array, &self.data_type, |value| self.values.remove(value))
     }
 
     fn supports_retract_batch(&self) -> bool {
         true
+    }
+}
+
+/// The exact percentiles of the values of many groups. The values of all groups are in one
+/// vector in the order they came, each with its group, so that a value costs no more memory or
+/// time where there are many small groups than where there is one. They are moved into the order
+/// of their groups only to be emitted.
+#[derive(Debug)]
+struct PercentileGroupsAccumulator<V> {
+    values: Vec<V>,
+    /// The group of each value.
+    groups: Vec<u32>,
+    num_groups: usize,
+    /// Memory held by the values outside of `values`.
+    heap_size: usize,
+    percentiles: Percentiles,
+    /// The type of the result, or of its items for many percentiles.
+    data_type: DataType,
+}
+
+impl<V: PercentileValue> PercentileGroupsAccumulator<V> {
+    fn new(percentiles: Percentiles, data_type: DataType) -> Self {
+        Self {
+            values: vec![],
+            groups: vec![],
+            num_groups: 0,
+            heap_size: 0,
+            percentiles,
+            data_type,
+        }
+    }
+
+    fn set_num_groups(&mut self, num_groups: usize) -> Result<()> {
+        if u32::try_from(num_groups).is_err() {
+            return Err(DataFusionError::Execution(format!(
+                "percentile() cannot aggregate {num_groups} groups at once"
+            )));
+        }
+        self.num_groups = num_groups;
+        Ok(())
+    }
+
+    fn push(&mut self, group: usize, value: V) {
+        self.heap_size += value.heap_size();
+        self.groups.push(group as u32);
+        self.values.push(value);
+    }
+
+    /// Removes the groups to emit, and returns how many values each has and the values, those of
+    /// the first group first.
+    fn take_groups(&mut self, emit_to: EmitTo) -> (Vec<usize>, Vec<V>) {
+        let mut lengths = vec![0_usize; self.num_groups];
+        for &group in &self.groups {
+            lengths[group as usize] += 1;
+        }
+        let mut values = std::mem::take(&mut self.values);
+        let groups = std::mem::take(&mut self.groups);
+        if !groups.is_sorted() {
+            let mut next = 0;
+            let mut positions = Vec::with_capacity(lengths.len());
+            for length in &lengths {
+                positions.push(next);
+                next += length;
+            }
+            let mut ordered = vec![V::default(); values.len()];
+            for (value, group) in values.into_iter().zip(groups) {
+                let position = &mut positions[group as usize];
+                ordered[*position] = value;
+                *position += 1;
+            }
+            values = ordered;
+        }
+        self.heap_size = 0;
+        self.num_groups = 0;
+        if let EmitTo::First(emitted) = emit_to
+            && emitted < lengths.len()
+        {
+            let kept = lengths.split_off(emitted);
+            self.num_groups = kept.len();
+            self.values = values.split_off(lengths.iter().sum());
+            self.heap_size = V::heap_size_of(self.values.iter());
+            self.groups = kept
+                .into_iter()
+                .enumerate()
+                .flat_map(|(group, length)| std::iter::repeat_n(group as u32, length))
+                .collect();
+        }
+        (lengths, values)
+    }
+}
+
+impl<V: PercentileValue> GroupsAccumulator for PercentileGroupsAccumulator<V> {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.set_num_groups(total_num_groups)?;
+        let array = V::from_input(&values[0], &self.data_type)?;
+        let nulls = filtered_null_mask(opt_filter, &array);
+        for_each_value(value_array::<V>(&array)?, nulls.as_ref(), |row, value| {
+            self.push(group_indices[row], value)
+        });
+        Ok(())
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.set_num_groups(total_num_groups)?;
+        for_each_state(values, |row, value| self.push(group_indices[row], value))
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        let (lengths, mut values) = self.take_groups(emit_to);
+        let percentiles = self.percentiles.as_slice();
+        let mut results = Vec::with_capacity(lengths.len() * percentiles.len());
+        let mut ranks = vec![];
+        let mut rest = values.as_mut_slice();
+        for &length in &lengths {
+            let (group, after) = rest.split_at_mut(length);
+            push_percentiles(group, percentiles, &mut ranks, &mut results);
+            rest = after;
+        }
+        let has_values = lengths.iter().map(|&length| length > 0);
+        self.percentiles
+            .results(results, has_values, &self.data_type)
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        let (lengths, values) = self.take_groups(emit_to);
+        let items = V::to_state(values);
+        Ok(vec![Arc::new(ListArray::try_new(
+            list_item(items.data_type().clone()),
+            list_offsets(lengths.into_iter())?,
+            items,
+            None,
+        )?)])
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        let items = V::from_input(&values[0], &self.data_type)?;
+        // A row without a value is a null list, which the merge skips.
+        let nulls = filtered_null_mask(opt_filter, &items);
+        Ok(vec![Arc::new(ListArray::try_new(
+            list_item(items.data_type().clone()),
+            list_offsets(std::iter::repeat_n(1, items.len()))?,
+            items,
+            nulls,
+        )?)])
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+            + self.values.allocated_size()
+            + self.groups.allocated_size()
+            + self.heap_size
+            + self.percentiles.heap_size()
     }
 }
 
@@ -724,7 +1162,10 @@ mod tests {
 
     #[test]
     fn numeric_percentiles_interpolate_and_retract() -> Result<()> {
-        let mut accumulator = numeric(Percentiles::Many(vec![0.0, 0.5, 1.0]));
+        let mut accumulator = SlidingPercentileAccumulator::<FloatBits>::new(
+            Percentiles::Many(vec![0.0, 0.5, 1.0]),
+            DataType::Float64,
+        );
         let rows: ArrayRef = Arc::new(Int32Array::from(vec![Some(3), Some(1), Some(2), None]));
         accumulator.update_batch(&[rows])?;
         let floats = |values: [f64; 3]| values.map(|v| ScalarValue::Float64(Some(v)));
@@ -874,6 +1315,136 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The percentiles of `values` by sorting them.
+    fn by_sorting<V: PercentileValue>(
+        mut values: Vec<V>,
+        percentiles: &Percentiles,
+        data_type: &DataType,
+    ) -> Result<ScalarValue> {
+        values.sort_by(V::compare);
+        let results = percentiles
+            .as_slice()
+            .iter()
+            .map(|&percentile| (!values.is_empty()).then(|| V::at(&values, percentile)))
+            .collect();
+        let has_values = std::iter::once(!values.is_empty());
+        ScalarValue::try_from_array(&percentiles.results(results, has_values, data_type)?, 0)
+    }
+
+    /// Splits `rows` with their groups and a filter over partial accumulators, some of which emit
+    /// a prefix of their groups early or pass rows on as states, merges the states, and compares
+    /// each group with the percentiles that sorting gives.
+    fn check_groups<V: PercentileValue>(
+        rows: &ArrayRef,
+        data_type: &DataType,
+        percentiles: impl Fn() -> Percentiles,
+    ) -> Result<()> {
+        const GROUPS: usize = 23;
+        let group = |row: usize| (row * 7919 + row / 3) % (GROUPS - 1);
+        let keep = |row: usize| match row % 13 {
+            0 => None,
+            other => Some(other != 5),
+        };
+        let mut expected = vec![vec![]; GROUPS];
+        let values = V::from_input(rows, data_type)?;
+        for_each_value::<V>(value_array::<V>(&values)?, values.nulls(), |row, value| {
+            if keep(row) == Some(true) {
+                expected[group(row)].push(value);
+            }
+        });
+
+        let new = || PercentileGroupsAccumulator::<V>::new(percentiles(), data_type.clone());
+        let mut merged = new();
+        let mut one = PercentileAccumulator::<V>::new(percentiles(), data_type.clone());
+        let part = rows.len() / 4;
+        for (index, start) in (0..rows.len()).step_by(part).enumerate() {
+            let length = part.min(rows.len() - start);
+            let batch = rows.slice(start, length);
+            let groups = (start..start + length).map(group).collect::<Vec<_>>();
+            let filter = BooleanArray::from_iter((start..start + length).map(keep));
+            if index == 0 {
+                let states = new().convert_to_state(&[batch], Some(&filter))?;
+                merged.merge_batch(&states, &groups, GROUPS)?;
+                continue;
+            }
+            let mut partial = new();
+            partial.update_batch(&[batch], &groups, Some(&filter), GROUPS)?;
+            let mut first = 0;
+            if index == 1 {
+                first = 9;
+                let states = partial.state(EmitTo::First(first))?;
+                merged.merge_batch(&states, &(0..first).collect::<Vec<_>>(), GROUPS)?;
+            }
+            let states = partial.state(EmitTo::All)?;
+            assert_eq!(partial.num_groups, 0);
+            assert_eq!(partial.heap_size, 0);
+            merged.merge_batch(&states, &(first..GROUPS).collect::<Vec<_>>(), GROUPS)?;
+            one.merge_batch(&states)?;
+        }
+        assert_eq!(merged.heap_size, V::heap_size_of(merged.values.iter()));
+
+        let first = merged.evaluate(EmitTo::First(4))?;
+        assert_eq!(merged.num_groups, GROUPS - 4);
+        assert_eq!(merged.heap_size, V::heap_size_of(merged.values.iter()));
+        let rest = merged.evaluate(EmitTo::All)?;
+        let result = arrow::compute::concat(&[&first, &rest])?;
+        assert_eq!(result.len(), GROUPS);
+        for (group, values) in expected.into_iter().enumerate() {
+            assert_eq!(
+                ScalarValue::try_from_array(&result, group)?,
+                by_sorting(values, &percentiles(), data_type)?,
+                "group {group} of {data_type}"
+            );
+        }
+        let values = one.values.clone();
+        assert_eq!(
+            one.evaluate()?,
+            by_sorting(values, &percentiles(), data_type)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_percentiles_are_those_of_sorted_values() -> Result<()> {
+        const ROWS: usize = 1000;
+        // Repeated values in a scrambled order, with NULLs.
+        let number = |row: usize| (row % 11 != 3).then_some((row * 7907 % 211) as i64 - 100);
+        let floats: ArrayRef = Arc::new(Float64Array::from_iter((0..ROWS).map(|row| {
+            number(row).map(|v| match v {
+                -100 => f64::NAN,
+                -99 => -f64::NAN,
+                -98 => -0.0,
+                -97 => 0.0,
+                -96 => f64::NEG_INFINITY,
+                v => v as f64 / 7.0,
+            })
+        })));
+        let strings: ArrayRef = Arc::new(StringViewArray::from_iter(
+            (0..ROWS).map(|row| number(row).map(|v| format!("value {v}"))),
+        ));
+        let durations: ArrayRef = Arc::new(DurationSecondArray::from_iter((0..ROWS).map(number)));
+        let dense = (0..=100).map(|p| p as f64 / 100.0).collect::<Vec<_>>();
+        for percentiles in [
+            vec![],
+            vec![0.5],
+            vec![0.9, 0.1, 0.5, 0.5],
+            vec![0.0, 1.0],
+            dense,
+        ] {
+            let many = || Percentiles::Many(percentiles.clone());
+            check_groups::<FloatBits>(&floats, &DataType::Float64, many)?;
+            check_groups::<String>(&strings, &DataType::Utf8View, many)?;
+            check_groups::<i64>(&durations, &DataType::Duration(TimeUnit::Second), many)?;
+        }
+        for percentile in [0.0, 0.37, 0.5, 1.0] {
+            let one = || Percentiles::One(percentile);
+            check_groups::<FloatBits>(&floats, &DataType::Float64, one)?;
+            check_groups::<String>(&strings, &DataType::Utf8View, one)?;
+            check_groups::<i64>(&durations, &DataType::Duration(TimeUnit::Second), one)?;
         }
         Ok(())
     }
