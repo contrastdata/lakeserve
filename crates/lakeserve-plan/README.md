@@ -42,6 +42,7 @@ Read in this order:
 - `src/procedure.rs`: `LakeProcedureNode`, the logical node around a lake procedure call.
 - `src/explain.rs`, `src/formatter.rs`: `EXPLAIN` output and `SparkPlanFormatter`, which prints
   types and plans as Spark does.
+- `src/kept/`: the optimized logical plans that a server keeps for queries that come again.
 - `src/distinct_counts.rs`, `src/window_join.rs`: replanning when a plan would not fit in memory.
 - `src/streaming/`: a streaming rewrite that no public API reaches yet.
 
@@ -64,6 +65,13 @@ Read in this order:
    split by `distinct_counts::serial_counts`, or with `target_partitions = 1` when
    `window_join::use_one_partition` says so.
 6. `rename_physical_plan` puts the user-facing field names back on the output.
+
+`plan_executor.rs` in `lakeserve-spark-connect` and `resolve_and_execute_plan_replannable` go
+through `statement_plan` and `plan_statement`, which take the result of steps 1 to 3 from the
+server's `KeptPlans` when equal queries ran twice before (`src/kept/`). `kept/allowed.rs` names the
+queries it may be kept of, `kept::Key` what it depends on, and `resolver/inputs.rs` records the
+reads of files that a later run checks. A new spec node or expression must be allowed or refused
+there.
 
 `resolve_and_execute_plan_replannable` also returns a `Replan` closure. The job runner calls it
 to plan the same final logical plan again, for example after a run ran out of memory.

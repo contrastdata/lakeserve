@@ -14,7 +14,7 @@ use datafusion::object_store::path::Path;
 use datafusion::physical_plan::ExecutionPlan;
 use lakeserve_common_datafusion::scan::{PlannedReads, file_metadata_cache_for};
 use lakeserve_common_datafusion::session::topology::{ProcessResources, Role, Site};
-use lakeserve_mesh::proto::{FileTable, PlannedFile};
+use lakeserve_mesh::proto::PlannedFile;
 use lakeserve_storage::BlockCache;
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +23,6 @@ use crate::prepare::{PrepareEnv, StageBinding, prepare};
 use crate::proto::decode_remote_physical_plan;
 use crate::proto::subquery_values::{self, SubqueryValues};
 use crate::shared_build::SharedBuildStore;
-use crate::shuffle::TaskInputs;
 
 /// Where a task's stages find the shared builds of its query.
 pub(crate) struct SharedBinding<'a> {
@@ -38,20 +37,21 @@ pub(crate) struct SharedBinding<'a> {
 /// ready to run on `cores` cores in `role`: decoded, then prepared as every piece of a plan is
 /// (see [`crate::prepare`]); with the values of scalar subqueries that it reads.
 pub(super) async fn prepare_stage(
-    ctx: &TaskContext,
     plan: &[u8],
-    stage: u32,
     role: Role,
-    task: &Arc<TaskInputs>,
     cores: usize,
-    file_tables: &[FileTable],
-    shared: &SharedBinding<'_>,
+    binding: StageBinding<'_>,
+    input: Option<lakeserve_mesh::StreamReceiver>,
 ) -> Result<(Arc<dyn ExecutionPlan>, SubqueryValues)> {
+    let ctx = binding.ctx;
     let codecs = ctx.session_config().get_extension::<ExecutionCodecs>();
     let codecs = codecs.as_deref().unwrap_or(&crate::extension::BUILTINS);
     let (plan, subqueries) =
         subquery_values::collecting(|| decode_remote_physical_plan(ctx, codecs, plan));
-    let plan = plan?;
+    let plan = match input {
+        Some(input) => crate::write_input::bind(plan?, input)?,
+        None => plan?,
+    };
     let runtime = ctx.runtime_env();
     let env = PrepareEnv {
         site: Site {
@@ -62,13 +62,7 @@ pub(super) async fn prepare_stage(
         },
         config: ctx.session_config(),
         runtime: &runtime,
-        stage: Some(StageBinding {
-            stage,
-            task,
-            file_tables,
-            shared,
-            ctx,
-        }),
+        stage: Some(binding),
     };
     Ok((prepare(plan, &env).await?, subqueries))
 }

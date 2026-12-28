@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `CREATE TABLE` in an Iceberg REST or Glue catalog rejects a column `DEFAULT`, a generated
+  column and an identity column, as the other catalogs do. It created the table without
+  them before (a version 3 table kept the text of the `DEFAULT`), so that inserts wrote
+  NULL for the column.
+
 - Data files that an Iceberg table with a sort order writes declare the order in their Parquet
   footers (`sorting_columns`), and set `sort_order_id` only when their rows follow the table's
   order. Files that a merge-on-read `UPDATE` or `MERGE` writes, in the order of their position
@@ -159,6 +164,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- An aggregation near the server's memory limit no longer spills while the caches still hold
+  memory that they can give back. Several of its threads run out of room at the same time, and
+  one was refused when another had just made the room that they all needed.
+
 - A filter on an Iceberg v3 `timestamp` or `timestamp_ns` column that another engine had promoted
   from `date` compared the days in older manifests with timestamps as plain numbers. Queries could
   skip files with matching rows, and a filtered `DELETE` could remove a file whose rows it should
@@ -175,6 +184,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.
+- `ORDER BY` can use an aggregate that only it mentions in a query with `HAVING`, as in
+  `GROUP BY k HAVING count(*) > 1 ORDER BY sum(x)`. It used to fail with "cannot resolve new
+  ORDER BY aggregate through HAVING".
 - A statement reading a table and a related table such as `events.files` now uses the
   same catalog entry for both, even if a commit lands while the statement is planned.
   Explicit time travel still selects its own version.
@@ -362,6 +374,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Planning drops the columns of a view or CTE that the query never reads before the other
+  analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105
+  columns of a Parquet table took 4.6 ms instead of 5.9 ms.
+
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
   same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)
@@ -380,6 +396,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   to 27 times less time and a descending top 10 about 30% less. Over a sorted Iceberg table the
   same large limits took 6 to 8 times less. On a cluster these scans run on the coordinator. Set
   `datafusion.optimizer.enable_sort_pushdown = false` to keep the sort.
+
+- Queries over wide views plan faster. A select list that names many columns of a wide input,
+  such as a view of every column of a Parquet file, looks each name up in an index of the
+  input's columns rather than comparing it with all of them.
 
 - Planning a query over unchanged local Parquet files whose footers are cached reuses what
   it derived from each footer, the schema it inferred, the statistics it merged and each
@@ -408,18 +428,38 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the original plan’s key. When the selected rows come from one file,
   readers can fetch different row groups in parallel.
 
+- A server keeps the parsed plans of recent SQL queries by their exact text, so that a query sent
+  again over Spark Connect or HTTP is not parsed again. Names, settings and files are looked up each
+  time as before.
+
 - Decimal division uses 128-bit arithmetic when the scaled values fit. Dividing by a
   constant can take a single multiplication when the result is exact at the requested
   scale. Spark rounding and overflow behaviour are unchanged.
+
+- A query that reads only files by their paths is resolved and optimized no more than twice while it
+  keeps coming: the server keeps its optimized logical plan from the second run on, for all sessions
+  with the same user and settings, and reads the schema of the files again for each run. Set
+  `lakeserve.optimizer.keep_plans.enabled = false` to plan every query anew. See
+  [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
 
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
   used to miss the cache on every run. Different time zones still get separate results.
 
+- `median` and exact `percentile` collect the values of all groups in one vector and select the
+  ranks they need, instead of keeping a hash map of counts for each group and sorting it. On
+  one server a median by a few groups took a fifth of the time, several percentiles of one
+  column an eighth, and a median over 2 million groups 4%. A column with few distinct values
+  can take more memory than before: up to 2.4 times as much in the cases measured.
+
 - Grouped aggregates with a small `LIMIT` and no `ORDER BY` can read less Parquet data
   on a single server. On scans with at least 32 partitions, some readers can wait up
   to 10 ms for the first readers to identify the groups. This lets them skip unrelated
   rows before decoding other columns. Each aggregate still includes every row of its group.
+
+- The end of a query's output reaches the client before the server drops the query's plan. What
+  a query's operators output is gathered only if it reads a versioned table, as only that is kept
+  for planning later queries. Both help short queries over many files on many cores most.
 
 - Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
   Scans with at least eight streams can start with two files or row groups when statistics
@@ -427,6 +467,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   first reads stall, two more can start after 6 ms and all can read after 12 ms.
   Ordered scans, single-file scans and scans without usable estimates keep their
   usual parallelism.
+
+- Copy-on-write `DELETE` and `UPDATE` of Iceberg tables first find the files with changed rows,
+  reading only the columns of the condition, and then copy those files in about the order of
+  their rows, instead of sorting all rows by file. On one server, changing 1% of 10 million rows
+  in one file took a third of the time and a sixth of the memory. Conditions with subqueries or
+  volatile functions, and `MERGE`, run as before.
 
 - For Iceberg lookups on remote stores with a block cache, planning skips Bloom
   reads for row groups whose exact integer bounds exclude every lookup key. It
@@ -493,10 +539,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Under sustained load the coordinator can send a whole run to a less busy worker once the
   expected savings cover the cost of warming its cache.
 
+- Listing a directory of local files, as every query over local files does, asks the file system
+  for each file once instead of twice. The files, their order and their ETags are as before. A
+  file whose metadata cannot be read, as in a directory without the permission to search it, now
+  fails the query, which left the file out before; one that is gone is still left out.
+
 - Planning a join estimates the selectivity of a scan's dynamic filter for ordering only
   when its column sizes could move it ahead of another filter. On a cluster, a query that
   reads fewer bytes than `build_once_min_bytes` skips the search for repeated parts to
   evaluate up front.
+
+- `ORDER BY ... LIMIT` over a wide Parquet table prepares the reads of the rows it returns faster:
+  the schema of the table's columns is no longer derived again for each of the parallel reads.
 
 - A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
   to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four

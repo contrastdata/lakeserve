@@ -114,6 +114,9 @@ config_namespace! {
     pub struct DistributedOptions {
         /// Queries whose scans decode at most this many bytes may run whole on one worker.
         pub single_worker_threshold: u64, default = 128 << 20
+        /// Minimum fitted Arrow bytes in a buffered job to stream its writer to a
+        /// worker. Setting this explicitly requires shared storage on every worker.
+        pub buffered_write_min_size: Option<u64>, default = None
         /// Whether a query or stage small enough for one worker is spread over the owners of its
         /// ranges when that is estimated to cost less, by where its ranges were last read and how
         /// busy the workers are. Without it, it runs whole on the worker owning the most of it.
@@ -550,6 +553,23 @@ config_namespace! {
         /// cross join or the scalar subqueries of a `SELECT`, are computed in one pass over the
         /// rows that any of them reads, each filtered to its own.
         pub fuse_scalar_aggregates: bool, default = true
+        pub keep_plans: KeepPlansOptions, default = KeepPlansOptions::default()
+    }
+}
+
+config_namespace! {
+    /// Options of the optimized logical plans that a server keeps of its queries.
+    pub struct KeepPlansOptions {
+        /// Whether a query that reads only files by their paths takes the optimized logical plan
+        /// that the server kept when it last ran, in any session with the same user, settings
+        /// and current database, instead of resolving and optimizing its text again. The schema
+        /// of the files is read again for each run, and a plan over another is planned anew. The
+        /// files, the history and the load enter with the physical plan, which every run makes.
+        pub enabled: bool, default = true
+
+        /// Whether a query whose plan is kept is resolved and optimized all the same, and fails
+        /// if that gives another plan: for tests of the kept plans, as it saves no time.
+        pub verify: bool, default = false
     }
 }
 

@@ -50,6 +50,8 @@ pub enum FrameKind {
     WorkRequest = 19,
     /// The coordinator asks a worker to give up files of a steered scan.
     WorkRelease = 20,
+    /// A task requests its input on a new stream, naming its output stream.
+    TaskInput = 21,
 }
 
 impl TryFrom<u8> for FrameKind {
@@ -78,6 +80,7 @@ impl TryFrom<u8> for FrameKind {
             18 => BlockRead,
             19 => WorkRequest,
             20 => WorkRelease,
+            21 => TaskInput,
             other => return Err(MeshError::Protocol(format!("unknown frame kind {other}"))),
         })
     }
@@ -99,6 +102,7 @@ impl FrameKind {
                 | FrameKind::BlockRead
                 | FrameKind::WorkRequest
                 | FrameKind::WorkRelease
+                | FrameKind::TaskInput
         )
     }
 }
