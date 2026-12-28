@@ -59,6 +59,7 @@ mod tests {
         DataContentType, DataFileFormat, Datum, Literal, NestedField, PrimitiveLiteral,
         PrimitiveType, Transform, Type,
     };
+    use crate::utils::transform::apply_transform;
 
     fn data_file(path: &str, lower: i32, upper: i32) -> DataFile {
         DataFile {
@@ -178,21 +179,88 @@ mod tests {
                     _ => ScalarValue::TimestampNanosecond(Some(day * per_day), None),
                 })
             };
+            let specs = [
+                PartitionSpec::unpartitioned_spec(),
+                PartitionSpec::builder()
+                    .with_spec_id(1)
+                    .add_field_with_id(1, 1000, "d", Transform::Identity)
+                    .build(),
+                PartitionSpec::builder()
+                    .with_spec_id(2)
+                    .add_field_with_id(1, 1001, "d_day", Transform::Day)
+                    .build(),
+                PartitionSpec::builder()
+                    .with_spec_id(3)
+                    .add_field_with_id(1, 1002, "d_bucket", Transform::Bucket(1 << 20))
+                    .build(),
+            ];
+            // The day in the column's bounds, in an identity partition and in a day partition.
             let of_day = |day: i32| {
-                let date = Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(day));
-                let mut file = data_file("bounds", 0, 0);
-                file.lower_bounds.insert(1, date.clone());
-                file.upper_bounds.insert(1, date);
-                vec![file]
+                let date = |day| Datum::new(PrimitiveType::Date, PrimitiveLiteral::Int(day));
+                let mut bounded = data_file("bounds", 0, 0);
+                bounded.lower_bounds.insert(1, date(day));
+                bounded.upper_bounds.insert(1, date(day));
+                let mut files = vec![bounded];
+                for (spec_id, path) in [(1, "identity"), (2, "day")] {
+                    let mut file = data_file(path, 0, 0);
+                    file.lower_bounds.clear();
+                    file.upper_bounds.clear();
+                    file.partition_spec_id = spec_id;
+                    file.partition = vec![Some(Literal::Primitive(PrimitiveLiteral::Int(day)))];
+                    files.push(file);
+                }
+                files
             };
             // 2024-01-01 is day 19723, and 2025-01-01 day 20089.
-            let equal = select(col("d").eq(midnight(19723)), &schema, &[], of_day(19723))?;
-            assert_eq!(equal.candidates.len(), 1, "{primitive}");
-            let later = select(col("d").lt(midnight(19723)), &schema, &[], of_day(20089))?;
+            let equal = select(col("d").eq(midnight(19723)), &schema, &specs, of_day(19723))?;
+            assert_eq!(equal.candidates.len(), 3, "{primitive}");
+            let later = select(col("d").lt(midnight(19723)), &schema, &specs, of_day(20089))?;
             assert!(later.candidates.is_empty(), "{primitive}");
-            let earlier = select(col("d").lt(midnight(20089)), &schema, &[], of_day(19723))?;
-            assert_eq!(earlier.candidates.len(), 1, "{primitive}");
-            assert!(earlier.all_rows_match, "{primitive}");
+            for file in of_day(19723).into_iter().take(2) {
+                let earlier = select(col("d").lt(midnight(20089)), &schema, &specs, vec![file])?;
+                assert_eq!(earlier.candidates.len(), 1, "{primitive}");
+                assert!(earlier.all_rows_match, "{primitive}");
+            }
+            // Files from before and after the promotion hold a midnight in different buckets.
+            let bucketed = |path: &str, source: PrimitiveType, value| {
+                let mut file = data_file(path, 0, 0);
+                file.lower_bounds.clear();
+                file.upper_bounds.clear();
+                file.partition_spec_id = 3;
+                file.partition = vec![apply_transform(
+                    Transform::Bucket(1 << 20),
+                    &Type::Primitive(source),
+                    Some(Literal::Primitive(value)),
+                )];
+                file
+            };
+            let date = |day| bucketed("date", PrimitiveType::Date, PrimitiveLiteral::Int(day));
+            let timestamp = |value| {
+                bucketed(
+                    "timestamp",
+                    primitive.clone(),
+                    PrimitiveLiteral::Long(value),
+                )
+            };
+            let files = vec![
+                date(19723),
+                date(20089),
+                timestamp(19723 * per_day),
+                timestamp(20089 * per_day),
+            ];
+            assert_ne!(files[0].partition, files[2].partition);
+            let equal = select(col("d").eq(midnight(19723)), &schema, &specs, files.clone())?;
+            let paths = (equal.candidates.iter())
+                .map(|(file, _)| (file.file_path.as_str(), &file.partition))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                [
+                    ("date", &files[0].partition),
+                    ("timestamp", &files[2].partition)
+                ],
+                "{primitive}"
+            );
         }
         // Nanoseconds do not reach 9999-12-31: the day bounds nothing.
         let schema = Schema::builder()

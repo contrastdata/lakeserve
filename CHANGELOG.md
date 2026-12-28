@@ -165,6 +165,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   have kept. Such bounds now count as their midnight, as the Iceberg spec defines and Apache
   iceberg-rust and PyIceberg read them. A day that `timestamp_ns` cannot hold, such as 9999-12-31,
   fails with an error where its value is read.
+- Tables partitioned by such a promoted column are now read and changed correctly too, although the
+  Iceberg spec does not allow the promotion where it changes a partition value. Filters on the
+  column could skip matching files, a filtered `DELETE` could remove a file whose rows it should
+  have kept, deletes written after the promotion were not applied to files written before it,
+  `rewrite_data_files` with `remove-dangling-deletes` could remove those deletes, conflicting
+  commits went undetected, and a join of tables bucketed by the column could miss matches. One
+  case remains: in a table bucketed by the column, equality deletes written after the promotion
+  do not apply to files written before it, whose rows are in other buckets.
 - The join order now counts the rows that a join matches on its keys, not only those left
   by its other conditions. A join whose range condition drops almost every match, such as
   sales joined to each week's inventory before the week is known, looked cheap and could
