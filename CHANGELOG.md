@@ -494,6 +494,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   a query's operators output is gathered only if it reads a versioned table, as only that is kept
   for planning later queries. Both help short queries over many files on many cores most.
 
+- Large sorts merge their sorted parts with several tasks instead of one, and `CASE` whose results
+  are columns reads them in place. On one server, ordering by a string took 1.0 s instead of 1.9 s,
+  and a `CASE` between columns 0.5 s instead of 1.2 s. A sort can take up to 10% more memory, and
+  up to 29% more with a large `LIMIT`.
+
 - Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
   Scans with at least eight streams can start with two files or row groups when statistics
   suggest each could fill the limit. The scan opens more as readers fall short. If the
