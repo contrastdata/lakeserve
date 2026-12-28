@@ -140,6 +140,8 @@ struct Shared {
     /// What gives memory back to queries, in the order it does: what costs least to compute
     /// again first.
     elastic: Vec<Arc<dyn ElasticMemory>>,
+    /// Held while elastic memory is resized: its new capacity follows from what it held.
+    resizing: Mutex<()>,
     gate: Arc<ScanGate>,
     /// What the process holds beyond what the allocator counts, as last measured.
     slack: AtomicUsize,
@@ -177,6 +179,7 @@ impl Shared {
             reused_seen,
             metadata,
             elastic,
+            resizing: Mutex::new(()),
             slack: AtomicUsize::new(0),
             recent: Mutex::new(VecDeque::new()),
             metadata_room: AtomicUsize::new(metadata_room),
@@ -244,18 +247,21 @@ impl Shared {
 
     /// Has elastic memory give back what queries that reserve `reserved` bytes lack to hold
     /// `wanted`, if it can; returns whether they fit then, as the process measures after.
+    ///
+    /// The threads of a query run out of room together. They take turns, so that each counts what
+    /// the ones before it had given back rather than asking for it again.
     fn make_room(&self, queries: Held, wanted: usize) -> bool {
+        let _turn = self.resizing.lock().unwrap_or_else(|e| e.into_inner());
         let mut excess = self.excess(queries, wanted);
         // The process may hold more by the time it is measured than when the excess was
         // estimated, so what was given back may not be enough: elastic memory gives again while
         // that leaves queries lacking less.
         while excess > 0 {
-            if self.shed(excess) == excess {
-                return false;
-            }
+            let gave = self.shed(excess) < excess;
+            // Even if it gave nothing, what was freed meanwhile may be enough.
             self.measure();
             let lacking = self.excess(queries, wanted);
-            if lacking >= excess {
+            if lacking > 0 && (!gave || lacking >= excess) {
                 return false;
             }
             excess = lacking;
@@ -267,7 +273,7 @@ impl Shared {
     /// it could not, and hold no more than it then does; returns what of `excess` none gave. A
     /// part that is asked for nothing keeps what it may hold: one that holds nothing, as the
     /// artifacts of a server whose sessions reuse none, then lacks nothing when the others
-    /// grow again.
+    /// grow again. The caller holds `resizing`.
     fn shed(&self, mut excess: usize) -> usize {
         for elastic in &self.elastic {
             let held = elastic.held();
@@ -770,6 +776,7 @@ impl Watch {
     /// decoded metadata.
     fn resize_elastic(&self) {
         let shared = &self.shared;
+        let _turn = shared.resizing.lock().unwrap_or_else(|e| e.into_inner());
         let budget = shared.options.budget;
         let held = shared.used(self.pool.held_by_queries());
         if held > budget {
