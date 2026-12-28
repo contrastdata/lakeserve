@@ -4,6 +4,7 @@ mod admission;
 #[cfg(test)]
 mod analyze_tests;
 mod background;
+mod bitmap;
 mod group_limits;
 mod join_pruning;
 mod local;
@@ -986,6 +987,9 @@ impl DistributedJobRunnerFactory {
                             ..QueryPolicy::of(config)
                         }
                         .install(config);
+                    }
+                    if let Some(config) = state.config() {
+                        bitmap::prefer_bitmap(&plan, config);
                     }
                     let task = query_task_context(state)?;
                     let (plan, ranges) = crate::repeated_reads::share(&task, plan)?;
