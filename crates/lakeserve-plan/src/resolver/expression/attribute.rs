@@ -159,7 +159,7 @@ impl PlanResolver<'_> {
         }
         let missing_input_schemas = state
             .missing_input(schema)
-            .map(|input| input.schemas())
+            .map(|input| input.schemas().to_vec())
             .unwrap_or_default();
         // A projected struct with an invalid nested path shadows any older struct
         // of the same name. Only an absent root can be recovered from a descendant.
@@ -355,21 +355,31 @@ impl PlanResolver<'_> {
         plan_id: Option<i64>,
         state: &'a PlanResolverState,
     ) -> impl Iterator<Item = (Option<&'a TableReference>, &'a FieldRef, &'a FieldInfo)> {
-        schema.iter().filter_map(move |(field_qualifier, field)| {
-            if !qualifier_matches(
-                qualifier,
-                field_qualifier,
-                self.config.case_sensitive,
-                state,
-            ) {
-                return None;
-            }
-            let info = state.get_field_info(field.name()).ok()?;
-            ((!info.is_hidden() || qualifier.is_some())
-                && info.matches(root, plan_id)
-                && (!self.config.case_sensitive || info.name() == root))
-                .then_some((field_qualifier, field, info))
-        })
+        // Only the fields of the root's name can match, if the state has them by name.
+        let (named, all) = match state.root_positions(schema, root) {
+            Some(positions) => (positions, 0..0),
+            None => (&[][..], 0..schema.fields().len()),
+        };
+        named
+            .iter()
+            .copied()
+            .chain(all)
+            .filter_map(move |position| {
+                let (field_qualifier, field) = schema.qualified_field(position);
+                if !qualifier_matches(
+                    qualifier,
+                    field_qualifier,
+                    self.config.case_sensitive,
+                    state,
+                ) {
+                    return None;
+                }
+                let info = state.get_field_info(field.name()).ok()?;
+                ((!info.is_hidden() || qualifier.is_some())
+                    && info.matches(root, plan_id)
+                    && (!self.config.case_sensitive || info.name() == root))
+                    .then_some((field_qualifier, field, info))
+            })
     }
 
     fn resolve_field_or_nested_field(
@@ -377,8 +387,9 @@ impl PlanResolver<'_> {
         name: &spec::ObjectName,
         plan_id: Option<i64>,
         schema: &DFSchemaRef,
-        state: &PlanResolverState,
+        state: &mut PlanResolverState,
     ) -> PlanResult<FieldResolution> {
+        state.index_root_names(schema);
         let candidates = Self::generate_qualified_nested_field_candidates(name.parts());
         // Spark chooses the most-qualified matching root before extracting nested
         // fields, using its configured resolver for both the qualifier and root name.

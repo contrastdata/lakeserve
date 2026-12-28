@@ -110,6 +110,8 @@ pub type RequestSink = Arc<dyn Fn(&str, Frame, StreamSender) + Send + Sync>;
 /// The coordinator's side of the mesh.
 #[derive(Clone)]
 pub struct Coordinator {
+    /// How this node compresses outbound Arrow batches.
+    pub compression: crate::MeshCompression,
     registry: Arc<Mutex<Registry>>,
     membership: watch::Sender<Membership>,
     reports: Arc<Mutex<Option<ReportSink>>>,
@@ -130,6 +132,7 @@ impl Coordinator {
         .await?;
         let local = listener.local_addr()?;
         let coordinator = Self {
+            compression: crate::MeshCompression::default(),
             registry: Arc::new(Mutex::new(Registry {
                 version: 0,
                 workers: HashMap::new(),

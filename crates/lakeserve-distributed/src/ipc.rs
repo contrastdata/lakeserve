@@ -19,7 +19,7 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::reader::StreamDecoder;
-use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamEncoder, StreamWriter};
 use datafusion::common::{Result, internal_datafusion_err, internal_err};
 use lakeserve_mesh::MeshCompression;
 
@@ -52,6 +52,45 @@ impl BatchEncoder {
 
     /// The message for one batch: the base of each narrowed column, then the batch as narrowed.
     pub(crate) fn encode(&self, batch: &RecordBatch) -> Result<Bytes> {
+        let (header, narrowed) = Self::prepare(batch)?;
+        let Some(narrowed) = narrowed else {
+            return Ok(header.into());
+        };
+        let mut writer =
+            StreamWriter::try_new_with_options(header, &narrowed.schema(), self.options.clone())?;
+        writer.write(&narrowed)?;
+        Ok(Bytes::from(std::mem::take(writer.get_mut())))
+    }
+
+    /// Preserve the same IPC message as encode, sharing the large value
+    /// buffers with the caller while batching metadata and short buffers.
+    pub(crate) fn encode_parts(&self, batch: &RecordBatch) -> Result<Vec<Bytes>> {
+        const MIN_BUFFER: usize = 16 << 10;
+        let (mut header, narrowed) = Self::prepare(batch)?;
+        let Some(narrowed) = narrowed else {
+            return Ok(vec![header.into()]);
+        };
+        let mut encoder =
+            StreamEncoder::try_new_with_options(&narrowed.schema(), self.options.clone())?;
+        let buffers = encoder.encode(&narrowed)?;
+        let mut parts = Vec::new();
+        for buffer in buffers {
+            if buffer.len() < MIN_BUFFER {
+                header.extend_from_slice(&buffer);
+            } else {
+                if !header.is_empty() {
+                    parts.push(Bytes::from(std::mem::take(&mut header)));
+                }
+                parts.push(Bytes::from(buffer));
+            }
+        }
+        if !header.is_empty() {
+            parts.push(Bytes::from(header));
+        }
+        Ok(parts)
+    }
+
+    fn prepare(batch: &RecordBatch) -> Result<(Vec<u8>, Option<RecordBatch>)> {
         let compacted = compact_views(batch)?;
         let batch = compacted.as_ref().unwrap_or(batch);
         let mut header = Vec::with_capacity(2 + 17 * batch.num_columns());
@@ -60,7 +99,7 @@ impl BatchEncoder {
         // stream of no buffers does not carry.
         if batch.num_columns() == 0 {
             header.put_u64_le(batch.num_rows() as u64);
-            return Ok(Bytes::from(header));
+            return Ok((header, None));
         }
         let mut fields = Vec::with_capacity(batch.num_columns());
         let mut columns = Vec::with_capacity(batch.num_columns());
@@ -84,10 +123,7 @@ impl BatchEncoder {
             }
         }
         let narrowed = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
-        let mut writer =
-            StreamWriter::try_new_with_options(header, &narrowed.schema(), self.options.clone())?;
-        writer.write(&narrowed)?;
-        Ok(Bytes::from(std::mem::take(writer.get_mut())))
+        Ok((header, Some(narrowed)))
     }
 }
 
@@ -472,6 +508,40 @@ mod tests {
     }
 
     #[test]
+    fn segmented_write_preserves_ipc_and_shares_large_values() {
+        let names = StringArray::from_iter_values((0..3000).map(|i| format!("long value {i}")));
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..3000)) as ArrayRef,
+            ),
+            ("name", Arc::new(names.clone()) as ArrayRef),
+        ])
+        .unwrap();
+        for compression in [
+            MeshCompression::None,
+            MeshCompression::Lz4,
+            MeshCompression::Zstd,
+        ] {
+            let encoder = BatchEncoder::new(compression);
+            let parts = encoder.encode_parts(&batch).unwrap();
+            if matches!(compression, MeshCompression::None) {
+                assert!(
+                    parts
+                        .iter()
+                        .any(|b| b.as_ptr() == names.value_data().as_ptr())
+                );
+            }
+            let message = Bytes::from(parts.concat());
+            assert_eq!(message, encoder.encode(&batch).unwrap());
+            assert_eq!(
+                BatchDecoder::new(batch.schema()).decode(message).unwrap(),
+                batch
+            );
+        }
+    }
+
+    #[test]
     fn batches_round_trip_one_message_each() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -503,6 +573,7 @@ mod tests {
         let decoder = BatchDecoder::new(Arc::clone(&schema));
         for expected in batches {
             let message = encoder.encode(&expected).unwrap();
+            assert_eq!(encoder.encode_parts(&expected).unwrap().concat(), message);
             assert_eq!(decoder.decode(message).unwrap(), expected);
         }
     }

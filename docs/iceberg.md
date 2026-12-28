@@ -135,7 +135,7 @@ commits a write, and an invalid value is an error.
 | `write.merge.distribution-mode` | see below | The same for `MERGE`. Unset: `hash` if partitioned. Copy-on-write on an unpartitioned table uses the insert rule. | Stable |
 | `write.spark.fanout.enabled` | [automatic](#buffered-writes) | `true` keeps files open across partitions. `false` requests clustering. The `fanout-enabled` write option takes precedence. | Stable |
 | `write.parquet.compression-codec` | `zstd` | `zstd`, `snappy`, `gzip`, `lz4` or `uncompressed` (`none`). `CREATE TABLE` sets `zstd` on new tables. | Stable |
-| `write.parquet.compression-level` | `3` for zstd | Level of `zstd` or `gzip`. | Stable |
+| `write.parquet.compression-level` | `3` for zstd | Level of `zstd` or `gzip`. An explicit level overrides [adaptive level selection](#buffered-writes). | Stable |
 | `write.parquet.row-group-size-bytes` | `128 MiB` (134217728) | Most bytes in a row group of a data file. | Stable |
 | `write.parquet.page-size-bytes` | `1 MiB` (1048576), `64 KiB` when building [text indexes](#text-indexes) | Size limit of a data page. | Experimental |
 | `write.parquet.page-row-limit` | `20000`, `1024` when building text indexes | Most rows in a data page. | Experimental |
@@ -219,7 +219,7 @@ These properties are Lakeserve's own. Other engines ignore them, and the files t
 |---|---|---|---|
 | `write.parquet.bloom-filter-enabled.default` | `true` | Writes Bloom filters for up to 32 top-level `int`, `long`, `string`, `uuid`, `fixed` and `binary` columns, except the leading sort column, identity partition sources and columns for which the writer builds a text index. `false` writes filters only for columns named by `write.parquet.bloom-filter-enabled.column.<name>`. | Experimental |
 | `write.parquet.bloom-filter-workload-aware` | `false` | `true` picks the default filter columns from recent point lookups on the table, instead of schema order. What the server learns is lost on restart. | Experimental |
-| `write.parquet.adaptive-compression.enabled` | `true` | Writes uncompressed the columns that the table's codec barely shrinks. | Experimental |
+| `write.parquet.adaptive-compression.enabled` | `true` | Skips compression where it saves little and can choose a faster default Zstd level for [buffered writes](#buffered-writes). | Experimental |
 | `write.parquet.bytes-per-encoder` | unset | Positive bytes of top-level strings and binary values per busy encoder before another may start. Adds a trigger to the row threshold for unordered, unpartitioned writes. More parallelism can make smaller row groups. See [insertion benchmarks](ingest.md#measuring-a-workload). | Experimental |
 | `lakeserve.indexes.<name>` | unset | The column of a named [text index](#text-indexes). Managed by `CREATE INDEX` and `DROP INDEX`. | Experimental |
 | `lakeserve.maintenance.enabled` | unset | `true` has a coordinator with `maintenance.enabled` maintain the table in the background. `lakeserve.maintenance.<name>` properties tune how; see [background table maintenance](maintenance.md#table-properties). | Experimental |
@@ -239,8 +239,9 @@ are unaffected.
 ### Buffered writes
 
 Before distributing an insert whose rows are already in memory, Lakeserve samples
-up to 32,768 partition keys across 64 runs and up to 8,192 rows across 16 runs
-for compression and range boundaries. Each sample has a 4 MiB data limit.
+up to 32,768 partition keys across 64 runs. It samples values across 16 runs,
+up to 4,096 rows for compression or 8,192 when the same sample also determines
+range boundaries. Each sample has a 4 MiB data limit.
 The planner uses the table's partition transforms and the same hash as the exchange.
 A writer can keep 32 files open by default. When more keys than that recur across
 a cut in the sample on one writer, Lakeserve can sort by partition and write one
@@ -248,14 +249,26 @@ partition at a time. Many distinct keys in disjoint runs can still use fanout.
 The optional sort needs room in the query memory budget. Table sort orders and
 explicit distribution settings still apply.
 
-The sample also supplies range boundaries for ordered writes and estimates
-compressed size with the configured Parquet codec. For a sampled write,
-`write.parquet.adaptive-compression.enabled` makes one choice per column before
-the exchange. Before splitting rows by partition, Lakeserve can also drop a
+The planner uses the sample to estimate compressed size and to set range
+boundaries for ordered writes. For a sampled write,
+`write.parquet.adaptive-compression.enabled` makes one choice per column.
+When an exchange needs that choice, the planner makes it before the exchange.
+For a small append that needs only one writer, the
+[writer can run the compression trial](ingest.md#where-a-cluster-buffers).
+Before splitting rows by partition, Lakeserve can also drop a
 byte array dictionary if the sampled values take no more space without it.
-Small samples keep the table codec. Set the property to `false` to keep that
-codec for all columns. File scans and inputs requiring query
-evaluation keep their existing planning and per-file compression decisions.
+Samples below 4,096 rows keep the table codec. For larger samples, a column
+that saves less than 5% stays uncompressed.
+
+For strings and binary data with the default Zstd level, Lakeserve also tries
+level 1 when the uncompressed sample for that column is at least 256 KiB
+and level 3 still leaves at least half the original bytes. It uses
+level 1 only if the sample is within 2% of the level 3 size and still saves
+at least 5%. Actual file sizes can vary with partitioning and row groups.
+Set a compression level explicitly to skip the level comparison. To keep
+the configured codec and level for every column, set
+`write.parquet.adaptive-compression.enabled` to `false`. File scans and inputs
+requiring query evaluation keep their existing per-file compression decisions.
 
 These choices affect physical layout within a write. They leave snapshot timing,
 commit validation and acknowledgement unchanged.
