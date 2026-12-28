@@ -5,14 +5,15 @@ use lakeserve_catalog::credentials::{EmptyCatalogCredentials, FileCatalogCredent
 use lakeserve_catalog::lakehouse::{ResolveLakehouseTableRequest, TableAccessPurpose};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{
-    CatalogProviderId, CatalogTableIdentity, CommitAuthority, LakehouseAuthority,
-    LakehouseExecutionContext, LakehouseFormat, LakehouseOperation, MetadataPointerAuthority,
-    TableLifecycle,
+    CatalogProviderId, CatalogTableColumnIdentity, CatalogTableIdentity, CommitAuthority,
+    LakehouseAuthority, LakehouseExecutionContext, LakehouseFormat, LakehouseOperation,
+    MetadataPointerAuthority, TableLifecycle,
 };
 use tempfile::TempDir;
 use wiremock::matchers::{header, header_regex, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+use super::lifecycle::table_definition;
 use super::*;
 
 struct TestContext {
@@ -217,7 +218,7 @@ fn a_variant_column_is_created_as_iceberg_variant() -> CatalogResult<()> {
             identity: None,
         }
     });
-    let fields = columns_to_nested_fields(&columns, FormatVersion::V3)?;
+    let fields = columns_to_nested_fields(&columns)?;
     let types = fields
         .iter()
         .map(|field| field.field_type.as_ref().clone())
@@ -230,6 +231,46 @@ fn a_variant_column_is_created_as_iceberg_variant() -> CatalogResult<()> {
         ]
     );
     Ok(())
+}
+
+#[test]
+fn create_table_rejects_the_column_features_iceberg_tables_do_not_keep() {
+    type Feature = fn(&mut CreateTableColumnOptions);
+    let features: [(&str, Feature); 3] = [
+        ("column DEFAULT", |column| {
+            column.default = Some("7".to_string())
+        }),
+        ("generated columns", |column| {
+            column.generated_always_as = Some("id + 1".to_string())
+        }),
+        ("identity columns", |column| {
+            column.identity = Some(CatalogTableColumnIdentity {
+                start: 1,
+                step: 1,
+                allow_explicit_insert: false,
+                high_water_mark: None,
+            })
+        }),
+    ];
+    for version in ["2", "3"] {
+        for (feature, set) in features {
+            let mut options = simple_create_table_options();
+            options.properties = vec![("format-version".to_string(), version.to_string())];
+            set(&mut options.columns[0]);
+            let definition =
+                table_definition(&options, "s3://bucket/table".to_string()).map(|_| ());
+            let request = create_table_request("table", options).map(|_| ());
+            for result in [definition, request] {
+                let Err(CatalogError::NotSupported(message)) = result else {
+                    panic!("{feature} in a v{version} table: {result:?}");
+                };
+                assert_eq!(
+                    message,
+                    format!("{feature} in Iceberg CREATE TABLE: column 'id'")
+                );
+            }
+        }
+    }
 }
 
 fn create_table_response_with_access_session_hints() -> serde_json::Value {

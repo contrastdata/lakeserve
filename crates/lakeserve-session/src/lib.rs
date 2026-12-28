@@ -36,6 +36,7 @@ mod tests {
     use lakeserve_system_store::catalog::SystemCatalog;
 
     mod column_groups;
+    mod copy_on_write;
     mod date_arithmetic;
     mod empty_inputs;
     mod expire_snapshots;

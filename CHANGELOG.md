@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `CREATE TABLE` in an Iceberg REST or Glue catalog rejects a column `DEFAULT`, a generated
+  column and an identity column, as the other catalogs do. It created the table without
+  them before (a version 3 table kept the text of the `DEFAULT`), so that inserts wrote
+  NULL for the column.
+
 - Data files that an Iceberg table with a sort order writes declare the order in their Parquet
   footers (`sorting_columns`), and set `sort_order_id` only when their rows follow the table's
   order. Files that a merge-on-read `UPDATE` or `MERGE` writes, in the order of their position
@@ -158,6 +163,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
     metrics.
 
 ### Fixed
+
+- An aggregation near the server's memory limit no longer spills while the caches still hold
+  memory that they can give back. Several of its threads run out of room at the same time, and
+  one was refused when another had just made the room that they all needed.
 
 - A filter on an Iceberg v3 `timestamp` or `timestamp_ns` column that another engine had promoted
   from `date` compared the days in older manifests with timestamps as plain numbers. Queries could
@@ -444,6 +453,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   first reads stall, two more can start after 6 ms and all can read after 12 ms.
   Ordered scans, single-file scans and scans without usable estimates keep their
   usual parallelism.
+
+- Copy-on-write `DELETE` and `UPDATE` of Iceberg tables first find the files with changed rows,
+  reading only the columns of the condition, and then copy those files in about the order of
+  their rows, instead of sorting all rows by file. On one server, changing 1% of 10 million rows
+  in one file took a third of the time and a sixth of the memory. Conditions with subqueries or
+  volatile functions, and `MERGE`, run as before.
 
 - For Iceberg lookups on remote stores with a block cache, planning skips Bloom
   reads for row groups whose exact integer bounds exclude every lookup key. It

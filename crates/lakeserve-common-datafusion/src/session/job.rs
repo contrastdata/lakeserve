@@ -80,6 +80,12 @@ pub trait JobRunner: Send + Sync + 'static {
         })
     }
 
+    /// Whether a buffered write of this size can run on a worker. Planning
+    /// may leave work to the writer even before final placement is known.
+    fn can_place_buffered_write(&self, _config: &SessionConfig, _bytes: u64) -> bool {
+        false
+    }
+
     /// The processes that run this runner's queries, as of now. Planning sizes plans for them,
     /// never for the process that plans: see [`Topology`].
     fn topology(&self) -> Arc<Topology>;
