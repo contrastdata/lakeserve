@@ -1,5 +1,5 @@
 //! The plans of SQL texts, kept for when a client sends the same text again, as dashboards and
-//! benchmarks do: a query over a wide view takes longer to parse than to run.
+//! benchmarks do: parsing takes a good part of the time of a short query over a wide view.
 
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
