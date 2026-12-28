@@ -159,6 +159,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- An aggregation near the server's memory limit no longer spills while the caches still hold
+  memory that they can give back. Several of its threads run out of room at the same time, and
+  one was refused when another had just made the room that they all needed.
+
 - A filter on an Iceberg v3 `timestamp` or `timestamp_ns` column that another engine had promoted
   from `date` compared the days in older manifests with timestamps as plain numbers. Queries could
   skip files with matching rows, and a filtered `DELETE` could remove a file whose rows it should
@@ -175,6 +179,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.
+- `ORDER BY` can use an aggregate that only it mentions in a query with `HAVING`, as in
+  `GROUP BY k HAVING count(*) > 1 ORDER BY sum(x)`. It used to fail with "cannot resolve new
+  ORDER BY aggregate through HAVING".
 - A statement reading a table and a related table such as `events.files` now uses the
   same catalog entry for both, even if a commit lands while the statement is planned.
   Explicit time travel still selects its own version.
@@ -362,8 +369,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- `ORDER BY ... LIMIT` over a wide Parquet table prepares the reads of the rows it returns faster:
-  the schema of the table's columns is no longer derived again for each of the parallel reads.
+- Planning drops the columns of a view or CTE that the query never reads before the other
+  analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105
+  columns of a Parquet table took 4.6 ms instead of 5.9 ms.
 
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
@@ -500,6 +508,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   when its column sizes could move it ahead of another filter. On a cluster, a query that
   reads fewer bytes than `build_once_min_bytes` skips the search for repeated parts to
   evaluate up front.
+
+- `ORDER BY ... LIMIT` over a wide Parquet table prepares the reads of the rows it returns faster:
+  the schema of the table's columns is no longer derived again for each of the parallel reads.
 
 - A Parquet scan with several join filters evaluates a list of a few values of one key, estimated
   to keep at most half its rows, before the Bloom and hash lookups whose columns take at least four
