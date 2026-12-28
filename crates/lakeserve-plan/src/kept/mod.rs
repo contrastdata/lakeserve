@@ -58,7 +58,7 @@ const MAX_PLAN_BYTES: u32 = 4 * 1024 * 1024;
 /// The largest query whose plan is kept, as the length of its `Debug` text. What it takes to plan
 /// a query and to keep it is allocated for no query, so it is bounded; a larger one is planned in
 /// its own memory.
-const MAX_QUERY_BYTES: usize = 64 * 1024;
+const MAX_QUERY_BYTES: usize = 128 * 1024;
 /// The most queries whose first run is remembered.
 const MAX_SEEN: u64 = 16 * 1024;
 /// How long a plan is kept that no query takes, and a first run is remembered.
