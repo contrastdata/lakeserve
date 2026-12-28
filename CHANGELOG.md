@@ -234,6 +234,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
 - MERGE planning no longer treats whole-file row counts as exact counts for partial scans or
   for operators that change which rows are returned.
+- The rows of an `ORDER BY` in a query that reads a common table expression more than once could
+  come back out of order when the result had several batches.
+
 - Large SQL requests (64 KiB or more), including `INSERT ... VALUES`, now run parsing and
   planning under their own per-request CPU-slot identity (carried into execution) so noisy
   neighbours do not starve other large queries. Small requests still bypass the planning gate.
@@ -437,6 +440,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the original plan’s key. When the selected rows come from one file,
   readers can fetch different row groups in parallel.
 
+- `ORDER BY ... LIMIT` with a large limit, ordered `array_agg` and `string_agg`, grouped `max_by`,
+  `min_by`, `first_value` and `last_value`, `date_trunc` in UTC, and `CASE` with literal results
+  take less time. On one server the first million rows of an order took 0.5 s instead of 9 s, and
+  `string_agg` with an order over many groups 0.5 s instead of 14 s. Rows with equal keys can come
+  in another order within an ordered `array_agg` or `string_agg`.
+
 - A server keeps the parsed plans of recent SQL queries by their exact text, so that a query sent
   again over Spark Connect or HTTP is not parsed again. Names, settings and files are looked up each
   time as before.
@@ -499,6 +508,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   and blocks in one batch. It weighs the ranges read to rule files out against those read
   for files it keeps. Small or missing filters no longer count against useful reads on other
   files. Remote files keep their existing prefetch behaviour.
+
+- Joins on a range, such as `t.ts BETWEEN r.start AND r.end` or overlapping intervals, find the
+  matching rows by binary search instead of comparing every pair. On one server, 100,000 points
+  joined to 100,000 intervals took 0.05 s instead of 9.3 s.
 
 - Join estimates count a join's conditions besides its equalities, such as `a.x < b.y`,
   `a.d > b.d + 5` or an `OR` of terms over both sides, where they used to estimate the join as its
@@ -603,6 +616,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   shape (the same plan but for the data its scans read and the literals that choose rows) left it,
   or when the group columns' distinct counts say the groups cannot fit. A run with a new constant,
   or over newly ingested files, no longer starts cold.
+- On its first run, a fused `GROUP BY` with many repeated keys can now keep a partial table
+  when the group keys and aggregates have fixed widths and the table fits in memory. This
+  avoids writing duplicate rows to disk even when the full input would exceed the memory limit.
 - A hash join that collects its build side and keeps it (`LEFT`, `FULL`, semi, anti and `EXISTS`
   joins) emits the build rows left after probing from all of its partitions, each a share, when the
   build side has at least 2^18 rows. The last partition to finish probing used to emit them all
