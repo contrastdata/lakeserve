@@ -28,6 +28,7 @@ use crate::analyze::report_metrics;
 use crate::error::{fail_stream, worker_lost};
 use crate::ipc::BatchEncoder;
 use crate::options::session_options;
+use crate::prepare::StageBinding;
 use crate::proto::subquery_values::SubqueryValues;
 use crate::proto::{RemoteExecutionCodec, decode_remote_physical_expr};
 use crate::query::{decode_policy, decode_role};
@@ -290,15 +291,31 @@ async fn run_plan(
     }
     // The task's own stage is the whole plan when the coordinator placed it on this worker alone.
     let role = decode_role(request.role);
+    let input = if request.input_bytes != 0 {
+        let mut receiver = sender
+            .request_input()
+            .await
+            .map_err(crate::write_input::error)?;
+        receiver
+            .expect(request.input_bytes)
+            .await
+            .map_err(crate::write_input::error)?;
+        Some(receiver)
+    } else {
+        None
+    };
     let (plan, subqueries) = prepare_stage(
-        &ctx,
         &request.plan,
-        0,
         role,
-        &task,
         worker.cores,
-        &request.file_tables,
-        shared,
+        StageBinding {
+            stage: 0,
+            task: &task,
+            file_tables: &request.file_tables,
+            shared,
+            ctx: &ctx,
+        },
+        input,
     )
     .await?;
     let (plan, ranges) = crate::repeated_reads::share(&ctx, plan)?;
@@ -358,14 +375,17 @@ async fn start_writer(
         return internal_err!("exchange {} has no partitions", stage.exchange);
     }
     let (plan, subqueries) = prepare_stage(
-        ctx,
         &stage.plan,
-        stage.exchange,
         Role::WorkerStage,
-        task,
         worker.cores,
-        &stage.file_tables,
-        shared,
+        StageBinding {
+            stage: stage.exchange,
+            task,
+            file_tables: &stage.file_tables,
+            shared,
+            ctx,
+        },
+        None,
     )
     .await?;
     let (plan, ranges) = crate::repeated_reads::share(ctx, plan)?;

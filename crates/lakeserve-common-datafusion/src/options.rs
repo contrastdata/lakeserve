@@ -4,8 +4,8 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use datafusion::common::{Result, config_datafusion_err, config_err};
-use datafusion::config::{ConfigEntry, ConfigField, ConfigOptions};
+use datafusion::common::{Result, config_datafusion_err, config_err, extensions_options};
+use datafusion::config::{ConfigEntry, ConfigExtension, ConfigField, ConfigOptions};
 
 use crate::extension::SessionExtension;
 use crate::session::topology::Deployment;
@@ -43,6 +43,33 @@ impl AutoDistinctRewrite {
 impl SessionExtension for AutoDistinctRewrite {
     fn name() -> &'static str {
         "AutoDistinctRewrite"
+    }
+}
+
+extensions_options! {
+    /// What the processes that run a query's operators have, for the rules that plan it, which
+    /// see only its options. [`planning_state`](crate::session::parallelism::planning_state) adds
+    /// it to those of the query; a session has no such options to set.
+    pub struct PlanResources {
+        /// The query memory of the smallest process for each partition it runs; `None` if it is
+        /// unlimited or unknown.
+        pub memory_per_partition: Option<u64>, default = None
+    }
+}
+
+impl ConfigExtension for PlanResources {
+    const PREFIX: &'static str = "lakeserve_plan_resources";
+}
+
+impl PlanResources {
+    /// Whether the processes that run a query planned with `options` have at least `bytes` of
+    /// memory for each of its partitions, as far as is known.
+    pub fn have_memory_per_partition(options: &ConfigOptions, bytes: u64) -> bool {
+        options
+            .extensions
+            .get::<Self>()
+            .and_then(|resources| resources.memory_per_partition)
+            .is_none_or(|memory| memory >= bytes)
     }
 }
 
@@ -165,8 +192,7 @@ pub fn option_entries(options: &ConfigOptions) -> impl Iterator<Item = ConfigEnt
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use datafusion::common::{config_namespace, extensions_options};
-    use datafusion::config::ConfigExtension;
+    use datafusion::common::config_namespace;
 
     use super::*;
 

@@ -21,17 +21,16 @@ ScalarSubqueryExec: subqueries=1
                     DataSourceExec: projection=[sr_item_sk, sr_ticket_number], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
                 DataSourceExec: projection=[i_item_sk, i_current_price, i_size, i_color, i_units, i_manager_id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
     ProjectionExec: expr=[CAST(#22@0 AS LargeUtf8) as #22, CAST(#23@1 AS LargeUtf8) as #23, CAST(#24@2 AS LargeUtf8) as #24, #25@3 as #25]
-      RepartitionExec: partitioning=RoundRobinBatch(64), input_partitions=1, maintains_sort_order=true
-        SortPreservingMergeExec: [#22@0 ASC, #23@1 ASC, #24@2 ASC]
-          ProjectionExec: expr=[#1@0 as #22, #3@1 as #23, #5@2 as #24, sum(ssales.#21)@3 as #25]
-            SortExec: expr=[#1@0 ASC, #3@1 ASC, #5@2 ASC], preserve_partitioning=[true]
-              FilterExec: CAST(sum(ssales.#21)@3 AS Decimal128(33, 8)) > scalar_subquery(<pending>)
-                AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #3@1 as #3, #5@2 as #5], aggr=[sum(ssales.#21)]
-                  RepartitionExec: partitioning=Hash([#1@0, #3@1, #5@2], 64), input_partitions=64
-                    AggregateExec: mode=Partial, gby=[#1@0 as #1, #3@1 as #3, #5@2 as #5], aggr=[sum(ssales.#21)]
-                      FilterExec: #11@3 = chiffon, projection=[#1@0, #3@1, #5@2, #21@4]
-                        ProjectionExec: expr=[#1@0 as #1, #3@1 as #3, #5@2 as #5, #11@5 as #11, #21@10 as #21]
-                          MaterializedCteScanExec: name=ssales
+      SortPreservingMergeExec: [#22@0 ASC, #23@1 ASC, #24@2 ASC]
+        ProjectionExec: expr=[#1@0 as #22, #3@1 as #23, #5@2 as #24, sum(ssales.#21)@3 as #25]
+          SortExec: expr=[#1@0 ASC, #3@1 ASC, #5@2 ASC], preserve_partitioning=[true]
+            FilterExec: CAST(sum(ssales.#21)@3 AS Decimal128(33, 8)) > scalar_subquery(<pending>)
+              AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1, #3@1 as #3, #5@2 as #5], aggr=[sum(ssales.#21)]
+                RepartitionExec: partitioning=Hash([#1@0, #3@1, #5@2], 64), input_partitions=64
+                  AggregateExec: mode=Partial, gby=[#1@0 as #1, #3@1 as #3, #5@2 as #5], aggr=[sum(ssales.#21)]
+                    FilterExec: #11@3 = chiffon, projection=[#1@0, #3@1, #5@2, #21@4]
+                      ProjectionExec: expr=[#1@0 as #1, #3@1 as #3, #5@2 as #5, #11@5 as #11, #21@10 as #21]
+                        MaterializedCteScanExec: name=ssales
   ProjectionExec: expr=[CAST(0.05 * avg(ssales.#26)@0 AS Decimal128(33, 8)) as #27]
     AggregateExec: mode=Final, gby=[], aggr=[avg(ssales.#26)]
       CoalescePartitionsExec
