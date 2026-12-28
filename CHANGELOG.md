@@ -201,6 +201,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Join pruning no longer reports files or bytes saved by a rewrite that failed the plan
   sanity check. [`EXPLAIN ANALYZE` and the counters](docs/monitoring.md#join-pruning)
   show how long probe scan checks took and when the cost cutoff kept a scan intact.
+- When several reads of the same ranges of a local file finished at the same moment, the server could
+  keep what they read. It held that memory until it restarted, and a later read of the same
+  ranges returned the old bytes if the file had been replaced in place.
+
 - Query history recorded the rows of an operator whose row counters another operator of the same
   plan also holds, as a scan and the copy of it that planning runs apart do (the join reorder
   copies the scan of a dimension's filtered keys below an aggregation that way): each counted the
@@ -493,6 +497,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The end of a query's output reaches the client before the server drops the query's plan. What
   a query's operators output is gathered only if it reads a versioned table, as only that is kept
   for planning later queries. Both help short queries over many files on many cores most.
+
+- Large sorts merge their sorted parts with several tasks instead of one, and `CASE` whose results
+  are columns reads them in place. On one server, ordering by a string took 1.0 s instead of 1.9 s,
+  and a `CASE` between columns 0.5 s instead of 1.2 s. A sort can take up to 10% more memory, and
+  up to 29% more with a large `LIMIT`.
 
 - Small unordered `LIMIT` queries on Parquet can open fewer files locally or on a worker.
   Scans with at least eight streams can start with two files or row groups when statistics
