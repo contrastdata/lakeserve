@@ -159,6 +159,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- An aggregation near the server's memory limit no longer spills while the caches still hold
+  memory that they can give back. Several of its threads run out of room at the same time, and
+  one was refused when another had just made the room that they all needed.
+
 - A filter on an Iceberg v3 `timestamp` or `timestamp_ns` column that another engine had promoted
   from `date` compared the days in older manifests with timestamps as plain numbers. Queries could
   skip files with matching rows, and a filtered `DELETE` could remove a file whose rows it should
@@ -175,6 +179,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.
+- `ORDER BY` can use an aggregate that only it mentions in a query with `HAVING`, as in
+  `GROUP BY k HAVING count(*) > 1 ORDER BY sum(x)`. It used to fail with "cannot resolve new
+  ORDER BY aggregate through HAVING".
 - A statement reading a table and a related table such as `events.files` now uses the
   same catalog entry for both, even if a commit lands while the statement is planned.
   Explicit time travel still selects its own version.
@@ -362,16 +369,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- A query that reads only files by their paths is resolved and optimized no more than twice while it
-  keeps coming: the server keeps its optimized logical plan from the second run on, for all sessions
-  with the same user and settings, and reads the schema of the files again for each run. Set
-  `lakeserve.optimizer.keep_plans.enabled = false` to plan every query anew. See
-  [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
+- Planning drops the columns of a view or CTE that the query never reads before the other
+  analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105
+  columns of a Parquet table took 4.6 ms instead of 5.9 ms.
 
-- Queries over the same Parquet files share what planning reads of them: the server keeps the files'
-  groups, statistics and row groups from the first scan on. Each scan still lists the files, and
-  plans them anew if one was added, removed or changed. `parquet.file_statistics_cache.type` set to
-  `none` turns this off, and `session` keeps them for the session alone.
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
   same columns differ. [Aggregates over the same rows](docs/performance-tuning.md#aggregates-over-the-same-rows)
@@ -422,6 +423,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   constant can take a single multiplication when the result is exact at the requested
   scale. Spark rounding and overflow behaviour are unchanged.
 
+- A query that reads only files by their paths is resolved and optimized no more than twice while it
+  keeps coming: the server keeps its optimized logical plan from the second run on, for all sessions
+  with the same user and settings, and reads the schema of the files again for each run. Set
+  `lakeserve.optimizer.keep_plans.enabled = false` to plan every query anew. See
+  [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
+
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
   used to miss the cache on every run. Different time zones still get separate results.
@@ -464,6 +471,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   that read that side alone, so, as PostgreSQL's `consider_new_or_clause` does, the `OR` keeps its
   own share over what those filters keep, rather than counting them twice. The join reorder and
   every later rule read the same estimate, so join order, build sides and modes follow it.
+
+- Queries over the same Parquet files share what planning reads of them: the server keeps the files'
+  groups, statistics and row groups from the first scan on. Each scan still lists the files, and
+  plans them anew if one was added, removed or changed. `parquet.file_statistics_cache.type` set to
+  `none` turns this off, and `session` keeps them for the session alone.
 
 - When two tables have many of the same customers and items, they may still have few
   customer and item pairs in common. For joins on several columns, the planner now
