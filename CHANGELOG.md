@@ -175,6 +175,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.
+- `ORDER BY` can use an aggregate that only it mentions in a query with `HAVING`, as in
+  `GROUP BY k HAVING count(*) > 1 ORDER BY sum(x)`. It used to fail with "cannot resolve new
+  ORDER BY aggregate through HAVING".
 - A statement reading a table and a related table such as `events.files` now uses the
   same catalog entry for both, even if a commit lands while the statement is planned.
   Explicit time travel still selects its own version.
@@ -362,11 +365,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- Copy-on-write `DELETE` and `UPDATE` of Iceberg tables first find the files with changed rows,
-  reading only the columns of the condition, and then copy those files in about the order of
-  their rows, instead of sorting all rows by file. On one server, changing 1% of 10 million rows
-  in one file took a third of the time and a sixth of the memory. Conditions with subqueries or
-  volatile functions, and `MERGE`, run as before.
+- Planning drops the columns of a view or CTE that the query never reads before the other
+  analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105
+  columns of a Parquet table took 4.6 ms instead of 5.9 ms.
 
 - Aggregates without `GROUP BY` over the same tables, as the scalar subqueries of a `SELECT`
   list or cross joined subqueries are, are computed in one pass when only their filters on the
@@ -433,6 +434,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   first reads stall, two more can start after 6 ms and all can read after 12 ms.
   Ordered scans, single-file scans and scans without usable estimates keep their
   usual parallelism.
+
+- Copy-on-write `DELETE` and `UPDATE` of Iceberg tables first find the files with changed rows,
+  reading only the columns of the condition, and then copy those files in about the order of
+  their rows, instead of sorting all rows by file. On one server, changing 1% of 10 million rows
+  in one file took a third of the time and a sixth of the memory. Conditions with subqueries or
+  volatile functions, and `MERGE`, run as before.
 
 - For Iceberg lookups on remote stores with a block cache, planning skips Bloom
   reads for row groups whose exact integer bounds exclude every lookup key. It

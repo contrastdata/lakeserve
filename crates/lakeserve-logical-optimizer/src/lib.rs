@@ -23,6 +23,7 @@ mod input_file_metadata;
 mod join_condition_subquery;
 mod lateral_join;
 pub mod materialized_cte;
+mod narrow_projections;
 mod outer_subquery;
 mod qualifying_groups;
 mod ranked_group_join;
@@ -53,6 +54,8 @@ pub fn default_analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
         rules: built_in_rules,
     } = Analyzer::default();
     let mut rules: Vec<Arc<dyn AnalyzerRule + Send + Sync>> = vec![
+        // First, so that no other rule walks the columns of a wide view that the query never reads.
+        Arc::new(narrow_projections::NarrowProjections),
         Arc::new(ResolveLambdaVariables),
         Arc::new(subquery_aliases::NormalizeSubqueryAliases),
         Arc::new(join_condition_subquery::ProjectJoinConditionSubqueries),
