@@ -489,6 +489,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   implements one append call. See
   [Sources that take appends](docs/architecture.md#sources-that-take-appends).
 
+- A server built with `Server::with_aggregate_function` adds an aggregate function to SQL.
+  Workers need the same registration. See
+  [the server's extensions](docs/architecture.md#building-a-server-with-extensions).
+
 - Servers embedding Lakeserve can [run custom scans and partition-local operators on
   workers](docs/cluster.md#extension-operators). A scan defines the units of work that
   the planner must keep together.

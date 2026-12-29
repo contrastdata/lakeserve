@@ -4,16 +4,17 @@ use std::error::Error;
 use std::sync::Arc;
 
 use datafusion::common::Result;
-use datafusion::execution::{SessionState, SessionStateBuilder};
+use datafusion::execution::{FunctionRegistry, SessionState, SessionStateBuilder};
+use datafusion::logical_expr::AggregateUDF;
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use datafusion::prelude::SessionConfig;
 use lakeserve_common::config::AppConfig;
 use lakeserve_common::runtime::RuntimeHandle;
 use lakeserve_common_datafusion::session::repartition::RepartitionBufferConfig;
 use lakeserve_common_datafusion::session::topology::Deployment;
-use lakeserve_distributed::{ExecutionCodec, ExecutionCodecs, WorkerOptions, run_worker_until};
+use lakeserve_distributed::{ExecutionCodecs, WorkerOptions, run_worker_until};
 use lakeserve_execution::options::default_session_options;
-use lakeserve_session::runtime::RuntimeEnvFactory;
+use lakeserve_session::runtime::{RuntimeEnvFactory, check_aggregate_functions};
 
 use crate::budget::{MemoryBudget, NodeRole};
 use crate::cli::WorkerArgs;
@@ -30,9 +31,11 @@ pub(crate) fn run(
     mut config: Config,
     memory: u64,
     args: WorkerArgs,
-    codecs: Vec<Arc<dyn ExecutionCodec>>,
+    server: crate::Server,
 ) -> Result<(), Box<dyn Error>> {
-    let codecs = Arc::new(ExecutionCodecs::try_new(codecs)?);
+    let codecs = Arc::new(ExecutionCodecs::try_new(server.codecs)?);
+    let functions = server.extensions.aggregate_functions;
+    check_aggregate_functions(&functions)?;
     let secret = read_secret(&args.mesh_secret_file)?;
     let budget = MemoryBudget::new(&config, memory, NodeRole::Worker)?;
     let spill = place_spill_files(&mut config)?;
@@ -62,7 +65,7 @@ pub(crate) fn run(
         if let Some(serving) = runtimes.serving() {
             node.block_cache.serve_peers_on(serving.clone());
         }
-        let session = worker_session(&app, runtimes.handle(), &node, codecs)?;
+        let session = worker_session(&app, runtimes.handle(), &node, codecs, functions)?;
         let options = WorkerOptions {
             id: args.id.unwrap_or_else(host_name),
             coordinators: args.coordinator,
@@ -86,6 +89,7 @@ fn worker_session(
     runtime: RuntimeHandle,
     node: &Node,
     codecs: Arc<ExecutionCodecs>,
+    functions: Vec<Arc<AggregateUDF>>,
 ) -> Result<SessionState> {
     let resources = &node.resources;
     let runtime_env =
@@ -107,10 +111,14 @@ fn worker_session(
         let artifacts = Arc::clone(artifacts) as Arc<dyn PlanArtifacts>;
         session_config.set_extension(Arc::new(PlanReuse(artifacts)));
     }
-    Ok(SessionStateBuilder::new()
+    let mut state = SessionStateBuilder::new()
         .with_config(session_config)
         .with_runtime_env(runtime_env)
         // Built-in functions, which decoding plans needs.
         .with_default_features()
-        .build())
+        .build();
+    for function in functions {
+        state.register_udaf(function)?;
+    }
+    Ok(state)
 }
