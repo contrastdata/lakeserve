@@ -170,8 +170,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
-- The installer verifies that the downloaded binary can start before replacing an existing
-  installation. If the new build cannot run, the installer fails and keeps the previous binary.
+- `from_json`, `from_csv`, `from_xml`, `to_number` and `try_to_number` no longer fail when a filter
+  leaves a batch without rows. `SELECT from_json(v, 'a INT') FROM t WHERE ...` reported a missing
+  schema string, although the schema was given
+  ([#247](https://github.com/contrastdata/lakeserve/issues/247)).
+
+- `assert_true` and `raise_error` no longer raise an error when a filter leaves no row to raise it
+  for.
+
+- `from_csv` accepts a string column of an Iceberg table. It failed unless the column was cast to
+  `STRING`.
 
 - An aggregation near the server's memory limit no longer spills while the caches still hold
   memory that they can give back. Several of its threads run out of room at the same time, and
@@ -314,6 +322,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   data files each hold one value in every column, such as a table partitioned by the columns
   that vary, or one of single-row inserts. They failed with `Physical input schema should be
   the same as the one converted from logical input schema`.
+- The installer verifies that the downloaded binary can start before replacing an existing
+  installation. If the new build cannot run, the installer fails and keeps the previous binary.
 - A filter that holds a list of a column's values and another condition on that column, as
   `year IN (1999, 2000) AND year = 1999` does where an outer query's filter meets a subquery's or
   CTE's, is reduced to the values both admit (`year = 1999`). Estimates took the two as independent
