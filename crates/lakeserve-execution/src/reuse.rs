@@ -670,11 +670,16 @@ impl PlanArtifacts for ArtifactCache {
     }
 }
 
+/// The [`fingerprint_salt`] of `options`, kept of the options that queries had last.
+pub fn kept_salt(options: &ConfigOptions) -> Fingerprint {
+    static SALTS: MadeOfOptions<Fingerprint> = MadeOfOptions::new();
+    SALTS.get(options, fingerprint_salt)
+}
+
 /// The fingerprints of the plans of one query of a session with `options`, which the parts of the
 /// query that ask for them share.
 pub fn query_fingerprints(options: &ConfigOptions) -> PlanFingerprints {
-    static SALTS: MadeOfOptions<Fingerprint> = MadeOfOptions::new();
-    salted_fingerprints(SALTS.get(options, fingerprint_salt))
+    salted_fingerprints(kept_salt(options))
 }
 
 /// The fingerprints that the parts of one query of a session with `options` share, if the

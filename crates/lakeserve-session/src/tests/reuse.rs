@@ -25,6 +25,7 @@ use lakeserve_catalog_iceberg::{
 use lakeserve_catalog_system::service::SystemTableService;
 use lakeserve_common::actor::ActorSystem;
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::fingerprint::OptionsSalt;
 use lakeserve_common_datafusion::session::job::{Analyzed, JobAnalysis, JobRunner, JobService};
 use lakeserve_common_datafusion::session::topology::{Classification, ProcessResources, Topology};
 use lakeserve_execution::job_runner::LocalJobRunner;
@@ -32,7 +33,7 @@ use lakeserve_execution::kept_rows::reusing_rows;
 use lakeserve_execution::optimizer::late_materialization::LateMaterialization;
 use lakeserve_execution::options::{JoinBuildReuse, LakeserveOptions};
 use lakeserve_execution::pagination::paginate;
-use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats, query_context};
+use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats, kept_salt, query_context};
 use lakeserve_execution::reuse_rows::{keep_as_result, none_remote, reuse_subplans};
 use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
 use lakeserve_physical_optimizer::{PhysicalOptimizerOptions, get_physical_optimizers};
@@ -105,6 +106,7 @@ impl Reusing {
             config.set_extension(Arc::clone(&metadata));
             let artifacts = Arc::clone(&cache) as Arc<dyn PlanArtifacts>;
             config.set_extension(Arc::new(PlanReuse(artifacts)));
+            config.set_extension(Arc::new(OptionsSalt(kept_salt)));
         }
         Ok(Self {
             tables,

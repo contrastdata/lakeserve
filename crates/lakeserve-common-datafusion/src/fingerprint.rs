@@ -67,18 +67,31 @@ pub fn fingerprint_salt(options: &ConfigOptions) -> Fingerprint {
     state.finish()
 }
 
+/// How the queries of a session compute the salt of its options, as an extension of its
+/// configuration: a server keeps the salts of the options its sessions had last, since
+/// [`fingerprint_salt`] writes each of some 300 options as text.
+pub struct OptionsSalt(pub fn(&ConfigOptions) -> Fingerprint);
+
+/// The [`fingerprint_salt`] of the options of `config`.
+pub fn salt_in(config: &SessionConfig) -> Fingerprint {
+    match config.get_extension::<OptionsSalt>() {
+        Some(salt) => salt.0(config.options()),
+        None => fingerprint_salt(config.options()),
+    }
+}
+
 /// The fingerprints of `plan` and of every node under it, as a session with `options` runs it.
 pub fn plan_fingerprints(plan: &dyn ExecutionPlan, options: &ConfigOptions) -> PlanFingerprint {
     fingerprint_plan(plan, &fingerprint_salt(options), &rule)
 }
 
-/// The fingerprints of `plan` and of every node under it within one query, as a session with
-/// `options` runs it: see [`fingerprint_plan_in_query`].
+/// The fingerprints of `plan` and of every node under it within one query, as a session whose
+/// options have `salt`, by [`fingerprint_salt`], runs it: see [`fingerprint_plan_in_query`].
 pub fn plan_in_query_fingerprints(
     plan: &dyn ExecutionPlan,
-    options: &ConfigOptions,
+    salt: &Fingerprint,
 ) -> InQueryFingerprint {
-    fingerprint_plan_in_query(plan, &fingerprint_salt(options), &rule)
+    fingerprint_plan_in_query(plan, salt, &rule)
 }
 
 /// The fingerprints of the plans of one query of a session whose options have `salt`, by
@@ -95,7 +108,7 @@ pub fn fingerprint_in(plan: &Arc<dyn ExecutionPlan>, config: &SessionConfig) -> 
     if let Some(fingerprints) = config.get_extension::<PlanFingerprints>() {
         return fingerprints.of(plan);
     }
-    let mut fingerprint = plan_fingerprints(plan.as_ref(), config.options());
+    let mut fingerprint = fingerprint_plan(plan.as_ref(), &salt_in(config), &rule);
     fingerprint.inputs.clear();
     fingerprint
 }

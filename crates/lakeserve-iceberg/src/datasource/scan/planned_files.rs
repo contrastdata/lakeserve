@@ -33,7 +33,7 @@ use datafusion::object_store::path::Path;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
-use lakeserve_common_datafusion::fingerprint::fingerprint_salt;
+use lakeserve_common_datafusion::fingerprint::salt_in;
 use lakeserve_common_datafusion::options::lakeserve_option_or;
 use lakeserve_common_datafusion::scan::{
     FileBucket, FileBuckets, FilterSample, ParquetScanMetadata,
@@ -387,8 +387,9 @@ impl FilesReuse {
             return None;
         }
         let artifacts = Arc::clone(&session.config().get_extension::<PlanReuse>()?.0);
+        let salt = salt_in(session.config());
         let key = |filters: &[Expr], limit: Option<usize>| {
-            let mut key = Fingerprinter::new(&fingerprint_salt(options));
+            let mut key = Fingerprinter::new(&salt);
             key.write_str("iceberg planned files");
             key.write_u64(VERSION);
             key.write_str(&scan.table_uri);

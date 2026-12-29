@@ -420,10 +420,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- Small queries take less CPU time on a cluster. The coordinator and the workers wrote
-  or set all of a session's 300 or so options, and the workers registered every function, for
-  each query. They now keep what they made for the last few sets of options. Workers also no
-  longer log a warning about a deprecated option for each query.
+- Small queries take less CPU time. With `lakeserve.reuse.enabled`, planning wrote all of a
+  session's 300 or so options as text up to twice for each scan of an Iceberg table. On a
+  cluster, the coordinator and the workers did so again for each query, and the workers
+  registered every function anew. They now keep what they made for the last few sets of options.
+  Workers also no longer log a warning about a deprecated option for each query.
 
 - Planning drops the columns of a view or CTE that the query never reads before the other
   analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105

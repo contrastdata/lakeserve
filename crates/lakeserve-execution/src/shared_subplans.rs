@@ -71,6 +71,7 @@ use tokio::sync::watch;
 
 use crate::kept_rows::write_layout;
 use crate::options::LakeserveOptions;
+use crate::reuse::kept_salt;
 use crate::reuse_rows::Remote;
 
 /// `plan`, which the process that runs all of it is about to run, with the largest parts of it
@@ -86,7 +87,7 @@ pub fn share_subplans(
     if !reuse.shared_subplans || !may_hold_copies(&plan)? {
         return Ok(plan);
     }
-    let fingerprints = plan_in_query_fingerprints(plan.as_ref(), options);
+    let fingerprints = plan_in_query_fingerprints(plan.as_ref(), &kept_salt(options));
     let mut keys = HashMap::new();
     let mut counts = HashMap::<Fingerprint, usize>::new();
     collect_keys(&plan, &fingerprints, remote, &mut keys, &mut counts)?;
@@ -133,7 +134,7 @@ pub fn repeated_parts(
     if !reuse.shared_subplans || !may_hold_copies(plan)? {
         return Ok(HashMap::new());
     }
-    let fingerprints = plan_in_query_fingerprints(plan.as_ref(), options);
+    let fingerprints = plan_in_query_fingerprints(plan.as_ref(), &kept_salt(options));
     let mut keys = HashMap::new();
     let mut counts = HashMap::<Fingerprint, usize>::new();
     collect_keys(plan, &fingerprints, remote, &mut keys, &mut counts)?;
@@ -449,7 +450,7 @@ fn unfiltered_keys(
         }
     }
     let bare = unfiltered(Arc::clone(plan))?;
-    let fingerprint = plan_in_query_fingerprints(bare.as_ref(), options);
+    let fingerprint = plan_in_query_fingerprints(bare.as_ref(), &kept_salt(options));
     let mut keys = HashMap::new();
     walk(plan, &bare, &fingerprint, wanted, &mut keys);
     Ok(keys)
