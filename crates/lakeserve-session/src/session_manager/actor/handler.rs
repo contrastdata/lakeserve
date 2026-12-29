@@ -8,7 +8,7 @@ use lakeserve_common_datafusion::session::activity::ActivityTracker;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
 use lakeserve_system_store::SystemEvent;
-use log::{debug, info, warn};
+use log::{info, warn};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -129,7 +129,6 @@ impl SessionManagerActor {
         session_id: String,
         context: &SessionContext,
     ) -> ActorAction {
-        debug!("released session {session_id}");
         self.delete_session(ctx, session_id.clone(), context);
         self.event_reporter
             .report(SystemEvent::SessionRemoved { session_id });
@@ -142,17 +141,20 @@ impl SessionManagerActor {
         session_id: String,
         result: oneshot::Sender<SessionResult<()>>,
     ) -> ActorAction {
-        // As in Spark Connect, releasing a session that is not running does nothing: a client
-        // releases its session as it stops, also after a restart or a timeout.
-        let closed = self
-            .sessions
+        let sessions = Arc::clone(&self.sessions);
+        let closed = sessions
             .lock()
             .map_err(SessionError::from)
-            .map(|mut sessions| sessions.close(&session_id));
-        let output = closed.map(|closed| {
-            if let Some((context, forgotten)) = closed {
+            .map(|mut sessions| {
+                // As in Spark Connect, releasing a session that is not running does nothing: a
+                // client releases its session as it stops, also after a restart or a timeout.
+                let (context, forgotten) = sessions.close(&session_id)?;
                 info!("removing session {session_id}");
                 self.delete_session(ctx, session_id.clone(), &context);
+                Some(forgotten)
+            });
+        let output = closed.map(|closed| {
+            if let Some(forgotten) = closed {
                 self.report_closed(session_id, forgotten);
             }
         });
