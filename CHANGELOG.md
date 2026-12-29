@@ -575,6 +575,20 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a single server, queries that only filter on a string column and queries that return or group
+  by it now share the column in the cache of decoded Parquet columns. They read it as different
+  types, so each found the other's copy, dropped it and decoded the column once more.
+
+- On a single server, the cache of decoded Parquet columns copes with more columns than fit it.
+  Queries that took turns replaced each other's columns over and over, and paid for copies that
+  were gone before anything read them. The server now simulates two rules on a few of the columns,
+  one for a query that is repeated and one for many that take turns, and follows the one that
+  saves more. See [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches).
+
+- When planning an Iceberg scan and sampling its filter need the same part of a Parquet
+  footer at the same time, the disk block cache can fetch it once, even on the first read
+  of that file. This saves requests to object storage.
+
 - Joins whose keys have different integer types, such as an `INT` column of a large table and the
   `BIGINT` key of a small one, are ordered as if the types matched. The cast of the key used to
   keep the joins below it in the order in which the query named them. TPC-DS q72 at SF 10 with such
@@ -583,10 +597,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On a cluster, a join input that aggregates many rows of narrow columns, such as `INT` keys, is
   computed once and sent to the workers, as one of wide columns already was. Each worker used to
   compute all of it, which took more memory.
-
-- When planning an Iceberg scan and sampling its filter need the same part of a Parquet
-  footer at the same time, the disk block cache can fetch it once, even on the first read
-  of that file. This saves requests to object storage.
 
 - Several functions take a fraction of the CPU time per row that they did: `split`, `levenshtein`,
   `round` and `bround` of a DOUBLE, `str_to_map`, `date_format`, `from_unixtime`, `parse_json`,
