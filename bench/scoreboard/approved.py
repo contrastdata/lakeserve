@@ -6,12 +6,16 @@ approved.py PR_JSON
     nothing in it is trusted but the number, which this checks against GitHub. The build may be
     measured only if the pull request is open; its head is the commit that was built (HEAD_SHA, of
     the build's workflow run) in the repository it was built from (HEAD_REPO); it carries the label
-    LABEL; and whoever added that label last can write to the repository. A push removes the label
-    (scoreboard-pr-label.yml), so each commit needs a maintainer to add it again.
+    LABEL; whoever added that label last can write to the repository; and they added it after that
+    commit was pushed. So each commit needs a maintainer to add the label again.
+
+    Commits carry whatever dates their author gave them, so the time of a push is that of the Check
+    run it started, which GitHub sets. The latest one of the branch must be for the commit.
 
 Prints `number=N` for GITHUB_OUTPUT, or exits non-zero saying why not. Needs `gh` with GH_REPO.
 """
 import json, os, subprocess, sys
+from urllib.parse import quote
 
 LABEL = 'can be tested'
 WRITERS = ('admin', 'maintain', 'write')
@@ -24,6 +28,17 @@ def gh_api(path, paginate=False):
         raise SystemExit(f'gh api {path}: {r.stderr.strip()}')
     data = json.loads(r.stdout)
     return [x for page in data for x in page] if paginate else data
+
+
+def last_push(repo, head):
+    """The commit and the time of the last push to a pull request's branch, `head`, by the newest
+    run that the Check workflow has for it; None if it has none."""
+    runs = gh_api(f'repos/{repo}/actions/workflows/check.yml/runs'
+                  f'?event=pull_request&per_page=100&branch={quote(head["ref"], safe="")}')['workflow_runs']
+    # Another fork can have a branch of the same name.
+    runs = [r for r in runs if (r.get('head_repository') or {}).get('full_name') == head['repo']['full_name']]
+    newest = max(runs, key=lambda r: r['created_at'], default=None)
+    return newest and (newest['head_sha'], newest['created_at'])
 
 
 def main():
@@ -48,6 +63,13 @@ def main():
     permission = gh_api(f'repos/{repo}/collaborators/{login}/permission')['permission']
     if permission not in WRITERS:
         raise SystemExit(f'{login}, who added "{LABEL}" to #{number}, cannot write to {repo}')
+    push = last_push(repo, pr['head'])
+    if push is None or push[0] != head_sha:
+        raise SystemExit(f'#{number} has no Check run for {head_sha[:9]}, its last push: nothing says when that was')
+    # Both times are GitHub's, in whole seconds of UTC and one format, so they compare as text.
+    if added[-1]['created_at'] <= push[1]:
+        raise SystemExit(f'"{LABEL}" was added to #{number} before {head_sha[:9]} was pushed: '
+                         'remove the label and add it again to measure this commit')
     print(f'number={number}')
 
 

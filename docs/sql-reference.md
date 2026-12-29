@@ -71,14 +71,14 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 
 | Feature | Status | Notes |
 |---|---|---|
-| Common table expressions (`WITH`) | Stable | Column lists and shadowing work. |
+| Common table expressions (`WITH`) | Stable | Column lists and shadowing work. Names are matched as `spark.sql.caseSensitive` says. |
 | Recursive common table expressions (`WITH RECURSIVE`) | Experimental | `anchor UNION ALL recursive term`, with `MAX RECURSION LEVEL n`. The anchor decides the column types. As in Spark, `UNION` without `ALL` is rejected, and so is a self-reference below an aggregate, a window, a sort or the side of an outer join that is filled with NULLs. A query fails past 100 levels or at 1,000,000 rows; see the [settings](sql-settings.md) that change both. A `LIMIT` directly on the expression ends the recursion early. |
 | Set operations | Stable | `UNION`, `INTERSECT`, `EXCEPT` and `MINUS`, with `ALL`, `DISTINCT` and `BY NAME`. |
 | Window functions | Stable | `OVER`, named windows (`WINDOW`), frames and `IGNORE NULLS`. See [window functions](sql-functions.md#window-functions). |
 | `GROUPING SETS`, `ROLLUP`, `CUBE` | Stable | Also `WITH ROLLUP`, `WITH CUBE`, and Hive's `GROUP BY a, b GROUPING SETS (...)` when the sets name the listed expressions in order. `GROUPING SETS` can nest all three. Over no input rows they return no rows, not even a grand total, as in Spark; PostgreSQL and DuckDB return one. |
 | `PIVOT`, `UNPIVOT` | Experimental | `UNPIVOT` with `INCLUDE NULLS` or `EXCLUDE NULLS` and single or multiple value columns. |
 | `LATERAL VIEW [OUTER]` | Experimental | With the built-in generator functions. |
-| Lateral joins (`LATERAL` subquery or table function) | Experimental | `USING` in a lateral join, and an `ON` condition on a lateral table function, are rejected. |
+| Lateral joins (`LATERAL` subquery or table function) | Experimental | A subquery may refer to the outer row in any condition and in its select list, also beneath an aggregate, `DISTINCT`, a window function, a `LIMIT` or a set operation, but not beneath `GROUPING SETS`, `ROLLUP` or `CUBE`. The outer relation is read twice for such a subquery, and may not call a function such as `rand()`. `USING` in a lateral join, and an `ON` condition on a lateral table function, are rejected. |
 | `TABLESAMPLE (n PERCENT)`, `TABLESAMPLE (BUCKET x OUT OF y)`, `TABLESAMPLE BERNOULLI` | Stable | A row sample. `REPEATABLE (seed)` gives the same rows for the same seed. |
 | `TABLESAMPLE SYSTEM (n PERCENT)` | Experimental | Keeps whole data files, each with the sample's probability. Only on a direct table reference. Not with `REPEATABLE`, `ROWS` or `BUCKET`. |
 | `TABLESAMPLE (n ROWS)` | Not implemented | |

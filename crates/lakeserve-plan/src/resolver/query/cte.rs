@@ -2,10 +2,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
+use datafusion_common::TableReference;
 use datafusion_expr::{
     LogicalPlan, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, SubqueryAlias,
 };
 use lakeserve_common::spec;
+use lakeserve_common::utils::string::spark_case_folded_name;
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_logical_optimizer::materialized_cte::{self, ReviseMaterializedCtes};
 
@@ -25,6 +27,11 @@ pub(in crate::resolver) enum CteKind {
     /// before its anchor has been resolved.
     Undefined,
 }
+
+/// The name under which a CTE or a parameter view is found: as written if names are
+/// case-sensitive, and otherwise the same for all names that Spark takes for equal.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(in crate::resolver) struct CteName(TableReference);
 
 /// A CTE definition or a parameter view, with the attribute identities of its output.
 #[derive(Debug)]
@@ -140,6 +147,32 @@ impl CteInfo {
 }
 
 impl PlanResolver<'_> {
+    /// The name under which the CTE or parameter view `reference` is found.
+    pub(in crate::resolver) fn cte_name(&self, reference: &TableReference) -> CteName {
+        if self.config.case_sensitive {
+            return CteName(reference.clone());
+        }
+        let folded = |name: &str| Arc::from(spark_case_folded_name(name));
+        CteName(match reference {
+            TableReference::Bare { table } => TableReference::Bare {
+                table: folded(table),
+            },
+            TableReference::Partial { schema, table } => TableReference::Partial {
+                schema: folded(schema),
+                table: folded(table),
+            },
+            TableReference::Full {
+                catalog,
+                schema,
+                table,
+            } => TableReference::Full {
+                catalog: folded(catalog),
+                schema: folded(schema),
+                table: folded(table),
+            },
+        })
+    }
+
     pub(super) async fn resolve_query_with_ctes(
         &self,
         input: spec::QueryPlan,
@@ -196,7 +229,7 @@ impl PlanResolver<'_> {
                 cte.materialized = Some(id);
                 materialized.push((id, cte.name(), Arc::clone(&cte.plan)));
             }
-            state.insert_cte_info(reference, cte);
+            state.insert_cte_info(self.cte_name(&reference), cte);
         }
         let mut plan = match recursion {
             Some(recursion) => {

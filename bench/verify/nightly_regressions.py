@@ -100,6 +100,20 @@ def main():
             WHERE s_suppkey IN (SELECT l_suppkey FROM lakeserve_tpch_sf1.lineitem
                                 WHERE l_linestatus IN ('F','F','F','F','F'))
             GROUP BY n_regionkey,s_nationkey""")
+        # Query 32 of seed 20261229: the two plans disagreed on whether the second CASE is NULL.
+        check(spark, lake, "DISTINCT over a CASE on a scalar subquery", """
+            SELECT DISTINCT CASE WHEN NOT (l_suppkey BETWEEN 7256 AND 6673)
+                                 THEN l_suppkey ELSE 4638 END,
+                   CASE WHEN l_quantity < (SELECT avg(o_custkey) FROM lakeserve_tpch_sf1.orders
+                                           WHERE o_shippriority <= 0)
+                        THEN l_quantity ELSE 45.00 END,
+                   substring(l_shipinstruct, 1, 3)
+            FROM lakeserve_tpch_sf1.lineitem
+            LEFT JOIN lakeserve_tpch_sf1.part ON l_partkey = p_partkey
+            WHERE l_shipmode IN ('SHIP', 'SHIP')
+               OR (l_suppkey = 4135 AND p_name NOT IN ('cornflower lime midnight plum forest',
+                                                       'smoke sky bisque ghost black'))
+            ORDER BY 1, 2, 3 LIMIT 21""", ordered=True)
 
 
 if __name__ == "__main__":

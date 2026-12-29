@@ -1,22 +1,6 @@
 //! Recursive common table expressions, with the rows and errors of Spark 4.1.1.
 
-use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::SessionContext;
-
 use super::tables::{Result, Tables, on_server_stack, rows_of};
-use crate::optimizer::{default_analyzer_rules, default_optimizer_rules};
-
-/// A session that optimizes queries as a server's does.
-fn server_tables() -> Result<Tables> {
-    let mut tables = Tables::new()?;
-    tables.session = SessionContext::new_with_state(
-        SessionStateBuilder::new_from_existing(tables.session.state())
-            .with_analyzer_rules(default_analyzer_rules())
-            .with_optimizer_rules(default_optimizer_rules())
-            .build(),
-    );
-    Ok(tables)
-}
 
 /// The rows of `sql`, sorted.
 async fn sorted(tables: &Tables, sql: &str) -> Result<Vec<String>> {
@@ -49,7 +33,7 @@ async fn check_error(tables: &Tables, sql: &str, error: &str) -> Result<()> {
 #[test]
 fn a_recursive_term_reads_the_previous_iteration() -> Result<()> {
     on_server_stack(|| async {
-        let tables = server_tables()?;
+        let tables = Tables::with_server_rules()?;
         for (query, expected) in [
             (
                 "r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4) SELECT * FROM r",
@@ -105,7 +89,7 @@ fn a_recursive_term_reads_the_previous_iteration() -> Result<()> {
 #[test]
 fn a_recursive_term_may_refer_to_its_cte_anywhere_but_where_spark_rejects_it() -> Result<()> {
     on_server_stack(|| async {
-        let tables = server_tables()?;
+        let tables = Tables::with_server_rules()?;
         for (term, expected) in [
             // More than once.
             (
@@ -222,7 +206,7 @@ fn a_recursive_term_may_refer_to_its_cte_anywhere_but_where_spark_rejects_it() -
 #[test]
 fn the_anchor_decides_the_types_of_a_recursive_cte() -> Result<()> {
     on_server_stack(|| async {
-        let tables = server_tables()?;
+        let tables = Tables::with_server_rules()?;
         for (query, expected) in [
             (
                 "r(n) AS (SELECT 1L UNION ALL SELECT CAST(n + 1 AS INT) FROM r WHERE n < 2) \
@@ -267,7 +251,7 @@ fn the_anchor_decides_the_types_of_a_recursive_cte() -> Result<()> {
 #[test]
 fn a_recursion_ends_at_a_limit() -> Result<()> {
     on_server_stack(|| async {
-        let tables = server_tables()?;
+        let tables = Tables::with_server_rules()?;
         let endless = "AS (SELECT 1 UNION ALL SELECT n + 1 FROM r)";
         let levels = "[RECURSION_LEVEL_LIMIT_EXCEEDED] Recursion level limit";
         let to =
@@ -328,7 +312,7 @@ fn a_recursion_ends_at_a_limit() -> Result<()> {
 #[test]
 fn a_recursion_follows_the_edges_of_a_table() -> Result<()> {
     on_server_stack(|| async {
-        let tables = server_tables()?;
+        let tables = Tables::with_server_rules()?;
         tables
             .create("nodes", "id BIGINT, parent BIGINT, name STRING", "parquet")
             .await?;

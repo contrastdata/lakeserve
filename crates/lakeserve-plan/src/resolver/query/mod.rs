@@ -42,7 +42,7 @@ mod values;
 mod window;
 mod with_relations;
 
-pub(super) use cte::{CteInfo, CteKind};
+pub(super) use cte::{CteInfo, CteKind, CteName};
 pub(super) use missing_input::{MissingInputBoundaries, MissingInputResolution};
 
 impl PlanResolver<'_> {

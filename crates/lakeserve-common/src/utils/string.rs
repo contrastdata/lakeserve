@@ -107,6 +107,25 @@ pub fn spark_case_insensitive_name_eq(left: &str, right: &str) -> bool {
     }
 }
 
+/// A key for `name` that is the same for two names if and only if
+/// [`spark_case_insensitive_name_eq`] takes them for equal.
+pub fn spark_case_folded_name(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    let case_mapper = CaseMapper::new();
+    let mut buffer = [0; 4];
+    name.chars()
+        .map(|c| {
+            if JDK_17_ASSIGNED_CHARACTER.is_match(c.encode_utf8(&mut buffer)) {
+                case_mapper.simple_lowercase(case_mapper.simple_uppercase(c))
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn java_char_eq_ignore_case(case_mapper: &CaseMapperBorrowed<'_>, left: char, right: char) -> bool {
     if left == right {
         return true;
@@ -129,7 +148,7 @@ fn java_char_eq_ignore_case(case_mapper: &CaseMapperBorrowed<'_>, left: char, ri
 mod tests {
     use super::{
         SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS, is_spark_whitespace_or_iso_control,
-        spark_case_insensitive_name_eq, spark_trim_all,
+        spark_case_folded_name, spark_case_insensitive_name_eq, spark_trim_all,
     };
 
     #[test]
@@ -165,6 +184,11 @@ mod tests {
             ("ß", "ss", false),
             ("\u{10570}", "\u{10597}", false),
         ] {
+            assert_eq!(
+                spark_case_folded_name(left) == spark_case_folded_name(right),
+                expected,
+                "{left:?} {right:?} folded"
+            );
             assert_eq!(
                 spark_case_insensitive_name_eq(left, right),
                 expected,
