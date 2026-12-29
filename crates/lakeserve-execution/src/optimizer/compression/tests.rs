@@ -845,6 +845,9 @@ async fn a_stage_that_joins_what_it_reads_of_exchanges_groups_codes() -> Result<
     assert!(!input_requirements_hold(&plan));
     let kept = super::compress(Arc::clone(&plan), &cfg, &stage, &|_| false)?;
     assert!(Arc::ptr_eq(&kept, &plan), "an unknown node is a barrier");
+    // Where codes may decide the partitions of rows, no requirement may go unmet.
+    let whole = super::compress(Arc::clone(&plan), &cfg, &site(), &|n| n.is::<Forward>())?;
+    assert!(Arc::ptr_eq(&whole, &plan));
     let coded = super::compress(Arc::clone(&plan), &cfg, &stage, &|n| n.is::<Forward>())?;
     let text = displayable(coded.as_ref()).indent(true).to_string();
     assert!(text.contains("DictionaryEncodeExec: [a, b]"), "{text}");

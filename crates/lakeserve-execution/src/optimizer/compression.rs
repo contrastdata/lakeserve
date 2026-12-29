@@ -149,7 +149,9 @@ pub fn compress(
         },
     );
     match rewritten {
-        Ok(new) if !new.transformed || requirements_kept(&plan, &new.data) => Ok(new.data),
+        Ok(new) if !new.transformed || requirements_kept(&plan, &new.data, site.role) => {
+            Ok(new.data)
+        }
         // In particular, a parent may still need the original string hash.
         Ok(_) => Ok(plan),
         // A prepared build, for example, cannot accept a different input.
@@ -160,17 +162,18 @@ pub fn compress(
     }
 }
 
-/// Whether `new` meets every input requirement that `plan` met. A stage of a
-/// distributed plan does not meet them all by its own account: the rows it reads
-/// of an exchange are partitioned by their keys, which their reader, holding some
-/// of the partitions, does not declare. New nodes only lose properties, so a
-/// requirement that `new` breaks adds to those that `plan` does not meet.
-fn requirements_kept(plan: &Plan, new: &Plan) -> bool {
+/// Whether `new` meets every input requirement that `plan` met. A worker's stage
+/// does not meet them all by its own account: the rows it reads of an exchange
+/// are partitioned by their keys, which their reader, holding some of the
+/// partitions, does not declare. There a requirement that `new` breaks adds to
+/// those that `plan` does not meet, as new nodes only lose properties, and codes
+/// decide the partition of no row. Elsewhere they may ([`through_final`]).
+fn requirements_kept(plan: &Plan, new: &Plan, role: Role) -> bool {
     fn unmet(plan: &Plan) -> usize {
         let children = plan.children().into_iter().map(unmet).sum::<usize>();
         children + usize::from(check_input_requirements(plan).is_err())
     }
-    input_requirements_hold(new) || unmet(new) <= unmet(plan)
+    input_requirements_hold(new) || (role == Role::WorkerStage && unmet(new) <= unmet(plan))
 }
 
 /// Whether `node` finishes groups that it reads from another stage, by text keys.
