@@ -20,11 +20,6 @@ use lakeserve_common_datafusion::statistics::Estimates;
 use crate::statistics::base_column;
 use crate::statistics::column_groups::{grouped_columns_estimate, repeated_groups};
 
-/// The fewest keys for each partition of a join that is exchanged to spare a grouping. Few keys
-/// leave some partitions without rows and others with those of several: of 32 each, the fullest
-/// partition has about a third more than an even share.
-const KEYS_PER_PARTITION: usize = 32;
-
 /// What hashing the rows of an aggregation by a join's key saves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupingLocality {
@@ -33,12 +28,13 @@ pub struct GroupingLocality {
     /// Whether each group's rows are all in one partition, so that the aggregation finishes them
     /// there and exchanges nothing.
     pub finished: bool,
+    /// The distinct keys that the rows are hashed by.
+    pub keys: usize,
 }
 
 /// What `aggregate`, which groups the rows of each of `partitions` partitions by itself, saves if
 /// `join`, below it in its pipeline, exchanges both its inputs by its keys, against rows that
-/// arrive in no such order. `None` if it saves nothing, if the join has too few keys to spread the
-/// rows over the partitions, or if the statistics do not tell.
+/// arrive in no such order. `None` if it saves nothing or if the statistics do not tell.
 pub fn grouping_locality(
     aggregate: &AggregateExec,
     join: &HashJoinExec,
@@ -62,9 +58,6 @@ pub fn grouping_locality(
     let Some(keys) = distinct_keys(join, estimates)? else {
         return Ok(None);
     };
-    if keys < partitions.saturating_mul(KEYS_PER_PARTITION) {
-        return Ok(None);
-    }
 
     // The columns that the join's build side brings, and which of the join's keys each is.
     let key_leaves = join
@@ -145,6 +138,7 @@ pub fn grouping_locality(
             now.saturating_sub(then)
         },
         finished,
+        keys,
     };
     Ok((saved.groups > 0).then_some(saved))
 }
@@ -212,10 +206,6 @@ mod tests {
     /// columns `sets` of (0) the product's key, (1) its name, (2) its one of 500 brands and (3)
     /// the sale's product, (4) month and (5) customer of 3 million.
     fn saved(sets: &[&[usize]]) -> Result<Option<GroupingLocality>> {
-        saved_over(sets, 8)
-    }
-
-    fn saved_over(sets: &[&[usize]], partitions: usize) -> Result<Option<GroupingLocality>> {
         let products = table("p", 100_000, &[100_000, 100_000, 500]);
         let sales = table("s", 5_000_000, &[100_000, 12, 3_000_000]);
         let key =
@@ -267,7 +257,7 @@ mod tests {
         let aggregate =
             AggregateExec::try_new(AggregateMode::Partial, group, vec![], vec![], input, schema)?;
         let estimates = Estimates::with_registry(Some(statistics_registry()));
-        grouping_locality(&aggregate, &join, partitions, &estimates)
+        grouping_locality(&aggregate, &join, 8, &estimates)
     }
 
     #[test]
@@ -276,6 +266,7 @@ mod tests {
         for key in [0, 3] {
             let saved = saved(&[&[key, 4]])?.unwrap();
             assert!(saved.finished);
+            assert_eq!(saved.keys, 100_000);
             assert!(saved.groups > 3_000_000, "{saved:?}");
         }
         Ok(())
@@ -293,13 +284,6 @@ mod tests {
         // Neither do groups by the sales' own columns gain.
         assert_eq!(saved(&[&[4]])?, None);
         assert_eq!(saved(&[&[4, 5]])?, None);
-        Ok(())
-    }
-
-    #[test]
-    fn a_join_of_few_keys_does_not_spread_the_rows() -> Result<()> {
-        assert!(saved_over(&[&[0, 4]], 3125)?.is_some());
-        assert_eq!(saved_over(&[&[0, 4]], 3126)?, None);
         Ok(())
     }
 

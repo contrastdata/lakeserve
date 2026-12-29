@@ -77,6 +77,11 @@ const DEMOTION_MARGIN: f64 = 2.0;
 /// How many times the price of exchanging a join the groups that it spares must be worth.
 const GROUPING_MARGIN: f64 = 1.0;
 
+/// The fewest keys for each partition of a join that is exchanged to spare a grouping. Few keys
+/// leave some partitions without rows and others with those of several: of 32 each, the fullest
+/// partition has about a third more than an even share.
+const KEYS_PER_PARTITION: usize = 32;
+
 /// What an exchanged input costs beyond its bytes, as bytes of reads and builds: a stage boundary,
 /// its start on every worker and the pipeline it breaks. Repeated builds of a few hundred MiB
 /// cost about as much as that; builds of gigabytes cost far more than the exchanges.
@@ -468,7 +473,8 @@ const VARIABLE_WIDTH: u64 = 24;
 /// exchanged, over a pipeline of collected joins, with the one of them exchanged that spares it
 /// the most, if that is estimated to be worth more than exchanging both sides of the join.
 ///
-/// Only the topmost exchange decides where the aggregation's rows are, so at most one join moves.
+/// Only the topmost exchange decides where the aggregation's rows are, so at most one join moves,
+/// and it must spare more than the exchange that the rows have already been through, if any.
 /// The groups alone must be worth it: whether the join's build is too dear to repeat was
 /// [`place_join`]'s to decide. A grouping by the join's key exchanges nothing itself, which
 /// offsets one of the two exchanges.
@@ -486,11 +492,29 @@ fn exchange_for_grouping(
         return Ok(Transformed::no(node));
     }
     let group_width = 32 + row_width(&aggregate.schema());
-    let mut best: Option<(f64, usize)> = None;
+    // The collected joins of the pipeline, by their depth, and what it reads.
+    let mut joins = vec![];
     let mut below = Arc::clone(aggregate.input());
     let mut depth = 0;
-    while let Some((next, join)) = probed(&below) {
-        if let Some(join) = join
+    while let Some((next, collects)) = probed(&below) {
+        if collects {
+            joins.push((depth, below));
+        }
+        below = next;
+        depth += 1;
+    }
+    // What the rows' own exchange spares the aggregation already.
+    let spared = match below.downcast_ref::<HashJoinExec>() {
+        Some(join) if *join.partition_mode() == PartitionMode::Partitioned => {
+            grouping_locality(aggregate, join, partitions, estimates)?.map_or(0, |s| s.groups)
+        }
+        // Groups are hashed by their keys, which this does not weigh.
+        _ if below.is::<AggregateExec>() => return Ok(Transformed::no(node)),
+        _ => 0,
+    };
+    let mut best: Option<(f64, usize)> = None;
+    for (depth, join) in &joins {
+        if let Some(join) = join.downcast_ref::<HashJoinExec>()
             && *join.join_type() == JoinType::Inner
             && !join.null_aware
             && join.fetch().is_none()
@@ -501,6 +525,7 @@ fn exchange_for_grouping(
                 .into_iter()
                 .any(|left| partitioned_on_keys(join, left))
             && let Some(saved) = grouping_locality(aggregate, join, partitions, estimates)?
+            && saved.keys >= partitions.saturating_mul(KEYS_PER_PARTITION)
             && let Some(left) = Input::estimate(join.left(), estimates, config)?
             && let Some(right) = Input::estimate(join.right(), estimates, config)?
         {
@@ -508,19 +533,17 @@ fn exchange_for_grouping(
             if saved.finished {
                 price = price.saturating_sub(u128::from(pricing.exchange_bytes));
             }
-            let worth = u128::from(saved.groups) * u128::from(group_width);
+            let worth = u128::from(saved.groups.saturating_sub(spared)) * u128::from(group_width);
             let gain = worth as f64 - pricing.grouping_margin * price as f64;
             log::debug!(
-                "grouping over the join on {:?}: {saved:?} of {group_width} bytes, worth {worth}, \
+                "grouping over the join on {:?}: {saved:?} of {group_width} bytes, {spared} spared already, worth {worth}, \
                  price {price}",
                 join.on(),
             );
             if gain > 0.0 && best.is_none_or(|(most, _)| gain > most) {
-                best = Some((gain, depth));
+                best = Some((gain, *depth));
             }
         }
-        below = next;
-        depth += 1;
     }
     let Some((_, depth)) = best else {
         return Ok(Transformed::no(node));
@@ -540,24 +563,22 @@ fn row_width(schema: &datafusion::arrow::datatypes::Schema) -> u64 {
     widths.sum()
 }
 
-/// The input whose rows `node` passes on where they are, with the join if it is one that probes
+/// The input whose rows `node` passes on where they are, and whether `node` is a join that probes
 /// with them; `None` if `node` does more to them, or moves them.
-fn probed(
-    node: &Arc<dyn ExecutionPlan>,
-) -> Option<(Arc<dyn ExecutionPlan>, Option<&HashJoinExec>)> {
+fn probed(node: &Arc<dyn ExecutionPlan>) -> Option<(Arc<dyn ExecutionPlan>, bool)> {
     if node.fetch().is_some() {
         return None;
     }
     if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
-        return Some((Arc::clone(projection.input()), None));
+        return Some((Arc::clone(projection.input()), false));
     }
     if let Some(filter) = node.downcast_ref::<FilterExec>() {
-        return Some((Arc::clone(filter.input()), None));
+        return Some((Arc::clone(filter.input()), false));
     }
     let join = node.downcast_ref::<HashJoinExec>()?;
     (*join.partition_mode() == PartitionMode::CollectLeft
         && build_side_not_preserved(join.join_type()))
-    .then(|| (Arc::clone(join.right()), Some(join)))
+    .then(|| (Arc::clone(join.right()), true))
 }
 
 /// `node` with the join `depth` nodes below it on its pipeline (see [`probed`]) exchanged.
@@ -779,12 +800,12 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::stats::Precision;
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion::common::{ColumnStatistics, JoinType, Result, Statistics};
+    use datafusion::common::{ColumnStatistics, JoinType, Result, ScalarValue, Statistics};
     use datafusion::config::ConfigOptions;
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::object_store::ObjectStoreUrl;
-    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::expressions::{Column, lit};
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::joins::{HashJoinExec, HashJoinExecBuilder, PartitionMode};
@@ -1036,19 +1057,20 @@ mod tests {
         assert_eq!(session_local.replication_cost(1, 80, 160), None);
     }
 
-    /// A scan of `rows` rows of a key of `keys` values and another column of `values`.
-    fn table(rows: usize, keys: usize, values: usize) -> Arc<dyn ExecutionPlan> {
-        let fields = ["k", "v"].map(|name| Field::new(name, DataType::Int64, false));
-        let schema = Arc::new(Schema::new(fields.to_vec()));
-        let column = |distinct| ColumnStatistics {
+    /// A scan of `rows` rows of a column of as many values as each of `distinct`.
+    fn table(rows: usize, distinct: &[usize]) -> Arc<dyn ExecutionPlan> {
+        let fields =
+            (0..distinct.len()).map(|i| Field::new(format!("c{i}"), DataType::Int64, false));
+        let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+        let columns = distinct.iter().map(|&distinct| ColumnStatistics {
             distinct_count: Precision::Inexact(distinct),
             null_count: Precision::Exact(0),
             ..ColumnStatistics::new_unknown()
-        };
+        });
         let statistics = Statistics {
             num_rows: Precision::Exact(rows),
-            total_byte_size: Precision::Exact(rows * 16),
-            column_statistics: vec![column(keys), column(values)],
+            total_byte_size: Precision::Exact(rows * distinct.len() * 8),
+            column_statistics: columns.collect(),
         };
         let source = Arc::new(ParquetSource::new(schema));
         let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
@@ -1058,44 +1080,57 @@ mod tests {
         DataSourceExec::from_data_source(config)
     }
 
-    /// The modes, from the top, of the joins below the partial aggregation by columns `group` of
-    /// `rows` rows of a fact table joined with two dimensions of 200,000 and 100 keys, once
-    /// pricing has chosen.
-    fn joins_below_grouping(rows: usize, group: &[usize]) -> Result<Vec<PartitionMode>> {
-        // Joins a dimension on its key with column `key` of `probe`.
-        let collected = |build: Arc<dyn ExecutionPlan>, probe: Arc<dyn ExecutionPlan>, key| {
+    /// A partial aggregation of `rows` sales, of (4) a product, (5) a month and (6) a customer,
+    /// joined with (2) their 200,000 products of (3) a name each, a join in mode `products`, and
+    /// then with (0) their 150,000 customers of (1) a name each, collected. The modes of the two
+    /// joins, from the top, once it is priced for `partitions` partitions.
+    fn joins_below_grouping(
+        rows: usize,
+        products: PartitionMode,
+        partitions: usize,
+        sets: &[&[usize]],
+    ) -> Result<Vec<PartitionMode>> {
+        let join = |build: Arc<dyn ExecutionPlan>, probe: Arc<dyn ExecutionPlan>, key, mode| {
             let probe_key = Column::new(probe.schema().field(key).name(), key);
-            let on = vec![(Arc::new(Column::new("k", 0)) as _, Arc::new(probe_key) as _)];
+            let on = vec![(
+                Arc::new(Column::new("c0", 0)) as _,
+                Arc::new(probe_key) as _,
+            )];
             HashJoinExecBuilder::new(build, probe, on, JoinType::Inner)
-                .with_partition_mode(PartitionMode::CollectLeft)
+                .with_partition_mode(mode)
                 .build_exec()
         };
-        // Output: the dimension's key and value, then the fact's.
-        let fact = table(rows, 200_000, 12);
-        let large = collected(table(200_000, 200_000, 200_000), fact, 0)?;
-        // Output: the columns of the dimension of the fact's value before those.
-        let join = collected(table(100, 100, 100), large, 3)?;
-        let schema = join.schema();
-        let group = PhysicalGroupBy::new_single(
-            group
+        let sales = table(rows, &[200_000, 12, 150_000]);
+        let input = join(table(200_000, &[200_000, 200_000]), sales, 0, products)?;
+        let customers = table(150_000, &[150_000, 150_000]);
+        let input = join(customers, input, 4, PartitionMode::CollectLeft)?;
+
+        let schema = input.schema();
+        let mut columns = sets.concat();
+        columns.sort_unstable();
+        columns.dedup();
+        let named = |index: usize| schema.field(index).name().clone();
+        let group = PhysicalGroupBy::new(
+            columns
                 .iter()
-                .map(|&index| {
-                    let name = schema.field(index).name();
-                    (Arc::new(Column::new(name, index)) as _, name.clone())
-                })
+                .map(|&i| (Arc::new(Column::new(&named(i), i)) as _, named(i)))
                 .collect(),
+            columns
+                .iter()
+                .map(|&i| (lit(ScalarValue::Int64(None)), named(i)))
+                .collect(),
+            sets.iter()
+                .map(|set| columns.iter().map(|column| !set.contains(column)).collect())
+                .collect(),
+            sets.len() > 1,
         );
-        let plan = Arc::new(AggregateExec::try_new(
-            AggregateMode::Partial,
-            group,
-            vec![],
-            vec![],
-            join,
-            schema,
-        )?);
+        let mode = AggregateMode::Partial;
+        let plan = AggregateExec::try_new(mode, group, vec![], vec![], input, schema)?;
         let estimates = Estimates::unregistered();
         let config = ConfigOptions::default();
-        let plan = exchange_for_grouping(plan, &four_workers(), 512, &estimates, &config)?.data;
+        let pricing = four_workers();
+        let plan =
+            exchange_for_grouping(Arc::new(plan), &pricing, partitions, &estimates, &config)?.data;
         let mut modes = vec![];
         plan.apply(|node| {
             if let Some(join) = node.downcast_ref::<HashJoinExec>() {
@@ -1106,29 +1141,46 @@ mod tests {
         Ok(modes)
     }
 
+    const KEPT: PartitionMode = PartitionMode::CollectLeft;
+    const MOVED: PartitionMode = PartitionMode::Partitioned;
+
     #[test]
     fn a_grouping_that_a_join_brings_together_exchanges_that_join() -> Result<()> {
-        let (kept, moved) = (PartitionMode::CollectLeft, PartitionMode::Partitioned);
-        // By the large dimension's value and the fact's: each of 512 partitions would send
-        // about as many groups as it has rows. Only the join that brings them together moves.
-        let value_by_month = [3, 5];
-        assert_eq!(
-            joins_below_grouping(100_000_000, &value_by_month)?,
-            [kept, moved]
-        );
+        let modes = |rows, group: &[usize]| joins_below_grouping(rows, KEPT, 512, &[group]);
+        // By a product's name and the month: each of 512 partitions would send about as many
+        // groups as it has rows. Only the join that brings them together moves.
+        assert_eq!(modes(100_000_000, &[3, 5])?, [KEPT, MOVED]);
+        assert_eq!(modes(100_000_000, &[1, 5])?, [MOVED, KEPT]);
         // Of few rows, the groups cost less than the exchanges.
-        assert_eq!(
-            joins_below_grouping(1_000_000, &value_by_month)?,
-            [kept, kept]
-        );
-        // By the fact's own column, no join brings anything together.
-        assert_eq!(joins_below_grouping(100_000_000, &[5])?, [kept, kept]);
+        assert_eq!(modes(1_000_000, &[3, 5])?, [KEPT, KEPT]);
+        // By the sales' own column, no join brings anything together.
+        assert_eq!(modes(100_000_000, &[5])?, [KEPT, KEPT]);
         // By the join's key, fewer rows are worth it: the grouping exchanges nothing.
-        assert_eq!(joins_below_grouping(6_000_000, &[2, 5])?, [kept, moved]);
-        assert_eq!(
-            joins_below_grouping(6_000_000, &value_by_month)?,
-            [kept, kept]
-        );
+        assert_eq!(modes(6_000_000, &[2, 5])?, [KEPT, MOVED]);
+        assert_eq!(modes(6_000_000, &[3, 5])?, [KEPT, KEPT]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_join_of_few_keys_is_not_exchanged_for_a_grouping() -> Result<()> {
+        // 200,000 products are 32 for each of 6250 partitions.
+        let modes = |partitions| joins_below_grouping(100_000_000, KEPT, partitions, &[&[2, 5]]);
+        assert_eq!(modes(6250)?, [KEPT, MOVED]);
+        assert_eq!(modes(6251)?, [KEPT, KEPT]);
+        Ok(())
+    }
+
+    #[test]
+    fn rows_exchanged_already_are_not_exchanged_again_for_as_much() -> Result<()> {
+        // By the products' names and by the customers', apart: either exchange spares one of the
+        // two, and loses what the other spares.
+        let modes =
+            |products| joins_below_grouping(100_000_000, products, 512, &[&[3, 5], &[1, 5]]);
+        assert_eq!(modes(KEPT)?, [KEPT, MOVED]);
+        assert_eq!(modes(MOVED)?, [KEPT, MOVED]);
+        // An exchange that spares the grouping nothing does not count.
+        let customers = joins_below_grouping(100_000_000, MOVED, 512, &[&[1, 5]])?;
+        assert_eq!(customers, [MOVED, MOVED]);
         Ok(())
     }
 }
