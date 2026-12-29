@@ -37,7 +37,7 @@ jobs:
       - name: Measure
         shell: bash
         run: >-
-          python3 bench/arm/paired.py 30 times.json data
+          python3 bench/arm/paired.py 6x10 times.json data
           BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve
           PGO1=bin/PGO1/lakeserve | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Hot ClickBench queries on several binaries at once, in random order within each round.
 
-Usage: paired.py ROUNDS OUT DATA_DIR NAME=BINARY...   (from the repository root)
+Usage: paired.py SESSIONSxROUNDS OUT DATA_DIR NAME=BINARY...   (from the repository root)
 
-The first two binaries are the baseline and its copy; every other one is compared with both.
+The first two binaries are the baseline and its copy; every other one is compared with both. Every session starts fresh servers, in random order; the intervals draw sessions,
+and rounds within them, since a process keeps the luck of its start.
 """
 
 import hashlib
@@ -56,17 +57,30 @@ class Server:
 
 
 def main():
-    rounds, out, data = int(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3]).resolve()
+    sessions, rounds = map(int, sys.argv[1].split("x"))
+    out, data = sys.argv[2], pathlib.Path(sys.argv[3]).resolve()
     arms = dict(a.split("=", 1) for a in sys.argv[4:])
     queries = [q.strip().rstrip(";") for q in workloads.clickbench() if q.strip()]
     # The files hold EventTime as a number of seconds, as LakeServe's ClickBench entry reads it.
     for function in ("extract(minute FROM {})", "DATE_TRUNC('minute', {})"):
         queries = [q.replace(function.format("EventTime"), function.format("CAST(EventTime AS TIMESTAMP)"))
                    for q in queries]
+    times = {name: [[] for _ in queries] for name in arms}
+    differ, rng = {}, random.Random(41)
+    for session in range(sessions):
+        found, peaks = one_session(arms, queries, data, rounds, rng, times)
+        for q, d in found.items():
+            differ.setdefault(q, []).append(d)
+        print(f"session {session + 1}: peak RSS, MB: {peaks}", flush=True)
+    json.dump({"sessions": sessions, "times": times, "differ": differ}, open(out, "w"))
+    report(times, differ, sessions, rounds)
+
+
+def one_session(arms, queries, data, rounds, rng, times):
     servers = []
     with tempfile.TemporaryDirectory() as root:
         try:
-            for i, (name, binary) in enumerate(arms.items()):
+            for i, (name, binary) in enumerate(rng.sample(list(arms.items()), len(arms))):
                 home = f"{root}/{name}"
                 os.mkdir(home)
                 servers.append(Server(name, binary, home, 26000 + 10 * i))
@@ -75,17 +89,7 @@ def main():
                 columns = ["date_from_unix_date(CAST(EventDate AS INT)) AS EventDate" if c == "EventDate" else c
                            for c in columns]
                 s.prefix = f"WITH hits AS (SELECT {', '.join(columns)} FROM '{data}/*.parquet')\n"
-            broken = []
-            for q, sql in enumerate(queries):
-                try:
-                    servers[0].ask(sql)
-                except RuntimeError as e:
-                    broken.append(f"Q{q}: {e}")
-            if broken or len(queries) != 43:
-                sys.exit("\n".join([f"{len(queries)} queries"] + broken))
-            differ = answers(servers, queries)
-            times = {s.name: [[] for _ in queries] for s in servers}
-            rng = random.Random(41)
+            differ = answers(sorted(servers, key=lambda s: list(arms).index(s.name)), queries)
             for _ in range(rounds):
                 for q in rng.sample(range(len(queries)), len(queries)):
                     for s in rng.sample(servers, len(servers)):
@@ -97,9 +101,7 @@ def main():
                 s.process.terminate()
             for s in servers:
                 s.process.wait(60)
-    print("peak RSS, MB:", peaks)
-    json.dump({"times": times, "differ": differ}, open(out, "w"))
-    report(times, differ, rounds)
+    return differ, peaks
 
 
 def answers(servers, queries):
@@ -118,7 +120,7 @@ def answers(servers, queries):
     return differ
 
 
-def report(times, differ, rounds):
+def report(times, differ, sessions, rounds):
     names = list(times)
     base, copy = names[0], names[1]
     n = len(times[base])
@@ -136,19 +138,28 @@ def report(times, differ, rounds):
 
     def interval(new, olds, pick=lambda v: geomean(v)):
         rng = random.Random(7)
-        draws = sorted(pick(ratios(new, olds, rng.choices(range(rounds), k=rounds))) for _ in range(400))
-        return pick(ratios(new, olds, range(rounds))), draws[10], draws[389]
+        draws = sorted(
+            pick(ratios(new, olds, [s * rounds + i for s in rng.choices(range(sessions), k=sessions)
+                                    for i in rng.choices(range(rounds), k=rounds)]))
+            for _ in range(400))
+        return pick(ratios(new, olds, range(sessions * rounds))), draws[10], draws[389]
 
-    print(f"{n} queries, {rounds} rounds, {os.cpu_count()} CPUs. Medians, geomean of ratios of (10 ms + time)\n")
+    print(f"{n} queries, {sessions} sessions of {rounds} rounds, {os.cpu_count()} CPUs. Medians, geomean of ratios of (10 ms + time)\n")
     print("| | ratio | 95% |\n|---|---|---|")
     pairs = [(copy, [base])] + [(x, [base, copy]) for x in names[2:]]
     for new, olds in pairs:
         r, lo, hi = interval(new, olds)
         print(f"| {new}/{'+'.join(olds)} | {r:.3f} | {lo:.3f}..{hi:.3f} |")
+    for new, olds in pairs:
+        by = [geomean(ratios(new, olds, range(s * rounds, (s + 1) * rounds))) for s in range(sessions)]
+        print(f"\n{new}/{'+'.join(olds)} by session: {', '.join(f'{x:.3f}' for x in by)}")
+    slow = [(q, *(round(x, 3) for x in interval(new, olds, lambda v, q=q: v[q])))
+            for new, olds in pairs[1:] for q in range(n)]
+    print("\nslower, interval above 1:", [x for x in slow if x[2] > 1])
     print(f"\nanswers that differ from {base}'s, or within it: {json.dumps(differ)}\n")
     print("| Q | " + " | ".join(f"{x} ms" for x in names) + " | " + " | ".join(names[2:]) + " |")
     print("|---" * (1 + len(names) + len(names[2:])) + "|")
-    single = {x: ratios(x, [base, copy], range(rounds)) for x in names[2:]}
+    single = {x: ratios(x, [base, copy], range(sessions * rounds)) for x in names[2:]}
     for q in range(n):
         ms = [f"{1000 * statistics.median(times[x][q]):.1f}" for x in names]
         print(f"| {q} | " + " | ".join(ms) + " | " + " | ".join(f"{single[x][q]:.3f}" for x in names[2:]) + " |")
