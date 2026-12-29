@@ -300,6 +300,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.
+- A `LATERAL` subquery may refer to the outer row in any condition, such as `u.v <= t.a`, also
+  beneath an aggregate, `DISTINCT`, a window function, a `LIMIT` or a set operation. Many such
+  queries failed with an internal error. Two kinds returned wrong rows: `SELECT DISTINCT` with a
+  condition other than an equality repeated rows, and an aggregate with `HAVING`, or beneath
+  another join or aggregate, added or missed the row of an outer row without matches. See
+  [the SQL reference](docs/sql-reference.md).
+
 - `ORDER BY` can use an aggregate that only it mentions in a query with `HAVING`, as in
   `GROUP BY k HAVING count(*) > 1 ORDER BY sum(x)`. It used to fail with "cannot resolve new
   ORDER BY aggregate through HAVING".

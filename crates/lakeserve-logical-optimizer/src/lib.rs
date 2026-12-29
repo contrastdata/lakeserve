@@ -21,6 +21,7 @@ mod first_row_totals;
 pub mod fused_aggregates;
 mod input_file_metadata;
 mod join_condition_subquery;
+mod lateral_domain;
 mod lateral_join;
 pub mod materialized_cte;
 mod narrow_projections;
@@ -81,7 +82,9 @@ pub fn single_distinct_to_group_by() -> SingleDistinctToGroupBy {
 }
 
 pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+    use datafusion::optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
     use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
+    use lateral_domain::DecorrelateLateralDomain;
 
     let Optimizer { rules } = Optimizer::default();
     // Custom rules are prepended so they run before DataFusion's built-in rules.
@@ -132,6 +135,12 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
             // states cost at least as much CPU as the grouped accumulators, so the default
             // rule leaves them to the accumulators.
             custom.push(Arc::new(single_distinct_to_group_by()));
+            continue;
+        }
+        if rule.name() == DecorrelateLateralJoin::new().name() {
+            custom.push(Arc::new(DecorrelateLateralDomain::Misread));
+            custom.push(rule);
+            custom.push(Arc::new(DecorrelateLateralDomain::Remaining));
             continue;
         }
         if rule.name() == DataFusionPushDownLimit::new().name() {
