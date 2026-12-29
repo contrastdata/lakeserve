@@ -15,10 +15,11 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::ScalarValue;
 use datafusion::common::cast::as_string_array;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::logical_expr::{
-    ColumnarValue, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, Volatility,
+    ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ExecutionPlan;
@@ -406,6 +407,26 @@ fn check_layouts(
     Ok(wrong)
 }
 
+/// The rows of a statement if it runs and returns them each time, as one that reads the time or
+/// random numbers does not.
+///
+/// A random value can be the same twice: `shuffle` returns one of only 24 orders of four items. The
+/// functions that say they are volatile run more often, rather than not at all, as some return the
+/// same value each time, such as `aes_decrypt` and those given a seed.
+async fn repeatable(tables: &Tables, sql: &str) -> Option<Vec<RecordBatch>> {
+    let frame = tables.dataframe(sql, PlanConfig::default()).await.ok()?;
+    let is_volatile = (frame.logical_plan())
+        .exists(|node| Ok(node.expressions().iter().any(Expr::is_volatile)))
+        .ok()?;
+    let rows = tables.sql(sql).await.ok()?;
+    for _ in 0..if is_volatile { 10 } else { 1 } {
+        if tables.sql(sql).await.ok()? != rows {
+            return None;
+        }
+    }
+    Some(rows)
+}
+
 /// Runs the functions of one of `SHARDS` parts, so that the parts can run at the same time.
 async fn check_shard(shard: usize) -> Result<()> {
     let tables = Tables::new()?;
@@ -427,12 +448,12 @@ async fn check_shard(shard: usize) -> Result<()> {
             if !sql.starts_with("SELECT ") || sql.contains(" FROM ") {
                 continue;
             }
-            // The time is not the same twice, nor are the rows of a generator values.
-            let (Ok(rows), Ok(again)) = (tables.sql(sql).await, tables.sql(sql).await) else {
+            // The rows of a generator are not values.
+            let Some(rows) = repeatable(&tables, sql).await else {
                 continue;
             };
             let expected = match rows.as_slice() {
-                [batch] if rows == again && (batch.num_rows(), batch.num_columns()) == (1, 1) => {
+                [batch] if (batch.num_rows(), batch.num_columns()) == (1, 1) => {
                     shown(batch.column(0), 0)
                 }
                 _ => continue,
@@ -612,6 +633,19 @@ impl ScalarUDFImpl for ReadsLiteralsOnly {
         let first = ScalarValue::try_from_array(as_string_array(&values)?, 0)?;
         Ok(ColumnarValue::Scalar(first))
     }
+}
+
+#[tokio::test]
+async fn random_values_are_not_repeatable() -> Result<()> {
+    let tables = Tables::new()?;
+    for _ in 0..100 {
+        let random = repeatable(&tables, "SELECT shuffle(array(1, 20, 3, 5))").await;
+        assert!(random.is_none(), "{random:?}");
+    }
+    for same in ["SELECT upper('a')", "SELECT rand(0)"] {
+        assert!(repeatable(&tables, same).await.is_some(), "{same}");
+    }
+    Ok(())
 }
 
 #[tokio::test]
