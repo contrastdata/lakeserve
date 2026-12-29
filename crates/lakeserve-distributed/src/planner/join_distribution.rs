@@ -787,7 +787,7 @@ mod tests {
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
-    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::joins::{HashJoinExec, HashJoinExecBuilder, PartitionMode};
     use datafusion::physical_plan::limit::GlobalLimitExec;
     use lakeserve_common_datafusion::statistics::Estimates;
 
@@ -1062,13 +1062,19 @@ mod tests {
     /// `rows` rows of a fact table joined with two dimensions of 200,000 and 100 keys, once
     /// pricing has chosen.
     fn joins_below_grouping(rows: usize, group: &[usize]) -> Result<Vec<PartitionMode>> {
-        let collected = |build, probe| {
-            hash_join(build, probe, JoinType::Inner, PartitionMode::CollectLeft).build_exec()
+        // Joins a dimension on its key with column `key` of `probe`.
+        let collected = |build: Arc<dyn ExecutionPlan>, probe: Arc<dyn ExecutionPlan>, key| {
+            let probe_key = Column::new(probe.schema().field(key).name(), key);
+            let on = vec![(Arc::new(Column::new("k", 0)) as _, Arc::new(probe_key) as _)];
+            HashJoinExecBuilder::new(build, probe, on, JoinType::Inner)
+                .with_partition_mode(PartitionMode::CollectLeft)
+                .build_exec()
         };
         // Output: the dimension's key and value, then the fact's.
-        let large = collected(table(200_000, 200_000, 200_000), table(rows, 200_000, 12))?;
-        // Output: the small dimension's columns before those.
-        let join = collected(table(100, 100, 100), large)?;
+        let fact = table(rows, 200_000, 12);
+        let large = collected(table(200_000, 200_000, 200_000), fact, 0)?;
+        // Output: the columns of the dimension of the fact's value before those.
+        let join = collected(table(100, 100, 100), large, 3)?;
         let schema = join.schema();
         let group = PhysicalGroupBy::new_single(
             group
