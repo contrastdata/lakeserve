@@ -64,5 +64,6 @@ lakeserve-catalog-memory = { path = "../lakeserve-catalog-memory" }
 lakeserve-logical-plan = { path = "../lakeserve-logical-plan" }
 figment = { workspace = true, features = ["test"] }
 futures = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-postgres = { workspace = true }
 tonic = { workspace = true }

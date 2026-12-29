@@ -644,6 +644,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   such as a view of every column of a Parquet file, looks each name up in an index of the
   input's columns rather than comparing it with all of them.
 
+- The first queries after a reboot no longer wait for the server's own code. A server reads its
+  executable (about 300 MB) from the disk as it starts, but answered before the end of it. It now
+  takes connections as before and answers once the file is read, or 2 seconds after the rest is
+  ready.
+
 - Planning takes less time, which short queries notice most: about 13% less over the queries of
   TPC-DS. Optimizer passes that rebuild a plan without changing what its nodes return no longer
   derive the order, partitioning and equalities of every node above again.

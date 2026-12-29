@@ -2,6 +2,7 @@
 //! limit of open files the server raises.
 
 use std::path::Path;
+use std::time::Duration;
 
 /// Raises the process's soft limit of open files to its hard limit, as servers do: client
 /// sessions, mesh streams, connections, spill files and the block files the cache keeps open each
@@ -68,12 +69,27 @@ pub(crate) fn read_hidden(prompt: &str) -> Result<String, Box<dyn std::error::Er
     Ok(line.trim_end_matches(['\n', '\r']).to_string())
 }
 
+/// The executable on its way into the page cache ([`preload_executable`]).
+pub(crate) struct Preload(Option<tokio::sync::oneshot::Receiver<()>>);
+
+impl Preload {
+    /// Waits until the executable is read, or cannot be, but for `at_most` that long.
+    pub(crate) async fn finished(self, at_most: Duration) {
+        let Some(finished) = self.0 else {
+            return;
+        };
+        if tokio::time::timeout(at_most, finished).await.is_err() {
+            log::info!("the executable is still being read, which can slow the first queries");
+        }
+    }
+}
+
 /// Reads the server's executable into the page cache, on a thread of its own: after a reboot,
 /// the code of the first queries would otherwise be read from the disk one page fault at a time,
 /// which slows short queries on network block storage. The file is read rather than advised:
 /// Linux reads at most a readahead window for each `WILLNEED`.
 #[cfg(target_os = "linux")]
-pub(crate) fn preload_executable() {
+pub(crate) fn preload_executable() -> Preload {
     let preload = || {
         use std::io::Read;
         let mut file = std::fs::File::open("/proc/self/exe")?;
@@ -81,21 +97,27 @@ pub(crate) fn preload_executable() {
         while file.read(&mut buffer)? > 0 {}
         Ok::<_, std::io::Error>(())
     };
+    let (done, finished) = tokio::sync::oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name("preload".to_string())
         .spawn(move || {
             if let Err(e) = preload() {
                 log::debug!("cannot preload the executable: {e}");
             }
+            // Nobody may be waiting.
+            let _ = done.send(());
         });
     if let Err(e) = spawned {
         log::debug!("cannot preload the executable: {e}");
     }
+    Preload(Some(finished))
 }
 
 /// Does nothing: macOS keeps executables in its unified buffer cache as it maps them.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn preload_executable() {}
+pub(crate) fn preload_executable() -> Preload {
+    Preload(None)
+}
 
 /// The process's soft limit of open files, if it has one.
 pub(crate) fn open_file_limit() -> Option<u64> {
@@ -540,6 +562,33 @@ pub(crate) fn host_name() -> String {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_executable_ends_when_it_is_read_and_has_a_limit() {
+        let limit = Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        done.send(()).unwrap();
+        Preload(Some(finished)).finished(limit).await;
+        // A thread that could not start drops its end.
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        drop(done);
+        Preload(Some(finished)).finished(limit).await;
+        Preload(None).finished(limit).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let (_reading, finished) = tokio::sync::oneshot::channel();
+        Preload(Some(finished)).finished(limit).await;
+        assert!(started.elapsed() >= limit);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_executable_is_read_once_the_preload_finishes() {
+        let Preload(Some(finished)) = preload_executable() else {
+            panic!("nothing is preloaded");
+        };
+        assert_eq!(finished.await, Ok(()));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
