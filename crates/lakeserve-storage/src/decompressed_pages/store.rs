@@ -76,6 +76,19 @@ struct Entry<K, V> {
     frequency: AtomicU32,
 }
 
+impl<K, V: Clone> Entry<K, V> {
+    /// The batch and its bytes, read at `now`.
+    fn read(&self, now: u64, half_life: u64) -> (V, u64) {
+        // Of reads at the same time some can be lost.
+        let idle = now.saturating_sub(self.last.load(Ordering::Relaxed));
+        self.last.store(now, Ordering::Relaxed);
+        let frequency = f32::from_bits(self.frequency.load(Ordering::Relaxed));
+        let frequency = faded(frequency, idle, half_life) + 1.0;
+        self.frequency.store(frequency.to_bits(), Ordering::Relaxed);
+        (self.batch.clone(), self.bytes)
+    }
+}
+
 struct Victim<K> {
     shard: usize,
     key: K,
@@ -125,22 +138,35 @@ impl<K: Copy + Eq + Hash, V: Clone> Store<K, V> {
         self.capacity.load(Ordering::Relaxed)
     }
 
-    /// Whether there is a batch under `key`, whose hash is `hash`; it does not count as read.
-    pub(super) fn contains(&self, key: &K, hash: u64) -> bool {
-        read(&self.shards[shard_of(hash)]).index.contains_key(key)
-    }
-
-    /// The batch under `key`, whose hash is `hash`, and its bytes; it counts as read at `now`.
+    /// The batch under `key` and its bytes; it counts as read at `now`. A batch is always looked
+    /// for with the `hash` it was inserted with.
     pub(super) fn get(&self, key: &K, hash: u64, now: u64) -> Option<(V, u64)> {
         let shard = read(&self.shards[shard_of(hash)]);
-        let entry = &shard.entries[*shard.index.get(key)?];
-        let idle = now.saturating_sub(entry.last.swap(now, Ordering::Relaxed));
-        let frequency = f32::from_bits(entry.frequency.load(Ordering::Relaxed));
-        let frequency = faded(frequency, idle, self.half_life) + 1.0;
-        entry
-            .frequency
-            .store(frequency.to_bits(), Ordering::Relaxed);
-        Some((entry.batch.clone(), entry.bytes))
+        let at = *shard.index.get(key)?;
+        Some(shard.entries[at].read(now, self.half_life))
+    }
+
+    /// The batches under `keys`, as [`Self::get`] returns them, if all are there. If not, none
+    /// counts as read.
+    pub(super) fn get_all(&self, keys: &[K], hash: u64, now: u64) -> Option<Vec<(V, u64)>> {
+        let shard = read(&self.shards[shard_of(hash)]);
+        let mut next = 0;
+        let places = keys.iter().map(|key| {
+            // Batches that are read together were mostly inserted one after the other.
+            let at = match shard.entries.get(next) {
+                Some(entry) if entry.key == *key => next,
+                _ => *shard.index.get(key)?,
+            };
+            next = at + 1;
+            Some(at)
+        });
+        let places = places.collect::<Option<Vec<_>>>()?;
+        let entries = places.into_iter().map(|at| &shard.entries[at]);
+        Some(
+            entries
+                .map(|entry| entry.read(now, self.half_life))
+                .collect(),
+        )
     }
 
     /// Whether a batch of `bytes` with these `earlier` reads may be kept.
@@ -181,7 +207,8 @@ impl<K: Copy + Eq + Hash, V: Clone> Store<K, V> {
     }
 
     /// Keeps `batch`, of `bytes`, if there is room or others yield to its `reads`. None yields to
-    /// a batch without any, which may never be read again.
+    /// a batch without any, which may never be read again. Batches with the same `hash` can be
+    /// looked for together.
     pub(super) fn insert(
         &self,
         key: K,
@@ -259,7 +286,9 @@ impl<K: Copy + Eq + Hash, V: Clone> Store<K, V> {
             let count = shard.entries.len().min(SAMPLE_OF_SHARD);
             let start = hand / SHARDS * SAMPLE_OF_SHARD;
             for j in 0..count {
-                let entry = &shard.entries[(start + j) % shard.entries.len()];
+                // Neighbours were mostly inserted and read together, so it takes them apart.
+                let at = start + j * shard.entries.len() / count;
+                let entry = &shard.entries[at % shard.entries.len()];
                 let idle = now.saturating_sub(entry.last.load(Ordering::Relaxed));
                 let frequency = f32::from_bits(entry.frequency.load(Ordering::Relaxed));
                 let victim = Victim {

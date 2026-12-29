@@ -93,6 +93,15 @@ impl FileBatch {
         // The low bits of a product depend on the low bits of its factors alone.
         hash ^ (hash >> 32)
     }
+
+    /// The same for all batches of a column of a row group, which are mostly read together.
+    fn column_hash(&self) -> u64 {
+        let batch = BatchKey {
+            batch: 0,
+            ..self.batch
+        };
+        Self { batch, ..*self }.hash64()
+    }
 }
 
 /// The server's shared cache of decoded batches.
@@ -244,6 +253,18 @@ impl DecodedBatches {
         keep: impl FnOnce(Option<Reads>) -> bool,
     ) -> (Option<Reads>, u64) {
         let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        (self.count_at(now, hash, bytes, decoded, keep), now)
+    }
+
+    /// [`Self::count`] of a read at `now`.
+    fn count_at(
+        &self,
+        now: u64,
+        hash: u64,
+        bytes: u64,
+        decoded: u64,
+        keep: impl FnOnce(Option<Reads>) -> bool,
+    ) -> Option<Reads> {
         let earlier = self.history.reads(hash, now);
         self.history.record(hash, now);
         if Duel::samples(hash) {
@@ -257,7 +278,31 @@ impl DecodedBatches {
             };
             self.batches.set_rule(detached(|| self.duel.read(&read)));
         }
-        (earlier, now)
+        earlier
+    }
+
+    /// Counts reads that found these batches of these bytes. All threads share the counters, so
+    /// they change once for all of them.
+    fn count_hits<'a>(
+        &self,
+        found: impl ExactSizeIterator<Item = (&'a FileBatch, &'a (ArrayRef, u64))>,
+    ) {
+        let count = found.len() as u64;
+        let before = self.clock.fetch_add(count, Ordering::Relaxed);
+        let mut hit_bytes = 0;
+        for (now, (key, (batch, bytes))) in (before + 1..).zip(found) {
+            // What it saves is to decode the views, not the keys.
+            let decoded = match batch.data_type() {
+                DataType::Dictionary(..) => (16 * batch.len()) as u64,
+                _ => *bytes,
+            };
+            hit_bytes += decoded;
+            self.count_at(now, key.hash64(), *bytes, decoded, is_read_again);
+        }
+        self.counters.hits.fetch_add(count, Ordering::Relaxed);
+        self.counters
+            .hit_bytes
+            .fetch_add(hit_bytes, Ordering::Relaxed);
     }
 }
 
@@ -281,34 +326,27 @@ impl ArrayCache for FileBatches {
     fn get(&self, key: &BatchKey) -> Option<ArrayRef> {
         let Self { batches, .. } = self;
         let key = self.key(key);
-        let hash = key.hash64();
-        let c = &batches.counters;
-        let Some((batch, bytes)) = batches.batches.get(&key, hash, batches.now()) else {
-            c.misses.fetch_add(1, Ordering::Relaxed);
+        let store = &batches.batches;
+        let Some(found) = store.get(&key, key.column_hash(), batches.now()) else {
+            batches.counters.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        c.hits.fetch_add(1, Ordering::Relaxed);
-        // What it saves is to decode the views, not the keys.
-        let decoded = match batch.data_type() {
-            DataType::Dictionary(..) => (16 * batch.len()) as u64,
-            _ => bytes,
-        };
-        c.hit_bytes.fetch_add(decoded, Ordering::Relaxed);
-        batches.count(hash, bytes, decoded, is_read_again);
-        Some(batch)
+        batches.count_hits([(&key, &found)].into_iter());
+        Some(found.0)
     }
 
     fn get_all(&self, keys: &[BatchKey]) -> Option<Vec<ArrayRef>> {
-        // If one is missing, the scan asks for the others again as it decodes that one. They count
-        // as read then, not here.
-        let held = |key: &BatchKey| {
-            let key = self.key(key);
-            self.batches.batches.contains(&key, key.hash64())
+        let Self { batches, .. } = self;
+        let keys: Vec<_> = keys.iter().map(|key| self.key(key)).collect();
+        let Some(first) = keys.first() else {
+            return Some(vec![]);
         };
-        if !keys.iter().all(held) {
-            return None;
-        }
-        keys.iter().map(|key| self.get(key)).collect()
+        // If one is missing, the scan asks for the others again as it decodes that one. They count
+        // as read then, not here. Batches of several columns are never all found.
+        let store = &batches.batches;
+        let found = store.get_all(&keys, first.column_hash(), batches.now())?;
+        batches.count_hits(keys.iter().zip(&found));
+        Some(found.into_iter().map(|(batch, _)| batch).collect())
     }
 
     fn wants(&self, key: &BatchKey, rows: usize) -> bool {
@@ -363,7 +401,8 @@ impl ArrayCache for FileBatches {
             });
             if let Some(batch) = kept.map(as_strings) {
                 let bytes = batch.get_array_memory_size() as u64;
-                let kept = batches.batches.insert(key, hash, batch, bytes, reads, now);
+                let store = &batches.batches;
+                let kept = store.insert(key, key.column_hash(), batch, bytes, reads, now);
                 let admitted = &batches.counters.admitted;
                 admitted.fetch_add(u64::from(kept), Ordering::Relaxed);
             }
