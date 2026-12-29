@@ -69,6 +69,17 @@ impl<'a> KeyCast<'a> {
     }
 }
 
+/// The column of `input` that `expr` is, or is a [`KeyCast`] of: `expr` tells rows apart as it does.
+pub(crate) fn key_column(
+    expr: &Arc<dyn PhysicalExpr>,
+    input: &Arc<dyn ExecutionPlan>,
+) -> Option<usize> {
+    match expr.downcast_ref::<Column>() {
+        Some(column) => Some(column.index()),
+        None => KeyCast::of(expr, input).map(|key| key.column),
+    }
+}
+
 /// `plan` if it is a join that a cast of one of its columns can be computed below: an inner join,
 /// or a semi or anti join, which returns rows of one input as they are.
 fn passed_join(plan: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
@@ -179,7 +190,8 @@ fn lower_key(
 /// The keys of `join`, whose input on `side` now has `key`'s cast of its column `source` as column
 /// `cast`. A join on that column itself takes the cast of both its keys, which `children` then
 /// have: with the column for one join and its cast for another, no rule would know that the keys of
-/// the two are equal, and filters of the one would not reach the inputs of the other.
+/// the two are equal, and filters of the one would not reach the inputs of the other. Only casts to
+/// integers are taken: a join on integers is cheaper than one on the floats they would become.
 fn join_on_cast(
     join: &HashJoinExec,
     key: &KeyCast<'_>,
@@ -188,8 +200,16 @@ fn join_on_cast(
     children: &mut [Arc<dyn ExecutionPlan>; 2],
 ) -> Result<JoinOn> {
     let mut on = join.on().to_vec();
+    let index = |key: &Arc<dyn PhysicalExpr>| key.downcast_ref::<Column>().map(Column::index);
+    let is_key = on.iter().any(|(left, right)| {
+        let own = if side == 0 { left } else { right };
+        index(own) == Some(source)
+    });
     // The casts of two bucketed keys would be shuffled, where the keys themselves are not.
-    if reads_buckets(join.left())? && reads_buckets(join.right())? {
+    if !is_key
+        || !key.cast.cast_type().is_integer()
+        || reads_buckets(join.left())? && reads_buckets(join.right())?
+    {
         return Ok(on);
     }
     for (left, right) in &mut on {
@@ -198,7 +218,6 @@ fn join_on_cast(
         } else {
             (right, left)
         };
-        let index = |key: &Arc<dyn PhysicalExpr>| key.downcast_ref::<Column>().map(Column::index);
         let (Some(own_index), Some(other_index)) = (index(own), index(other)) else {
             continue;
         };
@@ -322,7 +341,7 @@ fn with_cast(
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
-    use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
+    use datafusion::arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::common::NullEquality;
@@ -539,6 +558,16 @@ mod tests {
                     .unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn joins_on_integers_do_not_take_casts_to_floats() {
+        let returns = table(vec![("r", int((0..9).map(|row| Some(row % 2))))]);
+        let plan = join(fact(), returns, ("a", "r"), None);
+        let plan = cast(plan, "a", DataType::Float64);
+        let floats: ArrayRef = Arc::new(Float64Array::from_iter_values([0.0, 1.0]));
+        let plan = join(table(vec![("x", floats)]), plan, ("x", "cast_a"), None);
+        check(plan, (0, 1)).await;
     }
 
     #[tokio::test]

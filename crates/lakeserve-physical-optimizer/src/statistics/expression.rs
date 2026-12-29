@@ -17,6 +17,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{ColumnStatistics, Result, ScalarValue, Statistics};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
@@ -241,10 +242,11 @@ pub(super) fn expression_distinct(
     let once = counts.values().filter(|&&count| count == 1).count();
     let distinct = duj1(sampled, counts.len(), once, rows);
     let column = statistics.column_statistics.get(column.index());
+    let volatile = expr.exists(|expr| Ok(expr.is_volatile_node()))?;
     let column_distinct = column
         .and_then(|column| {
             let distinct = column.distinct_count.get_value().copied();
-            distinct.or_else(|| whole_values(column, data_type))
+            distinct.or_else(|| whole_values(column, data_type).filter(|_| !volatile))
         })
         .unwrap_or(rows);
     Ok(Some(
