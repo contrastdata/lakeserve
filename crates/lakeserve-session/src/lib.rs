@@ -53,6 +53,7 @@ mod tests {
     mod materialize_index;
     mod merge_on_read;
     mod metadata_cleanup;
+    mod pivoting;
     mod plan_approval;
     mod pruning;
     mod qualifying_groups;

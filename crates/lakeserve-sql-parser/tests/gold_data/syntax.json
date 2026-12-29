@@ -9220,7 +9220,7 @@
                     "nonTerminal": "Keyword(For)"
                   },
                   {
-                    "nonTerminal": "IdentList"
+                    "nonTerminal": "Either(Identifier, IdentList)"
                   },
                   {
                     "nonTerminal": "Keyword(In)"
@@ -10301,11 +10301,11 @@
               }
             },
             {
-              "name": "Sequence(Tuple(IdentList, Option(Tuple(Option(Keyword(As)), Identifier))), Operator(Comma))",
+              "name": "Sequence(Tuple(ObjectName, Option(Tuple(Option(Keyword(As)), Identifier))), Operator(Comma))",
               "node": {
                 "sequence": [
                   {
-                    "nonTerminal": "Tuple(IdentList, Option(Tuple(Option(Keyword(As)), Identifier)))"
+                    "nonTerminal": "Tuple(ObjectName, Option(Tuple(Option(Keyword(As)), Identifier)))"
                   },
                   {
                     "zeroOrMore": {
@@ -10314,7 +10314,7 @@
                           "nonTerminal": "Operator(Comma)"
                         },
                         {
-                          "nonTerminal": "Tuple(IdentList, Option(Tuple(Option(Keyword(As)), Identifier)))"
+                          "nonTerminal": "Tuple(ObjectName, Option(Tuple(Option(Keyword(As)), Identifier)))"
                         }
                       ]
                     }
@@ -10323,11 +10323,11 @@
               }
             },
             {
-              "name": "Sequence(Tuple(Identifier, Option(Tuple(Option(Keyword(As)), Identifier))), Operator(Comma))",
+              "name": "Sequence(Tuple(UnpivotColumnSet, Option(Tuple(Option(Keyword(As)), Identifier))), Operator(Comma))",
               "node": {
                 "sequence": [
                   {
-                    "nonTerminal": "Tuple(Identifier, Option(Tuple(Option(Keyword(As)), Identifier)))"
+                    "nonTerminal": "Tuple(UnpivotColumnSet, Option(Tuple(Option(Keyword(As)), Identifier)))"
                   },
                   {
                     "zeroOrMore": {
@@ -10336,7 +10336,7 @@
                           "nonTerminal": "Operator(Comma)"
                         },
                         {
-                          "nonTerminal": "Tuple(Identifier, Option(Tuple(Option(Keyword(As)), Identifier)))"
+                          "nonTerminal": "Tuple(UnpivotColumnSet, Option(Tuple(Option(Keyword(As)), Identifier)))"
                         }
                       ]
                     }
@@ -12539,32 +12539,6 @@
               }
             },
             {
-              "name": "Tuple(IdentList, Option(Tuple(Option(Keyword(As)), Identifier)))",
-              "node": {
-                "sequence": [
-                  {
-                    "nonTerminal": "IdentList"
-                  },
-                  {
-                    "nonTerminal": "Option(Tuple(Option(Keyword(As)), Identifier))"
-                  }
-                ]
-              }
-            },
-            {
-              "name": "Tuple(Identifier, Option(Tuple(Option(Keyword(As)), Identifier)))",
-              "node": {
-                "sequence": [
-                  {
-                    "nonTerminal": "Identifier"
-                  },
-                  {
-                    "nonTerminal": "Option(Tuple(Option(Keyword(As)), Identifier))"
-                  }
-                ]
-              }
-            },
-            {
               "name": "Tuple(Keyword(Analyze), Keyword(Table))",
               "node": {
                 "sequence": [
@@ -13386,6 +13360,19 @@
               }
             },
             {
+              "name": "Tuple(ObjectName, Option(Tuple(Option(Keyword(As)), Identifier)))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "ObjectName"
+                  },
+                  {
+                    "nonTerminal": "Option(Tuple(Option(Keyword(As)), Identifier))"
+                  }
+                ]
+              }
+            },
+            {
               "name": "Tuple(Operator(Comma), IntegerLiteral)",
               "node": {
                 "sequence": [
@@ -13554,6 +13541,19 @@
               }
             },
             {
+              "name": "Tuple(UnpivotColumnSet, Option(Tuple(Option(Keyword(As)), Identifier)))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "UnpivotColumnSet"
+                  },
+                  {
+                    "nonTerminal": "Option(Tuple(Option(Keyword(As)), Identifier))"
+                  }
+                ]
+              }
+            },
+            {
               "name": "UnaryOperator",
               "node": {
                 "choice": [
@@ -13624,6 +13624,22 @@
               }
             },
             {
+              "name": "UnpivotColumnSet",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Operator(LeftParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Sequence(ObjectName, Operator(Comma))"
+                  },
+                  {
+                    "nonTerminal": "Operator(RightParenthesis)"
+                  }
+                ]
+              }
+            },
+            {
               "name": "UnpivotColumns",
               "node": {
                 "choice": [
@@ -13645,7 +13661,7 @@
                         "nonTerminal": "Operator(LeftParenthesis)"
                       },
                       {
-                        "nonTerminal": "Sequence(Tuple(Identifier, Option(Tuple(Option(Keyword(As)), Identifier))), Operator(Comma))"
+                        "nonTerminal": "Sequence(Tuple(ObjectName, Option(Tuple(Option(Keyword(As)), Identifier))), Operator(Comma))"
                       },
                       {
                         "nonTerminal": "Operator(RightParenthesis)"
@@ -13670,7 +13686,7 @@
                         "nonTerminal": "Operator(LeftParenthesis)"
                       },
                       {
-                        "nonTerminal": "Sequence(Tuple(IdentList, Option(Tuple(Option(Keyword(As)), Identifier))), Operator(Comma))"
+                        "nonTerminal": "Sequence(Tuple(UnpivotColumnSet, Option(Tuple(Option(Keyword(As)), Identifier))), Operator(Comma))"
                       },
                       {
                         "nonTerminal": "Operator(RightParenthesis)"

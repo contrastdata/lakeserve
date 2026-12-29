@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -7,12 +7,12 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::{AggregateFunctionParams, NullTreatment};
 use datafusion_expr::{
-    ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, ScalarUDF, col, expr, lit, when,
+    ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, ScalarUDF, expr, lit, when,
 };
-use datafusion_functions_nested::expr_fn as nested_fn;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::display::{ArrayFormatter, FormatOptions};
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
+use lakeserve_function::scalar::array::spark_array::SparkArray;
 use lakeserve_function::scalar::explode;
 use lakeserve_function::scalar::struct_function::StructFunction;
 
@@ -287,135 +287,127 @@ impl PlanResolver<'_> {
             .collect())
     }
 
+    /// Each input row becomes a row per [`spec::UnpivotValue`]: the ids, the value's name, and
+    /// its columns under the value column names.
     pub(super) async fn resolve_query_unpivot(
         &self,
         unpivot: spec::Unpivot,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let input = self
-            .resolve_query_plan(unpivot.input.as_ref().clone(), state)
-            .await?;
-
-        let input_names = Self::get_field_names(input.schema(), state)?;
-        let columns = Self::resolve_columns(self, input.schema(), &input_names, state)?;
-        let col_name_map: HashMap<&str, String> = (columns
-            .iter()
-            .map(|c| c.name())
-            .zip(input_names.iter().cloned()))
-        .collect();
-
-        let expr_with_real_name = |expr: expr::Expr| {
-            let col_name = expr.qualified_name().1;
-            let real_name = col_name_map.get(col_name.as_str()).ok_or_else(|| {
-                PlanError::AnalysisError(format!("unpivot: cannot find column name for {col_name}"))
-            })?;
-            Ok((expr, real_name.clone()))
-        };
-
-        let remaining_exprs = |input_names: &Vec<String>,
-                               chosen_names_set: &HashSet<String>,
-                               state: &mut PlanResolverState|
-         -> PlanResult<Vec<(expr::Expr, String)>> {
-            let remaining_names = input_names
+        let spec::Unpivot {
+            input,
+            ids,
+            values,
+            variable_column_name,
+            value_column_names,
+            include_nulls,
+        } = unpivot;
+        let input = self.resolve_query_plan(*input, state).await?;
+        let columns = input
+            .schema()
+            .columns()
+            .into_iter()
+            .zip(Self::get_field_names(input.schema(), state)?)
+            .map(|(column, name)| (expr::Expr::Column(column), name))
+            .collect::<Vec<_>>();
+        let named = |expr: expr::Expr| {
+            columns
                 .iter()
-                .filter(|&name| !chosen_names_set.contains(name))
-                .collect::<Vec<_>>();
-            let remaining_columns =
-                Self::resolve_columns(self, input.schema(), &remaining_names, state)?;
-            Ok(remaining_columns
-                .iter()
-                .zip(remaining_names.iter())
-                .map(|(c, &name)| (col(c.flat_name()), name.clone()))
-                .collect())
+                .find(|(column, _)| *column == expr)
+                .cloned()
+                .ok_or_else(|| {
+                    PlanError::AnalysisError(format!(
+                        "unpivot: cannot find column name for {}",
+                        expr.schema_name()
+                    ))
+                })
         };
 
-        let all_columns_are_ids_err = || {
-            Err(PlanError::AnalysisError(
-            "[UNPIVOT_REQUIRES_VALUE_COLUMNS] At least one value column needs to be specified for UNPIVOT, all columns specified as ids.".to_string()
-        ))
-        };
-
-        let ids_opt = match unpivot.ids {
-            Some(ids) => {
-                let ids = self.resolve_expressions(ids, input.schema(), state).await?;
-                let ids = ids
+        let ids = match ids {
+            Some(ids) => Some(
+                self.resolve_expressions(ids, input.schema(), state)
+                    .await?
                     .into_iter()
-                    .map(expr_with_real_name)
-                    .collect::<Result<Vec<_>, PlanError>>()?;
-                Some(ids)
-            }
+                    .map(named)
+                    .collect::<PlanResult<Vec<_>>>()?,
+            ),
             None => None,
         };
-
-        let values_opt = match unpivot.values {
+        let values = match values {
             Some(values) => {
-                let values: Vec<spec::Expr> = values
-                    .iter()
-                    .flat_map(|value| &value.columns)
-                    .cloned()
-                    .collect();
-
-                let values = self
-                    .resolve_expressions(values, input.schema(), state)
-                    .await?;
-
-                let values = values
-                    .into_iter()
-                    .map(expr_with_real_name)
-                    .collect::<Result<Vec<_>, PlanError>>()?;
-                Some(values)
+                let mut resolved = Vec::with_capacity(values.len());
+                for spec::UnpivotValue { columns, alias } in values {
+                    let columns = self
+                        .resolve_expressions(columns, input.schema(), state)
+                        .await?
+                        .into_iter()
+                        .map(named)
+                        .collect::<PlanResult<Vec<_>>>()?;
+                    let (columns, names): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+                    let name = alias.map_or_else(|| names.join("_"), String::from);
+                    resolved.push((name, columns));
+                }
+                resolved
             }
-            None => None,
+            // Every column that is not an id.
+            None => columns
+                .iter()
+                .filter(|column| ids.as_ref().is_some_and(|ids| !ids.contains(*column)))
+                .map(|(column, name)| (name.clone(), vec![column.clone()]))
+                .collect(),
         };
-
-        let (ids, values) = match (ids_opt, values_opt) {
-            (Some(ids), _) if ids.len() == input_names.len() => all_columns_are_ids_err(),
-            (_, Some(values)) if values.is_empty() => all_columns_are_ids_err(),
-            (None, None) => all_columns_are_ids_err(),
-            (Some(ids), Some(values)) => Ok((ids, values)),
-            (None, Some(values)) => {
-                let values_names: HashSet<String> =
-                    values.iter().map(|expr_name| expr_name.1.clone()).collect();
-                Ok((remaining_exprs(&input_names, &values_names, state)?, values))
-            }
-            (Some(ids), None) => {
-                let ids_names: HashSet<String> =
-                    ids.iter().map(|expr_name| expr_name.1.clone()).collect();
-                Ok((ids, remaining_exprs(&input_names, &ids_names, state)?))
-            }
-        }?;
-
-        let values_types = values
+        let ids = ids.unwrap_or_else(|| {
+            let is_value = |column| values.iter().any(|(_, columns)| columns.contains(column));
+            columns
+                .iter()
+                .filter(|(column, _)| !is_value(column))
+                .cloned()
+                .collect()
+        });
+        if values.is_empty() {
+            return Err(PlanError::AnalysisError(
+                "[UNPIVOT_REQUIRES_VALUE_COLUMNS] At least one value column needs to be specified for UNPIVOT, all columns specified as ids.".to_string(),
+            ));
+        }
+        if values
             .iter()
-            .map(|(value, _name)| value.get_type(input.schema()))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        if !types_are_coercible(&values_types) {
-            let type_names: Vec<String> =
-                values_types.iter().map(|dt| format!("{:?}", dt)).collect();
+            .any(|(_, columns)| columns.len() != value_column_names.len())
+        {
             return Err(PlanError::AnalysisError(format!(
-                "[UNPIVOT_VALUE_DATA_TYPE_MISMATCH] Unpivot value columns must share a least common type, some types do not: {}",
-                type_names.join(", ")
+                "[UNPIVOT_VALUE_SIZE_MISMATCH] All unpivot value columns must have the same size as there are value column names ({}).",
+                value_column_names.len()
             )));
         }
+        for position in 0..value_column_names.len() {
+            let types = values
+                .iter()
+                .map(|(_, columns)| columns[position].get_type(input.schema()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if !types_are_coercible(&types) {
+                let types: Vec<String> = types.iter().map(|x| format!("{x:?}")).collect();
+                return Err(PlanError::AnalysisError(format!(
+                    "[UNPIVOT_VALUE_DATA_TYPE_MISMATCH] Unpivot value columns must share a least common type, some types do not: {}",
+                    types.join(", ")
+                )));
+            }
+        }
 
-        let variable_column_name = unpivot.variable_column_name.as_ref();
-        let value_column_name = unpivot.value_column_names[0].as_ref();
-
+        let struct_function = ScalarUDF::from(StructFunction::new(
+            std::iter::once(variable_column_name)
+                .chain(value_column_names.iter().cloned())
+                .map(String::from)
+                .collect(),
+        ));
         let structs = values
             .into_iter()
-            .map(|(value, name)| {
-                ScalarUDF::from(StructFunction::new(vec![
-                    variable_column_name.to_string(),
-                    value_column_name.to_string(),
-                ]))
-                .call(vec![lit(name), value])
+            .map(|(name, columns)| {
+                struct_function.call(std::iter::once(lit(name)).chain(columns).collect())
             })
             .collect::<Vec<_>>();
-
-        let structs_arr = nested_fn::make_array(structs);
+        // Unlike `make_array`, it casts structs that differ in which fields may be NULL to one type.
+        let structs = ScalarUDF::from(SparkArray::new()).call(structs);
         let inline_expr = ScalarUDF::from(explode::Explode::new(explode::ExplodeKind::Inline))
-            .call(vec![structs_arr]);
+            .call(vec![structs]);
         let inline_name = state.register_field_name("");
 
         let projections = ids
@@ -437,7 +429,19 @@ impl PlanResolver<'_> {
         let expr = self.rewrite_multi_expr(expr)?;
         let expr = self.rewrite_named_expressions(expr, state)?;
 
-        let plan = LogicalPlan::Projection(Projection::try_new(expr, Arc::new(input))?);
+        let mut plan = LogicalPlan::Projection(Projection::try_new(expr, Arc::new(input))?);
+        if !include_nulls {
+            // The value columns come last. A row goes when all of them are NULL.
+            let columns = plan.schema().columns();
+            let values = &columns[columns.len() - value_column_names.len()..];
+            if let Some(any_value) = values
+                .iter()
+                .map(|column| expr::Expr::Column(column.clone()).is_not_null())
+                .reduce(expr::Expr::or)
+            {
+                plan = LogicalPlanBuilder::from(plan).filter(any_value)?.build()?;
+            }
+        }
         // Spark's Expand cannot expose input columns removed by UNPIVOT.
         state.register_missing_input_boundary(&plan);
         Ok(plan)
@@ -574,23 +578,20 @@ fn inject_pivot_filter(
         .data)
 }
 
+/// Whether the types have a least common type, which strings and other types do not.
 fn types_are_coercible(data_types: &[DataType]) -> bool {
-    if data_types.is_empty() {
+    let mut data_types = data_types.iter().filter(|x| !x.is_null());
+    let Some(first) = data_types.next() else {
         return true;
-    }
-    data_types
-        .iter()
-        .skip(1)
-        .try_fold(data_types[0].clone(), |acc, dt| match (&acc, dt) {
-            (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8 | DataType::LargeUtf8)
-            | (DataType::Null, _)
-            | (_, DataType::Null)
-            | (_, _)
-                if (&acc == dt) || (acc.is_numeric() && dt.is_numeric()) =>
-            {
-                Some(acc)
-            }
-            _ => None,
-        })
-        .is_some()
+    };
+    data_types.all(|x| {
+        (first.is_numeric() && x.is_numeric())
+            || (first.is_string() && x.is_string())
+            || (is_date_or_timestamp(first) && is_date_or_timestamp(x))
+            || DFSchema::datatype_is_logically_equal(first, x)
+    })
+}
+
+fn is_date_or_timestamp(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Date32 | DataType::Timestamp(_, _))
 }

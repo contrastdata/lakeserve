@@ -227,6 +227,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Join pruning no longer reports files or bytes saved by a rewrite that failed the plan
   sanity check. [`EXPLAIN ANALYZE` and the counters](docs/monitoring.md#join-pruning)
   show how long probe scan checks took and when the cost cutoff kept a scan intact.
+- SQL `UNPIVOT` returns what Spark returns. It kept the rows whose value is NULL, also with
+  `EXCLUDE NULLS`, which is the default. It ignored the aliases in `FOR k IN (a AS x)`, and with
+  several value columns, `UNPIVOT ((x, y) FOR k IN ((a, b), (c, d)))`, it returned the first
+  only, with the values of all of them. It failed with `Arrays with inconsistent types` when
+  only some of its columns could be NULL. `DataFrame.unpivot` still keeps NULL values, as in Spark.
+
+- `PIVOT (sum(v) FOR k IN (...))` takes a column without parentheses. It failed to parse.
+
 - When several reads of the same ranges of a local file finished at the same moment, the server could
   keep what they read. It held that memory until it restarted, and a later read of the same
   ranges returned the old bytes if the file had been replaced in place.

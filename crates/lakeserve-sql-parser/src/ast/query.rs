@@ -513,7 +513,7 @@ pub struct PivotClause {
     #[parser(function = |e, o| sequence(compose((e, column_ident(o)), o), unit(o)))]
     pub aggregates: Sequence<NamedExpr, Comma>,
     pub r#for: For,
-    pub columns: IdentList,
+    pub columns: Either<Ident, IdentList>,
     pub r#in: In,
     #[parser(function = |e, o| compose(e, o))]
     pub values: NamedExprList,
@@ -544,7 +544,7 @@ pub enum UnpivotColumns {
         r#in: In,
         left: LeftParenthesis,
         #[expect(clippy::type_complexity)]
-        columns: Sequence<(Ident, Option<(Option<As>, Ident)>), Comma>,
+        columns: Sequence<(ObjectName, Option<(Option<As>, Ident)>), Comma>,
         right: RightParenthesis,
     },
     MultiValue {
@@ -554,9 +554,16 @@ pub enum UnpivotColumns {
         r#in: In,
         left: LeftParenthesis,
         #[expect(clippy::type_complexity)]
-        columns: Sequence<(IdentList, Option<(Option<As>, Ident)>), Comma>,
+        columns: Sequence<(UnpivotColumnSet, Option<(Option<As>, Ident)>), Comma>,
         right: RightParenthesis,
     },
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub struct UnpivotColumnSet {
+    pub left: LeftParenthesis,
+    pub names: Sequence<ObjectName, Comma>,
+    pub right: RightParenthesis,
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

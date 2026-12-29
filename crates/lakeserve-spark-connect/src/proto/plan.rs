@@ -838,7 +838,8 @@ impl TryFrom<RelType> for RelationNode {
                         values,
                         variable_column_name: variable_column_name.into(),
                         value_column_names: vec![value_column_name.into()],
-                        include_nulls: false,
+                        // `DataFrame.unpivot` keeps them, unlike the SQL clause.
+                        include_nulls: true,
                     },
                 )))
             }

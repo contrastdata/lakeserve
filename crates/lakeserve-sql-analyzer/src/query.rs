@@ -13,8 +13,9 @@ use lakeserve_sql_parser::ast::query::{
     OrderByClause, PivotClause, Query, QueryBody, QueryFromFirst, QueryModifier, QuerySelect,
     QueryTerm, QueryTransform, SelectClause, SetOperator, SetQuantifier, SortByClause, TableFactor,
     TableFunction, TableJoin, TableModifier, TableSampleClause, TableSampleKind, TableSampleMethod,
-    TableSampleRepeatable, TableWithJoins, TemporalClause, UnpivotClause, UnpivotColumns,
-    UnpivotNulls, ValuesClause, WatermarkClause, WhereClause, WindowClause, WithClause,
+    TableSampleRepeatable, TableWithJoins, TemporalClause, UnpivotClause, UnpivotColumnSet,
+    UnpivotColumns, UnpivotNulls, ValuesClause, WatermarkClause, WhereClause, WindowClause,
+    WithClause,
 };
 use lakeserve_sql_parser::ast::statement::RowFormat;
 use lakeserve_sql_parser::common::Sequence;
@@ -901,6 +902,14 @@ fn from_ast_table_sample(sample: TableSampleClause) -> SqlResult<spec::TableSamp
     })
 }
 
+fn from_ast_column_name(name: ObjectName) -> SqlResult<spec::Expr> {
+    Ok(spec::Expr::UnresolvedAttribute {
+        name: from_ast_object_name(name)?,
+        plan_id: None,
+        is_metadata_column: false,
+    })
+}
+
 fn query_plan_with_table_modifiers(
     plan: spec::QueryPlan,
     modifier: Vec<TableModifier>,
@@ -930,7 +939,11 @@ fn query_plan_with_table_modifier(
                 .into_items()
                 .map(from_ast_named_expression)
                 .collect::<SqlResult<Vec<_>>>()?;
-            let columns = from_ast_identifier_list(columns)?
+            let columns = match columns {
+                Either::Left(column) => vec![column.value.into()],
+                Either::Right(columns) => from_ast_identifier_list(columns)?,
+            };
+            let columns = columns
                 .into_iter()
                 .map(|c| spec::Expr::UnresolvedAttribute {
                     name: spec::ObjectName::bare(c),
@@ -1022,7 +1035,7 @@ fn query_plan_with_table_modifier(
                     let columns = columns
                         .into_items()
                         .map(|(item, alias)| {
-                            let IdentList {
+                            let UnpivotColumnSet {
                                 left: _,
                                 names: items,
                                 right: _,
@@ -1040,16 +1053,12 @@ fn query_plan_with_table_modifier(
                 .map(|(columns, alias)| {
                     let columns = columns
                         .into_iter()
-                        .map(|col| spec::Expr::UnresolvedAttribute {
-                            name: spec::ObjectName::bare(col.value),
-                            plan_id: None,
-                            is_metadata_column: false,
-                        })
-                        .collect();
+                        .map(from_ast_column_name)
+                        .collect::<SqlResult<Vec<_>>>()?;
                     let alias = alias.map(|alias| alias.value.into());
-                    spec::UnpivotValue { columns, alias }
+                    Ok(spec::UnpivotValue { columns, alias })
                 })
-                .collect::<Vec<_>>();
+                .collect::<SqlResult<Vec<_>>>()?;
             Ok(spec::QueryPlan::new(spec::QueryNode::Unpivot(
                 spec::Unpivot {
                     input: Box::new(plan),
@@ -1425,13 +1434,18 @@ fn query_plan_with_lateral_subquery(
         left: _,
         query,
         right: _,
-        sample: _sample,
-        modifiers: _modifiers,
+        sample,
+        modifiers,
         alias,
     } = table
     else {
         return Err(SqlError::invalid("expected subquery for lateral join"));
     };
+    if sample.is_some() || !modifiers.is_empty() {
+        return Err(SqlError::unsupported(
+            "TABLESAMPLE, PIVOT, UNPIVOT or WATERMARK of a LATERAL subquery",
+        ));
+    }
 
     let right = from_ast_query(query)?;
     let right = query_plan_with_table_alias(right, alias)?;
