@@ -170,6 +170,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `xpath` and the functions like it evaluate XPath 1.0 on documents without namespaces, as Spark
+  does, where they evaluated XPath 3.1. `xpath_string(xml, 'a/b')` failed for a document with
+  several `b`, and returns the first. Names now match elements of a document with an `xmlns` or
+  with prefixes, entities that a `DOCTYPE` declares are read, and expressions that only later
+  versions of XPath have are refused.
+
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
@@ -574,6 +580,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `round` and `bround` of `-0.0` return `0.0`, as in Spark.
 
 ### Faster
+
+- `xpath` and the functions like it no longer build an index of names for each document and read
+  it in one pass.
 
 - On a single server, queries that only filter on a string column and queries that return or group
   by it now share the column in the cache of decoded Parquet columns. They read it as different
