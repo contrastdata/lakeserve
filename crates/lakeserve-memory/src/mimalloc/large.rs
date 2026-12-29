@@ -109,10 +109,17 @@ fn map_allocation(size: usize, zeroed: bool) -> Option<*mut u8> {
     }
 }
 
-/// Frees the allocation of `size` bytes at `ptr` if it has a mapping of its own; returns whether it
-/// had.
+/// Returns the whole pages within the `size` bytes at `ptr`, an allocation of mimalloc's that is
+/// about to be freed, to the OS. They stay mapped, and are zero when next touched.
+#[cold]
+pub(super) fn return_pages(ptr: *mut u8, size: usize) {
+    os::discard(ptr as usize, size);
+}
+
+/// Frees the allocation of `size` bytes at `ptr` if it has a mapping of its own, which waits for
+/// reuse, or returns to the OS `at_once`; returns whether it had.
 #[inline]
-pub(super) fn dealloc(ptr: *mut u8, size: usize) -> bool {
+pub(super) fn dealloc(ptr: *mut u8, size: usize, at_once: bool) -> bool {
     if !could_own(ptr, size) {
         return false;
     }
@@ -122,7 +129,11 @@ pub(super) fn dealloc(ptr: *mut u8, size: usize) -> bool {
         let Some(len) = mappings.remove(ptr as usize) else {
             return false;
         };
-        mappings.wait(ptr as usize, len, now)
+        if at_once {
+            Some((ptr as usize, len))
+        } else {
+            mappings.wait(ptr as usize, len, now)
+        }
     };
     if let Some((start, len)) = evicted {
         os::unmap(start, len);
@@ -385,6 +396,20 @@ mod os {
             at += chunk;
         }
         resident
+    }
+
+    /// Drops the contents of the whole pages within the `len` bytes at `start`, which stay mapped.
+    pub(super) fn discard(start: usize, len: usize) {
+        let page = page();
+        let first = start.next_multiple_of(page);
+        let end = (start + len) / page * page;
+        if first < end {
+            // SAFETY: the pages lie within an allocation that is being freed, whose contents
+            // nothing reads again. Its failure only leaves them resident.
+            unsafe {
+                libc::madvise(first as *mut libc::c_void, end - first, libc::MADV_DONTNEED);
+            }
+        }
     }
 
     pub(super) fn round_to_page(size: usize) -> usize {

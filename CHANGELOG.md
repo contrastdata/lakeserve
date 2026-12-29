@@ -184,6 +184,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - An aggregation near the server's memory limit no longer spills while the caches still hold
   memory that they can give back. Several of its threads run out of room at the same time, and
   one was refused when another had just made the room that they all needed.
+- Caches of local Parquet files now give a query all the memory that it lacks before it has to spill.
+  A query could be refused a few kilobytes while they held gigabytes, because what they gave back
+  still counted as the server's until the allocator returned it to the OS. It now goes to the OS at
+  once. On a 4 GiB server that also keeps decoded columns, a large `GROUP BY` spilled in nearly every
+  run and took ten times as long.
 
 - A filter on an Iceberg v3 `timestamp` or `timestamp_ns` column that another engine had promoted
   from `date` compared the days in older manifests with timestamps as plain numbers. Queries could

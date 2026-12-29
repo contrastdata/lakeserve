@@ -248,22 +248,32 @@ impl Shared {
     /// Has elastic memory give back what queries that reserve `reserved` bytes lack to hold
     /// `wanted`, if it can; returns whether they fit then, as the process measures after.
     ///
+    /// It gives until they fit or it has nothing left to give: to refuse a query a few kilobytes
+    /// makes it spill gigabytes, which costs far more than to fill a cache again.
+    ///
     /// The threads of a query run out of room together. They take turns, so that each counts what
     /// the ones before it had given back rather than asking for it again.
     fn make_room(&self, queries: Held, wanted: usize) -> bool {
         let _turn = self.resizing.lock().unwrap_or_else(|e| e.into_inner());
         let mut excess = self.excess(queries, wanted);
-        // The process may hold more by the time it is measured than when the excess was
-        // estimated, so what was given back may not be enough: elastic memory gives again while
-        // that leaves queries lacking less.
+        let mut ask = excess;
         while excess > 0 {
-            let gave = self.shed(excess) < excess;
-            // Even if it gave nothing, what was freed meanwhile may be enough.
+            let gave = self.shed(ask) < ask;
             self.measure();
+            // What it gave may not be enough: the process may have grown since the excess was
+            // estimated, and what queries still read is not free until they are done with it.
+            // Even if it gave nothing, what was freed meanwhile may be enough.
             let lacking = self.excess(queries, wanted);
-            if lacking > 0 && (!gave || lacking >= excess) {
+            if lacking > 0 && !gave {
                 return false;
             }
+            // While that helps little it gives twice as much each time, rather than have the
+            // process measured for one entry after another.
+            ask = if lacking > excess / 2 {
+                lacking.max(ask.saturating_mul(2))
+            } else {
+                lacking
+            };
             excess = lacking;
         }
         true
@@ -273,14 +283,15 @@ impl Shared {
     /// it could not, and hold no more than it then does; returns what of `excess` none gave. A
     /// part that is asked for nothing keeps what it may hold: one that holds nothing, as the
     /// artifacts of a server whose sessions reuse none, then lacks nothing when the others
-    /// grow again. The caller holds `resizing`.
+    /// grow again. What is given back goes to the OS at once, so that a measurement finds the
+    /// process holding that much less. The caller holds `resizing`.
     fn shed(&self, mut excess: usize) -> usize {
         for elastic in &self.elastic {
             let held = elastic.held();
             let give = excess.min(held);
             if give > 0 {
                 // What queries still use, a part does not give.
-                excess -= elastic.resize(held - give).min(give);
+                excess -= returning_freed(|| elastic.resize(held - give)).min(give);
             }
         }
         excess
@@ -837,6 +848,14 @@ fn reused_memory() -> usize {
     return lakeserve_memory::mimalloc::reused_resident_bytes();
     #[cfg(not(feature = "mimalloc"))]
     0
+}
+
+/// Runs `f`, in which what this thread frees goes back to the OS at once.
+fn returning_freed<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "mimalloc")]
+    return lakeserve_memory::mimalloc::returning_freed(f);
+    #[cfg(not(feature = "mimalloc"))]
+    f()
 }
 
 /// Returns freed memory to the OS; with `force`, all of it now.

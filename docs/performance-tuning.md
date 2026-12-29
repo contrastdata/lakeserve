@@ -399,8 +399,8 @@ Each process keeps only what it computed. Processes do not share a cache.
 Kept results may use up to a sixteenth of the server's memory (`memory.reuse_fraction`). With the
 default `memory.fraction = 0.8`, that is 5% of the node's memory limit. The share is not set
 aside: queries take it when they need it. Entries that saved the least time per byte are evicted
-first. Under memory pressure the governor shrinks the decompressed-page cache, then the reuse
-cache.
+first. Under memory pressure the governor shrinks the decompressed-page cache, then the decoded
+columns of local files, then the reuse cache.
 
 An entry that a running query uses is never evicted, so
 `lakeserve_reuse_bytes` can exceed `lakeserve_reuse_capacity_bytes` until such queries end.

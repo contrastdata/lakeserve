@@ -35,6 +35,37 @@ pub fn large_allocation_ranges() -> Vec<(usize, usize)> {
     Vec::new()
 }
 
+thread_local! {
+    static RETURNING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The least allocation whose pages [`returning_freed`] returns to the OS as it is freed: a
+/// smaller one is not worth the system call.
+const RETURN_FROM: usize = 32 << 10;
+
+/// Runs `f`, in which the larger allocations that this thread frees return their pages to the OS
+/// at once, rather than leave them to the allocator for the purge delay; only on Linux.
+///
+/// What a cache gives back this way lowers what the process holds by as much, while the memory
+/// that queries freed stays for the next allocations to reuse.
+pub fn returning_freed<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RETURNING.set(self.0);
+        }
+    }
+    let _restore = Restore(RETURNING.replace(true));
+    f()
+}
+
+/// Whether an allocation of `size` bytes returns its pages to the OS as this thread frees it.
+#[cfg(target_os = "linux")]
+#[inline]
+fn returns(size: usize) -> bool {
+    size >= RETURN_FROM && RETURNING.try_with(Cell::get).unwrap_or(false)
+}
+
 /// A mimalloc allocator for the server's Rust allocations, which gives large ones mappings of their
 /// own once [`map_large_allocations`] asks.
 pub struct MiMalloc;
@@ -68,8 +99,14 @@ unsafe impl GlobalAlloc for MiMalloc {
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         #[cfg(target_os = "linux")]
-        if large::dealloc(ptr, layout.size()) {
-            return;
+        {
+            let returns = returns(layout.size());
+            if large::dealloc(ptr, layout.size(), returns) {
+                return;
+            }
+            if returns {
+                large::return_pages(ptr, layout.size());
+            }
         }
         // SAFETY: The caller returns a live allocation from this allocator.
         unsafe { mi_free(ptr.cast()) };
