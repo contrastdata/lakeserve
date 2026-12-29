@@ -566,6 +566,47 @@ fn pages_that_free_no_memory_make_no_room() {
     assert_eq!(pages.held(), 0);
 }
 
+/// Pages that may shrink only where what they free goes back to the OS at once.
+#[cfg(feature = "mimalloc")]
+struct ReturnedPages(ShrinkingPages);
+
+#[cfg(feature = "mimalloc")]
+impl ElasticMemory for ReturnedPages {
+    fn held(&self) -> usize {
+        self.0.held()
+    }
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+    fn limit(&self) -> usize {
+        self.0.limit()
+    }
+    fn resize(&self, capacity: usize) -> usize {
+        assert!(lakeserve_memory::mimalloc::returns_freed());
+        self.0.resize(capacity)
+    }
+}
+
+#[cfg(feature = "mimalloc")]
+#[test]
+fn what_pages_give_back_goes_to_the_os_at_once() {
+    let pages = Pages::new(1024 * MIB, 2048 * MIB);
+    let process = Process::new(1536 * MIB, 1536 * MIB);
+    let elastic = ReturnedPages(ShrinkingPages {
+        pages: Arc::clone(&pages),
+        process: process.clone(),
+        freed: true,
+    });
+    let options = GovernorOptions {
+        metadata_room: 0,
+        ..options()
+    };
+    let shared = process.with_elastic(options, Box::new(|| 0), Some(Arc::new(elastic)));
+    assert!(arbiter(&shared).admit(Held::reserved(0), 3000 * MIB, true));
+    assert_eq!(pages.held(), 584 * MIB);
+    assert!(!lakeserve_memory::mimalloc::returns_freed());
+}
+
 /// Pages of which batches still share the first `shared` bytes evicted, which frees nothing.
 struct PartlySharedPages {
     pages: Arc<Pages>,

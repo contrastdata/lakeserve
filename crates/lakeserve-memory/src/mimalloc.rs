@@ -60,11 +60,10 @@ pub fn returning_freed<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Whether an allocation of `size` bytes returns its pages to the OS as this thread frees it.
-#[cfg(target_os = "linux")]
+/// Whether this thread is in [`returning_freed`].
 #[inline]
-fn returns(size: usize) -> bool {
-    size >= RETURN_FROM && RETURNING.try_with(Cell::get).unwrap_or(false)
+pub fn returns_freed() -> bool {
+    RETURNING.try_with(Cell::get).unwrap_or(false)
 }
 
 /// A mimalloc allocator for the server's Rust allocations, which gives large ones mappings of their
@@ -101,7 +100,7 @@ unsafe impl GlobalAlloc for MiMalloc {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         #[cfg(target_os = "linux")]
         {
-            let returns = returns(layout.size());
+            let returns = layout.size() >= RETURN_FROM && returns_freed();
             if large::dealloc(ptr, layout.size(), returns) {
                 return;
             }
