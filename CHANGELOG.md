@@ -578,7 +578,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Joins whose keys have different integer types, such as an `INT` column of a large table and the
   `BIGINT` key of a small one, are ordered as if the types matched. The cast of the key used to
   keep the joins below it in the order in which the query named them. TPC-DS q72 at SF 10 with such
-  keys took 1.6 s instead of 15.6 s.
+  keys took 0.4 s instead of 12.2 s.
+
+- On a cluster, a join input that aggregates many rows of narrow columns, such as `INT` keys, is
+  computed once and sent to the workers, as one of wide columns already was. Each worker used to
+  compute all of it, which took more memory.
 
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read

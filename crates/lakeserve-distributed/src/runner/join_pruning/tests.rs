@@ -1321,11 +1321,22 @@ async fn a_build_past_its_byte_cap_prunes_by_its_summary() {
 /// A collected join whose build aggregates a scan, over a probe of four files that each hold
 /// every key 0..400, whose bounds rule none out; with `aggregate` off, the build only scans. The
 /// build's scan reads `outside`, the filter of an operator above, if given.
-#[expect(deprecated)]
 async fn build_once_plan(
     ctx: &SessionContext,
     aggregate: bool,
     outside: Option<PhysicalExprRef>,
+) -> Arc<dyn ExecutionPlan> {
+    build_once_plan_of(ctx, aggregate, outside, None).await
+}
+
+/// [`build_once_plan`], with the rows of the build's file and the bytes of its column `k` in the
+/// file's statistics, if given.
+#[expect(deprecated)]
+async fn build_once_plan_of(
+    ctx: &SessionContext,
+    aggregate: bool,
+    outside: Option<PhysicalExprRef>,
+    sizes: Option<(usize, usize)>,
 ) -> Arc<dyn ExecutionPlan> {
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 
@@ -1334,7 +1345,18 @@ async fn build_once_plan(
     for i in 0..4 {
         files.push(put_file(&store, &format!("p{i}.parquet"), 0..400).await);
     }
-    let build_file = put_file(&store, "b.parquet", 150..160).await;
+    let mut build_file = put_file(&store, "b.parquet", 150..160).await;
+    if let Some((rows, bytes)) = sizes {
+        let column = |bytes| ColumnStatistics {
+            byte_size: Precision::Exact(bytes),
+            ..ColumnStatistics::new_unknown()
+        };
+        build_file.statistics = Some(Arc::new(Statistics {
+            num_rows: Precision::Exact(rows),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![column(bytes), column(0)],
+        }));
+    }
     let url = ObjectStoreUrl::parse("memory://").unwrap();
     ctx.runtime_env()
         .register_object_store(url.as_ref(), store as Arc<dyn ObjectStore>);
@@ -1455,6 +1477,15 @@ async fn joins_that_save_work_are_selected_to_be_built_once() {
     // much it would save.
     assert!(select(&scanned, on(4, 3 * bytes)).unwrap().is_empty());
     assert!(select(&scanned, on(4, 0)).unwrap().is_empty());
+    // Rows of narrow columns take as long to aggregate as rows of wide ones: each counts as at
+    // least 16 bytes, where the files say how many there are.
+    let narrow = build_once_plan_of(&ctx, true, None, Some((1000, 4000))).await;
+    assert_eq!(replicated_build_bytes(&build(&narrow), 0), Some(4000));
+    assert_eq!(select(&narrow, on(4, 3 * 16_000)).unwrap().len(), 1);
+    assert!(select(&narrow, on(4, 3 * 16_000 + 1)).unwrap().is_empty());
+    let wide = build_once_plan_of(&ctx, true, None, Some((1000, 40_000))).await;
+    assert_eq!(select(&wide, on(4, 3 * 40_000)).unwrap().len(), 1);
+    assert!(select(&wide, on(4, 3 * 40_000 + 1)).unwrap().is_empty());
     // A build larger than every worker may read whole is partitioned, not collected.
     let small = Selection {
         build_once: Some(BuildOnce {

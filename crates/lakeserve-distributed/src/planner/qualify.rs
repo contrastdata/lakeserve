@@ -682,6 +682,12 @@ pub(crate) fn scan_bytes_of(config: &FileScanConfig) -> u64 {
     replicated_scan_bytes(config, &scan_files(config))
 }
 
+/// The rows of the files and row groups that a worker reads to scan `config` whole, whatever its
+/// filter keeps, if they are all known.
+pub(crate) fn scan_rows_of(config: &FileScanConfig) -> Option<u64> {
+    parts_read(&scan_files(config)).map(file_rows).sum()
+}
+
 /// The bytes a scan pruned by joins decoded before it was pruned, if it was.
 pub(super) fn bytes_before_pruning(config: &FileScanConfig) -> Option<u64> {
     config
@@ -697,13 +703,7 @@ pub(super) fn bytes_before_pruning(config: &FileScanConfig) -> Option<u64> {
 pub(super) fn replicated_scan_bytes(config: &FileScanConfig, files: &[&PartitionedFile]) -> u64 {
     let schema = config.file_schema();
     let columns = read_columns(config);
-    let mut seen = HashSet::new();
-    files
-        .iter()
-        .filter(|file| {
-            let start = file.range.as_ref().map(|range| range.start);
-            seen.insert((file.object_meta.location.as_ref(), start))
-        })
+    parts_read(files)
         .map(|file| {
             decoded_bytes(file, schema, &columns).unwrap_or_else(|| match &file.range {
                 Some(range) => (range.end - range.start).max(0) as u64,
@@ -711,6 +711,15 @@ pub(super) fn replicated_scan_bytes(config: &FileScanConfig, files: &[&Partition
             })
         })
         .sum()
+}
+
+/// The files and parts of files in `files`, each once.
+fn parts_read<'a>(files: &[&'a PartitionedFile]) -> impl Iterator<Item = &'a PartitionedFile> {
+    let mut seen = HashSet::new();
+    files.iter().copied().filter(move |file| {
+        let start = file.range.as_ref().map(|range| range.start);
+        seen.insert((file.object_meta.location.as_ref(), start))
+    })
 }
 
 /// The table columns a scan decodes: those of its projection and of its filter.
@@ -778,6 +787,22 @@ fn decoded_bytes(file: &PartitionedFile, schema: &Schema, columns: &[usize]) -> 
                 .sum::<Option<u64>>()
         })
         .sum()
+}
+
+/// The rows in what a scan reads of `file`, counted as [`decoded_bytes`] counts their bytes.
+fn file_rows(file: &PartitionedFile) -> Option<u64> {
+    if file.range.is_none()
+        && let Some(statistics) = &file.statistics
+    {
+        return statistics.num_rows.get_value().map(|&rows| rows as u64);
+    }
+    let metadata = file.extensions.get::<ParquetScanMetadata>()?;
+    let read = metadata.row_groups.iter().filter(|group| {
+        file.range
+            .as_ref()
+            .is_none_or(|range| range.contains(group.offset))
+    });
+    Some(read.map(|group| group.num_rows).sum())
 }
 
 /// Whether the plan uses the value of a scalar subquery that is not evaluated yet, which a
