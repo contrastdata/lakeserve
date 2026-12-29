@@ -422,6 +422,10 @@ async fn check_shard(shard: usize) -> Result<()> {
     std::panic::set_hook(Box::new(|_| {}));
     let names = rows_of(&tables.sql("SHOW FUNCTIONS").await?)?;
     for name in names.into_iter().skip(shard).step_by(SHARDS) {
+        // Random, and with so few elements in its examples that two runs can agree.
+        if name == "shuffle" {
+            continue;
+        }
         for statement in examples(&tables, &name).await? {
             let sql = statement.as_str();
             if !sql.starts_with("SELECT ") || sql.contains(" FROM ") {
