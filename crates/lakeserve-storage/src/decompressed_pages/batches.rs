@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, ArrayData, ArrayRef, AsArray, ByteView, DictionaryArray, MAX_INLINE_VIEW_LEN,
-    UInt8Array, make_array,
+    Array, ArrayData, ArrayRef, AsArray, BinaryViewArray, ByteView, DictionaryArray,
+    MAX_INLINE_VIEW_LEN, UInt8Array, make_array,
 };
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, ToByteSlice, UInt8Type};
@@ -429,11 +429,48 @@ fn packed(batch: &dyn Array) -> Option<ArrayRef> {
         .map(|batch| Arc::new(batch) as _)
 }
 
+/// Whether each value is UTF-8, or `None` to leave the check to Arrow when there
+/// is more than one buffer or none. The cache usually copies all long values into
+/// one buffer, which we can validate in one pass.
+fn valid_text(bytes: &BinaryViewArray) -> Option<bool> {
+    let [buffer] = bytes.data_buffers().as_ref() else {
+        return None;
+    };
+    let valid = match simdutf8::compat::from_utf8(buffer) {
+        Ok(text) => text.len(),
+        Err(error) => error.valid_up_to(),
+    };
+    // Within the valid prefix a boundary is any position other than a continuation byte.
+    let boundary = |i: usize| i == valid || buffer[i] & 0xc0 != 0x80;
+    Some(bytes.views().iter().all(|&raw| {
+        let length = raw as u32;
+        if length <= MAX_INLINE_VIEW_LEN {
+            return std::str::from_utf8(&raw.to_le_bytes()[4..4 + length as usize]).is_ok();
+        }
+        let start = ByteView::from(raw).offset as usize;
+        let end = start + length as usize;
+        // A gap between views can contain invalid bytes. Check values that reach
+        // past the valid prefix individually, ignoring bytes no view reads.
+        if end > valid {
+            return std::str::from_utf8(&buffer[start..end]).is_ok();
+        }
+        boundary(start) && boundary(end)
+    }))
+}
+
 /// `batch` as strings, if it has bytes that are. A query that only filters on a column of strings
 /// can read it as bytes, unchecked. Strings also serve such a query (see [`ArrayCache`]), and bytes
 /// would not serve the others.
 fn as_strings(batch: ArrayRef) -> ArrayRef {
     if let Some(bytes) = batch.as_binary_view_opt() {
+        if let Some(valid) = valid_text(bytes) {
+            if !valid {
+                return batch;
+            }
+            // SAFETY: the binary views are valid, and `valid_text` checked the UTF-8
+            // of each value, including every inline value.
+            return Arc::new(unsafe { bytes.clone().to_string_view_unchecked() });
+        }
         return match bytes.clone().to_string_view() {
             Ok(strings) => Arc::new(strings),
             Err(_) => batch,
@@ -723,9 +760,7 @@ fn copy(buffer: &Buffer) -> Buffer {
 mod tests {
     use std::collections::HashSet;
 
-    use datafusion::arrow::array::{
-        AsArray, BinaryViewArray, BooleanArray, Int64Array, StringViewArray, make_view,
-    };
+    use datafusion::arrow::array::{AsArray, BooleanArray, Int64Array, StringViewArray, make_view};
     use datafusion::arrow::compute::take;
     use datafusion::execution::cache::condition_cache::PART_ROWS;
     use lakeserve_memory::{QueryMemory, in_scope};
@@ -953,6 +988,46 @@ mod tests {
         assert_eq!(kept.as_string_view(), &few);
         let distinct = kept.as_string_view().views().iter().collect::<HashSet<_>>();
         assert_eq!(distinct.len(), 8192);
+    }
+
+    #[test]
+    fn a_character_may_not_straddle_two_views() {
+        let convert = |array: BinaryViewArray, valid: bool| {
+            let expected = array.clone().to_string_view().ok();
+            assert_eq!(expected.is_some(), valid);
+            let kept = as_strings(Arc::new(array.clone()));
+            kept.to_data().validate_full().unwrap();
+            match expected {
+                Some(text) => assert_eq!(kept.as_string_view(), &text),
+                None => assert_eq!(kept.as_binary_view(), &array),
+            }
+        };
+        let text = "the first value💡the second value";
+        let start = text.find('💡').unwrap();
+        for split in start..=start + '💡'.len_utf8() {
+            let (first, second) = text.as_bytes().split_at(split);
+            let bytes = BinaryViewArray::from_iter_values([first, second]);
+            assert_eq!(bytes.data_buffers().len(), 1);
+            convert(bytes, text.is_char_boundary(split));
+        }
+        // A valid buffer does not vouch for inline bytes.
+        let long = text.as_bytes();
+        convert(BinaryViewArray::from_iter_values([long, &[0xff]]), false);
+        convert(
+            BinaryViewArray::from_iter_values([long, "é".as_bytes()]),
+            true,
+        );
+
+        // A gap can contain bytes that nobody reads.
+        let mut data = long.to_vec();
+        data.push(0xff);
+        let offset = data.len() as u32;
+        data.extend_from_slice(long);
+        let views = vec![make_view(long, 0, 0), make_view(long, 0, offset)];
+        convert(
+            BinaryViewArray::new(views.into(), vec![Buffer::from(data)], None),
+            true,
+        );
     }
 
     #[test]
