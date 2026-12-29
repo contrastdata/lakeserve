@@ -10,7 +10,7 @@ use lakeserve_plan::config::PlanConfig;
 
 use super::tables::{Result, Tables, rows_of};
 
-/// Dates of ten years, a day a row, each with its week and its year, one in a hundred without a
+/// Dates of forty years, a day a row, each with its week and its year, one in a hundred without a
 /// week; some sales; and more stock than planning runs filters on.
 async fn tables() -> Result<Tables> {
     let tables = Tables::new()?;
@@ -26,7 +26,7 @@ async fn tables() -> Result<Tables> {
             &IcebergMetadataCacheOptions::default(),
         )));
     }
-    set(&tables, "5000")?;
+    set(&tables, "16000")?;
     tables
         .create("dates", "d BIGINT, week BIGINT, year BIGINT", "iceberg")
         .await?;
@@ -38,9 +38,9 @@ async fn tables() -> Result<Tables> {
         .await?;
     for insert in [
         "INSERT INTO dates SELECT id, CASE WHEN id % 100 = 0 THEN NULL ELSE id DIV 7 END, \
-         id DIV 365 FROM range(3650)",
-        "INSERT INTO sales SELECT id * 7 % 3650, id FROM range(2000)",
-        "INSERT INTO stock SELECT id * 11 % 3650, id FROM range(20000)",
+         id DIV 365 FROM range(14600)",
+        "INSERT INTO sales SELECT id * 7 % 14600, id FROM range(2000)",
+        "INSERT INTO stock SELECT id * 11 % 14600, id FROM range(20000)",
     ] {
         tables.sql(insert).await?;
     }
@@ -76,7 +76,7 @@ async fn narrowed(tables: &Tables, sql: &str) -> Result<usize> {
     let (plan, expected) = run(tables, sql).await?;
     assert!(!plan.contains(">= 156"), "{sql}\n{plan}");
     assert!(!expected.is_empty(), "{sql}");
-    set(tables, "5000")?;
+    set(tables, "16000")?;
     let (plan, rows) = run(tables, sql).await?;
     assert_eq!(rows, expected, "{sql}\n{plan}");
     Ok(plan
@@ -141,8 +141,9 @@ async fn a_range_stops_where_other_rows_count() -> Result<()> {
          WHERE a.year = 3",
         "SELECT count(*), min(b.d) FROM dates a JOIN \
          (SELECT * FROM dates ORDER BY d DESC LIMIT 3000) b ON a.week = b.week WHERE a.year = 3",
-        // Most of the weeks.
+        // Most of the weeks, and too many of them to matter.
         "SELECT count(*) FROM dates a JOIN dates b ON a.week = b.week WHERE a.year > 1",
+        "SELECT count(*) FROM dates a JOIN dates b ON a.week = b.week WHERE a.year < 4",
     ] {
         assert_eq!(narrowed(&tables, sql).await?, 0, "{sql}");
     }
@@ -167,17 +168,17 @@ async fn a_range_is_of_the_snapshot_that_the_query_reads() -> Result<()> {
     assert_eq!(narrowed(&tables, sql).await?, 1);
     // A week far from the others joins the year: the range is most of the weeks.
     tables
-        .sql("INSERT INTO dates VALUES (4000, 500, 3)")
+        .sql("INSERT INTO dates VALUES (40000, 5000, 3)")
         .await?;
     tables
-        .sql("INSERT INTO dates VALUES (4001, 500, 4)")
+        .sql("INSERT INTO dates VALUES (40001, 5000, 4)")
         .await?;
     let (_, rows) = run(&tables, sql).await?;
     set(&tables, "0")?;
     assert_eq!(run(&tables, sql).await?.1, rows);
-    assert!(rows[0].ends_with("|500"), "{rows:?}");
-    set(&tables, "5000")?;
-    tables.sql("DELETE FROM dates WHERE d >= 4000").await?;
+    assert!(rows[0].ends_with("|5000"), "{rows:?}");
+    set(&tables, "16000")?;
+    tables.sql("DELETE FROM dates WHERE d >= 40000").await?;
     narrowed(&tables, sql).await?;
     Ok(())
 }
@@ -187,7 +188,7 @@ async fn unchanged(tables: &Tables, sql: &str) -> Result<()> {
     let (plan, rows) = run(tables, sql).await?;
     set(tables, "0")?;
     let (_, expected) = run(tables, sql).await?;
-    set(tables, "5000")?;
+    set(tables, "16000")?;
     assert_eq!(rows, expected, "{sql}\n{plan}");
     Ok(())
 }
@@ -212,7 +213,7 @@ async fn a_range_is_not_of_a_query_that_read_fewer_files() -> Result<()> {
         // Three files whose rows of the year hold its last, middle and first weeks.
         for insert in [
             "INSERT INTO dates2 SELECT id, id DIV 7, 3 FROM range(1400, 1460)",
-            "INSERT INTO dates2 SELECT id, id DIV 7, id DIV 365 FROM range(1435, 1826)",
+            "INSERT INTO dates2 SELECT id, id DIV 7, id DIV 365 FROM range(1435, 14600)",
             "INSERT INTO dates2 SELECT id, id DIV 7, id DIV 365 FROM range(730, 1400)",
         ] {
             tables.sql(insert).await?;
@@ -241,7 +242,7 @@ async fn a_range_is_of_the_schema_that_the_query_reads() -> Result<()> {
         .create("narrow", "d BIGINT, week INT, year BIGINT", "iceberg")
         .await?;
     tables
-        .sql("INSERT INTO narrow SELECT id, CAST(id DIV 7 AS INT), id DIV 365 FROM range(3650)")
+        .sql("INSERT INTO narrow SELECT id, CAST(id DIV 7 AS INT), id DIV 365 FROM range(14600)")
         .await?;
     let year = YEAR.replace("dates", "narrow");
     unchanged(&tables, &year).await?;

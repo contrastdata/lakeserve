@@ -38,11 +38,13 @@ use lakeserve_common_datafusion::scan::position;
 use super::IcebergTableSource;
 
 /// The largest share of the values that a scan reads, from the least to the greatest, that a range
-/// passed on to it may span: a wider one says too little for running another filter to pay.
-const MAX_SPAN: f64 = 0.5;
+/// passed on to it may span. A range corrects an estimate that is off by at most the inverse of
+/// its share: a year of a calendar of two centuries, by a factor of hundreds. A wider one says
+/// too little to run another filter for, and the dynamic filter of the join drops the rows anyway.
+const MAX_SPAN: f64 = 1.0 / 32.0;
 
-/// How many joins a range passes on through: from the region of a filter to its countries, and
-/// from their range to the suppliers there.
+/// How many joins a range passes on through: from the days of a filter to their weeks, and from
+/// the days of those weeks to another table of days.
 const MAX_ROUNDS: usize = 3;
 
 /// The rewrite described in the module documentation.
