@@ -8,8 +8,8 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::{cast, interleave, take};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::physical_expr_common::distinct_views::evaluate_distinct;
 use datafusion_common::cast::as_string_view_array;
-use datafusion_common::utils::repeated_views::evaluate_repeated;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::function::Hint;
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
@@ -82,7 +82,7 @@ impl ScalarUDFImpl for SparkRegex {
                 .iter()
                 .all(|arg| matches!(arg, ColumnarValue::Scalar(_)))
         {
-            let repeated = evaluate_repeated(values, |distinct| {
+            let repeated = evaluate_distinct(values, |distinct| {
                 let rows = distinct.len();
                 let mut args = args.clone();
                 args.args[0] = ColumnarValue::Array(distinct);
