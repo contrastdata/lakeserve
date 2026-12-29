@@ -12,7 +12,7 @@ use datafusion_functions::utils::make_scalar_function;
 use lakeserve_common::spec::{ARROW_MAP_KEY_FIELD_NAME, ARROW_MAP_VALUE_FIELD_NAME};
 
 use crate::scalar::csv::options::{
-    CsvFunction, find_option, find_option_with_alias, reject_null_entries, validate_options,
+    CsvFunction, find_option, reject_null_entries, separator, validate_options,
 };
 use crate::scalar::datetime::format::DateTimeFormat;
 
@@ -185,9 +185,7 @@ impl SparkSchemaOfCsvOptions {
 
         // Read through the same case-insensitive, sep-before-delimiter path as `from_csv`/`to_csv`,
         // so a duplicated key resolves to the last variant and `sep` wins over `delimiter`.
-        if let Some(sep) = find_option_with_alias(map_array, "sep", "delimiter") {
-            options.sep = sep.to_string();
-        }
+        options.sep = separator(map_array)?;
         if let Some(format) = find_option(map_array, "timestampFormat") {
             options.timestamp_format = DateTimeFormat::for_parsing(format)?;
         }

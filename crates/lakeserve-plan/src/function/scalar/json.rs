@@ -7,7 +7,9 @@ use lakeserve_function::scalar::json::{
 };
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput};
+use crate::function::common::{
+    ScalarFunction, ScalarFunctionBuilder as F, ScalarFunctionInput, require_constant,
+};
 
 /// Spark's `get_json_object`, evaluated as Spark's `GetJsonObjectEvaluator` does: the value at
 /// the path written as Jackson writes it, so numbers and nested values come out as in Spark.
@@ -30,6 +32,7 @@ fn to_json(args: Vec<expr::Expr>) -> PlanResult<expr::Expr> {
     // Note: the SparkToJson UDF detects Variant inputs and delegates to variant_to_json,
     // which ignores any options provided.
     // See: https://docs.databricks.com/en/sql/language-manual/functions/to_json.html
+    require_constant("to_json", "options", args.get(1))?;
     match args.len() {
         1 | 2 => Ok(to_json_udf().call(args)),
         n => Err(PlanError::invalid(format!(
@@ -44,6 +47,7 @@ fn from_json(
         function_context,
     }: ScalarFunctionInput,
 ) -> PlanResult<expr::Expr> {
+    require_constant("from_json", "options", arguments.get(2))?;
     let tz = function_context.plan_config.session_timezone.clone();
     // Try to constant-fold the schema argument (index 1) if it's not already a literal.
     // This handles cases like `from_json(col, schema_of_json(lit(...)))` where the schema

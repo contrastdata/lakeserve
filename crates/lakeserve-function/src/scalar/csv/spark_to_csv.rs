@@ -14,8 +14,7 @@ use lazy_static::lazy_static;
 
 use crate::functions_utils::make_scalar_function;
 use crate::scalar::csv::options::{
-    CsvFunction, find_option, find_option_with_alias, parse_bool_option, reject_null_entries,
-    validate_options,
+    CsvFunction, find_option, parse_bool_option, reject_null_entries, separator, validate_options,
 };
 use crate::scalar::datetime::format::{
     DateTimeFormat, DateTimeFormatInput, TimePrecision, TimeZoneDisplay, TimestampKind,
@@ -78,8 +77,6 @@ struct SparkToCsvOptions {
 }
 
 impl SparkToCsvOptions {
-    pub const SEP_OPTION: &'static str = "sep";
-    pub const DELIMITER_OPTION: &'static str = "delimiter";
     pub const SEP_DEFAULT: &'static str = ",";
     pub const QUOTE_OPTION: &'static str = "quote";
     pub const QUOTE_DEFAULT: char = '"';
@@ -103,9 +100,7 @@ impl SparkToCsvOptions {
     fn from_map(map: &MapArray) -> Result<Self> {
         validate_options(map, CsvFunction::To)?;
 
-        let sep = find_option_with_alias(map, Self::SEP_OPTION, Self::DELIMITER_OPTION)
-            .unwrap_or(Self::SEP_DEFAULT)
-            .to_string();
+        let sep = separator(map)?;
 
         let quote = parse_char_option(find_option(map, Self::QUOTE_OPTION), Self::QUOTE_DEFAULT);
         let escape = parse_char_option(find_option(map, Self::ESCAPE_OPTION), Self::ESCAPE_DEFAULT);

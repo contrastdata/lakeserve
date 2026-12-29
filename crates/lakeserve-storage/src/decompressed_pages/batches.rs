@@ -15,7 +15,8 @@
 //!
 //! A batch is kept as a copy that shares no buffer with its pages. Those can belong to the query
 //! that decoded it, which would look as if it held all it leaves in the cache, and one string can
-//! hold on to the bytes of a whole column chunk.
+//! hold on to the bytes of a whole column chunk. The copy holds each string once if enough of them
+//! repeat, which takes less memory, and equal views tell operators to work on each string once.
 
 use std::fmt;
 use std::ops::Range;
@@ -52,6 +53,10 @@ const KEEP_AT: u64 = 2;
 /// top-k picks single rows of every column.
 const KEEP_SPARSE_AT: u64 = 4;
 const SPARSE: usize = 16;
+/// The strings after which a batch is given up if less than one in [`SAMPLE_REPEATS`] of them
+/// repeats another. Fewer of these repeat than of the whole batch, unless repeats lie together.
+const SAMPLE_STRINGS: usize = 1024;
+const SAMPLE_REPEATS: usize = 16;
 /// A batch is decoded whole for the cache only if it has at least this share of its capacity
 /// free, or if another yields to it: the size of the batch is not known before.
 const FREE_SHARE: u64 = 16;
@@ -347,17 +352,68 @@ fn owned_views(data: &ArrayData) -> Option<Vec<Buffer>> {
     let (views, strings) = data.buffers().split_first()?;
     let values = data.offset()..data.offset() + data.len();
     let mut views = views.typed_data::<u128>().to_vec();
-    for (index, view) in views.iter_mut().enumerate() {
-        // What no row reads can have any bits.
-        if !values.contains(&index) || data.is_null(index - values.start) {
-            *view = 0;
+    // The unused positions may contain arbitrary bits, including invalid offsets.
+    views[..values.start].fill(0);
+    views[values.end..].fill(0);
+    if let Some(nulls) = data.nulls() {
+        for (view, valid) in views[values].iter_mut().zip(nulls) {
+            if !valid {
+                *view = 0;
+            }
         }
     }
-    let strings = match adjacent_strings(&mut views, strings) {
+    let strings = match repeated_strings(&mut views, strings) {
         Some(copied) => copied,
-        None => distinct_strings(&mut views, strings)?,
+        None => match adjacent_strings(&mut views, strings) {
+            Some(copied) => copied,
+            None => distinct_strings(&mut views, strings)?,
+        },
     };
     Some(std::iter::once(owned(views)).chain(strings).collect())
+}
+
+/// Copies each string of `views` once, whether or not they share its bytes, and points `views`
+/// there, as strings lie anew in every row of a plain page. `None`, with `views` as they were, if
+/// more than three in four of the strings are distinct.
+fn repeated_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer>> {
+    let mut copied = Vec::new();
+    let mut offsets = HashMap::new();
+    let mut placed = Vec::new();
+    for raw in long(views) {
+        let read = placed.len();
+        if read == SAMPLE_STRINGS && (read - offsets.len()) * SAMPLE_REPEATS < read {
+            return None;
+        }
+        let view = ByteView::from(*raw);
+        let start = view.offset as usize;
+        let string = strings
+            .get(view.buffer_index as usize)?
+            .get(start..start + view.length as usize)?;
+        let offset = match offsets.get(string) {
+            Some(&offset) => offset,
+            None => {
+                // Offsets are signed in the format.
+                let offset = i32::try_from(copied.len()).ok()? as u32;
+                copied.extend_from_slice(string);
+                offsets.insert(string, offset);
+                offset
+            }
+        };
+        placed.push(offset);
+    }
+    if offsets.len() * 4 > placed.len() * 3 {
+        return None;
+    }
+    for (raw, offset) in long(views).zip(placed) {
+        *raw = ByteView {
+            buffer_index: 0,
+            offset,
+            ..ByteView::from(*raw)
+        }
+        .as_u128();
+    }
+    copied.shrink_to_fit();
+    Some(vec![owned(copied)])
 }
 
 /// The part of a buffer that a run of views points into.
@@ -398,6 +454,15 @@ fn adjacent_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer
             Some(owned(bytes.to_vec()))
         })
         .collect::<Option<Vec<_>>>()?;
+    // No view needs changing when every buffer kept its index and start.
+    // This also covers a batch of inline values alone.
+    if spans
+        .iter()
+        .enumerate()
+        .all(|(i, span)| span.buffer as usize == i && span.bytes.start == 0)
+    {
+        return Some(copied);
+    }
     let mut index = 0;
     for raw in long(views) {
         let view = ByteView::from(*raw);
@@ -470,20 +535,23 @@ fn owned<T: ArrowNativeType>(values: Vec<T>) -> Buffer {
 
 /// A copy of `buffer`, aligned for any type, that counts toward no query.
 fn copy(buffer: &Buffer) -> Buffer {
-    let words = buffer
-        .chunks(16)
-        .map(|chunk| {
-            let mut word = [0; 16];
-            word[..chunk.len()].copy_from_slice(chunk);
-            u128::from_ne_bytes(word)
-        })
-        .collect();
-    owned::<u128>(words).slice_with_length(0, buffer.len())
+    // Full words copy in bulk, even when the source starts at an odd byte.
+    let (full, tail) = buffer.as_chunks::<16>();
+    let mut words = Vec::with_capacity(buffer.len().div_ceil(16));
+    words.extend(full.iter().copied().map(u128::from_ne_bytes));
+    if !tail.is_empty() {
+        let mut word = [0; 16];
+        word[..tail.len()].copy_from_slice(tail);
+        words.push(u128::from_ne_bytes(word));
+    }
+    owned(words).slice_with_length(0, buffer.len())
 }
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
+    use std::collections::HashSet;
+
     use datafusion::arrow::array::{AsArray, BooleanArray, Int64Array, StringViewArray, make_view};
     use datafusion::arrow::buffer::ScalarBuffer;
     use lakeserve_memory::{QueryMemory, in_scope};
@@ -497,6 +565,46 @@ mod tests {
             batch_size: 8192,
             batch,
         }
+    }
+
+    #[test]
+    fn copies_keep_the_exact_bytes_and_start_at_a_word_boundary() {
+        let source = Buffer::from_iter(0..128u8);
+        for offset in 0..16 {
+            for len in 0..=65 {
+                let slice = source.slice_with_length(offset, len);
+                let copied = copy(&slice);
+                assert_eq!(copied.as_slice(), slice.as_slice());
+                assert!(copied.as_ptr().cast::<u128>().is_aligned());
+                if len != 0 {
+                    assert_ne!(copied.as_ptr(), slice.as_ptr());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn null_and_unused_views_do_not_keep_their_strings() {
+        let long = b"the only string read";
+        let valid = make_view(long, 0, 0);
+        let unused = b"a string outside the slice or behind a null";
+        let other = make_view(unused, 1, 0);
+        let views = vec![other, valid, other, valid, other];
+        let data = ArrayData::builder(DataType::Utf8View)
+            .offset(1)
+            .len(3)
+            .buffers(vec![
+                Buffer::from_vec(views),
+                Buffer::from_slice_ref(long),
+                Buffer::from_slice_ref(unused),
+            ])
+            .nulls(Some(NullBuffer::from(vec![true, false, true])))
+            .build()
+            .unwrap();
+        let buffers = owned_views(&data).unwrap();
+        assert_eq!(buffers[0].typed_data::<u128>(), &[0, valid, 0, valid, 0]);
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(buffers[1].as_slice(), long);
     }
 
     #[test]
@@ -640,6 +748,37 @@ mod tests {
             let used = array.total_buffer_bytes_used();
             assert!((used..=used + used / 4).contains(&bytes), "{bytes}, {used}");
         }
+    }
+
+    #[test]
+    fn strings_that_repeat_are_kept_once() {
+        // Each row has its own bytes, as in a plain page.
+        let strings = (0..8192)
+            .map(|row| match row % 5 {
+                0 => None,
+                1 => Some("short".to_string()),
+                _ => Some(format!("{} is too long to be inlined", row % 700)),
+            })
+            .collect::<Vec<_>>();
+        let array = StringViewArray::from_iter(&strings);
+        let kept = server_owned(&array).unwrap();
+        kept.to_data().validate_full().unwrap();
+        let kept = kept.as_string_view();
+        assert_eq!(kept, &array);
+        let distinct = kept.views().iter().copied().collect::<HashSet<_>>();
+        // The rows of 700 whose strings are long, the short string and the null.
+        assert_eq!(distinct.len(), 420 + 2);
+        let bytes = kept.data_buffers().iter().map(Buffer::len).sum::<usize>();
+        assert!(bytes <= 420 * 32, "{bytes}");
+
+        // Repeats of a string that lies elsewhere, but too few of them.
+        let few = StringViewArray::from_iter_values(
+            (0..8192).map(|row| format!("{} is too long to be inlined", row % 7000)),
+        );
+        let kept = server_owned(&few).unwrap();
+        assert_eq!(kept.as_string_view(), &few);
+        let distinct = kept.as_string_view().views().iter().collect::<HashSet<_>>();
+        assert_eq!(distinct.len(), 8192);
     }
 
     #[test]

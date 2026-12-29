@@ -1,14 +1,12 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{Result, internal_err};
 use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::signature::{Signature, Volatility};
 
-use crate::functions_utils::make_scalar_function;
-use crate::scalar::url::parse_url::{ParseUrl, parse_url_return_type, spark_handled_parse_url};
+use crate::scalar::url::parse_url::{ParseUrl, invoke_parse_url, parse_url_return_type};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkTryParseUrl {
@@ -64,13 +62,6 @@ impl ScalarUDFImpl for SparkTryParseUrl {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs { args, .. } = args;
-        make_scalar_function(spark_try_parse_url, vec![])(&args)
+        invoke_parse_url(&args, true)
     }
-}
-
-fn spark_try_parse_url(args: &[ArrayRef]) -> Result<ArrayRef> {
-    spark_handled_parse_url(args, |x| match x {
-        Err(_) => Ok(None),
-        result => result,
-    })
 }

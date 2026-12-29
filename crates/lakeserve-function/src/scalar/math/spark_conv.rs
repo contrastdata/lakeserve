@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, StringArray, as_primitive_array};
-use datafusion::arrow::datatypes::{DataType, Int32Type};
-use datafusion_common::cast::as_generic_string_array;
-use datafusion_common::{Result, ScalarValue, exec_err};
+use datafusion::arrow::array::{ArrayRef, StringArray};
+use datafusion::arrow::datatypes::DataType;
+use datafusion_common::Result;
+use datafusion_common::cast::{as_int32_array, as_string_array};
+use datafusion_common::utils::take_function_args;
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 
-use crate::error::{
-    invalid_arg_count_exec_err, unsupported_data_type_exec_err, unsupported_data_types_exec_err,
-};
+use crate::error::{invalid_arg_count_exec_err, unsupported_data_types_exec_err};
+use crate::functions_utils::make_scalar_function;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkConv {
@@ -38,166 +38,45 @@ impl ScalarUDFImpl for SparkConv {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match arg_types.first() {
-            Some(DataType::Utf8) => Ok(DataType::Utf8),
-            Some(DataType::Utf8View) => Ok(DataType::Utf8View),
-            Some(DataType::LargeUtf8) => Ok(DataType::LargeUtf8),
-            _ => Ok(DataType::Utf8),
-        }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
-
-        let [num, from_base, to_base] = args.as_slice() else {
-            return Err(invalid_arg_count_exec_err("spark_conv", (3, 3), args.len()));
-        };
-
-        if matches!(num, ColumnarValue::Array(_)) {
-            return invoke_vectorized(num, from_base, to_base);
-        }
-
-        let num_str = match num {
-            ColumnarValue::Scalar(scalar) if scalar.is_null() => {
-                return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
-            }
-            ColumnarValue::Scalar(scalar) => scalar.to_string(),
-            _ => {
-                return Err(unsupported_data_type_exec_err(
-                    "spark_conv",
-                    "Scalar String or Int",
-                    &num.data_type(),
-                ));
-            }
-        };
-
-        match (from_base, to_base) {
-            (
-                ColumnarValue::Scalar(ScalarValue::Int32(Some(from))),
-                ColumnarValue::Scalar(ScalarValue::Int32(Some(to))),
-            ) => Ok(ColumnarValue::Scalar(ScalarValue::Utf8(spark_convert(
-                &num_str, *from, *to,
-            )))),
-            _ => {
-                let types = vec![num.data_type(), from_base.data_type(), to_base.data_type()];
-                Err(unsupported_data_types_exec_err(
-                    "spark_conv",
-                    "(Utf8 | Utf8View | LargeUtf8 | Int32, Int32, Int32)",
-                    &types,
-                ))
-            }
-        }
+        make_scalar_function(conv, vec![])(&args.args)
     }
 
+    /// Spark casts the number to a string and the bases to integers.
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        let [input_type, from_base_type, to_base_type] = types else {
+        let [number, from, to] = types else {
             return Err(invalid_arg_count_exec_err(
                 "spark_conv",
                 (3, 3),
                 types.len(),
             ));
         };
-
-        let valid_string: bool = matches!(
-            input_type,
-            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::Int32
-        );
-        let valid_from: bool = matches!(from_base_type, DataType::Int32);
-        let valid_to: bool = matches!(to_base_type, DataType::Int32);
-
-        if valid_string && valid_from && valid_to {
-            Ok(vec![
-                input_type.clone(),
-                from_base_type.clone(),
-                to_base_type.clone(),
-            ])
-        } else {
-            Err(unsupported_data_types_exec_err(
+        let base = |base: &DataType| base.is_null() || base.is_integer() || base.is_string();
+        if number.is_nested() || !base(from) || !base(to) {
+            return Err(unsupported_data_types_exec_err(
                 "spark_conv",
-                "Utf8 | Utf8View | LargeUtf8 | Int32, Int32, Int32",
+                "STRING, INT, INT",
                 types,
-            ))
+            ));
         }
+        Ok(vec![DataType::Utf8, DataType::Int32, DataType::Int32])
     }
 }
 
-fn invoke_vectorized(
-    num: &ColumnarValue,
-    from_base: &ColumnarValue,
-    to_base: &ColumnarValue,
-) -> Result<ColumnarValue> {
-    let from: i32 = match from_base {
-        ColumnarValue::Scalar(ScalarValue::Int32(Some(v))) => *v,
-        _ => {
-            return Err(unsupported_data_types_exec_err(
-                "spark_conv",
-                "(..., Int32, Int32)",
-                &[num.data_type(), from_base.data_type(), to_base.data_type()],
-            ));
-        }
-    };
-
-    let to: i32 = match to_base {
-        ColumnarValue::Scalar(ScalarValue::Int32(Some(v))) => *v,
-        _ => {
-            return Err(unsupported_data_types_exec_err(
-                "spark_conv",
-                "(..., Int32, Int32)",
-                &[num.data_type(), from_base.data_type(), to_base.data_type()],
-            ));
-        }
-    };
-
-    let array: &ArrayRef = match num {
-        ColumnarValue::Array(array) => array,
-        _ => {
-            return exec_err!("Expected array input for `num` in spark_conv");
-        }
-    };
-
-    let len: usize = array.len();
-
-    if !(2..=36).contains(&from) || !(2..=36).contains(&to.abs()) {
-        return Ok(ColumnarValue::Array(Arc::new(StringArray::from_iter(
-            std::iter::repeat_n(None::<String>, len),
-        ))));
-    }
-    let result: StringArray = match array.data_type() {
-        DataType::Utf8 => {
-            let strings = as_generic_string_array::<i32>(array)?;
-            strings
-                .iter()
-                .map(|opt| opt.and_then(|s| spark_convert(s, from, to)))
-                .collect()
-        }
-        DataType::LargeUtf8 => {
-            let strings = as_generic_string_array::<i64>(array)?;
-            strings
-                .iter()
-                .map(|opt| opt.and_then(|s| spark_convert(s, from, to)))
-                .collect()
-        }
-        DataType::Int32 => {
-            let ints = as_primitive_array::<Int32Type>(array);
-            ints.iter()
-                .map(|opt| opt.and_then(|v| spark_convert(&v.to_string(), from, to)))
-                .collect()
-        }
-        _ => {
-            return Err(unsupported_data_types_exec_err(
-                "spark_conv",
-                "(Utf8 | LargeUtf8 | Int32, Int32, Int32)",
-                &[
-                    array.data_type().clone(),
-                    from_base.data_type(),
-                    to_base.data_type(),
-                ],
-            ));
-        }
-    };
-
-    Ok(ColumnarValue::Array(Arc::new(result)))
+fn conv(args: &[ArrayRef]) -> Result<ArrayRef> {
+    let [numbers, from, to] = take_function_args("spark_conv", args)?;
+    let numbers = as_string_array(numbers)?;
+    let (from, to) = (as_int32_array(from)?, as_int32_array(to)?);
+    let converted: StringArray = numbers
+        .iter()
+        .zip(from.iter().zip(to))
+        .map(|(number, (from, to))| spark_convert(number?, from?, to?))
+        .collect();
+    Ok(Arc::new(converted))
 }
 
 /// `number`, digits in `from`, in `to`, as Spark's `NumberConverter` converts it: the digits up to

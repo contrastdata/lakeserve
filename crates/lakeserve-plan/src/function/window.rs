@@ -15,7 +15,8 @@ use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{NullTreatment, WindowFunctionParams};
 use datafusion_expr::{
-    AggregateUDF, ExprSchemable, WindowFrame, WindowFunctionDefinition, cast, expr, lit, when,
+    AggregateUDF, ExprSchemable, WindowFrame, WindowFunctionDefinition, WindowUDF, cast, expr, lit,
+    when,
 };
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use lakeserve_common::spec::ARROW_LIST_FIELD_NAME;
@@ -48,12 +49,12 @@ use lazy_static::lazy_static;
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::{
     check_collect_set_type, coalesce_to_empty_array, coerce_string_sum_arguments,
-    get_built_in_aggregate_function, max_min_by_arguments, sum_for_input,
+    get_built_in_aggregate_function, max_min_by_arguments, nulls_as_doubles, sum_for_input,
 };
 use crate::function::common::{
-    WinFunction, WinFunctionInput, count_min_sketch_args, get_arguments_and_null_treatment,
-    get_null_treatment, hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
-    theta_args_with_default_lg,
+    WinFunction, WinFunctionBuilder, WinFunctionInput, count_min_sketch_args,
+    get_arguments_and_null_treatment, get_null_treatment, hll_args_with_default_lg,
+    hll_union_args_with_default_allow_different_lg, theta_args_with_default_lg,
 };
 use crate::function::{
     BUILT_IN_TABLE_FUNCTIONS, UNSUPPORTED_SPARK_FUNCTION_NAMES, get_built_in_function,
@@ -121,17 +122,10 @@ fn avg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         order_by,
         window_frame,
         ignore_nulls,
-        function_context: _,
+        function_context,
     } = input;
     let (args, null_treatment) = get_arguments_and_null_treatment(arguments, ignore_nulls)?;
-    if args
-        .first()
-        .map(|arg| arg.get_type(input.function_context.schema))
-        .transpose()?
-        == Some(DataType::Null)
-    {
-        return Ok(lit(ScalarValue::Null));
-    }
+    let args = nulls_as_doubles(args, function_context.schema)?;
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(spark_avg_udaf()),
         params: WindowFunctionParams {
@@ -495,6 +489,32 @@ fn count(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     })))
 }
 
+/// `lag` or `lead`. DataFusion takes only a literal as the default, where Spark evaluates any
+/// expression for the row that has no other row at the offset.
+fn lag_or_lead(function: fn() -> Arc<WindowUDF>) -> WinFunction {
+    let shift = WinFunctionBuilder::window(function);
+    WinFunctionBuilder::custom(move |mut input| {
+        let default = match input.arguments.as_slice() {
+            [_, _, expr::Expr::Literal(..)] => None,
+            [_, _, _] => input.arguments.pop(),
+            _ => None,
+        };
+        let Some(default) = default else {
+            return shift(input);
+        };
+        let data_type = input.arguments[0].get_type(input.function_context.schema)?;
+        let shifted = shift(input.clone())?;
+        // The value at the offset can be NULL too, unless NULLs are ignored.
+        let found = if input.ignore_nulls == Some(true) {
+            shifted.clone()
+        } else {
+            input.arguments[0] = lit(true);
+            shift(input)?
+        };
+        Ok(when(found.is_not_null(), shifted).otherwise(cast(default, data_type))?)
+    })
+}
+
 fn count_if(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     let WinFunctionInput {
         arguments,
@@ -698,8 +718,8 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         // Window
         ("cume_dist", F::ranking(cume_dist_udwf)),
         ("dense_rank", F::ranking(dense_rank_udwf)),
-        ("lag", F::window(lag_udwf)),
-        ("lead", F::window(lead_udwf)),
+        ("lag", lag_or_lead(lag_udwf)),
+        ("lead", lag_or_lead(lead_udwf)),
         ("nth_value", F::custom(nth_value)),
         ("ntile", F::window(spark_ntile_udwf)),
         ("rank", F::ranking(rank_udwf)),

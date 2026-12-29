@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
 use datafusion::functions::expr_fn::{btrim, nvl};
 use datafusion::functions_nested::expr_fn;
-use datafusion_common::ScalarValue;
+use datafusion_common::{DFSchema, ScalarValue};
 use datafusion_expr::{
     ExprSchemable, HigherOrderUDF, ScalarUDF, ScalarUDFImpl, cast, expr, is_null, lit, not, or,
     when,
@@ -192,6 +192,7 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let array_input = cast(array_input, output_type.clone());
     let array_len = cast(expr_fn::array_length(array.clone()), DataType::Int64);
 
+    let position_is_null = position.clone().is_null();
     let pos_from_zero = when(position.clone().gt(lit(0)), position.clone() - lit(1))
         .when(
             position.clone().lt(lit(0)),
@@ -206,6 +207,10 @@ fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     Ok(when(
         array.clone().is_null(),
         cast(array.clone(), output_type.clone()),
+    )
+    .when(
+        position_is_null,
+        cast(lit(ScalarValue::Null), output_type.clone()),
     )
     .when(pos_from_zero.clone().is_null(), zero_index_error)
     .when(
@@ -273,6 +278,7 @@ fn arrays_overlap(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context.schema,
         &function_context.plan_config.session_timezone_label(),
     )?;
+    let (left, right) = coerce_arrays(left, right, function_context.schema)?;
 
     let nullable_array_type =
         with_list_value_nullability(&left.get_type(function_context.schema.as_ref())?, true);
@@ -484,26 +490,15 @@ fn make_nullable_array_type(data_type: &DataType) -> DataType {
     match data_type {
         DataType::List(field) => {
             let inner_type = make_nullable_array_type(field.data_type());
-            DataType::List(Arc::new(arrow::datatypes::Field::new(
-                field.name(),
-                inner_type,
-                true,
-            )))
+            DataType::List(Arc::new(Field::new(field.name(), inner_type, true)))
         }
         DataType::LargeList(field) => {
             let inner_type = make_nullable_array_type(field.data_type());
-            DataType::LargeList(Arc::new(arrow::datatypes::Field::new(
-                field.name(),
-                inner_type,
-                true,
-            )))
+            DataType::LargeList(Arc::new(Field::new(field.name(), inner_type, true)))
         }
         DataType::FixedSizeList(field, size) => {
             let inner_type = make_nullable_array_type(field.data_type());
-            DataType::FixedSizeList(
-                Arc::new(arrow::datatypes::Field::new(field.name(), inner_type, true)),
-                *size,
-            )
+            DataType::FixedSizeList(Arc::new(Field::new(field.name(), inner_type, true)), *size)
         }
         other => other.clone(),
     }
@@ -529,9 +524,76 @@ where
     }
 }
 
-/// A function of two arrays, which are cast to their common type when their elements mix
-/// TIMESTAMP_NTZ and TIMESTAMP values.
-fn with_arrays_timestamp_ntz_coercion<F>(
+/// Casts two arrays to one type when Spark considers their types the same or widens one to the
+/// other. The types of a literal and of a scanned column differ in the names, nullability and
+/// metadata of their fields, which the array functions compare.
+fn coerce_arrays(
+    left: expr::Expr,
+    right: expr::Expr,
+    schema: &DFSchema,
+) -> PlanResult<(expr::Expr, expr::Expr)> {
+    let (left_type, right_type) = (left.get_type(schema)?, right.get_type(schema)?);
+    let Some(common) = common_array_type(&left_type, &right_type) else {
+        return Ok((left, right));
+    };
+    let cast_to_common = |array, data_type: DataType| {
+        if data_type == common {
+            array
+        } else {
+            cast(array, common.clone())
+        }
+    };
+    Ok((
+        cast_to_common(left, left_type),
+        cast_to_common(right, right_type),
+    ))
+}
+
+fn common_array_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    match (left, right) {
+        (DataType::List(left), DataType::List(right)) => {
+            Some(DataType::List(Arc::new(common_field(left, right)?)))
+        }
+        _ => None,
+    }
+}
+
+fn common_field(left: &Field, right: &Field) -> Option<Field> {
+    let data_type = common_element_type(left.data_type(), right.data_type())?;
+    let nullable = left.is_nullable() || right.is_nullable();
+    Some(Field::new(left.name(), data_type, nullable))
+}
+
+/// The type of the elements of two arrays, or `None` to leave the arrays as they are.
+fn common_element_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    match (left, right) {
+        (DataType::Null, other) | (other, DataType::Null) if !other.is_nested() => {
+            Some(other.clone())
+        }
+        (DataType::List(_), DataType::List(_)) => common_array_type(left, right),
+        (DataType::Struct(left), DataType::Struct(right)) if left.len() == right.len() => left
+            .iter()
+            .zip(right)
+            .map(|(left, right)| {
+                (left.name() == right.name())
+                    .then(|| common_field(left, right))
+                    .flatten()
+            })
+            .collect::<Option<Fields>>()
+            .map(DataType::Struct),
+        (left, right) if left == right => Some(left.clone()),
+        (left, right) if left.is_signed_integer() && right.is_signed_integer() => {
+            let wider = left.primitive_width() >= right.primitive_width();
+            Some(if wider { left } else { right }.clone())
+        }
+        (left, right) if left.is_string() && right.is_string() => Some(left.clone()),
+        (left, right) if left.is_binary() && right.is_binary() => Some(left.clone()),
+        _ => None,
+    }
+}
+
+/// A function of two arrays, which are cast to their common type.
+fn with_array_coercion<F>(
     f: F,
 ) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
 where
@@ -545,28 +607,8 @@ where
             input.function_context.schema,
             &input.function_context.plan_config.session_timezone_label(),
         )?;
+        let (left, right) = coerce_arrays(left, right, input.function_context.schema)?;
         f(left, right)
-    }
-}
-
-fn array_except(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let (left, right) = input.arguments.two()?;
-    let schema = input.function_context.schema;
-    let (left, right) = coerce_timestamp_ntz_arrays(
-        left,
-        right,
-        schema,
-        &input.function_context.plan_config.session_timezone_label(),
-    )?;
-    // DataFusion takes arrays of one type only, down to whether their elements may be NULL.
-    let nullable = |array: expr::Expr| -> PlanResult<expr::Expr> {
-        let data_type = make_nullable_array_type(&array.get_type(schema)?);
-        Ok(cast(array, data_type))
-    };
-    if left.get_type(schema)? == right.get_type(schema)? {
-        Ok(expr_fn::array_except(left, right))
-    } else {
-        Ok(expr_fn::array_except(nullable(left)?, nullable(right)?))
     }
 }
 
@@ -588,11 +630,16 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ),
         ("array_contains_all", F::binary(array_contains_all)),
         ("array_distinct", F::unary(expr_fn::array_distinct)),
-        ("array_except", F::custom(array_except)),
+        (
+            "array_except",
+            F::custom(with_array_coercion(|left, right| {
+                Ok(expr_fn::array_except(left, right))
+            })),
+        ),
         ("array_insert", F::custom(array_insert)),
         (
             "array_intersect",
-            F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
+            F::custom(with_array_coercion(|left, right| {
                 Ok(ScalarUDF::from(ArrayIntersect::new()).call(vec![left, right]))
             })),
         ),
@@ -621,7 +668,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ),
         (
             "array_union",
-            F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
+            F::custom(with_array_coercion(|left, right| {
                 Ok(expr_fn::array_union(left, right))
             })),
         ),

@@ -157,6 +157,35 @@ pub(super) fn find_option_with_alias<'a>(
     find_option(map, primary).or_else(|| find_option(map, alias))
 }
 
+/// Returns the text between two values, which is a comma by default. As in Spark's
+/// `CSVExprUtils.toDelimiterStr`, a backslash and a letter such as `\\t` can stand for a character.
+pub(super) fn separator(map: &MapArray) -> Result<String> {
+    let text = find_option_with_alias(map, "sep", "delimiter").unwrap_or(",");
+    if text.is_empty() {
+        return exec_err!("Delimiter cannot be empty");
+    }
+    let mut separator = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        separator.push(match c {
+            '\\' => match chars.next() {
+                Some('t') => '\t',
+                Some('r') => '\r',
+                Some('b') => '\u{8}',
+                Some('f') => '\u{c}',
+                Some(c @ ('"' | '\'' | '\\')) => c,
+                _ => {
+                    return exec_err!(
+                        "[INVALID_DELIMITER_VALUE.UNSUPPORTED_SPECIAL_CHARACTER] Invalid value for delimiter. Unsupported special character for delimiter: {text}."
+                    );
+                }
+            },
+            c => c,
+        });
+    }
+    Ok(separator)
+}
+
 /// Rejects a structurally invalid options map (a NULL key or value) the way Spark does during
 /// map conversion, before any input row is evaluated.
 ///
@@ -221,11 +250,7 @@ pub(super) fn validate_options(map: &MapArray, function: CsvFunction) -> Result<
         }
     }
     // Spark reads `sep`, falling back to `delimiter`; only the value it would read is validated.
-    if let Some(value) = find_option_with_alias(map, "sep", "delimiter")
-        && value.is_empty()
-    {
-        return exec_err!("Delimiter cannot be empty");
-    }
+    separator(map)?;
     for option in INT_OPTIONS {
         if let Some(value) = find_option(map, option)
             && value.parse::<i32>().is_err()

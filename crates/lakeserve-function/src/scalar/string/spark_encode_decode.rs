@@ -98,6 +98,16 @@ impl ScalarUDFImpl for SparkEncode {
             return Ok(ColumnarValue::Scalar(ScalarValue::Binary(None)));
         }
 
+        // One value can be read with a column of character sets.
+        let expanded;
+        let first = match (first, second) {
+            (ColumnarValue::Scalar(value), ColumnarValue::Array(char_sets)) => {
+                expanded = ColumnarValue::Array(value.to_array_of_size(char_sets.len())?);
+                &expanded
+            }
+            _ => first,
+        };
+
         match (first, second) {
             (ColumnarValue::Scalar(scalar_string), ColumnarValue::Scalar(char_set)) => {
                 match (scalar_string, char_set) {
@@ -356,6 +366,16 @@ impl ScalarUDFImpl for SparkDecode {
         ) {
             return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
         }
+
+        // One value can be read with a column of character sets.
+        let expanded;
+        let first = match (first, second) {
+            (ColumnarValue::Scalar(value), ColumnarValue::Array(char_sets)) => {
+                expanded = ColumnarValue::Array(value.to_array_of_size(char_sets.len())?);
+                &expanded
+            }
+            _ => first,
+        };
 
         match (first, second) {
             (ColumnarValue::Scalar(scalar_bytes), ColumnarValue::Scalar(char_set)) => {

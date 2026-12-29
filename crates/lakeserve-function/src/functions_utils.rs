@@ -1,7 +1,9 @@
 /// [Credit]: <https://github.com/apache/datafusion/blob/e6e1eb229440591263c82bb2b913a4d5a16f9b70/datafusion/functions/src/utils.rs>
 use std::sync::Arc;
 
-use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, UInt32Array, new_null_array};
+use datafusion::arrow::compute::{cast, interleave};
+use datafusion::arrow::datatypes::DataType;
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::function::Hint;
 use datafusion_expr::{ColumnarValue, ScalarFunctionImplementation};
@@ -51,6 +53,45 @@ where
             result.map(ColumnarValue::Array)
         }
     })
+}
+
+/// Evaluates a function that is made for one name, such as a unit or a path, for a column of names.
+/// `evaluate` gets each distinct name with the rows that have it. A row without a name is NULL.
+pub(crate) fn evaluate_by_name(
+    names: &ArrayRef,
+    data_type: &DataType,
+    mut evaluate: impl FnMut(&str, &UInt32Array) -> Result<ArrayRef>,
+) -> Result<ArrayRef> {
+    let names = cast(names, &DataType::Utf8View)?;
+    let names = names.as_string_view();
+    let mut groups = Vec::<(&str, Vec<u32>)>::new();
+    let mut group_of = HashMap::new();
+    // The array and the row in it of each value. The first array has the NULL.
+    let mut places = Vec::with_capacity(names.len());
+    for (row, name) in names.iter().enumerate() {
+        let Some(name) = name else {
+            places.push((0, 0));
+            continue;
+        };
+        let group = *group_of.entry(name).or_insert_with(|| {
+            groups.push((name, vec![]));
+            groups.len() - 1
+        });
+        places.push((group + 1, groups[group].1.len()));
+        groups[group].1.push(row as u32);
+    }
+    let values = groups
+        .into_iter()
+        .map(|(name, rows)| evaluate(name, &UInt32Array::from(rows)))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(first) = values.first() else {
+        return Ok(new_null_array(data_type, names.len()));
+    };
+    let null = new_null_array(first.data_type(), 1);
+    let arrays = std::iter::once(null.as_ref())
+        .chain(values.iter().map(|values| values.as_ref()))
+        .collect::<Vec<_>>();
+    Ok(interleave(&arrays, &places)?)
 }
 
 /// Cap on memoized entries. A compiled `Regex` holds roughly 75 KiB once

@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
@@ -18,7 +19,7 @@ use object_store::{
     ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, RenameOptions, Result, UploadPart,
 };
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
 use super::completion::Partial;
 use super::fetch::{FetchFor, Started};
@@ -78,6 +79,59 @@ pub struct BlockCacheObjectStore {
     pub(super) peers: bool,
     /// Whether the reader is fetching selected rows. See [`Self::for_selected_rows`].
     pub(super) selective: bool,
+    /// Probes learning an object's version, shared by readers of this store.
+    pub(super) learning: Arc<ColdProbes>,
+}
+
+/// Before the first reply supplies an entity tag there is no block key to join.
+/// Only wait for the same store request. Readers of other slices run in parallel.
+type ProbeKey = (Path, RangeInclusive<u64>);
+
+#[derive(Debug, Default)]
+pub(super) struct ColdProbes {
+    pending: Mutex<HashMap<ProbeKey, Option<Arc<Notify>>>>,
+    // Skip the lock on hits when there are no first reads.
+    active: AtomicBool,
+}
+
+struct Learning<'a> {
+    probes: &'a ColdProbes,
+    key: ProbeKey,
+}
+
+impl ColdProbes {
+    async fn join(&self, key: ProbeKey, start: bool) -> Option<Learning<'_>> {
+        let wait = {
+            let mut probes = lock(&self.pending);
+            if let Some(waiters) = probes.get_mut(&key) {
+                Arc::clone(waiters.get_or_insert_with(Arc::default)).notified_owned()
+            } else if start {
+                self.active.store(true, Ordering::Relaxed);
+                probes.insert(key.clone(), None);
+                return Some(Learning { probes: self, key });
+            } else {
+                return None;
+            }
+        };
+        wait.await;
+        None
+    }
+}
+
+impl Drop for Learning<'_> {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut probes = lock(&self.probes.pending);
+            let waiters = probes.remove(&self.key);
+            if probes.is_empty() {
+                self.probes.active.store(false, Ordering::Relaxed);
+            }
+            waiters
+        };
+        if let Some(Some(waiters)) = waiters {
+            waiters.notify_waiters();
+        }
+    }
 }
 
 /// The units of an object that the request that learned the object fetched: `unit`s from
@@ -172,6 +226,7 @@ impl BlockCacheObjectStore {
             fill: true,
             peers: true,
             selective: false,
+            learning: Arc::default(),
         }
     }
 
@@ -512,7 +567,19 @@ impl BlockCacheObjectStore {
         range: &Range<u64>,
         probe: bool,
     ) -> Result<(Arc<Object>, Option<Learned>)> {
-        if let Some(object) = self.known(location, files).await {
+        let known = self.known(location, files).await;
+        // Planning and the filter sample can open the same footer together.
+        // Even after the headers supply a version, the body may still be in flight.
+        // Wait for the same slices, then check the version again. A failed or
+        // cancelled read leaves the next reader free to fetch.
+        let _learning;
+        if probe && self.fill && (known.is_none() || self.learning.active.load(Ordering::Relaxed)) {
+            let key = (location.clone(), Unit::Slice.of(range));
+            _learning = self.learning.join(key, known.is_none()).await;
+            if let Some(object) = self.cache.known(&self.location_key(location)) {
+                return Ok((object, None));
+            }
+        } else if let Some(object) = known {
             return Ok((object, None));
         }
         let block = range.start / BLOCK_SIZE;

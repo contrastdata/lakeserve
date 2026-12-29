@@ -406,7 +406,8 @@ fn moved(ledgers: &[Ledger]) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_row_is_read_once_while_a_slow_worker_gives_up_pieces() {
-    let delays = [Duration::from_millis(15), Duration::ZERO, Duration::ZERO];
+    // Slow enough that moving a piece pays even where other work slows the other workers too.
+    let delays = [Duration::from_millis(100), Duration::ZERO, Duration::ZERO];
     let files = files_for(delays.len());
     let servers = Servers::new(b"steer-rows", &delays, files).await;
     let plan = Arc::new(CoalescePartitionsExec::new(servers.scan()));

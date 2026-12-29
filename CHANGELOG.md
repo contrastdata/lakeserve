@@ -170,6 +170,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
+
+- `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
+
+- `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
+
+- `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
+  or another expression as their default.
+
 - A server short of memory with some twenty or more queries running could panic while it chose
   which of them to take memory back from, failing the query that asked. If the memory governor's
   own thread panicked, the server ran without it until it was restarted.
@@ -177,6 +186,47 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Queries with `ORDER BY` and `OFFSET` but no `LIMIT` keep their order when converting
   columns after skipping rows. Batches could arrive out of order and leave gaps or
   repeat rows when a client read the result a page at a time.
+
+- `from_json`, `from_csv` and `from_xml` read text as Spark does. A value of another type leaves
+  its field NULL, where `from_csv` failed the query. CSV keeps the spaces around a value, reads
+  quotes and escapes, and no longer ignores the options `quote`, `escape`, `comment`, `nullValue`,
+  `emptyValue`, `nanValue`, `positiveInf`, `negativeInf`, `mode` and `columnNameOfCorruptRecord`.
+  XML matches names in any case, keeps the last of a repeated element and reads maps. A schema
+  with a `NOT NULL` field no longer crashes `from_json`, and one with a VARIANT field or a map
+  whose keys are not strings is refused when the query is planned.
+
+- A string with a time after its date, such as `2024-01-02T03:04:05`, is cast to a DATE. It failed
+  the query, or was NULL with `try_cast`.
+
+- BINARY values in an array, map or struct are cast to a STRING as their text, not as hex bytes.
+
+- `from_json`, `from_csv`, `from_xml`, `to_json`, `to_csv` and `to_xml` with a column in their
+  options used the options of the first row for every row of a batch. They are refused when the
+  query is planned, as in Spark.
+
+- `to_char` with a column of formats used the first one for every row of a batch. It is refused when
+  the query is planned, as in Spark.
+
+- `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
+  It is 1 or 0 for each row.
+
+- `date_trunc`, `sha2`, `encode`, `decode` and `variant_get` accept a column for the unit, length,
+  character set or path. `sha2` with another length is NULL.
+
+- One value that `try_to_binary` could not read made it return NULL for every row of its batch.
+
+- `to_number` and `try_to_number` check the text against the format as Spark does, and return the
+  decimal type of the format.
+
+- `parse_url` and `try_parse_url` return the parts of a URL as they are written, as Spark does.
+  They lowered the case of the host, resolved `..`, left out a default port, returned no path for
+  `/` and decoded the parameters of a query. A NULL parameter name returned the whole query.
+
+- `unhex`, `conv`, `str_to_map`, `array_except`, `array_union`, `array_intersect` and
+  `arrays_overlap` failed on some string or array columns of a table, though they worked on
+  literals, and so did `to_char` with `hex`, `st_geogfromwkb` and `st_geomfromwkb` on BINARY
+  columns. `json_array_length` of an object, `is_valid_utf8` of a NULL and `array_insert` at a NULL
+  position are NULL.
 
 - `from_json`, `from_csv`, `from_xml`, `to_number` and `try_to_number` no longer fail when a filter
   leaves a batch without rows. `SELECT from_json(v, 'a INT') FROM t WHERE ...` reported a missing
@@ -408,6 +458,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects
   fail with its error classes. These queries were rejected as not implemented.
 
+- Queries over strings that repeat within a batch of rows work once on each string: `LIKE`,
+  the functions with a regular expression, `length`, and `count(*)` grouped by one string column.
+  The rows have to share the string in memory, as those of a dictionary-encoded Parquet page do.
+  Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
+  and take less memory.
+
 - `POST /v1/traces` takes traces from OpenTelemetry's SDKs and Collector (OTLP over HTTP) and
   writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The
   first request creates `otel_traces`. Table formats can supply rows of their own. See
@@ -504,6 +560,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- When planning an Iceberg scan and sampling its filter need the same part of a Parquet
+  footer at the same time, the disk block cache can fetch it once, even on the first read
+  of that file. This saves requests to object storage.
+
 - Small queries take less CPU time. With `lakeserve.reuse.enabled`, planning wrote all of a
   session's 300 or so options as text up to twice for each scan of an Iceberg table. On a
   cluster, the coordinator and the workers did so again for each query, and the workers
@@ -513,6 +573,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   a join, now fetches it from S3 in twice as many streams when the query runs alone there, as a
   single server already did. Four of six joins over a table of 183 files ran 12% to 42% faster on
   their first run, and the other two showed no clear change.
+
+- Joins between small Iceberg tables pass on what a filter keeps. When the filter of one small
+  table leaves a narrow range of a join key, such as the weeks of a year, the small tables that
+  inner joins hold equal to it read only that range, and joins with large tables are planned by the
+  rows left. On data with the proportions of TPC-DS SF 1000, q72 took a third of the time, and a
+  seventh on its second run on four workers. See
+  [Filters on small tables](docs/performance-tuning.md#filters-on-small-tables). Set
+  `lakeserve.optimizer.filter_sample_max_rows = 0` to turn it off.
 
 - Planning drops the columns of a view or CTE that the query never reads before the other
   analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105

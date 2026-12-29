@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, StringArray};
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_common::utils::take_function_args;
 use datafusion_common::{Result, internal_err};
 use datafusion_expr::function::Hint;
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
 use lakeserve_common::spec::{ARROW_MAP_KEY_FIELD_NAME, ARROW_MAP_VALUE_FIELD_NAME};
 
+use crate::functions_utils::StrMemo;
 use crate::scalar::map::utils::{
     map_from_keys_values_offsets_nulls, map_type_from_key_value_types,
 };
@@ -28,14 +29,7 @@ pub struct StrToMap {
 impl StrToMap {
     pub fn new(last_value_wins: bool) -> Self {
         Self {
-            signature: Signature::one_of(
-                vec![
-                    TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8, DataType::Utf8]),
-                    TypeSignature::Exact(vec![DataType::Utf8View, DataType::Utf8, DataType::Utf8]),
-                    TypeSignature::Exact(vec![DataType::LargeUtf8, DataType::Utf8, DataType::Utf8]),
-                ],
-                Volatility::Immutable,
-            ),
+            signature: Signature::exact(vec![DataType::Utf8; 3], Volatility::Immutable),
             last_value_wins,
         }
     }
@@ -108,23 +102,30 @@ fn str_to_map_inner(args: &[ArrayRef], last_value_wins: bool) -> Result<ArrayRef
             let mut keys = Vec::with_capacity(result_row_cnt);
             let mut values = Vec::with_capacity(result_row_cnt);
 
-            let key_value_delim_scalar = (key_value_delim_strs.len() == 1
-                && key_value_delim_strs.is_valid(0))
-            .then(|| parse_regex(key_value_delim_strs.value(0)))
-            .transpose()?;
+            // A constant delimiter arrives once, a column with one value for each row.
+            let constant = key_value_delim_strs.len() == 1;
+            // A row without a delimiter has no map. Its pairs are read for their offsets only.
+            let nulls = if !constant {
+                NullBuffer::union(pair_lists.nulls(), key_value_delim_strs.nulls())
+            } else if key_value_delim_strs.is_null(0) {
+                Some(NullBuffer::new_null(pair_lists.len()))
+            } else {
+                pair_lists.nulls().cloned()
+            };
+            let mut delims = StrMemo::new();
 
             for rn in 0..pair_offsets.len() - 1 {
                 if pair_lists.is_null(rn) {
                     continue;
                 }
-                let key_value_delim = key_value_delim_scalar.as_ref().map_or_else(
-                    || parse_regex(key_value_delim_strs.value(rn)),
-                    |delim| Ok(delim.clone()),
+                let key_value_delim = delims.get_or_try_insert_ref(
+                    key_value_delim_strs.value(if constant { 0 } else { rn }),
+                    parse_regex,
                 )?;
 
                 for pair_rn in pair_offsets[rn]..pair_offsets[rn + 1] {
                     let pair = pair_strs.value(pair_rn as usize);
-                    let key_value = split_to_array(pair, &key_value_delim, 2)?;
+                    let key_value = split_to_array(pair, key_value_delim, 2)?;
                     keys.push(key_value.first().cloned().flatten());
                     values.push(key_value.get(1).cloned().flatten());
                 }
@@ -135,7 +136,7 @@ fn str_to_map_inner(args: &[ArrayRef], last_value_wins: bool) -> Result<ArrayRef
                     Arc::new(Field::new(name, DataType::Utf8, nullable)),
                     pair_lists.offsets().clone(),
                     Arc::new(StringArray::from_iter(values)),
-                    pair_lists.nulls().cloned(),
+                    nulls.clone(),
                 ))
             };
 
