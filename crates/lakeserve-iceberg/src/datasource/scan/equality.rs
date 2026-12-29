@@ -41,6 +41,9 @@ use crate::spec::{DataFile, PrimitiveLiteral};
 // expression can still supply a useful independent conjunct.
 const MAX_TERMS: usize = 16;
 
+/// The clauses of one file whose posting lists are read and decoded at the same time.
+const CLAUSES: usize = 4;
+
 /// Bit i proves every physical row passes conjunct i of the planned
 /// pushdown filters. These are immutable manifest facts, independent of
 /// which clauses the current reader can answer from a companion.
@@ -233,6 +236,25 @@ impl Clause {
             terms,
             nested: (!formula.disjunction()).then_some(formula),
             exclude,
+        })
+    }
+
+    /// Waits for the posting lists of `group`, the matches of this clause's terms in one file,
+    /// and decodes the rows that pass the clause.
+    async fn selection(&self, group: Vec<inverted::Matches>, bound: usize) -> Option<RowSelection> {
+        let selection = if let Some(formula) = &self.nested {
+            let mut lists = Vec::with_capacity(group.len());
+            for term in group {
+                lists.push(term.selection().await?);
+            }
+            formula.evaluate(&lists)
+        } else {
+            inverted::Matches::union(group, bound).await?
+        };
+        Some(if self.exclude {
+            complement(selection)
+        } else {
+            selection
         })
     }
 
@@ -916,20 +938,16 @@ impl EqualityLookup {
                 clause.nested.is_none() && group.iter().all(inverted::Matches::compact_posting)
             });
         let _permit = budget.decode_permit(hits, compact_count).await?;
-        let mut result: Option<RowSelection> = None;
+        // Overlap up to four clauses, in order: stopping at the first empty intersection drops the
+        // later ones.
+        let mut selections = Vec::with_capacity(groups.len());
         for (bound, clause, group) in groups {
-            let mut selection = if let Some(formula) = &clause.nested {
-                let mut lists = Vec::with_capacity(group.len());
-                for term in group {
-                    lists.push(term.selection().await?);
-                }
-                formula.evaluate(&lists)
-            } else {
-                inverted::Matches::union(group, bound).await?
-            };
-            if clause.exclude {
-                selection = complement(selection);
-            }
+            selections.push(clause.selection(group, bound));
+        }
+        let mut selections = stream::iter(selections).buffered(CLAUSES);
+        let mut result: Option<RowSelection> = None;
+        while let Some(selection) = selections.next().await {
+            let selection = selection?;
             let combined = match result {
                 Some(left) => left.intersection(&selection),
                 None => selection,

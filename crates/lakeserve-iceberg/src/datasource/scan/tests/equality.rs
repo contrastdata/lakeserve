@@ -1245,6 +1245,66 @@ async fn a_missing_conjunct_avoids_even_the_first_terms_postings() -> Result<()>
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn required_words_of_a_file_read_their_postings_in_one_wave() -> Result<()> {
+    use std::time::Duration;
+
+    use datafusion::logical_expr::ScalarUDF;
+    use lakeserve_function::scalar::string::has_token::HasToken;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    let mut scan = traces()?;
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
+    // The numbered words keep the postings of "aaa", "even" and "zzz" on separate pages.
+    let messages: Vec<_> = (0..32768)
+        .map(|i| {
+            let words = ["aaa zzz", "aaa", "ccc", "mmm", "other", "", "", "zzz"][i % 8];
+            let parity = if i % 2 == 0 { "even" } else { "odd" };
+            format!("{words} {parity} b{i:05} j{i:05} t{i:05}")
+        })
+        .collect();
+    let values: Vec<_> = messages.iter().map(|v| Some(v.as_str())).collect();
+    let (file, _) = trace_file(&scan, &name(1), &values, 0)?;
+    let store = commit_data_files(
+        &mut scan,
+        &context,
+        PartitionSpec::unpartitioned_spec(),
+        vec![file.clone()],
+    )
+    .await?;
+    put_index(&store, &file, &values).await?;
+    let throttle = ThrottleConfig {
+        wait_get_per_call: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let slow = ThrottledStore::new(Arc::clone(&store.base), throttle);
+    let url = Url::parse(scan.table_uri()).map_err(crate::utils::external_error)?;
+    context.register_object_store(&url, Arc::new(slow));
+    let token =
+        |s: &str| ScalarUDF::from(HasToken::new()).call(vec![col("trace_id"), lit(s.to_owned())]);
+    let words = token("aaa").and(token("even")).and(token("zzz"));
+    let state = context.state();
+    // The absent word ends the first query after the dictionaries, so the second one finds
+    // everything but its postings in the caches.
+    for (filter, expected, wait) in [
+        (words.clone().and(token("absent")), 0, None),
+        (words, 4096, Some(Duration::from_millis(100))),
+    ] {
+        let start = tokio::time::Instant::now();
+        let plan = scan
+            .create_physical_plan(&state, Some(&vec![]), &[filter], None, None)
+            .await?;
+        let batches = collect(plan, state.task_ctx()).await?;
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(rows, expected);
+        if let Some(wait) = wait {
+            let elapsed = start.elapsed();
+            assert!((wait..wait * 3 / 2).contains(&elapsed), "{elapsed:?}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn distinct_scalar_alternatives_need_only_dictionary_counts() -> Result<()> {
     let mut scan = traces()?;
