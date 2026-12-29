@@ -4,10 +4,10 @@
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,20 +18,16 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 /// How long a server may take to start answering.
 const STARTUP: Duration = Duration::from_secs(120);
 
-/// A free address on this host, which no other test here gets. Its port is free until a server
-/// listens on it, so the host may offer it again. Until the second server fails to listen, its
-/// test would talk to the first one.
-fn free_address() -> SocketAddr {
-    static TAKEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
-    loop {
-        let address = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        if TAKEN.lock().unwrap().insert(address.port()) {
-            return address;
-        }
-    }
+/// A port of the server's choice on this host. A port that the test chose, free until the server
+/// listens on it, may by then belong to another server or to a client's connection.
+const ANY_PORT: &str = "127.0.0.1:0";
+
+/// The address that a server whose log is `log` says its `endpoint` listens on.
+fn listening(log: &str, endpoint: &str) -> Option<SocketAddr> {
+    let message = format!("] {endpoint} endpoint listening on ");
+    log.split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
+        .find_map(|line| line.split_once(&message)?.1.parse().ok())
 }
 
 /// A running coordinator with PostgreSQL and HTTP endpoints.
@@ -39,6 +35,9 @@ struct Server {
     child: Child,
     pg: SocketAddr,
     http: SocketAddr,
+    /// The log of this process, after those of the servers before it.
+    log: PathBuf,
+    log_start: usize,
 }
 
 impl Server {
@@ -49,39 +48,56 @@ impl Server {
     }
 
     async fn spawn(mut command: Command, log: &Path) -> Self {
-        let (spark, pg, http) = (free_address(), free_address(), free_address());
-        let log = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(log)
             .unwrap();
+        let log_start = file.metadata().unwrap().len() as usize;
         let child = command
-            .arg("--address")
-            .arg(spark.to_string())
-            .arg("--http-address")
-            .arg(http.to_string())
-            .arg("--pg-address")
-            .arg(pg.to_string())
+            .args(["--address", ANY_PORT])
+            .args(["--http-address", ANY_PORT])
+            .args(["--pg-address", ANY_PORT])
             .env("LAKESERVE_INSERT__INTERVAL_MS", "200")
+            .env("RUST_LOG", "info")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(log)
+            .stderr(file)
             .spawn()
             .unwrap();
-        let mut server = Self { child, pg, http };
+        let unknown = SocketAddr::from(([127, 0, 0, 1], 0));
+        let mut server = Self {
+            child,
+            pg: unknown,
+            http: unknown,
+            log: log.to_path_buf(),
+            log_start,
+        };
         let started = Instant::now();
         loop {
             if let Some(status) = server.child.try_wait().unwrap() {
-                panic!("the server exited at startup: {status}");
+                panic!("the server exited at startup: {status}\n{}", server.log());
             }
-            if let Ok(client) = try_connect(pg).await
+            let log = server.log();
+            if let (Some(pg), Some(http)) = (listening(&log, "PostgreSQL"), listening(&log, "HTTP"))
+                && let Ok(client) = try_connect(pg).await
                 && client.simple_query("SELECT 1").await.is_ok()
             {
+                (server.pg, server.http) = (pg, http);
                 return server;
             }
-            assert!(started.elapsed() < STARTUP, "the server did not start");
+            assert!(
+                started.elapsed() < STARTUP,
+                "the server did not start\n{log}"
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// What the server has logged.
+    fn log(&self) -> String {
+        let log = std::fs::read(&self.log).unwrap();
+        String::from_utf8_lossy(&log[self.log_start..]).into_owned()
     }
 
     /// Kills the server as a crash would, with no chance to commit what it holds.
@@ -377,15 +393,24 @@ async fn check_shutdown(staged: bool) {
         warehouse.display()
     );
     std::fs::write(&config, settings).unwrap();
-    let metrics = free_address();
     let mut command = Command::new(env!("CARGO_BIN_EXE_lakeserve"));
     command
         .arg("--config")
         .arg(config)
         .arg("coordinator")
-        .arg("--metrics-address")
-        .arg(metrics.to_string());
+        .args(["--metrics-address", ANY_PORT]);
     let mut server = Server::spawn(command, &dir.path().join("server.log")).await;
+    // Its own task listens on this one, maybe after the server answers.
+    let metrics = tokio::time::timeout(STARTUP, async {
+        loop {
+            if let Some(address) = listening(&server.log(), "metrics") {
+                break address;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the metrics endpoint did not listen");
     let client = try_connect(server.pg).await.unwrap();
     let write = if staged {
         ", 'lakeserve.ingest.write-bytes'='1'"
