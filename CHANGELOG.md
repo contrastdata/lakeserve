@@ -585,6 +585,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   one for a query that is repeated and one for many that take turns, and follows the one that
   saves more. See [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches).
 
+- On a cluster whose workers do not read one another's caches, such as one over local files, a
+  stage that reads a few file ranges is divided more evenly. One worker could take up to half a
+  range more than the 1.25 shares that `lakeserve.distributed.fanout_load_bound` stands for, such
+  as three ranges of four, and the query waited for it.
+
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read
   of that file. This saves requests to object storage.
