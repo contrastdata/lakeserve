@@ -8,7 +8,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, ParquetFileMetrics, ParquetFilePrefetch, ParquetFileReader,
-    ParquetFileReaderFactory, ParquetRowSelection, PrefetchReach,
+    ParquetFileReaderFactory, ParquetRowSelection, PrefetchReach, ScanStop,
 };
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::cache::condition_cache::ConditionCache;
@@ -23,7 +23,7 @@ use futures::future::BoxFuture;
 use lakeserve_common_datafusion::scan::{
     LocalParquetReaderFactory, MetadataReads, ParquetReaderFactoryProvider, ProbeRead,
 };
-use lakeserve_memory::ScanGate;
+use lakeserve_memory::{QueryMemory, ScanGate};
 use object_store::path::Path;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
 
@@ -118,6 +118,21 @@ impl BlockCache {
     }
 }
 
+/// Stops a scan once the query it reads for is over.
+#[derive(Debug)]
+struct QueryOver(Arc<QueryMemory>);
+
+impl ScanStop for QueryOver {
+    fn is_stopped(&self) -> bool {
+        self.0.is_over()
+    }
+}
+
+/// The stop of the scans of the query that this thread works for, if any.
+fn query_over() -> Option<Arc<dyn ScanStop>> {
+    Some(Arc::new(QueryOver(lakeserve_memory::current()?)))
+}
+
 #[derive(Debug)]
 struct MemoryReaderFactory {
     inner: CachedParquetFileReaderFactory,
@@ -163,6 +178,10 @@ impl ParquetFileReaderFactory for MemoryReaderFactory {
             _ => &self.inner,
         };
         reader.create_reader(partition_index, file, metadata_size_hint, metrics)
+    }
+
+    fn scan_stop(&self) -> Option<Arc<dyn ScanStop>> {
+        query_over()
     }
 
     fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
@@ -235,6 +254,10 @@ impl ParquetFileReaderFactory for PrefetchingReaderFactory {
             metadata_cache: Arc::clone(&self.metadata_cache),
             metadata_size_hint,
         }))
+    }
+
+    fn scan_stop(&self) -> Option<Arc<dyn ScanStop>> {
+        query_over()
     }
 
     fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
@@ -464,6 +487,20 @@ mod tests {
     use super::*;
     use crate::block_cache::{BLOCK_SIZE, BlockCacheConfig, BlockCacheDiskConfig};
     use crate::counting::{CountingObjectStore, ObjectStoreCounters};
+
+    #[test]
+    fn a_scan_stops_once_the_query_that_opened_it_is_over() {
+        assert!(query_over().is_none());
+        let stop_of =
+            |query: &Arc<QueryMemory>| lakeserve_memory::in_scope(query, query_over).unwrap();
+        let (ended, cancelled, running) =
+            (QueryMemory::new(), QueryMemory::new(), QueryMemory::new());
+        let stops = [&ended, &cancelled, &running].map(stop_of);
+        assert!(stops.iter().all(|stop| !stop.is_stopped()));
+        ended.end();
+        cancelled.cancel();
+        assert_eq!(stops.map(|stop| stop.is_stopped()), [true, true, false]);
+    }
 
     /// A file of six row groups of 1000 rows, each about 2.5 MB: column `a` counts the rows, and
     /// column `b` holds 2500 bytes of each row.
@@ -1049,11 +1086,26 @@ mod tests {
 
     #[tokio::test]
     async fn local_scans_share_pages_across_readers_until_the_file_is_replaced() {
+        share_pages_until_the_file_is_replaced(|meta| meta).await;
+    }
+
+    /// An Iceberg scan knows its files' names and sizes only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_scans_share_pages_of_files_that_a_manifest_names() {
+        share_pages_until_the_file_is_replaced(|meta| ObjectMeta {
+            last_modified: chrono::DateTime::UNIX_EPOCH,
+            e_tag: None,
+            ..meta
+        })
+        .await;
+    }
+
+    async fn share_pages_until_the_file_is_replaced(known: fn(ObjectMeta) -> ObjectMeta) {
         let (schema, file) = zstd_file();
         let dir = tempfile::tempdir().unwrap();
-        let store: Arc<dyn ObjectStore> =
-            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
-        let path = Path::from("t.parquet");
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+        let path = Path::from_absolute_path(dir.path().join("t.parquet")).unwrap();
         store.put(&path, file.clone().into()).await.unwrap();
         let ctx = SessionContext::new();
         let conditions = Arc::new(ConditionCache::new(1 << 20));
@@ -1073,7 +1125,7 @@ mod tests {
                 ParquetSource::new(Arc::clone(&schema)).with_parquet_file_reader_factory(factory);
             let config =
                 FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
-                    .with_file(PartitionedFile::from(meta))
+                    .with_file(PartitionedFile::from(known(meta)))
                     .build();
             collect(DataSourceExec::from_data_source(config), ctx.task_ctx())
         };

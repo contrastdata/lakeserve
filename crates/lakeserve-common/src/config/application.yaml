@@ -21,6 +21,16 @@
     several times, on both nodes. `0` keeps the kernel's default.
   experimental: true
 
+- key: runtime.interactive_slice_us
+  type: number
+  default: "100"
+  description: |
+    Time slice in microseconds requested by primary and interactive operator worker threads.
+    On Linux with EEVDF slice support a short slice helps a waking worker run sooner while
+    a long scan occupies the CPUs. Background queries and blocking pools keep their own
+    scheduling. Set to zero to keep the kernel's default for interactive workers.
+  experimental: true
+
 - key: runtime.read_http_urls
   type: boolean
   default: "false"
@@ -613,8 +623,9 @@
   default: "true"
   description: |
     Allow a single-process server to share decompressed pages of immutable local Parquet
-    files with an entity tag. Requires parquet.decompressed_pages.enabled. Local scans can
-    retain a bounded amount of data on first read so the next scan can save decompression.
+    files, including those of Iceberg tables. Requires parquet.decompressed_pages.enabled.
+    Local scans can retain a bounded amount of data on first read so the next scan can save
+    decompression.
     They share the remote page budget and work with the disk block cache disabled.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
@@ -627,6 +638,27 @@
     quarter of the server's memory.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: false
+
+- key: parquet.decoded_batches.enabled
+  type: boolean
+  default: "true"
+  description: |
+    Keep decoded columns of immutable local Parquet files in memory on a single-process server, so
+    that later scans neither read nor decode them: from their first read while the cache is less
+    than half full, then from their second recent one. Requires
+    parquet.decompressed_pages.enabled and parquet.decompressed_pages.local. Nested columns are
+    not kept. The cache shrinks when the OS has to reread files and gives memory back to queries.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
+
+- key: parquet.decoded_batches.size_limit
+  type: number
+  default: "0"
+  description: |
+    The most memory in bytes the cache of decoded Parquet columns holds; `0` for a quarter of the
+    server's memory.
+    This setting can only be configured at startup and cannot be changed at runtime.
+  experimental: true
 
 - key: catalog.list
   type: array
@@ -860,6 +892,17 @@
     Workers take the coordinator's value.
   experimental: false
 
+- key: optimizer.skip_small_join_filters
+  type: boolean
+  default: "true"
+  description: |
+    Skip building dynamic join filters when every hash join collects its build on the left
+    and probes one whole local Parquet file of at most 64 KiB. Each probe must have no
+    scan predicate, an exact row count within one batch and at most 64 KiB of fixed-width
+    key columns. Nested loop joins keep the usual filter routing. Set to false to use the
+    session's join filtering policy without this size check.
+  experimental: true
+
 - key: optimizer.hash_join_key_summary_pushdown
   type: boolean
   default: "true"
@@ -870,6 +913,19 @@
     summaries only where a scan its filter reaches has files whose bounds on the key tell them
     apart, as when a table is sorted, clustered or partitioned by it, and only as fine as that
     scan's pages; elsewhere it computes none. Workers take the coordinator's value.
+  experimental: false
+
+- key: optimizer.scan_read_weight
+  type: number
+  default: "0"
+  description: |
+    The cost the join reorder gives each row a scan reads, against 0.1 for each row a join probes.
+    A join whose build keys lie in a narrow range passes their bounds to the scans of its probe
+    side, which skip the files and row groups whose bounds of the key lie outside it, as a fact
+    table clustered by date does for a few days of dates. With a positive weight, the reorder
+    counts the rows such a join saves its probe side from reading, from the bounds of the files
+    planning listed, and so puts that join where its filter reaches the scan it prunes.
+    The default, `0`, leaves scans unpriced; `0.1` prices a row read as one probed.
   experimental: false
 
 - key: spark.session_timeout_secs
@@ -918,6 +974,19 @@
     run, and waits up to 10 seconds more for failed writes to delete their files and abort their
     uploads before it exits. Allow for both in the time a service manager gives the process to
     stop before it kills it.
+  experimental: true
+
+- key: spark.response_compression
+  type: string
+  default: "auto"
+  description: |
+    Whether to compress query results and other responses with gzip or Zstandard for Spark Connect
+    clients that accept it, as PySpark always does: `always`, `never` or `auto`. Compression keeps
+    one core busy for each result and sends far fewer bytes a second than a fast network takes, so
+    `auto` compresses only for clients outside the machine and its private networks, and for those
+    that a proxy forwards with a `Forwarded` or `X-Forwarded-For` header. Set `always` when
+    clients with private addresses are on slow networks, such as a VPN, or when a proxy that adds
+    neither header serves them.
   experimental: true
 
 - key: insert.adaptive

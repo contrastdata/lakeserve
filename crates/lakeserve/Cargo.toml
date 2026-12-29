@@ -61,6 +61,7 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 lakeserve-catalog-memory = { path = "../lakeserve-catalog-memory" }
+lakeserve-logical-plan = { path = "../lakeserve-logical-plan" }
 figment = { workspace = true, features = ["test"] }
 futures = { workspace = true }
 tokio-postgres = { workspace = true }

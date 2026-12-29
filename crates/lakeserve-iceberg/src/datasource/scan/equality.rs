@@ -3,6 +3,7 @@
 //! scan can discharge the probed conjunct before projecting Parquet columns.
 
 mod limit;
+mod pattern;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -72,6 +73,25 @@ impl ManifestMatches {
 struct Needle {
     field_id: i32,
     lookup: inverted::Lookup,
+}
+
+impl Needle {
+    async fn probe(
+        &self,
+        reader: &inverted::Reader<'_>,
+        budget: &ProbeBudget,
+    ) -> Option<inverted::Matches> {
+        // Dictionary scans can hold a large buffer. Release the slot
+        // before the same file asks for a slot to decode its postings.
+        let _permit = if self.lookup.scans_dictionary() {
+            budget.decode_permit(None, false).await?
+        } else {
+            None
+        };
+        reader
+            .probe_with_budget(self.field_id, &self.lookup, &budget.broad_patterns)
+            .await
+    }
 }
 
 fn positive_leaf(predicate: &Predicate, field: IndexedField) -> Option<Needle> {
@@ -268,6 +288,9 @@ pub(super) struct ProbeBudget {
     // A file can hold a mask while it waits for subsequent terms.
     // Limit large in-flight decodes separately from retained selections.
     large_decodes: Semaphore,
+    // One pattern per file. Short-circuit repeated overflows in this
+    // execution only, without penalizing a new query or another snapshot.
+    broad_patterns: AtomicUsize,
 }
 
 impl ProbeBudget {
@@ -277,6 +300,7 @@ impl ProbeBudget {
             remaining_bytes: AtomicUsize::new(RequiredRowSelection::MAX_BYTES),
             // Two permits per large decode, one for a compact count.
             large_decodes: Semaphore::new(8),
+            broad_patterns: AtomicUsize::new(0),
         }
     }
 
@@ -367,6 +391,15 @@ impl IcebergScan {
         }
     }
 
+    // Only scans with a declared text index can take responsibility
+    // for a new pattern filter. Every fallback still evaluates the full
+    // expression in SQL. Metadata-only operations remain unchanged.
+    pub(super) fn has_pattern_lookup(&self, expr: &Expr) -> bool {
+        self.index_config
+            .as_ref()
+            .is_some_and(|index| pattern::needle(&self.schema, index, expr).is_some())
+    }
+
     /// A cold scan may benefit from proving a whole conjunct before
     /// opening any data files. This is a planning hint only. The actual
     /// probe still verifies coverage, type, and the physical pushdowns.
@@ -376,6 +409,7 @@ impl IcebergScan {
         };
         filters.iter().flat_map(split_conjunction).any(|expr| {
             Clause::new(&Predicate::new(&self.schema, expr), index).is_some_and(|c| !c.exclude)
+                || self.has_pattern_lookup(expr)
         })
     }
 
@@ -424,10 +458,26 @@ impl IcebergScan {
                 clauses.push(clause);
             }
         }
+        // An OR of point misses can still rule out the whole file before
+        // the more expensive, single-needle pattern needs a dictionary.
+        clauses.sort_unstable_by_key(|c| c.terms.len());
+        // Point and prefix probes have priority. At most one remaining
+        // conjunct may expand over the full dictionary.
+        if remaining != 0
+            && prefixes != 0
+            && let Some(needle) = pattern::select(&self.schema, config, &mut residual)
+        {
+            remaining -= 1;
+            prefixes -= 1;
+            clauses.push(Clause {
+                terms: vec![needle],
+                exclude: false,
+                nested: None,
+            });
+        }
         if clauses.is_empty() {
             return None;
         }
-        clauses.sort_unstable_by_key(|c| c.terms.len());
         // Missing tokens include NULL rows. Only subtract from a positive
         // token match on the very same field, which proves it is non-null.
         // Never subtract approximate whole-value matches or prefixes.
@@ -521,27 +571,48 @@ impl EqualityLookup {
         filters: &[Expr],
         concurrency: usize,
         deadline: Instant,
+        limit: Option<usize>,
     ) -> Option<usize> {
         let required = ManifestMatches::required(filters, self.residual.as_ref()?)?;
         let budget = &ProbeBudget::new(deadline);
         let mut counts = vec![None; files.len()];
-        stream::iter(files.iter_mut().zip(&mut counts))
-            .for_each_concurrent(concurrency.max(1), |(file, count)| async move {
-                // A posting count is physical. A file with position deletes
-                // still needs its mask intersected with live rows by Parquet.
-                let proven = required == 0
-                    || file
-                        .extensions
-                        .get::<ManifestMatches>()
-                        .is_some_and(|bits| bits.0 & required == required);
-                let physical = proven && !file.extensions.contains::<DeferredParquetRowSelection>();
-                *count = self.probe_file(store, file, budget, physical).await;
-            })
-            .await;
-        let total = counts
-            .iter()
-            .flatten()
-            .try_fold(0usize, |sum, &n| sum.checked_add(n))?;
+        // For a small projection of constants, a proven count already
+        // satisfies LIMIT. Probe in the same growing waves as row
+        // selections. If the first file provides no proven hits, use
+        // normal concurrency for the rest so misses pay one extra wave
+        // at most. Unresolved files never contribute to the proof.
+        let target = limit.filter(|n| required == 0 && (1..=SMALL_LIMIT).contains(n));
+        let mut total = 0usize;
+        let mut start = 0;
+        while start < files.len() {
+            let end = if target.is_some() && (start == 0 || total != 0) {
+                (start * 2 + 1).min(files.len())
+            } else {
+                files.len()
+            };
+            stream::iter(files[start..end].iter_mut().zip(&mut counts[start..end]))
+                .for_each_concurrent(concurrency.max(1), |(file, count)| async move {
+                    // A posting count is physical. A file with position deletes
+                    // still needs its mask intersected with live rows by Parquet.
+                    let proven = required == 0
+                        || file
+                            .extensions
+                            .get::<ManifestMatches>()
+                            .is_some_and(|bits| bits.0 & required == required);
+                    let physical =
+                        proven && !file.extensions.contains::<DeferredParquetRowSelection>();
+                    *count = self.probe_file(store, file, budget, physical).await;
+                })
+                .await;
+            total = counts[start..end]
+                .iter()
+                .flatten()
+                .try_fold(total, |sum, &n| sum.checked_add(n))?;
+            if target.is_some_and(|n| total >= n) {
+                break;
+            }
+            start = end;
+        }
         self.counted
             .add(counts.iter().flatten().filter(|&&n| n != 0).count());
         let mut counts = counts.into_iter();
@@ -699,7 +770,7 @@ impl EqualityLookup {
         if self.clauses.len() == 1
             && let [needle] = first.terms.as_slice()
         {
-            let hits = reader.probe(needle.field_id, &needle.lookup).await?;
+            let hits = needle.probe(&reader, budget).await?;
             let recheck = hits.needs_recheck;
             if count_only
                 && !recheck
@@ -720,7 +791,7 @@ impl EqualityLookup {
         let mut groups = Vec::with_capacity(self.clauses.len());
         let mut covered = false;
         let mut recheck = false;
-        for clause in &self.clauses {
+        'clauses: for clause in &self.clauses {
             // Adding an index must not discard existing pruning on older
             // files. A complete AND conjunct is useful on its own. Never
             // take a subset of an OR group, and keep the full SQL filter.
@@ -736,7 +807,16 @@ impl EqualityLookup {
             let mut group = Vec::with_capacity(clause.terms.len());
             let mut bound = 0;
             for needle in &clause.terms {
-                let hits = reader.probe(needle.field_id, &needle.lookup).await?;
+                let Some(hits) = needle.probe(&reader, budget).await else {
+                    // Only a separate positive conjunct may scan the
+                    // dictionary. If it is too broad, keep earlier matches
+                    // as candidates and verify the full filter in SQL.
+                    if needle.lookup.scans_dictionary() && !groups.is_empty() {
+                        recheck = true;
+                        continue 'clauses;
+                    }
+                    return None;
+                };
                 recheck |= hits.needs_recheck;
                 match hits.count() {
                     Some(0) if clause.nested.is_none() => continue,
@@ -796,7 +876,7 @@ impl EqualityLookup {
             });
         let _permit = budget.decode_permit(hits, compact_count).await?;
         let mut result: Option<RowSelection> = None;
-        for (_, clause, group) in groups {
+        for (bound, clause, group) in groups {
             let mut selection = if let Some(formula) = &clause.nested {
                 let mut lists = Vec::with_capacity(group.len());
                 for term in group {
@@ -804,15 +884,7 @@ impl EqualityLookup {
                 }
                 formula.evaluate(&lists)
             } else {
-                let mut terms = group.into_iter();
-                let mut union = terms.next()?.selection().await?;
-                for term in terms {
-                    union = union.union(&term.selection().await?);
-                    if union.row_count() == rows {
-                        break;
-                    }
-                }
-                union
+                inverted::Matches::union(group, bound).await?
             };
             if clause.exclude {
                 selection = complement(selection);

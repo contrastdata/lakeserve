@@ -18,8 +18,10 @@ the plan runs.
   why with `#[expect(clippy::disallowed_methods, reason = "...")]`.
 - `JobRunner::classify` predicts where a plan runs. `planner::kept_here` holds the reasons a plan
   stays whole on the coordinator by design: no workers, scoped credentials, a small write, no table
-  files. Placement and classification share it, so a query the coordinator answers itself is
-  planned and placed that way.
+  files. Classification and placement first check for a [buffered Iceberg
+  writer](ingest.md#where-a-cluster-buffers) eligible for one worker. Its
+  coordinator streams the input and keeps the commit. The small write rule
+  still covers ordinary in-memory writes.
 
 ## Placement under load
 
@@ -150,6 +152,13 @@ workers as it runs (`lakeserve-distributed/src/steer/`):
   than their bytes, gives pieces up whatever the load, as the asker reads them in less time than
   it would; streams that end a little apart, as in any balanced scan, keep theirs while the
   cluster is busy. A piece a stream took stays.
+- Until a worker first reports, the coordinator estimates how long its queue will take from
+  the bytes assigned to it. On a selective scan, cached filters can let each stream cover
+  those bytes much faster than the default rate suggests. For the first 500 ms after that
+  worker starts, the coordinator uses the asker's higher measured rate for this estimate
+  if the asker would read the piece cold. A long enough queue can still justify a move.
+  A progress report replaces the estimate immediately. Setting `dynamic_scans_prior_rate`
+  to a non-default value keeps the configured rate until the first report.
 - Before recording the new placements, the coordinator looks up which workers previously read
   all the requested columns of each range. It prices each move as local if the asker did, as a
   peer read if the owner did and peer reads are enabled, and otherwise at the configured store
@@ -308,7 +317,9 @@ it held here and on the worker that held the most.
   coordinator only of the grants of its own queries.
 - Each worker's heartbeat (`WorkerRouting.memory`, `worker/routing.rs`) reports its free memory,
   room, budget, floor, the grants it holds and the grants that ended since its last report
-  with what their queries held, to each coordinator that sent it a grant. A heartbeat carries the
+  with what their queries held. A worker with a memory budget reports its capacity from the
+  first heartbeat. Otherwise a new worker can lose every placement to a worker already known
+  to fit the grant. Each coordinator sees only its own grant IDs. A heartbeat carries the
   cached builds whole too, so one goes out for memory alone at most every 100 ms: once a grant
   starts or ends or free memory moves by a 64th of the budget, and at least every second.
 - A grant counts against a worker until the worker's report shows it. A worker that does not

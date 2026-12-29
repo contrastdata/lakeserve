@@ -30,7 +30,9 @@ pub use crate::block_cache::{
     PeerStatus, cache_limit,
 };
 pub use crate::counting::{CountingObjectStore, ObjectStoreCounters};
-pub use crate::decompressed_pages::{DecompressedPages, DecompressedPagesStats};
+pub use crate::decompressed_pages::{
+    DecodedBatches, DecodedBatchesStats, DecompressedPages, DecompressedPagesStats,
+};
 pub use crate::parquet::parquet_reader_factory;
 
 /// The layers of a server's object stores: `counters` count the requests that S3 stores send,

@@ -27,8 +27,8 @@ use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
-use lakeserve_iceberg::producer::{Checkpoint, ProducerBatch, checkpoint};
 use lakeserve_plan::resolver::PlanResolver;
+use lakeserve_source::append::{ProducerBatch, ProducerCheckpoint};
 use serde_json::json;
 use tonic::Status;
 use uuid::Uuid;
@@ -40,6 +40,7 @@ use crate::server::SparkConnectServer;
 use crate::session::SparkSession;
 
 mod ipc;
+mod otlp;
 
 const ARROW_STREAM: &str = "application/vnd.apache.arrow.stream";
 const NDJSON: [&str; 3] = [
@@ -53,7 +54,23 @@ pub(super) async fn ingest(
     server: &SparkConnectServer,
     mut request: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
-    let mut response = handle(server, &mut request).await;
+    let response = handle(server, &mut request).await;
+    close_unread(&request, response)
+}
+
+/// `POST /v1/traces`, OpenTelemetry's requests as rows.
+pub(super) async fn traces(
+    server: &SparkConnectServer,
+    mut request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let response = otlp::traces(server, &mut request).await;
+    close_unread(&request, response)
+}
+
+fn close_unread(
+    request: &Request<Incoming>,
+    mut response: Response<Full<Bytes>>,
+) -> Response<Full<Bytes>> {
     // Admission can refuse an insert before reading its body. HTTP/1 cannot
     // safely reuse that stream for the next request. Tell the client before
     // it puts the connection back in its pool.
@@ -76,7 +93,11 @@ async fn handle(
         Ok(target) => target,
         Err(message) => return error(StatusCode::BAD_REQUEST, None, &message),
     };
-    match execute(server, &table, operation, request).await {
+    let body = match Body::of(request.headers()) {
+        Ok(body) => body,
+        Err(message) => return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, None, &message),
+    };
+    match execute(server, &table, operation, body, request).await {
         Ok(result) => {
             let mut response = json_response(StatusCode::OK, result);
             if request.method() == hyper::Method::GET {
@@ -131,10 +152,9 @@ async fn execute(
     server: &SparkConnectServer,
     table: &[String],
     operation: Operation,
+    body: Body,
     request: &mut Request<Incoming>,
 ) -> Result<serde_json::Value, Refused> {
-    let body = Body::of(request.headers())
-        .map_err(|message| Refused::Request(StatusCode::UNSUPPORTED_MEDIA_TYPE, message))?;
     let (ctx, _metadata, execution) = server
         .start_execution(
             server.ingest_session.context(),
@@ -155,7 +175,7 @@ async fn execute(
     let config = ctx.extension::<SparkSession>()?.plan_config()?;
     let ineligible = || {
         bad(format!(
-            "{} is not an Iceberg table of a catalog, which ingest appends to",
+            "{} is not a table that ingest can append to, such as an Iceberg table of a catalog",
             table.join(".")
         ))
     };
@@ -168,7 +188,7 @@ async fn execute(
     let uuid = target.version.0;
     let id = match operation {
         Operation::Status(producer) => {
-            let last = checkpoint(&ctx, table, uuid, &target.properties, producer).await?;
+            let last = resolver.producer_checkpoint(&target, producer).await?;
             return Ok(json!({
                 "table_uuid": uuid, "producer": producer,
                 "checkpoint": last.map(|c| json!({"sequence": c.sequence, "rows": c.rows, "snapshot_id": c.snapshot_id})),
@@ -183,7 +203,7 @@ async fn execute(
         if id.table_uuid != uuid {
             return Err(conflict("table UUID does not match producer target"));
         }
-        let last = checkpoint(&ctx, table, uuid, &target.properties, id.producer).await?;
+        let last = resolver.producer_checkpoint(&target, id.producer).await?;
         match last {
             Some(c) if id.sequence == c.sequence => replay = Some(c),
             Some(c) if c.sequence.checked_add(1) == Some(id.sequence) => {}
@@ -195,6 +215,7 @@ async fn execute(
             }
         }
     }
+    let source = resolver.append_source(&target)?;
     let answer = |rows: u64, snapshot_id: Option<i64>| {
         let mut result =
             json!({"table": table.join("."), "rows": rows, "snapshot_id": snapshot_id});
@@ -222,8 +243,9 @@ async fn execute(
     // The task owns the reservation as long as it owns the bytes, even
     // when its caller disconnects during a synchronous decode.
     enum Decoded {
-        Append(Vec<RecordBatch>),
-        Replay(Checkpoint),
+        /// With the spans that were left out.
+        Append(Vec<RecordBatch>, u64),
+        Replay(ProducerCheckpoint),
     }
     let (decoded, upload) = run_as_work(&work, size, move || {
         let data = data.contiguous(&mut upload)?;
@@ -251,14 +273,20 @@ async fn execute(
                 rows: 0,
             });
         }
-        let batches = body.decode_reserved(&decode_schema, data, limit, |bytes, live| {
-            upload.resize(bytes, live).map_err(Refused::from)
-        })?;
-        Ok::<_, Refused>((Decoded::Append(batches), upload))
+        let mut reserve = |bytes, live| upload.resize(bytes, live).map_err(Refused::from);
+        let data = body.inflate(data, limit, &mut reserve)?;
+        let (batches, rejected) = match body.format {
+            Format::Otlp(encoding) => {
+                otlp::rows(encoding, data, &source, &decode_schema, &mut upload)?
+            }
+            Format::ArrowStream => (ipc::decode(data, limit, reserve)?, 0),
+            Format::Ndjson => (json_rows(&decode_schema, data, limit, reserve)?, 0),
+        };
+        Ok::<_, Refused>((Decoded::Append(batches, rejected), upload))
     })
     .await??;
-    let batches = match decoded {
-        Decoded::Append(batches) => batches,
+    let (batches, rejected) = match decoded {
+        Decoded::Append(batches, rejected) => (batches, rejected),
         Decoded::Replay(c) => return Ok(answer(c.rows, Some(c.snapshot_id))),
     };
     // Even an empty body must validate the target and its policy. Resolve again after
@@ -275,7 +303,13 @@ async fn execute(
     )
     .await?
     {
-        Some((rows, committed)) => Ok(answer(rows, committed.map(|c| c.snapshot_id))),
+        Some((rows, committed)) => {
+            let mut answer = answer(rows, committed.map(|c| c.snapshot_id));
+            if let Format::Otlp(_) = body.format {
+                answer["rejected"] = json!(rejected);
+            }
+            Ok(answer)
+        }
         None => Err(ineligible()),
     }
 }
@@ -486,24 +520,29 @@ struct Body {
 enum Format {
     Ndjson,
     ArrowStream,
+    /// The spans of `POST /v1/traces`.
+    Otlp(otlp::Encoding),
+}
+
+/// Whether the body is compressed, or the refusal of another encoding.
+fn gzip(headers: &HeaderMap) -> Result<bool, String> {
+    let encoding = super::header(headers, &CONTENT_ENCODING).map(str::trim);
+    match encoding.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("identity") => Ok(false),
+        Some("gzip") => Ok(true),
+        Some(encoding) => Err(format!(
+            "the body is encoded as {encoding}: send it as gzip, or without a Content-Encoding"
+        )),
+    }
 }
 
 impl Body {
     /// The encoding that the headers name, or the refusal of a body the endpoint does not read.
     fn of(headers: &HeaderMap) -> Result<Self, String> {
-        let header =
-            |name| super::header(headers, name).map(|value| value.trim().to_ascii_lowercase());
-        let gzip = match header(&CONTENT_ENCODING).as_deref() {
-            None | Some("identity") => false,
-            Some("gzip") => true,
-            Some(encoding) => {
-                return Err(format!(
-                    "the body is encoded as {encoding}: send it as gzip, or without a \
-                     Content-Encoding"
-                ));
-            }
-        };
-        let format = match header(&CONTENT_TYPE) {
+        let gzip = gzip(headers)?;
+        let content_type =
+            super::header(headers, &CONTENT_TYPE).map(|value| value.trim().to_ascii_lowercase());
+        let format = match content_type {
             None => Format::Ndjson,
             Some(content_type) => {
                 let essence = content_type.split(';').next().unwrap_or_default().trim();
@@ -532,15 +571,29 @@ impl Body {
         self.decode_reserved(schema, data.to_vec(), limit, |_, _| Ok(()))
     }
 
-    /// Each conversion owns its source until the destination is ready.
-    /// Drop it before starting the next conversion.
+    #[cfg(test)]
     fn decode_reserved(
         self,
         schema: &SchemaRef,
-        mut data: Vec<u8>,
+        data: Vec<u8>,
         limit: usize,
         mut reserve: impl FnMut(usize, usize) -> Result<(), Refused>,
     ) -> Result<Vec<RecordBatch>, Refused> {
+        let data = self.inflate(data, limit, &mut reserve)?;
+        match self.format {
+            Format::ArrowStream => ipc::decode(data, limit, reserve),
+            _ => json_rows(schema, data, limit, reserve),
+        }
+    }
+
+    /// Each conversion owns its source until the destination is ready.
+    /// Drop it before starting the next conversion.
+    fn inflate(
+        self,
+        mut data: Vec<u8>,
+        limit: usize,
+        reserve: &mut impl FnMut(usize, usize) -> Result<(), Refused>,
+    ) -> Result<Vec<u8>, Refused> {
         if self.gzip {
             // RFC 1952 ISIZE is the last member's size modulo 2^32. It
             // can trim a growth, never authorize one. Keep decoding and
@@ -573,21 +626,27 @@ impl Body {
             data = out;
             reserve(data.capacity(), 0)?;
         }
-        if self.format == Format::ArrowStream {
-            return ipc::decode(data, limit, reserve);
-        }
-        let mut memory = RecordBatchMemoryCounter::new();
-        let mut batches = vec![];
-        decode_ndjson(schema, &data, limit, |batch| {
-            memory.count_batch_with_array_overhead(&batch);
-            reserve(memory.memory_usage(), data.capacity())?;
-            batches.push(batch);
-            Ok(())
-        })?;
-        drop(data);
-        reserve(memory.memory_usage(), 0)?;
-        Ok(batches)
+        Ok(data)
     }
+}
+
+fn json_rows(
+    schema: &SchemaRef,
+    data: Vec<u8>,
+    limit: usize,
+    mut reserve: impl FnMut(usize, usize) -> Result<(), Refused>,
+) -> Result<Vec<RecordBatch>, Refused> {
+    let mut memory = RecordBatchMemoryCounter::new();
+    let mut batches = vec![];
+    decode_ndjson(schema, &data, limit, |batch| {
+        memory.count_batch_with_array_overhead(&batch);
+        reserve(memory.memory_usage(), data.capacity())?;
+        batches.push(batch);
+        Ok(())
+    })?;
+    drop(data);
+    reserve(memory.memory_usage(), 0)?;
+    Ok(batches)
 }
 
 /// Decodes newline-delimited JSON objects into batches of `schema`. A key that names no column

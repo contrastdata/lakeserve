@@ -20,6 +20,8 @@ struct Activity {
     running: AtomicUsize,
     /// The leases on the session that have not been released.
     leases: AtomicUsize,
+    /// Whether a later request may need this very session.
+    kept: AtomicBool,
     /// Whether the server closed the session.
     closed: AtomicBool,
     /// Wakes the leases waiting for the session to close.
@@ -50,6 +52,7 @@ impl ActivityTracker {
                 active_at: Mutex::new(Instant::now()),
                 running: AtomicUsize::new(0),
                 leases: AtomicUsize::new(0),
+                kept: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 closing: Notify::new(),
             }),
@@ -98,6 +101,18 @@ impl ActivityTracker {
     /// Whether a lease holds the session open.
     pub fn leased(&self) -> bool {
         self.activity.leases.load(Ordering::Acquire) > 0
+    }
+
+    /// Records that a later request may need this very session: one names it, or a statement in
+    /// it may change what later statements see, as `SET`, `USE` and `CREATE TEMPORARY VIEW` do.
+    pub fn keep(&self) {
+        self.activity.kept.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Self::keep`] was called. If not, a new session under the same ID would serve a
+    /// later request as well.
+    pub fn kept(&self) -> bool {
+        self.activity.kept.load(Ordering::Acquire)
     }
 
     /// Records that the server closed the session, which its leases then tell.

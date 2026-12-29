@@ -25,8 +25,9 @@ use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReclaimer, MemoryReservation,
     human_readable_size,
 };
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::execution::{SessionStateBuilder, TaskContext};
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
+use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::session::policy::{Grant, QueryPolicy};
 use lakeserve_memory::{MemoryExceeded, QueryMemory, Work};
 use log::{info, warn};
@@ -251,24 +252,31 @@ impl ServerMemoryPool {
         let queries = self.running_queries();
         let is_requester =
             |query: &QueryMemoryPool| requester.is_some_and(|r| std::ptr::eq(r, query));
-        let mut others: Vec<(usize, &QueryMemoryPool)> = queries
+        // Read once each: queries grow and shrink meanwhile, and a sort whose keys change under it
+        // panics.
+        let mut others: Vec<((usize, usize), &QueryMemoryPool)> = queries
             .iter()
             .filter(|query| !is_requester(query))
-            .map(|query| (query.over_share(), query.as_ref()))
+            .map(|query| ((query.over_share(), query.held()), query.as_ref()))
             .collect();
-        others.sort_by_key(|(over, query)| std::cmp::Reverse((*over, query.held())));
+        others.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
         let mut order = Vec::with_capacity(queries.len());
         if let Some(requester) = requester.filter(|r| r.over_share() > 0) {
             order.push(requester);
         }
-        order.extend(others.iter().filter(|(over, _)| *over > 0).map(|(_, q)| *q));
+        order.extend(
+            others
+                .iter()
+                .filter(|((over, _), _)| *over > 0)
+                .map(|(_, q)| *q),
+        );
         if let Some(requester) = requester.filter(|r| r.over_share() == 0) {
             order.push(requester);
         }
         order.extend(
             others
                 .iter()
-                .filter(|(over, _)| *over == 0)
+                .filter(|((over, _), _)| *over == 0)
                 .map(|(_, q)| *q),
         );
         let mut started = 0;
@@ -1079,35 +1087,55 @@ pub fn cancelled(e: MemoryExceeded) -> DataFusionError {
 /// session runs in a server's pool, which holds the grant of the session's [`QueryPolicy`]. A
 /// session whose configuration holds a [`Work`] runs its queries as queries of that work.
 pub fn query_task_context(mut state: SessionStateBuilder) -> Result<Arc<TaskContext>> {
-    let memory = match state
-        .config()
-        .as_ref()
-        .and_then(|c| c.get_extension::<Work>())
-    {
+    let mut config = state.config().take().unwrap_or_default();
+    if let Some(runtime) = state.runtime_env() {
+        *runtime = query_runtime(&mut config, runtime)?;
+    }
+    let state = state.with_config(config).build();
+    Ok(Arc::new(TaskContext::from(&state)))
+}
+
+/// As [`query_task_context`], the context of one query, with the session ID `id`, that runs with
+/// `config` and the functions and runtime of `state`: for a `state` whose functions have the
+/// options of `config`.
+pub fn task_context_in(
+    state: &SessionState,
+    id: String,
+    mut config: SessionConfig,
+) -> Result<Arc<TaskContext>> {
+    let runtime = query_runtime(&mut config, state.runtime_env())?;
+    Ok(Arc::new(TaskContext::new(
+        None,
+        id,
+        config,
+        state.scalar_functions().clone(),
+        state.higher_order_functions().clone(),
+        state.aggregate_functions().clone(),
+        state.window_functions().clone(),
+        runtime,
+    )))
+}
+
+/// `runtime` with a memory pool for one query, whose memory `config` then carries.
+fn query_runtime(config: &mut SessionConfig, runtime: &Arc<RuntimeEnv>) -> Result<Arc<RuntimeEnv>> {
+    let memory = match config.get_extension::<Work>() {
         Some(work) => work.query(),
         None => QueryMemory::new(),
     };
-    let policy = state
-        .config()
-        .as_ref()
-        .map(QueryPolicy::of)
-        .unwrap_or_default();
-    if let Some(runtime) = state.runtime_env()
-        && let Some(server) = ServerMemoryPool::of(&runtime.memory_pool)
-    {
-        *runtime = RuntimeEnvBuilder::from_runtime_env(runtime)
+    let policy = QueryPolicy::of(config);
+    let runtime = match ServerMemoryPool::of(&runtime.memory_pool) {
+        Some(server) => RuntimeEnvBuilder::from_runtime_env(runtime)
             .with_memory_pool(QueryMemoryPool::for_attempt(
                 server,
                 Arc::clone(&memory),
                 policy.memory_retry,
                 policy.memory_grant,
             ))
-            .build_arc()?;
-    }
-    if let Some(config) = state.config() {
-        config.set_extension(memory);
-    }
-    Ok(Arc::new(TaskContext::from(&state.build())))
+            .build_arc()?,
+        None => Arc::clone(runtime),
+    };
+    config.set_extension(memory);
+    Ok(runtime)
 }
 
 #[cfg(test)]
@@ -1592,6 +1620,39 @@ mod tests {
         join.try_grow(150).unwrap();
         assert_eq!(big.reclaimable(), 0);
         assert_eq!(small.reclaimable(), 200);
+    }
+
+    #[test]
+    fn queries_may_grow_and_shrink_while_a_reclaim_orders_them() {
+        let server = server(1 << 30, None);
+        let queries: Vec<_> = (0..200).map(|_| query(&server)).collect();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for part in queries.chunks(100) {
+                let done = &done;
+                scope.spawn(move || {
+                    let held: Vec<_> = part
+                        .iter()
+                        .map(|query| MemoryConsumer::new("build").register(query))
+                        .collect();
+                    for round in 1_usize.. {
+                        if done.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        for (i, held) in held.iter().enumerate() {
+                            held.resize((i * 7919 + round * 104_729) % 4096);
+                        }
+                    }
+                });
+            }
+            let reclaims = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for _ in 0..2000 {
+                    assert_eq!(server.reclaim(1, None, None), 0);
+                }
+            }));
+            done.store(true, Ordering::Relaxed);
+            assert!(reclaims.is_ok());
+        });
     }
 
     #[test]

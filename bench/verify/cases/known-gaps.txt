@@ -1,6 +1,5 @@
 expression/misc:d685ebf799
 function/agg:0ca726d974
-function/agg:544adbcf15
 function/agg:9dacb9ac1e
 function/agg:a81211b06a
 function/avro:3c75fd2c32
@@ -39,6 +38,8 @@ plan/ddl_alter_table:0ebf174f42
 plan/ddl_alter_table:23cc9f5ca9
 plan/ddl_alter_table:244aa7126c
 plan/ddl_alter_table:882d16bc38
+plan/ddl_create_index:86392fe2dc
+plan/ddl_create_index:f835063587
 plan/ddl_insert_into:1d3cc56634
 plan/ddl_insert_into:2bad6bd2b9
 plan/ddl_insert_into:32d1419d29

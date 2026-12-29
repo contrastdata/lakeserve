@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use datafusion::prelude::SessionContext;
 use lakeserve_common::actor::{ActorAction, ActorContext};
@@ -44,20 +46,23 @@ impl SessionManagerActor {
     /// Probes the session once it has been idle for the session timeout since `active_at`. A session
     /// has one probe at a time: a probe that finds it active since then schedules the next.
     fn schedule_idle_session_probe(
-        &self,
+        &mut self,
         ctx: &mut ActorContext<Self>,
         session_id: String,
         active_at: Instant,
     ) {
-        ctx.send_with_delay(
+        let probe = ctx.send_with_delay(
             SessionManagerMessage::ProbeIdleSession {
-                session_id,
+                session_id: session_id.clone(),
                 instant: active_at,
             },
             self.options
                 .session_timeout
                 .saturating_sub(active_at.elapsed()),
         );
+        if let Some(earlier) = self.probes.insert(session_id, probe) {
+            earlier.abort();
+        }
     }
 
     pub(super) fn handle_probe_idle_session(
@@ -66,8 +71,9 @@ impl SessionManagerActor {
         session_id: String,
         instant: Instant,
     ) -> ActorAction {
+        let sessions = Arc::clone(&self.sessions);
         let forgotten = {
-            let Ok(mut sessions) = self.sessions.lock() else {
+            let Ok(mut sessions) = sessions.lock() else {
                 warn!("failed to probe idle session {session_id}: the sessions are poisoned");
                 return ActorAction::Continue;
             };
@@ -94,7 +100,7 @@ impl SessionManagerActor {
                         return ActorAction::Continue;
                     };
                     info!("removing idle session {session_id}");
-                    Self::delete_session(ctx, session_id.clone(), &context);
+                    self.delete_session(ctx, session_id.clone(), &context);
                     forgotten
                 }
                 Err(_) => return ActorAction::Continue,
@@ -112,8 +118,20 @@ impl SessionManagerActor {
         forgotten: Option<String>,
     ) -> ActorAction {
         info!("removing idle session {session_id} to make room for a new session");
-        Self::delete_session(ctx, session_id.clone(), context);
+        self.delete_session(ctx, session_id.clone(), context);
         self.report_closed(session_id, forgotten);
+        ActorAction::Continue
+    }
+
+    pub(super) fn handle_session_released(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        session_id: String,
+        context: &SessionContext,
+    ) -> ActorAction {
+        self.delete_session(ctx, session_id.clone(), context);
+        self.event_reporter
+            .report(SystemEvent::SessionRemoved { session_id });
         ActorAction::Continue
     }
 
@@ -123,8 +141,8 @@ impl SessionManagerActor {
         session_id: String,
         result: oneshot::Sender<SessionResult<()>>,
     ) -> ActorAction {
-        let closed = self
-            .sessions
+        let sessions = Arc::clone(&self.sessions);
+        let closed = sessions
             .lock()
             .map_err(SessionError::from)
             .map(|mut sessions| {
@@ -132,7 +150,7 @@ impl SessionManagerActor {
                 // client releases its session as it stops, also after a restart or a timeout.
                 let (context, forgotten) = sessions.close(&session_id)?;
                 info!("removing session {session_id}");
-                Self::delete_session(ctx, session_id.clone(), &context);
+                self.delete_session(ctx, session_id.clone(), &context);
                 Some(forgotten)
             });
         let output = closed.map(|closed| {
@@ -158,7 +176,16 @@ impl SessionManagerActor {
         }
     }
 
-    fn delete_session(ctx: &mut ActorContext<Self>, session_id: String, context: &SessionContext) {
+    /// Stops the work of a closed session, and the wait to probe it.
+    fn delete_session(
+        &mut self,
+        ctx: &mut ActorContext<Self>,
+        session_id: String,
+        context: &SessionContext,
+    ) {
+        if let Some(probe) = self.probes.remove(&session_id) {
+            probe.abort();
+        }
         let Ok(service) = context.extension::<JobService>() else {
             warn!("job service not found for session {session_id}");
             return;

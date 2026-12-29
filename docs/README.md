@@ -28,6 +28,7 @@ SQL over HTTP. To try it, follow the quickstart in the [README](../README.md), o
 | [Spark Connect](spark-connect.md) | Which parts of the Spark Connect protocol work. |
 | [HTTP API](http-api.md) | `POST /v1/query` and the web UI. |
 | [Inserting rows](ingest.md) | How small inserts are buffered and committed together, and `POST /v1/ingest`. |
+| [OpenTelemetry traces](opentelemetry.md) | Sending traces from OpenTelemetry's SDKs and Collector to a table. |
 | [PostgreSQL endpoint](postgres.md) | `psql`, PostgreSQL drivers, ORMs and BI tools over PostgreSQL's wire protocol. |
 | [SQL statements](sql-reference.md) | Supported Spark SQL statements and data types. |
 | [SQL functions](sql-functions.md) | Built-in functions. |

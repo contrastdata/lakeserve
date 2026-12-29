@@ -8,8 +8,9 @@
 //! [`Policy::min_base`] as the partition's unfinished files grow in number and as the youngest
 //! file of the run ages, and once the partition has had no append for [`Policy::idle_after`]
 //! any run may be merged, so that a partition that stops receiving writes converges to few
-//! files. Of the runs that may be merged, the one that rewrites the fewest bytes per file it
-//! removes is taken.
+//! files. Prefer one pass when an idle partition's unfinished files fit the run limits and
+//! total at most [`Policy::min_file_size`]. Otherwise take the run that rewrites the fewest
+//! bytes per file removed.
 
 use std::time::Duration;
 
@@ -87,7 +88,7 @@ pub fn select_in_partition(
     let cost = policy.file_cost as f64;
     let target = policy.target_file_size.max(1);
     let mut best: Option<(f64, usize, usize, u64, usize)> = None;
-    for start in 0..files.len() - 1 {
+    'runs: for start in 0..files.len() - 1 {
         let mut bytes = 0u64;
         let mut largest = 0u64;
         let mut youngest = i64::MIN;
@@ -122,8 +123,15 @@ pub fn select_in_partition(
                 }
             }
             let score = weighed / (count - outputs) as f64;
+            let candidate = (score, start, end, bytes, outputs);
+            // If even the whole idle run is at or below the completion threshold,
+            // a cheaper partial merge would leave another small file to rewrite.
+            if idle && count == files.len() && bytes <= policy.min_file_size {
+                best = Some(candidate);
+                break 'runs;
+            }
             if best.is_none_or(|(best_score, ..)| score < best_score) {
-                best = Some((score, start, end, bytes, outputs));
+                best = Some(candidate);
             }
         }
     }

@@ -42,6 +42,11 @@ fn bits_log2_for(keys: usize) -> u32 {
     bits.trailing_zeros().clamp(MIN_BITS_LOG2, MAX_BITS_LOG2)
 }
 
+/// The bytes of a filter of `keys` keys.
+pub(super) fn filter_bytes(keys: usize) -> usize {
+    1 << (bits_log2_for(keys) - 3)
+}
+
 /// A Bloom filter of key hashes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Bloom {
@@ -64,19 +69,6 @@ impl Bloom {
 
     fn probe(&self, hash: u64) -> (usize, u64) {
         probe(self.bits_log2, hash)
-    }
-
-    /// Halves the filter down to `2^bits_log2` bits, giving the filter that inserting the same
-    /// hashes into one of that size gives.
-    fn fold_to(&mut self, bits_log2: u32) {
-        while self.bits_log2 > bits_log2.max(MIN_BITS_LOG2) {
-            let half = self.words.len() / 2;
-            for word in 0..half {
-                self.words[word] = self.words[2 * word] | self.words[2 * word + 1];
-            }
-            self.words.truncate(half);
-            self.bits_log2 -= 1;
-        }
     }
 
     pub(super) fn insert(&mut self, hash: u64) {
@@ -350,18 +342,21 @@ impl AtomicBloom {
         (-bits / 3.0 * unset.ln()).round() as usize
     }
 
-    /// The filter, folded to the size for `keys` keys.
+    /// The filter, folded to the size for `keys` keys: the filter that inserting the same hashes
+    /// into one of that size gives. A word of it is the union of the adjacent words here that
+    /// halving the filter down to it merges.
     pub(super) fn to_bloom(&self, keys: usize) -> Bloom {
-        let mut bloom = Bloom {
-            bits_log2: self.bits_log2,
-            words: self
-                .words
-                .iter()
-                .map(|word| word.load(Ordering::Relaxed))
-                .collect(),
-        };
-        bloom.fold_to(bits_log2_for(keys));
-        bloom
+        let bits_log2 = bits_log2_for(keys).min(self.bits_log2);
+        let words = self
+            .words
+            .chunks_exact(1 << (self.bits_log2 - bits_log2))
+            .map(|merged| {
+                merged
+                    .iter()
+                    .fold(0, |union, word| union | word.load(Ordering::Relaxed))
+            })
+            .collect();
+        Bloom { bits_log2, words }
     }
 }
 
@@ -600,14 +595,14 @@ mod tests {
         let hashes: Vec<u64> = (0..5_000u64)
             .map(|key| key.wrapping_mul(0x9e37_79b9_7f4a_7c15))
             .collect();
-        let mut large = Bloom::for_keys(1 << 20);
-        let mut small = Bloom::for_keys(5_000);
-        for hash in &hashes {
-            large.insert(*hash);
-            small.insert(*hash);
+        let large = AtomicBloom::for_keys(1 << 20);
+        large.insert_each(&hashes);
+        // Folded far, a little and not at all: a filter never grows.
+        for keys in [5_000, 1 << 19, 1 << 20, 1 << 22] {
+            let mut sized = Bloom::for_keys(keys.min(1 << 20));
+            hashes.iter().for_each(|hash| sized.insert(*hash));
+            assert_eq!(large.to_bloom(keys), sized);
         }
-        large.fold_to(small.bits_log2);
-        assert_eq!(large, small);
     }
 
     #[test]

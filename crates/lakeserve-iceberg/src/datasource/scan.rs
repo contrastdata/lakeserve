@@ -76,7 +76,7 @@ use crate::row_level_metadata::{
 use crate::spec::delete_index::{DeleteFileRef, PositionDeleteFile};
 use crate::spec::transform::Transform;
 use crate::spec::types::values::{Datum, Literal, PrimitiveLiteral};
-use crate::spec::types::{PrimitiveType, Type};
+use crate::spec::types::{NestedField, PrimitiveType, Type};
 use crate::spec::{DataFile, PartitionSpec, Schema, Snapshot};
 use crate::utils::conversions::{primitive_to_scalar_default, to_scalar};
 use crate::utils::{external_error, get_object_store_from_session, parse_table_uri};
@@ -535,7 +535,7 @@ impl IcebergScan {
         &self.table_uri
     }
 
-    pub(crate) fn iceberg_schema_version(&self) -> Option<(uuid::Uuid, i32)> {
+    pub(crate) fn schema_version(&self) -> Option<(uuid::Uuid, i32)> {
         Some((self.table_id.parse().ok()?, self.schema.schema_id()))
     }
 
@@ -665,6 +665,8 @@ impl IcebergScan {
         let snapshot_files = self.load_snapshot_files(&cache, &store_ctx).await?;
         if snapshot_files
             .delete_index(
+                &self.schema,
+                &self.schema_history,
                 &self.partition_specs,
                 self.format_version,
                 &cache.manifests,
@@ -923,9 +925,23 @@ impl IcebergScan {
         Ok(partitioned_files)
     }
 
+    /// Whether `field` is a timestamp that another engine promoted from a date (Iceberg v3), by
+    /// the table's schemas or, once those of the date are removed, by the bounds of `file`.
+    fn was_date(&self, field: &NestedField, file: &DataFile) -> bool {
+        let is_date = |primitive: &PrimitiveType| *primitive == PrimitiveType::Date;
+        matches!(field.field_type.as_ref(),
+            Type::Primitive(primitive) if primitive.units_per_day().is_some())
+            && (self.schema_history.iter().any(|schema| {
+                schema.field_by_id(field.id).is_some_and(|field| {
+                    matches!(field.field_type.as_ref(), Type::Primitive(primitive) if is_date(primitive))
+                })
+            }) || (file.lower_bounds().get(&field.id)).is_some_and(|bound| is_date(&bound.r#type)))
+    }
+
     /// The buckets of `file`'s rows by each top-level column that its partition spec buckets,
     /// for scans to be read one bucket per file group. A column that the spec buckets twice, or
-    /// whose bucket the file records out of range, is left out.
+    /// whose bucket the file records out of range, is left out, and so is a timestamp that was a
+    /// date: a day and its midnight fall in different buckets.
     fn file_buckets(&self, file: &DataFile) -> FileBuckets {
         let Some(spec) = self
             .partition_specs
@@ -948,6 +964,9 @@ impl IcebergScan {
             else {
                 continue;
             };
+            if self.was_date(field, file) {
+                continue;
+            }
             let bucket = match file.partition.get(index) {
                 Some(None) => None,
                 Some(Some(Literal::Primitive(PrimitiveLiteral::Int(bucket))))
@@ -2007,6 +2026,7 @@ impl IcebergScan {
                                 pushdown_filters,
                                 concurrency,
                                 deadline,
+                                limit,
                             )
                             .await
                     {
@@ -2674,7 +2694,7 @@ impl IcebergScan {
         if higher_order {
             return TableProviderFilterPushDown::Unsupported;
         }
-        if Predicate::new(&self.schema, expr).supported() {
+        if Predicate::new(&self.schema, expr).supported() || self.has_pattern_lookup(expr) {
             TableProviderFilterPushDown::Exact
         } else {
             TableProviderFilterPushDown::Inexact

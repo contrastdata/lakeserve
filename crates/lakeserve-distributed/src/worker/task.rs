@@ -5,15 +5,15 @@ use std::time::{Duration, Instant};
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
+use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryConsumer;
-use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt;
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::Role;
-use lakeserve_execution::memory_pool::{execute_query, query_memory, query_task_context};
+use lakeserve_execution::memory_pool::{execute_query, query_memory, task_context_in};
 use lakeserve_execution::reuse::fingerprints_for_query;
 use lakeserve_memory::Tracked;
 use lakeserve_mesh::proto::{RuntimeFilterUse, ShuffleStage, StartTask, TaskCost};
@@ -27,7 +27,7 @@ use super::{RunningQuery, Worker};
 use crate::analyze::report_metrics;
 use crate::error::{fail_stream, worker_lost};
 use crate::ipc::BatchEncoder;
-use crate::options::session_options;
+use crate::prepare::StageBinding;
 use crate::proto::subquery_values::SubqueryValues;
 use crate::proto::{RemoteExecutionCodec, decode_remote_physical_expr};
 use crate::query::{decode_policy, decode_role};
@@ -56,7 +56,11 @@ impl Worker {
             return Ok((context, running.ended.clone()));
         }
         queries.retain(|_, running| running.context.strong_count() > 0);
-        let mut config = self.state.config().clone();
+        // Its functions take the options of the query, such as its time zone.
+        let state = self
+            .sessions
+            .with_options(&request.options, &request.unset_options)?;
+        let mut config = state.config().clone();
         if self.shared {
             // The context is also held by shuffle producers that outlive the task's reply.
             let weight = match decode_role(request.role) {
@@ -65,7 +69,6 @@ impl Worker {
             };
             config.set_extension(Arc::new(self.active.start(coordinator, weight)));
         }
-        *config.options_mut() = session_options(&request.options, &request.unset_options)?;
         // The query runs here as it does on the coordinator: a rerun after running out of
         // memory is one here too. Its pool holds the grant the coordinator admitted it with here.
         let mut policy = decode_policy(request.policy.as_ref());
@@ -77,14 +80,12 @@ impl Worker {
         if let Some(fingerprints) = fingerprints_for_query(config.options()) {
             config.set_extension(fingerprints);
         }
-        // Built anew, the session's functions take the query's options, such as its time zone.
-        let state =
-            SessionStateBuilder::new_from_existing(self.state.as_ref().clone()).with_config(config);
-        let context = query_task_context(state).inspect_err(|_| {
-            if let Some(grant) = policy.memory_grant {
-                self.grants.forget(grant);
-            }
-        })?;
+        let context = task_context_in(&state, uuid::Uuid::new_v4().to_string(), config)
+            .inspect_err(|_| {
+                if let Some(grant) = policy.memory_grant {
+                    self.grants.forget(grant);
+                }
+            })?;
         let ended = CancellationToken::new();
         let running = RunningQuery {
             context: Arc::downgrade(&context),
@@ -98,7 +99,7 @@ impl Worker {
     pub(super) fn end_query(&self, query: &str) {
         let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(running) = queries.remove(query) {
-            running.ended.cancel();
+            running.end();
         }
         self.shared_builds.end_query(query);
     }
@@ -107,9 +108,20 @@ impl Worker {
     pub(super) fn end_all_queries(&self) {
         let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
         for (_, running) in queries.drain() {
-            running.ended.cancel();
+            running.end();
         }
         self.shared_builds.end_all();
+    }
+}
+
+impl RunningQuery {
+    /// Stops the query's writers, and its scans that are amid a row group. The writers first, so
+    /// that they end as stopped rather than as failed by their scans.
+    fn end(&self) {
+        self.ended.cancel();
+        if let Some(memory) = self.context.upgrade().and_then(|ctx| query_memory(&ctx)) {
+            memory.end();
+        }
     }
 }
 
@@ -290,15 +302,31 @@ async fn run_plan(
     }
     // The task's own stage is the whole plan when the coordinator placed it on this worker alone.
     let role = decode_role(request.role);
+    let input = if request.input_bytes != 0 {
+        let mut receiver = sender
+            .request_input()
+            .await
+            .map_err(crate::write_input::error)?;
+        receiver
+            .expect(request.input_bytes)
+            .await
+            .map_err(crate::write_input::error)?;
+        Some(receiver)
+    } else {
+        None
+    };
     let (plan, subqueries) = prepare_stage(
-        &ctx,
         &request.plan,
-        0,
         role,
-        &task,
         worker.cores,
-        &request.file_tables,
-        shared,
+        StageBinding {
+            stage: 0,
+            task: &task,
+            file_tables: &request.file_tables,
+            shared,
+            ctx: &ctx,
+        },
+        input,
     )
     .await?;
     let (plan, ranges) = crate::repeated_reads::share(&ctx, plan)?;
@@ -358,14 +386,17 @@ async fn start_writer(
         return internal_err!("exchange {} has no partitions", stage.exchange);
     }
     let (plan, subqueries) = prepare_stage(
-        ctx,
         &stage.plan,
-        stage.exchange,
         Role::WorkerStage,
-        task,
         worker.cores,
-        &stage.file_tables,
-        shared,
+        StageBinding {
+            stage: stage.exchange,
+            task,
+            file_tables: &stage.file_tables,
+            shared,
+            ctx,
+        },
+        None,
     )
     .await?;
     let (plan, ranges) = crate::repeated_reads::share(ctx, plan)?;

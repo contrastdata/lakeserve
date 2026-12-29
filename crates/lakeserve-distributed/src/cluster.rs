@@ -9,6 +9,7 @@ use datafusion::config::ConfigOptions;
 use datafusion::physical_plan::fingerprint::Fingerprint;
 use lakeserve_common_datafusion::history::CardinalityHistory;
 use lakeserve_common_datafusion::session::policy::Grant;
+use lakeserve_execution::options::MadeOfOptions;
 use lakeserve_execution::reuse::build_savings_bytes;
 use lakeserve_mesh::proto::{
     EndedGrant, StageMetrics, StageObservations, WorkerMemory, WorkerRouting,
@@ -38,6 +39,8 @@ struct State {
     /// The session options at their defaults, which workers run a query with but for those its
     /// session changed.
     default_options: HashMap<String, String>,
+    /// The changes that make the options of recent queries.
+    changed_options: MadeOfOptions<OptionChanges>,
     /// Distinguishes this process's query ids from those of an earlier coordinator, whose
     /// exchanges a worker may still hold.
     instance: String,
@@ -162,6 +165,7 @@ impl Cluster {
             membership: coordinator.membership(),
             coordinator,
             default_options: default_entries(),
+            changed_options: MadeOfOptions::new(),
             instance: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
             next_query: AtomicU64::new(1),
             load: Arc::default(),
@@ -227,7 +231,9 @@ impl Cluster {
 
     /// The changes from the default session options that make `options`.
     pub(crate) fn changed_options(&self, options: &ConfigOptions) -> OptionChanges {
-        changed_options(options, &self.0.default_options)
+        self.0.changed_options.get(options, |options| {
+            changed_options(options, &self.0.default_options)
+        })
     }
 
     /// The work this coordinator has running on each worker.
@@ -483,8 +489,8 @@ impl Cluster {
     }
 
     /// Notes that the grant `id` was sent to `worker`. A worker that reports its memory, or that
-    /// registered a budget for its queries and so reports its memory once it holds a grant of
-    /// this coordinator's, will report what the query held: it counts as reached by the grant
+    /// registered a budget for its queries and so reports its memory from its first
+    /// heartbeat, will report what the query held: it counts as reached by the grant
     /// until [`Self::reached`] is asked. One that does not is never waited for.
     pub(crate) fn grant_sent(&self, worker: &str, id: u64) {
         let reports = self.0.coordinator.routing();
@@ -513,6 +519,10 @@ impl Cluster {
             .into_iter()
             .filter(|worker| live.iter().any(|live| &live.id == worker))
             .collect()
+    }
+
+    pub(crate) fn compression(&self) -> lakeserve_mesh::MeshCompression {
+        self.0.coordinator.compression
     }
 
     pub(crate) fn codecs(&self) -> &Arc<crate::ExecutionCodecs> {

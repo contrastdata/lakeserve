@@ -68,6 +68,23 @@ impl CommandPlan {
             plan_id: None,
         }
     }
+
+    /// Whether the command is known to leave its session as it was, so that a new session would
+    /// serve the next statement as well: one that writes the rows of a table, explains or
+    /// describes. Any other command counts as changing its session, also if it does not.
+    pub fn leaves_session_unchanged(&self) -> bool {
+        matches!(
+            self.node,
+            CommandNode::InsertInto { .. }
+                | CommandNode::MergeInto(_)
+                | CommandNode::Update { .. }
+                | CommandNode::Delete { .. }
+                | CommandNode::Explain { .. }
+                | CommandNode::DescribeQuery { .. }
+                | CommandNode::DescribeTable { .. }
+                | CommandNode::ShowTables { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

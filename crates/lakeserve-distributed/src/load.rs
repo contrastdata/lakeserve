@@ -84,6 +84,25 @@ impl WorkerLoad {
         }
     }
 
+    /// Snapshot of the occupied cores used by single-worker placement. Take
+    /// the lock once and include work started here since the last report.
+    pub(crate) fn running_on(
+        &self,
+        workers: &[WorkerInfo],
+        reports: &HashMap<String, RoutingReport>,
+    ) -> Vec<usize> {
+        let counts = self.counts();
+        workers
+            .iter()
+            .map(|worker| {
+                counts.running.get(&worker.id).copied().unwrap_or(0)
+                    + reports
+                        .get(&worker.id)
+                        .map_or(0, |r| r.routing.other_running as usize)
+            })
+            .collect()
+    }
+
     /// Counts `weight` as running on `worker` until the returned guard is dropped.
     pub(crate) fn start(self: &Arc<Self>, worker: &str, weight: usize) -> Running {
         *self.counts().running.entry(worker.to_string()).or_default() += weight;

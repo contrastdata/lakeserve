@@ -480,6 +480,42 @@ tokio::task_local! {
 }
 
 impl FieldReader {
+    // The whole union is required, just like the words of a phrase.
+    // Overlap up to four reads inside one file's existing decode slot.
+    // Poll them here so all verified ranges stay in this task's buffer.
+    pub(super) async fn with_posting_runs<T>(
+        &self,
+        ranges: Vec<Range<usize>>,
+        decode: impl Future<Output = Option<T>>,
+    ) -> Option<T> {
+        use futures::{TryStreamExt, stream};
+
+        if let [range] = ranges.as_slice() {
+            return self.with_postings(range.clone(), None, decode).await;
+        }
+        if ranges.is_empty()
+            || ranges
+                .iter()
+                .any(|r| r.is_empty() || r.end > self.postings.len())
+        {
+            return None;
+        }
+        POSTING_BYTES
+            .scope(RefCell::new(Vec::with_capacity(ranges.len())), async {
+                stream::iter(ranges.into_iter().map(Ok))
+                    .try_for_each_concurrent(4, |range| async move {
+                        self.postings
+                            .read_bytes_slice_async(range)
+                            .await
+                            .map(|_| ())
+                    })
+                    .await
+                    .ok()?;
+                decode.await
+            })
+            .await
+    }
+
     pub(super) async fn with_postings<T>(
         &self,
         range: Range<usize>,
@@ -568,7 +604,10 @@ impl PackedFile {
         if let Ok(data) = self.read_bytes(range.clone()) {
             return Ok(data);
         }
-        if range.is_empty() || range.len() > self.max_read || range.end > self.size {
+        if range.is_empty()
+            || range.end > self.size
+            || (range.len() > self.max_read && !super::pattern::reading_dictionary(range.len()))
+        {
             return Err(invalid());
         }
         // The first dictionary block can span the resident prefix.

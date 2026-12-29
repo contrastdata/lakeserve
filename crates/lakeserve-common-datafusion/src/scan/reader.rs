@@ -9,7 +9,7 @@ use bytes::Bytes;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetFilePrefetch,
-    ParquetFileReaderFactory,
+    ParquetFileReaderFactory, ScanStop,
 };
 use datafusion::execution::cache::cache_manager::{
     CacheManager, CachedFileMetadataEntry, FileMetadataCache,
@@ -349,6 +349,9 @@ impl ParquetFileReaderFactory for CountingReaderFactory {
         }))
     }
 
+    fn scan_stop(&self) -> Option<Arc<dyn ScanStop>> {
+        self.inner.scan_stop()
+    }
     fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
         self.inner.condition_cache()
     }
@@ -412,6 +415,9 @@ impl ParquetFileReaderFactory for FilesAhead {
         )
     }
 
+    fn scan_stop(&self) -> Option<Arc<dyn ScanStop>> {
+        self.inner.scan_stop()
+    }
     fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
         self.inner.condition_cache()
     }

@@ -32,15 +32,20 @@ use lakeserve_mesh::proto::{RuntimeFilterBuild, RuntimeFilterPart};
 use lakeserve_mesh::{Frame, FrameKind};
 use tokio::task::JoinHandle;
 
-use super::bloom::{AtomicBloom, Bloom};
+use super::bloom::{AtomicBloom, Bloom, filter_bytes};
 use super::registry::SUMMARY_INTERVALS;
 use super::{BITS_PER_KEY, FilterKey, filter_id, key_hashes, max_filter_keys};
 use crate::shuffle::{ExchangeKey, TaskInputs};
 
 /// The share of the query's memory a filter's keys may take beside the join building alongside.
 const MEMORY_SHARE: usize = 16;
-/// Build rows whose key hashes a worker keeps exactly, sizing its filter by the distinct keys.
+/// Build rows whose key hashes a worker always keeps, sizing its filter by the distinct keys.
 const EXACT_HASHES: usize = 1 << 16;
+/// The most build rows whose key hashes a worker keeps where a filter of the most keys takes more
+/// memory than they do: the filter is then filled once the build is complete, at the size that
+/// its rows need, and past this many rows that would hold it up for longer than a few
+/// milliseconds.
+const MOST_KEPT_HASHES: usize = 1 << 20;
 /// The most build rows of a worker's part of a filter whose keys are summarized for scans: past
 /// it, summing them up costs more than a scan of the few row groups their bounds rule out saves.
 pub(crate) const SUMMARY_ROWS: usize = 1 << 20;
@@ -131,7 +136,7 @@ type Complete = (Keys, Option<Vec<Option<KeySummary>>>);
 enum Keys {
     /// The key hash of every build row so far, beside the join's own copy of the rows.
     Exact(Vec<u64>),
-    /// Past `EXACT_HASHES` rows, a filter of the most keys this one may hold.
+    /// Past `kept_hashes` rows, a filter of the most keys this one may hold.
     Bloom(Arc<AtomicBloom>),
     Abandoned,
 }
@@ -212,6 +217,9 @@ struct RuntimeFilterBuilder {
     partitions: usize,
     /// The most distinct keys the filter holds.
     max_keys: usize,
+    /// The most build rows whose key hashes are kept before the filter is filled: as many as take
+    /// no more memory than a filter of `max_keys`, within bounds.
+    kept_hashes: usize,
     /// Set once the filter is abandoned, so that later batches are not hashed.
     abandoned: AtomicBool,
     /// Set once the producers were told that the filter will not come, so that they are told once.
@@ -315,6 +323,8 @@ impl RuntimeFilterBuilder {
             key_exprs,
             partitions,
             max_keys,
+            kept_hashes: (filter_bytes(max_keys) / size_of::<u64>())
+                .clamp(EXACT_HASHES, MOST_KEPT_HASHES),
             abandoned: AtomicBool::new(false),
             released: AtomicBool::new(false),
             min_gaps: build
@@ -421,7 +431,7 @@ impl RuntimeFilterBuilder {
         match &mut collected.keys {
             Keys::Abandoned => return None,
             Keys::Bloom(bloom) => return Some(Arc::clone(bloom)),
-            Keys::Exact(exact) if exact.len() + hashes.len() <= EXACT_HASHES => {
+            Keys::Exact(exact) if exact.len() + hashes.len() <= self.kept_hashes => {
                 let bytes = (exact.len() + hashes.len()) * size_of::<u64>();
                 if collected.reservation.try_resize(bytes).is_ok() {
                     exact.extend_from_slice(hashes);
@@ -611,6 +621,13 @@ impl RuntimeFilterBuilder {
     /// that carry it to each producer.
     fn build(&self, (keys, summaries): Complete) -> Vec<(String, Frame)> {
         let (keys, bloom) = match keys {
+            Keys::Exact(hashes) if hashes.len() > EXACT_HASHES => {
+                // Setting a few bits a row counts the distinct keys for less than sorting does.
+                let filling = AtomicBloom::for_keys(hashes.len());
+                filling.insert_each(&hashes);
+                let keys = filling.keys();
+                (keys, filling.to_bloom(keys))
+            }
             Keys::Exact(mut hashes) => {
                 hashes.sort_unstable();
                 hashes.dedup();
@@ -1497,5 +1514,23 @@ mod tests {
         });
         // As many distinct keys are too many, and abandoned while filling.
         assert!(local_filter((0..rows).collect(), 10_000).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_filter_that_may_hold_many_keys_is_sized_by_those_it_holds() {
+        // Within the rows whose hashes are kept, and past them.
+        for rows in [2 * EXACT_HASHES as i64, MOST_KEPT_HASHES as i64 + 1] {
+            let repeated = (0..rows).map(|row| row % 1_000).collect();
+            let blooms = local_filter(repeated, 5_000_000).unwrap();
+            let mut sized = Bloom::for_keys(1_000);
+            (0..1_000).for_each(|key| sized.insert(hash(key)));
+            assert_eq!(blooms[0], sized, "{rows} rows");
+        }
+        let rows = 2 * EXACT_HASHES as i64;
+        let blooms = local_filter((0..rows).collect(), 5_000_000).unwrap();
+        assert!((0..rows).all(|key| blooms[0].contains(hash(key))));
+        assert_eq!(blooms[0].bytes(), Bloom::for_keys(rows as usize).bytes());
+        // Too many distinct keys among the rows kept are still too many.
+        assert!(local_filter((0..rows).collect(), 100_000).is_none());
     }
 }

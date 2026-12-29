@@ -28,6 +28,12 @@ impl CatalogManager {
         Ok(state.functions.get(&name).cloned())
     }
 
+    /// Whether any function is registered, which would take the place of a built-in one of its
+    /// name.
+    pub fn has_functions(&self) -> CatalogResult<bool> {
+        Ok(!self.state()?.functions.is_empty())
+    }
+
     pub async fn list_functions<T: AsRef<str>>(
         &self,
         database: &[T],

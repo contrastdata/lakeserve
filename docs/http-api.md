@@ -37,6 +37,7 @@ a running request.
 | `POST /v1/query` | Runs one SQL text and returns its result as JSON. | Stable |
 | `GET /v1/ingest?table=<name>&producer=<uuid>` | Returns the current table UUID and the last committed [producer checkpoint](ingest.md#producer-retries). | Experimental |
 | `POST /v1/ingest?table=<name>` | Appends the rows of a newline-delimited JSON or Arrow IPC body to a table, as a buffered insert. See [inserting rows](ingest.md#post-v1ingest). | Experimental |
+| `POST /v1/traces` | Appends the spans of an OTLP request to a table. See [OpenTelemetry traces](opentelemetry.md). | Experimental |
 | `GET /v1/maintenance` | The status of [background table maintenance](maintenance.md#seeing-what-it-does) as JSON; `{"enabled": false, ...}` when it is off. | Experimental |
 | anything else | `404` with the body `not found`. | Stable |
 
@@ -78,7 +79,7 @@ to completion before the response is sent.
 | `400` | The body is not valid JSON of the shape above, or the statement failed (parse, analysis, execution or internal error). |
 | `401` | The server has a password and the request did not carry it. The response has `WWW-Authenticate: Basic realm="Lakeserve", charset="UTF-8"`, so browsers ask for it. |
 | `403` | The `Host` header is missing or not allowed, or a browser sent the `POST` from a page of another origin. See [Security](#security). |
-| `404` | A path or method other than `GET /`, `POST /v1/query`, `GET /v1/ingest`, `POST /v1/ingest` and `GET /v1/maintenance`. |
+| `404` | A path or method other than `GET /`, `POST /v1/query`, `GET /v1/ingest`, `POST /v1/ingest`, `POST /v1/traces` and `GET /v1/maintenance`. |
 | `413` | The body is larger than 1 MiB. |
 | `429` | Too many password attempts; the server pauses checks from this address for a few seconds (see [Authentication](#authentication)). The response has `retry_after_ms` and a `Retry-After` header in whole seconds. |
 | `503` | The server is at capacity: admission refused the request or its wait ran out, or no session could be freed (see [Sessions](#sessions)). A retry may succeed. When the server names a delay, the response has `retry_after_ms` and a `Retry-After` header in whole seconds, rounded up, at least 1. |
@@ -86,8 +87,14 @@ to completion before the response is sent.
 ## Sessions
 
 - A request without a valid `session` gets a new session with a new UUID.
+- The server closes that session with the response if the statement cannot have changed it: a
+  query, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `EXPLAIN`, `DESCRIBE` of a table or query,
+  `SHOW TABLES`, or a statement that does not parse. Clients that never send a session back
+  therefore leave none behind. Sending its ID back works all the same: it starts a new session
+  under that ID, which nothing is missing from. After any other statement, such as `SET`, `USE`
+  or `CREATE TEMPORARY VIEW`, the session stays, and so does one that a request has named.
 - HTTP sessions belong to the user `http`. They share IDs with Spark Connect sessions.
-- A session idle for `spark.session_timeout_secs` (900 seconds) is removed.
+- Any other session is removed once idle for `spark.session_timeout_secs` (900 seconds).
 - At most `spark.max_sessions` (1024) sessions exist, Spark Connect included. At the limit, a new
   session replaces the longest-idle one if it has been idle for 60 seconds; otherwise the request
   fails with `503`.

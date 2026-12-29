@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use datafusion::common::config::ConfigNonZeroUsize;
 use datafusion::common::{Result, internal_err};
-use datafusion::config::{ConfigOptions, ConfigTimeZone};
+use datafusion::config::ConfigOptions;
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SessionState, SessionStateBuilder};
@@ -20,6 +20,7 @@ use lakeserve_catalog_system::service::SystemTableService;
 use lakeserve_common::actor::ActorHandle;
 use lakeserve_common::config::{AppConfig, SingleDistinctToGroupByMode};
 use lakeserve_common::runtime::RuntimeHandle;
+use lakeserve_common_datafusion::fingerprint::OptionsSalt;
 use lakeserve_common_datafusion::history::CardinalityHistory;
 use lakeserve_common_datafusion::options::{
     AutoDistinctRewrite, SINGLE_DISTINCT_TO_GROUP_BY, SessionDefaults,
@@ -33,17 +34,17 @@ use lakeserve_common_datafusion::session::parallelism::{Parallelism, TARGET_PART
 use lakeserve_common_datafusion::session::repartition::RepartitionBufferConfig;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_common_datafusion::statistics::SessionRegistry;
-use lakeserve_execution::options::LakeserveOptions;
-use lakeserve_execution::reuse::ArtifactCache;
+use lakeserve_execution::reuse::{ArtifactCache, kept_salt};
 use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_iceberg::operations::commit_retry::CommitTurns;
 use lakeserve_iceberg::physical_plan::metadata_scan_exec::DistinctMetadataRows;
 use lakeserve_object_store::DynamicObjectStoreRegistry;
 use lakeserve_physical_optimizer::parallelism::local_parallelism;
 use lakeserve_physical_optimizer::{
-    ParallelDistinct, PhysicalOptimizerOptions, get_physical_optimizers,
+    JoinReorderOptions, ParallelDistinct, PhysicalOptimizerOptions, get_physical_optimizers,
     statistics_registry_with_history,
 };
+use lakeserve_plan::KeptPlans;
 use lakeserve_source::datasource::DataSource;
 use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
 use lakeserve_telemetry::telemetry::global_system_store_reader;
@@ -91,8 +92,6 @@ pub struct ServerSessionFactory {
     runtime_env: RuntimeEnvFactory,
     /// The options every session starts with.
     defaults: Arc<SessionDefaults>,
-    /// Bare copy-on-write options, before attaching any session services.
-    initial: Option<SessionConfig>,
     /// Whether the configuration sets the partitions queries are planned in.
     parallelism_configured: bool,
     catalog_cache_manager: Arc<CatalogCacheManager>,
@@ -110,6 +109,8 @@ pub struct ServerSessionFactory {
     parquet_reader_factory: Option<ParquetReaderFactoryProvider>,
     local_parquet_reader_factory: Option<Arc<LocalParquetReaderFactory>>,
     plan_artifacts: Option<Arc<ArtifactCache>>,
+    /// The optimized logical plans of the sessions' queries.
+    kept_plans: Arc<KeptPlans>,
     /// Logical optimizer rules that run after the defaults: the server's, then the resources'.
     optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
     /// Physical optimizer rules that run before the last filter pushdown: the server's, then the
@@ -175,7 +176,6 @@ impl ServerSessionFactory {
             mutator,
             runtime_env,
             defaults,
-            initial: None,
             parallelism_configured,
             catalog_cache_manager,
             catalog_providers,
@@ -189,6 +189,7 @@ impl ServerSessionFactory {
             parquet_reader_factory,
             local_parquet_reader_factory,
             plan_artifacts,
+            kept_plans: Arc::default(),
             optimizer_rules,
             physical_optimizer_rules,
             partitioning_rules,
@@ -216,14 +217,6 @@ impl SessionFactory<ServerSessionInfo> for ServerSessionFactory {
 }
 
 impl ServerSessionFactory {
-    /// Preseed the local sessions' common time zone so their options and
-    /// their cached fingerprint can remain shared. The mutator still sets
-    /// each session's actual zone. RESET uses the original server defaults.
-    pub fn with_initial_time_zone(mut self, zone: ConfigTimeZone) -> Self {
-        self.initial = initial_config(self.defaults.options(), zone);
-        self
-    }
-
     fn create_session_config(&self, info: &mut ServerSessionInfo) -> Result<SessionConfig> {
         let Some(job_runner) = info.job_runner.take() else {
             return internal_err!("job runner is missing from server session information");
@@ -231,11 +224,7 @@ impl ServerSessionFactory {
         // scope: what the session can see of its queries depends on the deployment: without a
         // mesh, every read is this process's.
         let deployment = job_runner.topology().deployment();
-        let initial = match (&self.initial, deployment) {
-            (Some(initial), Deployment::SingleProcess) => initial.clone(),
-            _ => SessionConfig::from(self.defaults.options().clone()),
-        };
-        let mut config = initial
+        let mut config = SessionConfig::from(self.defaults.options().clone())
             .with_extension(Arc::clone(&self.defaults))
             .with_extension(registry_with_sources(&self.sources)?)
             .with_extension(Arc::new(
@@ -250,6 +239,7 @@ impl ServerSessionFactory {
             ))
             .with_extension(Arc::clone(&self.iceberg_cache))
             .with_extension(Arc::clone(&self.commit_turns))
+            .with_extension(Arc::clone(&self.kept_plans))
             .with_extension(Arc::new(ActivityTracker::new()))
             .with_extension(Arc::new(JobService::new(job_runner)))
             .with_extension(Arc::new(Parallelism::new(self.parallelism_configured)))
@@ -275,7 +265,9 @@ impl ServerSessionFactory {
         }
         if let Some(artifacts) = &self.plan_artifacts {
             let artifacts = Arc::clone(artifacts) as Arc<dyn PlanArtifacts>;
-            config = config.with_extension(Arc::new(PlanReuse(artifacts)));
+            config = config
+                .with_extension(Arc::new(PlanReuse(artifacts)))
+                .with_extension(Arc::new(OptionsSalt(kept_salt)));
         }
         // The job runner keeps what the session's queries observe in the history.
         if let Some(history) = &self.cardinality_history {
@@ -354,22 +346,18 @@ pub(crate) fn physical_optimizer_options(
 ) -> PhysicalOptimizerOptions {
     PhysicalOptimizerOptions {
         enable_join_reorder: config.optimizer.enable_join_reorder,
+        skip_small_join_filters: config.optimizer.skip_small_join_filters,
         before_filter_pushdown,
         before_requirements: std::iter::once(Arc::new(DistinctMetadataRows) as _)
             .chain(partitioning_rules.iter().cloned())
             .collect(),
+        join_reorder: JoinReorderOptions {
+            scan_read_weight: config.optimizer.scan_read_weight,
+            ..Default::default()
+        },
         history,
         ..Default::default()
     }
-}
-
-fn initial_config(defaults: &ConfigOptions, zone: ConfigTimeZone) -> Option<SessionConfig> {
-    if !LakeserveOptions::can_share(defaults) {
-        return None;
-    }
-    let mut options = defaults.clone();
-    options.execution.time_zone = Some(zone);
-    Some(SessionConfig::from(options))
 }
 
 /// The options every session of the server starts with: `options`, with the execution, Parquet
@@ -442,26 +430,6 @@ mod tests {
         let mut options = ConfigOptions::default();
         options.extensions.insert(TestOptions::default());
         options
-    }
-
-    #[test]
-    fn initial_options_are_shared_until_a_write_but_services_are_private() {
-        use lakeserve_execution::options::default_session_options;
-
-        let defaults = default_session_options();
-        let zone: ConfigTimeZone = "Asia/Tokyo".parse().unwrap();
-        assert!(initial_config(&base_options(), zone.clone()).is_none());
-        let initial = initial_config(&defaults, zone.clone()).unwrap();
-        let mut a = initial.clone().with_extension(Arc::new(7_u32));
-        let b = initial.clone();
-        assert!(Arc::ptr_eq(a.options(), b.options()));
-        assert!(b.get_extension::<u32>().is_none());
-        assert_eq!(b.options().execution.time_zone.as_ref(), Some(&zone));
-        a.options_mut().execution.time_zone = Some("UTC".parse().unwrap());
-        assert!(!Arc::ptr_eq(a.options(), b.options()));
-        assert_eq!(b.options().execution.time_zone.as_ref(), Some(&zone));
-        assert_eq!(initial.options().execution.time_zone.as_ref(), Some(&zone));
-        assert!(defaults.execution.time_zone.is_none());
     }
 
     #[test]

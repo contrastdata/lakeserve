@@ -52,7 +52,7 @@ use url::Url;
 
 use crate::equality_index::IndexConfig;
 use crate::io::StoreContext;
-use crate::operations::write::compression::leave_uncompressed;
+use crate::operations::write::compression::apply_compression;
 use crate::operations::write::config::WriterConfig;
 use crate::operations::write::encoding::leave_plain;
 use crate::operations::write::memory::WriterMemory;
@@ -67,7 +67,7 @@ use crate::physical_plan::merge_row_projection::IcebergMergeRowProjection;
 use crate::physical_plan::position_delete_writer::PositionDeleteAccumulator;
 use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::write_requirements::{
-    WriteDistribution, WriteKey, WriteRequirements, key_exprs, sort_exprs,
+    DataFileOrder, WriteDistribution, WriteKey, WriteRequirements, key_exprs, sort_exprs,
 };
 use crate::physical_plan::write_statistics::WriterSketches;
 use crate::physical_plan::writer_store::WriterStore;
@@ -221,7 +221,11 @@ impl IcebergWriterExec {
             options.parquet_properties(&properties, &default_bloom_filter_columns)?;
         let mut adaptive_compression = adaptive_compression(&properties)?;
         if adaptive_compression && let Some(encoding) = &options.sampled_encoding {
-            parquet_properties = leave_uncompressed(parquet_properties, &encoding.uncompressed);
+            parquet_properties = apply_compression(
+                parquet_properties,
+                &encoding.uncompressed,
+                &encoding.fast_zstd,
+            );
             parquet_properties = leave_plain(parquet_properties, &encoding.plain);
             adaptive_compression = false;
         }
@@ -285,7 +289,10 @@ impl IcebergWriterExec {
             .map(|(_, name)| name.to_owned())
             .collect();
         Ok(Self {
-            writer_id: uuid::Uuid::new_v4().to_string(),
+            writer_id: options
+                .buffered_writer_id
+                .unwrap_or_else(uuid::Uuid::new_v4)
+                .to_string(),
             input,
             table_url,
             partition_columns,
@@ -581,6 +588,8 @@ impl ExecutionPlan for IcebergWriterExec {
         let delete_target_file_size_bytes = self.delete_target_file_size_bytes;
         let metrics = self.metrics.clone();
         let fanout = self.options.requirements.fanout;
+        let file_order =
+            DataFileOrder::new(&self.options.requirements.ordering, &self.write_context);
         let encoders = row_group_encoders(
             &self.write_context,
             &self.options.requirements,
@@ -678,11 +687,33 @@ impl ExecutionPlan for IcebergWriterExec {
             let variant_shredding = write_context.variant_shredding.clone();
             let base_table_context = write_context.base_table.as_ref();
 
+            let (stream, parquet_properties) = if input_partitions == 1
+                && let Some(rows) = options
+                    .sampled_encoding
+                    .as_ref()
+                    .and_then(|e| e.deferred_rows)
+            {
+                let (stream, trial) = super::write_distribution::trial_on_writer(
+                    stream,
+                    rows,
+                    &context,
+                    &options,
+                    &write_context,
+                )
+                .await?;
+                (
+                    stream,
+                    apply_compression(parquet_properties, &trial.uncompressed, &trial.fast_zstd),
+                )
+            } else {
+                (stream, parquet_properties)
+            };
             let writer_config = WriterConfig {
                 table_schema: table_schema.clone(),
                 writer_properties: parquet_properties.clone(),
                 target_file_size_bytes,
-                sort_order_id: Some(write_context.sort_order.order_id as i32),
+                sort_order_id: file_order.sort_order_id,
+                sorted_by: file_order.sorted_by.clone().into(),
                 iceberg_schema: Arc::new(iceberg_schema.clone()),
                 partition_spec: write_context.unbound_writer_partition_spec(),
                 variant_shredding,

@@ -1,15 +1,15 @@
 //! Each node caches Iceberg metadata, position deletes, Parquet footers and decompressed
 //! pages. Coordinators also keep text index pages and row counts observed on scans and joins.
 //! The memory governor tracks actual use as these bounded caches fill. The decompressed
-//! pages can give memory back to queries that need it.
+//! pages and the decoded batches of local files can give memory back to queries that need it.
 
 use std::sync::Arc;
 
 use datafusion::execution::cache::Cache as _;
 use lakeserve_common_datafusion::history::CardinalityHistory;
 use lakeserve_iceberg::cache::IcebergMetadataCache;
-use lakeserve_storage::DecompressedPages;
 use lakeserve_storage::file_metadata_cache::MokaFileMetadataCache;
+use lakeserve_storage::{DecodedBatches, DecompressedPages};
 
 use crate::governor::ElasticMemory;
 
@@ -20,11 +20,13 @@ pub(crate) struct DecodedMetadata {
     pub footers: Arc<MokaFileMetadataCache>,
     pub history: Option<Arc<CardinalityHistory>>,
     pub pages: Option<Arc<DecompressedPages>>,
+    /// The decoded batches of local files, which `pages` hands to their readers.
+    pub batches: Option<Arc<DecodedBatches>>,
 }
 
 impl DecodedMetadata {
-    /// What the caches of decoded metadata may still take before they evict. The pages take
-    /// only what queries leave, and are left no room.
+    /// What the caches of decoded metadata may still take before they evict. The pages and
+    /// batches take only what queries leave, and are left no room.
     pub(crate) fn room(&self) -> usize {
         let iceberg = &self.iceberg;
         [
@@ -56,12 +58,23 @@ impl DecodedMetadata {
         .unwrap_or(usize::MAX)
     }
 
-    /// The memory the caches give back to queries that need it.
-    pub(crate) fn elastic(&self) -> Option<Arc<dyn ElasticMemory>> {
-        self.pages
-            .as_ref()
-            .map(|pages| Arc::new(Pages(Arc::clone(pages))) as Arc<dyn ElasticMemory>)
+    /// The memory the caches give back to queries that need it, first what costs least to make
+    /// again.
+    pub(crate) fn elastic(&self) -> Vec<Arc<dyn ElasticMemory>> {
+        let pages = self
+            .pages
+            .clone()
+            .map(|pages| Arc::new(Pages(pages)) as Arc<dyn ElasticMemory>);
+        let batches = self
+            .batches
+            .clone()
+            .map(|batches| Arc::new(Batches(batches)) as Arc<dyn ElasticMemory>);
+        pages.into_iter().chain(batches).collect()
     }
+}
+
+fn bytes(bytes: u64) -> usize {
+    bytes.try_into().unwrap_or(usize::MAX)
 }
 
 /// The decompressed pages as memory the governor resizes.
@@ -69,21 +82,39 @@ struct Pages(Arc<DecompressedPages>);
 
 impl ElasticMemory for Pages {
     fn held(&self) -> usize {
-        self.0.memory_used().try_into().unwrap_or(usize::MAX)
+        bytes(self.0.memory_used())
     }
 
     fn capacity(&self) -> usize {
-        self.0.allowed().try_into().unwrap_or(usize::MAX)
+        bytes(self.0.allowed())
     }
 
     fn limit(&self) -> usize {
-        self.0.limit().try_into().unwrap_or(usize::MAX)
+        bytes(self.0.limit())
     }
 
     fn resize(&self, capacity: usize) -> usize {
-        self.0
-            .resize(capacity as u64)
-            .try_into()
-            .unwrap_or(usize::MAX)
+        bytes(self.0.resize(capacity as u64))
+    }
+}
+
+/// The decoded batches, likewise.
+struct Batches(Arc<DecodedBatches>);
+
+impl ElasticMemory for Batches {
+    fn held(&self) -> usize {
+        bytes(self.0.memory_used())
+    }
+
+    fn capacity(&self) -> usize {
+        bytes(self.0.allowed())
+    }
+
+    fn limit(&self) -> usize {
+        bytes(self.0.limit())
+    }
+
+    fn resize(&self, capacity: usize) -> usize {
+        bytes(self.0.resize(capacity as u64))
     }
 }

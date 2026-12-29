@@ -3,6 +3,7 @@
 mod cpu;
 mod grants;
 mod routing;
+mod sessions;
 mod stage;
 pub(crate) use stage::SharedBinding;
 mod task;
@@ -34,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::cpu::CpuWatch;
 use self::grants::WorkerGrants;
+use self::sessions::SessionStates;
 use self::task::run_task;
 use crate::ExecutionCodecs;
 use crate::error::fail_stream;
@@ -71,6 +73,8 @@ pub struct WorkerOptions {
 
 struct Worker {
     state: Arc<SessionState>,
+    /// `state` with the options of the queries that ran here last.
+    sessions: SessionStates,
     exchanges: Arc<ExchangeRegistry>,
     runtime_filters: Arc<RuntimeFilterRegistry>,
     peers: Arc<Peers>,
@@ -179,8 +183,10 @@ pub async fn run_worker_until(
         },
     ));
     let grants = WorkerGrants::new(ServerMemoryPool::of(&state.runtime_env().memory_pool));
+    let state = Arc::new(state);
     let worker = Arc::new(Worker {
-        state: Arc::new(state),
+        sessions: SessionStates::new(Arc::clone(&state)),
+        state,
         exchanges,
         runtime_filters,
         peers,

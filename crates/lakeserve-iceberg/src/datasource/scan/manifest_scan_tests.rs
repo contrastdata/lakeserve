@@ -271,7 +271,9 @@ impl Recording {
     ) -> T {
         if location.as_ref().contains("/manifest-") {
             let gets = self.manifest_gets.fetch_add(1, Ordering::SeqCst) + 1;
-            gate.manifest_gets.send_replace(gets);
+            // The largest: a first read that is paused here must not hide the reads after it.
+            gate.manifest_gets
+                .send_modify(|issued| *issued = gets.max(*issued));
             if gets == 1 {
                 // The first manifest read stays open until the scan has issued another.
                 let mut gets = gate.manifest_gets.subscribe();
@@ -981,7 +983,10 @@ async fn a_snapshot_keeps_the_rows_its_files_hold_of_a_value_once_counted_exactl
     let kept = async || -> Result<bool> {
         let snapshot_files = f.scan.load_snapshot_files(&cache, &store_ctx).await?;
         Ok(snapshot_files.value_rows(1, &two[0]).is_some()
-            || matches!(snapshot_files.bounds_index(1), Some(Some(_))))
+            || matches!(
+                snapshot_files.bounds_index(1, &PrimitiveType::Int),
+                Some(Some(_))
+            ))
     };
     // No manifest is decoded: each counts all its rows, which is not kept.
     assert_eq!(may_hold().await?, 8);

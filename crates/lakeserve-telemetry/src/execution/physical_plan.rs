@@ -488,6 +488,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_traced_top_k_keeps_its_scan_key_and_counts_both_operators() -> Result<()> {
+        use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr};
+        use datafusion::physical_plan::sorts::sort::SortExec;
+
+        let batch =
+            RecordBatch::try_from_iter([("a", Arc::new(Int32Array::from(vec![3, 1, 2])) as _)])?;
+        let schema = batch.schema();
+        let scan: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
+        let order = PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)));
+        let mut salts = Vec::new();
+        for trace in [false, true] {
+            let sort = SortExec::new([order.clone()].into(), Arc::clone(&scan)).with_fetch(Some(1));
+            let filters = sort.dynamic_expressions_produced();
+            let filter = filters[0]
+                .downcast_ref::<DynamicFilterPhysicalExpr>()
+                .unwrap();
+            assert_eq!(filter.condition_salt(), None);
+            let progress = Arc::new(AtomicU64::default());
+            let mut plan: Arc<dyn ExecutionPlan> = Arc::new(sort);
+            if trace {
+                plan = trace_execution_plan(
+                    plan,
+                    TracingExecOptions {
+                        progress: Some(Arc::clone(&progress)),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            let rows = collect(plan, SessionContext::new().task_ctx()).await?;
+            assert_eq!(rows[0].column(0).as_ref(), &Int32Array::from(vec![1]));
+            assert_eq!(progress.load(Ordering::Relaxed), if trace { 2 } else { 0 });
+            salts.push(filter.condition_salt_with_fetch().unwrap());
+        }
+        assert_eq!(salts[0], salts[1]);
+        assert_eq!(salts[0].1, Some(1));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_traced_plan_shows_each_operator_once_with_what_it_measured() {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let batch = RecordBatch::try_new(

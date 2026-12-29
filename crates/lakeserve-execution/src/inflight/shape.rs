@@ -25,6 +25,7 @@ use lakeserve_common_datafusion::statistics::Estimates;
 
 use super::*;
 use crate::kept_rows::write_layout;
+use crate::reuse::query_fingerprints;
 
 // A limit can leave a partition unread. Require a full sort between it
 // and the aggregate. The whitelist also excludes write and analysis roots.
@@ -89,9 +90,8 @@ impl Shape {
         user: &str,
         background: bool,
         bytes: usize,
-        flights: &Flights,
+        mode: InflightMode,
     ) -> Option<Self> {
-        let mode = flights.policy.mode;
         let agg = node.downcast_ref::<AggregateExec>()?;
         let partitions = node.output_partitioning().partition_count();
         if bytes < 4096
@@ -121,12 +121,12 @@ impl Shape {
             };
             input = next;
         };
-        // With row and join-build reuse off, the query has no fingerprint
-        // cache. Keep one just for this attempt so checking the family can
-        // use the same session salt and the nodes already visited below.
+        // With row and join-build reuse off, use the same cached options
+        // salt as other reuse paths. Keep node fingerprints local to this
+        // attempt so the family check can reuse the walk below.
         let fingerprints = config
             .get_extension::<PlanFingerprints>()
-            .unwrap_or_else(|| Arc::new(flights.salts.for_query(config.options())));
+            .unwrap_or_else(|| Arc::new(query_fingerprints(config.options())));
         let digest = fingerprints.of(node);
         if digest.partial || digest.any_valid {
             return None;

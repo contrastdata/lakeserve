@@ -3,9 +3,12 @@ mod handler;
 mod message;
 mod options;
 
+use std::collections::HashMap;
+
 use lakeserve_telemetry::events::SystemEventReporter;
 pub(crate) use message::SessionManagerMessage;
 pub use options::{SessionManagerComponents, SessionManagerOptions};
+use tokio::task::AbortHandle;
 
 use crate::session_manager::session::Sessions;
 
@@ -14,6 +17,8 @@ use crate::session_manager::session::Sessions;
 pub struct SessionManagerActor {
     options: SessionManagerOptions,
     sessions: Sessions,
+    /// The task that waits to probe each running session, stopped once the session closes.
+    probes: HashMap<String, AbortHandle>,
     shutdown_notifier: Option<tokio::sync::oneshot::Sender<()>>,
     event_reporter: SystemEventReporter,
 }

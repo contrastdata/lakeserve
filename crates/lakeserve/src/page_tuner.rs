@@ -1,14 +1,14 @@
-//! Retunes the cache of decompressed Parquet pages every second with the file refaults the OS
-//! counted meanwhile, on a thread of its own.
+//! Retunes the caches of decompressed Parquet pages and decoded batches every second with the
+//! file refaults the OS counted meanwhile, on a thread of its own.
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use lakeserve_storage::DecompressedPages;
+use lakeserve_storage::{DecodedBatches, DecompressedPages};
 
-use crate::os::file_refault_bytes;
+use crate::os::file_reclaim;
 
 /// How often the cache is retuned: often enough to follow a workload, rarely enough that an
 /// interval holds many reads.
@@ -21,19 +21,35 @@ pub(crate) struct PageTuner {
 }
 
 impl PageTuner {
-    pub(crate) fn start(pages: Arc<DecompressedPages>) -> std::io::Result<Self> {
+    pub(crate) fn start(
+        pages: Arc<DecompressedPages>,
+        batches: Option<Arc<DecodedBatches>>,
+    ) -> std::io::Result<Self> {
         let (stop, stopped) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("page-tuner".to_string())
             .spawn(move || {
-                let mut last = (Instant::now(), file_refault_bytes());
+                let mut last = (Instant::now(), file_reclaim());
                 while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(INTERVAL) {
-                    let now = (Instant::now(), file_refault_bytes());
-                    let refaults = match (last.1, now.1) {
-                        (Some(before), Some(after)) => after.saturating_sub(before),
-                        _ => 0,
+                    let now = (Instant::now(), file_reclaim());
+                    let (refaults, reclaimed) = match (last.1, now.1) {
+                        (Some(before), Some(after)) => (
+                            after.refaulted.saturating_sub(before.refaulted),
+                            after
+                                .reclaimed
+                                .zip(before.reclaimed)
+                                .map(|(after, before)| after.saturating_sub(before)),
+                        ),
+                        _ => (0, None),
                     };
-                    pages.retune(now.0.duration_since(last.0), refaults);
+                    let interval = now.0.duration_since(last.0);
+                    pages.retune(interval, refaults);
+                    if let Some(batches) = &batches {
+                        // Files dropped long ago and read again now, while the OS drops none,
+                        // do not lack the memory that the batches hold.
+                        let refaults = reclaimed.map_or(refaults, |bytes| refaults.min(bytes));
+                        batches.retune(interval, refaults);
+                    }
                     last = now;
                 }
             })?;

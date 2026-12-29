@@ -538,6 +538,22 @@ async fn check_small_limit(config: SessionConfig) -> Result<()> {
             .ok_or_else(|| datafusion_common::plan_datafusion_err!("expected lookup"))
     };
     let eq = col("trace_id").eq(lit("x"));
+    // With no projected columns even the first file's one proven hit
+    // suffices. A request for four matches below must keep probing.
+    let mut pending = files.clone();
+    let count = lookup(eq.clone())?
+        .count(
+            &store,
+            &mut pending,
+            std::slice::from_ref(&eq),
+            2,
+            probe_deadline(),
+            Some(1),
+        )
+        .await;
+    assert_eq!(count, Some(1));
+    assert_eq!(counted.gets(".puffin"), 1);
+    assert_eq!(pending.len(), files.len() - 1);
     let selected = lookup(eq.clone())?
         .select_files(
             &store,

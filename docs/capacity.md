@@ -115,14 +115,10 @@ waits. It takes every partition from one completed aggregate or executes its own
 plan. The waiting deadline is 500 ms from the offer. A fallback can therefore
 add latency. No rows are kept for later requests by this feature.
 
-When both retained rows and join builds are disabled, the coordinator can
-remember the fingerprint of unchanged session options for up to 64 configurations.
-Changing the options invalidates that association. Each query still checks its
-own plan, user, snapshot and output layout. Sessions with additional configuration
-extensions recompute the fingerprint on every lookup. New local sessions that
-start with the same server settings and system time zone share immutable
-options until a write. Session services, user identity and RESET defaults
-remain separate from these options.
+The check uses the query's existing plan fingerprints when available. Even
+when both retained rows and join builds are disabled, the server can reuse
+the fingerprint of matching session settings. Each query still checks its
+own plan, user, snapshot and output layout.
 
 Concurrent lookups can find the directory locked. The coordinator retries up
 to ten times with bounded spin hints. After a collision, a request can join an

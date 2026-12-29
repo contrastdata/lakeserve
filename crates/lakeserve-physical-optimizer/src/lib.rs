@@ -29,8 +29,11 @@ use crate::collect_left::RewriteCollectLeftHashJoin;
 use crate::collect_small_builds::CollectSmallBuilds;
 use crate::empty_inputs::PropagateEmptyInputs;
 use crate::explicit_repartition::RewriteExplicitRepartition;
-use crate::file_ordering::{BufferFileOrdering, DeclareFileOrdering, DropUnusedFileOrdering};
+use crate::file_ordering::{
+    BufferFileOrdering, DeclareFileOrdering, DropUnusedFileOrdering, ReverseFileOrdering,
+};
 use crate::filter_pushdown::PostFilterPushdown;
+pub use crate::filter_pushdown::prune_extrema;
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
@@ -77,6 +80,8 @@ pub struct PhysicalOptimizerOptions {
     /// The server session's partition setting, for a single-process deployment.
     pub local_parallelism: Option<LocalParallelism>,
     pub enable_join_reorder: bool,
+    /// Omit dynamic join filters on bounded, single-batch local Parquet probes.
+    pub skip_small_join_filters: bool,
     pub join_reorder: JoinReorderOptions,
     /// Rules that run once sorts and limits are in place, before the filter pushdown that
     /// hands scans the dynamic filters of the operators above them.
@@ -145,7 +150,9 @@ pub fn get_physical_optimizers(
     // and before the rules that choose how scans partition their output, which keep an ordered
     // scan's partitions: the enforcement of sorting then drops the sorts that the files' order
     // satisfies.
-    rules.push(Arc::new(DeclareFileOrdering));
+    rules.push(Arc::new(DeclareFileOrdering::new(
+        options.local_parallelism.is_some(),
+    )));
     rules.extend(options.before_requirements);
     rules.push(Arc::new(OffsetSafeRequirements {
         local_parallelism: options.local_parallelism,
@@ -162,13 +169,21 @@ pub fn get_physical_optimizers(
     rules.push(Arc::new(HashJoinBuffering::new()));
     rules.push(Arc::new(LimitPushdown::new()));
     rules.push(Arc::new(TopKRepartition::new()));
+    // Once limits are pushed down, which bound what a scan read backwards holds of each run, and
+    // before projections are pushed into scans again, which could take the keys it reverses the
+    // runs by out of a scan whose order nothing above reads any more, or rules that move parts
+    // of the plan out of it (such as CTE bodies) run.
+    rules.push(Arc::new(ReverseFileOrdering));
     rules.push(Arc::new(ContextSafeProjectionPushdown::new()));
     rules.push(Arc::new(PushdownSort::new()));
-    // After limits are pushed down, which bounds what a scan that a merge reads in order buffers.
+    // After limits are pushed down, which bounds what a scan that a merge reads in order buffers,
+    // forwards or backwards.
     rules.push(Arc::new(BufferFileOrdering));
     rules.extend(options.before_filter_pushdown);
     rules.push(Arc::new(EnsureCooperative::new()));
-    rules.push(Arc::new(PostFilterPushdown));
+    rules.push(Arc::new(PostFilterPushdown {
+        skip_small_join_filters: options.skip_small_join_filters,
+    }));
     rules.push(Arc::new(PushDownStreamedJoinInputFileMetadata));
     rules.push(Arc::new(RewriteInputFileMetadataFallback::new()));
     rules.push(Arc::new(RewriteExplicitRepartition::new()));
@@ -203,7 +218,7 @@ mod tests {
             let names: Vec<_> = optimizers.iter().map(|rule| rule.name()).collect();
             assert!(names.windows(3).any(|rules| rules
                 == [
-                    PostFilterPushdown.name(),
+                    PostFilterPushdown::default().name(),
                     PushDownStreamedJoinInputFileMetadata.name(),
                     RewriteInputFileMetadataFallback::new().name(),
                 ]));
@@ -237,7 +252,7 @@ mod tests {
                 JoinSelection::new().name(),
                 JoinReorder::new(JoinReorderOptions::default()).name(),
                 OffsetSafeRequirements::default().name(),
-                PostFilterPushdown.name(),
+                PostFilterPushdown::default().name(),
             ] {
                 if let Some(later) = position(later) {
                     assert!(propagated < Some(later), "{names:?}");

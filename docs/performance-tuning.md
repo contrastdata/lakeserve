@@ -204,6 +204,26 @@ that path. A nondefault `dynamic_scans_prior_rate` takes precedence over local r
 A change to either `dynamic_scans_cold_us` or
 `dynamic_scans_cold_percent` keeps the configured prices.
 
+## Repeated queries over files
+
+A server keeps the optimized logical plan of a query that reads only files by their paths, such as
+`` parquet.`/data/*.parquet` `` or `read_parquet(...)`, when it runs for the second time, and takes
+it when an equal query comes again (`lakeserve.optimizer.keep_plans.enabled`, on by default). Over
+a view of a hundred columns that saves a few milliseconds a run. Sessions share a plan if they have
+the same user, settings, time zone and current database.
+
+The rows are always those of the files as they are: each run reads the schema of the files again,
+plans anew if it is another, and lists the files itself. Plans that no query takes for ten minutes
+are dropped, and so are the least used past 32 MiB. A very large query, such as one with thousands
+of literals, is planned each time.
+
+These queries are planned each time:
+
+- those that read a table, a view or a temporary view;
+- those that call `now()`, `current_date`, `rand()` or another function whose value changes;
+- samples, `PIVOT`, recursive `WITH`, `IDENTIFIER(...)` and time travel;
+- those whose paths are URLs with a query or a password, which may be secret.
+
 ## Common table expressions read more than once
 
 A query that reads a `WITH` table in several places computes it once when its body ends in an
@@ -225,6 +245,26 @@ each reference. On a cluster, its body runs first as a query of its own, split b
 and its rows stand in for its scans. A body that reads a scalar subquery waits for the subquery. A
 body whose rows pass `lakeserve.distributed.repeated_parts_max_bytes` is not evaluated first: the
 coordinator computes that CTE as the query runs.
+
+## Aggregates over the same rows
+
+A query that computes several totals of the same tables under different filters, as a dashboard
+that counts one table for several periods does, reads the tables once
+(`lakeserve.optimizer.fuse_scalar_aggregates`, on by default). It applies to aggregates without a
+`GROUP BY` that are scalar subqueries of one `SELECT` list, or subqueries joined without a
+condition. They must read the same tables, joined alike. The one scan reads the rows that any of
+them needs, and each function counts only its own.
+
+Aggregates stay apart when:
+
+- their filters are on different columns, so that each may skip files the others read;
+- they have more than 16 different filters;
+- one is `COUNT(DISTINCT ...)`, or another distinct aggregate, of a column that the table's
+  statistics do not count at most 65,536 values of;
+- one is a `COUNT`, `MIN` or `MAX` of a whole table, which statistics may answer;
+- a filter or an argument could fail on the rows of another, such as a division.
+
+`EXPLAIN` shows one aggregation whose functions have a `FILTER`.
 
 ## Bucketed tables and window limits
 

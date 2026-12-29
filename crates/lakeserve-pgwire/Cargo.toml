@@ -51,7 +51,9 @@ lakeserve-iceberg = { path = "../lakeserve-iceberg" }
 lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 lakeserve-memory = { path = "../lakeserve-memory" }
 lakeserve-mesh = { path = "../lakeserve-mesh" }
+lakeserve-source = { path = "../lakeserve-source" }
 lakeserve-telemetry = { path = "../lakeserve-telemetry" }
+prost = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio-postgres = { workspace = true }

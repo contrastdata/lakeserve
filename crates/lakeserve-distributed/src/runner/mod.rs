@@ -4,13 +4,14 @@ mod admission;
 #[cfg(test)]
 mod analyze_tests;
 mod background;
+mod bitmap;
 mod group_limits;
 mod join_pruning;
 mod local;
 mod materialized_ctes;
 pub(crate) mod ranked_distinct;
 mod repeated_parts;
-mod rerun;
+pub(crate) mod rerun;
 #[cfg(test)]
 mod reuse_tests;
 #[cfg(test)]
@@ -45,13 +46,16 @@ use lakeserve_common_datafusion::statistics::planning_statistics_registry;
 use lakeserve_execution::inflight::{Flights, InflightConfig};
 use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::kept_rows::reusing_rows;
-use lakeserve_execution::memory_pool::{ServerMemoryPool, execute_query, query_task_context};
+use lakeserve_execution::memory_pool::{
+    ServerMemoryPool, execute_query, query_memory, query_task_context,
+};
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::pagination::paginate;
 use lakeserve_execution::reuse::query_context;
 use lakeserve_execution::reuse_rows::{keep_as_result, reuse_subplans};
 use lakeserve_iceberg::physical_plan::commit::commit_exec::CommitPermit;
 use lakeserve_iceberg::physical_plan::{IcebergCommitExec, IcebergWriterExec};
+use lakeserve_memory::QueryMemory;
 use lakeserve_physical_plan::barrier::BarrierExec;
 use lakeserve_session::error::SessionResult;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
@@ -883,6 +887,15 @@ impl JobRunner for DistributedJobRunner {
         Ok(Some(text))
     }
 
+    fn can_place_buffered_write(&self, config: &SessionConfig, bytes: u64) -> bool {
+        self.cluster.is_some()
+            && LakeserveOptions::of(config.options())
+                .ok()
+                .and_then(|options| options.distributed.buffered_write_min_size)
+                .is_some_and(|minimum| bytes > 0 && bytes >= minimum)
+            && !self.topology().workers.is_empty()
+    }
+
     fn topology(&self) -> Arc<Topology> {
         crate::topology::snapshot(
             self.cluster.as_ref(),
@@ -897,11 +910,19 @@ impl JobRunner for DistributedJobRunner {
         config: &SessionConfig,
     ) -> Result<Classification> {
         match &self.cluster {
-            Some(cluster) => crate::planner::classify(
-                cluster,
-                plan,
-                &LakeserveOptions::of(config.options())?.distributed,
-            ),
+            Some(cluster) => {
+                let options = &LakeserveOptions::of(config.options())?.distributed;
+                if crate::planner::keep_writer_here(
+                    cluster,
+                    plan,
+                    options,
+                    self.local_queries.running(),
+                    self.here.cores,
+                ) {
+                    return Ok(Classification::local());
+                }
+                crate::planner::classify(cluster, plan, options)
+            }
             None => Ok(Classification::local()),
         }
     }
@@ -994,6 +1015,16 @@ impl SessionJobRunnerFactory for DistributedJobRunnerFactory {
     }
 }
 
+/// Ends a query that runs here when dropped, after its stream: a scan that is amid a row group
+/// for a query whose client left stops there.
+struct EndsQuery(Arc<QueryMemory>);
+
+impl Drop for EndsQuery {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 impl DistributedJobRunnerFactory {
     /// The runner of the session `session_id`.
     fn runner(&self, session_id: String) -> DistributedJobRunner {
@@ -1015,18 +1046,19 @@ impl DistributedJobRunnerFactory {
                         }
                         .install(config);
                     }
+                    if let Some(config) = state.config() {
+                        bitmap::prefer_bitmap(&plan, config);
+                    }
                     let task = query_task_context(state)?;
                     let (plan, ranges) = crate::repeated_reads::share(&task, plan)?;
                     let (plan, limit) = crate::progressive_limit::install(&task, plan)?;
                     Ok(((task, ranges, limit), plan))
                 },
                 |ctx, plan, (task, ranges, limit)| {
-                    let stream = execute_query(Arc::clone(&plan), task)?;
-                    let stream = match (ranges, limit) {
-                        (None, None) => stream,
-                        hold => held_while(stream, hold),
-                    };
-                    Ok(observed(ctx, plan, stream))
+                    let over = query_memory(&task).map(EndsQuery);
+                    let stream = execute_query(Arc::clone(&plan), Arc::clone(&task))?;
+                    let stream = held_while(stream, (ranges, limit, over));
+                    Ok(observed(ctx, plan, task, stream))
                 },
             )),
             cluster: self.cluster.clone(),
@@ -1085,7 +1117,27 @@ async fn place(
     } else {
         Arc::clone(&plan)
     };
-    let why = match distribute_summarizing(cluster, worker_plan, &session, summaries)? {
+    // Honor the placement used for memory admission, even if the load has
+    // changed while waiting. Without admission, decide at dispatch.
+    let options = &LakeserveOptions::of(session.options())?.distributed;
+    let grants = query_grants();
+    let local_writer = if grants.here.is_some() {
+        grants.worker.is_none() && crate::planner::Buffered::of(&worker_plan, options).is_some()
+    } else {
+        crate::planner::keep_writer_here(
+            cluster,
+            &worker_plan,
+            options,
+            local_queries.running(),
+            partitions,
+        )
+    };
+    let distributed = if local_writer {
+        Distributed::Unplaced(crate::placements::Unplaced::SmallWrite, None)
+    } else {
+        distribute_summarizing(cluster, worker_plan, &session, summaries)?
+    };
+    let why = match distributed {
         Distributed::Unplaced(why, detail) => {
             if let Some(detail) = detail {
                 log::debug!("no part of a query runs on the workers: {detail}");

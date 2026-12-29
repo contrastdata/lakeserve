@@ -78,51 +78,37 @@ fn normalize(plan: LogicalPlan, restore_qualifiers: bool) -> Result<LogicalPlan>
         );
         Ok(TreeNodeRecursion::Continue)
     })?;
-    // Nested queries refer to this scope using outer references. Keep their
-    // bindings consistent when this scope's redundant relation aliases disappear.
+    // Only a nested query can have an outer reference to this scope. An outer
+    // reference in this query belongs to its parent, even when a stored view
+    // below it happens to use the same field ID in its own resolver state.
+    let strip = |expr: Expr| {
+        if let Expr::OuterReferenceColumn(field, mut column) = expr {
+            if local_names.contains(&column.name) {
+                column.relation = None;
+            }
+            Expr::OuterReferenceColumn(field, column)
+        } else {
+            expr
+        }
+    };
+    let nested = |query: LogicalPlan| {
+        query.transform_up_with_subqueries(|node| {
+            if let LogicalPlan::Subquery(mut query) = node {
+                query.outer_ref_columns = query.outer_ref_columns.into_iter().map(strip).collect();
+                return Ok(Transformed::yes(LogicalPlan::Subquery(query)));
+            }
+            node.map_expressions(|expr| expr.transform_up(|e| Ok(Transformed::yes(strip(e)))))
+        })
+    };
     let plan = plan
-        .transform_up_with_subqueries(|node| {
-            node.map_expressions(|expr| {
-                expr.transform_up(|expr| {
-                    let strip = |expr: Expr| {
-                        if let Expr::OuterReferenceColumn(field, mut column) = expr {
-                            if local_names.contains(&column.name) {
-                                column.relation = None;
-                            }
-                            Expr::OuterReferenceColumn(field, column)
-                        } else {
-                            expr
-                        }
-                    };
-                    let expr = match expr {
-                        Expr::ScalarSubquery(mut query) => {
-                            query.outer_ref_columns =
-                                query.outer_ref_columns.into_iter().map(strip).collect();
-                            Expr::ScalarSubquery(query)
-                        }
-                        Expr::Exists(mut exists) => {
-                            exists.subquery.outer_ref_columns = exists
-                                .subquery
-                                .outer_ref_columns
-                                .into_iter()
-                                .map(strip)
-                                .collect();
-                            Expr::Exists(exists)
-                        }
-                        Expr::InSubquery(mut query) => {
-                            query.subquery.outer_ref_columns = query
-                                .subquery
-                                .outer_ref_columns
-                                .into_iter()
-                                .map(strip)
-                                .collect();
-                            Expr::InSubquery(query)
-                        }
-                        other => strip(other),
-                    };
-                    Ok(Transformed::yes(expr))
-                })
-            })
+        .transform_down(|node| {
+            if matches!(node, LogicalPlan::Subquery(_)) {
+                // A lateral input is a plan child, not an expression subquery.
+                return nested(node).map(|result| {
+                    Transformed::new(result.data, result.transformed, TreeNodeRecursion::Jump)
+                });
+            }
+            node.map_subqueries(nested)
         })?
         .data;
     let plan = plan

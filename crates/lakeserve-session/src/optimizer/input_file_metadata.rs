@@ -7,6 +7,7 @@ use datafusion::config::ConfigOptions;
 use datafusion::logical_expr::{Expr, LogicalPlan, Projection, Window};
 use datafusion::optimizer::AnalyzerRule;
 use lakeserve_common_datafusion::input_file::is_input_file_metadata_function;
+use lakeserve_common_datafusion::logical_expr::plan_has_expression;
 use lakeserve_data_source::listing::table::ListingTableSource;
 use lakeserve_iceberg::logical::table_source::IcebergTableSource;
 
@@ -16,6 +17,11 @@ pub(super) struct ResolveInputFileMetadata;
 
 impl AnalyzerRule for ResolveInputFileMetadata {
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
+        // The walks below copy expressions and the names of all fields, and few queries ask.
+        if !uses_input_file_metadata(&plan)? {
+            return Ok(plan);
+        }
+
         // Spark checks invalid join conditions before multi-source provenance,
         // including when an ancestor projection also references file metadata.
         plan.apply_with_subqueries(|node| {
@@ -38,21 +44,18 @@ impl AnalyzerRule for ResolveInputFileMetadata {
         })?;
 
         let mut names = HashSet::new();
-        let mut metadata_required = false;
         plan.apply_with_subqueries(|node| {
             names.extend(node.schema().fields().iter().map(|field| field.name().clone()));
             for expression in node.expressions() {
                 expression.apply(|expression| {
                     if let Expr::ScalarFunction(function) = expression
                         && is_input_file_metadata_function(&function.func)
+                        && file_source_count(node) > 1
                     {
-                        metadata_required = true;
-                        if file_source_count(node) > 1 {
-                            return plan_err!(
-                                "[MULTI_SOURCES_UNSUPPORTED_FOR_EXPRESSION] The expression {}() does not support more than one source",
-                                function.func.name()
-                            );
-                        }
+                        return plan_err!(
+                            "[MULTI_SOURCES_UNSUPPORTED_FOR_EXPRESSION] The expression {}() does not support more than one source",
+                            function.func.name()
+                        );
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })?;
@@ -60,10 +63,10 @@ impl AnalyzerRule for ResolveInputFileMetadata {
             Ok(TreeNodeRecursion::Continue)
         })?;
 
-        let plan = if metadata_required {
-            // Constant-projection Iceberg scans synthesize rows without file context.
-            // Mark query-local sources, including subqueries, before physical planning.
-            plan.transform_up_with_subqueries(|plan| {
+        // Constant-projection Iceberg scans synthesize rows without file context.
+        // Mark query-local sources, including subqueries, before physical planning.
+        let plan = plan
+            .transform_up_with_subqueries(|plan| {
                 let LogicalPlan::TableScan(mut scan) = plan else {
                     return Ok(Transformed::no(plan));
                 };
@@ -76,10 +79,7 @@ impl AnalyzerRule for ResolveInputFileMetadata {
                 }
                 Ok(Transformed::no(LogicalPlan::TableScan(scan)))
             })?
-            .data
-        } else {
-            plan
-        };
+            .data;
 
         let mut next_alias = 0;
         plan.transform_up_with_subqueries(|plan| {
@@ -158,6 +158,15 @@ impl AnalyzerRule for ResolveInputFileMetadata {
     fn name(&self) -> &str {
         "resolve_input_file_metadata"
     }
+}
+
+/// Whether an expression of `plan`, or of a subquery in it, calls a function of the file that a
+/// row was read from.
+fn uses_input_file_metadata(plan: &LogicalPlan) -> Result<bool> {
+    plan_has_expression(plan, |expression| {
+        matches!(expression, Expr::ScalarFunction(function)
+            if is_input_file_metadata_function(&function.func))
+    })
 }
 
 fn file_source_count(plan: &LogicalPlan) -> usize {

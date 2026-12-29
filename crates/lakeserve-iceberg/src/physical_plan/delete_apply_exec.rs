@@ -6,8 +6,8 @@ use async_stream::try_stream;
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StructArray, make_array};
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::compute::filter_record_batch;
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::compute::{CastOptions, cast_with_options, filter_record_batch};
+use datafusion::arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, ParquetRowSelection};
@@ -839,6 +839,11 @@ fn equality_key_column(
     let compatible = matches!(
         (column.data_type(), expected),
         (DataType::Int32, DataType::Int64)
+            // A file older than the promotion of a date to a timestamp keeps its days.
+            | (
+                DataType::Date32,
+                DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, None)
+            )
             | (DataType::Utf8View | DataType::LargeUtf8, DataType::Utf8)
             | (
                 DataType::Binary | DataType::BinaryView | DataType::LargeBinary,
@@ -851,7 +856,12 @@ fn equality_key_column(
             column.data_type()
         ));
     }
-    datafusion::arrow::compute::cast(&column, expected).map_err(|error| error.to_string())
+    // A day that nanoseconds cannot represent is an error: as NULL it would delete the NULLs.
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    cast_with_options(&column, expected, &options).map_err(|error| error.to_string())
 }
 
 fn project_equality_key_columns(

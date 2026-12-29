@@ -617,3 +617,92 @@ fn mask_noop_when_no_deletes() {
     let mask = compute_delete_mask(&batch, 0, &RoaringTreemap::new(), &[]).unwrap();
     assert!((0..mask.len()).all(|i| mask.value(i)));
 }
+
+/// An equality delete file written before a date was promoted to a timestamp holds days.
+#[tokio::test]
+async fn equality_deletes_of_days_apply_to_the_timestamps_they_became() -> Result<()> {
+    use datafusion::arrow::array::{
+        Date32Array, TimestampMicrosecondArray, TimestampNanosecondArray,
+    };
+    use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+
+    use crate::spec::{NestedField, PrimitiveType, Type};
+
+    let url = Url::parse("file:///table/data/").unwrap();
+    let store = StoreContext::new(Arc::new(InMemory::new()), &url)?;
+    let per_day = 86_400_000_000;
+    let micros = [Some(0), Some(per_day), Some(per_day + 1), None];
+    let timestamps = [
+        (
+            PrimitiveType::Timestamp,
+            Arc::new(TimestampMicrosecondArray::from(micros.to_vec())) as ArrayRef,
+        ),
+        (
+            PrimitiveType::TimestampNs,
+            Arc::new(TimestampNanosecondArray::from(
+                micros
+                    .map(|value| value.map(|value| value * 1_000))
+                    .to_vec(),
+            )) as ArrayRef,
+        ),
+    ];
+    for (days, kept) in [
+        (vec![Some(1)], Some([true, false, true, true])),
+        (vec![Some(1), None], Some([true, false, true, false])),
+        // 9999-12-31, which nanoseconds do not reach.
+        (vec![Some(2_932_896)], None),
+    ] {
+        let field = Field::new("d", DataType::Date32, true).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            "1".to_string(),
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(Date32Array::from(days))],
+        )?;
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None)?;
+        writer.write(&batch)?;
+        let bytes = writer.into_inner()?;
+        let path = "file:///table/data/eq.parquet";
+        let data_file = serde_json::from_value(serde_json::json!({
+            "content": "EQUALITYDELETES", "file_path": path, "file_format": "PARQUET",
+            "partition": [], "record_count": batch.num_rows(),
+            "file_size_in_bytes": bytes.len(), "partition_spec_id": 0, "equality_ids": [1]
+        }))
+        .map_err(external_error)?;
+        let (object_store, location) = store.resolve(path)?;
+        object_store.put(&location, bytes.into()).await?;
+        let delete = DeleteFileRef {
+            data_file,
+            data_sequence_number: 1,
+            partition_spec_id: 0,
+            is_unpartitioned_spec: true,
+        };
+        for (primitive, timestamps) in &timestamps {
+            let schema = IcebergSchema::builder()
+                .with_fields([
+                    NestedField::optional(1, "d", Type::Primitive(primitive.clone())).into(),
+                ])
+                .build()
+                .map_err(DataFusionError::Plan)?;
+            let loaded =
+                load_equality_deletes(&store, std::slice::from_ref(&delete), &schema).await;
+            let kept = match (kept, primitive) {
+                (Some(kept), _) => kept,
+                (None, PrimitiveType::Timestamp) => [true; 4],
+                (None, _) => {
+                    assert!(loaded.is_err());
+                    continue;
+                }
+            };
+            let batch = RecordBatch::try_from_iter([("d", Arc::clone(timestamps))])?;
+            let mask = compute_delete_mask(&batch, 0, &RoaringTreemap::new(), &loaded?)?;
+            assert_eq!(
+                mask.values().iter().collect::<Vec<_>>(),
+                kept,
+                "{primitive}"
+            );
+        }
+    }
+    Ok(())
+}

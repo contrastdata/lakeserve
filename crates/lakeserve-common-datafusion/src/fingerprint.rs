@@ -17,15 +17,15 @@ use datafusion::physical_plan::fingerprint::{
 };
 use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion::prelude::SessionConfig;
-use datafusion_common::config::ConfigOptions;
+use datafusion_common::config::{ConfigExtension, ConfigOptions};
 use datafusion_datasource::ScanCost;
 use datafusion_datasource::file_scan_config::FileRead;
 
-use crate::options::{MAX_STALENESS_OPTION, option_entries};
+use crate::options::{MAX_STALENESS_OPTION, PlanResources, option_entries};
 use crate::scan::{
     ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds, FilterSample,
-    GroupsMemo, JoinPruned, ParquetScanMetadata, PlannedReads, RowGroupStatistics, ScanPart,
-    ScanTable, StatisticsForBounds, ValueFrequencies,
+    GroupsMemo, JoinPruned, ParquetScanMetadata, PlannedReads, RowGroupBounds, RowGroupStatistics,
+    ScanPart, ScanTable, StatisticsForBounds, ValueFrequencies,
 };
 
 /// The version of the rules that fingerprints are made by.
@@ -44,6 +44,8 @@ const REUSE_OPTIONS: &str = "lakeserve.reuse.";
 
 /// The salt of the fingerprints of the plans that a session with `options` runs: the options
 /// stand for what a plan reads of its session as it runs, such as the time zone of a function.
+/// The resources that a query is planned for lay its plan out, as its partitions do, which they
+/// depend on.
 pub fn fingerprint_salt(options: &ConfigOptions) -> Fingerprint {
     let mut state = Fingerprinter::part();
     state.write_u64(RULES);
@@ -52,6 +54,7 @@ pub fn fingerprint_salt(options: &ConfigOptions) -> Fingerprint {
         .filter(|entry| {
             !LAYOUT_OPTIONS.contains(&entry.key.as_str())
                 && !entry.key.starts_with(REUSE_OPTIONS)
+                && !entry.key.starts_with(PlanResources::PREFIX)
                 && entry.key != MAX_STALENESS_OPTION
         })
         .collect::<Vec<_>>();
@@ -64,51 +67,48 @@ pub fn fingerprint_salt(options: &ConfigOptions) -> Fingerprint {
     state.finish()
 }
 
+/// How the queries of a session compute the salt of its options, as an extension of its
+/// configuration: a server keeps the salts of the options its sessions had last, since
+/// [`fingerprint_salt`] writes each of some 300 options as text.
+pub struct OptionsSalt(pub fn(&ConfigOptions) -> Fingerprint);
+
+/// The [`fingerprint_salt`] of the options of `config`.
+pub fn salt_in(config: &SessionConfig) -> Fingerprint {
+    match config.get_extension::<OptionsSalt>() {
+        Some(salt) => salt.0(config.options()),
+        None => fingerprint_salt(config.options()),
+    }
+}
+
 /// The fingerprints of `plan` and of every node under it, as a session with `options` runs it.
 pub fn plan_fingerprints(plan: &dyn ExecutionPlan, options: &ConfigOptions) -> PlanFingerprint {
     fingerprint_plan(plan, &fingerprint_salt(options), &rule)
 }
 
-/// The fingerprints of `plan` and of every node under it within one query, as a session with
-/// `options` runs it: see [`fingerprint_plan_in_query`].
+/// The fingerprints of `plan` and of every node under it within one query, as a session whose
+/// options have `salt`, by [`fingerprint_salt`], runs it: see [`fingerprint_plan_in_query`].
 pub fn plan_in_query_fingerprints(
     plan: &dyn ExecutionPlan,
-    options: &ConfigOptions,
+    salt: &Fingerprint,
 ) -> InQueryFingerprint {
-    fingerprint_plan_in_query(plan, &fingerprint_salt(options), &rule)
+    fingerprint_plan_in_query(plan, salt, &rule)
 }
 
-/// The session-dependent part of a plan fingerprint, reusable while the
-/// options used to compute it are unchanged. Each query still walks its own
-/// plan and keeps its own node cache.
-#[derive(Clone, Copy)]
-pub struct SessionSalt(Fingerprint);
-
-impl SessionSalt {
-    pub fn of(options: &ConfigOptions) -> Self {
-        Self(fingerprint_salt(options))
-    }
-
-    pub fn for_query(self) -> PlanFingerprints {
-        PlanFingerprints::new(self.0, rule)
-    }
-}
-
-/// The fingerprints of the plans of one query of a session with `options`, which the parts of
-/// the query that ask for them share: each node's is that of [`plan_fingerprints`], computed
-/// once, under a salt computed once.
-pub fn query_fingerprints(options: &ConfigOptions) -> PlanFingerprints {
-    SessionSalt::of(options).for_query()
+/// The fingerprints of the plans of one query of a session whose options have `salt`, by
+/// [`fingerprint_salt`], which the parts of the query that ask for them share: each node's is
+/// that of [`plan_fingerprints`], computed once.
+pub fn salted_fingerprints(salt: Fingerprint) -> PlanFingerprints {
+    PlanFingerprints::new(salt, rule)
 }
 
 /// The fingerprint of `plan`, without those of the nodes under it, in a query of a session with
 /// `config`: from the fingerprints of the query if its configuration carries them (see
-/// [`query_fingerprints`]), or else from a walk of `plan` alone.
+/// [`salted_fingerprints`]), or else from a walk of `plan` alone.
 pub fn fingerprint_in(plan: &Arc<dyn ExecutionPlan>, config: &SessionConfig) -> PlanFingerprint {
     if let Some(fingerprints) = config.get_extension::<PlanFingerprints>() {
         return fingerprints.of(plan);
     }
-    let mut fingerprint = plan_fingerprints(plan.as_ref(), config.options());
+    let mut fingerprint = fingerprint_plan(plan.as_ref(), &salt_in(config), &rule);
     fingerprint.inputs.clear();
     fingerprint
 }
@@ -226,6 +226,7 @@ fn file_extensions(
         extensions.contains::<RowGroupStatistics>(),
         extensions.contains::<StatisticsForBounds>(),
         extensions.contains::<FileBounds>(),
+        extensions.contains::<RowGroupBounds>(),
         // The row positions themselves enter the fingerprint below.
         extensions.contains::<crate::scan::RequiredRowSelection>(),
         extensions.contains::<FileFieldIds>(),
@@ -517,6 +518,8 @@ mod tests {
         let expected = files(vec![vec![file("a")]]).unwrap();
         let costed = file("a").with_extension(ScanCost(7));
         assert_eq!(files(vec![vec![costed]]), Ok(expected));
+        let bounded = file("a").with_extension(RowGroupBounds(Arc::new([])));
+        assert_eq!(files(vec![vec![bounded]]), Ok(expected));
         // An extension that no rule knows may choose the rows of the file.
         let unknown = file("a").with_extension(7usize);
         assert!(files(vec![vec![unknown]]).is_err());
@@ -692,5 +695,10 @@ mod tests {
             expected
         );
         assert_eq!(with("datafusion.execution.batch_size", "17"), expected);
+        let mut planned = ConfigOptions::new();
+        planned.extensions.insert(PlanResources {
+            memory_per_partition: Some(1),
+        });
+        assert_eq!(fingerprint_salt(&planned), expected);
     }
 }

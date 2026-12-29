@@ -23,6 +23,7 @@ use lakeserve_execution::options::LakeserveOptions;
 
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
+pub use crate::kept::{KeptPlans, StatementPlan};
 use crate::resolver::PlanResolver;
 pub use crate::resolver::plan::NamedPlan;
 
@@ -33,6 +34,7 @@ pub mod error;
 pub mod explain;
 pub mod formatter;
 pub mod function;
+mod kept;
 pub mod procedure;
 pub mod resolver;
 #[cfg(test)]
@@ -66,8 +68,8 @@ pub async fn resolve_and_execute_plan_replannable(
     config: Arc<PlanConfig>,
     plan: spec::Plan,
 ) -> PlanResult<Replannable> {
-    let named = resolve_logical_plan(ctx, config, plan).await?;
-    plan_replannable(ctx, named).await
+    let plan = statement_plan(ctx, config, plan).await?;
+    plan_statement(ctx, plan).await
 }
 
 /// A physical plan, what plans it again, how much of the history it was planned with and how to
@@ -91,11 +93,28 @@ pub async fn resolve_logical_plan(
         .await
 }
 
+/// The logical plan of the statement `plan`, for [`plan_statement`]: as [`resolve_logical_plan`]
+/// resolves it, or the optimized one that the server kept of the same query (see [`KeptPlans`]).
+pub async fn statement_plan(
+    ctx: &SessionContext,
+    config: Arc<PlanConfig>,
+    plan: spec::Plan,
+) -> PlanResult<StatementPlan> {
+    kept::statement_plan(ctx, config, plan).await
+}
+
 /// The physical plan of the resolved plan `named`, as [`resolve_and_execute_plan_replannable`]
 /// plans it.
 pub async fn plan_replannable(ctx: &SessionContext, named: NamedPlan) -> PlanResult<Replannable> {
-    let (physical, (state, logical, fields)) = plan_named(ctx, named, None).await?;
+    plan_statement(ctx, StatementPlan::from(named)).await
+}
+
+/// The physical plan of `plan`, as [`resolve_and_execute_plan_replannable`] plans it. A query's
+/// plan is optimized here unless it was kept, and kept if it may be.
+pub async fn plan_statement(ctx: &SessionContext, plan: StatementPlan) -> PlanResult<Replannable> {
+    let (state, logical, fields) = plan.optimize(ctx).await?;
     let (mode, validation) = planning(&state, &logical);
+    let physical = physical_plan(&state, &logical, fields.as_deref(), mode).await?;
     let validation = validation.map(|(history, query)| Validation {
         history,
         query,

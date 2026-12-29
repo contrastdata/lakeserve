@@ -8,6 +8,7 @@ use datafusion::arrow::datatypes::{DataType, *};
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
 };
+use datafusion_expr::function::Hint;
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
@@ -122,9 +123,17 @@ impl ScalarUDFImpl for SparkToNumber {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // A filter can leave a batch without rows, which has no format to read.
+        if args.number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(args.return_type())));
+        }
         let safe = self.safe;
         let ScalarFunctionArgs { args, .. } = args;
-        make_scalar_function(move |a| spark_to_number_impl(a, safe), vec![])(&args)
+        // The format is read once, so it is not repeated for each row.
+        make_scalar_function(
+            move |a| spark_to_number_impl(a, safe),
+            vec![Hint::Pad, Hint::AcceptsSingular],
+        )(&args)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {

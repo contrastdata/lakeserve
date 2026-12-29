@@ -65,6 +65,7 @@ pub(crate) enum Step {
     RankedDistinct,
     ScansInParts,
     OverlapRemoteReads,
+    PruneExtrema,
     BindInputs,
     AttachFilterBuilds,
     StealJoins,
@@ -82,7 +83,8 @@ impl Step {
     ///   them;
     /// - large scans are taken apart before scans are read in parts, and ranked-distinct pruning
     ///   matches the scans as planned, so it comes before either splits them;
-    /// - remote reads overlap the parts that splitting made;
+    /// - remote reads overlap the parts that splitting made, then extrema pruning estimates
+    ///   what remains after that many readers start work;
     /// - runtime filters attach to the joins as planned, after inputs are bound and before the
     ///   joins may spill;
     /// - joins steal after their runtime filters attach, which decide when they read their probe
@@ -92,13 +94,14 @@ impl Step {
     /// - identify repeated work on the original, shareable columns before adding
     ///   any execution-local dictionary. Encoding checks the new plan's input
     ///   requirements and never changes the layout of shared rows.
-    pub(crate) const ORDER: [Step; 14] = [
+    pub(crate) const ORDER: [Step; 15] = [
         Step::BindSharedBuilds,
         Step::AttachFileTables,
         Step::LargeScansApart,
         Step::RankedDistinct,
         Step::ScansInParts,
         Step::OverlapRemoteReads,
+        Step::PruneExtrema,
         Step::BindInputs,
         Step::AttachFilterBuilds,
         Step::StealJoins,
@@ -117,6 +120,7 @@ impl Step {
             Step::RankedDistinct => "ranked_distinct",
             Step::ScansInParts => "scans_in_parts",
             Step::OverlapRemoteReads => "overlap_remote_reads",
+            Step::PruneExtrema => "prune_extrema",
             Step::BindInputs => "bind_inputs",
             Step::AttachFilterBuilds => "attach_filter_builds",
             Step::StealJoins => "steal_joins",
@@ -153,6 +157,13 @@ impl Step {
             }
             (Step::RankedDistinct, CoordinatorRemainder) => {
                 No("the aggregate the rule replaces runs below the gathers")
+            }
+            (Step::PruneExtrema, Local) => Yes,
+            (Step::PruneExtrema, WorkerWhole | WorkerStage) => {
+                No("a worker gets a different queue of ranges and may lack their statistics")
+            }
+            (Step::PruneExtrema, CoordinatorRemainder) => {
+                No("the partial aggregate runs below the gather")
             }
             (Step::OverlapRemoteReads, Local) => Yes,
             (Step::OverlapRemoteReads, WorkerWhole | WorkerStage) => {
@@ -381,6 +392,9 @@ async fn run(
                 false => Ok(plan),
             }
         }
+        Step::PruneExtrema => {
+            lakeserve_physical_optimizer::prune_extrema(plan, env.config.options())
+        }
         Step::ShareSubplans => match effects(&plan)? {
             Effects::None => share_subplans(plan, env.config.options(), &crate::runner::gathers),
             _ => Ok(plan),
@@ -523,6 +537,7 @@ mod tests {
                 "ranked_distinct",
                 "scans_in_parts",
                 "overlap_remote_reads",
+                "prune_extrema",
                 "spilling_joins",
                 "restore_orderings",
                 "share_subplans",

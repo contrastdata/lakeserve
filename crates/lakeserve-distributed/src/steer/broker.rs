@@ -991,15 +991,22 @@ impl BrokerState {
                 given.push(index);
             }
         }
-        if !given.is_empty() {
+        if !given.is_empty() || self.tail.is_empty() {
             return given;
         }
         let asker_idle = queued == 0;
         let asker_speed = self.speed(asker, priors);
         let worker = worker_bit(&self.tasks[asker].worker);
         let mut asker_slots = self.free_slots(asker, now, priors);
-        // Each home's finish and speed, worked out once.
-        let mut homes: Vec<Option<(f64, Speed)>> = vec![None; self.tasks.len()];
+        // A selective scan can cover file bytes much faster than the default prior.
+        // Before a home reports, test a cold move against a home as fast as the
+        // measured asker. Otherwise the prior can make a balanced queue look
+        // seconds behind and send a whole tail away from its cached filters.
+        let fast_scan = priors.measure_rate
+            && asker_speed.rate > priors.rate
+            && task.reported.as_ref().is_some_and(|(p, _)| p.measured);
+        // Cache each home's estimate separately for warm and cold moves.
+        let mut homes = vec![[None; 2]; self.tasks.len()];
         for &index in &by_size {
             if given.len() >= target {
                 break;
@@ -1009,18 +1016,32 @@ impl BrokerState {
                 continue;
             }
             let home = &self.tasks[piece.home];
-            let asker_speed = reads.get(&piece.key).map_or(asker_speed, |read| {
-                asker_speed.for_access(read.access(worker), priors.store_costs)
+            let access = reads.get(&piece.key).map(|read| read.access(worker));
+            let asker_speed = access.map_or(asker_speed, |tier| {
+                asker_speed.for_access(tier, priors.store_costs)
             });
             // A home that reads no more, or that is stalled, leaves its pieces to whoever asks;
             // one that reads gets them unless the asker would finish them first, cache-cold.
             let give = !home.asks() || home.stalled(now, asker_idle) || {
-                let (finish, speed) = *homes[piece.home].get_or_insert_with(|| {
-                    (
-                        self.finish_in(piece.home, now, priors),
-                        self.speed(piece.home, priors),
-                    )
-                });
+                // Silence beyond a normal report's lifetime is itself
+                // evidence of a lagging worker. Let the prior apply again.
+                let infer = fast_scan
+                    && access != Some(Access::Local)
+                    && home.reported.is_none()
+                    && home
+                        .started
+                        .is_some_and(|at| now.saturating_duration_since(at) < REPORT_TRUSTED);
+                let (finish, speed) =
+                    *homes[piece.home][usize::from(infer)].get_or_insert_with(|| {
+                        let mut estimate = priors;
+                        if infer {
+                            estimate.rate = asker_speed.rate;
+                        }
+                        (
+                            self.finish_in(piece.home, now, estimate),
+                            self.speed(piece.home, estimate),
+                        )
+                    });
                 give_away(
                     piece.bytes,
                     &asker_slots,
@@ -1770,6 +1791,96 @@ mod tests {
         let plain = self::broker(vec![(vec![piece("a0", MIB)], vec![piece("t1", MIB)])]).await;
         assert!(!plain.tells_owners());
         assert!(!plain.start(0, "w0").unwrap().peer_reads);
+    }
+
+    #[tokio::test]
+    async fn a_fast_scan_prices_cold_moves_before_the_home_reports() {
+        let cold = piece("cold", 10 * MIB);
+        let local = piece("local", 8 * MIB);
+        let reads = [(
+            PieceKey::of(&local),
+            PieceRange {
+                read: None,
+                owned: None,
+                previous: None,
+                holders: worker_bit("w0"),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let broker = broker_with_reads(
+            vec![
+                (vec![piece("a", 100 * MIB)], vec![]),
+                (vec![piece("b", 100 * MIB)], vec![cold, local]),
+            ],
+            reads,
+        )
+        .await;
+        let now = Instant::now();
+        let mut state = broker.state();
+        let priors = Priors {
+            measure_rate: true,
+            cold_us: 100_000.0,
+            cold_slowdown: 2.0,
+            ..broker.priors
+        };
+        let ask = request(0, 0, 0, 1000).progress.unwrap();
+        state.tasks[0].note(&ask, now);
+        state.tasks[1].started = Some(now);
+        let grants =
+            |state: &BrokerState, priors| state.tail_for(0, 1.0, now, priors, &broker.reads);
+
+        // At 100 MiB/s the home looks a second behind. At the observed
+        // 1000 MiB/s it would be free before a cold read could pay off.
+        // Both pieces have the same home, but the second is warm here too.
+        assert_eq!(grants(&state, priors), [1]);
+        assert_eq!(
+            grants(
+                &state,
+                Priors {
+                    measure_rate: false,
+                    ..priors
+                }
+            ),
+            [0, 1]
+        );
+        state.tasks[0].note(
+            &ScanProgress {
+                measured: false,
+                ..ask.clone()
+            },
+            now,
+        );
+        assert_eq!(grants(&state, priors), [0, 1]);
+        state.tasks[0].note(&ask, now);
+
+        // A silent worker cannot keep the faster estimate indefinitely.
+        state.tasks[1].started = Some(now - REPORT_TRUSTED);
+        assert_eq!(grants(&state, priors), [0, 1]);
+        state.tasks[1].started = Some(now);
+
+        // An actual report takes precedence over a peer's estimate.
+        state.tasks[1].note(&request(1, 1, 800_000, 100).progress.unwrap(), now);
+        assert_eq!(grants(&state, priors), [0, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_long_queue_can_give_up_its_tail_before_its_first_report() {
+        let broker = broker(vec![
+            (vec![piece("a", 100 * MIB)], vec![]),
+            (vec![piece("b", 900 * MIB)], vec![piece("tail", 10 * MIB)]),
+        ])
+        .await;
+        let mut state = broker.state();
+        let now = Instant::now();
+        state.tasks[1].started = Some(now);
+        state.tasks[0].note(&request(0, 0, 0, 1000).progress.unwrap(), now);
+        let priors = Priors {
+            measure_rate: true,
+            cold_us: 100_000.0,
+            ..broker.priors
+        };
+        assert_eq!(state.tail_for(0, 1.0, now, priors, &broker.reads), [0]);
     }
 
     #[tokio::test]
