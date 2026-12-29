@@ -47,7 +47,9 @@ macro_rules! define_to_string_udf {
                         Volatility::Immutable,
                     ),
                     // Spark's CAST renders NULL values in arrays, maps and structs as `null`.
-                    options: FormatOptions::default().with_null("null"),
+                    options: FormatOptions::default()
+                        .with_null("null")
+                        .with_binary_as_text(true),
                     timezone: None,
                 }
             }

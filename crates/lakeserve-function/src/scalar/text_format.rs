@@ -1,10 +1,11 @@
 //! Schema and option handling shared by the JSON, XML and CSV functions.
 
+use std::str::FromStr;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, MapArray, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
-use datafusion_common::{DataFusionError, Result, ScalarValue, plan_err};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Field, Fields, IntervalUnit, TimeUnit};
+use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, plan_err};
 use lakeserve_common::spec::{
     self, ARROW_LIST_FIELD_NAME, ARROW_MAP_FIELD_NAME, ARROW_MAP_KEY_FIELD_NAME,
     ARROW_MAP_VALUE_FIELD_NAME,
@@ -13,6 +14,9 @@ use lakeserve_sql_analyzer::data_type::from_ast_data_type;
 use lakeserve_sql_analyzer::parser as lakeserve_parser;
 
 use crate::scalar::datetime::format::DateTimeFormat;
+use crate::scalar::datetime::spark_date::SparkDate;
+use crate::scalar::datetime::spark_timestamp::TimestampParser;
+use crate::scalar::datetime::timestamp_parser::parse_timestamp_string;
 
 /// The function whose schema argument is converted to an Arrow type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,15 +229,231 @@ pub(crate) fn default_parsing_format(pattern: &'static str) -> DateTimeFormat {
     DateTimeFormat::for_parsing(pattern).expect("default format should be valid")
 }
 
-/// The parsing format given by an option, or `default` when the option is absent.
-pub(crate) fn parsing_format_option(
-    pattern: Option<&str>,
-    default: &'static str,
-) -> Result<DateTimeFormat> {
-    match pattern {
-        Some(pattern) => DateTimeFormat::for_parsing(pattern),
-        None => Ok(default_parsing_format(default)),
+/// Whether a type has a VARIANT in it.
+pub(crate) fn has_variant(data_type: &DataType) -> bool {
+    let fields = match data_type {
+        DataType::Struct(fields) => fields,
+        DataType::List(field) | DataType::Map(field, _) => return has_variant(field.data_type()),
+        _ => return false,
+    };
+    let required = |name| {
+        fields.iter().any(|field| {
+            field.name() == name && field.data_type() == &DataType::Binary && !field.is_nullable()
+        })
+    };
+    fields.len() == 2 && required("metadata") && required("value")
+        || fields.iter().any(|field| has_variant(field.data_type()))
+}
+
+/// Any value can be missing, so Spark ignores that a schema declares it without NULLs.
+pub(crate) fn nullable(data_type: &DataType) -> DataType {
+    let field = |field: &Field| {
+        let data_type = nullable(field.data_type());
+        Arc::new(field.clone().with_data_type(data_type).with_nullable(true))
+    };
+    match data_type {
+        DataType::List(item) => DataType::List(field(item)),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(|item| field(item)).collect())
+        }
+        DataType::Map(entries, sorted) => {
+            let DataType::Struct(fields) = entries.data_type() else {
+                return data_type.clone();
+            };
+            let fields = fields.iter().enumerate().map(|(at, item)| match at {
+                0 => Arc::clone(item),
+                _ => field(item),
+            });
+            let entries = entries
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Struct(fields.collect()));
+            DataType::Map(Arc::new(entries), *sorted)
+        }
+        other => other.clone(),
     }
+}
+
+/// How to treat a row that is malformed or has a value of another type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadMode {
+    /// Fail, rather than return NULL.
+    pub(crate) fail_fast: bool,
+    /// The name of the field that takes the text of the row.
+    pub(crate) corrupt_record: String,
+}
+
+impl ReadMode {
+    pub(crate) fn try_new(options: Option<&MapArray>, function: &str) -> Result<Self> {
+        let option = |key| options.and_then(|options| find_option_ignore_case(options, key));
+        let mode = option("mode").map(|mode| mode.to_uppercase());
+        Ok(Self {
+            fail_fast: match mode.as_deref() {
+                None | Some("PERMISSIVE") => false,
+                Some("FAILFAST") => true,
+                Some(other) => {
+                    return exec_err!(
+                        "`{function}` function doesn't support the {other} mode. Acceptable modes are PERMISSIVE and FAILFAST."
+                    );
+                }
+            },
+            corrupt_record: option("columnNameOfCorruptRecord")
+                .unwrap_or_else(|| "_corrupt_record".to_string()),
+        })
+    }
+}
+
+/// How the values of `from_json`, `from_csv` and `from_xml` are written as text.
+pub(crate) struct TextFormats {
+    date: Option<DateTimeFormat>,
+    timestamp: Option<DateTimeFormat>,
+    timestamp_ntz: Option<DateTimeFormat>,
+    session: TimestampParser,
+}
+
+impl TextFormats {
+    pub(crate) fn try_new(options: Option<&MapArray>, session_timezone: &str) -> Result<Self> {
+        let format = |key| {
+            options
+                .and_then(|options| find_option_ignore_case(options, key))
+                .map(|pattern| DateTimeFormat::for_parsing(&pattern))
+                .transpose()
+        };
+        Ok(Self {
+            date: format("dateFormat")?,
+            timestamp: format("timestampFormat")?,
+            timestamp_ntz: format("timestampNTZFormat")?,
+            session: TimestampParser::Ltz {
+                default_timezone: session_timezone.to_string(),
+            },
+        })
+    }
+
+    /// Sets the format of dates when no option does.
+    pub(crate) fn or_date_format(mut self, pattern: &'static str) -> Self {
+        self.date
+            .get_or_insert_with(|| default_parsing_format(pattern));
+        self
+    }
+
+    /// The days since the epoch of a date, which is written as in a cast unless there is a format.
+    pub(crate) fn date(&self, text: &str) -> Option<i32> {
+        match &self.date {
+            Some(format) => format
+                .parse_date_value(text)
+                .ok()
+                .map(Date32Type::from_naive_date),
+            None => SparkDate::string_to_date32(text, true).ok().flatten(),
+        }
+    }
+
+    /// As [`Self::date`], or a number of days, which Spark reads for its older versions when there
+    /// is no format.
+    pub(crate) fn date_or_days(&self, text: &str) -> Option<i32> {
+        self.date(text).or_else(|| match &self.date {
+            Some(_) => None,
+            None => text.parse().ok(),
+        })
+    }
+
+    /// The microseconds since the epoch of a timestamp, in the session time zone if it has none.
+    pub(crate) fn timestamp(&self, text: &str) -> Option<i64> {
+        Self::micros(&self.session, self.timestamp.as_ref(), text)
+    }
+
+    /// The microseconds of a timestamp without a time zone.
+    pub(crate) fn timestamp_ntz(&self, text: &str) -> Option<i64> {
+        // A cast ignores a time zone. The readers take the value for another type.
+        if self.timestamp_ntz.is_none() && parse_timestamp_string(text)?.timezone.is_some() {
+            return None;
+        }
+        Self::micros(&TimestampParser::Ntz, self.timestamp_ntz.as_ref(), text)
+    }
+
+    fn micros(
+        parser: &TimestampParser,
+        format: Option<&DateTimeFormat>,
+        text: &str,
+    ) -> Option<i64> {
+        match format {
+            Some(format) => parser.formatted_string_to_microseconds(text, format, true),
+            None => parser.string_to_microseconds(text, true),
+        }
+        .ok()
+        .flatten()
+    }
+}
+
+/// Whether Java's `String.trim` removes a character.
+pub(crate) fn is_java_blank(c: char) -> bool {
+    c <= ' '
+}
+
+/// The number that Java's `Double.parseDouble` reads from `text`, which may have whitespace around
+/// it and a type suffix. Rust also reads names such as `inf`, which Java does not.
+pub(crate) fn java_number<T: FromStr>(text: &str) -> Option<T> {
+    let number = text.trim_matches(is_java_blank);
+    if let "NaN" | "Infinity" = number.strip_prefix(['+', '-']).unwrap_or(number) {
+        return number.parse().ok();
+    }
+    let number = number.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(number);
+    let numeric = |byte| matches!(byte, b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E');
+    match number.bytes().all(numeric) {
+        true => number.parse().ok(),
+        false => None,
+    }
+}
+
+/// The unscaled value of a number as Java's `BigDecimal` reads it, rounded half up to `scale`.
+/// `None` if it is not a number or has more digits than `precision`.
+pub(crate) fn parse_decimal(text: &str, precision: u8, scale: i8) -> Option<i128> {
+    let (negative, number) = match text.as_bytes() {
+        [b'-', number @ ..] => (true, number),
+        [b'+', number @ ..] => (false, number),
+        number => (false, number),
+    };
+    let is_exponent = |byte: &u8| matches!(byte, b'e' | b'E');
+    let (number, exponent) = match number.iter().position(is_exponent) {
+        Some(at) => {
+            let exponent = std::str::from_utf8(&number[at + 1..]).ok()?;
+            (&number[..at], exponent.parse::<i32>().ok()?)
+        }
+        None => (number, 0),
+    };
+    let point = number.iter().position(|byte| *byte == b'.');
+    let (whole, fraction) = match point {
+        Some(at) => (&number[..at], &number[at + 1..]),
+        None => (number, &[][..]),
+    };
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let limit = 10_i128.checked_pow(u32::from(precision))?;
+    // The digits to keep. The one after them decides the rounding.
+    let mut kept = whole.len() as i64 + i64::from(exponent) + i64::from(scale);
+    let mut round = false;
+    let mut value = 0_i128;
+    for byte in whole.iter().chain(fraction) {
+        let digit = match byte {
+            b'0'..=b'9' => i128::from(byte - b'0'),
+            _ => return None,
+        };
+        // Past the limit only the syntax matters.
+        if kept > 0 && value < limit {
+            value = value.saturating_mul(10).saturating_add(digit);
+        } else if kept == 0 {
+            round = digit >= 5;
+        }
+        kept -= 1;
+    }
+    if kept > 0 && value != 0 {
+        value = u32::try_from(kept)
+            .ok()
+            .and_then(|zeros| 10_i128.checked_pow(zeros))
+            .and_then(|power| value.checked_mul(power))?;
+    }
+    value += i128::from(round);
+    (value < limit).then_some(if negative { -value } else { value })
 }
 
 /// Looks up `key` among all entries of an options map, matched exactly; the first match wins.
@@ -311,6 +531,46 @@ mod tests {
             None,
             false,
         )?)
+    }
+
+    #[test]
+    fn decimals_are_read_as_java_reads_them() {
+        for (text, expected) in [
+            ("1", Some(100)),
+            ("-1.005", Some(-101)),
+            ("1.015", Some(102)),
+            ("1.0149999", Some(101)),
+            ("999.994", Some(99999)),
+            ("999.995", None),
+            ("1000", None),
+            ("+1.5", Some(150)),
+            (".5", Some(50)),
+            ("1.", Some(100)),
+            ("1E-2", Some(1)),
+            ("5e-3", Some(1)),
+            ("1e-30", Some(0)),
+            ("12e1", Some(12000)),
+            ("0e500", Some(0)),
+            ("1e999999999999", None),
+            ("99999999999999999999999999999999999999999999999999", None),
+            (
+                "0.00000000000000000000000000000000000000000000000001",
+                Some(0),
+            ),
+            ("", None),
+            ("-", None),
+            (".", None),
+            ("1e", None),
+            (" 1", None),
+            ("1x", None),
+            ("NaN", None),
+        ] {
+            assert_eq!(parse_decimal(text, 5, 2), expected, "{text}");
+        }
+        let largest = "9".repeat(38);
+        assert_eq!(parse_decimal(&largest, 38, 0), largest.parse().ok());
+        assert_eq!(parse_decimal(&format!("{largest}.5"), 38, 0), None);
+        assert_eq!(parse_decimal(&format!("{largest}9"), 38, 0), None);
     }
 
     #[test]

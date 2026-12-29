@@ -4887,6 +4887,7 @@ dependencies = [
  "parquet-variant",
  "parquet-variant-compute",
  "parquet-variant-json",
+ "quick-xml",
  "rand 0.10.3",
  "rand_distr",
  "recursive",

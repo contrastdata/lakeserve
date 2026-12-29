@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
+use chrono::NaiveDate;
 use datafusion::arrow::array::{Array, Date32Array, new_null_array};
 use datafusion::arrow::datatypes::{DataType, Date32Type};
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use lakeserve_common::utils::string::spark_trim_all;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_sql_analyzer::parser::parse_date;
 
 use crate::scalar::datetime::format::DateTimeFormat;
 use crate::scalar::datetime::utils::string_array_iter;
@@ -34,11 +35,11 @@ impl SparkDate {
         self.is_try
     }
 
-    fn string_to_date32(value: &str, is_try: bool) -> Result<Option<i32>> {
-        match parse_date(value).and_then(|date| Ok(Date32Type::from_naive_date(date.try_into()?))) {
-            Ok(v) => Ok(Some(v)),
-            Err(_e) if is_try => Ok(None),
-            Err(_) => {
+    pub(crate) fn string_to_date32(value: &str, is_try: bool) -> Result<Option<i32>> {
+        match parse_date_text(value) {
+            Some(date) => Ok(Some(Date32Type::from_naive_date(date))),
+            None if is_try => Ok(None),
+            None => {
                 let sql_value = value.replace('\\', "\\\\").replace('\'', "\\'");
                 Err(exec_datafusion_err!(
                     "[CAST_INVALID_INPUT] The value '{sql_value}' of the type \"STRING\" cannot be cast to \"DATE\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
@@ -160,6 +161,41 @@ impl ScalarUDFImpl for SparkDate {
             }
         }
     }
+}
+
+/// The date that Spark's `DateTimeUtils.stringToDate` reads: a year of 4 to 7 digits, which can
+/// have a month and a day. Only a date with a day can have a `T` or a space and any text after it.
+fn parse_date_text(text: &str) -> Option<NaiveDate> {
+    let mut bytes = spark_trim_all(text).bytes().peekable();
+    let sign = match bytes.next_if(|byte| matches!(byte, b'+' | b'-')) {
+        Some(b'-') => -1,
+        _ => 1,
+    };
+    let mut segments = [0_u32, 1, 1];
+    let mut segment = 0;
+    loop {
+        let (mut value, mut digits) = (0, 0);
+        while let Some(digit) = bytes.next_if(u8::is_ascii_digit) {
+            digits += 1;
+            if digits > 7 {
+                return None;
+            }
+            value = value * 10 + u32::from(digit - b'0');
+        }
+        let lengths = if segment == 0 { 4..=7 } else { 1..=2 };
+        if !lengths.contains(&digits) {
+            return None;
+        }
+        segments[segment] = value;
+        match bytes.next() {
+            None => break,
+            Some(b'-') if segment < 2 => segment += 1,
+            Some(b' ' | b'T') if segment == 2 => break,
+            Some(_) => return None,
+        }
+    }
+    let [year, month, day] = segments;
+    NaiveDate::from_ymd_opt(sign * i32::try_from(year).ok()?, month, day)
 }
 
 fn parse_scalar_date_format(format: &ScalarValue) -> Result<Option<DateTimeFormat>> {

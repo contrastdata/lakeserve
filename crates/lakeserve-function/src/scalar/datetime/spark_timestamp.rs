@@ -35,7 +35,7 @@ fn truncate_datetime_to_microseconds(datetime: &chrono::DateTime<chrono::Utc>) -
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-enum TimestampParser {
+pub(crate) enum TimestampParser {
     Ltz { default_timezone: String },
     Ntz,
 }
@@ -98,7 +98,7 @@ enum ScalarFormat {
 }
 
 impl TimestampParser {
-    fn formatted_string_to_microseconds(
+    pub(crate) fn formatted_string_to_microseconds(
         &self,
         value: &str,
         format: &DateTimeFormat,
@@ -139,7 +139,7 @@ impl TimestampParser {
         }
     }
 
-    fn string_to_microseconds(&self, value: &str, safe: bool) -> Result<Option<i64>> {
+    pub(crate) fn string_to_microseconds(&self, value: &str, safe: bool) -> Result<Option<i64>> {
         match self.parse_unformatted(value) {
             Ok(value) => Ok(Some(value)),
             Err(_error) if safe => Ok(None),

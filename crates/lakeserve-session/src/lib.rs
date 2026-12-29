@@ -70,6 +70,7 @@ mod tests {
     mod storage_credentials;
     mod struct_comparisons;
     mod tables;
+    mod text_readers;
     mod time_travel;
     mod variant_writes;
     mod view_subquery;

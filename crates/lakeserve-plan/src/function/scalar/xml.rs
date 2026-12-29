@@ -7,7 +7,7 @@ use lakeserve_function::scalar::xml::xpath::Xpath;
 use lakeserve_function::scalar::xml::xpath_typed::{XpathTyped, XpathTypedKind};
 
 use crate::error::PlanResult;
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{ScalarFunction, ScalarFunctionInput, require_constant};
 
 fn xpath(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let (xml, path) = input.arguments.two()?;
@@ -30,6 +30,7 @@ fn xpath_typed(kind: XpathTypedKind) -> impl Fn(ScalarFunctionInput) -> PlanResu
 }
 
 fn to_xml(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    require_constant("to_xml", "options", input.arguments.get(1))?;
     let tz = input.function_context.plan_config.session_timezone.clone();
     let udf = ScalarUDF::from(SparkToXml::new(tz));
     Ok(udf.call(input.arguments))
@@ -41,6 +42,7 @@ fn from_xml(
         function_context,
     }: ScalarFunctionInput,
 ) -> PlanResult<Expr> {
+    require_constant("from_xml", "options", arguments.get(2))?;
     let tz = function_context.plan_config.session_timezone.clone();
     if arguments.len() >= 2 && !matches!(&arguments[1], expr::Expr::Literal(_, _)) {
         let evaluator = LiteralEvaluator::new();

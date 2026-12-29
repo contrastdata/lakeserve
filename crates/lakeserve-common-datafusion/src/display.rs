@@ -81,6 +81,8 @@ pub struct FormatOptions<'a> {
     duration_format: DurationFormat,
     /// Time zone for timestamp with timezone arrays, instead of the array's own time zone
     timezone: Option<&'a str>,
+    /// Whether to write binary values as the text they hold, instead of their bytes
+    binary_as_text: bool,
 }
 
 impl Default for FormatOptions<'_> {
@@ -101,6 +103,7 @@ impl<'a> FormatOptions<'a> {
             time_format: TimeFormat::Spark,
             duration_format: DurationFormat::Spark,
             timezone: None,
+            binary_as_text: false,
         }
     }
 
@@ -144,6 +147,14 @@ impl<'a> FormatOptions<'a> {
     /// such as Spark's session time zone
     pub const fn with_timezone(self, timezone: Option<&'a str>) -> Self {
         Self { timezone, ..self }
+    }
+
+    /// Whether to write binary values as the text they hold, as a cast to a string does
+    pub const fn with_binary_as_text(self, binary_as_text: bool) -> Self {
+        Self {
+            binary_as_text,
+            ..self
+        }
     }
 }
 
@@ -761,24 +772,47 @@ impl DisplayIndex for &StringViewArray {
     }
 }
 
-impl<O: OffsetSizeTrait> DisplayIndex for &GenericBinaryArray<O> {
-    fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
-        write!(f, "{}", BinaryFormatter(self.value(idx)))?;
-        Ok(())
+fn write_binary(value: &[u8], as_text: bool, f: &mut dyn Write) -> FormatResult {
+    match as_text {
+        true => f.write_str(&String::from_utf8_lossy(value))?,
+        false => write!(f, "{}", BinaryFormatter(value))?,
+    }
+    Ok(())
+}
+
+impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericBinaryArray<O> {
+    type State = bool;
+
+    fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+        Ok(options.binary_as_text)
+    }
+
+    fn write(&self, as_text: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+        write_binary(self.value(idx), *as_text, f)
     }
 }
 
-impl DisplayIndex for &BinaryViewArray {
-    fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
-        write!(f, "{}", BinaryFormatter(self.value(idx)))?;
-        Ok(())
+impl<'a> DisplayIndexState<'a> for &'a BinaryViewArray {
+    type State = bool;
+
+    fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+        Ok(options.binary_as_text)
+    }
+
+    fn write(&self, as_text: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+        write_binary(self.value(idx), *as_text, f)
     }
 }
 
-impl DisplayIndex for &FixedSizeBinaryArray {
-    fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
-        write!(f, "{}", BinaryFormatter(self.value(idx)))?;
-        Ok(())
+impl<'a> DisplayIndexState<'a> for &'a FixedSizeBinaryArray {
+    type State = bool;
+
+    fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
+        Ok(options.binary_as_text)
+    }
+
+    fn write(&self, as_text: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
+        write_binary(self.value(idx), *as_text, f)
     }
 }
 

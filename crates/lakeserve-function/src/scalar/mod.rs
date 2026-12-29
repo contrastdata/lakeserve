@@ -22,6 +22,7 @@ pub mod spark_struct_rename;
 pub mod spark_to_string;
 pub mod string;
 pub mod struct_function;
+pub(crate) mod text_columns;
 pub(crate) mod text_format;
 pub mod update_struct_field;
 pub mod url;

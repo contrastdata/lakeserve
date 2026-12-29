@@ -472,3 +472,17 @@ pub fn expr_contains_spark_cast_to_variant(body: &expr::Expr) -> PlanResult<bool
         ))
     })?)
 }
+
+/// Refuses a column for a parameter that Spark reads once for all rows.
+pub(crate) fn require_constant(
+    function: &str,
+    parameter: &str,
+    argument: Option<&expr::Expr>,
+) -> PlanResult<()> {
+    match argument {
+        Some(argument) if !argument.column_refs().is_empty() => Err(PlanError::invalid(format!(
+            "[NON_FOLDABLE_ARGUMENT] The function `{function}` requires the parameter `{parameter}` to be a foldable expression, but the actual argument is a non-foldable."
+        ))),
+        _ => Ok(()),
+    }
+}
