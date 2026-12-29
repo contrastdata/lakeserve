@@ -81,14 +81,7 @@ lazy_static! {
 fn avg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     let (args, null_treatment) =
         get_arguments_and_null_treatment(input.arguments, input.ignore_nulls)?;
-    if args
-        .first()
-        .map(|arg| arg.get_type(input.function_context.schema))
-        .transpose()?
-        == Some(DataType::Null)
-    {
-        return Ok(lit(ScalarValue::Null));
-    }
+    let args = nulls_as_doubles(args, input.function_context.schema)?;
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
         func: spark_avg_udaf(),
         params: AggregateFunctionParams {
@@ -99,6 +92,19 @@ fn avg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
             null_treatment,
         },
     }))
+}
+
+/// Spark averages NULLs as DOUBLE.
+pub(crate) fn nulls_as_doubles(
+    args: Vec<expr::Expr>,
+    schema: &DFSchema,
+) -> PlanResult<Vec<expr::Expr>> {
+    args.into_iter()
+        .map(|arg| match arg.get_type(schema)? {
+            DataType::Null => Ok(cast(arg, DataType::Float64)),
+            _ => Ok(arg),
+        })
+        .collect()
 }
 
 fn vector_aggregate(input: AggFunctionInput, func: AggregateUDF) -> PlanResult<expr::Expr> {
@@ -806,11 +812,15 @@ fn duplicate_agnostic_extreme(
 fn count_if(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     match input.arguments.len() {
         1 => {
-            let filter = input
+            let condition = input
                 .arguments
                 .first()
                 .ok_or_else(|| PlanError::invalid("`count_if` requires 1 argument"))?
                 .clone();
+            let filter = match input.filter {
+                Some(filter) => (*filter).and(condition),
+                None => condition,
+            };
             Ok(expr::Expr::AggregateFunction(AggregateFunction {
                 func: count::count_udaf(),
                 params: AggregateFunctionParams {

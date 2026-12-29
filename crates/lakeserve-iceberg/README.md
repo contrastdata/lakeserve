@@ -64,8 +64,10 @@ Read in this order:
 1. `IcebergLakeSource::create_source` calls `build_iceberg_scan`: resolve the table URL and
    metadata location, load `Table` through `IcebergMetadataCache`, then `Table::new_scan`.
 2. Before physical planning, `IcebergFileBindingRewriter` decides how each scan takes its
-   snapshot's files (below), `IcebergMetadataAggregateRewriter` answers an aggregate from
-   metadata, and `IcebergTopNRewriter` hands an `ORDER BY ... LIMIT` to the scan.
+   snapshot's files (below), `JoinedRangesRewriter` passes the range that a small table's filter
+   keeps of a join key on to the small tables joined on it, `IcebergMetadataAggregateRewriter`
+   answers an aggregate from metadata, and `IcebergTopNRewriter` hands an `ORDER BY ... LIMIT` to
+   the scan.
 3. `IcebergPhysicalPlanner::plan_table_scan` calls `IcebergScan::create_physical_plan`. A scan's
    files are the rows of its snapshot's files relation, `ListFiles` in `scan/list_files.rs`:
    the live data files that its filters may match, by partition summaries and bounds, with a limit

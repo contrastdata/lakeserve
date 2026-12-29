@@ -170,6 +170,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
+
+- `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
+
+- `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
+
+- `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
+  or another expression as their default.
+
 - A server short of memory with some twenty or more queries running could panic while it chose
   which of them to take memory back from, failing the query that asked. If the memory governor's
   own thread panicked, the server ran without it until it was restarted.
@@ -540,6 +549,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- When planning an Iceberg scan and sampling its filter need the same part of a Parquet
+  footer at the same time, the disk block cache can fetch it once, even on the first read
+  of that file. This saves requests to object storage.
+
 - Small queries take less CPU time. With `lakeserve.reuse.enabled`, planning wrote all of a
   session's 300 or so options as text up to twice for each scan of an Iceberg table. On a
   cluster, the coordinator and the workers did so again for each query, and the workers
@@ -549,6 +562,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   a join, now fetches it from S3 in twice as many streams when the query runs alone there, as a
   single server already did. Four of six joins over a table of 183 files ran 12% to 42% faster on
   their first run, and the other two showed no clear change.
+
+- Joins between small Iceberg tables pass on what a filter keeps. When the filter of one small
+  table leaves a narrow range of a join key, such as the weeks of a year, the small tables that
+  inner joins hold equal to it read only that range, and joins with large tables are planned by the
+  rows left. On data with the proportions of TPC-DS SF 1000, q72 took a third of the time, and a
+  seventh on its second run on four workers. See
+  [Filters on small tables](docs/performance-tuning.md#filters-on-small-tables). Set
+  `lakeserve.optimizer.filter_sample_max_rows = 0` to turn it off.
 
 - Planning drops the columns of a view or CTE that the query never reads before the other
   analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105

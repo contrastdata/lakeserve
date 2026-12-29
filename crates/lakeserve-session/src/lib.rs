@@ -35,6 +35,7 @@ mod tests {
     use lakeserve_sql_analyzer::statement::from_ast_statement;
     use lakeserve_system_store::catalog::SystemCatalog;
 
+    mod aggregate_arguments;
     mod batch_shapes;
     mod column_groups;
     mod computed_nans;
@@ -51,6 +52,7 @@ mod tests {
     mod grouping_sets;
     mod insert;
     mod insert_partition;
+    mod joined_ranges;
     mod kept_plans;
     mod listing_reads;
     mod local_drop;

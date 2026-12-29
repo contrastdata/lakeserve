@@ -17,6 +17,7 @@ use lakeserve_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_E
 use crate::config::PlanConfig;
 use crate::error::{IntoPlanResult, PlanError, PlanResult};
 
+#[derive(Clone, Copy)]
 pub struct FunctionContextInput<'a> {
     /// The names of function arguments.
     /// Most functions do not need this information, so it is
@@ -248,6 +249,7 @@ impl AggFunctionBuilder {
     }
 }
 
+#[derive(Clone)]
 pub struct WinFunctionInput<'a> {
     pub arguments: Vec<expr::Expr>,
     pub partition_by: Vec<expr::Expr>,
