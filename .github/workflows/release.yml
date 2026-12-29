@@ -26,14 +26,14 @@ jobs:
           mkdir bin/BASE2 && cp bin/BASE/lakeserve bin/BASE2/
           ls -l bin/*/lakeserve
           lscpu; free -m; df -h .
-      - name: Fetch five files of hits
+      - name: Fetch three files of hits
         run: |
           mkdir data
-          for i in 0 1 2 3 4; do
+          for i in 0 1 2; do
             curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
           done
           wait
-          ls -l data; [ "$(ls data | wc -l)" = 5 ]
+          ls -l data; [ "$(ls data | wc -l)" = 3 ]
       - name: Measure
         shell: bash
         run: >-

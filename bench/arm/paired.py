@@ -30,7 +30,7 @@ class Server:
         self.log = open(f"{home}/log", "w")
         self.process = subprocess.Popen(
             [binary, "start", "--data-dir", f"{home}/data", "--address", f"127.0.0.1:{port + 1}",
-             "--http-address", f"127.0.0.1:{port}"], env=env, stdout=self.log, stderr=self.log)
+             "--http-address", f"127.0.0.1:{port}", "--pg-address", f"127.0.0.1:{port + 2}"], env=env, stdout=self.log, stderr=self.log)
         for _ in range(300):
             try:
                 self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
@@ -38,7 +38,7 @@ class Server:
                 return
             except OSError:
                 time.sleep(0.2)
-        sys.exit(f"{name} did not answer")
+        sys.exit(f"{name} did not answer: {open(f'{home}/log').read()[-2000:]}")
 
     def ask(self, sql):
         body = {"sql": sql}
@@ -78,11 +78,14 @@ def main():
                 for q in rng.sample(range(len(queries)), len(queries)):
                     for s in rng.sample(servers, len(servers)):
                         times[s.name][q].append(s.ask(queries[q])[0])
+            peaks = {s.name: next(int(x.split()[1]) // 1024 for x in open(f"/proc/{s.process.pid}/status")
+                                  if x.startswith("VmHWM")) for s in servers}
         finally:
             for s in servers:
                 s.process.terminate()
             for s in servers:
                 s.process.wait(60)
+    print("peak RSS, MB:", peaks)
     json.dump({"times": times, "differ": differ}, open(out, "w"))
     report(times, differ, rounds)
 
