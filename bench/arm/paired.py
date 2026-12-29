@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Hot ClickBench queries on several binaries at once, in random order within each round.
+
+Usage: paired.py ROUNDS OUT DATA_DIR NAME=BINARY...   (from the repository root)
+
+The first two binaries are the baseline and its copy; every other one is compared with both.
+"""
+
+import hashlib
+import http.client
+import json
+import math
+import os
+import pathlib
+import random
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+import workloads  # noqa: E402
+
+
+class Server:
+    def __init__(self, name, binary, home, port):
+        env = dict(os.environ, HOME=home, LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED="false")
+        self.name, self.port, self.session = name, port, None
+        self.log = open(f"{home}/log", "w")
+        self.process = subprocess.Popen(
+            [binary, "start", "--data-dir", f"{home}/data", "--address", f"127.0.0.1:{port + 1}",
+             "--http-address", f"127.0.0.1:{port}"], env=env, stdout=self.log, stderr=self.log)
+        for _ in range(300):
+            try:
+                self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+                self.ask("SELECT 1")
+                return
+            except OSError:
+                time.sleep(0.2)
+        sys.exit(f"{name} did not answer")
+
+    def ask(self, sql):
+        body = {"sql": sql}
+        if self.session:
+            body["session"] = self.session
+        started = time.perf_counter()
+        self.connection.request("POST", "/v1/query", json.dumps(body))
+        answer = self.connection.getresponse().read()
+        seconds = time.perf_counter() - started
+        answer = json.loads(answer)
+        if "error" in answer:
+            raise RuntimeError(f"{self.name}: {answer['error'][:300]}")
+        return seconds, answer
+
+
+def main():
+    rounds, out, data = int(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3]).resolve()
+    arms = dict(a.split("=", 1) for a in sys.argv[4:])
+    queries = [q.strip().rstrip(";") for q in workloads.clickbench() if q.strip()]
+    servers = []
+    with tempfile.TemporaryDirectory() as root:
+        try:
+            for i, (name, binary) in enumerate(arms.items()):
+                home = f"{root}/{name}"
+                os.mkdir(home)
+                servers.append(Server(name, binary, home, 26000 + 10 * i))
+            for s in servers:
+                columns = [c["name"] for c in s.ask(f"SELECT * FROM '{data}/*.parquet' LIMIT 1")[1]["columns"]]
+                columns = ["date_from_unix_date(CAST(EventDate AS INT)) AS EventDate" if c == "EventDate" else c
+                           for c in columns]
+                view = f"CREATE TEMPORARY VIEW hits AS SELECT {', '.join(columns)} FROM '{data}/*.parquet'"
+                s.session = s.ask(view)[1]["session"]
+            differ = answers(servers, queries)
+            times = {s.name: [[] for _ in queries] for s in servers}
+            rng = random.Random(41)
+            for _ in range(rounds):
+                for q in rng.sample(range(len(queries)), len(queries)):
+                    for s in rng.sample(servers, len(servers)):
+                        times[s.name][q].append(s.ask(queries[q])[0])
+        finally:
+            for s in servers:
+                s.process.terminate()
+            for s in servers:
+                s.process.wait(60)
+    json.dump({"times": times, "differ": differ}, open(out, "w"))
+    report(times, differ, rounds)
+
+
+def answers(servers, queries):
+    """Warms every query up with 4 runs; the queries whose answers differ from the first arm's."""
+    differ = {}
+    for q, sql in enumerate(queries):
+        seen = {}
+        for s in servers:
+            for _ in range(4):
+                rows = sorted(json.dumps(r) for r in s.ask(sql)[1].get("rows", []))
+                seen.setdefault(s.name, set()).add(hashlib.sha256("\n".join(rows).encode()).hexdigest())
+        first = seen[servers[0].name]
+        other = [name for name, v in seen.items() if not v <= first]
+        if other or len(first) > 1:
+            differ[q] = {"base": len(first), "other": other}
+    return differ
+
+
+def report(times, differ, rounds):
+    names = list(times)
+    base, copy = names[0], names[1]
+    n = len(times[base])
+
+    def ratios(new, olds, picks):
+        out = []
+        for q in range(n):
+            a = statistics.median(times[new][q][i] for i in picks)
+            b = statistics.median(times[o][q][i] for o in olds for i in picks)
+            out.append((0.01 + a) / (0.01 + b))
+        return out
+
+    def geomean(v):
+        return math.exp(sum(map(math.log, v)) / len(v))
+
+    def interval(new, olds, pick=lambda v: geomean(v)):
+        rng = random.Random(7)
+        draws = sorted(pick(ratios(new, olds, rng.choices(range(rounds), k=rounds))) for _ in range(400))
+        return pick(ratios(new, olds, range(rounds))), draws[10], draws[389]
+
+    print(f"{n} queries, {rounds} rounds, {os.cpu_count()} CPUs. Medians, geomean of ratios of (10 ms + time)\n")
+    print("| | ratio | 95% |\n|---|---|---|")
+    pairs = [(copy, [base])] + [(x, [base, copy]) for x in names[2:]]
+    for new, olds in pairs:
+        r, lo, hi = interval(new, olds)
+        print(f"| {new}/{'+'.join(olds)} | {r:.3f} | {lo:.3f}..{hi:.3f} |")
+    print(f"\nanswers that differ from {base}'s, or within it: {json.dumps(differ)}\n")
+    print("| Q | " + " | ".join(f"{x} ms" for x in names) + " | " + " | ".join(names[2:]) + " |")
+    print("|---" * (1 + len(names) + len(names[2:])) + "|")
+    single = {x: ratios(x, [base, copy], range(rounds)) for x in names[2:]}
+    for q in range(n):
+        ms = [f"{1000 * statistics.median(times[x][q]):.1f}" for x in names]
+        print(f"| {q} | " + " | ".join(ms) + " | " + " | ".join(f"{single[x][q]:.3f}" for x in names[2:]) + " |")
+
+
+if __name__ == "__main__":
+    main()
