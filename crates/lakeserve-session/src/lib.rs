@@ -50,6 +50,7 @@ mod tests {
     mod grouping_sets;
     mod insert;
     mod insert_partition;
+    mod joined_ranges;
     mod kept_plans;
     mod listing_reads;
     mod local_drop;

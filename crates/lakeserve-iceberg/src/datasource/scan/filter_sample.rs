@@ -4,16 +4,22 @@ use std::sync::Arc;
 
 use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::{Result, ToDFSchema};
-use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{Result, ScalarValue, ToDFSchema};
 use datafusion::datasource::physical_plan::parquet::ParquetFileReaderFactory;
+use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder};
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use futures::TryStreamExt;
 use lakeserve_common_datafusion::options::lakeserve_option_or;
-use lakeserve_common_datafusion::scan::{FilterSample, FilterSampler, is_sampled_type};
+use lakeserve_common_datafusion::scan::{
+    FilterSample, FilterSampler, is_sampled_type, scan_filter_sample,
+};
 
 use super::planned_files::PlannedFiles;
 use super::{IcebergScan, iceberg_schema_evolution_adapter};
@@ -32,7 +38,76 @@ fn max_rows(options: &ConfigOptions) -> usize {
     lakeserve_option_or(options, MAX_ROWS_OPTION, DEFAULT_MAX_ROWS)
 }
 
+/// The bounds of columns in the rows that a planned scan reads.
+pub(crate) struct ReadBounds(Arc<dyn ExecutionPlan>);
+
+impl ReadBounds {
+    /// The least and greatest value of column `name` in the rows that the scan's filters keep, if
+    /// planning ran them and saw every row they keep: no row that the scan reads holds a value
+    /// outside these.
+    pub(crate) fn kept(&self, name: &str) -> Result<Option<(ScalarValue, ScalarValue)>> {
+        let mut bounds = None;
+        self.0.apply(|node| {
+            let Some(sample) = node
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+                .and_then(scan_filter_sample)
+                .filter(|sample| sample.is_complete())
+            else {
+                return Ok(TreeNodeRecursion::Continue);
+            };
+            bounds = sample.column(name).and_then(|column| column.bounds.clone());
+            Ok(TreeNodeRecursion::Stop)
+        })?;
+        Ok(bounds)
+    }
+
+    /// The least and greatest value of column `name` by the statistics of the files that the scan
+    /// reads.
+    pub(crate) fn of_files(&self, name: &str) -> Result<Option<(ScalarValue, ScalarValue)>> {
+        let statistics =
+            StatisticsContext::new().compute(self.0.as_ref(), &StatisticsArgs::new())?;
+        Ok(self
+            .0
+            .schema()
+            .index_of(name)
+            .ok()
+            .and_then(|index| statistics.column_statistics.get(index))
+            .and_then(|column| {
+                column
+                    .min_value
+                    .get_value()
+                    .cloned()
+                    .zip(column.max_value.get_value().cloned())
+            }))
+    }
+}
+
 impl IcebergScan {
+    /// Whether planning may run the filters of this scan on its table's rows (see
+    /// [`Self::filter_sample`]): the snapshot's summary counts few enough of them, and the scan
+    /// reads them for a query alone, not to rewrite their files.
+    pub(crate) fn samples_filters(&self, session: &dyn Session) -> bool {
+        self.metadata_aggregate_enabled()
+            && self
+                .summary_row_count()
+                .is_some_and(|rows| rows > 0 && rows <= max_rows(session.config().options()))
+    }
+
+    /// The bounds of columns in the rows that the scan with `projection` and `filters` reads. The
+    /// scan that the query then plans with the same takes the files, and the rows that the filters
+    /// keep, that this found.
+    pub(crate) async fn read_bounds(
+        &self,
+        session: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+    ) -> Result<ReadBounds> {
+        self.create_physical_plan(session, projection, filters, None, None)
+            .await
+            .map(ReadBounds)
+    }
+
     /// The rows of the scan's table that its `pushdown` filters keep, of the columns of its
     /// `projection` that a sample holds (see [`is_sampled_type`]), when the planned files hold no
     /// more rows than the session's `filter_sample_max_rows` and have no deletes: planning runs

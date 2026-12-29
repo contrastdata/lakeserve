@@ -509,6 +509,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   single server already did. Four of six joins over a table of 183 files ran 12% to 42% faster on
   their first run, and the other two showed no clear change.
 
+- Joins between small Iceberg tables pass on what a filter keeps. When the filter of one small
+  table leaves a narrow range of a join key, the small tables that inner joins hold equal to it
+  read only that range, and joins with large tables are planned by the rows left. On data with
+  the proportions of TPC-DS SF 1000, q72 took a quarter to a third of the time, and an eighth
+  on its second run on four workers. See
+  [Filters on small tables](docs/performance-tuning.md#filters-on-small-tables). Set
+  `lakeserve.optimizer.filter_sample_max_rows = 0` to turn it off.
+
 - Planning drops the columns of a view or CTE that the query never reads before the other
   analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105
   columns of a Parquet table took 4.6 ms instead of 5.9 ms.

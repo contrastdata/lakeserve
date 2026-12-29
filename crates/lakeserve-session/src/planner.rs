@@ -660,6 +660,7 @@ pub(crate) fn query_planner_with(
 ) -> Arc<dyn QueryPlanner + Send + Sync> {
     let mut rewriters: Vec<Arc<dyn LogicalRewriter>> = vec![
         Arc::new(lakeserve_iceberg::logical::IcebergFileBindingRewriter),
+        Arc::new(lakeserve_iceberg::logical::JoinedRangesRewriter),
         Arc::new(lakeserve_iceberg::logical::IcebergMetadataAggregateRewriter),
         Arc::new(lakeserve_iceberg::logical::IcebergTopNRewriter),
         Arc::new(crate::optimizer::distinct_membership::DistinctMembership),

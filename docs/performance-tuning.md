@@ -266,6 +266,19 @@ Aggregates stay apart when:
 
 `EXPLAIN` shows one aggregation whose functions have a `FILTER`.
 
+## Filters on small tables
+
+While planning, Lakeserve runs the filters of Iceberg tables of at most
+`lakeserve.optimizer.filter_sample_max_rows` rows (262,144 by default) and estimates joins from the
+rows they keep. Tables with deletes are left out.
+
+It also passes what it finds on to other small tables. If a filter keeps the weeks 156 to 208 of a
+calendar, and an inner join holds another small table's week equal to it, the other table is read
+with `week >= 156 AND week <= 208` too. That happens when the range spans at most half of the
+values the other table would read. `EXPLAIN` shows the added filter as a predicate of the scan.
+
+`SET lakeserve.optimizer.filter_sample_max_rows = 0` turns both off.
+
 ## Bucketed tables and window limits
 
 - **Bucket-aware joins** (`lakeserve.optimizer.bucket_aware_joins`) read each bucket of a table
