@@ -14,6 +14,7 @@ import math
 import os
 import pathlib
 import random
+import shutil
 import statistics
 import subprocess
 import sys
@@ -83,13 +84,15 @@ def one_session(arms, queries, data, rounds, rng, times):
             for i, (name, binary) in enumerate(rng.sample(list(arms.items()), len(arms))):
                 home = f"{root}/{name}"
                 os.mkdir(home)
+                # A file of its own for each arm and session, all written in the same way.
+                binary = shutil.copy(binary, f"{home}/lakeserve")
                 servers.append(Server(name, binary, home, 26000 + 10 * i))
             for s in servers:
                 columns = [c["name"] for c in s.ask(f"SELECT * FROM '{data}/*.parquet' LIMIT 1")[1]["columns"]]
                 columns = ["date_from_unix_date(CAST(EventDate AS INT)) AS EventDate" if c == "EventDate" else c
                            for c in columns]
                 s.prefix = f"WITH hits AS (SELECT {', '.join(columns)} FROM '{data}/*.parquet')\n"
-            differ = answers(sorted(servers, key=lambda s: list(arms).index(s.name)), queries)
+            differ = answers(servers, queries, list(arms)[0], rng)
             for _ in range(rounds):
                 for q in rng.sample(range(len(queries)), len(queries)):
                     for s in rng.sample(servers, len(servers)):
@@ -104,16 +107,16 @@ def one_session(arms, queries, data, rounds, rng, times):
     return differ, peaks
 
 
-def answers(servers, queries):
+def answers(servers, queries, base, rng):
     """Warms every query up with 4 runs; the queries whose answers differ from the first arm's."""
     differ = {}
     for q, sql in enumerate(queries):
         seen = {}
-        for s in servers:
+        for s in rng.sample(servers, len(servers)):
             for _ in range(4):
                 rows = sorted(json.dumps(r) for r in s.ask(sql)[1].get("rows", []))
                 seen.setdefault(s.name, set()).add(hashlib.sha256("\n".join(rows).encode()).hexdigest())
-        first = seen[servers[0].name]
+        first = seen[base]
         other = [name for name, v in seen.items() if not v <= first]
         if other or len(first) > 1:
             differ[q] = {"base": len(first), "other": other}
