@@ -98,7 +98,7 @@ impl AggregateUDFImpl for ModeFunction {
         };
         // The value's metadata carries Spark's interval qualifiers, which the result keeps.
         Ok(Arc::new(
-            Field::new(self.name(), value.data_type().clone(), self.is_nullable())
+            Field::new(self.name(), value.data_type().clone(), true)
                 .with_metadata(value.metadata().clone()),
         ))
     }
