@@ -6,6 +6,7 @@ use datafusion_common::{DFSchema, DFSchemaRef};
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
 use lakeserve_common::spec;
+use lakeserve_logical_optimizer::type_coercion::cast_by_name;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -34,6 +35,7 @@ impl PlanResolver<'_> {
                 .collect::<Vec<Vec<Expr>>>();
             let _nan_column_indices = Self::resolve_values_nan_types(&mut results, &schema)?;
             let _map_column_indices = Self::resolve_values_map_types(&mut results, &schema)?;
+            Self::resolve_values_struct_names(&mut results, &schema)?;
             Ok::<_, PlanError>(results)
         }
         .await?;
@@ -216,6 +218,29 @@ impl PlanResolver<'_> {
         }
 
         Ok(map_positions)
+    }
+
+    /// Gives the structs of each column the names of the first, which Spark lets differ in case.
+    fn resolve_values_struct_names(
+        values: &mut [Vec<Expr>],
+        schema: &DFSchemaRef,
+    ) -> PlanResult<()> {
+        for idx in 0..values.first().map_or(0, Vec::len) {
+            let mut first = None;
+            for value in values.iter_mut().filter_map(|row| row.get_mut(idx)) {
+                let data_type = value.get_type(schema)?;
+                match &first {
+                    None if data_type.is_null() => {}
+                    None if data_type.is_nested() => first = Some(data_type),
+                    None => break,
+                    Some(first) if data_type != *first => {
+                        *value = cast_by_name(std::mem::take(value), first, schema)?;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(())
     }
 }
 

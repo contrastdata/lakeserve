@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
+use datafusion::functions::core::expr_fn::{get_field, named_struct};
 use datafusion::functions_aggregate::{
     approx_distinct, array_agg, bit_and_or_xor, bool_and_or, correlation, count, covariance,
     min_max, stddev, variance,
@@ -12,7 +13,8 @@ use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
 use datafusion::functions_window::nth_value::{first_value_udwf, last_value_udwf, nth_value_udwf};
 use datafusion::functions_window::rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf};
 use datafusion::functions_window::row_number::row_number_udwf;
-use datafusion_common::ScalarValue;
+use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::{ScalarValue, plan_err};
 use datafusion_expr::expr::{NullTreatment, WindowFunctionParams};
 use datafusion_expr::{
     AggregateUDF, ExprSchemable, WindowFrame, WindowFunctionDefinition, WindowUDF, cast, expr, lit,
@@ -44,6 +46,7 @@ use lakeserve_function::aggregate::try_avg::TryAvgFunction;
 use lakeserve_function::aggregate::vector::avg::VectorAvg;
 use lakeserve_function::aggregate::vector_sum::VectorSum;
 use lakeserve_function::window::{spark_first_value_udwf, spark_last_value_udwf, spark_ntile_udwf};
+use lakeserve_logical_optimizer::type_coercion::cast_by_position;
 use lazy_static::lazy_static;
 
 use crate::error::{PlanError, PlanResult};
@@ -495,7 +498,7 @@ fn lag_or_lead(function: fn() -> Arc<WindowUDF>) -> WinFunction {
     let shift = WinFunctionBuilder::window(function);
     WinFunctionBuilder::custom(move |mut input| {
         let default = match input.arguments.as_slice() {
-            [_, _, expr::Expr::Literal(..)] => None,
+            [_, _, expr::Expr::Literal(value, _)] if !value.data_type().is_nested() => None,
             [_, _, _] => input.arguments.pop(),
             _ => None,
         };
@@ -503,6 +506,7 @@ fn lag_or_lead(function: fn() -> Arc<WindowUDF>) -> WinFunction {
             return shift(input);
         };
         let data_type = input.arguments[0].get_type(input.function_context.schema)?;
+        let default = cast_by_position(default, &data_type, input.function_context.schema)?;
         let shifted = shift(input.clone())?;
         // The value at the offset can be NULL too, unless NULLs are ignored.
         let found = if input.ignore_nulls == Some(true) {
@@ -886,6 +890,61 @@ pub(crate) fn get_built_in_window_function(name: &str) -> PlanResult<WinFunction
     }
 }
 
+/// `window`, an aggregate function over a window, over the rows of each frame that match `filter`.
+///
+/// Neither the window functions of DataFusion, such as `first_value`, nor the plan sent to workers
+/// have a filter, so that the arguments become NULL in the rows that do not match. Aggregate
+/// functions skip those, and evaluate nothing in them that could fail.
+pub(crate) fn filter_window_aggregate(
+    window: expr::Expr,
+    filter: &expr::Expr,
+) -> PlanResult<expr::Expr> {
+    let matching = |value: expr::Expr| when(filter.clone(), value).end();
+    let filtered = window.transform_up(|window| {
+        let expr::Expr::WindowFunction(mut function) = window else {
+            return Ok(Transformed::no(window));
+        };
+        let skips_nulls = match &function.fun {
+            WindowFunctionDefinition::AggregateUDF(_) => true,
+            WindowFunctionDefinition::WindowUDF(_) => matches!(
+                function.params.null_treatment,
+                Some(NullTreatment::IgnoreNulls)
+            ),
+        };
+        if skips_nulls {
+            // The argument whose NULLs the function skips. The other ones may have to be constant.
+            let skipped = match function.fun.name() {
+                "max_by" | "min_by" => 1,
+                _ => 0,
+            };
+            for (i, arg) in function.params.args.iter_mut().enumerate() {
+                if i == skipped || arg.any_column_refs() {
+                    *arg = matching(std::mem::take(arg))?;
+                }
+            }
+            return Ok(Transformed::yes(expr::Expr::WindowFunction(function)));
+        }
+        // `first_value` and `last_value` return the NULLs of matching rows, so that those of the
+        // others need to differ.
+        let args = std::mem::take(&mut function.params.args);
+        function.params.args = args
+            .into_iter()
+            .map(|arg| matching(named_struct(vec![lit("value"), arg])))
+            .collect::<Result<_, _>>()?;
+        function.params.null_treatment = Some(NullTreatment::IgnoreNulls);
+        function.fun = WindowFunctionDefinition::WindowUDF(match function.fun.name() {
+            "first_value" => spark_first_value_udwf(true),
+            "last_value" => spark_last_value_udwf(true),
+            name => return plan_err!("{name} does not support FILTER"),
+        });
+        Ok(Transformed::yes(get_field(
+            expr::Expr::WindowFunction(function),
+            "value",
+        )))
+    })?;
+    Ok(filtered.data)
+}
+
 pub(crate) fn list_built_in_window_function_names() -> impl Iterator<Item = &'static str> {
     BUILT_IN_WINDOW_FUNCTIONS.keys().copied()
 }
@@ -1079,19 +1138,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filter_with_over_is_rejected() -> PlanResult<()> {
-        let error = execute_sql_error(
-            "SELECT count(x) FILTER (WHERE x > 1) OVER () FROM VALUES (1), (2) AS t(x)",
-            true,
-        )
-        .await?;
-        assert!(
-            error.contains(
-                "[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is \
-                 not supported yet."
+    async fn invalid_filters_are_rejected_with_and_without_over() -> PlanResult<()> {
+        for (function, class) in [
+            ("sum(x) FILTER (WHERE x)", "NOT_BOOLEAN"),
+            ("sum(x) FILTER (WHERE NULL)", "NOT_BOOLEAN"),
+            ("sum(x) FILTER (WHERE max(x) > 1)", "CONTAINS_AGGREGATE"),
+            (
+                "sum(x) FILTER (WHERE max(x) OVER () > 1)",
+                "CONTAINS_AGGREGATE",
             ),
-            "{error}"
-        );
+            (
+                "sum(x) FILTER (WHERE row_number() OVER (ORDER BY x) > 1)",
+                "CONTAINS_WINDOW_FUNCTION",
+            ),
+        ] {
+            for over in ["", " OVER ()"] {
+                let sql = format!("SELECT {function}{over} FROM VALUES (1), (2) AS t(x)");
+                let error = execute_sql_error(&sql, true).await?;
+                assert!(
+                    error.contains(&format!("[INVALID_AGGREGATE_FILTER.{class}]")),
+                    "{sql}: {error}"
+                );
+            }
+        }
+        for function in ["row_number()", "rank()", "lag(x)", "nth_value(x, 1)"] {
+            let sql = format!(
+                "SELECT {function} FILTER (WHERE x > 1) OVER (ORDER BY x) FROM VALUES (1) AS t(x)"
+            );
+            let error = execute_sql_error(&sql, true).await?;
+            assert!(
+                error.contains("[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX]")
+                    && error.contains("does not support FILTER clause"),
+                "{sql}: {error}"
+            );
+        }
         Ok(())
     }
 

@@ -97,11 +97,48 @@ pub fn union_by_position(input: Arc<LogicalPlan>, first: &DFSchema) -> Result<Ar
     ))
 }
 
+/// The arguments of a function that returns any of them, with the structs of the later ones ready
+/// for the cast to the type of the first, as [`cast_by_name`] has them.
+pub fn with_names_of_first(arguments: Vec<Expr>, schema: &DFSchema) -> Result<Vec<Expr>> {
+    let mut first: Option<DataType> = None;
+    arguments
+        .into_iter()
+        .map(|argument| match &first {
+            Some(first) => cast_by_name(argument, first, schema),
+            None => {
+                first = Some(argument.get_type(schema)?).filter(|x| !x.is_null());
+                Ok(argument)
+            }
+        })
+        .collect()
+}
+
+/// `expr` with the names of `target` in its structs, whatever their own names, ready for the cast
+/// to `target`.
+pub fn cast_by_position(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr> {
+    if !target.is_nested() {
+        return Ok(expr);
+    }
+    let data_type = expr.get_type(schema)?;
+    let renamed = with_names_of(&data_type, target);
+    if have_other_fields(&renamed, target) {
+        return plan_err!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{expr}\" due to data type \
+             mismatch: it requires the type {target}, not {data_type}"
+        );
+    }
+    Ok(if renamed == data_type {
+        expr
+    } else {
+        rename(expr, renamed)
+    })
+}
+
 /// `expr`, a branch of a `CASE` or an argument of a function, ready for the cast to `target`, the
 /// type that it shares with the others. As in Spark, structs whose names only differ in case take
 /// the names of `target`, and structs with other names are refused. The cast goes by name, so that
 /// it would lose fields, and mix those of `(a, b)` and `(b, a)` up.
-pub(super) fn cast_by_name(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr> {
+pub fn cast_by_name(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr> {
     if !target.is_nested() {
         return Ok(expr);
     }

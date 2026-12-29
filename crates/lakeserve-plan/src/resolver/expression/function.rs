@@ -169,7 +169,7 @@ impl PlanResolver<'_> {
                             Ok(func) => {
                                 let filter = match filter {
                                     Some(x) => Some(Box::new(
-                                        self.resolve_expression(*x, schema, state).await?,
+                                        self.resolve_aggregate_filter(*x, schema, state).await?,
                                     )),
                                     None => None,
                                 };

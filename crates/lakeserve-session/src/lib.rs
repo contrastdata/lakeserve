@@ -78,6 +78,7 @@ mod tests {
     mod time_travel;
     mod variant_writes;
     mod view_subquery;
+    mod window_filters;
     mod window_keys;
 
     fn create_session() -> Result<SessionContext, Box<dyn std::error::Error>> {

@@ -10,6 +10,7 @@ use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use lakeserve_function::scalar::spark_cast_string_to_int32::SparkCastStringToInt32;
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
+use lakeserve_logical_optimizer::type_coercion::with_names_of_first;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
@@ -72,6 +73,7 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
+    let arguments = with_names_of_first(arguments, function_context.schema)?;
     Ok(expr_fn::coalesce(arguments))
 }
 

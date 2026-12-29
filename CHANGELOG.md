@@ -170,6 +170,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Aggregate functions accept `FILTER (WHERE ...)` with `OVER`. A `FILTER` whose condition is not
+  BOOLEAN, or has an aggregate or window function in it, is refused as in Spark.
+
+- `mode` accepts BINARY and year-month interval values.
+
+- `coalesce`, `nvl`, `VALUES`, the default of `lag` and `lead`, and `array_append`,
+  `array_prepend`, `array_insert`, `array_remove`, `array_union`, `array_except`,
+  `array_intersect` and `arrays_overlap` accept structs whose field names differ in case only.
+  The result has the names of the first.
+
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
