@@ -41,6 +41,7 @@ thread_local! {
 
 /// The least allocation whose pages [`returning_freed`] returns to the OS as it is freed: a
 /// smaller one is not worth the system call.
+#[cfg(target_os = "linux")]
 const RETURN_FROM: usize = 32 << 10;
 
 /// Runs `f`, in which the larger allocations that this thread frees return their pages to the OS
