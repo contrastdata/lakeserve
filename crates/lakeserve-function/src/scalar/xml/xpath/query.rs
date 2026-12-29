@@ -15,7 +15,7 @@ const MAX_DEPTH: usize = 50;
 
 /// A compiled expression.
 #[derive(Debug)]
-pub(super) struct Query(Expr);
+pub(crate) struct Query(Expr);
 
 #[derive(Debug)]
 enum Expr {
@@ -181,7 +181,7 @@ impl Expr {
 
 /// The value of an expression.
 #[derive(Debug)]
-pub(super) enum Value<'d> {
+pub(crate) enum Value<'d> {
     /// The numbers of nodes in document order.
     Nodes(Vec<usize>),
     Boolean(bool),
@@ -190,7 +190,7 @@ pub(super) enum Value<'d> {
 }
 
 impl<'d> Value<'d> {
-    pub(super) fn into_string(self, document: &'d Document<'_>) -> Cow<'d, str> {
+    pub(crate) fn into_string(self, document: &'d Document<'_>) -> Cow<'d, str> {
         match self {
             Self::Nodes(nodes) => match nodes.first() {
                 Some(node) => document.string_value(*node),
@@ -202,7 +202,7 @@ impl<'d> Value<'d> {
         }
     }
 
-    pub(super) fn into_number(self, document: &'d Document<'_>) -> f64 {
+    pub(crate) fn into_number(self, document: &'d Document<'_>) -> f64 {
         match self {
             Self::Number(value) => value,
             Self::Boolean(value) => f64::from(u8::from(value)),
@@ -210,7 +210,7 @@ impl<'d> Value<'d> {
         }
     }
 
-    pub(super) fn into_boolean(self) -> bool {
+    pub(crate) fn into_boolean(self) -> bool {
         match self {
             Self::Nodes(nodes) => !nodes.is_empty(),
             Self::Boolean(value) => value,
@@ -249,7 +249,7 @@ struct Context {
 }
 
 impl Query {
-    pub(super) fn compile(text: &str) -> Result<Self> {
+    pub(crate) fn compile(text: &str) -> Result<Self> {
         let mut parser = Parser {
             text,
             position: 0,
@@ -264,7 +264,7 @@ impl Query {
         }
     }
 
-    pub(super) fn evaluate<'d>(&'d self, document: &'d Document<'_>) -> Value<'d> {
+    pub(crate) fn evaluate<'d>(&'d self, document: &'d Document<'_>) -> Value<'d> {
         let evaluation = Evaluation { document };
         let context = Context {
             node: Document::ROOT,

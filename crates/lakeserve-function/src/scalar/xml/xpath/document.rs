@@ -13,7 +13,7 @@ const MAX_ENTITY_DEPTH: usize = 32;
 const MAX_ENTITY_TEXT: usize = 10_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NodeKind {
+pub(crate) enum NodeKind {
     Document,
     Element,
     Attribute,
@@ -39,7 +39,7 @@ struct Node<'a> {
 /// The nodes of a document, numbered in document order from the document itself, which is 0.
 /// The attributes of an element follow it by name and come before its children.
 #[derive(Debug)]
-pub(super) struct Document<'a> {
+pub(crate) struct Document<'a> {
     nodes: Vec<Node<'a>>,
 }
 
@@ -48,9 +48,9 @@ fn invalid(reason: impl std::fmt::Display) -> DataFusionError {
 }
 
 impl<'a> Document<'a> {
-    pub(super) const ROOT: usize = 0;
+    pub(crate) const ROOT: usize = 0;
 
-    pub(super) fn parse(xml: &'a str) -> Result<Self> {
+    pub(crate) fn parse(xml: &'a str) -> Result<Self> {
         let mut document = Self {
             nodes: Vec::with_capacity(xml.len() / 24 + 4),
         };
@@ -198,45 +198,45 @@ impl<'a> Document<'a> {
             .count()
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.nodes.len()
     }
 
-    pub(super) fn kind(&self, node: usize) -> NodeKind {
+    pub(crate) fn kind(&self, node: usize) -> NodeKind {
         self.nodes[node].kind
     }
 
     /// The name of an element or attribute with its prefix, or the target of an instruction.
-    pub(super) fn name(&self, node: usize) -> &'a str {
+    pub(crate) fn name(&self, node: usize) -> &'a str {
         self.nodes[node].name
     }
 
-    pub(super) fn local_name(&self, node: usize) -> &'a str {
+    pub(crate) fn local_name(&self, node: usize) -> &'a str {
         split_name(self.name(node)).1
     }
 
-    pub(super) fn parent(&self, node: usize) -> Option<usize> {
+    pub(crate) fn parent(&self, node: usize) -> Option<usize> {
         (node != Self::ROOT).then(|| self.nodes[node].parent)
     }
 
     /// The number of the first node after `node` and all that are in it.
-    pub(super) fn end(&self, node: usize) -> usize {
+    pub(crate) fn end(&self, node: usize) -> usize {
         match node {
             Self::ROOT => self.nodes.len(),
             _ => self.nodes[node].end,
         }
     }
 
-    pub(super) fn attributes(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn attributes(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
         (node + 1..self.end(node)).take_while(|x| self.kind(*x) == NodeKind::Attribute)
     }
 
-    pub(super) fn children(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn children(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
         let first = node + 1 + self.attributes(node).count();
         self.siblings(first, self.end(node))
     }
 
-    pub(super) fn following_siblings(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn following_siblings(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
         match self.parent(node) {
             Some(parent) if self.kind(node) != NodeKind::Attribute => {
                 self.siblings(self.end(node), self.end(parent))
@@ -252,7 +252,7 @@ impl<'a> Document<'a> {
     }
 
     /// The string value of XPath: the text of a node, or all texts in an element.
-    pub(super) fn string_value(&self, node: usize) -> Cow<'_, str> {
+    pub(crate) fn string_value(&self, node: usize) -> Cow<'_, str> {
         if !matches!(self.kind(node), NodeKind::Element | NodeKind::Document) {
             return Cow::Borrowed(&self.nodes[node].text);
         }
@@ -273,7 +273,7 @@ impl<'a> Document<'a> {
 
     /// Java's `Node.getNodeValue`, NULL for an element or the document. Of a text with CDATA
     /// sections, it is what comes before the first border of one.
-    pub(super) fn node_value(&self, node: usize) -> Option<&str> {
+    pub(crate) fn node_value(&self, node: usize) -> Option<&str> {
         let node = &self.nodes[node];
         match node.kind {
             NodeKind::Element | NodeKind::Document => None,
@@ -288,7 +288,7 @@ fn split_name(name: &str) -> (&str, &str) {
 }
 
 /// Whether a character is white space in XML.
-pub(super) fn is_space(c: char) -> bool {
+pub(crate) fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
