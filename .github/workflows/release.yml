@@ -37,6 +37,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { runner: ubuntu-24.04, target: linux-x86_64, container: 'amazonlinux:2023' }
           - { runner: ubuntu-24.04-arm, target: linux-aarch64, container: 'amazonlinux:2023' }
     runs-on: ${{ matrix.runner }}
     # A binary runs on hosts whose glibc is at least that of the host it was built on: the Linux

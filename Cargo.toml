@@ -294,7 +294,7 @@ codegen-units = 1
 [profile.fast-release]
 inherits = "release"
 lto = "thin"
-codegen-units = 16
+codegen-units = 1
 incremental = true
 
 # fast-release with line tables, for profiling with perf (build with frame pointers:
