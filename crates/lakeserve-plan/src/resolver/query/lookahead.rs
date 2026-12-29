@@ -48,7 +48,7 @@ impl PlanResolver<'_> {
             .filter(|name| !reads.may_be_cte(name))
             .filter(|name| {
                 self.resolve_table_reference(name)
-                    .is_ok_and(|reference| state.get_cte(&reference).is_none())
+                    .is_ok_and(|reference| state.get_cte(&self.cte_name(&reference)).is_none())
             })
             .filter(|name| match name.parts() {
                 [format, _] => registry

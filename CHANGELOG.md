@@ -212,6 +212,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `to_char` with a column of formats used the first one for every row of a batch. It is refused when
   the query is planned, as in Spark.
 
+- The names of common table expressions are matched without regard to case, as in Spark, so that
+  `WITH r AS (...) SELECT * FROM R` finds `r`. Of two names that differ only in case the last one
+  is found, where the query failed before. `spark.sql.caseSensitive = true` matches them exactly.
+
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
 

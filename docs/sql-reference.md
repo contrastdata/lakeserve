@@ -71,7 +71,7 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 
 | Feature | Status | Notes |
 |---|---|---|
-| Common table expressions (`WITH`) | Stable | Column lists and shadowing work. |
+| Common table expressions (`WITH`) | Stable | Column lists and shadowing work. Names are matched as `spark.sql.caseSensitive` says. |
 | Recursive common table expressions (`WITH RECURSIVE`) | Experimental | `anchor UNION ALL recursive term`, with `MAX RECURSION LEVEL n`. The anchor decides the column types. As in Spark, `UNION` without `ALL` is rejected, and so is a self-reference below an aggregate, a window, a sort or the side of an outer join that is filled with NULLs. A query fails past 100 levels or at 1,000,000 rows; see the [settings](sql-settings.md) that change both. A `LIMIT` directly on the expression ends the recursion early. |
 | Set operations | Stable | `UNION`, `INTERSECT`, `EXCEPT` and `MINUS`, with `ALL`, `DISTINCT` and `BY NAME`. |
 | Window functions | Stable | `OVER`, named windows (`WINDOW`), frames and `IGNORE NULLS`. See [window functions](sql-functions.md#window-functions). |

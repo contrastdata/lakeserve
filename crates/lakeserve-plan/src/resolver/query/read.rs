@@ -174,7 +174,7 @@ impl PlanResolver<'_> {
 
         let table_reference = self.resolve_table_reference(&name);
         if let Ok(table_reference) = &table_reference
-            && let Some(cte) = state.get_cte(table_reference)
+            && let Some(cte) = state.get_cte(&self.cte_name(table_reference))
         {
             if temporal.is_some() {
                 return Err(PlanError::unsupported(
