@@ -1,5 +1,5 @@
 //! Coalesce concurrent reads of immutable index directories, ranges and
-//! frequent postings. Never cache errors, SQL results or live-row masks.
+//! physical selections. Never cache errors, SQL results or live-row masks.
 
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
@@ -13,6 +13,7 @@ use object_store::{GetOptions, GetRange, GetResult, ObjectStore};
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use tantivy::InvertedIndexReader;
 use tantivy::directory::{FileSlice, OwnedBytes};
+use tantivy::postings::TermInfo;
 
 use super::IndexedField;
 
@@ -21,6 +22,17 @@ pub(super) enum Block {
     Directory,
     Range(u32, std::ops::Range<usize>),
     Postings(u32, i32, std::ops::Range<usize>, u32),
+    // Nonempty posting lists have distinct offsets within a field.
+    // Keep the full sequence, including order and repeated words.
+    Phrase(u32, i32, Box<[usize]>),
+    // A union of the same lists has different semantics from a phrase.
+    Union(u32, i32, Box<[usize]>),
+    Pattern {
+        crc: u32,
+        field: i32,
+        regex: bool,
+        expression: Box<[u8]>,
+    },
 }
 
 /// A registry can replace the store for a URL. A weak reference pins just
@@ -104,6 +116,9 @@ pub(crate) struct FieldReader {
 pub(crate) enum Page {
     Range(OwnedBytes),
     Postings(Arc<RowSelection>),
+    Expansion(Arc<[TermInfo]>, usize),
+    // The expansion exceeded a fixed limit. Always evaluate in SQL.
+    PatternBypass,
     Directory {
         fields: Arc<[Arc<FieldReader>]>,
         size: usize,
@@ -122,9 +137,20 @@ pub(crate) fn index_cache(capacity: u64) -> IndexCache {
         .name("iceberg-text-index")
         .max_capacity(capacity)
         .weigher(|key: &Key, page: &Page| {
-            let key_bytes = size_of::<Key>() + key.url.as_str().len() + key.path.as_ref().len();
+            let key_bytes = size_of::<Key>()
+                + key.url.as_str().len()
+                + key.path.as_ref().len()
+                + match &key.block {
+                    Block::Phrase(_, _, words) | Block::Union(_, _, words) => {
+                        size_of_val(words.as_ref())
+                    }
+                    Block::Pattern { expression, .. } => expression.len(),
+                    _ => 0,
+                };
             let bytes = match page {
                 Page::Range(bytes) => bytes.len(),
+                Page::PatternBypass => 0,
+                Page::Expansion(terms, _) => 2 * size_of::<usize>() + size_of_val(terms.as_ref()),
                 Page::Postings(rows) => {
                     // A packed selection's iter() would also allocate all of
                     // its runs. Account for the buffer and fixed overhead,

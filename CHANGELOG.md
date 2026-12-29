@@ -322,6 +322,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   data files each hold one value in every column, such as a table partitioned by the columns
   that vary, or one of single-row inserts. They failed with `Physical input schema should be
   the same as the one converted from logical input schema`.
+- The installer verifies that the downloaded binary can start before replacing an existing
+  installation. If the new build cannot run, the installer fails and keeps the previous binary.
 - A filter that holds a list of a column's values and another condition on that column, as
   `year IN (1999, 2000) AND year = 1999` does where an outer query's filter meets a subquery's or
   CTE's, is reduced to the values both admit (`year = 1999`). Estimates took the two as independent
@@ -330,6 +332,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   followed those estimates on a statement's first run, before history corrected them.
 
 ### Added
+
+- `POST /v1/traces` takes traces from OpenTelemetry's SDKs and Collector (OTLP over HTTP) and
+  writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The
+  first request creates `otel_traces`. Table formats can supply rows of their own. See
+  [OpenTelemetry traces](docs/opentelemetry.md).
 
 - The join reorder can price the files and row groups that a join's dynamic filter lets
   the scans of its probe side skip, from the key bounds in the files' footers. Set
@@ -362,6 +369,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   [`ALTER TABLE table MATERIALIZE INDEX name`](docs/iceberg.md#materializing-an-index)
   covers existing files in batches without rewriting Parquet. Use
   `system.materialize_index` for previews, byte limits and repair.
+  Substring searches (`LIKE '%word%'`, `contains`, `instr`) and simple `RLIKE`
+  patterns on an indexed column [can use the index too](docs/iceberg.md#text-indexes).
 - Iceberg tables can set their own [insert batching](docs/ingest.md#batching-by-table)
   window, byte and statement triggers and share of a coordinator's buffer. Writing
   and publishing stay in one job by default. Set `insert.adaptive = true` to let
@@ -478,8 +487,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   length. Functions and casts that make or read strings or other types keep the original
   target.
 
-- A single-process server keeps decoded columns of immutable local Parquet files in memory from
-  their second recent read, so that later scans neither read nor decode them. They take at most a
+- A single-process server keeps decoded columns of immutable local Parquet files in memory, so
+  that later scans neither read nor decode them: from their first read while they take less than
+  half of their limit, then from their second recent one. They take at most a
   quarter of the server's memory, give it back to queries, and shrink when the OS has to reread
   files. Set `parquet.decoded_batches.enabled = false` to keep none. See
   [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches) for the metrics.

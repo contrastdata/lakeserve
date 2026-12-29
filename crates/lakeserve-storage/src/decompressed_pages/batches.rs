@@ -1,11 +1,13 @@
 //! Decoded batches of the flat columns of local Parquet files kept in memory, so that a scan
 //! that reads them again neither reads, decompresses nor decodes them.
 //!
-//! A batch is kept at its second recent read, so data read once costs no memory. A read of part
-//! of a batch then decodes all of it, unless it needs only few rows: that costs the query far
-//! more than it reads, so it waits for more reads. Once the cache is full, a batch is kept only
-//! in place of one that is read less often (see [`super::store`]); if there is none, the query
-//! decodes just what it reads, as without the cache.
+//! While the cache is less than half full, a batch is kept at its first read, so that a new
+//! server's second run of a query need not decode it once more. From then on it is kept at its
+//! second recent read, so data read once takes no more memory. A read of part of a batch that is
+//! to be kept decodes all of it, unless it needs only few rows: that costs the query far more than
+//! it reads, so it waits for more reads. Once the cache is full, a batch is kept only in place of
+//! one that is read less often (see [`super::store`]); if there is none, the query decodes just
+//! what it reads, as without the cache.
 //!
 //! The memory governor bounds what queries leave for batches ([`DecodedBatches::resize`]), and
 //! the batches give way while they cost the OS page cache more file rereads than they save
@@ -40,7 +42,11 @@ use super::{FLOOR, lock};
 const SMALLEST_BATCH_BYTES: u64 = 16 << 10;
 /// The fewest it remembers, so that a small cache recognizes the batches of a long scan, too.
 const LEAST_REMEMBERED: u64 = 64 << 10;
-/// A batch read this often recently is kept.
+/// Batches read for the first time are kept while all take less than this share of the capacity.
+const FIRST_READS_SHARE: u64 = 2;
+/// Of such a batch a read needs at least this share of the rows, or it does not decode the others.
+const FIRST_READ_ROWS: usize = 2;
+/// A batch read this often recently is kept, however much the others take.
 const KEEP_AT: u64 = 2;
 /// Likewise a batch of which each read needs less than a [`SPARSE`]th of the rows, as when a
 /// top-k picks single rows of every column.
@@ -206,6 +212,11 @@ impl DecodedBatches {
         self.clock.load(Ordering::Relaxed)
     }
 
+    /// Whether `bytes` more of batches read for the first time may be kept.
+    fn has_room_for_first(&self, bytes: u64) -> bool {
+        self.batches.held().saturating_add(bytes) <= self.batches.capacity() / FIRST_READS_SHARE
+    }
+
     /// Counts a read.
     fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed) + 1
@@ -253,11 +264,16 @@ impl ArrayCache for FileBatches {
         let hash = self.key(key).hash64();
         let now = batches.now();
         let capacity = batches.batches.capacity();
+        let free = capacity / FREE_SHARE;
         let wanted = capacity > 0
-            && batches.history.reads(hash, now).is_some_and(|reads| {
-                let free = capacity / FREE_SHARE;
-                reads.count + 1 >= keep_at && batches.batches.has_room(free, reads.gap, now)
-            });
+            && match batches.history.reads(hash, now) {
+                Some(reads) => {
+                    reads.count + 1 >= keep_at && batches.batches.has_room(free, reads.gap, now)
+                }
+                None => {
+                    rows >= key.batch_size / FIRST_READ_ROWS && batches.has_room_for_first(free)
+                }
+            };
         // If it is wanted, the read that decodes it offers it, and is counted then.
         if !wanted {
             batches.history.record(hash, batches.tick());
@@ -272,22 +288,25 @@ impl ArrayCache for FileBatches {
         let now = batches.tick();
         let reads = batches.history.reads(hash, now);
         batches.history.record(hash, now);
-        let Some(reads) = reads.filter(|reads| reads.count + 1 >= KEEP_AT) else {
-            return;
+        let bytes = owned_bytes(batch.as_ref());
+        let gap = match reads {
+            Some(reads)
+                if reads.count + 1 >= KEEP_AT
+                    && batches.batches.has_room(bytes, reads.gap, now) =>
+            {
+                reads.gap
+            }
+            // No other batch yields to one that may never be read again.
+            None if batches.has_room_for_first(bytes) => u64::MAX,
+            _ => return,
         };
-        if batches.batches.capacity() == 0
-            || !batches
-                .batches
-                .has_room(owned_bytes(batch.as_ref()), reads.gap, now)
-        {
+        if batches.batches.capacity() == 0 {
             return;
         }
         detached(|| {
             if let Some(batch) = server_owned(batch.as_ref()) {
                 let bytes = batch.get_array_memory_size() as u64;
-                let kept = batches
-                    .batches
-                    .insert(key, hash, batch, bytes, reads.gap, now);
+                let kept = batches.batches.insert(key, hash, batch, bytes, gap, now);
                 let admitted = &batches.counters.admitted;
                 admitted.fetch_add(u64::from(kept), Ordering::Relaxed);
             }
@@ -481,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_is_kept_from_its_second_read_on_for_its_file_alone() {
+    fn a_batch_is_kept_for_its_file_alone() {
         let batches = DecodedBatches::new(64 << 20).unwrap();
         let arrays: [ArrayRef; 3] = [
             Arc::new(Int64Array::from_iter(
@@ -496,15 +515,34 @@ mod tests {
         for (index, array) in arrays.iter().enumerate() {
             in_scope(&query, || {
                 let file = batches.file(1);
-                for read in 0..2 {
-                    assert!(file.get(&key(index)).is_none(), "read {read}");
-                    file.offer(&key(index), array);
-                }
+                assert!(file.get(&key(index)).is_none());
+                file.offer(&key(index), array);
                 assert_eq!(&file.get(&key(index)).unwrap(), array);
                 assert!(batches.file(2).get(&key(index)).is_none());
             });
         }
         assert!(query.allocated().signed().unsigned_abs() < 16 << 10);
+    }
+
+    #[test]
+    fn first_reads_are_kept_in_half_of_the_capacity() {
+        // Room for some 64 batches of 64 KiB.
+        let batches = DecodedBatches::new(4 << 20).unwrap();
+        let file = batches.file(1);
+        let batch: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
+        assert!(file.wants(&key(0), 8192));
+        for index in 0..100 {
+            file.offer(&key(index), &batch);
+        }
+        let kept = (0..100).filter(|&index| file.get(&key(index)).is_some());
+        let kept = kept.collect::<Vec<_>>();
+        assert!((25..=32).contains(&kept.len()), "{kept:?}");
+        assert!(kept.iter().copied().eq(0..kept.len()), "{kept:?}");
+        assert!(batches.memory_used() <= 2 << 20);
+        // Others are kept at their second read, and not decoded whole before.
+        assert!(!file.wants(&key(200), 8192));
+        file.offer(&key(99), &batch);
+        assert!(file.get(&key(99)).is_some());
     }
 
     #[test]
@@ -537,9 +575,7 @@ mod tests {
             let nulls = NullBuffer::from_iter(strings.iter().map(Option::is_some));
             let array = StringViewArray::new(views, vec![Buffer::from(page)], Some(nulls));
             let array: ArrayRef = Arc::new(array.slice(5, 8000));
-            for _ in 0..KEEP_AT {
-                file.offer(&key(0), &array);
-            }
+            file.offer(&key(0), &array);
             assert_eq!(&file.get(&key(0)).unwrap(), &array);
         });
         assert!(query.allocated().signed().unsigned_abs() < 16 << 10);
@@ -607,11 +643,12 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_read_in_part_is_wanted_whole_from_its_second_read_on() {
+    fn a_batch_of_which_less_than_half_is_read_is_wanted_whole_at_its_second_read() {
         let file = DecodedBatches::new(64 << 20).unwrap().file(1);
-        assert!(!file.wants(&key(0), 4096));
-        assert!(!file.wants(&key(1), 4096));
-        assert!(file.wants(&key(0), 4096));
+        assert!(file.wants(&key(2), 4096));
+        assert!(!file.wants(&key(0), 4095));
+        assert!(!file.wants(&key(1), 4095));
+        assert!(file.wants(&key(0), 4095));
         // The read that wanted it offers it, and it is kept.
         let batch: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
         file.offer(&key(0), &batch);
@@ -672,7 +709,9 @@ mod tests {
         let batches = DecodedBatches::new(4 << 20).unwrap();
         let file = batches.file(1);
         assert_eq!(scan(file.as_ref(), 0..300), 0);
-        assert_eq!(scan(file.as_ref(), 0..300), 0);
+        // Half of the room went to first reads, and the second ones fill the rest.
+        let first = scan(file.as_ref(), 0..300);
+        assert!((25..=32).contains(&first), "{first}");
         let admitted = batches.stats().admitted;
         assert!((50..=64).contains(&admitted), "{admitted}");
         for _ in 0..5 {
@@ -716,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_reads_of_a_wide_table_keep_nothing() {
+    fn the_first_reads_of_a_wide_table_do_not_look_like_second_ones() {
         let batches = DecodedBatches::new(6 << 30).unwrap();
         let file = batches.file(1);
         // 105 columns of 10 million rows, as of the ClickBench table.
@@ -727,7 +766,8 @@ mod tests {
                     column,
                     ..key(batch)
                 };
-                wanted += u64::from(file.wants(&key, 8192));
+                // Too few rows for a first read to decode the batch whole.
+                wanted += u64::from(file.wants(&key, 4000));
             }
         }
         assert!(

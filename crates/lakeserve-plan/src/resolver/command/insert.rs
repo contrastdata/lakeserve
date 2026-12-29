@@ -18,6 +18,7 @@ use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 use lakeserve_source::append::ProducerCheckpoint;
 use lakeserve_source::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
+use lakeserve_source::lakesource::LakeSource;
 use uuid::Uuid;
 
 use crate::error::{PlanError, PlanResult};
@@ -177,6 +178,13 @@ impl PlanResolver<'_> {
         }))
     }
 
+    /// The source of `target`'s format.
+    pub fn append_source(&self, target: &AppendSchema) -> Result<Arc<dyn LakeSource>> {
+        self.ctx
+            .extension::<DataSourceRegistry>()?
+            .get_lake_source(&target.format)
+    }
+
     /// The last batch that `producer` committed to `target`.
     pub async fn producer_checkpoint(
         &self,
@@ -196,9 +204,7 @@ impl PlanResolver<'_> {
             }],
             read_case_sensitive: self.config.case_sensitive,
         };
-        self.ctx
-            .extension::<DataSourceRegistry>()?
-            .get_lake_source(&target.format)?
+        self.append_source(target)?
             .producer_checkpoint(&self.ctx.state(), info, producer)
             .await
     }

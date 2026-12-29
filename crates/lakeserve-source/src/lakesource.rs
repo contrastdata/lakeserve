@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::execution::TaskContext;
 use datafusion::execution::object_store::ObjectStoreRegistry;
@@ -21,6 +22,8 @@ use crate::datasource::{
 };
 use crate::lakeprocedure::LakeProcedureProvider;
 use crate::lakerelation::LakeRelationProvider;
+use crate::otlp;
+use crate::otlp::proto::collector::trace::v1::ExportTraceServiceRequest;
 
 /// Metadata about an existing lake source needed during logical planning.
 #[derive(Debug, Clone)]
@@ -376,6 +379,21 @@ pub trait LakeSource: DataSource {
         _producer: Uuid,
     ) -> Result<Option<ProducerCheckpoint>> {
         not_impl_err!("{} tables do not support producers", self.name())
+    }
+
+    /// Passes the rows that a request to `POST /v1/traces` adds to a table with the columns of
+    /// `table` to `emit`, which fails when they need too much memory. Keep the batches small, a
+    /// few megabytes. Rows are matched to the table's columns by name.
+    ///
+    /// All spans have a valid trace and span ID. By default they become rows of
+    /// [`otlp::SPAN_COLUMNS`]. Override this for a format with columns of its own.
+    fn otlp_spans(
+        &self,
+        request: &ExportTraceServiceRequest,
+        table: &Schema,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<()>,
+    ) -> Result<()> {
+        otlp::spans(request, table, emit)
     }
 
     /// Infers table metadata for planning without requiring callers to construct a read source.

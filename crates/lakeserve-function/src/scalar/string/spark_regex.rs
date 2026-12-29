@@ -1,3 +1,5 @@
+mod token;
+
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -13,6 +15,7 @@ use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signatur
 use datafusion_functions::regex::regexpreplace::RegexpReplaceFunc;
 use fancy_regex::{Captures, Regex};
 use regex_syntax::hir::Look;
+pub use token::TokenPattern;
 
 use crate::functions_utils::{StrMemo, make_scalar_function};
 use crate::scalar::string::java_regex;

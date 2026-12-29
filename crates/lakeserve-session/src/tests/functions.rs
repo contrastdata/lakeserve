@@ -478,6 +478,86 @@ async fn has_token_uses_iceberg_text_index_and_keeps_residual_filters() -> Resul
 }
 
 #[tokio::test]
+async fn literal_patterns_on_text_indexes_match_sql_and_preserve_fallbacks() -> Result<()> {
+    let tables = indexed_tables()?;
+    tables
+        .create("events", "id INT, msg STRING, tag STRING", "iceberg")
+        .await?;
+    tables
+        .sql("CREATE INDEX terms ON events USING text (msg)")
+        .await?;
+    tables
+        .sql("CREATE INDEX labels ON events USING text (tag)")
+        .await?;
+    tables
+        .sql(
+            "INSERT INTO events VALUES (1,'router routed','end'),(2,'route-route','route'),\
+        (3,'δroute猫','end'),(4,'xroute','end'),(5,'pack.age','route'),\
+        (6,NULL,'route'),(7,'',''),(8,'route','end')",
+        )
+        .await?;
+    // Verify the prefilter and the regex collapse to one exact, ordered
+    // row selection. Applying only the substring would also include 1 and 4.
+    let query = "SELECT id FROM events WHERE instr(msg, 'route') > 0 AND msg RLIKE '(^|[^a-z])route([^a-z]|$)' ORDER BY id";
+    let plan = tables
+        .dataframe(query, PlanConfig::default())
+        .await?
+        .create_physical_plan()
+        .await?;
+    let rows =
+        datafusion::physical_plan::collect(Arc::clone(&plan), tables.session.task_ctx()).await?;
+    assert_eq!(rows_of(&rows)?, ["2", "3", "8"]);
+    let mut candidates = 0;
+    plan.apply(|node| {
+        if let Some(metrics) = node.metrics()
+            && let Some(count) = metrics.sum_by_name("equality_index_candidate_rows")
+        {
+            candidates += count.as_usize();
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(candidates, 3);
+    for (condition, ids) in [
+        ("msg LIKE '%route%'", vec!["1", "2", "3", "4", "8"]),
+        ("contains(msg,'rout')", vec!["1", "2", "3", "4", "8"]),
+        (
+            "instr(msg,'route') > 0 AND msg RLIKE '(^|[^a-z])route([^a-z]|$)'",
+            vec!["2", "3", "8"],
+        ),
+        (
+            "msg RLIKE 'route([^a-z]|$)' AND 0 < instr(msg,'out')",
+            vec!["2", "3", "4", "8"],
+        ),
+        ("contains(msg,'rout') AND contains(msg,'ted')", vec!["1"]),
+        ("msg LIKE '%route%' AND tag LIKE '%route%'", vec!["2"]),
+        (
+            "msg LIKE '%route%' OR id = 6",
+            vec!["1", "2", "3", "4", "6", "8"],
+        ),
+        ("NOT contains(msg,'rout')", vec!["5", "7"]),
+        ("msg LIKE '%ck_a%'", vec!["5"]),
+        ("msg RLIKE '^route$'", vec!["8"]),
+        ("msg RLIKE 'pack.age'", vec!["5"]),
+    ] {
+        let sql = format!("SELECT id FROM events WHERE {condition} ORDER BY id");
+        assert_eq!(rows_of(&tables.sql(&sql).await?)?, ids, "{condition}");
+        let count = format!("SELECT count(*) FROM events WHERE {condition}");
+        assert_eq!(
+            rows_of(&tables.sql(&count).await?)?,
+            [ids.len().to_string()],
+            "{condition}"
+        );
+    }
+    tables
+        .sql("INSERT INTO events VALUES (9, 'preroute', NULL)")
+        .await?;
+    tables.sql("DELETE FROM events WHERE id = 3").await?;
+    let sql = "SELECT id FROM events WHERE msg LIKE '%route%' ORDER BY id";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["1", "2", "4", "8", "9"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn create_index_requires_a_supported_type_even_if_the_index_exists() -> Result<()> {
     let tables = indexed_tables()?;
     tables

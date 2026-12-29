@@ -7,7 +7,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, plan_err};
@@ -22,6 +22,7 @@ use lakeserve_logical_plan::append::AppendNode;
 use lakeserve_source::append::{AppendTable, ProducerBatch, ProducerCheckpoint};
 use lakeserve_source::datasource::{DataSource, SinkInfo, SourceInfo, find_path_in_options};
 use lakeserve_source::lakesource::{LakeSource, LakeSourceMetadata};
+use lakeserve_source::otlp::proto::collector::trace::v1::ExportTraceServiceRequest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -128,6 +129,22 @@ impl LakeSource for Logs {
         })
     }
 
+    fn otlp_spans(
+        &self,
+        request: &ExportTraceServiceRequest,
+        table: &Schema,
+        emit: &mut dyn FnMut(RecordBatch) -> Result<()>,
+    ) -> Result<()> {
+        assert_eq!(table.fields().len(), 2);
+        let resources = request.resource_spans.iter();
+        let spans = resources.flat_map(|r| r.scope_spans.iter().flat_map(|s| &s.spans));
+        let names = StringArray::from_iter_values(spans.map(|span| &span.name));
+        emit(RecordBatch::try_from_iter([(
+            "name",
+            Arc::new(names) as _,
+        )])?)
+    }
+
     async fn producer_checkpoint(
         &self,
         _: &dyn Session,
@@ -216,10 +233,14 @@ async fn connect(address: SocketAddr) -> Client {
 
 /// The status and body of the answer to `<method> /v1/ingest?<query>`.
 async fn ingest(address: SocketAddr, method: &str, query: &str, body: &str) -> (u16, Value) {
+    send(address, method, &format!("/v1/ingest?{query}"), body).await
+}
+
+async fn send(address: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
     let mut stream = TcpStream::connect(address).await.unwrap();
     let request = format!(
-        "{method} /v1/ingest?{query} HTTP/1.1\r\nhost: {address}\r\n\
-         content-type: application/x-ndjson\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nhost: {address}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -331,6 +352,14 @@ async fn a_server_buffers_inserts_into_a_sources_tables() {
     assert_eq!(ingest(http, "POST", &batch(1), body).await.0, 503);
     assert_eq!(ingest(http, "POST", &batch(1), body).await.0, 200);
     assert_eq!(logs.commits("t"), [7, 1, 1, 1]);
+
+    // The source has rows of its own for OpenTelemetry's spans.
+    let spans = r#"{"resourceSpans": [{"scopeSpans": [{"spans": [{"name": "chat", "spanId":
+        "0102030405060708", "traceId": "0102030405060708090a0b0c0d0e0f10"}]}]}]}"#;
+    let path = format!("/v1/traces?{table}");
+    assert_eq!(send(http, "POST", &path, spans).await, (200, json!({})));
+    let sql = "SELECT count(*) FROM custom.demo.t WHERE name = 'chat' AND id IS NULL";
+    assert_eq!(value(&client, sql).await, "1");
 
     // Only appends are supported.
     let overwrite = "INSERT OVERWRITE custom.demo.t VALUES (1, 'x')";

@@ -705,6 +705,58 @@ async fn a_phrase_opens_distinct_words_together_but_keeps_repeated_offsets() {
 }
 
 #[tokio::test]
+async fn cached_phrase_masks_preserve_word_order_and_repetitions() {
+    use super::inverted::Lookup;
+    use super::reader::Block;
+
+    let meta = inverted_object();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let values = [Some("a b"), Some("b a"), Some("a a b"), None].repeat(4096);
+    let bytes = inverted_index(&meta, 2, Analyzer::Text, &values);
+    let path = sidecar_path(&meta.location).unwrap();
+    store.put(&path, bytes.into()).await.unwrap();
+    let shared = cache();
+    let url = ObjectStoreUrl::local_filesystem();
+    let read = async |s: &str| {
+        let lookup = Lookup::phrase(s, 16).unwrap();
+        let hits = probe(
+            &store,
+            &url,
+            &meta,
+            values.len() as u64,
+            2,
+            &lookup,
+            &shared,
+        )
+        .await
+        .unwrap();
+        assert!(!hits.needs_recheck);
+        hits.selection().await.unwrap()
+    };
+    let (first, again) = futures::join!(read("a b"), read("a-b"));
+    assert_eq!(first.row_count(), 8192);
+    assert_eq!(
+        first.as_mask().unwrap().inner().as_ptr(),
+        again.as_mask().unwrap().inner().as_ptr()
+    );
+    let reversed = read("b a").await;
+    assert_eq!(reversed.row_count(), 4096);
+    assert_eq!(first.intersection(&reversed).row_count(), 0);
+    assert_eq!(read("a a b").await.row_count(), 4096);
+    assert_eq!(read("a b a").await.row_count(), 0);
+    shared.run_pending_tasks().await;
+    assert_eq!(
+        shared
+            .iter()
+            .filter(|(k, _)| matches!(k.block, Block::Phrase(..)))
+            .count(),
+        4
+    );
+    shared.invalidate_all();
+    assert_eq!(read("a b").await, first);
+}
+
+#[tokio::test]
 async fn phrases_keep_order_and_require_complete_positions() {
     use super::inverted::Lookup;
     use super::reader::Block;
@@ -785,6 +837,12 @@ async fn phrases_keep_order_and_require_complete_positions() {
         .await
         .unwrap();
     assert!(hit.selection().await.is_none());
+    fresh.run_pending_tasks().await;
+    assert!(
+        !fresh
+            .iter()
+            .any(|(k, _)| matches!(k.block, Block::Phrase(..)))
+    );
     // Reading a word still works. Only the position page was damaged.
     let term = Lookup::string(Analyzer::Text, "a").unwrap();
     let word = probe(&store, &url, &meta, rows, 2, &term, &fresh)
@@ -852,6 +910,385 @@ async fn a_compact_dictionary_serves_cold_counts_from_one_tail_and_checks_every_
     assert!(reader.probe(2, &needle).await.is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn necessary_alternatives_share_one_wave_without_counting_a_row_twice() {
+    use std::time::Duration;
+
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    let mut meta = inverted_object();
+    meta.size = 24 << 20;
+    let path = sidecar_path(&meta.location).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_get_per_call: Duration::from_millis(100),
+            ..Default::default()
+        },
+    ));
+    let values: Vec<_> = (0..32768)
+        .map(|i| {
+            let words = ["aaa zzz", "aaa", "ccc", "mmm", "other", "", "", "zzz"][i % 8];
+            let parity = if i % 2 == 0 { "even" } else { "odd" };
+            format!("{words} {parity} b{i:05} j{i:05} t{i:05}")
+        })
+        .collect();
+    let refs: Vec<_> = values.iter().map(|s| Some(s.as_str())).collect();
+    let bytes = inverted_index(&meta, 2, Analyzer::Text, &refs);
+    store.put(&path, bytes.into()).await.unwrap();
+    let url = ObjectStoreUrl::local_filesystem();
+    let rows = values.len();
+    for damage in [false, true] {
+        let shared = cache();
+        let reader = inverted::Reader::open(&store, &url, &meta, rows as u64, &shared)
+            .await
+            .unwrap();
+        let mut terms = vec![];
+        for word in ["aaa", "ccc", "mmm", "zzz"] {
+            let needle = inverted::Lookup::string(Analyzer::Text, word).unwrap();
+            terms.push(reader.probe(2, &needle).await.unwrap());
+        }
+        let bound = terms.iter().map(|hit| hit.count().unwrap()).sum::<usize>();
+        assert_eq!(bound, 6 * rows / 8);
+        if damage {
+            // Once the first two alternatives cover the file, we
+            // must not try the last (unavailable) list.
+            let mut short_circuit = Vec::new();
+            for word in ["even", "odd", "zzz"] {
+                let needle = inverted::Lookup::string(Analyzer::Text, word).unwrap();
+                if word != "zzz" {
+                    reader
+                        .probe(2, &needle)
+                        .await
+                        .unwrap()
+                        .selection()
+                        .await
+                        .unwrap();
+                }
+                short_circuit.push(reader.probe(2, &needle).await.unwrap());
+            }
+            store.delete(&path).await.unwrap();
+            let bound = short_circuit.iter().map(|hit| hit.count().unwrap()).sum();
+            let all = inverted::Matches::union(short_circuit, bound)
+                .await
+                .unwrap();
+            assert_eq!(all.row_count(), rows);
+        }
+        let start = tokio::time::Instant::now();
+        let result = inverted::Matches::union(terms, bound).await;
+        if damage {
+            assert!(result.is_none());
+            continue;
+        }
+        assert!(
+            (Duration::from_millis(100)..Duration::from_millis(150)).contains(&start.elapsed())
+        );
+        let result = result.unwrap();
+        assert_eq!(result.row_count(), 5 * rows / 8);
+        assert!(
+            result
+                .force_mask()
+                .as_mask()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .all(|(i, b)| b == matches!(i % 8, 0..=3 | 7))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn substring_union_is_complete_or_abandoned_before_use() {
+    use std::time::Duration;
+
+    use lakeserve_function::scalar::string::spark_regex::TokenPattern;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    use super::reader::Block;
+
+    let mut meta = inverted_object();
+    meta.size = 48 << 20;
+    let path = sidecar_path(&meta.location).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig {
+            wait_get_per_call: Duration::from_millis(100),
+            ..Default::default()
+        },
+    ));
+    let url = ObjectStoreUrl::local_filesystem();
+    let values: Vec<_> = (0..65536_u64)
+        .map(|i| {
+            let msg = [
+                "aaaneedle",
+                "zneedle aaaNEEDLE",
+                "aaaneedle zneedle",
+                "other",
+            ][i as usize % 4];
+            format!(
+                "{msg} id{0:016x} kd{i:05} md{i:05}",
+                i.wrapping_mul(0x9e3779b97f4a7c15)
+            )
+        })
+        .collect();
+    let refs: Vec<_> = values.iter().map(|v| Some(v.as_str())).collect();
+    let mut bytes = inverted_index(&meta, 2, Analyzer::Text, &refs);
+    store.put(&path, bytes.clone().into()).await.unwrap();
+    let shared = cache();
+    let lookup =
+        |s: &str| inverted::Lookup::pattern(s, TokenPattern::substring(s).unwrap()).unwrap();
+    let needle = lookup("needle");
+    let rows = values.len() as u64;
+    let (hits, again) = futures::join!(
+        probe(&store, &url, &meta, rows, 2, &needle, &shared),
+        probe(&store, &url, &meta, rows, 2, &needle, &shared)
+    );
+    let hits = hits.unwrap();
+    assert_eq!(hits.count(), None);
+    // Both separated posting ranges must fit into one 100 ms wave.
+    let again = tokio::time::timeout(Duration::from_millis(150), again.unwrap().selection())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!hits.needs_recheck);
+    let mask = hits.selection().await.unwrap();
+    assert_eq!(mask.row_count(), 3 * values.len() / 4);
+    assert_eq!(
+        mask.as_mask().unwrap().inner().as_ptr(),
+        again.as_mask().unwrap().inner().as_ptr()
+    );
+    assert!(
+        mask.as_mask()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .all(|(i, b)| b == (i % 4 != 3))
+    );
+    for (q, expected) in [("NEEDLE", 16384), ("missing", 0)] {
+        let hits = probe(&store, &url, &meta, rows, 2, &lookup(q), &shared)
+            .await
+            .unwrap();
+        assert_eq!(hits.count(), Some(expected));
+    }
+    // An overbroad match cannot be replaced by the first 64 terms.
+    assert!(
+        probe(&store, &url, &meta, rows, 2, &lookup("id0"), &shared)
+            .await
+            .is_none()
+    );
+    shared.run_pending_tasks().await;
+    assert_eq!(
+        shared
+            .iter()
+            .filter(|(k, _)| matches!(k.block, Block::Union(..)))
+            .count(),
+        1
+    );
+    let broad = std::sync::atomic::AtomicUsize::new(0);
+    let reader = inverted::Reader::open(&store, &url, &meta, rows, &shared)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            reader
+                .probe_with_budget(2, &lookup("id0"), &broad)
+                .await
+                .is_none()
+        );
+    }
+    assert_eq!(broad.load(std::sync::atomic::Ordering::Relaxed), 2);
+    // A bypass cannot alias a known miss. It cannot prevent a cached
+    // exact answer or suppress a fresh query for the same file.
+    assert_eq!(
+        reader
+            .probe_with_budget(2, &lookup("missing"), &broad)
+            .await
+            .unwrap()
+            .count(),
+        Some(0)
+    );
+    assert!(
+        reader
+            .probe_with_budget(2, &lookup("newpattern"), &broad)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        shared
+            .iter()
+            .filter(|(_, page)| matches!(page, super::reader::Page::PatternBypass))
+            .count(),
+        1
+    );
+    let mut expansions = shared
+        .iter()
+        .filter_map(|(_, page)| match page {
+            super::reader::Page::Expansion(terms, _) => Some(terms.len()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    expansions.sort_unstable();
+    assert_eq!(expansions, [0, 1, 2], "one entry per complete expression");
+    assert_eq!(
+        reader
+            .probe(2, &lookup("newpattern"))
+            .await
+            .unwrap()
+            .count(),
+        Some(0)
+    );
+    // Obtain both actual raw spans for fault injection even when the
+    // normal admission path keeps only the completed union.
+    let uncached = reader.probe(2, &needle).await.unwrap().without_mask_cache();
+    assert_eq!(uncached.selection().await.unwrap(), mask);
+    shared.run_pending_tasks().await;
+    let mut spans: Vec<_> = shared
+        .iter()
+        .filter_map(|(k, _)| match &k.block {
+            Block::Range(_, range) => Some(range.clone()),
+            _ => None,
+        })
+        .collect();
+    spans.sort_unstable_by_key(|r| r.start);
+    assert_eq!(
+        spans.len(),
+        3,
+        "two separated posting lists and one complete dictionary"
+    );
+    assert!(spans[2].len() > 256 << 10);
+    bytes[spans[1].start] ^= 1;
+    store.put(&path, bytes.clone().into()).await.unwrap();
+    let cold = cache();
+    let hit = probe(&store, &url, &meta, rows, 2, &needle, &cold)
+        .await
+        .unwrap();
+    assert!(hit.selection().await.is_none());
+    cold.run_pending_tasks().await;
+    assert!(
+        !cold
+            .iter()
+            .any(|(k, _)| matches!(k.block, Block::Union(..)))
+    );
+    bytes[spans[2].start] ^= 1;
+    store.put(&path, bytes.clone().into()).await.unwrap();
+    let damaged = cache();
+    assert!(
+        probe(&store, &url, &meta, rows, 2, &needle, &damaged)
+            .await
+            .is_none()
+    );
+    damaged.run_pending_tasks().await;
+    assert!(
+        !damaged
+            .iter()
+            .any(|(k, _)| matches!(k.block, Block::Pattern { .. }))
+    );
+    // Retry the same expression with the same cache after the page recovers.
+    bytes[spans[2].start] ^= 1;
+    bytes[spans[1].start] ^= 1;
+    store.put(&path, bytes.into()).await.unwrap();
+    let recovered = probe(&store, &url, &meta, rows, 2, &needle, &damaged)
+        .await
+        .unwrap()
+        .selection()
+        .await
+        .unwrap();
+    assert_eq!(recovered, mask);
+}
+
+#[tokio::test]
+async fn prefix_and_phrase_cache_keys_do_not_alias() {
+    use super::inverted::Lookup;
+
+    let meta = inverted_object();
+    let values = [Some("red"), Some("reddish"), Some("red reddish"), None].repeat(2048);
+    let bytes = inverted_index(&meta, 2, Analyzer::Text, &values);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    store
+        .put(&sidecar_path(&meta.location).unwrap(), bytes.into())
+        .await
+        .unwrap();
+    let shared = cache();
+    let url = ObjectStoreUrl::local_filesystem();
+    let reader = inverted::Reader::open(&store, &url, &meta, values.len() as u64, &shared)
+        .await
+        .unwrap();
+    let phrase = Lookup::phrase("red reddish", 8).unwrap();
+    let prefix = Lookup::prefix("red", false).unwrap();
+    for _ in 0..2 {
+        let hits = reader.probe(2, &prefix).await.unwrap();
+        assert_eq!(hits.selection().await.unwrap().row_count(), 6144);
+        let hits = reader.probe(2, &phrase).await.unwrap();
+        assert_eq!(hits.selection().await.unwrap().row_count(), 2048);
+    }
+}
+
+#[tokio::test]
+async fn substring_expansions_keep_guards_and_survive_eviction() {
+    use lakeserve_function::scalar::string::spark_regex::{
+        SparkRegex, SparkRegexKind, TokenPattern,
+    };
+
+    use super::inverted::Lookup;
+
+    let meta = inverted_object();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let values = [
+        Some("abc"),
+        Some("xabc"),
+        Some("1abc"),
+        Some("yabc"),
+        Some("Dabc"),
+        None,
+    ];
+    let bytes = inverted_index(&meta, 2, Analyzer::Text, &values);
+    store
+        .put(&sidecar_path(&meta.location).unwrap(), bytes.into())
+        .await
+        .unwrap();
+    let url = ObjectStoreUrl::local_filesystem();
+    let like = SparkRegex::new(SparkRegexKind::Like);
+    for cap in [1, 4 << 20] {
+        let shared = index_cache(cap);
+        for (pattern, expected) in [
+            ("abc", 5),
+            ("[x-z]abc", 2),
+            ("[0-9]abc", 1),
+            ("[A-Z]abc", 1),
+            ("(^|[^A-Za-z0-9])abc", 1),
+            ("[3-5]abc", 0),
+            ("[x-z]abc", 2),
+            ("abc", 5),
+        ] {
+            let matcher = if pattern == "abc" {
+                TokenPattern::substring(pattern)
+            } else {
+                like.token_pattern(pattern)
+            }
+            .unwrap();
+            let lookup = Lookup::pattern(pattern, matcher).unwrap();
+            let hits = probe(
+                &store,
+                &url,
+                &meta,
+                values.len() as u64,
+                2,
+                &lookup,
+                &shared,
+            )
+            .await
+            .unwrap();
+            assert_eq!(hits.selection().await.unwrap().row_count(), expected);
+        }
+        shared.run_pending_tasks().await;
+        let count = shared
+            .iter()
+            .filter(|(_, p)| matches!(p, super::reader::Page::Expansion(..)))
+            .count();
+        assert_eq!(count, if cap == 1 { 0 } else { 6 });
+    }
+}
+
 #[tokio::test]
 async fn a_token_prefix_uses_one_checked_posting_span_and_rejects_overflow() {
     use super::reader::Block;
@@ -875,6 +1312,18 @@ async fn a_token_prefix_uses_one_checked_posting_span_and_rejects_overflow() {
         .unwrap();
     assert_eq!(hits.count(), None);
     assert_eq!(hits.selection().await.unwrap().row_count(), 32768);
+    // Observe the merged range via the compressed-only path as well.
+    let hit = probe(&store, &url, &meta, 32768, 2, &prefix, &shared)
+        .await
+        .unwrap();
+    assert_eq!(
+        hit.without_mask_cache()
+            .selection()
+            .await
+            .unwrap()
+            .row_count(),
+        32768
+    );
     shared.run_pending_tasks().await;
     let spans: Vec<_> = shared
         .iter()
@@ -938,6 +1387,24 @@ async fn a_medium_prefix_reads_one_span_only_when_the_parquet_file_justifies_it(
             let selection = hit.selection().await.unwrap();
             assert_eq!(selection.row_count(), 256 * 1536);
             assert_eq!(selection.total_row_count(), values.len());
+            shared.run_pending_tasks().await;
+            assert!(
+                shared
+                    .iter()
+                    .any(|(key, _)| matches!(key.block, Block::Union(..)))
+            );
+            assert!(
+                !shared.iter().any(
+                    |(key, _)| matches!(&key.block, Block::Range(_, r) if r.len() > 256 << 10)
+                )
+            );
+            let hit = probe(&store, &url, &meta, rows, 2, &prefix, &shared)
+                .await
+                .unwrap();
+            assert_eq!(
+                hit.without_mask_cache().selection().await.unwrap(),
+                selection
+            );
         }
         shared.run_pending_tasks().await;
         let reads = shared
@@ -1050,6 +1517,56 @@ async fn resident_dictionary_scopes_shared_words_to_their_field_and_checks_the_t
             .await
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn posting_blocks_preserve_partial_final_blocks_and_row_gaps() {
+    let mut values = vec![None; 65540];
+    // A nonzero gap between every hit, including the block boundary.
+    // Repeating a token within one document must still yield one row.
+    for i in 0..129 {
+        values[2 * i + 1] = Some(match i {
+            127 => "hitb hitc",
+            128 => "hitc",
+            _ => "hita hitb hitc hitc",
+        });
+    }
+    let meta = inverted_object();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let bytes = inverted_index(&meta, 2, Analyzer::Text, &values);
+    store
+        .put(&sidecar_path(&meta.location).unwrap(), bytes.into())
+        .await
+        .unwrap();
+    let shared = cache();
+    let url = ObjectStoreUrl::local_filesystem();
+    for (needle, hits) in [("hita", 127), ("hitb", 128), ("hitc", 129), ("hit", 129)] {
+        let lookup = if needle == "hit" {
+            inverted::Lookup::prefix(needle, false)
+        } else {
+            inverted::Lookup::string(Analyzer::Text, needle)
+        }
+        .unwrap();
+        let found = probe(
+            &store,
+            &url,
+            &meta,
+            values.len() as u64,
+            2,
+            &lookup,
+            &shared,
+        )
+        .await
+        .unwrap()
+        .selection()
+        .await
+        .unwrap();
+        let expected = RowSelection::from_consecutive_ranges(
+            (0..hits).map(|i| (2 * i + 1)..(2 * i + 2)),
+            values.len(),
+        );
+        assert_eq!(found, expected);
+    }
 }
 
 #[tokio::test]
@@ -1420,6 +1937,16 @@ async fn one_segment_shares_a_directory_but_keeps_each_fields_positions_separate
         probe(&store, &url, &meta, rows as u64, field, &query, &shared).await
     };
     for field in [2, 4, 2] {
+        let contains =
+            lakeserve_function::scalar::string::spark_regex::TokenPattern::substring("sam")
+                .unwrap();
+        assert_eq!(
+            find(field, Lookup::pattern("sam", contains).unwrap())
+                .await
+                .unwrap()
+                .count(),
+            Some(rows as usize / 2)
+        );
         let hits = find(field, Lookup::equality(Analyzer::Text, "same").unwrap())
             .await
             .unwrap();
@@ -1447,6 +1974,13 @@ async fn one_segment_shares_a_directory_but_keeps_each_fields_positions_separate
             .filter(|(_, v)| matches!(v, Page::Directory { .. }))
             .count(),
         1
+    );
+    assert_eq!(
+        shared
+            .iter()
+            .filter(|(_, p)| matches!(p, Page::Expansion(..)))
+            .count(),
+        2
     );
     assert!(shared.weighted_size() < size as u64);
     // Corrupt the shared directory and retry from a cold cache.

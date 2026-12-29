@@ -2026,6 +2026,7 @@ impl IcebergScan {
                                 pushdown_filters,
                                 concurrency,
                                 deadline,
+                                limit,
                             )
                             .await
                     {
@@ -2693,7 +2694,7 @@ impl IcebergScan {
         if higher_order {
             return TableProviderFilterPushDown::Unsupported;
         }
-        if Predicate::new(&self.schema, expr).supported() {
+        if Predicate::new(&self.schema, expr).supported() || self.has_pattern_lookup(expr) {
             TableProviderFilterPushDown::Exact
         } else {
             TableProviderFilterPushDown::Inexact

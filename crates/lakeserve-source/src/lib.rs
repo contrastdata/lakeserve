@@ -8,3 +8,4 @@ pub mod datasource;
 pub mod lakeprocedure;
 pub mod lakerelation;
 pub mod lakesource;
+pub mod otlp;
