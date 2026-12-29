@@ -170,6 +170,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A server short of memory with some twenty or more queries running could panic while it chose
+  which of them to take memory back from, failing the query that asked. If the memory governor's
+  own thread panicked, the server ran without it until it was restarted.
+
 - `from_json`, `from_csv`, `from_xml`, `to_number` and `try_to_number` no longer fail when a filter
   leaves a batch without rows. `SELECT from_json(v, 'a INT') FROM t WHERE ...` reported a missing
   schema string, although the schema was given
@@ -433,6 +437,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reattach a path that has since been garbage-collected.
 
 ### Faster
+
+- Small queries take less CPU time. With `lakeserve.reuse.enabled`, planning wrote all of a
+  session's 300 or so options as text up to twice for each scan of an Iceberg table. On a
+  cluster, the coordinator and the workers did so again for each query, and the workers
+  registered every function anew. They now keep what they made for the last few sets of options.
+  Workers also no longer log a warning about a deprecated option for each query.
 
 - Planning drops the columns of a view or CTE that the query never reads before the other
   analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105

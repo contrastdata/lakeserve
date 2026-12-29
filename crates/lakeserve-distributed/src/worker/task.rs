@@ -7,15 +7,15 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{
     DataFusionError, Result, exec_err, internal_datafusion_err, internal_err,
 };
+use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryConsumer;
-use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use futures::StreamExt;
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::Role;
-use lakeserve_execution::memory_pool::{execute_query, query_memory, query_task_context};
+use lakeserve_execution::memory_pool::{execute_query, query_memory, task_context_in};
 use lakeserve_execution::reuse::fingerprints_for_query;
 use lakeserve_memory::Tracked;
 use lakeserve_mesh::proto::{RuntimeFilterUse, ShuffleStage, StartTask, TaskCost};
@@ -29,7 +29,6 @@ use super::{RunningQuery, Worker};
 use crate::analyze::report_metrics;
 use crate::error::{fail_stream, worker_lost};
 use crate::ipc::BatchEncoder;
-use crate::options::session_options;
 use crate::prepare::StageBinding;
 use crate::proto::subquery_values::SubqueryValues;
 use crate::proto::{RemoteExecutionCodec, decode_remote_physical_expr};
@@ -62,7 +61,11 @@ impl Worker {
             return exec_err!("query {} ended before its task started", request.query_id);
         }
         (queries.running).retain(|_, running| running.context.strong_count() > 0);
-        let mut config = self.state.config().clone();
+        // Its functions take the options of the query, such as its time zone.
+        let state = self
+            .sessions
+            .with_options(&request.options, &request.unset_options)?;
+        let mut config = state.config().clone();
         if self.shared {
             // The context is also held by shuffle producers that outlive the task's reply.
             let weight = match decode_role(request.role) {
@@ -71,7 +74,6 @@ impl Worker {
             };
             config.set_extension(Arc::new(self.active.start(coordinator, weight)));
         }
-        *config.options_mut() = session_options(&request.options, &request.unset_options)?;
         // The query runs here as it does on the coordinator: a rerun after running out of
         // memory is one here too. Its pool holds the grant the coordinator admitted it with here.
         let mut policy = decode_policy(request.policy.as_ref());
@@ -83,14 +85,12 @@ impl Worker {
         if let Some(fingerprints) = fingerprints_for_query(config.options()) {
             config.set_extension(fingerprints);
         }
-        // Built anew, the session's functions take the query's options, such as its time zone.
-        let state =
-            SessionStateBuilder::new_from_existing(self.state.as_ref().clone()).with_config(config);
-        let context = query_task_context(state).inspect_err(|_| {
-            if let Some(grant) = policy.memory_grant {
-                self.grants.forget(grant);
-            }
-        })?;
+        let context = task_context_in(&state, uuid::Uuid::new_v4().to_string(), config)
+            .inspect_err(|_| {
+                if let Some(grant) = policy.memory_grant {
+                    self.grants.forget(grant);
+                }
+            })?;
         let ended = CancellationToken::new();
         let running = RunningQuery {
             context: Arc::downgrade(&context),

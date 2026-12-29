@@ -8,6 +8,10 @@ use datafusion::common::{
 use datafusion::config::{ConfigExtension, ConfigOptions};
 use lakeserve_common_datafusion::history::PlanMode;
 
+mod made;
+
+pub use made::{MadeOfOptions, same_options};
+
 /// Admission policy for deterministic hash-join build tables.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum JoinBuildReuse {

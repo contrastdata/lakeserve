@@ -20,6 +20,7 @@ use lakeserve_catalog_system::service::SystemTableService;
 use lakeserve_common::actor::ActorHandle;
 use lakeserve_common::config::{AppConfig, SingleDistinctToGroupByMode};
 use lakeserve_common::runtime::RuntimeHandle;
+use lakeserve_common_datafusion::fingerprint::OptionsSalt;
 use lakeserve_common_datafusion::history::CardinalityHistory;
 use lakeserve_common_datafusion::options::{
     AutoDistinctRewrite, SINGLE_DISTINCT_TO_GROUP_BY, SessionDefaults,
@@ -33,7 +34,7 @@ use lakeserve_common_datafusion::session::parallelism::{Parallelism, TARGET_PART
 use lakeserve_common_datafusion::session::repartition::RepartitionBufferConfig;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_common_datafusion::statistics::SessionRegistry;
-use lakeserve_execution::reuse::ArtifactCache;
+use lakeserve_execution::reuse::{ArtifactCache, kept_salt};
 use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_iceberg::operations::commit_retry::CommitTurns;
 use lakeserve_iceberg::physical_plan::metadata_scan_exec::DistinctMetadataRows;
@@ -264,7 +265,9 @@ impl ServerSessionFactory {
         }
         if let Some(artifacts) = &self.plan_artifacts {
             let artifacts = Arc::clone(artifacts) as Arc<dyn PlanArtifacts>;
-            config = config.with_extension(Arc::new(PlanReuse(artifacts)));
+            config = config
+                .with_extension(Arc::new(PlanReuse(artifacts)))
+                .with_extension(Arc::new(OptionsSalt(kept_salt)));
         }
         // The job runner keeps what the session's queries observe in the history.
         if let Some(history) = &self.cardinality_history {
