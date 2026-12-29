@@ -1,17 +1,19 @@
 //! Record batches on a mesh stream, one message per batch: a small header and an Arrow IPC stream
 //! of the batch with its integer columns narrowed. A column of keys, dates or decimals is sent as
 //! offsets from the batch's least value in the narrowest unsigned type that holds the batch's
-//! range, and widened back by the reader. The buffers may also be compressed.
+//! range, and widened back by the reader. A string column whose values repeat within the batch is
+//! sent as a dictionary: each value once, and its number in every row. The reader's rows then share
+//! the values, which grouping by them makes use of. The buffers may also be compressed.
 
 use std::sync::Arc;
 
 use bytes::{Buf, BufMut, Bytes};
 use datafusion::arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, GenericByteViewArray, PrimitiveArray,
-    RecordBatch, RecordBatchOptions, UInt8Array, UInt16Array, UInt32Array,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, DictionaryArray, GenericByteViewArray,
+    PrimitiveArray, RecordBatch, RecordBatchOptions, UInt8Array, UInt16Array, UInt32Array,
 };
 use datafusion::arrow::buffer::{Buffer, ScalarBuffer};
-use datafusion::arrow::compute::{max, min};
+use datafusion::arrow::compute::{max, min, take};
 use datafusion::arrow::datatypes::{
     ByteViewType, DataType, Date32Type, Date64Type, Decimal128Type, Field, Int32Type, Int64Type,
     Schema, SchemaRef, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
@@ -20,7 +22,9 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::reader::StreamDecoder;
 use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamEncoder, StreamWriter};
+use datafusion::common::hash_utils::create_hashes;
 use datafusion::common::{Result, internal_datafusion_err, internal_err};
+use datafusion::physical_plan::joins::SeededRandomState;
 use lakeserve_mesh::MeshCompression;
 
 /// The IPC codec that compresses the buffers of batches sent on mesh streams.
@@ -91,6 +95,8 @@ impl BatchEncoder {
     }
 
     fn prepare(batch: &RecordBatch) -> Result<(Vec<u8>, Option<RecordBatch>)> {
+        let shared = share_repeated(batch)?;
+        let batch = shared.as_ref().unwrap_or(batch);
         let compacted = compact_views(batch)?;
         let batch = compacted.as_ref().unwrap_or(batch);
         let mut header = Vec::with_capacity(2 + 17 * batch.num_columns());
@@ -259,6 +265,134 @@ fn widen_values<T: Offset>(
     ))
 }
 
+/// The fewest rows of a column that is looked through for repeated values.
+const MIN_DICTIONARY_ROWS: usize = 256;
+/// The first rows of a column that tell whether its values repeat enough to look at the rest.
+const DICTIONARY_PREFIX: usize = 1024;
+
+/// The seed of the hashes that find repeated values: not the exchange's own, whose low bits the
+/// rows of one partition share.
+const DICTIONARY_RANDOM_STATE: SeededRandomState = SeededRandomState::with_seed(0x6469_6374);
+
+/// `batch` with each string column whose values repeat as a dictionary of them, if any do.
+fn share_repeated(batch: &RecordBatch) -> Result<Option<RecordBatch>> {
+    let mut encoded: Option<(Vec<Field>, Vec<ArrayRef>)> = None;
+    for (index, column) in batch.columns().iter().enumerate() {
+        let dictionary = match column.data_type() {
+            DataType::Utf8View => repeated_values(column.as_string_view(), column)?,
+            DataType::BinaryView => repeated_values(column.as_binary_view(), column)?,
+            _ => None,
+        };
+        if let Some(dictionary) = dictionary {
+            let (fields, columns) = encoded.get_or_insert_with(|| {
+                let schema = batch.schema();
+                let fields = schema.fields().iter();
+                (
+                    fields.map(|field| field.as_ref().clone()).collect(),
+                    batch.columns().to_vec(),
+                )
+            });
+            fields[index] = fields[index]
+                .clone()
+                .with_data_type(dictionary.data_type().clone());
+            columns[index] = dictionary;
+        }
+    }
+    match encoded {
+        Some((fields, columns)) => Ok(Some(RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            columns,
+        )?)),
+        None => Ok(None),
+    }
+}
+
+/// The most values in the first `prefix` of `rows` rows of a column that still leave it worth looking
+/// at the rest: those expected there if the column drew its rows evenly from as many values as make
+/// half its rows distinct.
+fn most_in_prefix(prefix: usize, rows: usize) -> usize {
+    // `n` even draws from `d` values hold about `d * (1 - exp(-n / d))` of them, which is `n / 2`
+    // at this `d`.
+    let values = 0.6275 * rows as f64;
+    (values * -(-(prefix as f64) / values).exp_m1()) as usize
+}
+
+/// `array`, which is `column`, as a dictionary of its values, if they number at most half its rows.
+///
+/// Values are compared by their bytes: rows of one value rarely share its bytes in memory here, as
+/// a batch in progress of an exchange copies the values of the rows added to it.
+fn repeated_values<T: ByteViewType + ?Sized>(
+    array: &GenericByteViewArray<T>,
+    column: &ArrayRef,
+) -> Result<Option<ArrayRef>> {
+    const EMPTY: u32 = u32::MAX;
+    let rows = array.len();
+    if rows < MIN_DICTIONARY_ROWS {
+        return Ok(None);
+    }
+    // At most half the slots are ever taken.
+    let most = (rows / 2).min(1 << 16);
+    let mask = (2 * most).next_power_of_two() - 1;
+    let mut slots = vec![(0u64, EMPTY); mask + 1];
+    // A row of each value, by the value's number.
+    let mut values: Vec<u32> = vec![];
+    let mut keys: Vec<u32> = Vec::with_capacity(rows);
+    let state = DICTIONARY_RANDOM_STATE.random_state();
+    let mut hashes = vec![];
+    let prefix = rows.min(DICTIONARY_PREFIX);
+    for (start, end) in [(0, prefix), (prefix, rows)] {
+        hashes.clear();
+        hashes.resize(end - start, 0);
+        create_hashes([&column.slice(start, end - start)], state, &mut hashes)?;
+        for (row, &hash) in (start..end).zip(&hashes) {
+            if array.is_null(row) {
+                keys.push(0);
+                continue;
+            }
+            let mut slot = hash as usize & mask;
+            let key = loop {
+                let (held, key) = slots[slot];
+                if key == EMPTY {
+                    if values.len() == most {
+                        return Ok(None);
+                    }
+                    let key = values.len() as u32;
+                    slots[slot] = (hash, key);
+                    values.push(row as u32);
+                    break key;
+                }
+                if held == hash {
+                    let first = values[key as usize] as usize;
+                    let (value, other): (&[u8], &[u8]) =
+                        (array.value(row).as_ref(), array.value(first).as_ref());
+                    if value == other {
+                        break key;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            };
+            keys.push(key);
+        }
+        if end < rows && values.len() > most_in_prefix(prefix, rows) {
+            return Ok(None);
+        }
+    }
+    let nulls = array.nulls().cloned();
+    let count = values.len();
+    let values = take(column, &UInt32Array::from(values), None)?;
+    let compacted: ArrayRef = match values.data_type() {
+        DataType::Utf8View => Arc::new(values.as_string_view().gc()),
+        _ => Arc::new(values.as_binary_view().gc()),
+    };
+    Ok(Some(if count <= 1 << 8 {
+        let keys = UInt8Array::new(keys.iter().map(|&key| key as u8).collect(), nulls);
+        Arc::new(DictionaryArray::<UInt8Type>::try_new(keys, compacted)?)
+    } else {
+        let keys = UInt16Array::new(keys.iter().map(|&key| key as u16).collect(), nulls);
+        Arc::new(DictionaryArray::<UInt16Type>::try_new(keys, compacted)?)
+    }))
+}
+
 /// `batch` with its mostly unused view buffers compacted, if it has any. Filters and takes keep the
 /// whole data buffers of their source, and Arrow IPC writes those buffers whole.
 fn compact_views(batch: &RecordBatch) -> Result<Option<RecordBatch>> {
@@ -359,6 +493,12 @@ impl BatchDecoder {
             .zip(self.schema.fields())
             .map(|((column, base), field)| match base {
                 Some(base) => widen(column, *base, field.data_type()),
+                // A column sent as a dictionary of its values (see `share_repeated`).
+                None if column.data_type() != field.data_type()
+                    && let Some(dictionary) = column.as_any_dictionary_opt() =>
+                {
+                    Ok(take(dictionary.values(), dictionary.keys(), None)?)
+                }
                 None => Ok(Arc::clone(column)),
             })
             .collect::<Result<Vec<_>>>()?;
@@ -372,8 +512,8 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::{
-        BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Int32Array, Int64Array,
-        StringArray, StringViewArray, TimestampMicrosecondArray,
+        BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray, Int32Array,
+        Int64Array, StringArray, StringViewArray, TimestampMicrosecondArray,
     };
     use datafusion::arrow::compute::filter;
     use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema};
@@ -406,6 +546,82 @@ mod tests {
                 .decode(message)
                 .unwrap(),
             batch
+        );
+    }
+
+    #[test]
+    fn longer_columns_may_repeat_less_in_their_first_rows() {
+        assert_eq!(most_in_prefix(1024, 1024), 511);
+        assert!((900..950).contains(&most_in_prefix(1024, 8192)));
+        assert!((1010..1024).contains(&most_in_prefix(1024, 1 << 16)));
+    }
+
+    #[test]
+    fn values_that_repeat_are_sent_once() {
+        let rows = 8192;
+        // Each row's own copy of a long label, a short one and nulls, and a value of its own.
+        let labels = |count: usize| {
+            StringViewArray::from_iter_values(
+                (0..rows)
+                    .map(|row| format!("a label long enough to be out of line {}", row % count)),
+            )
+        };
+        // Labels in no order, of which the first rows repeat few.
+        let mut state = 1u64;
+        let drawn = StringViewArray::from_iter_values((0..rows).map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            format!(
+                "a label long enough to be out of line {}",
+                (state >> 33) % 3000
+            )
+        }));
+        let short = StringViewArray::from_iter(
+            (0..rows).map(|row| (row % 5 != 0).then(|| format!("s{}", row % 7))),
+        );
+        let bytes =
+            BinaryViewArray::from_iter_values((0..rows).map(|row| vec![(row % 9) as u8; 40]));
+        let own = labels(rows);
+        let nulls = StringViewArray::from_iter((0..rows).map(|_| None::<&str>));
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("few", Arc::new(labels(200)) as ArrayRef, false),
+            ("many", Arc::new(drawn) as ArrayRef, false),
+            ("short", Arc::new(short) as ArrayRef, true),
+            ("bytes", Arc::new(bytes) as ArrayRef, false),
+            ("nulls", Arc::new(nulls) as ArrayRef, true),
+            ("own", Arc::new(own.clone()) as ArrayRef, false),
+        ])
+        .unwrap();
+        for compression in [MeshCompression::None, MeshCompression::Lz4] {
+            let encoder = BatchEncoder::new(compression);
+            let message = encoder.encode(&batch).unwrap();
+            assert_eq!(
+                Bytes::from(encoder.encode_parts(&batch).unwrap().concat()),
+                message
+            );
+            if matches!(compression, MeshCompression::None) {
+                let alone =
+                    RecordBatch::try_from_iter([("own", Arc::new(own.clone()) as ArrayRef)]);
+                let alone = encoder.encode(&alone.unwrap()).unwrap().len();
+                assert!(
+                    message.len() < alone + 300_000,
+                    "{} bytes, {alone} of them for the values that do not repeat",
+                    message.len()
+                );
+            }
+            let decoded = BatchDecoder::new(batch.schema()).decode(message).unwrap();
+            assert_eq!(decoded, batch);
+            // The rows of a value share it.
+            let few = decoded.column(0).as_string_view();
+            assert_eq!(few.views()[1], few.views()[201]);
+        }
+        // Slices, as an exchange sends a partition's rows of a batch of all of them.
+        let slice = batch.slice(1000, 3000);
+        let message = BatchEncoder::new(MeshCompression::None)
+            .encode(&slice)
+            .unwrap();
+        assert_eq!(
+            BatchDecoder::new(batch.schema()).decode(message).unwrap(),
+            slice
         );
     }
 

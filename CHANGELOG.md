@@ -585,6 +585,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   one for a query that is repeated and one for many that take turns, and follows the one that
   saves more. See [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches).
 
+- On a cluster, a string column whose values repeat within a batch is sent between workers with
+  each value once and a short number per row. At SF 10, TPC-DS q67 sends 731 MB instead of
+  1,661 MB, and took 4% less time on a fast network and 21% to 29% less at 3 Gbit/s per worker.
+  Most columns whose values differ are recognised from their first 1,024 rows and sent as before.
+
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read
   of that file. This saves requests to object storage.
