@@ -346,7 +346,6 @@ scalar spark_make_ym_interval
 scalar spark_mask
 scalar spark_next_day
 scalar spark_octet_length
-scalar spark_positive_nan
 scalar spark_regexp_count
 scalar spark_regexp_replace
 scalar spark_regexp_substr

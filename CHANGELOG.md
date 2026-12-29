@@ -443,9 +443,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Decoded Iceberg table metadata files take at most `iceberg.metadata_cache.size_limit` bytes,
   a sixty-fourth of the server's memory unless set, rather than up to 4,096 files of any size: a
   table that commits every second kept thousands of versions of its snapshot list.
-- The NaN that `sqrt`, `pow` and trigonometric functions return outside their domain is greater
-  than any number, as in Spark. `WHERE sqrt(x) > 2` left out rows with a negative `x`, `max` and
-  `greatest` passed over their NaN, and `ORDER BY` and `sort_array` put it first.
+- A NaN is greater than any number wherever it comes from, as in Spark. On x86, the NaN of
+  `inf - inf`, `0 * inf`, a sum over both infinities or `sqrt(-1)` has its sign bit set, as has
+  `-double('NaN')` and the NaN in many Parquet files that pandas and DuckDB wrote. `ORDER BY` and
+  `sort_array` put such a NaN first, `max` and `greatest` passed over it, and `WHERE x > 2` left
+  out its rows. Results can change for tables that hold such values.
+- `max` of a floating-point column of Parquet files reads the column unless their footers count
+  no NaN. It returned the greatest number of the footers, which leave NaNs out.
 
 - `CREATE TABLE` with a `VARIANT` column in an Iceberg REST or local catalog stores Iceberg's
   `variant` type, as `ALTER TABLE ... ADD COLUMN` does. It stored a
