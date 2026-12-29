@@ -584,6 +584,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   were gone before anything read them. The server now simulates two rules on a few of the columns,
   one for a query that is repeated and one for many that take turns, and follows the one that
   saves more. See [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches).
+- A repeated filter that few rows pass reads fewer rows. The query condition cache recorded
+  which granules of 8192 rows of a Parquet file hold no match, and now also which parts of 256
+  rows. Scans skip the parts where that leaves at most an eighth of the rows that skipping
+  granules does. In ClickBench, `URL LIKE '%google%'` matches in one granule in five but in one
+  part in a hundred.
+
+- `COUNT(DISTINCT s)` looks up a string that rows of a batch share once per batch, as
+  `COUNT(*)` grouped by one string column already does.
 
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read
