@@ -347,10 +347,14 @@ fn owned_views(data: &ArrayData) -> Option<Vec<Buffer>> {
     let (views, strings) = data.buffers().split_first()?;
     let values = data.offset()..data.offset() + data.len();
     let mut views = views.typed_data::<u128>().to_vec();
-    for (index, view) in views.iter_mut().enumerate() {
-        // What no row reads can have any bits.
-        if !values.contains(&index) || data.is_null(index - values.start) {
-            *view = 0;
+    // The unused positions may contain arbitrary bits, including invalid offsets.
+    views[..values.start].fill(0);
+    views[values.end..].fill(0);
+    if let Some(nulls) = data.nulls() {
+        for (view, valid) in views[values].iter_mut().zip(nulls) {
+            if !valid {
+                *view = 0;
+            }
         }
     }
     let strings = match adjacent_strings(&mut views, strings) {
@@ -398,6 +402,15 @@ fn adjacent_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer
             Some(owned(bytes.to_vec()))
         })
         .collect::<Option<Vec<_>>>()?;
+    // No view needs changing when every buffer kept its index and start.
+    // This also covers a batch of inline values alone.
+    if spans
+        .iter()
+        .enumerate()
+        .all(|(i, span)| span.buffer as usize == i && span.bytes.start == 0)
+    {
+        return Some(copied);
+    }
     let mut index = 0;
     for raw in long(views) {
         let view = ByteView::from(*raw);
@@ -470,15 +483,16 @@ fn owned<T: ArrowNativeType>(values: Vec<T>) -> Buffer {
 
 /// A copy of `buffer`, aligned for any type, that counts toward no query.
 fn copy(buffer: &Buffer) -> Buffer {
-    let words = buffer
-        .chunks(16)
-        .map(|chunk| {
-            let mut word = [0; 16];
-            word[..chunk.len()].copy_from_slice(chunk);
-            u128::from_ne_bytes(word)
-        })
-        .collect();
-    owned::<u128>(words).slice_with_length(0, buffer.len())
+    // Full words copy in bulk, even when the source starts at an odd byte.
+    let (full, tail) = buffer.as_chunks::<16>();
+    let mut words = Vec::with_capacity(buffer.len().div_ceil(16));
+    words.extend(full.iter().copied().map(u128::from_ne_bytes));
+    if !tail.is_empty() {
+        let mut word = [0; 16];
+        word[..tail.len()].copy_from_slice(tail);
+        words.push(u128::from_ne_bytes(word));
+    }
+    owned(words).slice_with_length(0, buffer.len())
 }
 
 #[cfg(test)]
@@ -497,6 +511,46 @@ mod tests {
             batch_size: 8192,
             batch,
         }
+    }
+
+    #[test]
+    fn copies_keep_the_exact_bytes_and_start_at_a_word_boundary() {
+        let source = Buffer::from_iter(0..128u8);
+        for offset in 0..16 {
+            for len in 0..=65 {
+                let slice = source.slice_with_length(offset, len);
+                let copied = copy(&slice);
+                assert_eq!(copied.as_slice(), slice.as_slice());
+                assert!(copied.as_ptr().cast::<u128>().is_aligned());
+                if len != 0 {
+                    assert_ne!(copied.as_ptr(), slice.as_ptr());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn null_and_unused_views_do_not_keep_their_strings() {
+        let long = b"the only string read";
+        let valid = make_view(long, 0, 0);
+        let unused = b"a string outside the slice or behind a null";
+        let other = make_view(unused, 1, 0);
+        let views = vec![other, valid, other, valid, other];
+        let data = ArrayData::builder(DataType::Utf8View)
+            .offset(1)
+            .len(3)
+            .buffers(vec![
+                Buffer::from_vec(views),
+                Buffer::from_slice_ref(long),
+                Buffer::from_slice_ref(unused),
+            ])
+            .nulls(Some(NullBuffer::from(vec![true, false, true])))
+            .build()
+            .unwrap();
+        let buffers = owned_views(&data).unwrap();
+        assert_eq!(buffers[0].typed_data::<u128>(), &[0, valid, 0, valid, 0]);
+        assert_eq!(buffers.len(), 2);
+        assert_eq!(buffers[1].as_slice(), long);
     }
 
     #[test]
