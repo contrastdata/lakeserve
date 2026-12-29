@@ -132,7 +132,9 @@ removes the most files for the bytes it rewrites, as ClickHouse's merge selector
   `urgent-files-to` 64) or a youngest file that has waited (`urgent-age-from-ms` 10 seconds to
   `urgent-age-to-ms` 1 hour) lower the base linearly towards `min-base` (2).
 - A partition with no append for `idle-after-ms` (1 hour) may merge any run, so a partition that
-  stops receiving writes converges to few files.
+  stops receiving writes converges to few files. When all its unfinished files fit the run
+  limits and their total size is at most `min-file-size-bytes`, the service
+  selects them together. A partial merge would leave a small file for another pass.
 - A run reads at most `max-files-per-compaction` (100) files and `max-bytes-per-compaction`
   (4 GiB). One compaction takes the best run of several partitions within that size, so a table
   whose inserts each write to many partitions is kept up with.

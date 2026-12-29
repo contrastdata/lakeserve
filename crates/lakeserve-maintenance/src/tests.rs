@@ -273,7 +273,7 @@ fn only_balanced_runs_of_young_files_are_merged() {
 }
 
 #[test]
-fn an_idle_partition_converges_to_few_files_without_new_inserts() {
+fn an_idle_partition_that_fits_in_one_file_finishes_in_one_pass() {
     let policy = Policy::default();
     let mut counts = table(&policy);
     append(&mut counts, 0, &[100 * MIB, 30 * MIB, 4 * MIB, 50 * MIB], 0);
@@ -311,8 +311,63 @@ fn an_idle_partition_converges_to_few_files_without_new_inserts() {
         );
         now += 1000;
     }
-    assert!(compactions <= 3, "{compactions} compactions");
-    assert_eq!(counts.data_files().0, 1);
+    assert_eq!(compactions, 1);
+    assert_eq!(counts.data_files(), (1, 184 * MIB));
+}
+
+#[test]
+fn finishing_an_idle_partition_respects_limits_and_leaves_finished_files_alone() {
+    let policy = Policy {
+        min_file_size: 102 * MIB,
+        max_bytes_per_run: 102 * MIB,
+        max_files_per_run: 3,
+        ..Policy::default()
+    };
+    let mut counts = table(&policy);
+    append(
+        &mut counts,
+        0,
+        &[policy.min_file_size, 100 * MIB, MIB, MIB],
+        0,
+    );
+    let run = &select(&counts, &policy, HOUR_MS)[0];
+    assert_eq!(run.bytes, 102 * MIB);
+    assert_eq!(run.paths.len(), 3);
+    assert_eq!(run.outputs, 1);
+    assert_eq!(run.score, (57 * MIB) as f64);
+    for capped in [
+        Policy {
+            max_files_per_run: 2,
+            ..policy.clone()
+        },
+        Policy {
+            max_bytes_per_run: 102 * MIB - 1,
+            ..policy.clone()
+        },
+    ] {
+        let run = &select(&counts, &capped, HOUR_MS)[0];
+        assert_eq!(run.bytes, 2 * MIB);
+        assert_eq!(run.paths.len(), 2);
+    }
+}
+
+#[test]
+fn a_busy_partition_keeps_its_cheaper_run_until_it_goes_idle() {
+    let policy = Policy::default();
+    let mut counts = table(&policy);
+    append(&mut counts, 0, &[10 * MIB, MIB, MIB, MIB], 0);
+    // Both runs are balanced just before the cutoff. The three small files cost less.
+    let young = select(&counts, &policy, HOUR_MS - 1);
+    assert_eq!(young[0].bytes, 3 * MIB);
+    assert_eq!(select(&counts, &policy, HOUR_MS)[0].bytes, 13 * MIB);
+}
+
+#[test]
+fn an_idle_partition_that_could_finish_a_subset_still_picks_the_best_score() {
+    let policy = Policy::default();
+    let mut counts = table(&policy);
+    append(&mut counts, 0, &[policy.min_file_size - MIB, MIB, MIB], 0);
+    assert_eq!(select(&counts, &policy, HOUR_MS)[0].bytes, 2 * MIB);
 }
 
 #[test]
