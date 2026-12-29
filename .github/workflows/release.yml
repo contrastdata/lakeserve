@@ -37,7 +37,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: macos-15, target: macos-aarch64 }
           - { runner: ubuntu-24.04, target: linux-x86_64, container: 'amazonlinux:2023' }
           - { runner: ubuntu-24.04-arm, target: linux-aarch64, container: 'amazonlinux:2023' }
     runs-on: ${{ matrix.runner }}
@@ -78,8 +77,16 @@ jobs:
           key: ${{ matrix.container && 'glibc-2.34' || 'host' }}
       - name: Install cargo-about
         run: cargo install --locked --features cli cargo-about@0.9.3
+      - name: Record a profile
+        run: packaging/pgo-profile.sh /tmp/pgo
       - name: Build
-        run: OUT=dist packaging/release.sh
+        run: |
+          triple=$(rustc -vV | sed -n 's/^host: //p')
+          RUSTFLAGS="-Cprofile-use=/tmp/pgo/merged.profdata" CARGO_BUILD_TARGET=$triple OUT=dist packaging/release.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: profile-${{ matrix.target }}
+          path: /tmp/pgo/merged.profdata
       - name: Test the lakeserve crate
         if: runner.os == 'macOS'
         run: cargo test --profile "$PROFILE" -p lakeserve

@@ -26,7 +26,7 @@ trap 'rm -rf "$stage"' EXIT
 # Before the build, so that a host without cargo-about fails at once.
 packaging/licenses.sh "$stage"
 cargo build --profile "$profile" -p lakeserve
-cp "${CARGO_TARGET_DIR:-target}/$profile/lakeserve" "$stage/"
+cp "${CARGO_TARGET_DIR:-target}/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}$profile/lakeserve" "$stage/"
 mkdir -p "$out"
 archive=$out/lakeserve-$target.tar.gz
 tar -czf "$archive" -C "$stage" lakeserve LICENSE NOTICE THIRD-PARTY-LICENSES.txt
