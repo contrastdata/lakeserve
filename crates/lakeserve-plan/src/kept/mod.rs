@@ -30,7 +30,7 @@ use lakeserve_common_datafusion::options::AutoDistinctRewrite;
 use lakeserve_common_datafusion::session::parallelism::planning_state;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
 use lakeserve_common_datafusion::utils::datetime::today_reads;
-use lakeserve_execution::options::{KeepPlansOptions, LakeserveOptions};
+use lakeserve_execution::options::{KeepPlansOptions, LakeserveOptions, MadeOfOptions};
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use lakeserve_function::scalar::multi_expr::MultiExpr;
@@ -173,7 +173,7 @@ impl Key {
         }))
     }
 
-    /// A copy that shares nothing with the query it was made for, to keep a plan with.
+    /// A copy that shares nothing that the query it was made for allocated, to keep a plan with.
     fn copy(&self) -> Self {
         Self {
             hash: self.hash,
@@ -190,7 +190,7 @@ impl Key {
 struct SessionKey {
     /// Every option and its value, as planning has them: after the load and the workers of the
     /// server had their say (see [`planning_state`]).
-    options: String,
+    options: Arc<OptionsText>,
     automatic_distinct_rewrite: Option<bool>,
     default_catalog: Arc<str>,
     default_database: Namespace,
@@ -198,9 +198,12 @@ struct SessionKey {
 
 impl SessionKey {
     fn try_new(state: &SessionState) -> PlanResult<Self> {
+        static TEXTS: MadeOfOptions<Arc<OptionsText>> = MadeOfOptions::new();
         let catalogs = state.extension::<CatalogManager>()?;
         Ok(Self {
-            options: options_text(state.config().options()),
+            options: TEXTS.get(state.config().options(), |options| {
+                Arc::new(OptionsText::new(options_text(options)))
+            }),
             automatic_distinct_rewrite: state
                 .config()
                 .get_extension::<AutoDistinctRewrite>()
@@ -208,6 +211,38 @@ impl SessionKey {
             default_catalog: catalogs.default_catalog()?,
             default_database: catalogs.default_database()?,
         })
+    }
+}
+
+/// The text of a session's options, which the queries of sessions with the same options share.
+#[derive(Debug)]
+struct OptionsText {
+    text: String,
+    hash: u64,
+}
+
+impl OptionsText {
+    fn new(text: String) -> Self {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        Self {
+            hash: hasher.finish(),
+            text,
+        }
+    }
+}
+
+impl PartialEq for OptionsText {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.text == other.text
+    }
+}
+
+impl Eq for OptionsText {}
+
+impl Hash for OptionsText {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
     }
 }
 

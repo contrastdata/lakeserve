@@ -81,16 +81,16 @@ pub fn plan_in_query_fingerprints(
     fingerprint_plan_in_query(plan, &fingerprint_salt(options), &rule)
 }
 
-/// The fingerprints of the plans of one query of a session with `options`, which the parts of
-/// the query that ask for them share: each node's is that of [`plan_fingerprints`], computed
-/// once, under a salt computed once.
-pub fn query_fingerprints(options: &ConfigOptions) -> PlanFingerprints {
-    PlanFingerprints::new(fingerprint_salt(options), rule)
+/// The fingerprints of the plans of one query of a session whose options have `salt`, by
+/// [`fingerprint_salt`], which the parts of the query that ask for them share: each node's is
+/// that of [`plan_fingerprints`], computed once.
+pub fn salted_fingerprints(salt: Fingerprint) -> PlanFingerprints {
+    PlanFingerprints::new(salt, rule)
 }
 
 /// The fingerprint of `plan`, without those of the nodes under it, in a query of a session with
 /// `config`: from the fingerprints of the query if its configuration carries them (see
-/// [`query_fingerprints`]), or else from a walk of `plan` alone.
+/// [`salted_fingerprints`]), or else from a walk of `plan` alone.
 pub fn fingerprint_in(plan: &Arc<dyn ExecutionPlan>, config: &SessionConfig) -> PlanFingerprint {
     if let Some(fingerprints) = config.get_extension::<PlanFingerprints>() {
         return fingerprints.of(plan);

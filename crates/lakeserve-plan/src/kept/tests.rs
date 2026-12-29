@@ -105,7 +105,7 @@ fn a_plan_too_large_is_not_kept() -> PlanResult<()> {
     let key = |user: &str| Key {
         hash: 0,
         session: SessionKey {
-            options: String::new(),
+            options: Arc::new(OptionsText::new(String::new())),
             automatic_distinct_rewrite: None,
             default_catalog: Arc::from("catalog"),
             default_database: Namespace {

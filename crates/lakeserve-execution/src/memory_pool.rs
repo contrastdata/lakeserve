@@ -25,8 +25,9 @@ use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReclaimer, MemoryReservation,
     human_readable_size,
 };
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::execution::{SessionStateBuilder, TaskContext};
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
+use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::session::policy::{Grant, QueryPolicy};
 use lakeserve_memory::{MemoryExceeded, QueryMemory, Work};
 use log::{info, warn};
@@ -1079,35 +1080,55 @@ pub fn cancelled(e: MemoryExceeded) -> DataFusionError {
 /// session runs in a server's pool, which holds the grant of the session's [`QueryPolicy`]. A
 /// session whose configuration holds a [`Work`] runs its queries as queries of that work.
 pub fn query_task_context(mut state: SessionStateBuilder) -> Result<Arc<TaskContext>> {
-    let memory = match state
-        .config()
-        .as_ref()
-        .and_then(|c| c.get_extension::<Work>())
-    {
+    let mut config = state.config().take().unwrap_or_default();
+    if let Some(runtime) = state.runtime_env() {
+        *runtime = query_runtime(&mut config, runtime)?;
+    }
+    let state = state.with_config(config).build();
+    Ok(Arc::new(TaskContext::from(&state)))
+}
+
+/// As [`query_task_context`], the context of one query, with the session ID `id`, that runs with
+/// `config` and the functions and runtime of `state`: for a `state` whose functions have the
+/// options of `config`.
+pub fn task_context_in(
+    state: &SessionState,
+    id: String,
+    mut config: SessionConfig,
+) -> Result<Arc<TaskContext>> {
+    let runtime = query_runtime(&mut config, state.runtime_env())?;
+    Ok(Arc::new(TaskContext::new(
+        None,
+        id,
+        config,
+        state.scalar_functions().clone(),
+        state.higher_order_functions().clone(),
+        state.aggregate_functions().clone(),
+        state.window_functions().clone(),
+        runtime,
+    )))
+}
+
+/// `runtime` with a memory pool for one query, whose memory `config` then carries.
+fn query_runtime(config: &mut SessionConfig, runtime: &Arc<RuntimeEnv>) -> Result<Arc<RuntimeEnv>> {
+    let memory = match config.get_extension::<Work>() {
         Some(work) => work.query(),
         None => QueryMemory::new(),
     };
-    let policy = state
-        .config()
-        .as_ref()
-        .map(QueryPolicy::of)
-        .unwrap_or_default();
-    if let Some(runtime) = state.runtime_env()
-        && let Some(server) = ServerMemoryPool::of(&runtime.memory_pool)
-    {
-        *runtime = RuntimeEnvBuilder::from_runtime_env(runtime)
+    let policy = QueryPolicy::of(config);
+    let runtime = match ServerMemoryPool::of(&runtime.memory_pool) {
+        Some(server) => RuntimeEnvBuilder::from_runtime_env(runtime)
             .with_memory_pool(QueryMemoryPool::for_attempt(
                 server,
                 Arc::clone(&memory),
                 policy.memory_retry,
                 policy.memory_grant,
             ))
-            .build_arc()?;
-    }
-    if let Some(config) = state.config() {
-        config.set_extension(memory);
-    }
-    Ok(Arc::new(TaskContext::from(&state.build())))
+            .build_arc()?,
+        None => Arc::clone(runtime),
+    };
+    config.set_extension(memory);
+    Ok(runtime)
 }
 
 #[cfg(test)]

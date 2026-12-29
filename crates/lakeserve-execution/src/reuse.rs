@@ -29,11 +29,13 @@ use datafusion::physical_plan::fingerprint::{Fingerprint, PlanFingerprints};
 use datafusion::physical_plan::joins::JoinBuildHistory;
 use datafusion::physical_plan::reuse::{PlanArtifacts, artifact_kind};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use lakeserve_common_datafusion::fingerprint::{fingerprint_in, query_fingerprints};
+use lakeserve_common_datafusion::fingerprint::{
+    fingerprint_in, fingerprint_salt, salted_fingerprints,
+};
 use rand::{RngExt, rng};
 
 use crate::kept_rows::KeptRows;
-use crate::options::{JoinBuildReuse, LakeserveOptions};
+use crate::options::{JoinBuildReuse, LakeserveOptions, MadeOfOptions};
 
 /// The benefit of an artifact halves in this time.
 const HALF_LIFE: Duration = Duration::from_secs(300);
@@ -666,6 +668,13 @@ impl PlanArtifacts for ArtifactCache {
             LakeserveOptions::of(options).map_or(0, |options| options.reuse.join_builds_max_size);
         ArtifactCache::room(self).min(usize::try_from(of_session).unwrap_or(usize::MAX))
     }
+}
+
+/// The fingerprints of the plans of one query of a session with `options`, which the parts of the
+/// query that ask for them share.
+pub fn query_fingerprints(options: &ConfigOptions) -> PlanFingerprints {
+    static SALTS: MadeOfOptions<Fingerprint> = MadeOfOptions::new();
+    salted_fingerprints(SALTS.get(options, fingerprint_salt))
 }
 
 /// The fingerprints that the parts of one query of a session with `options` share, if the

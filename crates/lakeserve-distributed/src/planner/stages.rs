@@ -1392,8 +1392,8 @@ mod tests {
     use datafusion::physical_plan::limit::LocalLimitExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
-    use lakeserve_common_datafusion::fingerprint::query_fingerprints;
     use lakeserve_execution::options::{DistributedOptions, default_session_options};
+    use lakeserve_execution::reuse::query_fingerprints;
     use lakeserve_mesh::{Coordinator, Secret, WorkerInfo};
     use tokio::runtime::Handle;
 
