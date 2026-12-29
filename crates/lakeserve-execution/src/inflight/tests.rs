@@ -6,29 +6,38 @@ use datafusion::physical_plan::common::collect;
 use futures::StreamExt;
 
 use super::*;
+use crate::reuse::ArtifactCache;
 use crate::test_source::{Source, batch};
 
+fn store() -> Arc<dyn PlanArtifacts> {
+    ArtifactCache::new(64 << 20).unwrap()
+}
+
 fn directory() -> Arc<Flights> {
-    Flights::new(InflightConfig {
-        mode: InflightMode::Exact,
-        ..Default::default()
-    })
-    .unwrap()
+    Flights::new(InflightConfig::default(), store()).unwrap()
 }
 
 #[test]
 fn inactive_and_underfunded_policies_allocate_no_directory() {
-    assert!(Flights::new(InflightConfig::default()).is_none());
+    let off = InflightConfig {
+        mode: InflightMode::Off,
+        ..Default::default()
+    };
+    assert!(Flights::new(off, store()).is_none());
     for mode in [
+        InflightMode::Auto,
         InflightMode::Exact,
         InflightMode::Compatible,
         InflightMode::Observe,
     ] {
         assert!(
-            Flights::new(InflightConfig {
-                mode,
-                max_size: 4095
-            })
+            Flights::new(
+                InflightConfig {
+                    mode,
+                    max_size: 4095
+                },
+                store()
+            )
             .is_none()
         );
     }
@@ -54,14 +63,15 @@ fn new_source() -> Plan {
 }
 
 fn producer(book: &Arc<Flights>, pool: &Arc<dyn MemoryPool>, input: &Plan) -> Plan {
-    let Some(Choice::Produce(capture)) = book.start(shape::fixture(1, 2, 4096), pool) else {
+    let Some(Choice::Produce(capture)) = book.start(shape::fixture(1, 2, 4096), pool, |_| true)
+    else {
         panic!("missing producer")
     };
     operator::install(input, input, Boundary::Capture(capture)).unwrap()
 }
 
 fn reader(book: &Arc<Flights>, pool: &Arc<dyn MemoryPool>) -> Waiting {
-    let Some(Choice::Wait(wait)) = book.start(shape::fixture(1, 2, 4096), pool) else {
+    let Some(Choice::Wait(wait)) = book.start(shape::fixture(1, 2, 4096), pool, |_| true) else {
         panic!("missing receiver")
     };
     wait
@@ -131,7 +141,10 @@ async fn drop_unpolled_partial_or_duplicate_partition_wakes_every_reader() {
         let (book, pool) = (directory(), pool());
         let plan = producer(&book, &pool, &new_source());
         let waiters: Vec<_> = (0..MAX_READERS).map(|_| reader(&book, &pool)).collect();
-        assert!(book.start(shape::fixture(1, 2, 4096), &pool).is_none());
+        assert!(
+            book.start(shape::fixture(1, 2, 4096), &pool, |_| true)
+                .is_none()
+        );
         let ctx = Arc::new(TaskContext::default());
         if cut == 0 {
             drop(plan);
@@ -186,20 +199,26 @@ async fn on_overflow_the_producer_finishes_and_the_next_offer_cools_down() {
     assert_eq!(got, vec![batch(&large)]);
     assert!(wait.read(&source).await.is_none());
     assert_eq!(pool.reserved(), 0);
-    assert!(book.start(shape::fixture(1, 2, 4096), &pool).is_none());
+    assert!(
+        book.start(shape::fixture(1, 2, 4096), &pool, |_| true)
+            .is_none()
+    );
     lock(&book.directory).declined.front_mut().unwrap().1 = Instant::now();
     assert!(matches!(
-        book.start(shape::fixture(1, 2, 4096), &pool),
+        book.start(shape::fixture(1, 2, 4096), &pool, |_| true),
         Some(Choice::Produce(_))
     ));
 }
 
 #[test]
 fn observation_neither_subscribes_nor_reserves_memory() {
-    let book = Flights::new(InflightConfig {
-        mode: InflightMode::Observe,
-        ..Default::default()
-    })
+    let book = Flights::new(
+        InflightConfig {
+            mode: InflightMode::Observe,
+            ..Default::default()
+        },
+        store(),
+    )
     .unwrap();
     let pool = pool();
     let observed = || {
@@ -207,10 +226,10 @@ fn observation_neither_subscribes_nor_reserves_memory() {
         shape.observe = true;
         shape
     };
-    let Some(Choice::Produce(owner)) = book.start(observed(), &pool) else {
+    let Some(Choice::Produce(owner)) = book.start(observed(), &pool, |_| true) else {
         panic!("expected an observation window")
     };
-    let Some(Choice::Observe(reader)) = book.start(observed(), &pool) else {
+    let Some(Choice::Observe(reader)) = book.start(observed(), &pool, |_| true) else {
         panic!("expected independent execution")
     };
     assert_eq!(pool.reserved(), 0);
@@ -226,7 +245,10 @@ fn pressure_refuses_a_reader_before_waiting() {
     let _plan = producer(&book, &pool, &new_source());
     let other = MemoryConsumer::new("existing work").register(&pool);
     other.try_grow((256 << 20) - 1).unwrap();
-    assert!(book.start(shape::fixture(1, 2, 4096), &pool).is_none());
+    assert!(
+        book.start(shape::fixture(1, 2, 4096), &pool, |_| true)
+            .is_none()
+    );
     drop(other);
     assert_eq!(pool.reserved(), 0);
     drop(reader(&book, &pool));
@@ -261,13 +283,22 @@ fn retried_lookup_can_join_but_never_opens_an_offer() {
 fn bounded_discovery_and_contended_directory_bypass() {
     let (book, pool) = (directory(), pool());
     let plans: Vec<_> = (0..MAX_OPEN)
-        .map(|i| book.start(shape::fixture(i as u8, 2, 4096), &pool).unwrap())
+        .map(|i| {
+            book.start(shape::fixture(i as u8, 2, 4096), &pool, |_| true)
+                .unwrap()
+        })
         .collect();
-    assert!(book.start(shape::fixture(255, 2, 4096), &pool).is_none());
+    assert!(
+        book.start(shape::fixture(255, 2, 4096), &pool, |_| true)
+            .is_none()
+    );
     {
         let _held = lock(&book.directory);
         let before = INFLIGHT.busy.load(Relaxed);
-        assert!(book.start(shape::fixture(1, 2, 4096), &pool).is_none());
+        assert!(
+            book.start(shape::fixture(1, 2, 4096), &pool, |_| true)
+                .is_none()
+        );
         assert!(INFLIGHT.busy.load(Relaxed) > before);
     }
     drop(plans);
@@ -290,6 +321,7 @@ fn grouped_scan(
     use datafusion::physical_plan::aggregates::{AggregateExec, PhysicalGroupBy};
     use lakeserve_common_datafusion::scan::ScanTable;
 
+    use crate::reuse::ArtifactCache;
     use crate::test_source::schema;
 
     let mut file = PartitionedFile::new("same.parquet", 10000);
@@ -497,4 +529,178 @@ async fn concurrent_finish_and_cancellation_do_not_mix_runs() {
         assert_eq!(pool.reserved(), 0);
         assert!(lock(&book.directory).open.is_empty());
     }
+}
+
+#[test]
+fn auto_sizes_only_a_possible_reader_and_rechecks_after_sizing() {
+    let (book, pool) = (directory(), pool());
+    let start = |key| {
+        book.start(shape::fixture(key, 2, 4096), &pool, |_| {
+            panic!("sized a miss")
+        })
+        .unwrap()
+    };
+    let producer = start(1);
+    let _unrelated = start(2);
+    let same = || shape::fixture(1, 2, 4096);
+    assert!(book.start(same(), &pool, |_| false).is_none());
+    assert_eq!(pool.reserved(), 0);
+    let result = book.start(same(), &pool, |_| {
+        // Sizing is outside the lock. The producer may have finished.
+        drop(producer);
+        true
+    });
+    assert!(result.is_none());
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(lock(&book.directory).open.len(), 1);
+}
+
+fn session(artifacts: Arc<dyn PlanArtifacts>) -> datafusion::prelude::SessionConfig {
+    use datafusion::prelude::SessionConfig;
+    use lakeserve_common_datafusion::session::config::SessionConfigProvider;
+
+    use crate::options::default_session_options;
+
+    struct User;
+    impl SessionConfigProvider for User {
+        fn session_user(&self) -> Option<&str> {
+            Some("http")
+        }
+
+        fn get_options(&self, keys: &[&str]) -> datafusion::common::Result<Vec<Option<String>>> {
+            Ok(vec![None; keys.len()])
+        }
+    }
+
+    SessionConfig::from(default_session_options())
+        .with_extension(Arc::new(SessionDefaults::new(default_session_options())))
+        .with_extension(Arc::new(PlanReuse(artifacts)))
+        .with_extension(Arc::new(SessionConfigService::new(Arc::new(User))))
+}
+
+#[tokio::test]
+async fn sessions_must_share_the_backing_cache_even_with_identical_user_and_scan() {
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::physical_plan::aggregates::AggregateMode;
+
+    let cache = store();
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(2 << 30)))
+        .build_arc()
+        .unwrap();
+    let context = |store| SessionContext::new_with_config_rt(session(store), Arc::clone(&runtime));
+    let owner = context(Arc::clone(&cache));
+    let peer = context(Arc::clone(&cache));
+    let other = context(store());
+    let plan = grouped_scan(1, 1_000_000, "s3://bucket", AggregateMode::Single);
+    for mode in [
+        InflightMode::Auto,
+        InflightMode::Exact,
+        InflightMode::Compatible,
+        InflightMode::Observe,
+    ] {
+        let book = Flights::new(
+            InflightConfig {
+                mode,
+                max_size: 1 << 20,
+            },
+            Arc::clone(&cache),
+        )
+        .unwrap();
+        let producer = share(&book, &owner, Arc::clone(&plan), false, true).await;
+        assert!(!Arc::ptr_eq(&plan, &producer));
+        let separate = share(&book, &other, Arc::clone(&plan), false, true).await;
+        assert!(Arc::ptr_eq(&plan, &separate));
+        let mut reader = std::pin::pin!(share(&book, &peer, Arc::clone(&plan), false, true));
+        if mode == InflightMode::Observe {
+            assert!(!Arc::ptr_eq(&plan, &reader.await));
+        } else {
+            assert!(futures::poll!(&mut reader).is_pending());
+            assert_eq!(lock(&book.directory).open[0].sender.receiver_count(), 1);
+            drop(producer);
+            assert!(Arc::ptr_eq(&plan, &reader.await));
+        }
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+    }
+}
+
+#[tokio::test]
+async fn auto_requires_row_reuse_on_both_sides_and_an_eligible_original_plan() {
+    use datafusion::physical_plan::aggregates::AggregateMode;
+
+    use crate::options::default_session_options;
+
+    let book = directory();
+    let plan = grouped_scan(1, 1_000_000, "s3://bucket", AggregateMode::Single);
+    for (server, query, keeps) in [
+        (true, true, false),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let mut defaults = default_session_options();
+        defaults
+            .set(
+                "lakeserve.reuse.rows",
+                if server { "true" } else { "false" },
+            )
+            .unwrap();
+        let mut config = session(Arc::clone(&book.artifacts))
+            .with_extension(Arc::new(SessionDefaults::new(defaults)));
+        config
+            .options_mut()
+            .set("lakeserve.reuse.rows", if query { "true" } else { "false" })
+            .unwrap();
+        let ctx = SessionContext::new_with_config(config);
+        let offered = share(&book, &ctx, Arc::clone(&plan), false, keeps).await;
+        assert_eq!(!Arc::ptr_eq(&plan, &offered), server && query && keeps);
+    }
+    let mut config = session(Arc::clone(&book.artifacts));
+    config
+        .options_mut()
+        .set("lakeserve.reuse.rows_max_size", "0")
+        .unwrap();
+    let ctx = SessionContext::new_with_config(config);
+    let skipped = share(&book, &ctx, Arc::clone(&plan), false, true).await;
+    assert!(Arc::ptr_eq(&plan, &skipped));
+}
+
+#[test]
+fn a_session_salt_scopes_exact_and_covering_matches_with_or_without_a_query_cache() {
+    use datafusion::physical_plan::aggregates::AggregateMode;
+    use datafusion::prelude::SessionConfig;
+    use lakeserve_common_datafusion::fingerprint::{OptionsSalt, fingerprint_in};
+
+    use crate::reuse::query_context;
+
+    let plan = grouped_scan(1, 1_000_000, "s3://bucket", AggregateMode::Single);
+    let cache = store();
+    let key = |config: &SessionConfig| {
+        Shape::of(
+            &plan,
+            config,
+            "http",
+            false,
+            MAX_OUTPUT,
+            InflightMode::Compatible,
+        )
+        .unwrap()
+    };
+    let original = session(Arc::clone(&cache));
+    let scoped =
+        session(cache).with_extension(Arc::new(OptionsSalt(|_| Fingerprint::from_bytes([9; 16]))));
+    let a = key(&original);
+    let b = key(&scoped);
+    assert_ne!(a.exact, b.exact);
+    assert!(a.covers(&b).is_none());
+    let ctx = query_context(&SessionContext::new_with_config(scoped.clone())).unwrap();
+    let state = ctx.state();
+    assert_eq!(
+        fingerprint_in(&plan, &scoped).fingerprint.unwrap(),
+        fingerprint_in(&plan, state.config()).fingerprint.unwrap()
+    );
+    let cached = key(state.config());
+    assert_eq!(b.exact, cached.exact);
+    assert!(a.covers(&cached).is_none());
+    assert!(b.covers(&cached).is_some());
 }

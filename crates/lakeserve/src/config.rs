@@ -171,12 +171,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn inflight_requires_a_server_policy() {
+    fn inflight_follows_result_reuse_by_default() {
         use lakeserve_execution::inflight::InflightMode;
         Jail::expect_with(|jail| {
-            let disabled = load_with_file(jail, "").unwrap().admission.inflight;
-            assert_eq!(disabled.mode, InflightMode::Off);
-            assert_eq!(disabled.max_size, 8 << 20);
+            let default = load_with_file(jail, "").unwrap().admission.inflight;
+            assert_eq!(default.mode, InflightMode::Auto);
+            assert_eq!(default.max_size, 8 << 20);
+            let disabled = load_with_file(jail, r#"admission.inflight.mode = "off""#).unwrap();
+            assert_eq!(disabled.admission.inflight.mode, InflightMode::Off);
             let configured = load_with_file(
                 jail,
                 r#"

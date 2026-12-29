@@ -51,7 +51,7 @@ use lakeserve_execution::memory_pool::{
 };
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::pagination::paginate;
-use lakeserve_execution::reuse::query_context;
+use lakeserve_execution::reuse::{ArtifactCache, query_context};
 use lakeserve_execution::reuse_rows::{keep_as_result, reuse_subplans};
 use lakeserve_iceberg::physical_plan::commit::commit_exec::CommitPermit;
 use lakeserve_iceberg::physical_plan::{IcebergCommitExec, IcebergWriterExec};
@@ -175,6 +175,7 @@ impl DistributedJobRunner {
                     ctx,
                     plan,
                     priority == QueryPriority::Background,
+                    keeps,
                 )
                 .await
             } else {
@@ -992,9 +993,14 @@ impl DistributedJobRunnerFactory {
 
     /// The directory belongs to this coordinator. The server decides whether to
     /// share before the first session, and sessions can only opt out of reuse.
-    pub fn with_inflight(mut self, config: InflightConfig) -> Self {
+    pub fn with_inflight(
+        mut self,
+        config: InflightConfig,
+        artifacts: Option<&Arc<ArtifactCache>>,
+    ) -> Self {
         if self.cluster.is_none()
-            && let Some(flights) = Flights::new(config)
+            && let Some(artifacts) = artifacts
+            && let Some(flights) = Flights::new(config, artifacts.clone())
         {
             self.local_queries = Arc::new(LocalQueries::with_flights(flights));
         }

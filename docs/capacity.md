@@ -88,16 +88,14 @@ for memory, which hold no place.
 
 ### Live aggregate sharing
 
-A coordinator without workers can let overlapping queries use the same blocking
-aggregate. This is experimental and off by default. Set `admission.inflight.mode`
-at startup. A session can opt out by setting `lakeserve.reuse.enabled = false`.
-Completed result caching has its own setting, `lakeserve.reuse.rows`.
+A coordinator without workers shares identical blocking aggregates across
+overlapping reads by default. Set `admission.inflight.mode` at startup.
 
-Only enable sharing where the session user and physical scan identify all access
-rules. The HTTP endpoint uses the same user, `http`, for every session. A user
-name supplied by a client does not prove authorization. Leave sharing off if
-requests with the same user and scan can have different permissions.
-
+* `auto` (default) requires an exact match and a plan eligible for completed
+  result reuse. Both the server defaults and the session must enable
+  `lakeserve.reuse.rows`. The smaller of their `rows_max_size` limits also
+  caps the aggregate. A completed result still takes precedence.
+* `off` disables live sharing without changing completed result reuse.
 * `observe` counts matching arrivals while running each query independently.
   Compare `lakeserve_inflight_observed_total` and
   `lakeserve_inflight_observed_compute_ns_total` to the workload. Compute time
@@ -108,12 +106,30 @@ requests with the same user and scan can have different permissions.
   narrower comparisons on a grouping key. The producer always executes its
   original input and aggregation.
 
+All modes require the same backing artifact cache and the same session
+fingerprint salt. As with completed results, scope the cache or salt to
+sessions that resolve object stores the same way and have the same access
+context. An embedder that supplies a salt must preserve the plan settings it
+covers when adding an access scope. Equal store URLs alone are insufficient.
+A matching session user is an additional check. It cannot authenticate a
+client. For example, all HTTP sessions use the name `http`. Scans with
+per-read storage credentials are ineligible.
+
+Setting `lakeserve.reuse.enabled = false` opts out in every mode. Verifying
+reuse or caching subplans also bypasses live sharing. The explicit `exact`,
+`compatible` and `observe` modes work even when result caching is off.
+
 The first query on an idle server takes the ordinary path. With two overlapping
 queries the second can offer an aggregate. A third query can join before output
 begins. Producers never wait for readers. A reader reserves space before it
 waits. It takes every partition from one completed aggregate or executes its own
 plan. The waiting deadline is 500 ms from the offer. A fallback can therefore
 add latency. No rows are kept for later requests by this feature.
+
+In `auto`, an unmatched offer skips estimating output size. A potential
+reader estimates its identical aggregate outside the directory lock, then
+checks again that an offer is still open before reserving memory. Other
+modes estimate before offering because a covering result can be larger.
 
 The check uses the query's existing plan fingerprints when available. Even
 when both retained rows and join builds are disabled, the server can reuse

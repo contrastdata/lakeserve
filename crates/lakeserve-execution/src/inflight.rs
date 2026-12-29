@@ -21,7 +21,7 @@ use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
-use datafusion::physical_plan::reuse::PlanReuse;
+use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::options::SessionDefaults;
@@ -62,7 +62,7 @@ pub struct InflightConfig {
 impl Default for InflightConfig {
     fn default() -> Self {
         Self {
-            mode: InflightMode::Off,
+            mode: InflightMode::Auto,
             max_size: 8 << 20,
         }
     }
@@ -71,6 +71,8 @@ impl Default for InflightConfig {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum InflightMode {
+    /// Only exact matches for queries eligible for result reuse.
+    Auto,
     Off,
     Observe,
     Exact,
@@ -80,6 +82,9 @@ pub enum InflightMode {
 /// Each server owns a separate directory. An offer contains no query, session,
 /// producer, stream or strong reference back to the directory.
 pub struct Flights {
+    // Sessions wrap the same backing store in separate PlanReuse extensions.
+    // Store URLs alone need not resolve to the same data across runtimes.
+    artifacts: Arc<dyn PlanArtifacts>,
     directory: Mutex<Directory>,
     policy: InflightConfig,
 }
@@ -158,11 +163,12 @@ enum Choice {
 }
 
 impl Flights {
-    pub fn new(policy: InflightConfig) -> Option<Arc<Self>> {
+    pub fn new(policy: InflightConfig, artifacts: Arc<dyn PlanArtifacts>) -> Option<Arc<Self>> {
         if policy.mode == InflightMode::Off || policy.max_size < 4096 {
             return None;
         }
         Some(Arc::new(Self {
+            artifacts,
             directory: Mutex::default(),
             policy,
         }))
@@ -171,7 +177,7 @@ impl Flights {
     // Concurrent arrivals often reach this lock together. A single failed
     // try_lock can cost a full second scan. Back off briefly between probes
     // without parking an executor thread or waiting for a producer to run.
-    fn start(self: &Arc<Self>, shape: Shape, pool: &Arc<dyn MemoryPool>) -> Option<Choice> {
+    fn acquire(&self) -> Option<(MutexGuard<'_, Directory>, bool)> {
         // At most 1,023 processor hints in total, even for a stalled holder.
         const RETRIES: u32 = 10;
         for step in 0..=RETRIES {
@@ -181,7 +187,7 @@ impl Flights {
                 }
             }
             match self.directory.try_lock() {
-                Ok(mut dir) => return self.lookup(&mut dir, shape, pool, step == 0),
+                Ok(dir) => return Some((dir, step == 0)),
                 Err(TryLockError::Poisoned(_)) => return None,
                 Err(TryLockError::WouldBlock) if step == 0 => {
                     INFLIGHT.contended.fetch_add(1, Relaxed);
@@ -191,6 +197,32 @@ impl Flights {
         }
         INFLIGHT.busy.fetch_add(1, Relaxed);
         None
+    }
+
+    fn start(
+        self: &Arc<Self>,
+        shape: Shape,
+        pool: &Arc<dyn MemoryPool>,
+        fits: impl FnOnce(&Shape) -> bool,
+    ) -> Option<Choice> {
+        // In auto mode only an identical aggregate can join. An offer with
+        // no reader retains no batches, so estimate the result only when a
+        // reader appears. A covering producer may be larger than its reader
+        // and must still pass its own check before offering.
+        let auto = self.policy.mode == InflightMode::Auto;
+        if auto {
+            let (mut dir, first) = self.acquire()?;
+            if !dir.open.iter().any(|o| o.shape.exact == shape.exact) {
+                return self.lookup(&mut dir, shape, pool, first);
+            }
+        }
+        // Never walk statistics under the lock. Recheck the offer and
+        // deadline after sizing. If it closed, just run independently.
+        if !fits(&shape) {
+            return None;
+        }
+        let (mut dir, first) = self.acquire()?;
+        self.lookup(&mut dir, shape, pool, first && !auto)
     }
 
     fn lookup(
@@ -339,7 +371,14 @@ pub async fn share(
     ctx: &SessionContext,
     plan: Plan,
     background: bool,
+    keeps: bool,
 ) -> Plan {
+    let auto = flights.policy.mode == InflightMode::Auto;
+    // reusing_rows already checked the original plan and ruled out a
+    // late-fetch rewrite. Explicit modes can also run without retained rows.
+    if auto && !keeps {
+        return plan;
+    }
     let (target, choice) = {
         let state = ctx.state_ref();
         let state = state.read();
@@ -358,12 +397,18 @@ pub async fn share(
         let Some(defaults) = config.get_extension::<SessionDefaults>() else {
             return plan;
         };
-        if !LakeserveOptions::of(defaults.options()).is_ok_and(|o| o.reuse.enabled) {
+        let Ok(server) = LakeserveOptions::of(defaults.options()) else {
+            return plan;
+        };
+        if !server.reuse.enabled || (auto && (!server.reuse.rows || !opts.rows)) {
             return plan;
         }
         let Some(artifacts) = config.get_extension::<PlanReuse>() else {
             return plan;
         };
+        if !Arc::ptr_eq(&artifacts.0, &flights.artifacts) {
+            return plan;
+        }
         let Some(target) = shape::boundary(&plan) else {
             return plan;
         };
@@ -373,16 +418,22 @@ pub async fn share(
         let Some(user) = session.session_user() else {
             return plan;
         };
-        let bytes = flights
+        let mut bytes = flights
             .policy
             .max_size
             .min(MAX_OUTPUT)
             .min(artifacts.0.room());
+        if auto {
+            let limit = opts.rows_max_size.min(server.reuse.rows_max_size);
+            bytes = bytes.min(usize::try_from(limit).unwrap_or(usize::MAX));
+        }
         let Some(shape) = Shape::of(target, config, user, background, bytes, flights.policy.mode)
         else {
             return plan;
         };
-        let Some(choice) = flights.start(shape, &state.runtime_env().memory_pool) else {
+        let Some(choice) = flights.start(shape, &state.runtime_env().memory_pool, |shape| {
+            shape.fits(target, config)
+        }) else {
             return plan;
         };
         (Arc::clone(target), choice)

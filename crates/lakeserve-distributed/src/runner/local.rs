@@ -104,12 +104,14 @@ mod tests {
 
     #[test]
     fn inflight_bypasses_a_solo_query_even_after_a_burst() {
-        use lakeserve_execution::inflight::{InflightConfig, InflightMode};
+        use lakeserve_execution::inflight::InflightConfig;
+        use lakeserve_execution::reuse::ArtifactCache;
+
         assert!(LocalQueries::default().overlap(2).is_none());
-        let flights = Flights::new(InflightConfig {
-            mode: InflightMode::Compatible,
-            ..Default::default()
-        })
+        let flights = Flights::new(
+            InflightConfig::default(),
+            ArtifactCache::new(64 << 20).unwrap(),
+        )
         .unwrap();
         let queries = Arc::new(LocalQueries::with_flights(flights));
         let (first, running) = queries.start();

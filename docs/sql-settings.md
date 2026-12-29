@@ -166,7 +166,7 @@ configuration.
 | Property | Default | Applies to | Meaning | Status |
 |---|---|---|---|---|
 | `lakeserve.reuse.enabled` | `true` | Both | Whether queries keep what their plans compute (results, join tables, planned files) and reuse what earlier queries kept for the same plan and data. `false` turns off every other `lakeserve.reuse.*` key except `shared_subplans`. | Stable |
-| `lakeserve.reuse.rows` | `true` | Both | Whether queries keep and reuse their result rows, so a repeat over the same data runs nothing. | Stable |
+| `lakeserve.reuse.rows` | `true` | Both | Whether queries keep and reuse their result rows, so a repeat over the same data runs nothing. Also controls [live aggregate sharing](capacity.md#live-aggregate-sharing) in the default `auto` mode. | Stable |
 | `lakeserve.reuse.rows_max_size` | `8 MiB` (8388608) | Both | Most bytes of rows a query keeps; a query returning more keeps none. | Stable |
 | `lakeserve.reuse.scan_files` | `true` | Both | Whether Iceberg scans reuse their planned files when the snapshot, files, filters, limit and columns are the same. | Stable |
 | `lakeserve.reuse.shared_subplans` | `true` | Both | Whether a query computes repeated parts of its plan once, such as a CTE referred to twice. Nothing is kept beyond the query. Works even with `enabled = false`. | Stable |

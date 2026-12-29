@@ -25,7 +25,7 @@ use lakeserve_common_datafusion::statistics::Estimates;
 
 use super::*;
 use crate::kept_rows::write_layout;
-use crate::reuse::query_fingerprints;
+use crate::reuse::session_fingerprints;
 
 // A limit can leave a partition unread. Require a full sort between it
 // and the aggregate. The whitelist also excludes write and analysis roots.
@@ -126,7 +126,7 @@ impl Shape {
         // attempt so the family check can reuse the walk below.
         let fingerprints = config
             .get_extension::<PlanFingerprints>()
-            .unwrap_or_else(|| Arc::new(query_fingerprints(config.options())));
+            .unwrap_or_else(|| Arc::new(session_fingerprints(config)));
         let digest = fingerprints.of(node);
         if digest.partial || digest.any_valid {
             return None;
@@ -147,23 +147,6 @@ impl Shape {
         exact.write_fingerprint(&common);
         exact.write_fingerprint(&digest);
         exact.write_schema(&schema);
-        let width = schema
-            .fields()
-            .iter()
-            .map(|f| f.data_type().primitive_width().unwrap_or(24))
-            .sum::<usize>();
-        // Logical widths omit validity, allocation rounding and backing
-        // buffers held by sliced Arrow arrays. Leave half the budget for
-        // these and for estimation error. The capture checks actual bytes.
-        let estimates = Estimates::of_session(config);
-        if estimates
-            .rows(node)
-            .is_some_and(|n| n.saturating_mul(width) > bytes / 2)
-            || estimates.bytes(node).is_some_and(|n| n > bytes / 2)
-        {
-            INFLIGHT.oversized.fetch_add(1, Relaxed);
-            return None;
-        }
         let family = if matches!(mode, InflightMode::Compatible | InflightMode::Observe) {
             Family::of(node, agg, common, &fingerprints)
         } else {
@@ -177,6 +160,28 @@ impl Shape {
             observe: mode == InflightMode::Observe,
             family,
         })
+    }
+
+    pub(super) fn fits(&self, node: &Plan, config: &SessionConfig) -> bool {
+        let width = self
+            .schema
+            .fields()
+            .iter()
+            .map(|f| f.data_type().primitive_width().unwrap_or(24))
+            .sum::<usize>();
+        // Logical widths omit validity, allocation rounding and backing
+        // buffers held by sliced Arrow arrays. Leave half the budget for
+        // these and for estimation error. The capture checks actual bytes.
+        let estimates = Estimates::of_session(config);
+        if estimates
+            .rows(node)
+            .is_some_and(|n| n.saturating_mul(width) > self.bytes / 2)
+            || estimates.bytes(node).is_some_and(|n| n > self.bytes / 2)
+        {
+            INFLIGHT.oversized.fetch_add(1, Relaxed);
+            return false;
+        }
+        true
     }
 
     pub(super) fn covers(&self, reader: &Self) -> Option<Mapping> {
