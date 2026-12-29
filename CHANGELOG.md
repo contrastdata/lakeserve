@@ -590,6 +590,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   1,661 MB, and took 4% less time on a fast network and 21% to 29% less at 3 Gbit/s per worker.
   Most columns whose values differ are recognised from their first 1,024 rows and sent as before.
 
+- On a cluster, a grouped aggregation by the strings of a joined dimension uses short integer
+  codes for them also when both sides of the join are exchanged between workers, as it did when
+  workers read the dimension whole. At SF 10 with joins exchanged, TPC-DS q67 takes 11% less
+  time and 19% less memory on a worker, q57 12% less time and q47 18% less. A join that uses
+  codes does not take its table from an earlier query, which made repeats of four TPC-DS queries
+  2% to 3% slower. Set `lakeserve.optimizer.dictionary_encoding = false` to turn codes off.
+
 - On a cluster whose workers do not read one another's caches, such as one over local files, a
   stage that reads a few file ranges is divided more evenly. One worker could take up to half a
   range more than the 1.25 shares that `lakeserve.distributed.fanout_load_bound` stands for, such
