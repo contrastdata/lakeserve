@@ -17,7 +17,7 @@ use datafusion::physical_plan::fingerprint::Fingerprinter;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use futures::TryStreamExt;
-use lakeserve_common_datafusion::fingerprint::fingerprint_salt;
+use lakeserve_common_datafusion::fingerprint::salt_in;
 use lakeserve_common_datafusion::options::lakeserve_option_or;
 use lakeserve_common_datafusion::scan::{
     FilterSample, FilterSampler, is_sampled_type, scan_filter_sample,
@@ -160,7 +160,7 @@ impl IcebergScan {
         // column takes the name that another had.
         let cache = self.metadata_cache(session).ok();
         let key = self.snapshot.as_ref().map(|snapshot| {
-            let mut key = Fingerprinter::new(&fingerprint_salt(session.config_options()));
+            let mut key = Fingerprinter::new(&salt_in(session.config()));
             key.write_str("iceberg filter sample");
             key.write_str(&self.table_uri);
             key.write_str(&self.table_id);
