@@ -223,6 +223,12 @@ of one column. Scans that an index or page statistics narrow to some pages keep 
 fetched all pages of. A batch of up to 256 distinct strings, as of a dictionary-encoded page, is
 held as those strings and a byte per row.
 
+Once they no longer fit, the server simulates two rules on a few of the batches and follows the
+one that has saved more decoding lately. One keeps the batches with the shortest time between
+reads, which suits a query that is repeated. The other keeps those read most often, which suits
+many queries that take turns. If `admitted` grows about as fast as `hits`, neither helps much, and
+a larger `parquet.decoded_batches.size_limit` may.
+
 | Metric | Type | Labels | Meaning | Status |
 |---|---|---|---|---|
 | `lakeserve_parquet_decoded_batches_hits_total` | counter | | Batches found decoded in the cache. | Experimental |

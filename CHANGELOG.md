@@ -579,6 +579,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   by it now share the column in the cache of decoded Parquet columns. They read it as different
   types, so each found the other's copy, dropped it and decoded the column once more.
 
+- On a single server, the cache of decoded Parquet columns copes with more columns than fit it.
+  Queries that took turns replaced each other's columns over and over, and paid for copies that
+  were gone before anything read them. The server now simulates two rules on a few of the columns,
+  one for a query that is repeated and one for many that take turns, and follows the one that
+  saves more. See [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches).
+
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read
   of that file. This saves requests to object storage.

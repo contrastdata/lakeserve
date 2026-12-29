@@ -14,6 +14,7 @@
 
 mod batches;
 mod curve;
+mod duel;
 mod sizing;
 mod sketch;
 mod store;
