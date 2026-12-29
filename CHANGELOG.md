@@ -497,6 +497,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
 
+- New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
+  columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of
+  1,024 rows. Counts of matches by such a column read and decode fewer, larger pages. Rewrite
+  older files to benefit. An explicit `write.parquet.page-row-limit` still holds for every column.
+
 - Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes) are available by default.
   Use `CREATE INDEX name ON table USING text (column)` to index new and rewritten
   files. Only declared columns are indexed. Existing declarations take effect on

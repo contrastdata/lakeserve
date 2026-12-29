@@ -138,7 +138,7 @@ commits a write, and an invalid value is an error.
 | `write.parquet.compression-level` | `3` for zstd | Level of `zstd` or `gzip`. An explicit level overrides [adaptive level selection](#buffered-writes). | Stable |
 | `write.parquet.row-group-size-bytes` | `128 MiB` (134217728) | Most bytes in a row group of a data file. | Stable |
 | `write.parquet.page-size-bytes` | `1 MiB` (1048576), `64 KiB` when building [text indexes](#text-indexes) | Size limit of a data page. | Experimental |
-| `write.parquet.page-row-limit` | `20000`, `1024` when building text indexes | Most rows in a data page. | Experimental |
+| `write.parquet.page-row-limit` | `20000`, `1024` when building text indexes, except in [narrow columns](#text-indexes) | Most rows in a data page. | Experimental |
 | `write.parquet.dict-size-bytes` | `2 MiB` (2097152), `32 KiB` for some strings when building text indexes | Size limit of a column chunk's dictionary page. Beyond it, the column falls back to plain values. | Stable |
 | `write.parquet.bloom-filter-enabled.column.<name>` | unset | `true` writes a Bloom filter for the column (dotted path for a nested field). `false` excludes it from the default filters. See [Bloom filters](#bloom-filters). | Stable |
 | `write.parquet.bloom-filter-fpp.column.<name>` | `0.01` | False positive probability of the column's filter, above 0 and below 1. | Stable |
@@ -691,9 +691,12 @@ can remove the scan altogether. The writer reports `equality_indexes_written`,
   Dropping the last index or disabling indexing restores the ordinary
   512 MiB default for future writes. Existing data files keep their size.
   Materializing an index never splits a file.
-- New indexed files default to 64 KiB pages with up to 1,024 rows each
-  **on every column**. Smaller pages let sparse matches read less of a
-  projected column, but can make the Parquet file larger. To measure the
+- New indexed files default to 64 KiB pages with up to 1,024 rows each.
+  Smaller pages let sparse matches read less of a projected column, but
+  can make the Parquet file larger. Top-level columns that take only a
+  few bits a row, such as a severity, a service name or ordered
+  timestamps, get pages of about 8 KiB with up to 20,000 rows, as judged
+  by the first 4,096 to 16,384 rows of each file. To measure the
   storage increase, compare the combined Parquet and Puffin bytes with
   the same rows written without an index. Indexed strings use a 32 KiB
   dictionary limit unless an initial sample indicates enough repetition
