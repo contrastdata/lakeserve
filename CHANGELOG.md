@@ -605,6 +605,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   common read the positions of the words faster. The position reader added up the counts of up
   to 127 other rows for every row it checked.
 
+- Planning takes about a millisecond less for queries whose filters are sampled. Each sample wrote
+  the session's 300 or so options as text to tell its results from those under other options. It now
+  uses the fingerprint of them that the server keeps.
+
 - Joins with a large table take less CPU time on x86-64 servers that have AVX2, as nearly all do.
   Scans check each row's join key against a small filter of the other side's keys, which took
   about a sixth of the CPU time of a TPC-H run and now takes a third of that. On one server,
