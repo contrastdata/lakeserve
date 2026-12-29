@@ -590,6 +590,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   1,661 MB, and took 4% less time on a fast network and 21% to 29% less at 3 Gbit/s per worker.
   Most columns whose values differ are recognised from their first 1,024 rows and sent as before.
 
+- On a cluster whose workers do not read one another's caches, such as one over local files, a
+  stage that reads a few file ranges is divided more evenly. One worker could take up to half a
+  range more than the 1.25 shares that `lakeserve.distributed.fanout_load_bound` stands for, such
+  as three ranges of four, and the query waited for it.
+
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read
   of that file. This saves requests to object storage.

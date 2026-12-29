@@ -269,7 +269,7 @@ impl<'a> Schedule<'a> {
                 split.file.object_meta.location.as_ref(),
                 split.range,
             );
-            let worker = by_share(&rank, &load, &caps, split.bytes);
+            let worker = by_share(&rank, &load, &caps, &caps, split.bytes);
             load[worker] += split.bytes;
             stable.push((worker, rank[0]));
         }
@@ -303,7 +303,7 @@ impl<'a> Schedule<'a> {
                     split.file.object_meta.location.as_ref(),
                     split.range,
                 );
-                let dest = by_share(&rank, &load, &targets, bytes);
+                let dest = by_share(&rank, &load, &targets, &targets, bytes);
                 // A fully warm layout can finish a narrow projection before
                 // a new reader could fetch a missing block. Compare one
                 // store wait against the saving from moving the entire
