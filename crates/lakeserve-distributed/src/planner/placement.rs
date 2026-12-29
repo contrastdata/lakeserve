@@ -132,6 +132,13 @@ impl StagePlanner<'_> {
             total,
             cost(order[0]),
         );
+        let even = load_caps(
+            self.workers,
+            self.shares.as_deref(),
+            1.0,
+            total,
+            cost(order[0]),
+        );
         let mut load = vec![0u64; self.workers.len()];
         let mut assigned = vec![vec![]; self.workers.len()];
         let mut stats = self.fanout_stats.borrow_mut();
@@ -139,7 +146,7 @@ impl StagePlanner<'_> {
         for i in order {
             let unit = &units[i];
             let ranking = ranked_workers(self.workers, &unit.locality, 0);
-            let worker = by_share(&ranking, &load, &caps, cost(i));
+            let worker = by_share(&ranking, &load, &caps, &even, cost(i));
             let placed = if worker == ranking[0] {
                 &mut stats.placed.owner
             } else {
@@ -572,13 +579,9 @@ fn assign(
     };
     let total: u64 = units.iter().map(Unit::bytes).sum();
     let largest = units.iter().max_by_key(|unit| unit.bytes());
-    let caps = load_caps(
-        workers,
-        shares,
-        bound,
-        total,
-        largest.map_or(0, Unit::bytes),
-    );
+    let largest = largest.map_or(0, Unit::bytes);
+    let caps = load_caps(workers, shares, bound, total, largest);
+    let even = load_caps(workers, shares, 1.0, total, largest);
     sort_units(&mut units);
     let mut load = vec![0u64; workers.len()];
     let mut placement = Placement::new(workers);
@@ -592,15 +595,11 @@ fn assign(
                 place(unit, ranking[0], ranking.clone(), &mut load);
             }
         }
-        // A unit goes to the first worker of its ranking that it fits within its cap up to half
-        // its size, rounding to the nearest unit: with a bound of 1 and units of nearly a share's
-        // fraction each, one a few bytes over would otherwise move a whole unit to another
-        // worker. One that fits nowhere goes where it ends least over a cap.
         (None, None) => {
             for unit in units {
                 let (unweighted, _) = rank(&unit);
                 let bytes = unit.bytes();
-                let owner = by_share(&unweighted, &load, &caps, bytes);
+                let owner = by_share(&unweighted, &load, &caps, &even, bytes);
                 place(unit, owner, unweighted, &mut load);
             }
         }
@@ -631,11 +630,20 @@ fn assign(
     placement.finish()
 }
 
-fn by_share(ranking: &[usize], load: &[u64], caps: &[u64], bytes: u64) -> usize {
+/// The worker that takes a unit of `bytes`: the first of `ranking` that has room for all of it
+/// within its cap, or for half of it within its `even` share, its cap at a bound of 1.
+///
+/// Rounding to the nearest unit keeps one that is a few bytes over an even share from moving to
+/// another worker. A bound over 1 has that room already: rounding up from its caps too would let
+/// a worker of a stage of few units take one more than the bound allows. A unit that fits nowhere
+/// goes where it ends least over a cap.
+fn by_share(ranking: &[usize], load: &[u64], caps: &[u64], even: &[u64], bytes: u64) -> usize {
     ranking
         .iter()
         .copied()
-        .find(|&w| load[w].saturating_add(bytes / 2) <= caps[w])
+        .find(|&w| {
+            load[w].saturating_add(bytes) <= caps[w] || load[w].saturating_add(bytes / 2) <= even[w]
+        })
         .unwrap_or_else(|| least_over(ranking, load, caps, bytes))
 }
 
@@ -993,6 +1001,23 @@ mod tests {
             })
             .collect();
         assert_eq!(counts, [2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn a_looser_bound_is_not_rounded_up() {
+        let workers = [worker("a", 8), worker("b", 8)];
+        // Four units of a small table, over every way that rendezvous hashing owns them.
+        for set in 0..64 {
+            let units: Vec<Unit> = [90u64, 90, 70, 70]
+                .iter()
+                .enumerate()
+                .map(|(i, &bytes)| split(&format!("s3://b/t/{set}/f{i}"), bytes))
+                .collect();
+            let (assignments, _) = assign(&workers, units, None, None, 1.25);
+            let bytes = bytes_by_worker(&assignments, workers.len());
+            // At most 1.25 of the even 160, not half a unit more.
+            assert!(bytes.iter().all(|&b| b <= 200), "set {set}: {bytes:?}");
+        }
     }
 
     #[test]
