@@ -32,6 +32,7 @@ use lakeserve_function::scalar::math::spark_decimal_divide::{
 use lakeserve_function::scalar::math::spark_div::SparkDiv;
 use lakeserve_function::scalar::math::spark_negative::SparkNegative;
 use lakeserve_function::scalar::math::spark_pmod::SparkPmod;
+use lakeserve_function::scalar::math::spark_rint::SparkRint;
 use lakeserve_function::scalar::math::spark_round::SparkRound;
 use lakeserve_function::scalar::math::spark_signum::SparkSignum;
 use lakeserve_function::scalar::math::spark_sqrt::SparkSqrt;
@@ -688,7 +689,7 @@ fn positive(expr: Expr) -> Expr {
 }
 
 fn rint(expr: Expr) -> Expr {
-    cast(expr_fn::round(vec![expr]), DataType::Float64)
+    ScalarUDF::from(SparkRint::new()).call(vec![cast(expr, DataType::Float64)])
 }
 
 fn positive_or_null(expr: Expr) -> Expr {

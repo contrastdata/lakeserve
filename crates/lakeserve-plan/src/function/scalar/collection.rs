@@ -16,6 +16,7 @@ fn size(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let value = input.arguments.one()?;
 
     let result = match value.get_type(input.function_context.schema)? {
+        DataType::Null => Ok(lit(ScalarValue::Int32(None))),
         DataType::List(_)
         | DataType::ListView(_)
         | DataType::FixedSizeList(..)

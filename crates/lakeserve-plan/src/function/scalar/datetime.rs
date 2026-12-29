@@ -1425,7 +1425,28 @@ fn timestamp_seconds(input: ScalarFunctionInput) -> PlanResult<Expr> {
     ))
 }
 
+/// The day of the week, from Sunday as 1.
+fn day_of_week(date: Expr) -> Expr {
+    integer_part(date, "DOW") + lit(1)
+}
+
+/// The day of the week, from Monday as 0.
+fn weekday(date: Expr) -> Expr {
+    (integer_part(date, "DOW") + lit(6)) % lit(7)
+}
+
 fn date_part(part: Expr, date: Expr) -> Expr {
+    if let Expr::Literal(name, _) = &part
+        && let Some(name) = name.try_as_str().flatten()
+    {
+        // The names that Spark has and DataFusion lacks, or counts from 0.
+        match name.to_ascii_lowercase().as_str() {
+            "dayofweek" | "dow" => return day_of_week(date),
+            "dayofweek_iso" | "dow_iso" => return weekday(date) + lit(1),
+            "yearofweek" => return integer_part(date, "ISOYEAR"),
+            _ => {}
+        }
+    }
     ScalarUDF::from(SparkDatePart::new()).call(vec![part, date])
 }
 
@@ -1769,10 +1790,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
         ("day", F::unary(|arg| integer_part(arg, "DAY"))),
         ("dayname", F::custom(|input| date_to_char(input, "%a"))),
         ("dayofmonth", F::unary(|arg| integer_part(arg, "DAY"))),
-        (
-            "dayofweek",
-            F::unary(|arg| integer_part(arg, "DOW") + lit(1)),
-        ),
+        ("dayofweek", F::unary(day_of_week)),
         ("dayofyear", F::unary(|arg| integer_part(arg, "DOY"))),
         ("extract", F::binary(date_part)),
         ("from_unixtime", F::custom(from_unixtime)),
@@ -1931,7 +1949,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             F::custom(|input| unix_time_unit(input, TimeUnit::Second)),
         ),
         ("unix_timestamp", F::custom(unix_timestamp)),
-        ("weekday", F::unary(|arg| integer_part(arg, "DOW") - lit(1))),
+        ("weekday", F::unary(weekday)),
         (
             "weekofyear",
             F::custom(|input| Ok(cast(date_to_char(input, "%V")?, DataType::Int32))),

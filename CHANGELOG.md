@@ -262,6 +262,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   to commit. Closing admission used to refuse the final flush along with new requests.
 - `/v1/ingest` enforces `insert.buffer_size` across the decoded buffers of an Arrow stream,
   including compressed record and dictionary batches. An oversized stream gets HTTP 413.
+- `weekday` returned -1 on Sundays, which are 6. `extract` and `date_part` of `dow` and `dayofweek`
+  counted from Sunday as 0 and now count from 1, as `dayofweek()` and Spark do. They also take
+  `dow_iso`, `dayofweek_iso` and `yearofweek`. PostgreSQL clients still get their `dow` from 0.
+
+- `rint` rounds a tie to the even neighbour: `rint(2.5)` is 2. It returned 3.
+
+- `array_except` takes arrays of which only one can hold NULLs, as in
+  `array_except(array(x), array(1))`, and `size(NULL)` is NULL. Both failed.
+
 - `median(DISTINCT x)` and `percentile(DISTINCT x, p)` count equal values once. They ignored
   `DISTINCT`. `percentile` of a dictionary-encoded string column returns a string instead of
   NULL.

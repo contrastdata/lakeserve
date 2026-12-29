@@ -549,6 +549,27 @@ where
     }
 }
 
+fn array_except(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let (left, right) = input.arguments.two()?;
+    let schema = input.function_context.schema;
+    let (left, right) = coerce_timestamp_ntz_arrays(
+        left,
+        right,
+        schema,
+        &input.function_context.plan_config.session_timezone_label(),
+    )?;
+    // DataFusion takes arrays of one type only, down to whether their elements may be NULL.
+    let nullable = |array: expr::Expr| -> PlanResult<expr::Expr> {
+        let data_type = make_nullable_array_type(&array.get_type(schema)?);
+        Ok(cast(array, data_type))
+    };
+    if left.get_type(schema)? == right.get_type(schema)? {
+        Ok(expr_fn::array_except(left, right))
+    } else {
+        Ok(expr_fn::array_except(nullable(left)?, nullable(right)?))
+    }
+}
+
 pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
@@ -567,12 +588,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ),
         ("array_contains_all", F::binary(array_contains_all)),
         ("array_distinct", F::unary(expr_fn::array_distinct)),
-        (
-            "array_except",
-            F::custom(with_arrays_timestamp_ntz_coercion(|left, right| {
-                Ok(expr_fn::array_except(left, right))
-            })),
-        ),
+        ("array_except", F::custom(array_except)),
         ("array_insert", F::custom(array_insert)),
         (
             "array_intersect",

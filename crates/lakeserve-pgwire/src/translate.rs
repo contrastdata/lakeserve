@@ -2334,20 +2334,32 @@ impl<'a, 'b> Writer<'a, 'b> {
             Kind::Word
                 if (token.is("extract")
                     && next.as_ref().is_some_and(|t| t.kind == Kind::LeftParen)
-                    && self.token(j + 2).is_some_and(|t| t.is("isodow"))
+                    && self
+                        .token(j + 2)
+                        .is_some_and(|t| t.is("dow") || t.is("isodow"))
                     && self.token(j + 3).is_some_and(|t| t.is("from")))
                     || (token.is("date_part")
                         && next.as_ref().is_some_and(|t| t.kind == Kind::LeftParen)
                         && self.token(j + 2).is_some_and(|t| {
-                            t.kind == Kind::String && t.value().eq_ignore_ascii_case("isodow")
+                            t.kind == Kind::String
+                                && (t.value().eq_ignore_ascii_case("dow")
+                                    || t.value().eq_ignore_ascii_case("isodow"))
                         })
                         && self.token(j + 3).is_some_and(|t| t.kind == Kind::Comma)) =>
             {
-                // PostgreSQL's isodow counts from Monday as 1 to Sunday as 7; Lakeserve's DOW,
-                // as PostgreSQL's dow, from Sunday as 0.
+                // PostgreSQL's dow counts from Sunday as 0, and Spark's from Sunday as 1.
+                // Both count isodow from Monday as 1 to Sunday as 7.
+                let iso = self
+                    .token(j + 2)
+                    .is_some_and(|t| t.value().eq_ignore_ascii_case("isodow"));
                 let close = self.close_of(j + 1)?;
                 let x = self.render(j + 4, close)?;
-                self.emit(j, &format!("((extract(DOW FROM {x}) + 6) % 7 + 1)"));
+                let day = if iso {
+                    format!("extract(DOW_ISO FROM {x})")
+                } else {
+                    format!("(extract(DOW FROM {x}) - 1)")
+                };
+                self.emit(j, &day);
                 return Ok(close + 1);
             }
             Kind::Word
@@ -4129,7 +4141,7 @@ mod tests {
         );
         assert_eq!(
             spark("SELECT EXTRACT(DOW FROM d), date_part('isodow', d) FROM t"),
-            "SELECT EXTRACT(DOW FROM d), ((extract(DOW FROM d) + 6) % 7 + 1) FROM t"
+            "SELECT (extract(DOW FROM d) - 1), extract(DOW_ISO FROM d) FROM t"
         );
     }
 

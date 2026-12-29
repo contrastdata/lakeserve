@@ -44,6 +44,7 @@ mod tests {
     mod file_ordering;
     mod files_relation;
     mod fingerprint;
+    mod function_rows;
     mod functions;
     mod insert;
     mod insert_partition;

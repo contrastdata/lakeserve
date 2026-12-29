@@ -497,6 +497,7 @@ impl RemoteExecutionCodec {
             )))),
             "spark_binary_rpad" => Ok(Arc::new(ScalarUDF::from(SparkBinaryPad::right()))),
             "spark_bround" | "bround" => Ok(Arc::new(ScalarUDF::from(SparkRound::half_even()))),
+            "spark_rint" => Ok(Arc::new(ScalarUDF::from(SparkRint::new()))),
             "spark_round" => Ok(Arc::new(ScalarUDF::from(SparkRound::half_up()))),
             "spark_div" => Ok(Arc::new(SparkDiv::udf())),
             "spark_unbase64" | "unbase64" => Ok(Arc::new(ScalarUDF::from(SparkUnbase64::new()))),
@@ -689,6 +690,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkBitCount>()
             || node_inner.is::<SparkBitGet>()
             || node_inner.is::<SparkBitwiseNot>()
+            || node_inner.is::<SparkRint>()
             || node_inner.is::<SparkRound>()
             || node_inner.is::<SparkCalendarInterval>()
             || node_inner.is::<SparkConcat>()
