@@ -1,9 +1,6 @@
 use datafusion::arrow::datatypes::DataType;
-use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::SessionContext;
 
 use super::tables::{Result, Tables, on_server_stack, rows_of};
-use crate::optimizer::{default_analyzer_rules, default_optimizer_rules};
 
 #[test]
 fn sum_of_qualifying_groups_preserves_duplicates_and_precision() -> Result<()> {
@@ -11,13 +8,7 @@ fn sum_of_qualifying_groups_preserves_duplicates_and_precision() -> Result<()> {
 }
 
 async fn qualifying_groups() -> Result<()> {
-    let mut tables = Tables::new()?;
-    tables.session = SessionContext::new_with_state(
-        SessionStateBuilder::new_from_existing(tables.session.state())
-            .with_analyzer_rules(default_analyzer_rules())
-            .with_optimizer_rules(default_optimizer_rules())
-            .build(),
-    );
+    let tables = Tables::with_server_rules()?;
     tables
         .create(
             "lines",

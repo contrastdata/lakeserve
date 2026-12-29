@@ -37,9 +37,11 @@ mod tests {
 
     mod aggregate_arguments;
     mod batch_shapes;
+    mod case_nullability;
     mod column_groups;
     mod computed_nans;
     mod copy_on_write;
+    mod cte_names;
     mod date_arithmetic;
     mod empty_inputs;
     mod expire_snapshots;
@@ -54,6 +56,7 @@ mod tests {
     mod insert_partition;
     mod joined_ranges;
     mod kept_plans;
+    mod lateral_joins;
     mod listing_reads;
     mod local_drop;
     mod materialize_index;

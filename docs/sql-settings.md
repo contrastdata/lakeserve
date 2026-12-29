@@ -285,7 +285,7 @@ its value: `SET spark.sql.ansi.enabled = maybe` fails with
 | `spark.sql.legacy.allowParameterlessCount` | `false` | Whether `COUNT()` with no argument is accepted. | Stable |
 | `spark.sql.legacy.sizeOfNull` | `true` | Whether `size` and `cardinality` of NULL return -1 when ANSI mode is off. | Stable |
 | `spark.sql.execution.arrow.useLargeVarTypes` | `false` | Whether string and binary columns use Arrow's large types. | Stable |
-| `spark.sql.caseSensitive` | `false` | Whether column names are matched case-sensitively. | Experimental |
+| `spark.sql.caseSensitive` | `false` | Whether the names of columns, common table expressions and DataFrame parameters are matched case-sensitively. | Experimental |
 | `spark.sql.timestampType` | `TIMESTAMP_LTZ` | The type of `TIMESTAMP` without a qualifier: `TIMESTAMP_LTZ` or `TIMESTAMP_NTZ`. | Experimental |
 | `spark.sql.crossJoin.enabled` | `true` | Whether a join without a condition is allowed without `CROSS JOIN`. | Experimental |
 | `spark.sql.orderByOrdinal` | `true` | Whether `ORDER BY 1` refers to the first select-list item. | Experimental |
