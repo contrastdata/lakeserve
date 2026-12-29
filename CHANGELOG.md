@@ -575,6 +575,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a single server, queries that only filter on a string column and queries that return or group
+  by it now share the column in the cache of decoded Parquet columns. They read it as different
+  types, so each found the other's copy, dropped it and decoded the column once more.
+
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read
   of that file. This saves requests to object storage.

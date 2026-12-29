@@ -71,6 +71,11 @@ impl<K: Copy + Eq + Hash> Store<K> {
         self.capacity.load(Ordering::Relaxed)
     }
 
+    /// Whether there is a batch under `key`, whose hash is `hash`; it does not count as read.
+    pub(super) fn contains(&self, key: &K, hash: u64) -> bool {
+        read(&self.shards[shard_of(hash)]).index.contains_key(key)
+    }
+
     /// The batch under `key`, whose hash is `hash`, and its bytes; it counts as read at `now`.
     pub(super) fn get(&self, key: &K, hash: u64, now: u64) -> Option<(ArrayRef, u64)> {
         let shard = read(&self.shards[shard_of(hash)]);

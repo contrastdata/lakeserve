@@ -20,6 +20,8 @@
 //!
 //! A batch of strings with few distinct ones is kept as a byte per row and those strings, a
 //! sixteenth of the memory. That takes less time to write, and to read again, than the views do.
+//!
+//! Bytes that are strings are kept as strings, whichever a query reads them as.
 
 use std::fmt;
 use std::ops::Range;
@@ -33,7 +35,7 @@ use datafusion::arrow::array::{
     UInt8Array, make_array,
 };
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
-use datafusion::arrow::datatypes::{ArrowNativeType, DataType, ToByteSlice};
+use datafusion::arrow::datatypes::{ArrowNativeType, DataType, ToByteSlice, UInt8Type};
 use datafusion::parquet::file::page_cache::{ArrayCache, BatchKey};
 use datafusion_common::HashMap;
 use lakeserve_memory::{Shared, detached};
@@ -268,6 +270,19 @@ impl ArrayCache for FileBatches {
         Some(batch)
     }
 
+    fn get_all(&self, keys: &[BatchKey]) -> Option<Vec<ArrayRef>> {
+        // If one is missing, the scan asks for the others again as it decodes that one. They count
+        // as read then, not here.
+        let held = |key: &BatchKey| {
+            let key = self.key(key);
+            self.batches.batches.contains(&key, key.hash64())
+        };
+        if !keys.iter().all(held) {
+            return None;
+        }
+        keys.iter().map(|key| self.get(key)).collect()
+    }
+
     fn wants(&self, key: &BatchKey, rows: usize) -> bool {
         let Self { batches, .. } = self;
         let keep_at = if rows < key.batch_size / SPARSE {
@@ -321,7 +336,7 @@ impl ArrayCache for FileBatches {
                 let has_room = has_room(owned_bytes(batch.as_ref()));
                 has_room.then(|| server_owned(batch.as_ref())).flatten()
             });
-            if let Some(batch) = kept {
+            if let Some(batch) = kept.map(as_strings) {
                 let bytes = batch.get_array_memory_size() as u64;
                 let kept = batches.batches.insert(key, hash, batch, bytes, gap, now);
                 let admitted = &batches.counters.admitted;
@@ -381,6 +396,22 @@ fn packed(batch: &dyn Array) -> Option<ArrayRef> {
     DictionaryArray::try_new(keys, values)
         .ok()
         .map(|batch| Arc::new(batch) as _)
+}
+
+/// `batch` as strings, if it has bytes that are. A query that only filters on a column of strings
+/// can read it as bytes, unchecked. Strings also serve such a query (see [`ArrayCache`]), and bytes
+/// would not serve the others.
+fn as_strings(batch: ArrayRef) -> ArrayRef {
+    if let Some(bytes) = batch.as_binary_view_opt() {
+        return match bytes.clone().to_string_view() {
+            Ok(strings) => Arc::new(strings),
+            Err(_) => batch,
+        };
+    }
+    match batch.as_dictionary_opt::<UInt8Type>() {
+        Some(packed) => Arc::new(packed.with_values(as_strings(Arc::clone(packed.values())))),
+        None => batch,
+    }
 }
 
 /// Numbers up to 256 distinct views in the order they come.
@@ -661,9 +692,10 @@ fn copy(buffer: &Buffer) -> Buffer {
 mod tests {
     use std::collections::HashSet;
 
-    use datafusion::arrow::array::{AsArray, BooleanArray, Int64Array, StringViewArray, make_view};
+    use datafusion::arrow::array::{
+        AsArray, BinaryViewArray, BooleanArray, Int64Array, StringViewArray, make_view,
+    };
     use datafusion::arrow::compute::take;
-    use datafusion::arrow::datatypes::UInt8Type;
     use lakeserve_memory::{QueryMemory, in_scope};
 
     use super::*;
@@ -889,6 +921,55 @@ mod tests {
         assert_eq!(kept.as_string_view(), &few);
         let distinct = kept.as_string_view().views().iter().collect::<HashSet<_>>();
         assert_eq!(distinct.len(), 8192);
+    }
+
+    #[test]
+    fn bytes_that_are_strings_are_kept_as_strings() {
+        let file = DecodedBatches::new(64 << 20).unwrap().file(1);
+        let strings = |distinct: usize| {
+            let value = |i: usize| format!("{} is too long to be inlined", i % distinct);
+            StringViewArray::from_iter((0..8192).map(|i| (i % 7 != 0).then(|| value(i))))
+        };
+        // Kept as views, and as keys: equal strings of a dictionary page are equal views.
+        let views = strings(8192);
+        let entries = strings(100).slice(1, 6);
+        let keys = Int64Array::from_iter_values((0..8192).map(|i| i % 6));
+        let repeated = take(&entries, &keys, None).unwrap();
+        for (batch, strings) in [views, repeated.as_string_view().clone()]
+            .into_iter()
+            .enumerate()
+        {
+            let bytes: ArrayRef = Arc::new(strings.clone().to_binary_view());
+            file.offer(&key(batch), &bytes);
+            let kept = file.get(&key(batch)).unwrap();
+            let is_packed = matches!(kept.data_type(), DataType::Dictionary(..));
+            assert_eq!(is_packed, batch == 1);
+            let kept = match kept.as_dictionary_opt::<UInt8Type>() {
+                Some(kept) => take(kept.values(), kept.keys(), None).unwrap(),
+                None => kept,
+            };
+            assert_eq!(kept.as_string_view(), &strings);
+        }
+        // Those that are not stay bytes.
+        let values = (0..8192_u32).map(|i| [&[0xff; 16], &i.to_be_bytes()[..]].concat());
+        let bytes: ArrayRef = Arc::new(BinaryViewArray::from_iter_values(values));
+        file.offer(&key(2), &bytes);
+        assert_eq!(&file.get(&key(2)).unwrap(), &bytes);
+    }
+
+    #[test]
+    fn a_look_for_batches_that_are_not_all_there_reads_none() {
+        let batches = DecodedBatches::new(64 << 20).unwrap();
+        let file = batches.file(1);
+        let array: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
+        for batch in 0..3 {
+            file.offer(&key(batch), &array);
+        }
+        let reads = || (batches.stats().hits, batches.stats().misses);
+        assert!(file.get_all(&[0, 1, 5].map(key)).is_none());
+        assert_eq!(reads(), (0, 0));
+        assert_eq!(file.get_all(&[0, 2].map(key)).unwrap().len(), 2);
+        assert_eq!(reads(), (2, 0));
     }
 
     #[test]
