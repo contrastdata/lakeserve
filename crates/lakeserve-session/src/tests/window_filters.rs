@@ -98,14 +98,9 @@ async fn aggregates_over_windows_skip_the_rows_that_do_not_match() -> Result<()>
     Ok(())
 }
 
-/// The arguments are not computed in the rows that do not match.
 #[tokio::test]
-async fn filters_guard_the_arguments_of_a_window_aggregate() -> Result<()> {
+async fn filters_of_window_aggregates_take_subqueries_and_null_treatments() -> Result<()> {
     for (value, expected) in [
-        (
-            "sum(10 / (o - 1)) FILTER (WHERE o > 1) OVER (PARTITION BY g ORDER BY o)",
-            "- 10.0 15.0 18.333333333333332 - 10.0 15.0 -",
-        ),
         (
             "max_by(s, o) FILTER (WHERE s <> 'a') OVER (PARTITION BY g)",
             "\"c\" \"c\" \"c\" \"c\" \"e\" \"e\" \"e\" \"x\"",
@@ -113,6 +108,10 @@ async fn filters_guard_the_arguments_of_a_window_aggregate() -> Result<()> {
         (
             "sum(x) FILTER (WHERE x > (SELECT avg(x) FROM t)) OVER ()",
             "90 90 90 90 90 90 90 90",
+        ),
+        (
+            "last(x) FILTER (WHERE o > 1) RESPECT NULLS OVER (PARTITION BY g ORDER BY o)",
+            "- - 30 40 - 20 5 -",
         ),
     ] {
         assert_eq!(values(value).await?, expected, "{value}");

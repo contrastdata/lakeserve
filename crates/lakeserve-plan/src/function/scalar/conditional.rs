@@ -13,7 +13,9 @@ use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_logical_optimizer::type_coercion::with_names_of_first;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{
+    FunctionContextInput, ScalarFunction, ScalarFunctionInput, merge_nullability,
+};
 use crate::function::datetime_utils::{
     cast_to_session_timestamp, coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
 };
@@ -73,8 +75,28 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
-    let arguments = with_names_of_first(arguments, function_context.schema)?;
-    Ok(expr_fn::coalesce(arguments))
+    let schema = function_context.schema;
+    let arguments = with_names_of_first(arguments, schema)?;
+    let types = arguments
+        .iter()
+        .map(|argument| argument.get_type(schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    // The branches of the `CASE` that this becomes have one type, also in whether the fields of a
+    // struct can be NULL.
+    let common = types
+        .iter()
+        .cloned()
+        .reduce(|left, right| merge_nullability(&left, &right));
+    let arguments = arguments
+        .into_iter()
+        .zip(&types)
+        .map(|(argument, data_type)| match &common {
+            Some(common) if data_type.equals_datatype(common) && data_type != common => {
+                cast(argument, common.clone())
+            }
+            _ => argument,
+        });
+    Ok(expr_fn::coalesce(arguments.collect()))
 }
 
 /// Spark defines `nvl2` as `if` on whether the first argument is not null.

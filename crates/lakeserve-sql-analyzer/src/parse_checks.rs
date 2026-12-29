@@ -247,6 +247,7 @@ fn function_references_columns(function: &FunctionExpr) -> bool {
         null_treatment: _,
         within_group,
         filter,
+        filter_null_treatment: _,
         over_clause,
     } = function;
     let arguments = arguments.arguments.iter().flat_map(|list| list.items());

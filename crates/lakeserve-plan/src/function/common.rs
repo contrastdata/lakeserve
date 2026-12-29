@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::TreeNode;
@@ -486,5 +486,31 @@ pub(crate) fn require_constant(
             "[NON_FOLDABLE_ARGUMENT] The function `{function}` requires the parameter `{parameter}` to be a foldable expression, but the actual argument is a non-foldable."
         ))),
         _ => Ok(()),
+    }
+}
+
+/// Returns `left` with each nested field nullable where it is nullable in `left` or `right`.
+pub(crate) fn merge_nullability(left: &DataType, right: &DataType) -> DataType {
+    let field = |left: &FieldRef, right: &FieldRef| {
+        Arc::new(
+            left.as_ref()
+                .clone()
+                .with_nullable(left.is_nullable() || right.is_nullable())
+                .with_data_type(merge_nullability(left.data_type(), right.data_type())),
+        )
+    };
+    match (left, right) {
+        (DataType::Null, _) => right.clone(),
+        (_, DataType::Null) => left.clone(),
+        (DataType::List(l), DataType::List(r)) => DataType::List(field(l, r)),
+        (DataType::LargeList(l), DataType::LargeList(r)) => DataType::LargeList(field(l, r)),
+        (DataType::FixedSizeList(l, size), DataType::FixedSizeList(r, other)) if size == other => {
+            DataType::FixedSizeList(field(l, r), *size)
+        }
+        (DataType::Map(l, sorted), DataType::Map(r, _)) => DataType::Map(field(l, r), *sorted),
+        (DataType::Struct(l), DataType::Struct(r)) if l.len() == r.len() => {
+            DataType::Struct(l.iter().zip(r.iter()).map(|(l, r)| field(l, r)).collect())
+        }
+        _ => left.clone(),
     }
 }

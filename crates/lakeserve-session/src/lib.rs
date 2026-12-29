@@ -80,6 +80,7 @@ mod tests {
     mod view_subquery;
     mod window_filters;
     mod window_keys;
+    mod zz_oracle;
 
     fn create_session() -> Result<SessionContext, Box<dyn std::error::Error>> {
         create_session_of(memory_catalog()?, Arc::default())

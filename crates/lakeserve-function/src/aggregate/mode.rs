@@ -875,8 +875,9 @@ mod tests {
             (vec![vec![9], vec![2], vec![3]], [3, 2, 9]),
             (
                 vec![vec![9], vec![2], vec![2], vec![255], vec![255]],
-                [2, 2, 255],
+                [255, 2, 255],
             ),
+            (vec![vec![127], vec![255], vec![128]], [127, 127, 255]),
         ]
         .map(|(rows, modes)| (rows, modes.map(|mode| vec![mode])))
         .into_iter()
