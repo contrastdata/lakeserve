@@ -176,7 +176,7 @@ pub enum Separator {
     Empty,
     /// The text of a pattern that matches only this text, which is far quicker to find than a
     /// regular expression.
-    Text(memmem::Finder<'static>),
+    Text(Box<memmem::Finder<'static>>),
     Regex(Regex),
 }
 
@@ -185,7 +185,9 @@ pub fn parse_regex(format: &str) -> Result<Separator> {
         return Ok(Separator::Empty);
     }
     if let Some(text) = literal_text(format) {
-        return Ok(Separator::Text(memmem::Finder::new(&text).into_owned()));
+        return Ok(Separator::Text(Box::new(
+            memmem::Finder::new(&text).into_owned(),
+        )));
     }
     java_regex::compile(format)
         .map(Separator::Regex)
@@ -267,6 +269,18 @@ mod tests {
     use datafusion::arrow::array::{Int32Array, ListArray, StringArray};
 
     use super::*;
+
+    fn split_to_array(
+        value: &str,
+        separator: &Separator,
+        limit: i32,
+    ) -> Result<Vec<Option<String>>> {
+        let mut parts = vec![];
+        for_each_part(value, separator, limit, |part| {
+            parts.push(Some(part.to_string()))
+        })?;
+        Ok(parts)
+    }
 
     /// A delimiter supplied as a column selects the split pattern per row;
     /// null inputs yield null outputs.

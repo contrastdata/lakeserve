@@ -23,8 +23,9 @@ COLUMNS = ["id", "i", "d", "dec", "s", "w", "j", "c", "x", "u", "dt", "ts", "tss
 
 
 def query(expression):
-    # The hash reads every value, so that no part of the work can be left out.
-    return f"SELECT count(r), bit_xor(xxhash64(r)) FROM (SELECT {expression} r FROM f)"
+    # The hash reads every value, so that no part of the work can be left out. The sum counts equal
+    # values, which would cancel out in a bit_xor.
+    return f"SELECT count(r), sum(xxhash64(r) % 1000000007) FROM (SELECT {expression} r FROM f)"
 
 
 def base_column(expression):
@@ -79,7 +80,8 @@ def main():
                  for group, listed in json.loads((HERE / "functions.json").read_text()).items()
                  for name, expression in listed if re.search(args.only, name)}
     columns = {base_column(expression) for _, expression in functions.values()}
-    queries = {f"column {column}": column for column in columns}
+    # A map has no hash.
+    queries = {f"column {column}": "size(m)" if column == "m" else column for column in columns}
     queries |= {name: expression for name, (_, expression) in functions.items()}
 
     # Each worker has a core for itself, and runs the binaries of a query in alternating order.
@@ -120,8 +122,10 @@ def main():
             note, failed = "ANSWERS DIFFER " + " / ".join(sorted(answers))[:200], True
         elif next(iter(answers)).startswith("ERROR"):
             note = next(iter(answers))[:200]
-        ratios.append(cost[candidate] / cost[base])
-        rows.append((cost[base], name, group, cost, ratios[-1], note))
+        ratio = cost[candidate] / cost[base]
+        if not any(answer.startswith("ERROR") for answer in answers):
+            ratios.append(ratio)
+        rows.append((cost[base], name, group, cost, ratio, note))
     print(f"{'function':22}{'group':10}" + "".join(f"{name:>10}" for name, _ in binaries)
           + "   ratio  (CPU ns/row above reading the column)")
     for _, name, group, cost, ratio, note in sorted(rows, reverse=True):

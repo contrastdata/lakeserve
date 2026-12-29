@@ -274,6 +274,9 @@ pub fn round_double(value: f64, scale: i32, half_even: bool) -> f64 {
     if !value.is_finite() {
         return value;
     }
+    if value == 0.0 {
+        return 0.0;
+    }
     if let Some(rounded) = round_by_scaling(value, scale) {
         return rounded;
     }

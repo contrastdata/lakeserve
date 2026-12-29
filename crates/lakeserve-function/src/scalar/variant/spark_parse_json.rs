@@ -125,10 +125,24 @@ fn append_value(
 }
 
 /// Appends the first JSON value of a text. Spark's `parse_json` and `try_parse_json` accept any
-/// text after it.
-fn append_json(json: &str, builder: &mut impl VariantBuilderExt) -> Option<()> {
-    let mut json = Jiter::new(json.as_bytes());
+/// text after it that does not run into it.
+fn append_json(text: &str, builder: &mut impl VariantBuilderExt) -> Option<()> {
+    let mut json = Jiter::new(text.as_bytes());
     let peek = json.peek().ok()?;
+    if !matches!(peek, Peek::String | Peek::Array | Peek::Object) {
+        const BLANKS: [char; 4] = [' ', '\t', '\r', '\n'];
+        let token = text.trim_start_matches(BLANKS);
+        let ends = if matches!(peek, Peek::Null | Peek::True | Peek::False) {
+            let name = if peek == Peek::False { "false" } else { "true" };
+            let rest = token.get(name.len()..)?;
+            !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        } else {
+            valid_json_number(token.split(BLANKS).next()?)
+        };
+        if !ends {
+            return None;
+        }
+    }
     append_value(&mut json, peek, builder, 0)
 }
 
@@ -654,7 +668,7 @@ mod tests {
 
     #[test]
     fn test_parse_json_numbers_take_spark_variant_types() -> Result<()> {
-        let parse = |json| {
+        let parse = |json: &str| {
             let mut builder = VariantBuilder::new();
             append_json(json, &mut builder).map(|()| builder.finish())
         };
@@ -671,6 +685,12 @@ mod tests {
         assert_eq!(number("-1e400")?, shown(Variant::from(f64::NEG_INFINITY)));
         assert_eq!(number("1e-400")?, shown(Variant::from(0.0)));
         assert_eq!(number("1 01")?, shown(Variant::from(1_i8)));
+        for text in [
+            "1.2.3", "1-2", "1.5-3", "1e5.5", "1,", "1]", "1a", "truex", "null1", "false_",
+        ] {
+            assert!(number(text).is_err(), "{text}");
+        }
+        assert!(number(" true,").is_ok() && number("null]").is_ok());
         for invalid in [
             "01",
             "1e",
