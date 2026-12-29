@@ -8,6 +8,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::{cast, interleave, take};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::physical_expr_common::distinct_views::evaluate_distinct;
 use datafusion_common::cast::as_string_view_array;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::function::Hint;
@@ -74,7 +75,31 @@ impl ScalarUDFImpl for SparkRegex {
         })
     }
 
-    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // Rows that share a string share its result, unless the pattern differs between them.
+        if let Some((ColumnarValue::Array(values), rest)) = args.args.split_first()
+            && rest
+                .iter()
+                .all(|arg| matches!(arg, ColumnarValue::Scalar(_)))
+        {
+            let repeated = evaluate_distinct(values, |distinct| {
+                let rows = distinct.len();
+                let mut args = args.clone();
+                args.args[0] = ColumnarValue::Array(distinct);
+                args.number_rows = rows;
+                self.invoke_rows(args)?.into_array(rows)
+            })?;
+            if let Some(repeated) = repeated {
+                return Ok(ColumnarValue::Array(repeated));
+            }
+        }
+        self.invoke_rows(args)
+    }
+}
+
+impl SparkRegex {
+    /// Evaluates every row.
+    fn invoke_rows(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let expected = if self.kind == SparkRegexKind::Replace {
             3
         } else {
@@ -766,6 +791,52 @@ mod tests {
         assert_eq!(result.value(127), "k\u{85}");
         assert_eq!(result.value(194), "k\u{2028}");
         assert_eq!(result.value(255), "x:k:x\nend");
+        Ok(())
+    }
+
+    #[test]
+    fn rows_that_share_a_string_get_what_each_would() -> Result<()> {
+        let values = [
+            Some("https://www.example.com/a/page?of=them"),
+            Some("https://example.org/with/a/line\u{2028}separator"),
+            Some("no address, but long enough for a buffer"),
+            Some("http://a/"),
+            Some(""),
+            None,
+        ];
+        let rows = (0..4096).map(|row| (row * 5 + row / 11) % values.len());
+        let plain = strings(rows.clone().map(|row| values[row]).collect());
+        let shared = take(
+            &StringViewArray::from(values.to_vec()),
+            &UInt32Array::from_iter_values(rows.map(|row| row as u32)),
+            None,
+        )?;
+        for (kind, pattern, replacement) in [
+            (
+                SparkRegexKind::Replace,
+                r"^https?://(?:www\.)?([^/]+)/.*$",
+                Some("$1"),
+            ),
+            (SparkRegexKind::Replace, "a(.)", Some("<$1>")),
+            (SparkRegexKind::Count, "[a-e]", None),
+            (SparkRegexKind::Substr, "/[a-z]+", None),
+            (SparkRegexKind::Like, "example", None),
+            (SparkRegexKind::Instr, "a", None),
+        ] {
+            let result = |values: &ArrayRef| {
+                let literal = |value: &str| {
+                    let value = Some(value.to_owned());
+                    ColumnarValue::Scalar(match values.data_type() {
+                        DataType::Utf8View => ScalarValue::Utf8View(value),
+                        _ => ScalarValue::Utf8(value),
+                    })
+                };
+                let mut args = vec![ColumnarValue::Array(values.clone()), literal(pattern)];
+                args.extend(replacement.map(literal));
+                invoke(kind, args)?.into_array(values.len())
+            };
+            assert_eq!(&result(&shared)?, &result(&plain)?, "{kind:?} {pattern}");
+        }
         Ok(())
     }
 
