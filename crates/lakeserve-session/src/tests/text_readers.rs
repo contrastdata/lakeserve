@@ -17,7 +17,8 @@ use super::tables::{Result, Tables};
 struct Group {
     /// The call that reads the column `v`.
     call: String,
-    /// Each text, with the struct that is read from it as a string or `ERROR`.
+    /// Each text, with the struct that is read from it as a string or `ERROR`. A time without a
+    /// date is read as one of `TODAY`.
     rows: Vec<(String, Option<String>)>,
 }
 
@@ -140,11 +141,18 @@ async fn structs_are_read_as_in_spark() -> Result<()> {
         if texts.is_empty() {
             continue;
         }
-        match read(&tables, call, &texts).await {
+        // The day can end between the two.
+        let mut days = read(&tables, "current_date()", &[""]).await?;
+        let values = read(&tables, call, &texts).await;
+        days.extend(read(&tables, "current_date()", &[""]).await?);
+        match values {
             Ok(values) => {
                 for ((text, expected), value) in passing.iter().zip(values) {
                     let known = DIFFERENCES.contains(&(call.as_str(), text.as_str()));
-                    if value != *expected && !known {
+                    let as_expected = days.iter().flatten().any(|day| {
+                        value == expected.as_ref().map(|text| text.replace("TODAY", day))
+                    });
+                    if !as_expected && !known {
                         wrong.push(format!("{call} of {text:?}: {value:?} not {expected:?}"));
                     }
                 }
