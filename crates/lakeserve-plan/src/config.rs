@@ -67,6 +67,12 @@ pub struct PlanConfig {
     /// The maximum number of distinct values collected for a pivot without an explicit
     /// value list (`spark.sql.pivotMaxValues`, default 10000). Exceeding it is an error.
     pub pivot_max_values: usize,
+    /// The most levels of a recursive CTE that may return rows, unless its `MAX RECURSION LEVEL`
+    /// says otherwise (`spark.sql.cteRecursionLevelLimit`, default 100), or no limit.
+    pub cte_recursion_level_limit: Option<usize>,
+    /// The number of rows at which a recursive CTE fails, unless a `LIMIT` on it says how many it
+    /// returns (`spark.sql.cteRecursionRowLimit`, default 1000000), or no limit.
+    pub cte_recursion_row_limit: Option<usize>,
     /// Whether functions that have a faster algorithm than Spark's use Spark's instead, so that
     /// their answers are Spark's exactly (`spark.lakeserve.sql.exactSparkCompatibility`, default
     /// false). It applies to approximate aggregates such as `approx_percentile`, whose fast
@@ -119,6 +125,8 @@ impl Default for PlanConfig {
             redaction_options_regex: "(?i)url".to_string(),
             redaction_regex: "(?i)secret|password|token|access[.]?key".to_string(),
             pivot_max_values: 10000,
+            cte_recursion_level_limit: Some(100),
+            cte_recursion_row_limit: Some(1_000_000),
             legacy_allow_parameterless_count: false,
             exact_spark_compatibility: false,
         }

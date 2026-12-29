@@ -140,6 +140,8 @@ impl RemoteExecutionCodec {
                 recursive_query.recursive_term().clone(),
             )?;
             let is_distinct = recursive_query.is_distinct();
+            let RecursionLimits { levels, rows } = recursive_query.limits();
+            let count = |value: Option<usize>| value.map(|value| value as u64);
             let output_schema = try_encode_schema(recursive_query.schema().as_ref())?;
             NodeKind::RecursiveQuery(r#gen::RecursiveQueryExecNode {
                 name,
@@ -147,6 +149,9 @@ impl RemoteExecutionCodec {
                 recursive_term,
                 is_distinct,
                 output_schema,
+                max_levels: count(levels),
+                max_rows: count(rows),
+                fetch: count(recursive_query.fetch()),
             })
         } else if let Some(sort_merge_join) = node.downcast_ref::<SortMergeJoinExec>() {
             let left = try_encode_physical_plan_with_converter(

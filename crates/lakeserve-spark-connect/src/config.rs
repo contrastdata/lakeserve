@@ -260,6 +260,10 @@ pub(crate) fn check_value(key: &str, value: &str) -> SparkResult<()> {
         SparkConfigKey::SPARK_SQL_PIVOT_MAX_VALUES => {
             parse_count(key, value)?;
         }
+        SparkConfigKey::SPARK_SQL_CTE_RECURSION_LEVEL_LIMIT
+        | SparkConfigKey::SPARK_SQL_CTE_RECURSION_ROW_LIMIT => {
+            parse_limit(key, value)?;
+        }
         SparkConfigKey::SPARK_SQL_SHUFFLE_PARTITIONS => {
             parse_shuffle_partitions(key, value)?;
         }
@@ -333,6 +337,21 @@ fn parse_count(key: &str, value: &str) -> SparkResult<usize> {
             "{key} should be a non-negative integer, but was {value}"
         ))
     })
+}
+
+/// Reads a setting that is a limit, or -1 for none.
+fn parse_limit(key: &str, value: &str) -> SparkResult<Option<usize>> {
+    match value.trim() {
+        "-1" => Ok(None),
+        value => value
+            .parse::<u32>()
+            .map(|limit| Some(limit as usize))
+            .map_err(|_| {
+                SparkError::invalid(format!(
+                    "{key} should be a non-negative integer or -1, but was {value}"
+                ))
+            }),
+    }
 }
 
 /// Checks `spark.sql.shuffle.partitions` as Spark checks it, though nothing reads it: a
@@ -492,6 +511,22 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
 
         if let Some(value) = read(
             config,
+            SparkConfigKey::SPARK_SQL_CTE_RECURSION_LEVEL_LIMIT,
+            parse_limit,
+        ) {
+            output.cte_recursion_level_limit = value;
+        }
+
+        if let Some(value) = read(
+            config,
+            SparkConfigKey::SPARK_SQL_CTE_RECURSION_ROW_LIMIT,
+            parse_limit,
+        ) {
+            output.cte_recursion_row_limit = value;
+        }
+
+        if let Some(value) = read(
+            config,
             SparkConfigKey::SPARK_SQL_LEGACY_ALLOW_PARAMETERLESS_COUNT,
             parse_bool,
         ) {
@@ -589,6 +624,13 @@ mod tests {
         assert_eq!(parse_count(key, "0")?, 0);
         for value in ["-1", "10k", "", "many"] {
             assert!(parse_count(key, value).is_err(), "{value}");
+        }
+        let key = SparkConfigKey::SPARK_SQL_CTE_RECURSION_LEVEL_LIMIT;
+        assert_eq!(parse_limit(key, " 20 ")?, Some(20));
+        assert_eq!(parse_limit(key, "0")?, Some(0));
+        assert_eq!(parse_limit(key, "-1")?, None);
+        for value in ["-2", "10k", "", "many"] {
+            assert!(parse_limit(key, value).is_err(), "{value}");
         }
         let key = SparkConfigKey::SPARK_SQL_SHUFFLE_PARTITIONS;
         assert_eq!(parse_shuffle_partitions(key, "8")?, 8);

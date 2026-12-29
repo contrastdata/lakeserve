@@ -373,7 +373,7 @@ fn is_streaming_query_node(node: &spec::QueryNode) -> bool {
         }
         spec::QueryNode::WithCtes { input, ctes, .. } => {
             is_streaming_query_plan(input)
-                || ctes.iter().any(|(_name, p)| is_streaming_query_plan(p))
+                || ctes.iter().any(|cte| is_streaming_query_plan(&cte.query))
         }
         spec::QueryNode::WithRelations { root, references } => {
             is_streaming_query_plan(root) || references.iter().any(is_streaming_query_plan)

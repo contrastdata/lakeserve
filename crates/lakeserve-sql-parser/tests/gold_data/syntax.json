@@ -5879,6 +5879,14 @@
               }
             },
             {
+              "name": "Keyword(Level)",
+              "node": {
+                "terminal": {
+                  "keyword": "LEVEL"
+                }
+              }
+            },
+            {
               "name": "Keyword(Like)",
               "node": {
                 "terminal": {
@@ -5963,6 +5971,14 @@
               "node": {
                 "terminal": {
                   "keyword": "MATERIALIZE"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Max)",
+              "node": {
+                "terminal": {
+                  "keyword": "MAX"
                 }
               }
             },
@@ -6347,6 +6363,14 @@
               "node": {
                 "terminal": {
                   "keyword": "RECOVER"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Recursion)",
+              "node": {
+                "terminal": {
+                  "keyword": "RECURSION"
                 }
               }
             },
@@ -7569,6 +7593,9 @@
                     "nonTerminal": "Option(IdentList)"
                   },
                   {
+                    "nonTerminal": "Option(Tuple(Keyword(Max), Keyword(Recursion), Keyword(Level), IntegerLiteral))"
+                  },
+                  {
                     "nonTerminal": "Option(Keyword(As))"
                   },
                   {
@@ -8772,6 +8799,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Keyword(Limit), IntegerLiteral)"
+                }
+              }
+            },
+            {
+              "name": "Option(Tuple(Keyword(Max), Keyword(Recursion), Keyword(Level), IntegerLiteral))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Max), Keyword(Recursion), Keyword(Level), IntegerLiteral)"
                 }
               }
             },
@@ -13087,6 +13122,25 @@
                   },
                   {
                     "nonTerminal": "Keyword(Data)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Keyword(Max), Keyword(Recursion), Keyword(Level), IntegerLiteral)",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Max)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Recursion)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Level)"
+                  },
+                  {
+                    "nonTerminal": "IntegerLiteral"
                   }
                 ]
               }

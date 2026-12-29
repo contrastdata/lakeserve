@@ -16,11 +16,11 @@ use crate::ast::identifier::{
 use crate::ast::keywords::{
     All, Anti, As, Bernoulli, Bucket, By, Cluster, Cross, Cube, Delay, Distinct, Distribute,
     Except, Exclude, For, Format, From, Full, Group, Grouping, Having, Identifier, In, Include,
-    Inner, Intersect, Join, Lateral, Left, Limit, Minus, Name, Natural, Nulls, Of, Offset, On,
-    Order, Out, Outer, Partition, Percent, Pivot, Recordreader, Recordwriter, Recursive,
-    Repeatable, Right, Rollup, Row, Rows, Select, Semi, Sets, Sort, System, SystemTime,
-    SystemVersion, Table, Tablesample, Timestamp, Transform, Union, Unpivot, Using, Values,
-    Version, View, Watermark, Where, Window, With,
+    Inner, Intersect, Join, Lateral, Left, Level, Limit, Max, Minus, Name, Natural, Nulls, Of,
+    Offset, On, Order, Out, Outer, Partition, Percent, Pivot, Recordreader, Recordwriter,
+    Recursion, Recursive, Repeatable, Right, Rollup, Row, Rows, Select, Semi, Sets, Sort, System,
+    SystemTime, SystemVersion, Table, Tablesample, Timestamp, Transform, Union, Unpivot, Using,
+    Values, Version, View, Watermark, Where, Window, With,
 };
 use crate::ast::literal::{IntegerLiteral, StringLiteral};
 use crate::ast::operator::{Comma, HintEnd, HintStart, LeftParenthesis, RightParenthesis};
@@ -69,6 +69,7 @@ pub struct WithClause {
 pub struct NamedQuery {
     pub name: Ident,
     pub columns: Option<IdentList>,
+    pub max_recursion_level: Option<(Max, Recursion, Level, IntegerLiteral)>,
     pub r#as: Option<As>,
     pub left: LeftParenthesis,
     #[parser(function = |q, _| q)]

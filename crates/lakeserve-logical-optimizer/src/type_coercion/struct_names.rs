@@ -68,10 +68,7 @@ pub(super) fn compare_with_subquery_by_position(
 
 /// `input`, a later input of a union, with the names of `first`, the union's first input, in the
 /// structs of its columns.
-pub(super) fn union_by_position(
-    input: Arc<LogicalPlan>,
-    first: &DFSchema,
-) -> Result<Arc<LogicalPlan>> {
+pub fn union_by_position(input: Arc<LogicalPlan>, first: &DFSchema) -> Result<Arc<LogicalPlan>> {
     let schema = input.schema();
     if schema.fields().len() != first.fields().len()
         || schema

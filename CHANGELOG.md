@@ -403,6 +403,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Recursive common table expressions: `WITH RECURSIVE r AS (anchor UNION ALL recursive term)`, on
+  one node and on a cluster. `MAX RECURSION LEVEL n`, `spark.sql.cteRecursionLevelLimit` (100) and
+  `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects
+  fail with its error classes. These queries were rejected as not implemented.
+
 - `POST /v1/traces` takes traces from OpenTelemetry's SDKs and Collector (OTLP over HTTP) and
   writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The
   first request creates `otel_traces`. Table formats can supply rows of their own. See

@@ -15,7 +15,7 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use datafusion::physical_plan::reuse::PlanReuse;
-use datafusion::physical_plan::scalar_subquery::ScalarSubqueryLink;
+use datafusion::physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, PlanProperties, ReplaceChildrenOptions, common,
 };

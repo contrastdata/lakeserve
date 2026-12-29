@@ -27,6 +27,7 @@ use lakeserve_source::lakerelation::{
 };
 use rand::{RngExt, rng};
 
+use super::recursion::invalid_recursive_cte;
 use super::sample::SAMPLE_ROUNDING_EPSILON;
 use crate::error::{PlanError, PlanResult};
 use crate::function::{get_built_in_table_function, is_built_in_generator_function};
@@ -179,6 +180,9 @@ impl PlanResolver<'_> {
                 return Err(PlanError::unsupported(
                     "SQL time travel is not supported for CTEs",
                 ));
+            }
+            if cte.is_undefined() {
+                return Err(invalid_recursive_cte());
             }
             let mut plan = cte.reference_plan();
             if let Some(names) = cte.renew_reference(state)? {

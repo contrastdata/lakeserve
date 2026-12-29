@@ -307,7 +307,7 @@ fn test_round_trip_lake_procedure_preserves_bound_call() -> Result<()> {
 }
 
 #[test]
-fn test_round_trip_recursive_query_preserves_output_schema() -> Result<()> {
+fn test_round_trip_recursive_query_preserves_output_schema_and_limits() -> Result<()> {
     use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::physical_plan::empty::EmptyExec;
 
@@ -324,13 +324,21 @@ fn test_round_trip_recursive_query_preserves_output_schema() -> Result<()> {
     let static_term: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&static_schema)));
     let recursive_term: Arc<dyn ExecutionPlan> =
         Arc::new(EmptyExec::new(Arc::clone(&output_schema)));
-    let plan = Arc::new(RecursiveQueryExec::try_new(
-        "numbers".to_string(),
-        Arc::clone(&output_schema),
-        static_term,
-        recursive_term,
-        false,
-    )?);
+    let limits = RecursionLimits {
+        levels: Some(100),
+        rows: None,
+    };
+    let plan = Arc::new(
+        RecursiveQueryExec::try_new(
+            "numbers".to_string(),
+            Arc::clone(&output_schema),
+            static_term,
+            recursive_term,
+            false,
+        )?
+        .with_limits(limits)
+        .with_fetch(Some(7)),
+    );
 
     let codec = RemoteExecutionCodec;
     let bytes = try_encode_physical_plan(&codec, plan)?;
@@ -339,6 +347,8 @@ fn test_round_trip_recursive_query_preserves_output_schema() -> Result<()> {
         .downcast_ref::<RecursiveQueryExec>()
         .ok_or_else(|| plan_datafusion_err!("decoded plan is not a RecursiveQueryExec"))?;
 
+    assert_eq!(recursive_query.limits(), limits);
+    assert_eq!(recursive_query.fetch(), Some(7));
     assert_eq!(recursive_query.schema(), output_schema);
     assert_eq!(recursive_query.static_term().schema(), output_schema);
     assert_eq!(recursive_query.recursive_term().schema(), output_schema);

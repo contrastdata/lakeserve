@@ -29,6 +29,7 @@ use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_physical_plan::materialized_cte::scanned_cte;
 
 use super::DistributedJobRunner;
+use super::recursion::reads_iteration;
 use super::repeated_parts::{Evaluated, PartsMemory, substitute};
 use crate::planner::{classify, mark_evaluated_build, runs_in_process, uses_scalar_subquery};
 use crate::shared_build::share_build;
@@ -63,6 +64,10 @@ impl DistributedJobRunner {
             let mut plan = plan;
             while let Some(cte) = next_cte(&plan, &tried)? {
                 tried.insert(cte.id);
+                // Its rows are others in each iteration of the recursive query around it.
+                if reads_iteration(&cte.body)? {
+                    continue;
+                }
                 if uses_scalar_subquery(&cte.body)? {
                     log::debug!(
                         "materialized CTEs: a body reads a scalar subquery, evaluated after"

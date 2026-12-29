@@ -431,9 +431,9 @@
                       },
                       "recursive": false,
                       "ctes": [
-                        [
-                          "s",
-                          {
+                        {
+                          "name": "s",
+                          "query": {
                             "tableAlias": {
                               "input": {
                                 "project": {
@@ -477,7 +477,7 @@
                             },
                             "planId": null
                           }
-                        ]
+                        }
                       ]
                     },
                     "planId": null
