@@ -43,7 +43,7 @@ use crate::spill::place_spill_files;
 /// How long a server that is otherwise ready waits for the rest of its executable. The file has
 /// been read since the server began to start, so little is left on all but slow disks, where the
 /// queries of a server that answers late would not be faster for it.
-const PRELOAD_WAIT: Duration = Duration::from_secs(2);
+const PRELOAD_WAIT: Duration = Duration::ZERO;
 
 /// Runs the coordinator: its [`Engine`], and the Spark Connect and HTTP endpoints that clients
 /// reach it on, until the process is told to stop.
