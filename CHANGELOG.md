@@ -205,8 +205,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   from `date` compared the days in older manifests with timestamps as plain numbers. Queries could
   skip files with matching rows, and a filtered `DELETE` could remove a file whose rows it should
   have kept. Such bounds now count as their midnight, as the Iceberg spec defines and Apache
-  iceberg-rust and PyIceberg read them. A day that `timestamp_ns` cannot hold, such as 9999-12-31,
-  fails with an error where its value is read.
+  iceberg-rust reads them. A day that `timestamp_ns` cannot hold, such as 9999-12-31, fails with
+  an error where its value is read.
 - Tables partitioned by such a promoted column are now read and changed correctly too, although the
   Iceberg spec does not allow the promotion where it changes a partition value. Filters on the
   column could skip matching files, a filtered `DELETE` could remove a file whose rows it should
