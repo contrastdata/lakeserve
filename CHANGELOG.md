@@ -584,6 +584,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `xpath` and the functions like it no longer build an index of names for each document and read
   it in one pass.
 
+- Joins with a large table take less CPU time on x86-64 servers that have AVX2, as nearly all do.
+  Scans check each row's join key against a small filter of the other side's keys, which took
+  about a sixth of the CPU time of a TPC-H run and now takes a third of that. On one server,
+  TPC-H ran 12% faster and TPC-DS 3%.
+
 - On a single server, queries that only filter on a string column and queries that return or group
   by it now share the column in the cache of decoded Parquet columns. They read it as different
   types, so each found the other's copy, dropped it and decoded the column once more.
