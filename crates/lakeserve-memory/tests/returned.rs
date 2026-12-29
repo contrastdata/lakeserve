@@ -14,10 +14,15 @@ static GLOBAL: MiMalloc = MiMalloc;
 const PAGE: usize = 4096;
 const HUGE_PAGE: usize = 2 << 20;
 
-/// The pages of the `len` bytes at `start`, page-aligned, that are resident.
-fn resident_pages(start: usize, len: usize) -> Result<usize, Box<dyn Error>> {
+/// The pages of the `len` bytes at `start`, page-aligned, that hold memory of this process alone.
+///
+/// Others may be present: when another process reads this one's memory, as a monitoring agent may,
+/// the kernel maps its shared zero page where there was none, which takes no memory.
+fn own_pages(start: usize, len: usize) -> Result<usize, Box<dyn Error>> {
     use std::io::{Read, Seek, SeekFrom};
     const PRESENT: u64 = 1 << 63;
+    const EXCLUSIVE: u64 = 1 << 56;
+    const OWN: u64 = PRESENT | EXCLUSIVE;
 
     let mut pagemap = std::fs::File::open("/proc/self/pagemap")?;
     pagemap.seek(SeekFrom::Start((start / PAGE * 8) as u64))?;
@@ -26,7 +31,7 @@ fn resident_pages(start: usize, len: usize) -> Result<usize, Box<dyn Error>> {
     let (entries, _) = entries.as_chunks::<8>();
     Ok(entries
         .iter()
-        .filter(|entry| u64::from_ne_bytes(**entry) & PRESENT != 0)
+        .filter(|entry| u64::from_ne_bytes(**entry) & OWN == OWN)
         .count())
 }
 
@@ -47,10 +52,10 @@ fn memory_freed_to_be_returned_leaves_the_process() -> Result<(), Box<dyn Error>
             for ptr in blocks {
                 assert!(!ptr.is_null());
                 ptr.write_bytes(0xa5, size);
-                assert_eq!(resident_pages(ptr.addr(), held)?, held / PAGE);
+                assert_eq!(own_pages(ptr.addr(), held)?, held / PAGE);
                 returning_freed(|| GLOBAL.dealloc(ptr, layout));
                 // The allocator may write a link to its next free block into the first page.
-                let left = resident_pages(ptr.addr(), held)?;
+                let left = own_pages(ptr.addr(), held)?;
                 assert!(
                     left <= 1,
                     "{left} pages of {size} bytes at {ptr:?} are left"
