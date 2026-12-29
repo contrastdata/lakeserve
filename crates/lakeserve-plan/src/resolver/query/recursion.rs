@@ -30,6 +30,7 @@ pub(super) struct Recursion {
 
 impl PlanResolver<'_> {
     /// Resolves a CTE of a `WITH RECURSIVE` clause, which is recursive if it refers to itself.
+    #[async_recursion]
     pub(super) async fn resolve_recursive_cte(
         &self,
         cte: spec::CommonTableExpression,

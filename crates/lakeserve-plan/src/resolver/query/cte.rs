@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use async_recursion::async_recursion;
 use datafusion_expr::{
     LogicalPlan, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, SubqueryAlias,
 };
@@ -151,6 +152,7 @@ impl PlanResolver<'_> {
     }
 
     /// Resolves a query with CTEs, which is the definition of `recursion` if there is one.
+    #[async_recursion]
     pub(super) async fn resolve_query_with_ctes_of(
         &self,
         input: spec::QueryPlan,
