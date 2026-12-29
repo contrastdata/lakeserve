@@ -158,9 +158,9 @@ impl NamedReads {
                 }
             }
             QueryNode::WithCtes { input, ctes, .. } => {
-                for (name, cte) in ctes {
-                    self.ctes.insert(name.as_ref().to_ascii_lowercase());
-                    self.plan(cte);
+                for cte in ctes {
+                    self.ctes.insert(cte.name.as_ref().to_ascii_lowercase());
+                    self.plan(&cte.query);
                 }
                 self.plan(input);
             }

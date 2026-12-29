@@ -724,6 +724,9 @@ message RecursiveQueryExecNode {
   bytes recursive_term = 3;
   bool is_distinct = 4;
   bytes output_schema = 5;
+  optional uint64 max_levels = 6;
+  optional uint64 max_rows = 7;
+  optional uint64 fetch = 8;
 }
 
 message SortMergeJoinExecNode {

@@ -10,6 +10,7 @@ mod join_pruning;
 mod local;
 mod materialized_ctes;
 pub(crate) mod ranked_distinct;
+mod recursion;
 mod repeated_parts;
 pub(crate) mod rerun;
 #[cfg(test)]
@@ -28,7 +29,6 @@ use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::materialized_cte::MaterializedCteExec;
-use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -71,6 +71,7 @@ use self::group_limits::explained_group_limits;
 pub(crate) use self::join_pruning::RowGroupBounds;
 pub use self::join_pruning::{JOIN_PRUNING, JoinPruningCounters};
 use self::local::{LocalQueries, LocalQuery, prepare_here};
+use self::recursion::evaluated_once;
 pub use self::repeated_parts::{REPEATED_PARTS, RepeatedPartsCounters};
 use self::rerun::{
     RERUN_MEMBERSHIP_WAIT, Rerun, fail_when_stalled, final_error, held_while, ran_out_of_memory,
@@ -377,7 +378,8 @@ impl DistributedJobRunner {
 
     /// Evaluates the plan's uncorrelated scalar subqueries first, each as a query of its own, and
     /// returns the plan without the `ScalarSubqueryExec`s that would have evaluated them, so that
-    /// their values travel to workers as literals.
+    /// their values travel to workers as literals. Those that have a value for each iteration of a
+    /// recursive query stay in its recursive term.
     fn evaluate_scalar_subqueries<'a>(
         &'a self,
         ctx: &'a SessionContext,
@@ -386,7 +388,7 @@ impl DistributedJobRunner {
         Box::pin(async move {
             let mut pending = vec![];
             plan.apply(|node| {
-                if let Some(exec) = node.downcast_ref::<ScalarSubqueryExec>() {
+                if let Some(exec) = evaluated_once(node)? {
                     pending.push((exec.subqueries().to_vec(), exec.results().clone()));
                 }
                 Ok(TreeNodeRecursion::Continue)
@@ -415,8 +417,9 @@ impl DistributedJobRunner {
                 }
             }
             plan.transform_up(|node| {
-                Ok(match node.downcast_ref::<ScalarSubqueryExec>() {
-                    Some(exec) => Transformed::yes(Arc::clone(exec.input())),
+                let input = evaluated_once(&node)?.map(|exec| Arc::clone(exec.input()));
+                Ok(match input {
+                    Some(input) => Transformed::yes(input),
                     None => Transformed::no(node),
                 })
             })

@@ -110,10 +110,14 @@ fn map_allocation(size: usize, zeroed: bool) -> Option<*mut u8> {
 }
 
 /// Returns the whole pages within the `size` bytes at `ptr`, an allocation of mimalloc's that is
-/// about to be freed, to the OS. They stay mapped, and are zero when next touched.
+/// about to be freed, to the OS, but for the page it starts in. They stay mapped, and are zero when
+/// next touched.
+///
+/// mimalloc links its free blocks through their first bytes. Were the first page returned as part
+/// of a whole huge page, that write would fault all of the huge page back in.
 #[cold]
 pub(super) fn return_pages(ptr: *mut u8, size: usize) {
-    os::discard(ptr as usize, size);
+    os::discard(ptr as usize + 1, size.saturating_sub(1));
 }
 
 /// Frees the allocation of `size` bytes at `ptr` if it has a mapping of its own, which waits for

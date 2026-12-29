@@ -42,9 +42,9 @@
               },
               "recursive": false,
               "ctes": [
-                [
-                  "cte1",
-                  {
+                {
+                  "name": "cte1",
+                  "query": {
                     "tableAlias": {
                       "input": {
                         "project": {
@@ -87,7 +87,7 @@
                     },
                     "planId": null
                   }
-                ]
+                }
               ]
             },
             "planId": null
@@ -137,9 +137,9 @@
               },
               "recursive": true,
               "ctes": [
-                [
-                  "r",
-                  {
+                {
+                  "name": "r",
+                  "query": {
                     "tableAlias": {
                       "input": {
                         "setOperation": {
@@ -277,7 +277,7 @@
                     },
                     "planId": null
                   }
-                ]
+                }
               ]
             },
             "planId": null
@@ -327,9 +327,9 @@
               },
               "recursive": false,
               "ctes": [
-                [
-                  "t",
-                  {
+                {
+                  "name": "t",
+                  "query": {
                     "tableAlias": {
                       "input": {
                         "project": {
@@ -368,7 +368,7 @@
                     },
                     "planId": null
                   }
-                ]
+                }
               ]
             },
             "planId": null
@@ -425,9 +425,9 @@
               },
               "recursive": false,
               "ctes": [
-                [
-                  "cte1",
-                  {
+                {
+                  "name": "cte1",
+                  "query": {
                     "tableAlias": {
                       "input": {
                         "project": {
@@ -454,7 +454,7 @@
                     },
                     "planId": null
                   }
-                ]
+                }
               ]
             },
             "planId": null
@@ -511,9 +511,9 @@
               },
               "recursive": false,
               "ctes": [
-                [
-                  "cte1",
-                  {
+                {
+                  "name": "cte1",
+                  "query": {
                     "tableAlias": {
                       "input": {
                         "project": {
@@ -540,10 +540,10 @@
                     },
                     "planId": null
                   }
-                ],
-                [
-                  "cte2",
-                  {
+                },
+                {
+                  "name": "cte2",
+                  "query": {
                     "tableAlias": {
                       "input": {
                         "project": {
@@ -584,7 +584,7 @@
                     },
                     "planId": null
                   }
-                ]
+                }
               ]
             },
             "planId": null
@@ -634,9 +634,9 @@
               },
               "recursive": false,
               "ctes": [
-                [
-                  "cte1",
-                  {
+                {
+                  "name": "cte1",
+                  "query": {
                     "tableAlias": {
                       "input": {
                         "project": {
@@ -677,7 +677,114 @@
                     },
                     "planId": null
                   }
-                ]
+                }
+              ]
+            },
+            "planId": null
+          }
+        }
+      }
+    },
+    {
+      "input": "WITH RECURSIVE r(n) MAX RECURSION LEVEL 200 AS (SELECT 1 UNION ALL SELECT n FROM r) SELECT 1",
+      "output": {
+        "success": {
+          "query": {
+            "withCtes": {
+              "input": {
+                "project": {
+                  "input": {
+                    "empty": {
+                      "produceOneRow": true
+                    },
+                    "planId": null
+                  },
+                  "expressions": [
+                    {
+                      "literal": {
+                        "int32": {
+                          "value": 1
+                        }
+                      }
+                    }
+                  ]
+                },
+                "planId": null
+              },
+              "recursive": true,
+              "ctes": [
+                {
+                  "name": "r",
+                  "query": {
+                    "tableAlias": {
+                      "input": {
+                        "setOperation": {
+                          "left": {
+                            "project": {
+                              "input": {
+                                "empty": {
+                                  "produceOneRow": true
+                                },
+                                "planId": null
+                              },
+                              "expressions": [
+                                {
+                                  "literal": {
+                                    "int32": {
+                                      "value": 1
+                                    }
+                                  }
+                                }
+                              ]
+                            },
+                            "planId": null
+                          },
+                          "right": {
+                            "project": {
+                              "input": {
+                                "read": {
+                                  "namedTable": {
+                                    "name": [
+                                      "r"
+                                    ],
+                                    "temporal": null,
+                                    "sample": null,
+                                    "options": []
+                                  },
+                                  "isStreaming": false
+                                },
+                                "planId": null
+                              },
+                              "expressions": [
+                                {
+                                  "unresolvedAttribute": {
+                                    "name": [
+                                      "n"
+                                    ],
+                                    "planId": null,
+                                    "isMetadataColumn": false
+                                  }
+                                }
+                              ]
+                            },
+                            "planId": null
+                          },
+                          "setOpType": "union",
+                          "isAll": true,
+                          "byName": false,
+                          "allowMissingColumns": false
+                        },
+                        "planId": null
+                      },
+                      "name": "r",
+                      "columns": [
+                        "n"
+                      ]
+                    },
+                    "planId": null
+                  },
+                  "maxRecursionLevel": 200
+                }
               ]
             },
             "planId": null

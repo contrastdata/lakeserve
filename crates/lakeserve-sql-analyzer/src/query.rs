@@ -262,7 +262,7 @@ pub(crate) fn from_ast_with_clause(
         ctes,
     }) = with
     {
-        let ctes = from_ast_with(ctes)?;
+        let ctes = from_ast_with(ctes, recursive.is_some())?;
         Ok(spec::QueryPlan::new(spec::QueryNode::WithCtes {
             input: Box::new(plan),
             recursive: recursive.is_some(),
@@ -1127,7 +1127,8 @@ fn query_plan_with_table_modifier(
 
 pub fn from_ast_with(
     ctes: Sequence<NamedQuery, Comma>,
-) -> SqlResult<Vec<(spec::Identifier, spec::QueryPlan)>> {
+    recursive: bool,
+) -> SqlResult<Vec<spec::CommonTableExpression>> {
     // As Spark, the names of a WITH clause differ in more than case.
     let mut names = std::collections::HashSet::new();
     let mut duplicates = vec![];
@@ -1152,11 +1153,28 @@ pub fn from_ast_with(
             let NamedQuery {
                 name,
                 columns,
+                max_recursion_level,
                 r#as: _,
                 left: _,
                 query,
                 right: _,
             } = cte;
+            let max_recursion_level = match max_recursion_level {
+                Some(_) if !recursive => {
+                    return Err(SqlError::invalid(
+                        "Cannot specify MAX RECURSION LEVEL when the CTE is not marked as RECURSIVE",
+                    ));
+                }
+                Some((_, _, _, level)) => Some(
+                    i32::try_from(level.value)
+                        .ok()
+                        .and_then(|level| usize::try_from(level).ok())
+                        .ok_or_else(|| {
+                            SqlError::invalid(format!("MAX RECURSION LEVEL {}", level.value))
+                        })?,
+                ),
+                None => None,
+            };
             let plan = from_ast_query(query)?;
             let name = spec::Identifier::from(name.value);
             let columns = columns
@@ -1168,7 +1186,11 @@ pub fn from_ast_with(
                 name: name.clone(),
                 columns,
             });
-            Ok((name, plan))
+            Ok(spec::CommonTableExpression {
+                name,
+                query: plan,
+                max_recursion_level,
+            })
         })
         .collect::<SqlResult<Vec<_>>>()
 }

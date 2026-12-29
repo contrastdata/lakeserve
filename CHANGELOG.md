@@ -458,6 +458,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Recursive common table expressions: `WITH RECURSIVE r AS (anchor UNION ALL recursive term)`, on
+  one node and on a cluster. `MAX RECURSION LEVEL n`, `spark.sql.cteRecursionLevelLimit` (100) and
+  `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects
+  fail with its error classes. These queries were rejected as not implemented.
+
 - Queries over strings that repeat within a batch of rows work once on each string: `LIKE`,
   the functions with a regular expression, `length`, and `count(*)` grouped by one string column.
   The rows have to share the string in memory, as those of a dictionary-encoded Parquet page do.

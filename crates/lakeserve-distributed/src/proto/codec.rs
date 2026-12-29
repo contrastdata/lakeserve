@@ -9,8 +9,8 @@ use datafusion::common::config::{CsvOptions, TableParquetOptions};
 use datafusion::common::key_summary::KeySummary;
 use datafusion::common::parsers::CompressionTypeVariant;
 use datafusion::common::{
-    Constraint, Constraints, JoinSide, Result, ScalarValue, Statistics, plan_datafusion_err,
-    plan_err,
+    Constraint, Constraints, JoinSide, RecursionLimits, Result, ScalarValue, Statistics,
+    plan_datafusion_err, plan_err,
 };
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::datasource::memory::MemorySourceConfig;

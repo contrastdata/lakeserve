@@ -485,6 +485,9 @@ impl RemoteExecutionCodec {
                 recursive_term,
                 is_distinct,
                 output_schema,
+                max_levels,
+                max_rows,
+                fetch,
             }) => {
                 let static_term = try_decode_physical_plan_with_converter(
                     ctx,
@@ -499,13 +502,21 @@ impl RemoteExecutionCodec {
                     &recursive_term,
                 )?;
                 let output_schema = Arc::new(try_decode_schema(&output_schema)?);
-                Ok(Arc::new(RecursiveQueryExec::try_new(
-                    name,
-                    output_schema,
-                    static_term,
-                    recursive_term,
-                    is_distinct,
-                )?))
+                let count = |value: Option<u64>| value.map(|value| value as usize);
+                Ok(Arc::new(
+                    RecursiveQueryExec::try_new(
+                        name,
+                        output_schema,
+                        static_term,
+                        recursive_term,
+                        is_distinct,
+                    )?
+                    .with_limits(RecursionLimits {
+                        levels: count(max_levels),
+                        rows: count(max_rows),
+                    })
+                    .with_fetch(count(fetch)),
+                ))
             }
             NodeKind::SortMergeJoin(r#gen::SortMergeJoinExecNode {
                 left,

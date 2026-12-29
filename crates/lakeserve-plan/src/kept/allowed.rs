@@ -72,7 +72,7 @@ pub(super) fn query(plan: &QueryPlan) -> bool {
             input,
             recursive,
             ctes,
-        } => !recursive && ctes.iter().all(|(_, cte)| query(cte)) && query(input),
+        } => !recursive && ctes.iter().all(|cte| query(&cte.query)) && query(input),
         QueryNode::NamedWindows { input, windows } => {
             query(input) && windows.iter().all(|(_, name)| window(name))
         }

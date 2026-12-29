@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use async_recursion::async_recursion;
 use datafusion_expr::{
     LogicalPlan, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan, SubqueryAlias,
 };
@@ -10,6 +11,7 @@ use lakeserve_logical_optimizer::materialized_cte::{self, ReviseMaterializedCtes
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
+use crate::resolver::query::recursion::Recursion;
 use crate::resolver::state::PlanResolverState;
 
 /// Whether a named relation is a CTE definition or a parameter view.
@@ -19,6 +21,9 @@ pub(in crate::resolver) enum CteKind {
     Definition,
     /// A DataFrame argument of `spark.sql`, referenced by its view name.
     ParameterView,
+    /// A CTE of a `WITH RECURSIVE` clause while it is being defined, which nothing may read
+    /// before its anchor has been resolved.
+    Undefined,
 }
 
 /// A CTE definition or a parameter view, with the attribute identities of its output.
@@ -61,6 +66,21 @@ impl CteInfo {
         })
     }
 
+    /// The CTE of a `WITH RECURSIVE` clause whose definition is about to be resolved.
+    pub(super) fn undefined() -> Self {
+        Self {
+            plan: Arc::new(LogicalPlan::default()),
+            kind: CteKind::Undefined,
+            origins: vec![],
+            bindings: Default::default(),
+            materialized: None,
+        }
+    }
+
+    pub(super) fn is_undefined(&self) -> bool {
+        self.kind == CteKind::Undefined
+    }
+
     /// The plan that a reference reads: a scan of the rows of the CTE if it is computed once for
     /// its references, or else its plan.
     pub(super) fn reference_plan(&self) -> LogicalPlan {
@@ -87,7 +107,7 @@ impl CteInfo {
         state: &mut PlanResolverState,
     ) -> PlanResult<Option<Vec<String>>> {
         let origins = match self.kind {
-            CteKind::Definition => state.cte_reference_origins_mut(),
+            CteKind::Definition | CteKind::Undefined => state.cte_reference_origins_mut(),
             CteKind::ParameterView => state.parameter_view_origins_mut(),
         };
         if !self.origins.iter().any(|origin| origins.contains(origin)) {
@@ -107,7 +127,7 @@ impl CteInfo {
                 .entry(original)
                 .or_insert_with(|| state.next_origin());
             let plan_ids = match self.kind {
-                CteKind::Definition => datafusion_common::HashSet::new(),
+                CteKind::Definition | CteKind::Undefined => datafusion_common::HashSet::new(),
                 CteKind::ParameterView => self.bindings.get(&original).cloned().unwrap_or_default(),
             };
             names.push(state.register_field_with_origin(name, hidden, origin, plan_ids));
@@ -124,7 +144,21 @@ impl PlanResolver<'_> {
         &self,
         input: spec::QueryPlan,
         recursive: bool,
-        ctes: Vec<(spec::Identifier, spec::QueryPlan)>,
+        ctes: Vec<spec::CommonTableExpression>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        self.resolve_query_with_ctes_of(input, recursive, ctes, None, state)
+            .await
+    }
+
+    /// Resolves a query with CTEs, which is the definition of `recursion` if there is one.
+    #[async_recursion]
+    pub(super) async fn resolve_query_with_ctes_of(
+        &self,
+        input: spec::QueryPlan,
+        recursive: bool,
+        ctes: Vec<spec::CommonTableExpression>,
+        recursion: Option<&Recursion>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         // Deduplicate CTEs - keep the last occurrence of each name (shadowing behavior)
@@ -133,7 +167,7 @@ impl PlanResolver<'_> {
         let ctes: Vec<_> = ctes
             .into_iter()
             .rev() // Reverse to keep last occurrence
-            .filter(|(name, _)| seen_names.insert(name.clone()))
+            .filter(|cte| seen_names.insert(cte.name.clone()))
             .collect::<Vec<_>>()
             .into_iter()
             .rev() // Reverse back to original order
@@ -143,12 +177,14 @@ impl PlanResolver<'_> {
         let state = scope.state();
         // The CTEs that the query's references read one computation of, in their order.
         let mut materialized = vec![];
-        for (name, query) in ctes.into_iter() {
-            let reference = self.resolve_table_reference(&spec::ObjectName::bare(name.clone()))?;
+        for cte in ctes.into_iter() {
+            let reference =
+                self.resolve_table_reference(&spec::ObjectName::bare(cte.name.clone()))?;
             let plan = if recursive {
-                self.resolve_recursive_query_plan(query, state).await?
+                self.resolve_recursive_cte(cte, reference.clone(), state)
+                    .await?
             } else {
-                self.resolve_query_plan(query, state).await?
+                self.resolve_query_plan(cte.query, state).await?
             };
             let plan = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
                 Arc::new(plan),
@@ -162,7 +198,13 @@ impl PlanResolver<'_> {
             }
             state.insert_cte_info(reference, cte);
         }
-        let mut plan = self.resolve_query_plan(input, state).await?;
+        let mut plan = match recursion {
+            Some(recursion) => {
+                self.resolve_recursive_definition(input, recursion, state)
+                    .await?
+            }
+            None => self.resolve_query_plan(input, state).await?,
+        };
         // A later CTE may read an earlier one, so the earlier one declares around it.
         for (id, name, body) in materialized.into_iter().rev() {
             plan = materialized_cte::declare(plan, id, &name, body)?;

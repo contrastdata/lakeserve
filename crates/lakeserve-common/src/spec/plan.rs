@@ -53,6 +53,17 @@ impl QueryPlan {
     }
 }
 
+/// A CTE of a `WITH` clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommonTableExpression {
+    pub name: Identifier,
+    pub query: QueryPlan,
+    /// `MAX RECURSION LEVEL`, which only a `WITH RECURSIVE` clause has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_recursion_level: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandPlan {
@@ -288,7 +299,7 @@ pub enum QueryNode {
     WithCtes {
         input: Box<QueryPlan>,
         recursive: bool,
-        ctes: Vec<(Identifier, QueryPlan)>,
+        ctes: Vec<CommonTableExpression>,
     },
     NamedWindows {
         input: Box<QueryPlan>,

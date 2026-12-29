@@ -38,3 +38,7 @@ required-features = ["mimalloc"]
 [[test]]
 name = "mimalloc"
 required-features = ["mimalloc"]
+
+[[test]]
+name = "returned"
+required-features = ["mimalloc"]

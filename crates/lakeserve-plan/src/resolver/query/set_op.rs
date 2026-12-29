@@ -27,6 +27,36 @@ use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_tim
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
+/// What a set operation does with its inputs.
+#[derive(Debug)]
+pub(super) struct SetOperator {
+    pub(super) set_op_type: spec::SetOpType,
+    pub(super) is_all: bool,
+    by_name: bool,
+    allow_missing_columns: bool,
+}
+
+impl SetOperator {
+    /// The inputs of a set operation, and what it does with them.
+    pub(super) fn of(op: spec::SetOperation) -> (spec::QueryPlan, spec::QueryPlan, Self) {
+        let spec::SetOperation {
+            left,
+            right,
+            set_op_type,
+            is_all,
+            by_name,
+            allow_missing_columns,
+        } = op;
+        let operator = Self {
+            set_op_type,
+            is_all,
+            by_name,
+            allow_missing_columns,
+        };
+        (*left, *right, operator)
+    }
+}
+
 impl PlanResolver<'_> {
     /// Align nested structs by name before UNION type coercion. The null parent
     /// remains null rather than becoming a non-null struct of null children.
@@ -98,18 +128,28 @@ impl PlanResolver<'_> {
         op: spec::SetOperation,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        let (left, right, operator) = SetOperator::of(op);
+        let left = self.resolve_query_plan(left, state).await?;
+        let right = self.resolve_query_plan(right, state).await?;
+        self.combine_query_set_operation(left, right, operator, state)
+    }
+
+    /// The set operation of two resolved inputs.
+    pub(super) fn combine_query_set_operation(
+        &self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+        operator: SetOperator,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
         use spec::SetOpType;
 
-        let spec::SetOperation {
-            left,
-            right,
+        let SetOperator {
             set_op_type,
             is_all,
             by_name,
             allow_missing_columns,
-        } = op;
-        let left = self.resolve_query_plan(*left, state).await?;
-        let right = self.resolve_query_plan(*right, state).await?;
+        } = operator;
         match set_op_type {
             SetOpType::Union => {
                 let (left, right) = if by_name {
@@ -250,31 +290,8 @@ impl PlanResolver<'_> {
                         })
                     })
                     .collect::<PlanResult<Vec<_>>>()?;
-                let coerce = |plan: LogicalPlan| -> PlanResult<LogicalPlan> {
-                    let exprs = plan
-                        .schema()
-                        .columns()
-                        .into_iter()
-                        .zip(&types)
-                        .map(|(column, data_type)| {
-                            let value = Expr::Column(column.clone());
-                            let source_type = value.get_type(plan.schema())?;
-                            let value = self
-                                .rewrite_set_operation_temporal_cast(
-                                    &value,
-                                    &source_type,
-                                    data_type,
-                                    0,
-                                )?
-                                .unwrap_or(value)
-                                .cast_to(data_type, plan.schema())?;
-                            Ok(value.alias_qualified(column.relation, column.name))
-                        })
-                        .collect::<PlanResult<Vec<_>>>()?;
-                    Ok(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
-                };
-                let left = coerce(left)?;
-                let right = coerce(right)?;
+                let left = self.cast_set_operation_input(left, &types)?;
+                let right = self.cast_set_operation_input(right, &types)?;
 
                 let mut join_keys = left
                     .schema()
@@ -370,6 +387,30 @@ impl PlanResolver<'_> {
                 Ok(plan)
             }
         }
+    }
+
+    /// Casts the columns of an input of a set operation to the types of the operation.
+    pub(super) fn cast_set_operation_input(
+        &self,
+        plan: LogicalPlan,
+        types: &[DataType],
+    ) -> PlanResult<LogicalPlan> {
+        let exprs = plan
+            .schema()
+            .columns()
+            .into_iter()
+            .zip(types)
+            .map(|(column, data_type)| {
+                let value = Expr::Column(column.clone());
+                let source_type = value.get_type(plan.schema())?;
+                let value = self
+                    .rewrite_set_operation_temporal_cast(&value, &source_type, data_type, 0)?
+                    .unwrap_or(value)
+                    .cast_to(data_type, plan.schema())?;
+                Ok(value.alias_qualified(column.relation, column.name))
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
+        Ok(LogicalPlanBuilder::from(plan).project(exprs)?.build()?)
     }
 
     /// Rewrite only the temporal conversions that differ from Arrow's cast.
