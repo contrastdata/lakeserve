@@ -586,6 +586,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Phrase searches on a [text index](docs/iceberg.md#text-indexes) whose words are about equally
+  common read the positions of the words faster. The position reader added up the counts of up
+  to 127 other rows for every row it checked.
+
 - Joins with a large table take less CPU time on x86-64 servers that have AVX2, as nearly all do.
   Scans check each row's join key against a small filter of the other side's keys, which took
   about a sixth of the CPU time of a TPC-H run and now takes a third of that. On one server,
