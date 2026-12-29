@@ -944,13 +944,14 @@ mod tests {
 
     /// A grouping of `fact_rows` rows of keys 0 to 199,999, joined with the dimension rows of
     /// `dimension_rows` whose `kind` is 7, one in 20,000: whether a copy of their keys reduces the
-    /// grouped rows.
-    fn reduces_grouped_fact(dimension_rows: usize, fact_rows: usize) -> Result<bool> {
+    /// grouped rows. If the key is `cast`, a projection over the fact's scan computes it.
+    fn reduces_grouped_fact(dimension_rows: usize, fact_rows: usize, cast: bool) -> Result<bool> {
         use datafusion::common::stats::Precision;
         use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
         use datafusion::datasource::listing::PartitionedFile;
         use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
         use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_expr::expressions::CastExpr;
         use datafusion::physical_expr::expressions::{Literal, binary};
 
         let scan = |file: &str, rows: usize, columns: &[(&str, i64)]| {
@@ -995,7 +996,14 @@ mod tests {
         )?;
         let dimension: Arc<dyn ExecutionPlan> =
             Arc::new(FilterExec::try_new(predicate, dimension)?);
-        let fact = scan("f", fact_rows, &[("id", 199_999)]);
+        let mut fact = scan("f", fact_rows, &[("id", 199_999)]);
+        if cast {
+            let key = CastExpr::new(column(&fact, 0), DataType::Int64, None);
+            fact = Arc::new(ProjectionExec::try_new(
+                [ProjectionExpr::new(Arc::new(key), "id")],
+                fact,
+            )?);
+        }
         let group: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
             AggregateMode::Single,
             PhysicalGroupBy::new_single(vec![(column(&fact, 0), "id".to_string())]),
@@ -1033,10 +1041,12 @@ mod tests {
     fn a_dimension_of_any_size_reduces_a_fact_that_repays_its_scan() -> Result<()> {
         // A dimension of more rows than a collected join builds from, of which the filter keeps
         // 10, reduces 10 million grouped rows.
-        assert!(reduces_grouped_fact(200_000, 10_000_000)?);
+        assert!(reduces_grouped_fact(200_000, 10_000_000, false)?);
         // Scanning 200 million dimension rows to reduce the same grouping costs more than it
         // saves.
-        assert!(!reduces_grouped_fact(200_000_000, 10_000_000)?);
+        assert!(!reduces_grouped_fact(200_000_000, 10_000_000, false)?);
+        // A key computed over the scan is filtered above the projection.
+        assert!(reduces_grouped_fact(200_000, 10_000_000, true)?);
         Ok(())
     }
 
