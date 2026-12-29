@@ -481,6 +481,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- When planning an Iceberg scan and sampling its filter need the same part of a Parquet
+  footer at the same time, the disk block cache can fetch it once, even on the first read
+  of that file. This saves requests to object storage.
+
 - Small queries take less CPU time. With `lakeserve.reuse.enabled`, planning wrote all of a
   session's 300 or so options as text up to twice for each scan of an Iceberg table. On a
   cluster, the coordinator and the workers did so again for each query, and the workers

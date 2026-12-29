@@ -1739,6 +1739,159 @@ fn hold_completions(cache: &BlockCache) -> tokio::sync::SemaphorePermit<'_> {
     held
 }
 
+#[tokio::test(start_paused = true)]
+async fn cold_probes_arriving_after_headers_share_the_body() {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    let (mut store, data) = store(SLICE_SIZE as usize).await;
+    store.cached.inner = Arc::new(ThrottledStore::new(
+        Arc::clone(&store.counted),
+        ThrottleConfig {
+            wait_get_per_byte: std::time::Duration::from_micros(1),
+            ..Default::default()
+        },
+    ));
+    let path = Path::from("f");
+    let mut first = store.get_opts(&path, probe(16..40));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert_eq!(store.requests(), 1);
+    let next = store.get_opts(&path, probe(0..88));
+    let (a, b) = futures::try_join!(first, next).unwrap();
+    assert_eq!(&a.bytes().await.unwrap()[..], &data[16..40]);
+    assert_eq!(&b.bytes().await.unwrap()[..], &data[..88]);
+    assert_eq!(store.requests(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_cold_probes_can_be_retried() {
+    let (store, data) = slow_store().await;
+    let path = Path::from("missing");
+    let (a, b) = futures::join!(
+        store.get_opts(&path, probe(0..4)),
+        store.get_opts(&path, probe(4..8))
+    );
+    for result in [a, b] {
+        assert!(matches!(result, Err(object_store::Error::NotFound { .. })));
+    }
+    store.objects.put(&path, data.clone().into()).await.unwrap();
+    let bytes = store
+        .get_opts(&path, probe(0..4))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], &data[..4]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_probe_waiters_recheck_the_object_version() {
+    let (store, _) = slow_store().await;
+    let path = Path::from("f");
+    let mut first = store.get_opts(&path, probe(0..123));
+    let mut next = store.get_opts(&path, probe(64..128));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut next).is_pending());
+    first.await.unwrap().bytes().await.unwrap();
+    // Replace the object before the waiter sees the first read's result.
+    store.put(&path, vec![42; 256].into()).await.unwrap();
+    let bytes = next.await.unwrap().bytes().await.unwrap();
+    assert_eq!(&bytes[..], &[42; 64]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_probes_without_fill_do_not_hold_up_other_readers() {
+    let (store, data) = slow_store().await;
+    let path = Path::from("f");
+    let skip = store.without_fill();
+    let mut read = skip.get_opts(&path, probe(0..123));
+    assert!(futures::poll!(&mut read).is_pending());
+    let next = store.get_opts(&path, probe(64..128));
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(1), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], &data[64..128]);
+    assert_eq!(
+        &read.await.unwrap().bytes().await.unwrap()[..],
+        &data[..123]
+    );
+    assert_eq!(store.requests(), 2);
+}
+
+/// Delay the store's response so the reads overlap even with an in-memory store.
+async fn slow_store() -> (TestStore, Vec<u8>) {
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    let (mut store, data) = store(2 * SLICE_SIZE as usize).await;
+    store.cached.inner = Arc::new(ThrottledStore::new(
+        Arc::clone(&store.counted),
+        ThrottleConfig {
+            wait_get_per_call: std::time::Duration::from_millis(10),
+            ..Default::default()
+        },
+    ));
+    (store, data)
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_probes_of_the_same_slices_share_one_request() {
+    use lakeserve_common_datafusion::scan::MetadataReads;
+
+    let (store, data) = slow_store().await;
+    let path = Path::from("f");
+    let probes = MetadataReads::new(Arc::new(store.cached.clone()));
+    // The planner and the filter sample need different parts of the same footer.
+    let reads =
+        try_join_all((0..8).map(|i| probes.get_range(&path, SLICE_SIZE + i..2 * SLICE_SIZE)));
+    for (i, bytes) in reads.await.unwrap().into_iter().enumerate() {
+        assert_eq!(&bytes[..], &data[SLICE_SIZE as usize + i..]);
+    }
+    assert_eq!(store.requests(), 1);
+    assert_eq!(store.counters.snapshot().get_bytes, SLICE_SIZE);
+    read(&store, &data, SLICE_SIZE..2 * SLICE_SIZE).await;
+    assert_eq!(store.requests(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_the_first_cold_probe_releases_its_waiters() {
+    let (store, data) = slow_store().await;
+    let path = Path::from("f");
+    let mut first = store.get_opts(&path, probe(0..123));
+    let mut next = store.get_opts(&path, probe(64..128));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut next).is_pending());
+    drop(first);
+    let bytes = next.await.unwrap().bytes().await.unwrap();
+    assert_eq!(&bytes[..], &data[64..128]);
+    assert_eq!(store.requests(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_probes_of_different_slices_do_not_wait_for_each_other() {
+    let (store, data) = slow_store().await;
+    let path = Path::from("f");
+    let mut first = store.get_opts(&path, probe(0..123));
+    assert!(futures::poll!(&mut first).is_pending());
+    // Leave the first read unpolled while the second finishes.
+    let next = store.get_opts(&path, probe(SLICE_SIZE..2 * SLICE_SIZE));
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(1), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], &data[SLICE_SIZE as usize..]);
+    assert_eq!(
+        &first.await.unwrap().bytes().await.unwrap()[..],
+        &data[..123]
+    );
+    assert_eq!(store.requests(), 2);
+}
+
 #[test]
 fn concurrent_metadata_probes_share_slices_without_completing_data_blocks() {
     use lakeserve_common_datafusion::scan::MetadataReads;
