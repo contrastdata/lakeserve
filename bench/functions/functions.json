@@ -10,6 +10,9 @@
     ["json_array_length", "json_array_length(get_json_object(j,'$.tags'))"],
     ["json_object_keys", "size(json_object_keys(j))"],
     ["parse_json", "to_json(parse_json(j))"],
+    ["parse_json_only", "is_variant_null(parse_json(j))"],
+    ["parse_json_list", "to_json(parse_json(concat('[',j,',',j,',',j,',',j,']')))"],
+    ["try_parse_json_bad", "is_variant_null(try_parse_json(substr(j,1,length(j)-1)))"],
     ["variant_get", "variant_get(parse_json(j),'$.score','double')"]
   ],
   "csv_xml": [
@@ -89,7 +92,8 @@
     ["is_valid_utf8", "is_valid_utf8(s)"],
     ["luhn_check", "luhn_check(n)"],
     ["quote", "quote(s)"],
-    ["split_regex", "size(split(w,'\\\\s+'))"]
+    ["split_regex", "size(split(w,'\\\\s+'))"],
+    ["regexp_count", "regexp_count(w,'[a-z]+')"]
   ],
   "hash": [
     ["md5", "md5(s)"],
