@@ -6,7 +6,7 @@ use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_expr::{EmitTo, GroupsAccumulator};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::apply_filter_as_nulls;
 
-use crate::scalar::normalize_float_keys::canonical_ordering_floats;
+use crate::scalar::normalize_float_keys::normalize;
 
 // Each converter owns its row format. Partial states are decoded to Arrow
 // values before exchange and encoded by the receiving accumulator on merge.
@@ -120,7 +120,7 @@ impl GroupsAccumulator for GroupedExtrema {
         filter: Option<&BooleanArray>,
         total: usize,
     ) -> Result<()> {
-        let key = canonical_ordering_floats(&values[1])?;
+        let key = normalize(&values[1])?;
         self.winners.resize_with(total, || None);
         let rows = groups.iter().copied().enumerate().filter(|&(i, _)| {
             key.is_valid(i) && filter.is_none_or(|f| f.is_valid(i) && f.value(i))

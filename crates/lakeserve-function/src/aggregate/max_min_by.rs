@@ -26,7 +26,7 @@ use self::owned::owned_scalar;
 
 fn canonical_ordering(array: &ArrayRef) -> Result<ArrayRef, DataFusionError> {
     if matches!(array.data_type(), DataType::Struct(_)) {
-        crate::scalar::normalize_float_keys::canonical_ordering_floats(array)
+        crate::scalar::normalize_float_keys::normalize(array)
     } else {
         Ok(array.clone())
     }

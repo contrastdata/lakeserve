@@ -248,6 +248,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `(a, 1, NULL)` and `(a, NULL, 1)` do.
 - Shared Arrow allocations count once per buffered statement. Large Arrow IPC requests
   could hit the insert memory limit even when the retained rows fit in the buffer.
+- A window `ORDER BY` a date with a `RANGE` frame of days, as in `RANGE BETWEEN INTERVAL 7 DAYS
+  PRECEDING AND CURRENT ROW` or `RANGE BETWEEN 7 PRECEDING ...`, ignored the bound, so that a
+  rolling sum returned a running total. Frames over timestamps and of months were right. An offset
+  that the ordering column does not take fails instead of being ignored.
+
+- Windows take `0.0` and `-0.0` for equal in `PARTITION BY` and `ORDER BY`, and a NaN from a
+  calculation, whose sign bit may be set, for any other NaN, as `GROUP BY` does.
+
 - A full insert group now observes the maintenance delay even when the table has no
   explicit batch timer. Inserts under file pressure also schedule an earlier maintenance
   check for that table. If a table writer exits unexpectedly, its active group reports

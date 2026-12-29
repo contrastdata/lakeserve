@@ -12,7 +12,7 @@ use datafusion_common::{Result, exec_err};
 use datafusion_expr::{EmitTo, GroupsAccumulator};
 use smallvec::SmallVec;
 
-use crate::scalar::normalize_float_keys::canonical_ordering_floats;
+use crate::scalar::normalize_float_keys::normalize;
 
 struct Entry {
     bytes: Box<[u8]>,
@@ -156,7 +156,7 @@ impl GroupsAccumulator for GroupedTopK {
         total: usize,
     ) -> Result<()> {
         self.groups.resize_with(total, Group::new);
-        let key = canonical_ordering_floats(&values[1])?;
+        let key = normalize(&values[1])?;
         let keys = self.key.convert_columns(std::slice::from_ref(&key))?;
         let payloads = self.value.convert_columns(&values[..1])?;
         for (row, &group) in groups.iter().enumerate() {
@@ -216,7 +216,7 @@ impl GroupsAccumulator for GroupedTopK {
         values: &[ArrayRef],
         filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
-        let key = canonical_ordering_floats(&values[1])?;
+        let key = normalize(&values[1])?;
         let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(1, key.len()));
         let nulls = if filter.is_none() {
             key.nulls().cloned()

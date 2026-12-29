@@ -1,15 +1,18 @@
 use std::cmp::Ordering;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, IntervalDayTime};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::simplify::SimplifyContextBuilder;
-use datafusion_expr::{ExprSchemable, WindowFrame, WindowFrameBound, WindowFrameUnits, expr};
+use datafusion_expr::{
+    Expr, ExprSchemable, ScalarUDF, WindowFrame, WindowFrameBound, WindowFrameUnits, expr,
+};
 use lakeserve_common::spec::{self};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
+use lakeserve_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, WinFunctionInput};
@@ -51,11 +54,22 @@ impl PlanResolver<'_> {
         }
         let partition_by = self
             .resolve_expressions(partition_by, schema, state)
-            .await?;
+            .await?
+            .into_iter()
+            .map(|expr| normalize_float_key(expr, schema))
+            .collect::<PlanResult<Vec<_>>>()?;
         // Spark treats literals as constants in ORDER BY window definition
         let sorts = self
             .resolve_sort_orders(order_by, false, schema, state)
-            .await?;
+            .await?
+            .into_iter()
+            .map(|sort| {
+                Ok(expr::Sort {
+                    expr: normalize_float_key(sort.expr, schema)?,
+                    ..sort
+                })
+            })
+            .collect::<PlanResult<Vec<_>>>()?;
         let window_frame = if let Some(frame) = frame {
             self.resolve_window_frame(frame, &sorts, schema, state)
                 .await?
@@ -296,25 +310,12 @@ impl PlanResolver<'_> {
             }
             spec::WindowFrameBoundary::Preceding(expr) => {
                 let value = self.resolve_window_boundary(*expr, schema, state).await?;
-                // Cast numeric boundaries to match the ORDER BY type.
-                // Non-numeric boundaries (e.g. INTERVAL for TIMESTAMP ORDER BY) are left as-is
-                // since DataFusion handles interval arithmetic directly.
-                let data_type = get_order_by_type()?;
-                let value = if data_type.is_numeric() {
-                    value.cast_to(&data_type)?
-                } else {
-                    value
-                };
+                let value = range_offset(value, &get_order_by_type()?)?;
                 Ok(WindowFrameBound::Preceding(value))
             }
             spec::WindowFrameBoundary::Following(expr) => {
                 let value = self.resolve_window_boundary(*expr, schema, state).await?;
-                let data_type = get_order_by_type()?;
-                let value = if data_type.is_numeric() {
-                    value.cast_to(&data_type)?
-                } else {
-                    value
-                };
+                let value = range_offset(value, &get_order_by_type()?)?;
                 Ok(WindowFrameBound::Following(value))
             }
             spec::WindowFrameBoundary::Value(expr) => {
@@ -322,13 +323,8 @@ impl PlanResolver<'_> {
                 if value.is_null() {
                     Err(PlanError::invalid("window boundary value cannot be null"))
                 } else {
-                    let data_type = get_order_by_type()?;
-                    let value = if data_type.is_numeric() {
-                        value.cast_to(&data_type)?
-                    } else {
-                        value
-                    };
-                    let zero = ScalarValue::new_zero(&data_type)?;
+                    let value = range_offset(value, &get_order_by_type()?)?;
+                    let zero = ScalarValue::new_zero(&value.data_type())?;
                     match value.partial_cmp(&zero) {
                         None => Err(PlanError::invalid(
                             "cannot compare window boundary value with zero",
@@ -343,5 +339,61 @@ impl PlanResolver<'_> {
                 }
             }
         }
+    }
+}
+
+/// `value` as an offset from an ORDER BY key of type `order_by` in a RANGE frame. The execution
+/// takes an offset that it cannot add to the key for an overflow, and so for no bound at all.
+fn range_offset(value: ScalarValue, order_by: &DataType) -> PlanResult<ScalarValue> {
+    const MICROSECONDS_PER_DAY: i64 = 24 * 60 * 60 * 1_000_000;
+
+    let offset_type = value.data_type();
+    let invalid = || {
+        PlanError::analysis(format!(
+            "[DATATYPE_MISMATCH.RANGE_FRAME_INVALID_TYPE] The data type of the RANGE frame's \
+             ORDER BY expression, {order_by}, does not take an offset of type {offset_type}."
+        ))
+    };
+    match order_by {
+        order_by if order_by.is_numeric() && (value.is_null() || offset_type.is_numeric()) => {
+            Ok(value.cast_to(order_by)?)
+        }
+        DataType::Date32 | DataType::Date64 => {
+            let days = match &value {
+                ScalarValue::IntervalYearMonth(Some(_)) => return Ok(value),
+                ScalarValue::DurationMicrosecond(Some(x)) if x % MICROSECONDS_PER_DAY == 0 => {
+                    x / MICROSECONDS_PER_DAY
+                }
+                ScalarValue::IntervalDayTime(Some(x)) if x.milliseconds == 0 => i64::from(x.days),
+                ScalarValue::IntervalMonthDayNano(Some(x)) if x.nanoseconds == 0 => {
+                    return Ok(value);
+                }
+                value if offset_type.is_integer() => match value.cast_to(&DataType::Int64)? {
+                    ScalarValue::Int64(Some(days)) => days,
+                    _ => return Err(invalid()),
+                },
+                _ => return Err(invalid()),
+            };
+            let days = i32::try_from(days).map_err(|_| invalid())?;
+            Ok(ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(
+                days, 0,
+            ))))
+        }
+        DataType::Timestamp(_, _)
+            if !value.is_null()
+                && matches!(offset_type, DataType::Duration(_) | DataType::Interval(_)) =>
+        {
+            Ok(value)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// `key` with its floating-point zeros and NaNs alike, as Spark compares the keys of windows.
+fn normalize_float_key(key: Expr, schema: &DFSchemaRef) -> PlanResult<Expr> {
+    if NormalizeFloatKeys::has_float(&key.get_type(schema)?) {
+        Ok(ScalarUDF::from(NormalizeFloatKeys::new()).call(vec![key]))
+    } else {
+        Ok(key)
     }
 }

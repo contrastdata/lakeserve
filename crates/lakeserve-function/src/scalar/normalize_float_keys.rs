@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, MapArray, StructArray, make_array};
 use arrow::datatypes::{DataType, FieldRef};
-use datafusion_common::float_semantics::{normalize_floats, normalize_floats_for_equality};
+use datafusion_common::float_semantics::normalize_floats_for_equality;
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 
-/// Normalize signed-zero comparison keys without changing selected raw values.
+/// Normalizes the zeros and NaNs of comparison keys, as Spark's `NormalizeNaNAndZero` does, without
+/// changing selected raw values. The sign of a computed NaN is up to the processor.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct NormalizeFloatKeys {
     signature: Signature,
@@ -90,25 +91,17 @@ impl ScalarUDFImpl for NormalizeFloatKeys {
     }
 }
 
-fn normalize(array: &ArrayRef) -> Result<ArrayRef> {
-    normalize_with(array, normalize_floats)
-}
-
-pub(crate) fn canonical_ordering_floats(array: &ArrayRef) -> Result<ArrayRef> {
-    normalize_with(array, normalize_floats_for_equality)
-}
-
-fn normalize_with(array: &ArrayRef, leaf: fn(&ArrayRef) -> ArrayRef) -> Result<ArrayRef> {
+pub(crate) fn normalize(array: &ArrayRef) -> Result<ArrayRef> {
     if !NormalizeFloatKeys::has_float(array.data_type()) {
         return Ok(Arc::clone(array));
     }
     if array.data_type().is_floating() {
-        return Ok(leaf(array));
+        return Ok(normalize_floats_for_equality(array));
     }
     if let DataType::Map(field, sorted) = array.data_type() {
         // Spark's recursive normalization preserves map keys and normalizes values.
         let map = array.as_map();
-        let values = normalize_with(map.values(), leaf)?;
+        let values = normalize(map.values())?;
         if Arc::ptr_eq(map.values(), &values) {
             return Ok(Arc::clone(array));
         }
@@ -134,7 +127,7 @@ fn normalize_with(array: &ArrayRef, leaf: fn(&ArrayRef) -> ArrayRef) -> Result<A
         .iter()
         .map(|child| {
             let child = make_array(child.clone());
-            let normalized = normalize_with(&child, leaf)?;
+            let normalized = normalize(&child)?;
             changed |= !Arc::ptr_eq(&child, &normalized);
             Ok(normalized.to_data())
         })
@@ -159,7 +152,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_zeros_without_changing_nan_bits_or_nulls() -> Result<()> {
+    fn normalizes_zeros_and_nans_but_not_nulls() -> Result<()> {
         let values: ArrayRef = Arc::new(Float64Array::from(vec![
             Some(-0.0),
             Some(0.0),
@@ -171,8 +164,8 @@ mod tests {
         let result = result.as_primitive::<Float64Type>();
         assert_eq!(result.value(0).to_bits(), 0);
         assert_eq!(result.value(1).to_bits(), 0);
-        assert_eq!(result.value(2).to_bits(), 0x7ff0_0000_0000_0001);
-        assert_eq!(result.value(3).to_bits(), 0xfff8_0000_0000_0042);
+        assert_eq!(result.value(2).to_bits(), f64::NAN.to_bits());
+        assert_eq!(result.value(3).to_bits(), f64::NAN.to_bits());
         assert!(result.is_null(4));
         let single: ArrayRef =
             Arc::new(Float32Array::from(vec![-0.0, f32::from_bits(0x7f80_0001)]));
@@ -180,7 +173,7 @@ mod tests {
         assert_eq!(result.as_primitive::<Float32Type>().value(0).to_bits(), 0);
         assert_eq!(
             result.as_primitive::<Float32Type>().value(1).to_bits(),
-            0x7f80_0001
+            f32::NAN.to_bits()
         );
         Ok(())
     }
@@ -197,8 +190,8 @@ mod tests {
         ));
         let canonical = normalize(&raw)?;
         let canonical = canonical.as_primitive::<Float64Type>();
-        assert_eq!(canonical.value(0).to_bits(), bits[0]);
-        assert_eq!(canonical.value(1).to_bits(), bits[1]);
+        assert_eq!(canonical.value(0).to_bits(), f64::NAN.to_bits());
+        assert_eq!(canonical.value(1).to_bits(), f64::NAN.to_bits());
         assert_eq!(canonical.value(2).to_bits(), 0);
         for (index, bits) in bits.into_iter().enumerate() {
             assert_eq!(
@@ -241,7 +234,7 @@ mod tests {
         let first = first.as_primitive::<Float64Type>();
         assert_eq!(first.value(0).to_bits(), 0);
         assert!(first.is_null(1));
-        assert_eq!(first.value(2).to_bits(), 0x7ff0_0000_0000_0001);
+        assert_eq!(first.value(2).to_bits(), f64::NAN.to_bits());
         assert!(list.is_null(1));
         assert!(list.value(2).is_empty());
         Ok(())
