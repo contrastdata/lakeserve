@@ -1,21 +1,46 @@
 //! Join keys that are cast to a wider type, such as an `INT` key joined with a `BIGINT` one.
 //!
 //! The planner computes such a key in a projection under its join. Above other joins, that
-//! projection hides them from the reorder, which only sees through projections of plain columns: the
-//! joins below it stay in the order they were written in, whatever they keep. [`lower_key_casts`]
-//! computes the key at the relation its column comes from instead, so the reorder sees the joins as
+//! projection hides them from the rules that move joins, which only see through projections of
+//! plain columns: semi joins stay above the inner joins they could reduce, and the join reorder
+//! leaves the joins below in the order they were written in, whatever they keep. [`LowerKeyCasts`]
+//! computes the key at the relation its column comes from instead, so those rules see the joins as
 //! if the column had the wider type.
 
 use std::sync::Arc;
 
 use datafusion::common::JoinType;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::config::ConfigOptions;
 use datafusion::error::Result;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+
+use crate::PhysicalOptimizerRule;
+
+#[derive(Debug, Default)]
+pub struct LowerKeyCasts;
+
+impl PhysicalOptimizerRule for LowerKeyCasts {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        lower_key_casts(plan)
+    }
+
+    fn name(&self) -> &str {
+        "LowerKeyCasts"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
 
 /// A cast of a column that keeps every value apart and in order, and cannot fail: it may run on
 /// rows that a join would have dropped.
@@ -43,24 +68,46 @@ impl<'a> KeyCast<'a> {
     }
 }
 
-fn inner_join(plan: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
-    plan.downcast_ref::<HashJoinExec>()
-        .filter(|join| *join.join_type() == JoinType::Inner)
+/// `plan` if it is a join that a cast of one of its columns can be computed below: an inner join,
+/// or a semi or anti join, which returns rows of one input as they are.
+fn passed_join(plan: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
+    plan.downcast_ref::<HashJoinExec>().filter(|join| {
+        matches!(
+            join.join_type(),
+            JoinType::Inner
+                | JoinType::LeftSemi
+                | JoinType::LeftAnti
+                | JoinType::RightSemi
+                | JoinType::RightAnti
+        )
+    })
 }
 
-/// Whether `plan` is an inner join below any projections.
-fn over_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    match plan.downcast_ref::<ProjectionExec>() {
-        Some(projection) => over_join(projection.input()),
-        None => inner_join(plan).is_some(),
+/// The input of `join`, a [`passed_join`], and its column that is column `index` of the join's
+/// rows before its projection.
+fn source_of(join: &HashJoinExec, index: usize) -> (usize, usize) {
+    let left = join.left().schema().fields().len();
+    match join.join_type() {
+        JoinType::LeftSemi | JoinType::LeftAnti => (0, index),
+        JoinType::RightSemi | JoinType::RightAnti => (1, index),
+        _ if index < left => (0, index),
+        _ => (1, index - left),
     }
 }
 
-/// `plan` with the casts that its inner joins compute for their keys above other inner joins
-/// computed below those. The output of `plan` stays as it is.
-pub(super) fn lower_key_casts(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+/// Whether `plan` is a [`passed_join`] below any projections.
+fn over_join(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    match plan.downcast_ref::<ProjectionExec>() {
+        Some(projection) => over_join(projection.input()),
+        None => passed_join(plan).is_some(),
+    }
+}
+
+/// `plan` with the casts that its joins compute for their keys above other joins computed below
+/// those. The output of `plan` stays as it is.
+fn lower_key_casts(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     plan.transform_down(|node| {
-        let Some(join) = inner_join(&node) else {
+        let Some(join) = node.downcast_ref::<HashJoinExec>() else {
             return Ok(Transformed::no(node));
         };
         let mut left = Arc::clone(join.left());
@@ -85,21 +132,16 @@ pub(super) fn lower_key_casts(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Ex
     .map(|transformed| transformed.data)
 }
 
-/// `plan`, with the same output, if its column `index` is a cast computed above an inner join and
-/// is now computed below it.
+/// `plan`, with the same output, if its column `index` is a cast computed above a join and is now
+/// computed below it.
 fn lower_key(
     plan: &Arc<dyn ExecutionPlan>,
     index: usize,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    if let Some(join) = inner_join(plan) {
+    if let Some(join) = passed_join(plan) {
         let index = join.projection.as_ref().map_or(index, |out| out[index]);
-        let width = join.left().schema().fields().len();
         let mut children = [Arc::clone(join.left()), Arc::clone(join.right())];
-        let (side, index) = if index < width {
-            (0, index)
-        } else {
-            (1, index - width)
-        };
+        let (side, index) = source_of(join, index);
         let Some(child) = lower_key(&children[side], index)? else {
             return Ok(None);
         };
@@ -134,37 +176,39 @@ fn lower_key(
 }
 
 /// `plan` with `key`'s cast of its column `column` among its columns, after those it has, and the
-/// cast's index: computed below the inner joins of `plan`, and once if it already is.
+/// cast's index: computed below the joins of `plan`, and once if it already is.
 fn with_cast(
     plan: &Arc<dyn ExecutionPlan>,
     key: &KeyCast<'_>,
     column: usize,
     name: &str,
 ) -> Result<(Arc<dyn ExecutionPlan>, usize)> {
-    if let Some(join) = inner_join(plan) {
-        let width = join.left().schema().fields().len();
-        let all = width + join.right().schema().fields().len();
+    if let Some(join) = passed_join(plan) {
+        let inner = *join.join_type() == JoinType::Inner;
+        let mut children = [Arc::clone(join.left()), Arc::clone(join.right())];
+        let widths = children
+            .each_ref()
+            .map(|child| child.schema().fields().len());
+        let (side, source) = match &join.projection {
+            Some(output) => source_of(join, output[column]),
+            None => source_of(join, column),
+        };
         let mut output = match &join.projection {
             Some(output) => output.to_vec(),
-            None => (0..all).collect(),
+            None if inner => (0..widths[0] + widths[1]).collect(),
+            None => (0..widths[side]).collect(),
         };
-        let source = output[column];
-        let mut children = [Arc::clone(join.left()), Arc::clone(join.right())];
-        let cast = if source < width {
-            let (left, cast) = with_cast(&children[0], key, source, name)?;
-            let added = left.schema().fields().len() - width;
-            for index in &mut output {
-                if *index >= width {
-                    *index += added;
-                }
+        let (child, mut cast) = with_cast(&children[side], key, source, name)?;
+        if inner && side == 0 {
+            // The right input's columns come after the left's, which are now more.
+            let added = child.schema().fields().len() - widths[0];
+            for index in output.iter_mut().filter(|index| **index >= widths[0]) {
+                *index += added;
             }
-            children[0] = left;
-            cast
-        } else {
-            let (right, cast) = with_cast(&children[1], key, source - width, name)?;
-            children[1] = right;
-            width + cast
-        };
+        } else if inner {
+            cast += widths[0];
+        }
+        children[side] = child;
         let index = output.iter().position(|&index| index == cast);
         let index = index.unwrap_or_else(|| {
             output.push(cast);
@@ -249,13 +293,23 @@ mod tests {
         on: (&str, &str),
         projection: Option<Vec<usize>>,
     ) -> Arc<dyn ExecutionPlan> {
+        join_of(JoinType::Inner, left, right, on, projection)
+    }
+
+    fn join_of(
+        join_type: JoinType,
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        on: (&str, &str),
+        projection: Option<Vec<usize>>,
+    ) -> Arc<dyn ExecutionPlan> {
         let on = vec![(column(&left, on.0), column(&right, on.1))];
         let join = HashJoinExec::try_new(
             left,
             right,
             on,
             None,
-            &JoinType::Inner,
+            &join_type,
             projection,
             PartitionMode::CollectLeft,
             NullEquality::NullEqualsNothing,
@@ -357,6 +411,40 @@ mod tests {
                 let three = join(three, dimension("z", 3), ("cast_c", "z"), None);
                 assert_eq!(casts(&three), (2, 3));
                 check(three, (0, 3)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_of_semi_joins_are_cast_below_the_joins() {
+        let semi = |join_type, plan, key: &str, projection| {
+            let plan = cast(plan, key, DataType::Int64);
+            let key = format!("cast_{key}");
+            match join_type {
+                JoinType::LeftSemi | JoinType::LeftAnti => {
+                    join_of(join_type, plan, dimension("y", 2), (&key, "y"), projection)
+                }
+                _ => join_of(join_type, dimension("y", 2), plan, ("y", &key), projection),
+            }
+        };
+        for join_type in [
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+        ] {
+            for projection in [None, Some(vec![2, 4, 1])] {
+                // Below an inner join, and below another semi join above it.
+                let plan = cast(fact(), "a", DataType::Int64);
+                let plan = join(plan, dimension("x", 3), ("cast_a", "x"), None);
+                let plan = semi(join_type, plan, "b", projection.clone());
+                assert_eq!(casts(&plan), (1, 2));
+                check(Arc::clone(&plan), (0, 2)).await;
+                let plan = semi(join_type, plan, "c", None);
+                assert_eq!(casts(&plan), (2, 3));
+                check(Arc::clone(&plan), (0, 3)).await;
+                let plan = join(dimension("z", 4), plan, ("z", "cast_c"), None);
+                check(plan, (0, 3)).await;
             }
         }
     }

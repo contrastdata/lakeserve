@@ -924,7 +924,9 @@ fn test_casts_of_keys_do_not_change_the_join_order() -> Result<()> {
             plan = hash_inner_join(dimension, plan, &format!("{tag}_0"), &key)?;
         }
         let schema = plan.schema();
-        let plan = JoinReorder::default().optimize(plan, &ConfigOptions::default())?;
+        let config = ConfigOptions::default();
+        let plan = crate::key_casts::LowerKeyCasts.optimize(plan, &config)?;
+        let plan = JoinReorder::default().optimize(plan, &config)?;
         assert_eq!(plan.schema(), schema);
         // Without the projections, which the casts need.
         let mut joins = vec![];

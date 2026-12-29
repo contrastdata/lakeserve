@@ -24,7 +24,6 @@ use crate::join_reorder::enumerator::{
 };
 use crate::join_reorder::graph::StableColumn;
 use crate::join_reorder::join_set::JoinSetSet;
-use crate::join_reorder::key_casts::lower_key_casts;
 use crate::join_reorder::reconstructor::PlanReconstructor;
 use crate::join_shape::Grouping;
 use crate::statistics::{SessionStatistics, session_statistics};
@@ -40,7 +39,6 @@ mod enumerator;
 mod graph;
 mod history;
 mod join_set;
-mod key_casts;
 mod memo;
 mod pruning;
 mod reconstructor;
@@ -245,7 +243,6 @@ impl PhysicalOptimizerRule for JoinReorder {
             return Ok(plan);
         }
 
-        let plan = lower_key_casts(plan)?;
         let statistics = session_statistics(context);
         // Search and optimize reorderable regions. We traverse bottom-up so nested reorderable
         // regions inside "leaf" plans (as seen by a higher-level region) are also visited.
