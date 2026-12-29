@@ -614,6 +614,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   The index of each data file is now searched on its own task, where one task searched all
   of them in turn once they were cached.
 
+- A repeated filter that few rows pass reads fewer rows. The query condition cache recorded
+  which granules of 8192 rows of a Parquet file hold no match, and now also which parts of 256
+  rows. Scans skip the parts where that leaves at most an eighth of the rows that skipping
+  granules does. In ClickBench, `URL LIKE '%google%'` matches in one granule in five but in one
+  part in a hundred.
+
+- `COUNT(DISTINCT s)` looks up a string that rows of a batch share once per batch, as
+  `COUNT(*)` grouped by one string column already does.
+
+- Comparisons of integer and timestamp columns with a constant or with each other take a tenth to
+  two thirds of the time on x86-64.
+
 - On a single server, queries that only filter on a string column and queries that return or group
   by it now share the column in the cache of decoded Parquet columns. They read it as different
   types, so each found the other's copy, dropped it and decoded the column once more.
