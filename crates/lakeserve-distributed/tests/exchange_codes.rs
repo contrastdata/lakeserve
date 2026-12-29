@@ -14,10 +14,13 @@ use std::sync::Arc;
 use common::{background, start_cluster, write_table};
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::common::JoinType;
+use datafusion::functions_aggregate::expr_fn::{count, sum};
+use datafusion::logical_expr::{col, lit, rollup};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::common::collect;
-use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
+use datafusion::prelude::{DataFrame, ParquetReadOptions, SessionConfig, SessionContext};
 use lakeserve_common_datafusion::session::job::JobRunner;
 use lakeserve_distributed::DistributedJobRunnerFactory;
 use lakeserve_execution::options::default_session_options;
@@ -44,7 +47,7 @@ fn write_labels(dir: &Path) {
 }
 
 /// A session whose queries fan out over the workers and whose joins are all partitioned.
-async fn session(fact: &Path, labels: &Path, codes: bool) -> SessionContext {
+fn session(codes: bool) -> SessionContext {
     let mut options = default_session_options();
     for (option, value) in [
         ("lakeserve.distributed.single_worker_threshold", "0"),
@@ -66,25 +69,30 @@ async fn session(fact: &Path, labels: &Path, codes: bool) -> SessionContext {
         options.set(option, value).unwrap();
     }
     options.execution.target_partitions = 4;
-    let ctx = SessionContext::new_with_config(SessionConfig::from(options));
-    for (table, dir) in [("f", fact), ("d", labels)] {
-        let dir = dir.to_str().unwrap();
-        ctx.register_parquet(table, dir, ParquetReadOptions::default())
-            .await
-            .unwrap();
-    }
-    ctx
+    SessionContext::new_with_config(SessionConfig::from(options))
 }
 
-async fn plan(ctx: &SessionContext) -> Arc<dyn ExecutionPlan> {
-    let query = "SELECT label, id % 3 AS part, sum(id) AS s, count(*) AS n \
-                 FROM f JOIN d ON k = dk GROUP BY ROLLUP (label, id % 3)";
-    let query = ctx.sql(query).await.unwrap();
-    query.create_physical_plan().await.unwrap()
+async fn read(ctx: &SessionContext, dir: &Path) -> DataFrame {
+    let dir = dir.to_str().unwrap();
+    let read = ctx.read_parquet(dir, ParquetReadOptions::default());
+    read.await.unwrap()
 }
 
-async fn rows(runner: &dyn JobRunner, ctx: &SessionContext) -> Vec<String> {
-    let batches = collect(runner.execute(ctx, plan(ctx).await).await.unwrap())
+/// The groups of the fact table, in the first of `tables`, by the labels in the second.
+async fn plan(ctx: &SessionContext, tables: [&Path; 2]) -> Arc<dyn ExecutionPlan> {
+    // SELECT label, id % 3, sum(id), count(*) FROM f JOIN d ON k = dk GROUP BY ROLLUP (label, id % 3)
+    let labels = read(ctx, tables[1]).await;
+    let joined = read(ctx, tables[0]).await;
+    let joined = joined.join(labels, JoinType::Inner, &["k"], &["dk"], None);
+    let keys = rollup(vec![col("label"), col("id") % lit(3_i64)]);
+    let grouped = joined
+        .unwrap()
+        .aggregate(vec![keys], vec![sum(col("id")), count(lit(1_i64))]);
+    grouped.unwrap().create_physical_plan().await.unwrap()
+}
+
+async fn rows(runner: &dyn JobRunner, ctx: &SessionContext, tables: [&Path; 2]) -> Vec<String> {
+    let batches = collect(runner.execute(ctx, plan(ctx, tables).await).await.unwrap())
         .await
         .unwrap();
     let text = pretty_format_batches(&batches).unwrap().to_string();
@@ -98,21 +106,25 @@ async fn a_stage_that_reads_exchanges_groups_by_codes() {
     let (fact, labels) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     write_table(fact.path(), 20);
     write_labels(labels.path());
+    let tables = [fact.path(), labels.path()];
 
     let local = DistributedJobRunnerFactory::new(None, background())
         .create("session".to_string())
         .unwrap();
-    let ctx = session(fact.path(), labels.path(), false).await;
-    let expected = rows(local.as_ref(), &ctx).await;
+    let ctx = session(false);
+    let expected = rows(local.as_ref(), &ctx, tables).await;
     // Seven labels and none, each with three parts and their total, and the total of all, in a
     // table of four other lines.
     assert_eq!(expected.len(), 8 * 4 + 1 + 4, "{expected:#?}");
 
     let (clustered, _cluster) = start_cluster(2).await;
     for codes in [false, true] {
-        let ctx = session(fact.path(), labels.path(), codes).await;
-        assert_eq!(rows(clustered.as_ref(), &ctx).await, expected);
-        let analyzed = clustered.analyze(&ctx, plan(&ctx).await).await.unwrap();
+        let ctx = session(codes);
+        assert_eq!(rows(clustered.as_ref(), &ctx, tables).await, expected);
+        let analyzed = clustered
+            .analyze(&ctx, plan(&ctx, tables).await)
+            .await
+            .unwrap();
         let stages = analyzed.elsewhere.unwrap();
         for node in ["StealJoinExec", "RuntimeFilterBuildExec"] {
             assert!(stages.contains(node), "{stages}");
