@@ -594,33 +594,6 @@ fn pages_make_room_above_the_hard_limit_too() {
     assert_eq!(pages.held(), 0);
 }
 
-#[test]
-fn a_query_that_lacks_little_does_not_wait_for_all_freed_memory_to_return() {
-    static FORCED: AtomicUsize = AtomicUsize::new(0);
-    let pages = Pages::new(1024 * MIB, 2048 * MIB);
-    let (_process, shared) = with_pages(&pages, true);
-    let arbiter = Arbiter {
-        shared: Arc::clone(&shared),
-        release: |force| {
-            FORCED.fetch_add(usize::from(force), Ordering::Relaxed);
-        },
-    };
-    // 40 MiB beyond the budget, three times: the pages give them.
-    for given in [40, 80, 120] {
-        let wanted = (2560 + given) * MIB;
-        assert!(arbiter.admit(Held::reserved(0), wanted, true));
-        assert_eq!(pages.held(), (1024 - given) * MIB);
-    }
-    assert_eq!(FORCED.load(Ordering::Relaxed), 0);
-    // That would be more than half the margin of 256 MiB: freed memory returns first.
-    assert!(arbiter.admit(Held::reserved(0), 2720 * MIB, true));
-    assert_eq!(FORCED.load(Ordering::Relaxed), 1);
-    assert_eq!(pages.held(), 864 * MIB);
-    // After that, the pages may give a little again.
-    assert!(arbiter.admit(Held::reserved(0), 2760 * MIB, true));
-    assert_eq!(FORCED.load(Ordering::Relaxed), 1);
-}
-
 /// Pages that may shrink only where what they free goes back to the OS at once.
 #[cfg(feature = "mimalloc")]
 struct ReturnedPages(ShrinkingPages);

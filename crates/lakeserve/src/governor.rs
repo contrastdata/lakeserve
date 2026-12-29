@@ -143,8 +143,6 @@ struct Shared {
     elastic: Vec<Arc<dyn ElasticMemory>>,
     /// Held while elastic memory is resized: its new capacity follows from what it held.
     resizing: Mutex<()>,
-    /// What elastic memory gave to spare a return of all freed memory to the OS since the last.
-    spared: AtomicUsize,
     gate: Arc<ScanGate>,
     /// What the process holds beyond what the allocator counts, as last measured.
     slack: AtomicUsize,
@@ -183,7 +181,6 @@ impl Shared {
             metadata,
             elastic,
             resizing: Mutex::new(()),
-            spared: AtomicUsize::new(0),
             slack: AtomicUsize::new(0),
             recent: Mutex::new(VecDeque::new()),
             metadata_room: AtomicUsize::new(metadata_room),
@@ -288,28 +285,6 @@ impl Shared {
         self.elastic.iter().map(|elastic| elastic.held()).sum()
     }
 
-    /// Has elastic memory give back what queries lack if that is little; returns whether they fit
-    /// then.
-    ///
-    /// The other way to make room, [`Self::remeasure`], returns all that was freed, which can be
-    /// a gigabyte after a large query, on the thread that asks: the next query, which lacks a few
-    /// megabytes, would wait for it, and fault the pages in again. But elastic memory gives half
-    /// the margin at most until then, so that freed memory left unused does not take its place.
-    fn make_little_room(&self, queries: Held, wanted: usize) -> bool {
-        let _turn = self.resizing.lock().unwrap_or_else(|e| e.into_inner());
-        let excess = self.excess(queries, wanted);
-        let spared = self.spared.load(Ordering::Relaxed).saturating_add(excess);
-        if spared > self.margin() / 2 {
-            return false;
-        }
-        if excess > 0 {
-            self.shed(excess);
-            self.spared.store(spared, Ordering::Relaxed);
-            self.measure();
-        }
-        self.fits(queries, wanted)
-    }
-
     /// Has elastic memory give back `excess` bytes, each part in its turn what the ones before
     /// it could not, and hold no more than it then does; returns what of `excess` none gave. A
     /// part that is asked for nothing keeps what it may hold: one that holds nothing, as the
@@ -359,7 +334,6 @@ impl Shared {
             *remeasured = Some(Instant::now());
         }
         release(true);
-        self.spared.store(0, Ordering::Relaxed);
         self.measure();
     }
 
@@ -489,9 +463,6 @@ impl MemoryArbiter for Arbiter {
         // Measured before anything returns to the OS: the growth asked for reuses the pages the
         // process freed, which it would only fault in again.
         if shared.refresh() && shared.fits(held, additional) {
-            return true;
-        }
-        if shared.elastic_held() > 0 && shared.make_little_room(held, additional) {
             return true;
         }
         shared.remeasure(self.release);
