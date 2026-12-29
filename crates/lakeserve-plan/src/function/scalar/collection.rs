@@ -9,8 +9,25 @@ use lakeserve_function::scalar::collection::spark_concat::SparkConcat;
 use lakeserve_function::scalar::collection::spark_reverse::SparkReverse;
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
 
+use super::array::coerce_arrays_of_nested;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+
+fn concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let schema = input.function_context.schema;
+    let is_list = |x: &expr::Expr| Ok(matches!(x.get_type(schema)?, DataType::List(_)));
+    let are_lists = input
+        .arguments
+        .iter()
+        .map(is_list)
+        .collect::<PlanResult<Vec<_>>>()?;
+    let arguments = if are_lists.contains(&true) {
+        coerce_arrays_of_nested(input.arguments, schema)?
+    } else {
+        input.arguments
+    };
+    Ok(ScalarUDF::from(SparkConcat::new()).call(arguments))
+}
 
 fn size(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let value = input.arguments.one()?;
@@ -80,8 +97,8 @@ pub(super) fn list_built_in_collection_functions() -> Vec<(&'static str, ScalarF
         ("deep_size", F::unary(expr_fn::cardinality)),
         ("element_at", F::custom(|input| element_at(input, false))),
         ("size", F::custom(size)),
-        ("array_concat", F::udf(SparkConcat::new())),
-        ("concat", F::udf(SparkConcat::new())),
+        ("array_concat", F::custom(concat)),
+        ("concat", F::custom(concat)),
         ("reverse", F::udf(SparkReverse::new())),
         ("try_element_at", F::custom(|input| element_at(input, true))),
     ]

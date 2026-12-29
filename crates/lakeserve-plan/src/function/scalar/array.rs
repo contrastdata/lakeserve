@@ -3,10 +3,11 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
 use datafusion::functions::expr_fn::{btrim, nvl};
 use datafusion::functions_nested::expr_fn;
-use datafusion_common::ScalarValue;
+use datafusion_common::{DFSchema, ScalarValue};
+use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
-    ExprSchemable, HigherOrderUDF, ScalarUDF, ScalarUDFImpl, cast, expr, is_null, lit, not, or,
-    when,
+    ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, ScalarUDFImpl, binary_expr, cast, expr,
+    is_null, lit, not, or, when,
 };
 use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
@@ -18,13 +19,14 @@ use lakeserve_function::scalar::array::array_position::SparkArrayPosition;
 use lakeserve_function::scalar::array::arrays_zip::ArraysZip;
 use lakeserve_function::scalar::array::spark_array::SparkArray;
 use lakeserve_function::scalar::array::spark_array_compact::SparkArrayCompact;
+use lakeserve_function::scalar::array::spark_array_filter::SparkArrayFilter;
 use lakeserve_function::scalar::array::spark_array_min_max::{ArrayMax, ArrayMin};
 use lakeserve_function::scalar::array::spark_sequence::{SparkSequence, SparkSequenceLazy};
 use lakeserve_function::scalar::datetime::convert_tz::ConvertTz;
 use lakeserve_function::scalar::datetime::spark_date::SparkDate;
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
-use lakeserve_logical_optimizer::type_coercion::cast_by_name;
+use lakeserve_logical_optimizer::type_coercion::{cast_by_name, with_names_of_first};
 
 use super::lambda::lambda_with_fresh_parameter;
 use crate::error::{PlanError, PlanResult};
@@ -163,6 +165,28 @@ fn array_element(array: expr::Expr, element: expr::Expr) -> expr::Expr {
 
 fn array_contains(array: expr::Expr, element: expr::Expr) -> PlanResult<expr::Expr> {
     Ok(SparkArrayPosition::contains().call(vec![array, element]))
+}
+
+fn array_remove(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let schema = input.function_context.schema;
+    let (array, element) = input.arguments.two()?;
+    let (array, element) = coerce_array_element(array, element, &input.function_context)?;
+    let field = match array.get_type(schema)? {
+        DataType::List(field) if matches!(field.data_type(), DataType::Struct(_)) => field,
+        _ => return Ok(expr_fn::array_remove_all(array, element)),
+    };
+    // The function of DataFusion does not compare structs.
+    let parameter = "__lakeserve_array_remove_element".to_string();
+    let variable = expr::Expr::LambdaVariable(LambdaVariable::new(parameter.clone(), Some(field)));
+    let differs = binary_expr(variable, Operator::IsDistinctFrom, element.clone());
+    let others = expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
+        Arc::new(HigherOrderUDF::new_from_impl(SparkArrayFilter::new())),
+        vec![
+            array,
+            expr::Expr::Lambda(Lambda::new(vec![parameter], differs)),
+        ],
+    ));
+    Ok(when(element.is_not_null(), others).end()?)
 }
 
 fn array_contains_all(array: expr::Expr, element: expr::Expr) -> expr::Expr {
@@ -506,18 +530,82 @@ fn coerce_array_element(
     element: expr::Expr,
     context: &FunctionContextInput<'_>,
 ) -> PlanResult<(expr::Expr, expr::Expr)> {
-    let element = match array.get_type(context.schema)? {
-        DataType::List(field) | DataType::LargeList(field) => {
-            cast_by_name(element, field.data_type(), context.schema)?
-        }
-        _ => element,
-    };
+    let (array, element) = coerce_nested_element(array, element, context.schema)?;
     coerce_timestamp_ntz_array_element(
         array,
         element,
         context.schema,
         &context.plan_config.session_timezone_label(),
     )
+}
+
+/// The element with the names of the array's structs, and both with a common type if they have
+/// structs or arrays that differ in more than names.
+fn coerce_nested_element(
+    array: expr::Expr,
+    element: expr::Expr,
+    schema: &DFSchema,
+) -> PlanResult<(expr::Expr, expr::Expr)> {
+    let array_type = array.get_type(schema)?;
+    let DataType::List(field) = &array_type else {
+        return Ok((array, element));
+    };
+    let element = cast_by_name(element, field.data_type(), schema)?;
+    let element_type = element.get_type(schema)?;
+    if !element_type.is_nested() || element_type == *field.data_type() {
+        return Ok((array, element));
+    }
+    let Some(common) = common_element_type(field.data_type(), &element_type) else {
+        return Ok((array, element));
+    };
+    let field = field.as_ref().clone().with_data_type(common.clone());
+    Ok((
+        cast_unless_same(array, DataType::List(Arc::new(field)), schema)?,
+        cast_unless_same(element, common, schema)?,
+    ))
+}
+
+/// Prepares arrays to be joined into one: arrays of structs or arrays take the names of the first
+/// and are cast to their common type, if they have one.
+pub(super) fn coerce_arrays_of_nested(
+    arrays: Vec<expr::Expr>,
+    schema: &DFSchema,
+) -> PlanResult<Vec<expr::Expr>> {
+    let arrays = with_names_of_first(arrays, schema)?;
+    let types = arrays
+        .iter()
+        .map(|array| array.get_type(schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    let is_nested =
+        |data_type: &DataType| matches!(data_type, DataType::List(x) if x.data_type().is_nested());
+    let Some((first, others)) = types.split_first() else {
+        return Ok(arrays);
+    };
+    if !is_nested(first) || others.iter().all(|other| other == first) {
+        return Ok(arrays);
+    }
+    let common = others.iter().try_fold(first.clone(), |common, other| {
+        common_array_type(&common, other)
+    });
+    let Some(common) = common else {
+        return Ok(arrays);
+    };
+    arrays
+        .into_iter()
+        .map(|array| cast_unless_same(array, common.clone(), schema))
+        .collect()
+}
+
+fn cast_unless_same(
+    value: expr::Expr,
+    data_type: DataType,
+    schema: &DFSchema,
+) -> PlanResult<expr::Expr> {
+    if value.get_type(schema)? == data_type {
+        Ok(value)
+    } else {
+        Ok(cast(value, data_type))
+    }
 }
 
 /// Casts two arrays to one type when Spark considers their types the same or widens one to the
@@ -651,12 +739,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
             })),
         ),
         ("array_prepend", F::custom(array_prepend)),
-        (
-            "array_remove",
-            F::custom(with_array_element_coercion(|array, element| {
-                Ok(expr_fn::array_remove_all(array, element))
-            })),
-        ),
+        ("array_remove", F::custom(array_remove)),
         ("array_repeat", F::custom(array_repeat)),
         (
             "array_size",

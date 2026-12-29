@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::functions::expr_fn;
-use datafusion_common::ScalarValue;
+use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::datetime::spark_date::SparkDate;
@@ -75,28 +75,39 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
-    let schema = function_context.schema;
+    let arguments = with_structs_of_first(arguments, function_context.schema)?;
+    Ok(expr_fn::coalesce(arguments))
+}
+
+/// The arguments of a function that returns any of them, with the names of the first in all
+/// structs. Fields that can be NULL in one of them can be NULL in all, as the branches of a `CASE`
+/// have one type.
+fn with_structs_of_first(
+    arguments: Vec<expr::Expr>,
+    schema: &DFSchemaRef,
+) -> PlanResult<Vec<expr::Expr>> {
     let arguments = with_names_of_first(arguments, schema)?;
     let types = arguments
         .iter()
         .map(|argument| argument.get_type(schema))
         .collect::<Result<Vec<_>, _>>()?;
-    // The branches of the `CASE` that this becomes have one type, also in whether the fields of a
-    // struct can be NULL.
     let common = types
         .iter()
         .cloned()
-        .reduce(|left, right| merge_nullability(&left, &right));
-    let arguments = arguments
+        .reduce(|left, right| merge_nullability(&left, &right))
+        .unwrap_or(DataType::Null);
+    Ok(arguments
         .into_iter()
-        .zip(&types)
-        .map(|(argument, data_type)| match &common {
-            Some(common) if data_type.equals_datatype(common) && data_type != common => {
-                cast(argument, common.clone())
+        .zip(types)
+        .map(|(argument, data_type)| {
+            let nullable = merge_nullability(&data_type, &common);
+            if data_type.is_null() || nullable == data_type {
+                argument
+            } else {
+                cast(argument, nullable)
             }
-            _ => argument,
-        });
-    Ok(expr_fn::coalesce(arguments.collect()))
+        })
+        .collect())
 }
 
 /// Spark defines `nvl2` as `if` on whether the first argument is not null.
@@ -114,6 +125,8 @@ fn nvl2(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         || (is_timestamp(&then_type) && is_date_type(&else_type));
     // TODO: Use `if` for all types once it returns the common type of its branches.
     if !date_timestamp_mix && !is_timestamp_ntz_mix(&[then_type.clone(), else_type.clone()]) {
+        let (then_value, else_value) =
+            with_structs_of_first(vec![then_value, else_value], schema)?.two()?;
         return Ok(expr_fn::nvl2(value, then_value, else_value));
     }
     // Spark casts a DATE to TIMESTAMP at the start of its day in the session time zone, whatever

@@ -130,6 +130,15 @@ async fn structs_that_become_one_column_have_the_same_names() -> Result<()> {
         ),
         ("coalesce(array({1}), array({2}))", r#"[{"a":1,"b":2}]"#),
         ("nvl2(NULL, {1}, {2})", r#"{"a":3,"b":4}"#),
+        ("nvl2(1, {1}, {2})", r#"{"a":1,"b":2}"#),
+        (
+            "concat(array({1}), array({2}))",
+            r#"[{"a":1,"b":2},{"a":3,"b":4}]"#,
+        ),
+        (
+            "map_concat(map(1, {1}), map(2, {2}))",
+            r#"{"1":{"a":1,"b":2},"2":{"a":3,"b":4}}"#,
+        ),
         (
             "array_append(array({1}), {2})",
             r#"[{"a":1,"b":2},{"a":3,"b":4}]"#,
@@ -181,6 +190,28 @@ async fn structs_that_become_one_column_have_the_same_names() -> Result<()> {
             }
         }
     }
+    // Structs are compared with NULLs equal, and a NULL element makes the array NULL.
+    for (value, expected) in [
+        (
+            "array_remove(array(named_struct('a', a, 'b', b), NULL, named_struct('a', 5, 'b', CAST(NULL AS INT))), named_struct('a', a, 'b', b))",
+            [r#"{"v":[null,{"a":5}]}"#; 2],
+        ),
+        (
+            "array_remove(array(named_struct('a', a, 'b', CAST(NULL AS INT)), named_struct('a', 7, 'b', 1)), named_struct('a', a, 'b', CAST(NULL AS INT)))",
+            [r#"{"v":[{"a":7,"b":1}]}"#; 2],
+        ),
+        (
+            "array_remove(array(named_struct('a', a)), CAST(NULL AS STRUCT<a: INT>))",
+            ["{}"; 2],
+        ),
+        (
+            "map_concat(map(1, named_struct('a', 1)), map(2, named_struct('A', CAST(NULL AS INT))))",
+            [r#"{"v":{"1":{"a":1},"2":{}}}"#; 2],
+        ),
+    ] {
+        let query = format!("SELECT to_json(struct({value} AS v)) FROM t WHERE a <= 3");
+        assert_eq!(sorted_rows(&tables, &query).await?, expected, "{value}");
+    }
     // Fields that only one of the structs has were lost, and those in another order swapped.
     for value in [
         "if(a = 1, (a, b), (b, a))",
@@ -188,6 +219,8 @@ async fn structs_that_become_one_column_have_the_same_names() -> Result<()> {
         "CASE WHEN a = 1 THEN named_struct('x', a, 'y', b) ELSE named_struct('x', a, 'z', b) END",
         "array(named_struct('x', a, 'y', b), named_struct('x', a, 'z', b))",
         "coalesce(named_struct('x', a, 'y', b), named_struct('y', b, 'x', a))",
+        "concat(array((a, b)), array((b, a)))",
+        "map_concat(map(1, (a, b)), map(2, (b, a)))",
     ] {
         let error = sorted_rows(&tables, &format!("SELECT {value} FROM t")).await;
         let error = error
@@ -196,16 +229,6 @@ async fn structs_that_become_one_column_have_the_same_names() -> Result<()> {
             .unwrap_or_default();
         assert!(error.contains("DATA_DIFF_TYPES"), "{value}: {error}");
     }
-    let error = sorted_rows(
-        &tables,
-        "SELECT concat(array((a, b)), array((b, a))) FROM t",
-    )
-    .await;
-    let error = error
-        .err()
-        .map(|error| error.to_string())
-        .unwrap_or_default();
-    assert!(error.contains("arrays of different types"), "{error}");
     Ok(())
 }
 

@@ -175,10 +175,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `mode` accepts BINARY and year-month interval values.
 
-- `coalesce`, `nvl`, `VALUES`, the default of `lag` and `lead`, and `array_append`,
-  `array_prepend`, `array_insert`, `array_remove`, `array_union`, `array_except`,
-  `array_intersect` and `arrays_overlap` accept structs whose field names differ in case only.
-  The result has the names of the first.
+- `coalesce`, `nvl`, `nvl2`, `VALUES`, the default of `lag` and `lead`, `concat`, `map_concat`,
+  `array_append`, `array_prepend`, `array_insert`, `array_remove`, `array_union`,
+  `array_except`, `array_intersect` and `arrays_overlap` accept structs whose field names differ
+  in case only. The result has the names of the first.
+
+- `array_remove` failed for an array of structs.
 
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
