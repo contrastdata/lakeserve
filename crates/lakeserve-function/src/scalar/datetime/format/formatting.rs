@@ -39,7 +39,7 @@ pub struct DateTimeFormatInput<'a> {
 
 impl DateTimeFormat {
     pub fn format(&self, input: DateTimeFormatInput<'_>) -> Result<String> {
-        let mut output = String::new();
+        let mut output = String::with_capacity(32);
         format_items(&self.items, input, self.locale.data(), &mut output)?;
         Ok(output)
     }
@@ -73,7 +73,7 @@ fn format_items(
 
 fn format_year(year: i32, count: usize, output: &mut String) {
     if count == 2 {
-        push_exact_padded((year % 100).abs() as i64, 2, output);
+        push_padded((year % 100).abs() as i64, 2, output);
     } else {
         if count >= 4 && year > 0 && year.ilog10() as usize >= count {
             output.push('+');
@@ -84,8 +84,8 @@ fn format_year(year: i32, count: usize, output: &mut String) {
 
 fn format_month(month: u32, count: usize, locale: &LocaleData, output: &mut String) {
     match count {
-        1 => output.push_str(&month.to_string()),
-        2 => push_exact_padded(month as i64, 2, output),
+        1 => push_padded(month as i64, 0, output),
+        2 => push_padded(month as i64, 2, output),
         3 => output.push_str(locale.months_short[(month - 1) as usize]),
         4 => output.push_str(locale.months_full[(month - 1) as usize]),
         _ => output.push_str(first_char(locale.months_full[(month - 1) as usize])),
@@ -111,7 +111,7 @@ fn first_char(value: &str) -> &str {
 fn format_quarter(quarter: u32, count: usize, locale: &LocaleData, output: &mut String) {
     match count {
         1 => output.push_str(&quarter.to_string()),
-        2 => push_exact_padded(quarter as i64, 2, output),
+        2 => push_padded(quarter as i64, 2, output),
         3 => output.push_str(locale.quarters_short[(quarter - 1) as usize]),
         4 => output.push_str(locale.quarters_full[(quarter - 1) as usize]),
         5 => output.push_str(&quarter.to_string()), // narrow style
@@ -120,8 +120,14 @@ fn format_quarter(quarter: u32, count: usize, locale: &LocaleData, output: &mut 
 }
 
 fn format_fraction(nanos: u32, count: usize, output: &mut String) {
-    let digits = format!("{nanos:09}");
-    output.push_str(&digits[..count.min(9)]);
+    let count = count.min(9);
+    if count > 0 {
+        push_padded(
+            i64::from(nanos / 10_u32.pow(9 - count as u32)),
+            count,
+            output,
+        );
+    }
 }
 
 fn format_era(is_bc: bool, count: usize, locale: &LocaleData, output: &mut String) {
@@ -189,36 +195,38 @@ fn push_offset(
     let minutes = seconds % 3600 / 60;
     let seconds = seconds % 60;
     output.push(sign);
-    push_exact_padded(hours as i64, 2, output);
+    push_padded(hours as i64, 2, output);
     if include_minutes {
         if colon {
             output.push(':');
         }
-        push_exact_padded(minutes as i64, 2, output);
+        push_padded(minutes as i64, 2, output);
     }
     if include_seconds {
         if colon {
             output.push(':');
         }
-        push_exact_padded(seconds as i64, 2, output);
+        push_padded(seconds as i64, 2, output);
     }
 }
 
+/// Appends a number with zeros in front up to `width` digits.
 fn push_padded(value: i64, width: usize, output: &mut String) {
-    if width == 0 {
-        output.push_str(&value.to_string());
-    } else {
-        push_exact_padded(value, width, output);
-    }
-}
-
-fn push_exact_padded(value: i64, width: usize, output: &mut String) {
     if value < 0 {
         output.push('-');
-        output.push_str(&format!("{:0width$}", value.abs(), width = width));
-    } else {
-        output.push_str(&format!("{value:0width$}"));
     }
+    let mut digits = [b'0'; 20];
+    let mut start = digits.len();
+    let mut rest = value.unsigned_abs();
+    while rest > 0 || start == digits.len() {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    for _ in digits.len() - start..width {
+        output.push('0');
+    }
+    output.extend(digits[start..].iter().map(|digit| char::from(*digit)));
 }
 
 // New formatting functions for typed field specifications
@@ -416,5 +424,33 @@ fn format_zone_spec(spec: &ZoneSpec, input: DateTimeFormatInput<'_>, output: &mu
         ZoneField::ZoneName => {
             output.push_str(input.timezone.and_then(|tz| tz.name).unwrap_or("UTC"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_padded_with_zeros() {
+        for (value, width, expected) in [
+            (0, 0, "0"),
+            (0, 2, "00"),
+            (7, 2, "07"),
+            (12, 0, "12"),
+            (123, 2, "123"),
+            (-5, 4, "-0005"),
+            (i64::MIN, 0, "-9223372036854775808"),
+            (5, 25, "0000000000000000000000005"),
+        ] {
+            let mut output = String::new();
+            push_padded(value, width, &mut output);
+            assert_eq!(output, expected);
+        }
+        let mut output = String::new();
+        format_fraction(1_234_567, 6, &mut output);
+        format_fraction(1_234_567, 0, &mut output);
+        format_fraction(999_999_999, 12, &mut output);
+        assert_eq!(output, "001234999999999");
     }
 }

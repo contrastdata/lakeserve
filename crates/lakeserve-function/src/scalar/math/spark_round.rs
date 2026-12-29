@@ -274,6 +274,36 @@ pub fn round_double(value: f64, scale: i32, half_even: bool) -> f64 {
     if !value.is_finite() {
         return value;
     }
+    if let Some(rounded) = round_by_scaling(value, scale) {
+        return rounded;
+    }
+    round_shortest_decimal(value, scale, half_even)
+}
+
+/// Rounds a double by multiplying it, or returns `None` if that may not give the double nearest to
+/// its rounded decimal: when the digits to drop are close to a half, or the result has too many.
+fn round_by_scaling(value: f64, scale: i32) -> Option<f64> {
+    // Powers of ten up to 10^22 are doubles.
+    let power = 10_f64.powi(Some(scale).filter(|scale| (0..=15).contains(scale))?);
+    let scaled = value.abs() * power;
+    if scaled >= (1_u64 << 50) as f64 {
+        return None;
+    }
+    let units = scaled.floor();
+    let dropped = scaled - units;
+    // The product and the shortest decimal are each within a unit in the last place.
+    if (dropped - 0.5).abs() <= scaled * (4.0 * f64::EPSILON) {
+        return None;
+    }
+    let units = if dropped > 0.5 { units + 1.0 } else { units };
+    if units == 0.0 {
+        return Some(0.0);
+    }
+    // Both are exact, so the division gives the double nearest to the decimal.
+    Some((units / power).copysign(value))
+}
+
+fn round_shortest_decimal(value: f64, scale: i32, half_even: bool) -> f64 {
     let text = format!("{:e}", value.abs());
     let Some((mantissa, exponent)) = text.split_once('e') else {
         return value;
@@ -342,6 +372,46 @@ mod tests {
             round_double(f64::from(2.675_f32), 2, false) as f32,
             2.67_f32
         );
+    }
+
+    /// Scaling gives the same doubles as the digits, for numbers close to a half too.
+    #[test]
+    fn scaling_rounds_as_the_shortest_decimal_does() {
+        let mut state = 11_u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut scaled = 0;
+        for round in 0..200_000 {
+            let scale = (random() % 17) as i32;
+            let digits = (random() % 1_000_000_000) as f64;
+            let value = match round % 4 {
+                0 => f64::from_bits(random()),
+                1 => digits / 10_f64.powi((random() % 12) as i32),
+                // The decimals that end with a 5, and the doubles next to them.
+                2 => (digits * 10.0 + 5.0) / 10_f64.powi(scale + 1),
+                _ => f64::from_bits(((digits * 10.0 + 5.0) / 10_f64.powi(scale + 1)).to_bits() + 1),
+            };
+            let Some(rounded) = value
+                .is_finite()
+                .then(|| round_by_scaling(value, scale))
+                .flatten()
+            else {
+                continue;
+            };
+            scaled += 1;
+            for half_even in [false, true] {
+                assert_eq!(
+                    rounded.to_bits(),
+                    round_shortest_decimal(value, scale, half_even).to_bits(),
+                    "round({value:?}, {scale})"
+                );
+            }
+        }
+        assert!(scaled > 50_000, "{scaled}");
     }
 
     #[test]

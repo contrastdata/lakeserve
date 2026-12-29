@@ -1,17 +1,17 @@
-use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 /// [Credit]: <https://github.com/datafusion-contrib/datafusion-variant/blob/51e0d4be62d7675e9b7b56ed1c0b0a10ae4a28d7/src/json_to_variant.rs>
 use arrow::array::{Array, ArrayRef, StringViewArray, StructArray, new_null_array};
 use arrow::compute::cast;
-use arrow_schema::{ArrowError, DataType, Field, Fields};
+use arrow_schema::{DataType, Field, Fields};
 use datafusion::common::exec_datafusion_err;
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
+use jiter::{Jiter, Peek};
 use lakeserve_common_datafusion::variant::{
     VARIANT_METADATA_FIELD_NAME, VARIANT_VALUE_FIELD_NAME, variant_metadata_field,
 };
@@ -54,172 +54,92 @@ impl Default for SparkParseJson {
     }
 }
 
-/// A JSON value as Spark's `parse_json` reads it into a variant.
-#[derive(Debug, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Number(Variant<'static, 'static>),
-    String(String),
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
-}
+/// Deeper values are malformed.
+const MAX_DEPTH: usize = 127;
 
-impl Json {
-    fn append(&self, builder: &mut impl VariantBuilderExt) -> std::result::Result<(), ArrowError> {
-        match self {
-            Json::Null => builder.append_value(Variant::Null),
-            Json::Bool(value) => builder.append_value(*value),
-            Json::Number(value) => builder.append_value(value.clone()),
-            Json::String(value) => builder.append_value(value.as_str()),
-            Json::Array(values) => {
-                let mut list = builder.try_new_list()?;
-                for value in values {
-                    value.append(&mut list)?;
-                }
-                list.finish();
-            }
-            Json::Object(fields) => {
-                let mut object = builder.try_new_object()?;
-                for (key, value) in fields {
-                    value.append(&mut ObjectFieldBuilder::new(key, &mut object))?;
-                }
-                object.finish();
-            }
+/// Objects with more keys than this look for a repeated one in a set.
+const FEW_KEYS: usize = 16;
+
+/// Appends the JSON value that starts with `peek` as Spark's `parse_json` reads it into a variant,
+/// or returns `None` if it is malformed, which a repeated key in an object is too. The builders
+/// take back what they have of a value that is not finished.
+fn append_value(
+    json: &mut Jiter,
+    peek: Peek,
+    builder: &mut impl VariantBuilderExt,
+    depth: usize,
+) -> Option<()> {
+    match peek {
+        Peek::Null => {
+            json.known_null().ok()?;
+            builder.append_value(Variant::Null);
         }
-        Ok(())
-    }
-}
-
-/// Reads a JSON value, taking each number's text from `numbers`, the number literals of the
-/// JSON text in order. Spark's `parse_json` treats duplicate keys in any nested object as a
-/// parse failure (MALFORMED_RECORD_IN_PARSING).
-#[derive(Clone, Copy)]
-struct JsonSeed<'a> {
-    numbers: &'a [&'a str],
-    next: &'a Cell<usize>,
-}
-
-impl JsonSeed<'_> {
-    fn number<E: serde::de::Error>(self) -> std::result::Result<Json, E> {
-        let index = self.next.get();
-        self.next.set(index + 1);
-        let literal = self
-            .numbers
-            .get(index)
-            .ok_or_else(|| E::custom("unexpected number"))?;
-        variant_number(literal).map(Json::Number).map_err(E::custom)
-    }
-}
-
-impl<'de> serde::de::DeserializeSeed<'de> for JsonSeed<'_> {
-    type Value = Json;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> std::result::Result<Json, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for JsonSeed<'_> {
-    type Value = Json;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("any valid JSON value without duplicate object keys")
-    }
-
-    fn visit_bool<E>(self, v: bool) -> std::result::Result<Json, E> {
-        Ok(Json::Bool(v))
-    }
-    fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Json, E> {
-        self.number()
-    }
-    fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Json, E> {
-        self.number()
-    }
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Json, E> {
-        self.number()
-    }
-    fn visit_str<E>(self, v: &str) -> std::result::Result<Json, E> {
-        Ok(Json::String(v.to_owned()))
-    }
-    fn visit_string<E>(self, v: String) -> std::result::Result<Json, E> {
-        Ok(Json::String(v))
-    }
-    fn visit_none<E>(self) -> std::result::Result<Json, E> {
-        Ok(Json::Null)
-    }
-    fn visit_unit<E>(self) -> std::result::Result<Json, E> {
-        Ok(Json::Null)
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(
-        self,
-        mut seq: A,
-    ) -> std::result::Result<Json, A::Error> {
-        let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(value) = seq.next_element_seed(self)? {
-            values.push(value);
-        }
-        Ok(Json::Array(values))
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(
-        self,
-        mut map: A,
-    ) -> std::result::Result<Json, A::Error> {
-        let mut fields: Vec<(String, Json)> = Vec::new();
-        let mut keys = HashSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let value = map.next_value_seed(self)?;
-            if !keys.insert(key.clone()) {
-                return Err(serde::de::Error::custom(format!("duplicate key '{key}'")));
+        Peek::True | Peek::False => builder.append_value(json.known_bool(peek).ok()?),
+        Peek::String => builder.append_value(json.known_str().ok()?),
+        Peek::Array | Peek::Object if depth == MAX_DEPTH => return None,
+        Peek::Array => {
+            let mut list = builder.try_new_list().ok()?;
+            let mut next = json.known_array().ok()?;
+            while let Some(peek) = next {
+                append_value(json, peek, &mut list, depth + 1)?;
+                next = json.array_step().ok()?;
             }
-            fields.push((key, value));
+            list.finish();
         }
-        Ok(Json::Object(fields))
-    }
-}
-
-/// The number literals of a JSON text, in the order they appear.
-fn number_ranges(json: &str) -> Vec<std::ops::Range<usize>> {
-    let bytes = json.as_bytes();
-    let mut literals = vec![];
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+        Peek::Object => {
+            let mut object = builder.try_new_object().ok()?;
+            let mut keys = Vec::<String>::new();
+            let mut many = HashSet::new();
+            let mut next = json.known_object().ok()?.map(str::to_string);
+            while let Some(key) = next {
+                if keys.len() < FEW_KEYS {
+                    if keys.contains(&key) {
+                        return None;
+                    }
+                } else {
+                    if many.is_empty() {
+                        many.extend(keys.iter().cloned());
+                    }
+                    if !many.insert(key.clone()) {
+                        return None;
+                    }
                 }
-                i += 1;
+                let peek = json.peek().ok()?;
+                let mut field = ObjectFieldBuilder::new(&key, &mut object);
+                append_value(json, peek, &mut field, depth + 1)?;
+                keys.push(key);
+                next = json.next_key().ok()?.map(str::to_string);
             }
-            b'-' | b'0'..=b'9' => {
-                let start = i;
-                while i < bytes.len()
-                    && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-                {
-                    i += 1;
-                }
-                literals.push(start..i);
-            }
-            _ => i += 1,
+            object.finish();
         }
+        _ if peek.is_num() => {
+            let literal = std::str::from_utf8(json.known_number_bytes(peek).ok()?).ok()?;
+            if !valid_json_number(literal) {
+                return None;
+            }
+            builder.append_value(variant_number(literal)?);
+        }
+        _ => return None,
     }
-    literals
+    Some(())
+}
+
+/// Appends the first JSON value of a text. Spark's `parse_json` and `try_parse_json` accept any
+/// text after it.
+fn append_json(json: &str, builder: &mut impl VariantBuilderExt) -> Option<()> {
+    let mut json = Jiter::new(json.as_bytes());
+    let peek = json.peek().ok()?;
+    append_value(&mut json, peek, builder, 0)
 }
 
 /// The variant value Spark stores for a JSON number: the narrowest integer for an integer that
 /// fits a long, a decimal for a literal without exponent of at most 38 digits, and a double
 /// otherwise.
-fn variant_number(literal: &str) -> std::result::Result<Variant<'static, 'static>, String> {
+fn variant_number(literal: &str) -> Option<Variant<'static, 'static>> {
     if !literal.contains(['.', 'e', 'E'])
         && let Ok(value) = literal.parse::<i64>()
     {
-        return Ok(if let Ok(value) = i8::try_from(value) {
+        return Some(if let Ok(value) = i8::try_from(value) {
             value.into()
         } else if let Ok(value) = i16::try_from(value) {
             value.into()
@@ -232,12 +152,9 @@ fn variant_number(literal: &str) -> std::result::Result<Variant<'static, 'static
     if !literal.contains(['e', 'E'])
         && let Some(value) = variant_decimal(literal)
     {
-        return Ok(value);
+        return Some(value);
     }
-    literal
-        .parse::<f64>()
-        .map(Variant::from)
-        .map_err(|e| format!("invalid number {literal}: {e}"))
+    literal.parse::<f64>().ok().map(Variant::from)
 }
 
 /// The decimal of a literal of digits with an optional sign and point, if its precision and
@@ -248,17 +165,15 @@ fn variant_decimal(literal: &str) -> Option<Variant<'static, 'static>> {
         None => (false, literal),
     };
     let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    let unscaled = format!("{whole}{fraction}");
-    let significant = unscaled.trim_start_matches('0');
-    let (precision, scale) = (significant.len().max(1), fraction.len());
+    let digits = || whole.bytes().chain(fraction.bytes());
+    let zeros = digits().take_while(|digit| *digit == b'0').count();
+    let (precision, scale) = ((digits().count() - zeros).max(1), fraction.len());
     if precision > 38 || scale > 38 {
         return None;
     }
-    let mut value = if significant.is_empty() {
-        0
-    } else {
-        significant.parse::<i128>().ok()?
-    };
+    let mut value = digits().fold(0_i128, |value, digit| {
+        value * 10 + i128::from(digit.wrapping_sub(b'0'))
+    });
     if negative {
         value = -value;
     }
@@ -276,37 +191,6 @@ fn variant_decimal(literal: &str) -> Option<Variant<'static, 'static>> {
             .ok()
             .map(Variant::from)
     }
-}
-
-/// Parses a JSON string leniently, rejecting objects with duplicate keys. If the text has
-/// trailing content after a complete JSON value, the value is read alone (matching Spark's
-/// `parse_json` / `try_parse_json`, which both accept trailing content after a valid prefix).
-fn try_parse_json_lenient(json_str: &str) -> Option<Json> {
-    let ranges = number_ranges(json_str);
-    let numbers = ranges
-        .iter()
-        .map(|range| &json_str[range.clone()])
-        .collect::<Vec<_>>();
-    let mut normalized = String::with_capacity(json_str.len());
-    let mut end = 0;
-    for range in &ranges {
-        normalized.push_str(&json_str[end..range.start]);
-        let literal = &json_str[range.clone()];
-        normalized.push_str(if valid_json_number(literal) {
-            "0"
-        } else {
-            literal
-        });
-        end = range.end;
-    }
-    normalized.push_str(&json_str[end..]);
-    let next = Cell::new(0);
-    let seed = JsonSeed {
-        numbers: &numbers,
-        next: &next,
-    };
-    let mut deserializer = serde_json::Deserializer::from_str(&normalized);
-    serde::de::DeserializeSeed::deserialize(seed, &mut deserializer).ok()
 }
 
 fn valid_json_number(literal: &str) -> bool {
@@ -347,31 +231,12 @@ fn valid_json_number(literal: &str) -> bool {
     bytes.next().is_none()
 }
 
-/// Try to append a JSON string to the builder leniently. Returns true if successful.
-fn try_append_json(builder: &mut VariantArrayBuilder, json_str: &str) -> bool {
-    match try_parse_json_lenient(json_str) {
-        Some(value) => value.append(builder).is_ok(),
-        None => false,
-    }
-}
-
 /// Wrap a JSON-parse failure with Spark's canonical error code so feature
 /// tests and user-facing errors match `[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION]`.
 fn malformed_record_err(record: &str) -> datafusion_common::DataFusionError {
     exec_datafusion_err!(
         "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: {record}."
     )
-}
-
-/// Strict-path append: accept trailing garbage (first valid prefix), error
-/// with `MALFORMED_RECORD_IN_PARSING` on unparseable input.
-fn append_json_strict(builder: &mut VariantArrayBuilder, json_str: &str) -> Result<()> {
-    match try_parse_json_lenient(json_str) {
-        Some(value) => value
-            .append(builder)
-            .map_err(|_| malformed_record_err(json_str)),
-        None => Err(malformed_record_err(json_str)),
-    }
 }
 
 impl ScalarUDFImpl for SparkParseJson {
@@ -499,15 +364,11 @@ pub(crate) fn from_utf8view_arr(arr: &ArrayRef, safe: bool) -> Result<ArrayRef> 
 
     for v in typed_arr {
         match v {
-            Some(json_str) => {
-                if safe {
-                    if !try_append_json(&mut builder, json_str) {
-                        builder.append_null();
-                    }
-                } else {
-                    append_json_strict(&mut builder, json_str)?;
-                }
-            }
+            Some(json) => match append_json(json, &mut builder) {
+                Some(()) => {}
+                None if safe => builder.append_null(),
+                None => return Err(malformed_record_err(json)),
+            },
             None => builder.append_null(),
         }
     }
@@ -586,7 +447,7 @@ pub(crate) fn convert_variant_binaryview_to_binary(
 #[cfg(test)]
 mod tests {
     use datafusion::logical_expr::{ReturnFieldArgs, ScalarFunctionArgs};
-    use datafusion_common::{ScalarValue, exec_err};
+    use datafusion_common::{DataFusionError, ScalarValue, exec_err};
     use lakeserve_common_datafusion::variant::is_variant_metadata_field;
     use parquet_variant::{Variant, VariantBuilder};
     use parquet_variant_compute::VariantArray;
@@ -793,15 +654,23 @@ mod tests {
 
     #[test]
     fn test_parse_json_numbers_take_spark_variant_types() -> Result<()> {
-        let number = |json| match try_parse_json_lenient(json) {
-            Some(Json::Number(value)) => Ok(value),
-            other => exec_err!("expected a JSON number, got {other:?}"),
+        let parse = |json| {
+            let mut builder = VariantBuilder::new();
+            append_json(json, &mut builder).map(|()| builder.finish())
         };
-        assert_eq!(number("1.5e-1")?, Variant::from(0.15));
-        assert_eq!(number("1e400")?, Variant::from(f64::INFINITY));
-        assert_eq!(number("-1e400")?, Variant::from(f64::NEG_INFINITY));
-        assert_eq!(number("1e-400")?, Variant::from(0.0));
-        assert_eq!(number("1 01")?, Variant::from(1_i8));
+        let number = |json| {
+            let (metadata, value) = parse(json)
+                .ok_or_else(|| exec_datafusion_err!("expected a JSON number: {json}"))?;
+            let value = Variant::try_new(&metadata, &value)?;
+            // The numbers hold no reference to the value.
+            Ok::<_, DataFusionError>(format!("{value:?}"))
+        };
+        let shown = |value: Variant| format!("{value:?}");
+        assert_eq!(number("1.5e-1")?, shown(Variant::from(0.15)));
+        assert_eq!(number("1e400")?, shown(Variant::from(f64::INFINITY)));
+        assert_eq!(number("-1e400")?, shown(Variant::from(f64::NEG_INFINITY)));
+        assert_eq!(number("1e-400")?, shown(Variant::from(0.0)));
+        assert_eq!(number("1 01")?, shown(Variant::from(1_i8)));
         for invalid in [
             "01",
             "1e",
@@ -811,40 +680,48 @@ mod tests {
             "[1e400, 01]",
             "{\"a\": 1e400, \"b\": 1.}",
         ] {
-            assert_eq!(try_parse_json_lenient(invalid), None, "{invalid}");
+            assert!(parse(invalid).is_none(), "{invalid}");
         }
-        assert_eq!(number("-7")?, Variant::from(-7_i8));
-        assert_eq!(number("3000000000")?, Variant::from(3_000_000_000_i64));
+        assert_eq!(number("-7")?, shown(Variant::from(-7_i8)));
+        assert_eq!(
+            number("3000000000")?,
+            shown(Variant::from(3_000_000_000_i64))
+        );
         assert_eq!(
             number("1.50")?,
-            Variant::from(VariantDecimal4::try_new(150, 2)?)
+            shown(Variant::from(VariantDecimal4::try_new(150, 2)?))
         );
         assert_eq!(
             number("12345678901234567890")?,
-            Variant::from(VariantDecimal16::try_new(12_345_678_901_234_567_890, 0)?)
+            shown(Variant::from(VariantDecimal16::try_new(
+                12_345_678_901_234_567_890,
+                0
+            )?))
         );
         assert_eq!(
             number("-0.00012")?,
-            Variant::from(VariantDecimal4::try_new(-12, 5)?)
+            shown(Variant::from(VariantDecimal4::try_new(-12, 5)?))
         );
         assert_eq!(
             number("1234567890123456789012345678901234567890")?,
-            Variant::from(1.2345678901234568e39)
+            shown(Variant::from(1.2345678901234568e39))
         );
+        let mut expected = VariantBuilder::new();
+        let mut object = expected.new_object();
+        object.insert("a", "1.5");
+        let mut list = object.new_list("b");
+        list.append_value(VariantDecimal4::try_new(20, 1)?);
+        list.append_value(-1000.0);
+        list.finish();
+        object.finish();
         assert_eq!(
-            try_parse_json_lenient(r#"{"a": "1.5", "b": [2.0, -1e3]} trailing"#),
-            Some(Json::Object(vec![
-                ("a".to_string(), Json::String("1.5".to_string())),
-                (
-                    "b".to_string(),
-                    Json::Array(vec![
-                        Json::Number(Variant::from(VariantDecimal4::try_new(20, 1)?)),
-                        Json::Number(Variant::from(-1000.0)),
-                    ])
-                ),
-            ]))
+            parse(r#"{"a": "1.5", "b": [2.0, -1e3]} trailing"#),
+            Some(expected.finish())
         );
-        assert_eq!(try_parse_json_lenient(r#"{"a": 1, "a": 2}"#), None);
+        assert!(parse(r#"{"a": 1, "a": 2}"#).is_none());
+        let nested = |depth| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(parse(&nested(MAX_DEPTH)).is_some());
+        assert!(parse(&nested(MAX_DEPTH + 1)).is_none());
         Ok(())
     }
 }

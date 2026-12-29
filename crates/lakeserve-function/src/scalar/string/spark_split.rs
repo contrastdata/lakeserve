@@ -12,6 +12,7 @@ use datafusion_expr::{ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::signature::{Signature, Volatility};
 use fancy_regex::Regex;
+use memchr::memmem;
 
 use crate::error::{generic_exec_err, generic_internal_err, unsupported_data_types_exec_err};
 use crate::functions_nested_utils::opt_downcast_arg;
@@ -152,9 +153,11 @@ where
                     )?;
                     let limit = limit_scalar_opt.unwrap_or_else(|| limit.value(i));
 
-                    let values_format: Vec<Option<String>> =
-                        split_to_array(values.value(i), format_regex, limit)?;
-                    builder.append_value(values_format);
+                    let parts = builder.values();
+                    for_each_part(values.value(i), format_regex, limit, |part| {
+                        parts.append_value(part);
+                    })?;
+                    builder.append(true);
                 }
             }
             let array: ListArray = builder.finish();
@@ -167,43 +170,95 @@ where
     }
 }
 
-pub fn parse_regex(format: &str) -> Result<Regex> {
+/// What separates the parts of a string.
+pub enum Separator {
+    /// Nothing, so that each character is a part.
+    Empty,
+    /// The text of a pattern that matches only this text, which is far quicker to find than a
+    /// regular expression.
+    Text(memmem::Finder<'static>),
+    Regex(Regex),
+}
+
+pub fn parse_regex(format: &str) -> Result<Separator> {
+    if format.is_empty() {
+        return Ok(Separator::Empty);
+    }
+    if let Some(text) = literal_text(format) {
+        return Ok(Separator::Text(memmem::Finder::new(&text).into_owned()));
+    }
     java_regex::compile(format)
+        .map(Separator::Regex)
         .map_err(|error| generic_exec_err(SparkSplit::NAME, &error.to_string()))
 }
 
-pub fn split_to_array(value: &str, format: &Regex, limit: i32) -> Result<Vec<Option<String>>> {
-    if format.as_str().is_empty() && !value.is_empty() {
-        return Ok(value
-            .chars()
-            .take(if limit > 0 {
-                limit as usize
-            } else {
-                usize::MAX
-            })
-            .map(|ch| Some(ch.to_string()))
-            .collect());
-    }
-    let mut values = Vec::new();
-    let mut start = 0;
-    if limit != 1 {
-        for captures in java_regex::captures_iter(format, value) {
-            let captures = captures?;
-            let matched = captures.get(0).ok_or_else(|| {
-                generic_internal_err(SparkSplit::NAME, "Missing regular expression match")
-            })?;
-            if matched.start() == 0 && matched.end() == 0 {
-                continue;
+/// The text that a pattern matches, if it has no operator and only escapes punctuation.
+fn literal_text(pattern: &str) -> Option<String> {
+    let mut text = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        text.push(match c {
+            '\\' => chars.next().filter(char::is_ascii_punctuation)?,
+            '.' | '[' | ']' | '{' | '}' | '(' | ')' | '*' | '+' | '?' | '^' | '$' | '|' => {
+                return None;
             }
-            values.push(Some(value[start..matched.start()].to_string()));
-            start = matched.end();
-            if limit > 0 && values.len() == limit as usize - 1 {
-                break;
+            c => c,
+        });
+    }
+    Some(text)
+}
+
+/// Calls `f` with each part of a string, of which there are at most `limit` if that is positive.
+pub fn for_each_part<'a>(
+    value: &'a str,
+    separator: &Separator,
+    limit: i32,
+    mut f: impl FnMut(&'a str),
+) -> Result<()> {
+    let limit = usize::try_from(limit).unwrap_or(0);
+    let (mut start, mut parts) = (0, 1);
+    match separator {
+        Separator::Empty => {
+            let count = if limit > 0 { limit } else { usize::MAX };
+            for (at, c) in value.char_indices().take(count) {
+                f(&value[at..at + c.len_utf8()]);
+            }
+            if value.is_empty() {
+                f(value);
+            }
+            return Ok(());
+        }
+        _ if limit == 1 => {}
+        Separator::Text(finder) => {
+            for at in finder.find_iter(value.as_bytes()) {
+                f(&value[start..at]);
+                start = at + finder.needle().len();
+                parts += 1;
+                if parts == limit {
+                    break;
+                }
+            }
+        }
+        Separator::Regex(regex) => {
+            for captures in java_regex::captures_iter(regex, value) {
+                let captures = captures?;
+                let matched = captures.get(0).ok_or_else(|| {
+                    generic_internal_err(SparkSplit::NAME, "Missing regular expression match")
+                })?;
+                if matched.start() == 0 && matched.end() == 0 {
+                    continue;
+                }
+                f(&value[start..matched.start()]);
+                start = matched.end();
+                parts += 1;
+                if parts == limit {
+                    break;
+                }
             }
         }
     }
-    values.push(Some(value[start..].to_string()));
-    Ok(values)
+    f(&value[start..]);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -323,6 +378,45 @@ mod tests {
             SparkSplit::new().coerce_types(&[DataType::Utf8View, DataType::Utf8View])?,
             vec![DataType::Utf8, DataType::Utf8]
         );
+        Ok(())
+    }
+
+    /// A pattern without operators is searched for as text, and must split as its regular
+    /// expression does.
+    #[test]
+    fn text_splits_as_its_regular_expression() -> Result<()> {
+        for (pattern, text) in [
+            (",", Some(",")),
+            ("ab", Some("ab")),
+            ("\\\\|", None),
+            ("\\|", Some("|")),
+            ("\\.", Some(".")),
+            ("é", Some("é")),
+            ("\\d", None),
+            ("a|b", None),
+            ("\\", None),
+        ] {
+            let found = literal_text(pattern);
+            assert_eq!(found.as_deref(), text, "{pattern}");
+            let Some(_) = found else { continue };
+            let regex = Separator::Regex(java_regex::compile(pattern)?);
+            for value in [
+                "", ",", "a,b,,c,", "abab", "xaby", "a|b||", "..a.", "éaé", "aab",
+            ] {
+                for limit in [-1, 0, 1, 2, 3] {
+                    let split = |separator: &Separator| -> Result<Vec<&str>> {
+                        let mut parts = vec![];
+                        for_each_part(value, separator, limit, |part| parts.push(part))?;
+                        Ok(parts)
+                    };
+                    assert_eq!(
+                        split(&parse_regex(pattern)?)?,
+                        split(&regex)?,
+                        "{pattern} {value} {limit}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }

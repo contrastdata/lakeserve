@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, StringArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, StringArray, StringBuilder};
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion_common::utils::take_function_args;
@@ -16,7 +16,7 @@ use crate::functions_utils::StrMemo;
 use crate::scalar::map::utils::{
     map_from_keys_values_offsets_nulls, map_type_from_key_value_types,
 };
-use crate::scalar::string::spark_split::{SparkSplit, parse_regex, split_to_array};
+use crate::scalar::string::spark_split::{SparkSplit, for_each_part, parse_regex};
 
 /// Spark-compatible `str_to_map` expression
 /// <https://spark.apache.org/docs/latest/api/sql/index.html#str_to_map>
@@ -99,8 +99,9 @@ fn str_to_map_inner(args: &[ArrayRef], last_value_wins: bool) -> Result<ArrayRef
         (Some(pair_strs), Some(key_value_delim_strs)) => {
             let pair_offsets = pair_lists.offsets().as_ref();
             let result_row_cnt = pair_offsets.last().cloned().unwrap_or(0) as usize;
-            let mut keys = Vec::with_capacity(result_row_cnt);
-            let mut values = Vec::with_capacity(result_row_cnt);
+            let text = pair_strs.value_data().len();
+            let mut keys = StringBuilder::with_capacity(result_row_cnt, text);
+            let mut values = StringBuilder::with_capacity(result_row_cnt, text);
 
             // A constant delimiter arrives once, a column with one value for each row.
             let constant = key_value_delim_strs.len() == 1;
@@ -125,23 +126,29 @@ fn str_to_map_inner(args: &[ArrayRef], last_value_wins: bool) -> Result<ArrayRef
 
                 for pair_rn in pair_offsets[rn]..pair_offsets[rn + 1] {
                     let pair = pair_strs.value(pair_rn as usize);
-                    let key_value = split_to_array(pair, key_value_delim, 2)?;
-                    keys.push(key_value.first().cloned().flatten());
-                    values.push(key_value.get(1).cloned().flatten());
+                    let mut is_key = true;
+                    for_each_part(pair, key_value_delim, 2, |part| {
+                        let texts = if is_key { &mut keys } else { &mut values };
+                        texts.append_value(part);
+                        is_key = false;
+                    })?;
+                    if values.len() < keys.len() {
+                        values.append_null();
+                    }
                 }
             }
 
-            let create_list_array = |values: Vec<Option<String>>, name: &str, nullable: bool| {
+            let create_list_array = |values: StringArray, name: &str, nullable: bool| {
                 Arc::new(ListArray::new(
                     Arc::new(Field::new(name, DataType::Utf8, nullable)),
                     pair_lists.offsets().clone(),
-                    Arc::new(StringArray::from_iter(values)),
+                    Arc::new(values),
                     nulls.clone(),
                 ))
             };
 
-            let keys = create_list_array(keys, ARROW_MAP_KEY_FIELD_NAME, false);
-            let values = create_list_array(values, ARROW_MAP_VALUE_FIELD_NAME, true);
+            let keys = create_list_array(keys.finish(), ARROW_MAP_KEY_FIELD_NAME, false);
+            let values = create_list_array(values.finish(), ARROW_MAP_VALUE_FIELD_NAME, true);
 
             map_from_keys_values_offsets_nulls(
                 keys.values(),
