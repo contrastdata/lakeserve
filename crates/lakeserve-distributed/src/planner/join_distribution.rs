@@ -74,6 +74,9 @@ const MAX_GROUP_REDUCTIONS: usize = 4;
 /// a grouping, by its groups ([`filter_groups`]), which the comparison of bytes does not credit.
 const DEMOTION_MARGIN: f64 = 2.0;
 
+/// How many times the price of exchanging a join the groups that it spares must be worth.
+const GROUPING_MARGIN: f64 = 1.0;
+
 /// What an exchanged input costs beyond its bytes, as bytes of reads and builds: a stage boundary,
 /// its start on every worker and the pipeline it breaks. Repeated builds of a few hundred MiB
 /// cost about as much as that; builds of gigabytes cost far more than the exchanges.
@@ -204,6 +207,8 @@ struct Pricing {
     every_build: bool,
     /// See [`DEMOTION_MARGIN`].
     demotion_margin: f64,
+    /// See [`GROUPING_MARGIN`].
+    grouping_margin: f64,
     /// See [`EXCHANGE_FIXED_BYTES`].
     exchange_bytes: u64,
     /// See [`build_budget`].
@@ -464,9 +469,9 @@ const VARIABLE_WIDTH: u64 = 24;
 /// the most, if that is estimated to be worth more than exchanging both sides of the join.
 ///
 /// Only the topmost exchange decides where the aggregation's rows are, so at most one join moves.
-/// The estimates of groups are the least certain that pricing uses: as with a build that is
-/// repeated, what is saved must exceed the exchanges' price by the margin. That a grouping by the
-/// join's key exchanges nothing itself is certain, and offsets one of the two exchanges.
+/// The groups alone must be worth it: whether the join's build is too dear to repeat was
+/// [`place_join`]'s to decide. A grouping by the join's key exchanges nothing itself, which
+/// offsets one of the two exchanges.
 fn exchange_for_grouping(
     node: Arc<dyn ExecutionPlan>,
     pricing: &Pricing,
@@ -503,9 +508,8 @@ fn exchange_for_grouping(
             if saved.finished {
                 price = price.saturating_sub(u128::from(pricing.exchange_bytes));
             }
-            let worth = u128::from(saved.groups) * u128::from(group_width)
-                + left.replication_floor(pricing.extra);
-            let gain = worth as f64 - pricing.demotion_margin * price as f64;
+            let worth = u128::from(saved.groups) * u128::from(group_width);
+            let gain = worth as f64 - pricing.grouping_margin * price as f64;
             log::debug!(
                 "grouping over the join on {:?}: {saved:?} of {group_width} bytes, worth {worth}, \
                  price {price}",
@@ -725,6 +729,10 @@ impl PhysicalOptimizerRule for CostedJoinDistribution {
                 margin if margin > 0.0 => margin,
                 _ => DEMOTION_MARGIN,
             },
+            grouping_margin: match options.costed_join_grouping_margin {
+                margin if margin > 0.0 => margin,
+                _ => GROUPING_MARGIN,
+            },
             exchange_bytes: exchange_bytes(options),
             budget: build_budget(
                 options.costed_join_max_build_bytes,
@@ -784,8 +792,8 @@ mod tests {
     use lakeserve_common_datafusion::statistics::Estimates;
 
     use super::{
-        Choice, DEMOTION_MARGIN, EXCHANGE_FIXED_BYTES, Input, Pricing, UNKNOWN_MEMORY_BUDGET,
-        build_budget, exchange_for_grouping, repeatable_build,
+        Choice, DEMOTION_MARGIN, EXCHANGE_FIXED_BYTES, GROUPING_MARGIN, Input, Pricing,
+        UNKNOWN_MEMORY_BUDGET, build_budget, exchange_for_grouping, repeatable_build,
     };
 
     const MIB: u64 = 1 << 20;
@@ -808,6 +816,7 @@ mod tests {
             extra: 3,
             every_build: false,
             demotion_margin: DEMOTION_MARGIN,
+            grouping_margin: GROUPING_MARGIN,
             exchange_bytes: EXCHANGE_FIXED_BYTES,
             budget: 512 * MIB,
             scan_cap: 2 * GIB,
@@ -1109,9 +1118,9 @@ mod tests {
         // By the fact's own column, no join brings anything together.
         assert_eq!(joins_below_grouping(100_000_000, &[5])?, [kept, kept]);
         // By the join's key, fewer rows are worth it: the grouping exchanges nothing.
-        assert_eq!(joins_below_grouping(30_000_000, &[2, 5])?, [kept, moved]);
+        assert_eq!(joins_below_grouping(6_000_000, &[2, 5])?, [kept, moved]);
         assert_eq!(
-            joins_below_grouping(30_000_000, &value_by_month)?,
+            joins_below_grouping(6_000_000, &value_by_month)?,
             [kept, kept]
         );
         Ok(())
