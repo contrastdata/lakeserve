@@ -19,6 +19,8 @@ use datafusion::functions_aggregate::min_max::{Max, Min};
 use datafusion::functions_aggregate::sum::Sum;
 use datafusion::physical_expr::expressions::{CastExpr, TryCastExpr};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -297,10 +299,37 @@ pub fn local_scan_cores(
     scan_target(plan, config.options(), true).map_or(cores, |width| width.min(cores))
 }
 
+/// Apply the local target without changing the plan that DataFusion sees.
+/// In particular, EnsureRequirements must be able to follow a global ORDER BY
+/// through an offset even if a projection hides the sort keys.
+#[derive(Debug, Default)]
+pub(super) struct SizedRequirements {
+    pub(super) local_parallelism: Option<LocalParallelism>,
+}
+
+impl PhysicalOptimizerRule for SizedRequirements {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let sized = requirements_config(&plan, config, self.local_parallelism.as_ref());
+        EnsureRequirements::new().optimize(plan, sized.as_ref().unwrap_or(config))
+    }
+
+    fn name(&self) -> &str {
+        "EnsureRequirements"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
 /// Use the same target for all of EnsureRequirements, including the
 /// source splits and every side of an exchange. SET and RESET affect the
 /// next plan, even when SET names the original core count.
-pub(super) fn requirements_config(
+fn requirements_config(
     plan: &Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
     scope: Option<&LocalParallelism>,
@@ -741,10 +770,7 @@ mod tests {
 
     #[test]
     fn require_both_join_inputs_and_keep_the_exchange_aligned() -> Result<()> {
-        use datafusion::physical_optimizer::PhysicalOptimizerRule;
         use datafusion::physical_plan::joins::HashJoinExecBuilder;
-
-        use crate::offset::OffsetSafeRequirements;
 
         let cfg = config();
         let join = |kind, right: FileScanConfig| -> Result<Arc<dyn ExecutionPlan>> {
@@ -765,7 +791,7 @@ mod tests {
         let mut right = scan(Precision::Exact(40_000_000), 40).build();
         let general = join(JoinType::Inner, right.clone())?;
         assert_eq!(scan_target(&general, &cfg, false), None);
-        let rule = OffsetSafeRequirements {
+        let rule = SizedRequirements {
             local_parallelism: Some(idle(Arc::new(Parallelism::new(false)))),
         };
         for kind in [JoinType::LeftSemi, JoinType::RightAnti] {
@@ -805,6 +831,82 @@ mod tests {
             ),
             None
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use datafusion::arrow::array::{ArrayRef, AsArray, Int32Array};
+    use datafusion::arrow::datatypes::Int32Type;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::Result;
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_expr::expressions::col;
+    use datafusion::physical_optimizer::output_requirements::OutputRequirements;
+    use datafusion::physical_plan::collect;
+
+    use super::*;
+
+    fn sorted(input: Arc<dyn ExecutionPlan>, descending: bool) -> Result<Arc<dyn ExecutionPlan>> {
+        let key = PhysicalSortExpr::new_default(col("k", &input.schema())?);
+        let order = if descending { key.desc() } else { key.asc() };
+        Ok(Arc::new(SortExec::new([order].into(), input)))
+    }
+
+    fn offset() -> Result<Arc<dyn ExecutionPlan>> {
+        let values = Int32Array::from(vec![5, 2, 7, 6, 3, 1, 4]);
+        let batch = RecordBatch::try_from_iter([("k", Arc::new(values) as ArrayRef)])?;
+        let schema = batch.schema();
+        let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
+        Ok(Arc::new(GlobalLimitExec::new(
+            sorted(input, false)?,
+            2,
+            None,
+        )))
+    }
+
+    async fn run(plan: Arc<dyn ExecutionPlan>) -> Result<Vec<RecordBatch>> {
+        let config = SessionConfig::new()
+            .with_target_partitions(4)
+            .with_batch_size(2);
+        let plan = OutputRequirements::new_add_mode().optimize(plan, config.options())?;
+        let plan = SizedRequirements::default().optimize(plan, config.options())?;
+        let plan = OutputRequirements::new_remove_mode().optimize(plan, config.options())?;
+        assert_eq!(plan.output_partitioning().partition_count(), 1);
+        collect(
+            plan,
+            Arc::new(TaskContext::default().with_session_config(config)),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn computed_projection_keeps_the_order_after_an_offset() -> Result<()> {
+        let input = offset()?;
+        let text = CastExpr::new(col("k", &input.schema())?, DataType::Utf8, None);
+        let projection = ProjectionExec::try_new(
+            [(Arc::new(text) as Arc<dyn PhysicalExpr>, "text".to_owned())],
+            input,
+        )?;
+        let batches = run(Arc::new(projection)).await?;
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|b| b.column(0).as_string::<i32>().iter())
+            .collect();
+        assert_eq!(values, ["3", "4", "5", "6", "7"].map(Some));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_outer_sort_only_reorders_the_rows_left_after_an_offset() -> Result<()> {
+        let batches = run(sorted(offset()?, true)?).await?;
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int32Type>().iter())
+            .collect();
+        assert_eq!(values, [7, 6, 5, 4, 3].map(Some));
         Ok(())
     }
 }

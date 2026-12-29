@@ -174,6 +174,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   which of them to take memory back from, failing the query that asked. If the memory governor's
   own thread panicked, the server ran without it until it was restarted.
 
+- Queries with `ORDER BY` and `OFFSET` but no `LIMIT` keep their order when converting
+  columns after skipping rows. Batches could arrive out of order and leave gaps or
+  repeat rows when a client read the result a page at a time.
+
 - `from_json`, `from_csv`, `from_xml`, `to_number` and `try_to_number` no longer fail when a filter
   leaves a batch without rows. `SELECT from_json(v, 'a INT') FROM t WHERE ...` reported a missing
   schema string, although the schema was given

@@ -42,9 +42,8 @@ use crate::join_reorder::EarlySemiJoinReduction;
 pub use crate::join_reorder::{JoinEstimate, JoinReorder, JoinReorderOptions, reduce_join_groups};
 pub use crate::join_shape::{Disagreement, JoinShape, disagreements, join_shapes};
 use crate::narrow_partitioning::NarrowAggregatePartitioning;
-use crate::offset::OffsetSafeRequirements;
 pub use crate::parallel_distinct::ParallelDistinct;
-use crate::parallelism::LocalParallelism;
+use crate::parallelism::{LocalParallelism, SizedRequirements};
 use crate::projection_pushdown::ContextSafeProjectionPushdown;
 use crate::select_semi_join_build_side::SelectSemiJoinBuildSide;
 pub use crate::statistics::{statistics_registry, statistics_registry_with_history};
@@ -66,7 +65,6 @@ mod join_shape;
 mod key_summaries;
 mod mixed_numeric;
 mod narrow_partitioning;
-mod offset;
 mod parallel_distinct;
 pub mod parallelism;
 mod projection_pushdown;
@@ -154,7 +152,7 @@ pub fn get_physical_optimizers(
         options.local_parallelism.is_some(),
     )));
     rules.extend(options.before_requirements);
-    rules.push(Arc::new(OffsetSafeRequirements {
+    rules.push(Arc::new(SizedRequirements {
         local_parallelism: options.local_parallelism,
     }));
     rules.push(Arc::new(DropUnusedFileOrdering));
@@ -251,7 +249,7 @@ mod tests {
                 AggregateStatistics::new().name(),
                 JoinSelection::new().name(),
                 JoinReorder::new(JoinReorderOptions::default()).name(),
-                OffsetSafeRequirements::default().name(),
+                SizedRequirements::default().name(),
                 PostFilterPushdown::default().name(),
             ] {
                 if let Some(later) = position(later) {

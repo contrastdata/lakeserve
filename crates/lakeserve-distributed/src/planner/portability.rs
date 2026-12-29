@@ -376,7 +376,6 @@ pub(crate) static OPERATORS: &[Entry] = &[
     Entry::new(&["InterleaveExec"]),
     Entry::new(&["LazyMemoryExec"]),
     Entry::new(&["MergeCardinalityCheckExec"]),
-    Entry::new(&["OffsetBoundary"]),
     Entry::new(&["OutputRequirementExec"]),
     Entry::new(&["PlaceholderRowExec"]),
     Entry::new(&["PredicateTransferExec"]),
