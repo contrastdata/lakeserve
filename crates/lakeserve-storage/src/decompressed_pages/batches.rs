@@ -54,9 +54,10 @@ const FIRST_READ_ROWS: usize = 2;
 /// A batch read this often recently is kept, however much the others take.
 const KEEP_AT: u64 = 2;
 /// Likewise a batch of which each read needs less than a [`SPARSE`]th of the rows, as when a
-/// top-k picks single rows of every column.
+/// top-k picks single rows of every column. A scan that skips the parts of a file in which its
+/// filter matched no row reads at least 256 rows of a batch: it reads the same again next time.
 const KEEP_SPARSE_AT: u64 = 4;
-const SPARSE: usize = 16;
+const SPARSE: usize = 64;
 /// The strings after which a batch is given up if less than one in [`SAMPLE_REPEATS`] of them
 /// repeats another. Fewer of these repeat than of the whole batch, unless repeats lie together.
 const SAMPLE_STRINGS: usize = 1024;
@@ -664,6 +665,7 @@ mod tests {
     use datafusion::arrow::array::{AsArray, BooleanArray, Int64Array, StringViewArray, make_view};
     use datafusion::arrow::compute::take;
     use datafusion::arrow::datatypes::UInt8Type;
+    use datafusion::execution::cache::condition_cache::PART_ROWS;
     use lakeserve_memory::{QueryMemory, in_scope};
 
     use super::*;
@@ -1042,6 +1044,9 @@ mod tests {
         let file = DecodedBatches::new(64 << 20).unwrap().file(1);
         let wanted = (0..KEEP_SPARSE_AT).map(|_| file.wants(&key(0), 1));
         assert_eq!(wanted.collect::<Vec<_>>(), [false, false, false, true]);
+        // The least that a scan reads of a batch by a filter whose matches it knows.
+        let wanted = (0..KEEP_AT).map(|_| file.wants(&key(1), PART_ROWS));
+        assert_eq!(wanted.collect::<Vec<_>>(), [false, true]);
     }
 
     #[test]

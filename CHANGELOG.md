@@ -584,6 +584,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `COUNT(DISTINCT s)` looks up a string that rows of a batch share once per batch, as
   `COUNT(*)` grouped by one string column already does.
 
+- Comparisons of integer and timestamp columns with a constant or with each other take a tenth to
+  two thirds of the time on x86-64.
+
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read
   of that file. This saves requests to object storage.
