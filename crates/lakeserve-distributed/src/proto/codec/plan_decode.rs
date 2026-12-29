@@ -62,6 +62,7 @@ impl RemoteExecutionCodec {
                 eq_properties,
                 partitioning,
                 bounded,
+                estimates,
             }) => {
                 let eq_properties = match eq_properties {
                     Some(x) => self.try_decode_equivalence_properties(&x, ctx, proto_converter)?,
@@ -86,7 +87,11 @@ impl RemoteExecutionCodec {
                     EmissionType::Both,
                     boundedness,
                 ));
-                let node = StageInputExec::new(input as usize, properties);
+                let mut node = StageInputExec::new(input as usize, properties);
+                if let Some(estimates) = estimates {
+                    let columns = node.schema().fields().len();
+                    node = node.with_statistics(Arc::new(estimates.statistics(columns)));
+                }
                 Ok(Arc::new(node))
             }
             NodeKind::SystemTable(r#gen::SystemTableExecNode {

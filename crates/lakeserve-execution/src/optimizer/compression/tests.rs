@@ -5,22 +5,29 @@ use datafusion::arrow::compute::{
     SortColumn, concat_batches, lexsort_to_indices, take_record_batch,
 };
 use datafusion::arrow::datatypes::{Field, Schema};
-use datafusion::common::{JoinType, NullEquality};
+use datafusion::common::stats::Precision;
+use datafusion::common::{JoinType, NullEquality, Statistics};
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::execution::TaskContext;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use datafusion::physical_expr::expressions::{binary, col, lit};
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter::FilterExecBuilder;
 use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::union::UnionExec;
-use datafusion::physical_plan::{Partitioning, collect, displayable};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlanProperties, Partitioning, PlanProperties, collect,
+    displayable,
+};
 use lakeserve_common_datafusion::session::topology::{ProcessResources, Role};
 
 use super::*;
@@ -28,6 +35,11 @@ use crate::options::default_session_options;
 use crate::reuse_rows::none_remote;
 use crate::shared_subplans::share_subplans;
 use crate::test_source::Source;
+
+/// Compress a plan whose nodes are all known to this crate.
+fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan> {
+    super::compress(plan, config, site, &|_| false)
+}
 
 fn site() -> Site {
     Site {
@@ -650,5 +662,259 @@ async fn history_keys_and_observations_survive_encoding_and_decoding() -> Result
     let observations = observe(&limited);
     assert_eq!(observations.len(), 1);
     assert!(!observations[0].exact);
+    Ok(())
+}
+
+/// What the stage of an exchange's reader sees: the rows of `plan` from a node without inputs
+/// that knows of no partitioning, and `distinct` values of each column named.
+#[derive(Debug)]
+struct Reader {
+    plan: Plan,
+    properties: Arc<PlanProperties>,
+    statistics: Arc<Statistics>,
+}
+
+impl Reader {
+    fn new(plan: Plan, rows: usize, distinct: &[(&str, usize)]) -> Plan {
+        let schema = plan.schema();
+        let mut statistics = Statistics::new_unknown(&schema);
+        statistics.num_rows = Precision::Inexact(rows);
+        for (field, column) in schema
+            .fields()
+            .iter()
+            .zip(&mut statistics.column_statistics)
+        {
+            if let Some((_, n)) = distinct.iter().find(|(name, _)| name == field.name()) {
+                column.distinct_count = Precision::Inexact(*n);
+            }
+        }
+        let partitions = plan.output_partitioning().partition_count();
+        Arc::new(Self {
+            properties: Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(schema),
+                Partitioning::UnknownPartitioning(partitions),
+                EmissionType::Incremental,
+                Boundedness::Bounded,
+            )),
+            plan,
+            statistics: Arc::new(statistics),
+        })
+    }
+}
+
+impl DisplayAs for Reader {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Reader")
+    }
+}
+
+impl ExecutionPlan for Reader {
+    fn name(&self) -> &'static str {
+        "Reader"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Plan> {
+        vec![]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(self: Arc<Self>, _: Vec<Plan>) -> Result<Plan> {
+        Ok(self)
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _inputs: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        Ok(Arc::clone(&self.statistics))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        self.plan.execute(partition, context)
+    }
+}
+
+/// A node of the caller's own that returns the rows of its input.
+#[derive(Debug)]
+struct Forward(Plan);
+
+impl DisplayAs for Forward {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Forward")
+    }
+}
+
+impl ExecutionPlan for Forward {
+    fn name(&self) -> &'static str {
+        "Forward"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.0.properties()
+    }
+
+    fn children(&self) -> Vec<&Plan> {
+        vec![&self.0]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(self: Arc<Self>, mut children: Vec<Plan>) -> Result<Plan> {
+        Ok(Arc::new(Self(children.swap_remove(0))))
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        inputs: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        Ok(Arc::clone(&inputs[0]))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        self.0.execute(partition, context)
+    }
+}
+
+async fn stage_rows(plan: Plan, cfg: SessionConfig) -> Result<RecordBatch> {
+    // A stage does not meet the requirements of its own nodes by its own account.
+    let schema = plan.schema();
+    let context = Arc::new(TaskContext::default().with_session_config(cfg));
+    let batch = concat_batches(&schema, &collect(plan, context).await?)?;
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|values| SortColumn {
+            values: Arc::clone(values),
+            options: None,
+        })
+        .collect::<Vec<_>>();
+    let order = lexsort_to_indices(&columns, None)?;
+    Ok(take_record_batch(&batch, &order)?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_stage_that_joins_what_it_reads_of_exchanges_groups_codes() -> Result<()> {
+    // Both sides of a partitioned join come from exchanges, and the join is run by a node of the
+    // caller's own, as a worker runs one whose outputs help each other.
+    let make = || -> Result<Plan> {
+        let input = joined(true, 1024)?;
+        let sides = input.children();
+        let read = Arc::clone(&input).replace_children(
+            vec![
+                Reader::new(Arc::clone(sides[0]), 96, &[]),
+                Reader::new(Arc::clone(sides[1]), 3 * 1024, &[]),
+            ],
+            recompute(),
+        )?;
+        let masks = vec![vec![false, false], vec![false, true], vec![true, true]];
+        let grouped = grouped(Arc::new(Forward(read)), &["a", "b"], masks, None)?;
+        // The stage ends with the partial aggregate, below the exchange of its groups.
+        Ok(Arc::clone(grouped.children()[0].children()[0]))
+    };
+    let stage = Site {
+        role: Role::WorkerStage,
+        ..site()
+    };
+    let cfg = config();
+    let plan = make()?;
+    assert!(!input_requirements_hold(&plan));
+    let kept = super::compress(Arc::clone(&plan), &cfg, &stage, &|_| false)?;
+    assert!(Arc::ptr_eq(&kept, &plan), "an unknown node is a barrier");
+    let coded = super::compress(Arc::clone(&plan), &cfg, &stage, &|n| n.is::<Forward>())?;
+    let text = displayable(coded.as_ref()).indent(true).to_string();
+    assert!(text.contains("DictionaryEncodeExec: [a, b]"), "{text}");
+    assert_eq!(coded.name(), "DictionaryDecodeExec", "{text}");
+    // Partial groups depend on which rows met, so compare what they finish as.
+    assert_eq!(
+        stage_rows(make_final(plan)?, cfg.clone()).await?,
+        stage_rows(make_final(coded)?, cfg).await?
+    );
+    Ok(())
+}
+
+/// The final aggregate over all of the groups of `partial`, a partial `SUM(value)` by `a` and `b`
+/// with a grouping ID.
+fn make_final(partial: Plan) -> Result<Plan> {
+    let schema = joined(true, 1024)?.schema();
+    let keys = partial.schema().fields()[..3]
+        .iter()
+        .map(|field| Ok((col(field.name(), &partial.schema())?, field.name().clone())))
+        .collect::<Result<Vec<_>>>()?;
+    let sum = AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
+        .schema(Arc::clone(&schema))
+        .alias("s")
+        .build()?;
+    Ok(Arc::new(AggregateExec::try_new(
+        AggregateMode::Final,
+        PhysicalGroupBy::new_single(keys),
+        vec![Arc::new(sum)],
+        vec![None],
+        Arc::new(CoalescePartitionsExec::new(partial)),
+        schema,
+    )?))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_stage_that_finishes_groups_encodes_the_keys_that_repeat() -> Result<()> {
+    let make = |rows, distinct: &[(&str, usize)]| -> Result<Plan> {
+        let masks = vec![vec![false, false], vec![false, true], vec![true, true]];
+        let whole = grouped(joined(true, 1024)?, &["a", "b"], masks, None)?;
+        let exchange = Arc::clone(whole.children()[0]);
+        whole.replace_children(vec![Reader::new(exchange, rows, distinct)], recompute())
+    };
+    let stage = Site {
+        role: Role::WorkerStage,
+        ..site()
+    };
+    let cfg = config();
+    let expected = stage_rows(make(4096, &[])?, cfg.clone()).await?;
+    for (rows, distinct, encoded) in [
+        (4096, &[("a", 5), ("b", 5)][..], Some("[a, b]")),
+        (4096, &[("a", 5), ("b", 4000)], Some("[a]")),
+        (4096, &[("b", 512)], Some("[b]")),
+        // Nearly unique, unknown, and too few rows to repeat them.
+        (4096, &[("a", 513), ("b", 4000)], None),
+        (4096, &[], None),
+        (32, &[("a", 5), ("b", 5)], None),
+    ] {
+        let plan = make(rows, distinct)?;
+        let coded = compress(Arc::clone(&plan), &cfg, &stage)?;
+        let text = displayable(coded.as_ref()).indent(true).to_string();
+        match encoded {
+            Some(names) => {
+                let encode = format!("DictionaryEncodeExec: {names}");
+                assert!(text.contains(&encode), "{text}");
+                assert_eq!(coded.name(), "DictionaryDecodeExec", "{text}");
+            }
+            None => assert!(Arc::ptr_eq(&coded, &plan), "{text}"),
+        }
+        assert_eq!(coded.schema(), plan.schema());
+        assert_eq!(expected, stage_rows(coded, cfg.clone()).await?);
+    }
     Ok(())
 }

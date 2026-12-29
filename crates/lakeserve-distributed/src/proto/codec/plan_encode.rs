@@ -55,6 +55,7 @@ impl RemoteExecutionCodec {
                 eq_properties: Some(eq_properties),
                 partitioning,
                 bounded,
+                estimates: Some(stage_input.estimates().as_ref().into()),
             })
         } else if let Some(system_table) = node.downcast_ref::<SystemTableExec>() {
             let table = serde_json::to_string(&system_table.table())

@@ -5,6 +5,10 @@
 //! would otherwise copy strings onto many rows. Restore the SQL types at the
 //! consumer's output. Run after placement so every dictionary, including one
 //! used by several partitions, lives entirely in one process and one attempt.
+//!
+//! Codes therefore never cross an exchange. A stage that finishes an
+//! aggregation of another stage's groups encodes the text keys that repeat as
+//! it reads them, so that it too hashes, compares and keeps integers.
 
 mod dictionary;
 
@@ -16,7 +20,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_expr::expressions::{Column, Literal};
-use datafusion::physical_optimizer::sanity_checker::input_requirements_hold;
+use datafusion::physical_optimizer::sanity_checker::{
+    check_input_requirements, input_requirements_hold,
+};
 use datafusion::physical_plan::aggregates::{
     AggregateExec, AggregateMode, GroupClusteringMode, PhysicalGroupBy,
 };
@@ -45,14 +51,23 @@ const BYTES_PER_LABEL: usize = 64;
 /// Allocate dictionaries only after splitting the query into local plans.
 /// Estimates guide admission only. Actual storage is charged to the query's
 /// memory pool, and a retry under memory pressure keeps the original plan.
-pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan> {
-    // Only a hash join build can introduce codes. Skip the statistics context
-    // and column demand analysis even for string groups on a single scan.
+///
+/// `forwards` tells the nodes of the caller's own that return the rows of their
+/// only input as they are, in whatever partitions.
+pub fn compress(
+    plan: Plan,
+    config: &SessionConfig,
+    site: &Site,
+    forwards: &dyn Fn(&Plan) -> bool,
+) -> Result<Plan> {
+    // Only a hash join build or the groups of another stage can introduce codes.
+    // Skip the statistics context and column demand analysis even for string
+    // groups on a single scan.
     if !LakeserveOptions::of(config.options())?
         .optimizer
         .dictionary_encoding
         || QueryPolicy::of(config).memory_retry
-        || !plan.exists(|node| Ok(node.is::<HashJoinExec>()))?
+        || !plan.exists(|node| Ok(node.is::<HashJoinExec>() || finishes_groups(node)))?
     {
         return Ok(plan);
     }
@@ -98,6 +113,13 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
                     encoded_final = true;
                     return Ok(Transformed::yes(plan));
                 }
+                if finishes_groups(&node)
+                    && let Some(plan) =
+                        encode_groups(agg, &estimates, config.batch_size(), &mut room)?
+                {
+                    encoded_final = true;
+                    return Ok(Transformed::yes(plan));
+                }
                 return Ok(Transformed::no(node));
             }
             if !agg
@@ -111,6 +133,7 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
             }
             let mut region = Region {
                 estimates: &estimates,
+                forwards,
                 batch_size: config.batch_size(),
                 room,
                 replacements: HashMap::new(),
@@ -126,7 +149,7 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
         },
     );
     match rewritten {
-        Ok(new) if !new.transformed || input_requirements_hold(&new.data) => Ok(new.data),
+        Ok(new) if !new.transformed || requirements_kept(&plan, &new.data) => Ok(new.data),
         // In particular, a parent may still need the original string hash.
         Ok(_) => Ok(plan),
         // A prepared build, for example, cannot accept a different input.
@@ -135,6 +158,99 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
             Ok(plan)
         }
     }
+}
+
+/// Whether `new` meets every input requirement that `plan` met. A stage of a
+/// distributed plan does not meet them all by its own account: the rows it reads
+/// of an exchange are partitioned by their keys, which their reader, holding some
+/// of the partitions, does not declare. New nodes only lose properties, so a
+/// requirement that `new` breaks adds to those that `plan` does not meet.
+fn requirements_kept(plan: &Plan, new: &Plan) -> bool {
+    fn unmet(plan: &Plan) -> usize {
+        let children = plan.children().into_iter().map(unmet).sum::<usize>();
+        children + usize::from(check_input_requirements(plan).is_err())
+    }
+    input_requirements_hold(new) || unmet(new) <= unmet(plan)
+}
+
+/// Whether `node` finishes groups that it reads from another stage, by text keys.
+fn finishes_groups(node: &Plan) -> bool {
+    node.downcast_ref::<AggregateExec>().is_some_and(|agg| {
+        matches!(
+            agg.mode(),
+            AggregateMode::Final | AggregateMode::FinalPartitioned
+        ) && agg.input().children().is_empty()
+            && !agg.group_expr().has_grouping_set()
+            && agg
+                .group_expr()
+                .expr()
+                .iter()
+                .zip(agg.schema().fields())
+                .any(|((key, _), field)| key.is::<Column>() && string(field.data_type()))
+    })
+}
+
+/// Encode the text keys of the groups that `agg` reads from another stage where
+/// their values repeat, as those of a small table joined to a large one do. A key
+/// that is almost unique would be hashed and kept twice to save little.
+fn encode_groups(
+    agg: &AggregateExec,
+    estimates: &Estimates<'_>,
+    batch_size: usize,
+    room: &mut u64,
+) -> Result<Option<Plan>> {
+    let input = agg.input();
+    if !unordered(agg) {
+        return Ok(None);
+    }
+    let Ok(statistics) = estimates.statistics(input) else {
+        return Ok(None);
+    };
+    let Some(&rows) = statistics.num_rows.get_value() else {
+        return Ok(None);
+    };
+    if rows < batch_size {
+        return Ok(None);
+    }
+    let schema = input.schema();
+    let (mut encoded, mut decoded) = (vec![], vec![]);
+    for (index, (key, _)) in agg.group_expr().expr().iter().enumerate() {
+        let Some(column) = key.downcast_ref::<Column>().map(Column::index) else {
+            continue;
+        };
+        if !string(schema.field(column).data_type()) {
+            continue;
+        }
+        let distinct = statistics
+            .column_statistics
+            .get(column)
+            .and_then(|column| column.distinct_count.get_value().copied());
+        let Some(distinct) = distinct.filter(|&n| n <= rows / 8 && n <= u32::MAX as usize) else {
+            continue;
+        };
+        // The text itself, unknown, is taken to be as large as the entries.
+        let bytes = (distinct as u64).saturating_mul(2 * BYTES_PER_LABEL as u64);
+        if bytes > *room {
+            continue;
+        }
+        *room -= bytes;
+        let dict = Dictionary::new(&schema.fields()[column])?;
+        encoded.push((column, dict.clone()));
+        decoded.push((index, dict));
+    }
+    if encoded.is_empty() {
+        return Ok(None);
+    }
+    let result = AggregateExec::try_new(
+        *agg.mode(),
+        agg.group_expr().clone(),
+        agg.aggr_expr().to_vec(),
+        agg.filter_expr().to_vec(),
+        DictionaryExec::encode(Arc::clone(input), encoded),
+        agg.input_schema(),
+    )?
+    .with_keeps_aggregating(agg.keeps_aggregating());
+    DictionaryExec::decode(Arc::new(result), decoded, agg.schema()).map(Some)
 }
 
 fn unordered(agg: &AggregateExec) -> bool {
@@ -230,6 +346,7 @@ fn prune_completed_groups(input: &Plan, fetch: usize, order: &LexOrdering) -> Re
 
 struct Region<'a> {
     estimates: &'a Estimates<'a>,
+    forwards: &'a dyn Fn(&Plan) -> bool,
     batch_size: usize,
     room: u64,
     replacements: HashMap<usize, Plan>,
@@ -340,6 +457,11 @@ impl Region<'_> {
             .any(|(d, f)| matches!(d, Demand::Passed(_)) && string(f.data_type()))
         {
             return Ok(());
+        }
+        if (self.forwards)(node)
+            && let [input] = node.children().as_slice()
+        {
+            return self.find(input, demand);
         }
         match inputs(node, demand) {
             Some(Inputs::One(child, demand)) => self.find(child, demand)?,

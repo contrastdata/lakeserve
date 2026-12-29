@@ -2,11 +2,16 @@ use std::fmt;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::Schema;
+use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Result, internal_err};
+use datafusion::common::{ColumnStatistics, Result, Statistics, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
+
+use crate::proto::r#gen::StageInputEstimates;
 
 /// What still holds of the rows of `properties` once an exchange has moved them between
 /// processes: the columns that are constant in every partition and the columns that are equal,
@@ -20,16 +25,108 @@ pub(crate) fn exchanged(properties: &EquivalenceProperties) -> EquivalenceProper
     properties
 }
 
+/// The estimates that a worker plans its stage with, of the `owned` of an exchange's `partitions`
+/// that it reads: the rows and bytes of its share, and as many values of each column as the whole
+/// exchange has, if its rows are as many. The bounds of the values stay behind: no worker plans by
+/// them.
+pub(crate) fn share_of(statistics: &Statistics, owned: usize, partitions: usize) -> Statistics {
+    let share = |count: &Precision<usize>| match count.get_value() {
+        Some(&count) => {
+            let share = (count as u128 * owned as u128).div_ceil(partitions.max(1) as u128);
+            Precision::Inexact(usize::try_from(share).unwrap_or(usize::MAX))
+        }
+        None => Precision::Absent,
+    };
+    let num_rows = share(&statistics.num_rows);
+    let column_statistics = statistics.column_statistics.iter().map(|column| {
+        let distinct = column.distinct_count.get_value().map(|&distinct| {
+            let rows = num_rows.get_value().copied().unwrap_or(usize::MAX);
+            Precision::Inexact(distinct.min(rows))
+        });
+        ColumnStatistics {
+            distinct_count: distinct.unwrap_or(Precision::Absent),
+            ..ColumnStatistics::new_unknown()
+        }
+    });
+    Statistics {
+        num_rows,
+        total_byte_size: share(&statistics.total_byte_size),
+        column_statistics: column_statistics.collect(),
+    }
+}
+
+impl From<&Statistics> for StageInputEstimates {
+    fn from(statistics: &Statistics) -> Self {
+        let count = |count: &Precision<usize>| count.get_value().map(|&count| count as u64);
+        let columns = statistics.column_statistics.iter();
+        Self {
+            rows: count(&statistics.num_rows),
+            bytes: count(&statistics.total_byte_size),
+            distinct: columns
+                .map(|column| count(&column.distinct_count).map_or(0, |n| n.saturating_add(1)))
+                .collect(),
+        }
+    }
+}
+
+impl StageInputEstimates {
+    /// The estimates as the statistics of a node of `columns` columns.
+    pub(crate) fn statistics(&self, columns: usize) -> Statistics {
+        let count = |count: Option<u64>| {
+            count.map_or(Precision::Absent, |count| {
+                Precision::Inexact(usize::try_from(count).unwrap_or(usize::MAX))
+            })
+        };
+        let column = |index: usize| ColumnStatistics {
+            distinct_count: count(self.distinct.get(index).and_then(|n| n.checked_sub(1))),
+            ..ColumnStatistics::new_unknown()
+        };
+        Statistics {
+            num_rows: count(self.rows),
+            total_byte_size: count(self.bytes),
+            column_statistics: (0..columns).map(column).collect(),
+        }
+    }
+}
+
+/// `statistics`, of all the partitions of a node of `schema`, as `args` asks for them.
+pub(crate) fn of_whole(
+    statistics: &Arc<Statistics>,
+    schema: &Schema,
+    args: &StatisticsArgs,
+) -> Arc<Statistics> {
+    match args.partition() {
+        None => Arc::clone(statistics),
+        Some(_) => Arc::new(Statistics::new_unknown(schema)),
+    }
+}
+
 /// A placeholder execution plan for stage inputs.
 #[derive(Debug, Clone)]
 pub struct StageInputExec<I> {
     input: I,
     properties: Arc<PlanProperties>,
+    statistics: Arc<Statistics>,
 }
 
 impl<I> StageInputExec<I> {
     pub fn new(input: I, properties: Arc<PlanProperties>) -> Self {
-        Self { input, properties }
+        let schema = properties.equivalence_properties().schema();
+        Self {
+            input,
+            statistics: Arc::new(Statistics::new_unknown(schema)),
+            properties,
+        }
+    }
+
+    /// The input with estimates of the rows that its stage reads of it.
+    pub fn with_statistics(mut self, statistics: Arc<Statistics>) -> Self {
+        self.statistics = statistics;
+        self
+    }
+
+    pub fn estimates(&self) -> &Arc<Statistics> {
+        &self.statistics
     }
 
     pub fn input(&self) -> &I {
@@ -93,11 +190,64 @@ where
         Ok(self)
     }
 
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        Ok(of_whole(&self.statistics, &self.schema(), args))
+    }
+
     fn execute(
         &self,
         _partition: usize,
         _context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         internal_err!("{} should be resolved before execution", self.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_estimates_its_share_of_an_exchange() {
+        let column = |distinct_count| ColumnStatistics {
+            distinct_count,
+            null_count: Precision::Exact(7),
+            ..ColumnStatistics::new_unknown()
+        };
+        let whole = Statistics {
+            num_rows: Precision::Exact(1000),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![
+                column(Precision::Exact(0)),
+                column(Precision::Inexact(10)),
+                column(Precision::Inexact(900)),
+                column(Precision::Absent),
+            ],
+        };
+        let share = share_of(&whole, 3, 8);
+        assert_eq!(share.num_rows, Precision::Inexact(375));
+        assert_eq!(share.total_byte_size, Precision::Absent);
+        let distinct = |statistics: &Statistics| {
+            let columns = statistics.column_statistics.iter();
+            columns
+                .map(|column| column.distinct_count)
+                .collect::<Vec<_>>()
+        };
+        // A column has at most as many values as the rows read of it.
+        let expected = vec![
+            Precision::Inexact(0),
+            Precision::Inexact(10),
+            Precision::Inexact(375),
+            Precision::Absent,
+        ];
+        assert_eq!(distinct(&share), expected);
+        // Sent to the worker and back, down to a column that holds no value but NULL.
+        assert_eq!(StageInputEstimates::from(&share).statistics(4), share);
+        // A worker that reads no partition reads no rows.
+        assert_eq!(share_of(&whole, 0, 8).num_rows, Precision::Inexact(0));
     }
 }
