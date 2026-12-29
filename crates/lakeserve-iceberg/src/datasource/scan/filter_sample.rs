@@ -13,9 +13,11 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::Expr;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::fingerprint::Fingerprinter;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, execute_stream};
 use futures::TryStreamExt;
+use lakeserve_common_datafusion::fingerprint::fingerprint_salt;
 use lakeserve_common_datafusion::options::lakeserve_option_or;
 use lakeserve_common_datafusion::scan::{
     FilterSample, FilterSampler, is_sampled_type, scan_filter_sample,
@@ -113,7 +115,7 @@ impl IcebergScan {
     /// more rows than the session's `filter_sample_max_rows` and have no deletes: planning runs
     /// the filtered scan, of those columns and the filters', on a copy of the scan, which reads
     /// through `readers`, the scan's own, so that the query finds in their cache what planning
-    /// read. The metadata cache holds the sample for later scans of the snapshot with the same
+    /// read. The metadata cache holds the sample for later scans of the same files with the same
     /// filters and columns.
     pub(super) async fn filter_sample(
         &self,
@@ -129,7 +131,12 @@ impl IcebergScan {
         let Some(&table_rows) = planned.statistics.num_rows.get_value() else {
             return Ok(None);
         };
-        if table_rows > max_rows(session.config().options()) || !planned.deletes.is_empty() {
+        // Files that are kept by their layout alone (see `PlannedFiles::keep_layout_only`) are not
+        // here to read.
+        if table_rows > max_rows(session.config().options())
+            || !planned.deletes.is_empty()
+            || planned.files.is_empty()
+        {
             return Ok(None);
         }
         let filter_columns = filter.column_refs();
@@ -146,23 +153,32 @@ impl IcebergScan {
             .collect::<Vec<_>>();
         // The scan's projection can list the columns in any order; the sample finds them by name.
         projection.sort_unstable();
-        // A snapshot's files never change: a filter that planning ran on them keeps the same rows.
+        // Data files never change: a filter that planning ran on them keeps the same rows. Other
+        // tables are filtered by what a sample holds (see `JoinedRangesRewriter`), so its key names
+        // all that its rows depend on: the files, of which a limit, a top-N or a sample of the
+        // table leaves some out, and the schema, which can change without a snapshot, as when a
+        // column takes the name that another had.
         let cache = self.metadata_cache(session).ok();
         let key = self.snapshot.as_ref().map(|snapshot| {
-            let columns = projection
-                .iter()
-                .map(|&index| self.arrow_schema.field(index).name().as_str())
-                .collect::<Vec<_>>();
-            format!(
-                "{}@{}:{:?}:{:?}:{columns:?}",
-                self.table_uri,
-                snapshot.snapshot_id(),
-                planned.filters,
-                planned.pushdown_filters,
-            )
+            let mut key = Fingerprinter::new(&fingerprint_salt(session.config_options()));
+            key.write_str("iceberg filter sample");
+            key.write_str(&self.table_uri);
+            key.write_str(&self.table_id);
+            key.write_hash(&snapshot.snapshot_id());
+            key.write_hash(&self.schema.schema_id());
+            key.write_schema(&self.arrow_schema);
+            key.write_hash(&projection);
+            key.write_hash(planned.filters.as_slice());
+            key.write_hash(planned.pushdown_filters.as_slice());
+            key.write_usize(planned.files.len());
+            for file in &planned.files {
+                key.write_str(file.object_meta.location.as_ref());
+                key.write_hash(&file.range.as_ref().map(|range| (range.start, range.end)));
+            }
+            key.finish()
         });
         if let (Some(cache), Some(key)) = (&cache, &key)
-            && let Some(sample) = cache.filter_sample(key)
+            && let Some(sample) = cache.filter_sample(*key)
         {
             return Ok(Some(sample));
         }

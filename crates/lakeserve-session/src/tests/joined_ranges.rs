@@ -146,6 +146,11 @@ async fn a_range_stops_where_other_rows_count() -> Result<()> {
     ] {
         assert_eq!(narrowed(&tables, sql).await?, 0, "{sql}");
     }
+    // A filter whose rows depend on those it sees.
+    let sql = "SELECT count(*) FROM dates a JOIN (SELECT * FROM dates WHERE rand(7) < 0.5) b \
+               ON a.week = b.week WHERE a.year = 3";
+    let (plan, _) = run(&tables, sql).await?;
+    assert!(!plan.contains(">= 156"), "{plan}");
     // One of two reads of a table expression.
     let sql = "WITH t AS (SELECT * FROM dates) SELECT t.d AS td, x.d AS xd FROM \
                (SELECT b.d FROM dates a JOIN t b ON a.week = b.week WHERE a.year = 3) x \
@@ -174,5 +179,75 @@ async fn a_range_is_of_the_snapshot_that_the_query_reads() -> Result<()> {
     set(&tables, "5000")?;
     tables.sql("DELETE FROM dates WHERE d >= 4000").await?;
     narrowed(&tables, sql).await?;
+    Ok(())
+}
+
+/// The rows of `sql` with ranges passed on are those without.
+async fn unchanged(tables: &Tables, sql: &str) -> Result<()> {
+    let (plan, rows) = run(tables, sql).await?;
+    set(tables, "0")?;
+    let (_, expected) = run(tables, sql).await?;
+    set(tables, "5000")?;
+    assert_eq!(rows, expected, "{sql}\n{plan}");
+    Ok(())
+}
+
+const YEAR: &str = "SELECT count(*), min(b.week), max(b.week) FROM dates a JOIN dates b \
+                    ON a.week = b.week WHERE a.year = 3";
+
+/// A query that reads some of the files of a snapshot keeps a sample of their rows alone, which
+/// says nothing of the rows of a query with the same filter that reads them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_is_not_of_a_query_that_read_fewer_files() -> Result<()> {
+    for first in [
+        "SELECT week FROM dates WHERE year = 3 ORDER BY week DESC LIMIT 5",
+        "SELECT week FROM dates WHERE year = 3 LIMIT 5",
+        "SELECT sum(week) FROM dates TABLESAMPLE SYSTEM (50 PERCENT) WHERE year = 3",
+    ] {
+        let tables = tables().await?;
+        tables.sql("DROP TABLE dates").await?;
+        tables
+            .create("dates2", "d BIGINT, week BIGINT, year BIGINT", "iceberg")
+            .await?;
+        // Three files whose rows of the year hold its last, middle and first weeks.
+        for insert in [
+            "INSERT INTO dates2 SELECT id, id DIV 7, 3 FROM range(1400, 1460)",
+            "INSERT INTO dates2 SELECT id, id DIV 7, id DIV 365 FROM range(1435, 1826)",
+            "INSERT INTO dates2 SELECT id, id DIV 7, id DIV 365 FROM range(730, 1400)",
+        ] {
+            tables.sql(insert).await?;
+        }
+        tables.sql(&first.replace("dates", "dates2")).await?;
+        unchanged(&tables, &YEAR.replace("dates", "dates2")).await?;
+    }
+    Ok(())
+}
+
+/// A table's schema can change without a snapshot: the values of a column are not those of the
+/// column that had its name, nor of its type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_is_of_the_schema_that_the_query_reads() -> Result<()> {
+    let tables = tables().await?;
+    unchanged(&tables, YEAR).await?;
+    for alter in [
+        "ALTER TABLE dates RENAME COLUMN week TO w0",
+        "ALTER TABLE dates RENAME COLUMN d TO week",
+    ] {
+        tables.sql(alter).await?;
+    }
+    unchanged(&tables, YEAR).await?;
+
+    tables
+        .create("narrow", "d BIGINT, week INT, year BIGINT", "iceberg")
+        .await?;
+    tables
+        .sql("INSERT INTO narrow SELECT id, CAST(id DIV 7 AS INT), id DIV 365 FROM range(3650)")
+        .await?;
+    let year = YEAR.replace("dates", "narrow");
+    unchanged(&tables, &year).await?;
+    tables
+        .sql("ALTER TABLE narrow ALTER COLUMN week TYPE BIGINT")
+        .await?;
+    unchanged(&tables, &year).await?;
     Ok(())
 }

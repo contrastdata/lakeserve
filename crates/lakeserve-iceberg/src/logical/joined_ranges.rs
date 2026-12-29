@@ -180,7 +180,8 @@ fn join_columns(
     seen.insert(address(join));
     let mut left = output_columns(&join.left, scans, seen, equal);
     let right = output_columns(&join.right, scans, seen, equal);
-    if join.null_equality == NullEquality::NullEqualsNothing {
+    let volatile = join.filter.as_ref().is_some_and(Expr::is_volatile);
+    if join.null_equality == NullEquality::NullEqualsNothing && !volatile {
         for (l, r) in &join.on {
             let of = |expr: &Expr, side: &LogicalPlan, columns: &[Option<ScanColumn>]| {
                 let index = side.schema().maybe_index_of_column(expr.try_as_col()?)?;
@@ -200,11 +201,15 @@ fn join_columns(
         }
     }
     left.extend(right);
+    if volatile {
+        left.fill(None);
+    }
     left
 }
 
 /// The scan's column that each output column of `plan` is, through inner joins, filters and
-/// projections.
+/// projections. An expression that differs from run to run, or numbers its rows, depends on the
+/// rows it sees, so no range passes through an operator with one.
 fn output_columns(
     plan: &LogicalPlan,
     scans: &Scans,
@@ -221,13 +226,11 @@ fn output_columns(
         LogicalPlan::Join(join) if join.join_type == JoinType::Inner => {
             join_columns(join, scans, seen, equal)
         }
-        LogicalPlan::Filter(filter) => output_columns(&filter.input, scans, seen, equal),
+        LogicalPlan::Filter(filter) if !filter.predicate.is_volatile() => {
+            output_columns(&filter.input, scans, seen, equal)
+        }
         LogicalPlan::SubqueryAlias(alias) => output_columns(&alias.input, scans, seen, equal),
-        LogicalPlan::Projection(projection)
-            // An expression that differs from run to run, or numbers its rows, depends on the rows
-            // it sees.
-            if !projection.expr.iter().any(Expr::is_volatile) =>
-        {
+        LogicalPlan::Projection(projection) if !projection.expr.iter().any(Expr::is_volatile) => {
             let input = output_columns(&projection.input, scans, seen, equal);
             projection
                 .expr
@@ -297,6 +300,10 @@ async fn joined_ranges(
                 continue;
             }
             let (low, high) = range;
+            let data_type = target_scan.projected_schema.field(to.1).data_type();
+            if low.data_type() != *data_type || high.data_type() != *data_type {
+                continue;
+            }
             let key = Expr::Column(Column::new(Some(target_scan.table_name.clone()), column));
             added
                 .entry(to.0)

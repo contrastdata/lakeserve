@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use datafusion::common::{Result, internal_datafusion_err};
+use datafusion::physical_plan::fingerprint::Fingerprint;
 use datafusion::prelude::SessionConfig;
 use lakeserve_common::storage_credentials::is_scoped_scheme;
 use lakeserve_common_datafusion::scan::FilterSample;
@@ -107,10 +108,10 @@ pub struct IcebergMetadataCache {
     /// The sketches of statistics files, by the file's location, which commits of appends merge
     /// their rows' sketches into.
     snapshot_sketches: Cache<String, Arc<SnapshotSketches>>,
-    /// The samples of the rows that the filters of scans of small tables keep, by the table's
-    /// location, its snapshot, the filters and the sampled columns: a snapshot's files never
+    /// The samples of the rows that the filters of scans of small tables keep, by the files and
+    /// the schema that the scans read, the filters and the sampled columns: data files never
     /// change, so a query that repeats a filter does not run it again.
-    filter_samples: Cache<String, Arc<FilterSample>>,
+    filter_samples: Cache<Fingerprint, Arc<FilterSample>>,
     statistics_on_write: bool,
     statistics_max_column_groups: usize,
     /// Whether the cache is of one read with storage credentials of its own, rather than the
@@ -212,8 +213,9 @@ impl IcebergMetadataCache {
             filter_samples: Cache::builder()
                 .name("iceberg-filter-samples")
                 .max_capacity(options.statistics_size_limit)
-                .weigher(|key: &String, sample: &Arc<FilterSample>| {
-                    u32::try_from(key.len() + sample.memory_size()).unwrap_or(u32::MAX)
+                .weigher(|_: &Fingerprint, sample: &Arc<FilterSample>| {
+                    let bytes = size_of::<Fingerprint>() + sample.memory_size();
+                    u32::try_from(bytes).unwrap_or(u32::MAX)
                 })
                 .build(),
         }
@@ -406,14 +408,14 @@ impl IcebergMetadataCache {
         self.statistics.insert(location, sketches);
     }
 
-    /// The sample of the rows that a filter of a scan keeps, by `key`: the table's location, its
-    /// snapshot, the filters and the sampled columns, if held.
-    pub(crate) fn filter_sample(&self, key: &str) -> Option<Arc<FilterSample>> {
-        self.filter_samples.get(key)
+    /// The sample of the rows that a filter of a scan keeps, by `key`: the files and the
+    /// schema that the scan reads, the filters and the sampled columns, if held.
+    pub(crate) fn filter_sample(&self, key: Fingerprint) -> Option<Arc<FilterSample>> {
+        self.filter_samples.get(&key)
     }
 
     /// Holds the sample of the rows that a filter of a scan keeps, by `key`.
-    pub(crate) fn insert_filter_sample(&self, key: String, sample: Arc<FilterSample>) {
+    pub(crate) fn insert_filter_sample(&self, key: Fingerprint, sample: Arc<FilterSample>) {
         self.filter_samples.insert(key, sample);
     }
 
