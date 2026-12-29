@@ -63,6 +63,7 @@ mod tests {
     mod sf100;
     mod statistics_on_write;
     mod storage_credentials;
+    mod struct_comparisons;
     mod tables;
     mod time_travel;
     mod variant_writes;

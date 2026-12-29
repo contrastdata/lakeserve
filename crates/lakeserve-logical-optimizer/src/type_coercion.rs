@@ -77,6 +77,12 @@ use lakeserve_common_datafusion::utils::datetime::arrow_timezone_label;
 use lakeserve_function::scalar::datetime::timestamp_cast::session_wall_clock;
 
 use crate::session_timestamp::convert_session_timestamp_casts;
+use crate::type_coercion::struct_names::{
+    compare_all_by_position, compare_by_position, compare_with_subquery_by_position,
+    union_by_position,
+};
+
+mod struct_names;
 
 /// Performs type coercion by determining the schema
 /// and performing the expression rewrites.
@@ -474,7 +480,12 @@ impl<'a> TypeCoercionRewriter<'a> {
 
     /// Coerce the union’s inputs to a common schema compatible with all inputs.
     /// This occurs after wildcard expansion and the coercion of the input expressions.
-    pub fn coerce_union(union_plan: Union) -> Result<LogicalPlan> {
+    pub fn coerce_union(mut union_plan: Union) -> Result<LogicalPlan> {
+        if let Some((first, rest)) = union_plan.inputs.split_first_mut() {
+            for input in rest {
+                *input = union_by_position(Arc::clone(input), first.schema())?;
+            }
+        }
         let union_schema = Arc::new(coerce_union_schema_with_schema(
             &union_plan.inputs,
             &union_plan.schema,
@@ -544,6 +555,11 @@ impl<'a> TypeCoercionRewriter<'a> {
         right: Expr,
         right_schema: &DFSchema,
     ) -> Result<(Expr, Expr)> {
+        let [left, right] = if is_comparison(op) {
+            compare_by_position([(left, left_schema), (right, right_schema)])?
+        } else {
+            [left, right]
+        };
         let left_data_type = left.get_type(left_schema)?;
         let right_data_type = right.get_type(right_schema)?;
         let (left_type, right_type) =
@@ -807,6 +823,15 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                         ))))
                     }
                     expr => {
+                        let (expr, subquery) = compare_with_subquery_by_position(
+                            expr,
+                            self.schema,
+                            new_subquery.subquery,
+                        )?;
+                        let new_subquery = Subquery {
+                            subquery,
+                            ..new_subquery
+                        };
                         let expr_type = expr.get_type(self.schema)?;
                         let subquery_type = new_subquery.subquery.schema().field(0).data_type();
                         let common_type = comparison_coercion_with_session_timezone(
@@ -838,6 +863,8 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     true,
                 )?
                 .data;
+                let (expr, new_plan) =
+                    compare_with_subquery_by_position(*expr, self.schema, Arc::new(new_plan))?;
                 let expr_type = expr.get_type(self.schema)?;
                 let subquery_type = new_plan.schema().field(0).data_type();
                 if (expr_type.is_numeric() && subquery_type.is_string())
@@ -856,7 +883,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                     "expr type {expr_type} can't cast to {subquery_type} in SetComparison"
                 ))?;
                 let new_subquery = Subquery {
-                    subquery: Arc::new(new_plan),
+                    subquery: new_plan,
                     outer_ref_columns: subquery.outer_ref_columns,
                     spans: subquery.spans,
                 };
@@ -963,6 +990,11 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 low,
                 high,
             }) => {
+                let [expr, low, high] = compare_by_position([
+                    (*expr, self.schema),
+                    (*low, self.schema),
+                    (*high, self.schema),
+                ])?;
                 let expr_type = expr.get_type(self.schema)?;
                 let low_type = low.get_type(self.schema)?;
                 let low_coerced_type = comparison_coercion_with_session_timezone(
@@ -998,6 +1030,12 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 list,
                 negated,
             }) => {
+                let mut list = list;
+                list.push(*expr);
+                let mut list = compare_all_by_position(list, self.schema)?;
+                let Some(expr) = list.pop() else {
+                    return internal_err!("IN list without its expression");
+                };
                 let expr_data_type = expr.get_type(self.schema)?;
                 let list_data_types = list
                     .iter()
@@ -1504,6 +1542,20 @@ fn coerce_scalar_function_argument(
     Expr::Literal(value, metadata).cast_to(data_type, schema)
 }
 
+fn is_comparison(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+    )
+}
+
 fn coerce_case_expression(
     case: Case,
     schema: &DFSchema,
@@ -1538,6 +1590,20 @@ fn coerce_case_expression(
     //
     // Case-when and when-boolean expression coercions are mutually exclusive: only one of them
     // can occur for a case expression, while then-else expression coercion always occurs.
+
+    let mut case = case;
+    if let Some(expr) = &case.expr
+        && expr.get_type(schema)?.is_nested()
+    {
+        let whens = case.when_then_expr.iter().map(|(when, _)| when);
+        let operands = std::iter::once(expr).chain(whens);
+        let operands = operands.map(|x| (**x).clone()).collect();
+        let mut operands = compare_all_by_position(operands, schema)?.into_iter();
+        case.expr = operands.next().map(Box::new);
+        for ((when, _), operand) in case.when_then_expr.iter_mut().zip(operands) {
+            **when = operand;
+        }
+    }
 
     // prepare types
     let case_type = case

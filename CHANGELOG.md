@@ -211,6 +211,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Under memory pressure, query threads now help return pages that other threads
   freed. Previously those pages could stay resident long enough for the server
   to cancel a later query that would fit on its own.
+- Tuples and structs are compared by the position of their fields, as in Spark. They were matched
+  by name, so that `(a, b) = (b, a)` held for every row and `(a + 0, b) = (1, 2)` found the wrong
+  rows, and `(a, b) IN ((1, 2), (3, 4))` failed with `Unsupported CAST from Struct`. This covers
+  comparison operators, `IN`, `BETWEEN`, `CASE x WHEN`, `nullif`, join conditions and `USING`.
+  `UNION` also matched the fields of struct columns by name.
+
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.
