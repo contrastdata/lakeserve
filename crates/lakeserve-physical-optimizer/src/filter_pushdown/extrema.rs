@@ -9,7 +9,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Result, ScalarValue, Statistics};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::{FileScanConfig, ParquetSource};
-use datafusion::execution::cache::condition_cache::{ConditionKey, GRANULE_ROWS};
+use datafusion::execution::cache::condition_cache::{ConditionKey, granule_rows};
 use datafusion::functions_aggregate::min_max::{Max, Min};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
@@ -163,7 +163,7 @@ fn observed_skips(
     let schema = scan.file_source.table_schema().file_schema();
     schema.fields().get(column)?.data_type().hash(&mut conjunct);
     let mut fixed = DefaultHasher::new();
-    GRANULE_ROWS.hash(&mut fixed);
+    granule_rows().hash(&mut fixed);
     [conjunct.finish()].hash(&mut fixed);
 
     let file = scan.file_groups.iter().flat_map(FileGroup::iter).next()?;
