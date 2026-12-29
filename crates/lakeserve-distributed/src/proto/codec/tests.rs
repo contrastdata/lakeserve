@@ -571,6 +571,71 @@ async fn test_round_trip_iceberg_writer_preserves_write_context() -> Result<()> 
     Ok(())
 }
 
+/// The generic exchange codec restores its session default. A buffered
+/// writer must reapply its own target below the sort on the worker.
+#[tokio::test]
+async fn test_round_trip_iceberg_range_batch_size() -> Result<()> {
+    use datafusion::physical_expr::expressions::lit;
+    use datafusion::physical_expr::{RangePartitioning, SplitPoint};
+    use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+
+    // Send four one-row batches to the same output.
+    let source = PlaceholderRowExec::new(Arc::new(Schema::empty())).with_partitions(4);
+    let input = ProjectionExec::try_new(vec![(lit(7_i64), "id".to_string())], Arc::new(source))?;
+    let order = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new(
+        "id", 0,
+    )))])
+    .ok_or_else(|| plan_datafusion_err!("expected range ordering"))?;
+    let range = RangePartitioning::try_new(
+        order.clone(),
+        vec![SplitPoint::new(vec![ScalarValue::from(10_i64)])],
+    )?;
+    let exchange = RepartitionExec::try_new(Arc::new(input), Partitioning::Range(range))?;
+    let sort = SortExec::new(order, Arc::new(exchange)).with_preserve_partitioning(true);
+    let url =
+        Url::parse("file:///tmp/iceberg-codec-range/").map_err(|e| plan_datafusion_err!("{e}"))?;
+    let options = IcebergWriterExecOptions {
+        range_batch_rows: Some(2),
+        ..Default::default()
+    };
+    let context = lakeserve_iceberg::physical_plan::prepare_iceberg_write_context(
+        &url,
+        None,
+        &options,
+        &[],
+        &PhysicalSinkMode::Append,
+        sort.schema().as_ref(),
+    )?;
+    let writer = IcebergWriterExec::new(
+        Arc::new(sort),
+        url,
+        vec![],
+        PhysicalSinkMode::Append,
+        false,
+        options,
+        context,
+    )?;
+
+    let codec = RemoteExecutionCodec;
+    let bytes = try_encode_physical_plan(&codec, Arc::new(writer))?;
+    let ctx = Arc::new(TaskContext::default());
+    let decoded = try_decode_physical_plan(&ctx, &codec, &bytes)?;
+    let sort = decoded.children()[0]
+        .downcast_ref::<SortExec>()
+        .ok_or_else(|| plan_datafusion_err!("expected sort below the writer"))?;
+    let batches = datafusion::physical_plan::collect(Arc::clone(sort.input()), ctx).await?;
+    assert_eq!(
+        batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .collect::<Vec<_>>(),
+        [2, 2]
+    );
+    Ok(())
+}
+
 #[test]
 fn test_round_trip_iceberg_copy_on_write_mode() -> Result<()> {
     use datafusion::arrow::datatypes::{DataType, Field};

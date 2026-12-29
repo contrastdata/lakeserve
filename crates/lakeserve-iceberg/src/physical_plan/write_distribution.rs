@@ -58,7 +58,7 @@ use crate::spec::Transform;
 use crate::utils::external_error;
 
 mod memory;
-use memory::MemoryWrite;
+use memory::{MemoryWrite, RangeSample};
 pub(super) use memory::{plan_memory_write, trial_on_writer};
 
 /// Sorted and clustered writes above this many bytes per core use every core, since sorting
@@ -290,16 +290,22 @@ pub(super) async fn plan_insert_exchange(
     let sampled = memory.is_some();
     let partitioning = match (writer.distribution(), writer.range_ordering()) {
         (_, Some(ordering)) => {
-            let sample = match memory.and_then(|plan| plan.range_sample) {
-                Some(rows) => {
+            let points = match memory.and_then(|plan| plan.range_sample) {
+                Some(RangeSample::PartitionBounds(points)) => Some(points),
+                Some(RangeSample::Rows(rows)) => {
                     let schema = rows.schema();
                     let source = MemorySourceConfig::try_new_exec(&[vec![rows]], schema, None)?;
-                    let input = project_write_input(source, writer.write_context(), requirements)?;
-                    Some(project_sample(input, ordering, session.config_options())?)
+                    let projected =
+                        project_write_input(source, writer.write_context(), requirements)?;
+                    let sample = project_sample(projected, ordering, session.config_options())?;
+                    sample_split_points(session, &input, ordering, writers, Some(sample)).await?
                 }
-                None => sample_plan(&input, ordering, session.config_options())?,
+                None => {
+                    let sample = sample_plan(&input, ordering, session.config_options())?;
+                    sample_split_points(session, &input, ordering, writers, sample).await?
+                }
             };
-            match sample_split_points(session, &input, ordering, writers, sample).await? {
+            match points {
                 Some(split_points) => Some(Partitioning::Range(RangePartitioning::try_new(
                     ordering.clone(),
                     split_points,
