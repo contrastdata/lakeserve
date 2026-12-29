@@ -193,7 +193,8 @@ mod tests {
                     .any(|changed| changed.key == entry.key && changed.value != entry.value);
                 differs.then_some(changed)
             });
-            let changed = changed.unwrap_or_else(|| panic!("no other value for {}", entry.key));
+            assert!(changed.is_some(), "no other value for {}", entry.key);
+            let changed = changed.unwrap();
             assert!(!same_options(&options, &changed), "{}", entry.key);
             assert!(!same_options(&changed, &options), "{}", entry.key);
         }
