@@ -11,9 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        arm: [SUM]
+        arm: [KD, KH]
         include:
-          - { arm: SUM, commit: b404d16483d78ecf20287d6979e612f3f0523f08 }
+          - { arm: KD, commit: ca0b8fbf4fa56315d9dde9f6e4e9756ce2658d7a }
+          - { arm: KH, commit: 7ca7da6c2d0d029dcf34e0583b36b5ef9b04555f }
     runs-on: ${{ matrix.runner }}
     container: 'amazonlinux:2023'
     timeout-minutes: 120
@@ -49,8 +50,13 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ${{ matrix.runner }}-SUM
-          path: bin/SUM
+          pattern: ${{ matrix.runner }}-KD
+          path: bin/KD
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.runner }}-KH
+          path: bin/KH
           merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -59,18 +65,18 @@ jobs:
           merge-multiple: true
           run-id: 52635616353
           github-token: ${{ github.token }}
-      - name: Fetch twenty files of hits
+      - name: Fetch ten files of hits
         run: |
           chmod +x bin/*/lakeserve; mkdir bin/BASE2 data; cp bin/BASE/lakeserve bin/BASE2/; ls -l bin/*/lakeserve; lscpu; free -m
-          for i in $(seq 0 19); do
+          for i in $(seq 0 9); do
             curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
           done
-          wait; [ "$(ls data | wc -l)" = 20 ]
+          wait; [ "$(ls data | wc -l)" = 10 ]
       - name: Measure
         shell: bash
         run: >-
           python3 bench/arm/paired.py 6x12 times.json data
-          BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve SUM=bin/SUM/lakeserve | tee report.md
+          BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve KD=bin/KD/lakeserve KH=bin/KH/lakeserve | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
