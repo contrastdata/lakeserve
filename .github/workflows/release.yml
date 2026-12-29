@@ -37,7 +37,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-24.04, target: linux-x86_64, container: 'amazonlinux:2023' }
           - { runner: ubuntu-24.04-arm, target: linux-aarch64, container: 'amazonlinux:2023' }
     runs-on: ${{ matrix.runner }}
     # A binary runs on hosts whose glibc is at least that of the host it was built on: the Linux
@@ -61,7 +60,7 @@ jobs:
             brew install protobuf
           else
             dnf install -y clang cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng \
-              python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
+              lld python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

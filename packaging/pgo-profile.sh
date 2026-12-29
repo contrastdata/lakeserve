@@ -18,7 +18,11 @@ mkdir -p "$dir/raw"
 rustup component add llvm-tools
 profdata=$(rustc --print sysroot)/lib/rustlib/$triple/bin/llvm-profdata
 
-RUSTFLAGS="-Cprofile-generate=$dir/raw" CARGO_TARGET_DIR=$target \
+flags="-Cprofile-generate=$dir/raw"
+# The code of the instrumented binary is larger than a call reaches on ARM. lld puts stubs in its
+# midst for that, GNU ld, Rust's default there, does not.
+[ "$(uname -m)" != aarch64 ] || flags+=" -Clink-arg=-fuse-ld=lld"
+RUSTFLAGS=$flags CARGO_TARGET_DIR=$target \
   cargo build --profile "$profile" --target "$triple" -p lakeserve
 mv "$target/$triple/$profile/lakeserve" "$dir/lakeserve"
 # Hosted runners have no room for two such builds.
