@@ -247,8 +247,12 @@ impl<'a> Document<'a> {
 
     /// The node `first` and its following siblings, up to the node `end`.
     fn siblings(&self, first: usize, end: usize) -> impl Iterator<Item = usize> + '_ {
-        std::iter::successors(Some(first), |node| Some(self.end(*node)))
-            .take_while(move |node| *node < end)
+        let mut next = first;
+        std::iter::from_fn(move || {
+            let node = (next < end).then_some(next)?;
+            next = self.end(node);
+            Some(node)
+        })
     }
 
     /// The string value of XPath: the text of a node, or all texts in an element.
