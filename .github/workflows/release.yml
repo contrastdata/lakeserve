@@ -18,7 +18,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # The baseline is the startup fix's build: the same code but for the wait at the start.
-          for arm in BASE:52573402420 PGO:52590000391 CGU1:52580194577; do
+          for arm in BASE:52573402420 PGO1:52600043321; do
             mkdir -p "bin/${arm%%:*}"
             gh run download "${arm##*:}" -R "$GITHUB_REPOSITORY" -n lakeserve-linux-aarch64 -D "bin/${arm%%:*}"
             (cd "bin/${arm%%:*}" && echo "$(cat *.sha256)  $(ls *.tar.gz)" | sha256sum -c && tar -xzf *.tar.gz)
@@ -26,20 +26,20 @@ jobs:
           mkdir bin/BASE2 && cp bin/BASE/lakeserve bin/BASE2/
           ls -l bin/*/lakeserve
           lscpu; free -m; df -h .
-      - name: Fetch three files of hits
+      - name: Fetch five files of hits
         run: |
           mkdir data
-          for i in 0 1 2; do
+          for i in 0 1 2 3 4; do
             curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
           done
           wait
-          ls -l data; [ "$(ls data | wc -l)" = 3 ]
+          ls -l data; [ "$(ls data | wc -l)" = 5 ]
       - name: Measure
         shell: bash
         run: >-
           python3 bench/arm/paired.py 30 times.json data
           BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve
-          PGO=bin/PGO/lakeserve CGU1=bin/CGU1/lakeserve | tee report.md
+          PGO1=bin/PGO1/lakeserve | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
