@@ -734,10 +734,25 @@ impl GraphBuilder {
             // Preserve ProjectionExec as a relation leaf, but prefer its input statistics
             // (ProjectionExec may not have accurate stats of its own).
             let mut cur = plan.clone();
+            let mut projections = vec![];
             while let Some(p) = cur.downcast_ref::<ProjectionExec>() {
-                cur = p.input().clone();
+                let input = p.input().clone();
+                projections.push(cur);
+                cur = input;
             }
-            self.leaf_statistics(&plan, &cur)?
+            let (mut stats, rows, base) = self.leaf_statistics(&plan, &cur)?;
+            // The columns are those of the projections' output, in its order.
+            for projection in projections.iter().rev() {
+                if let Some(p) = projection.downcast_ref::<ProjectionExec>() {
+                    let projected = p.projection_expr().project_statistics_with_input_schema(
+                        stats.clone(),
+                        &p.input().schema(),
+                        &p.schema(),
+                    )?;
+                    stats.column_statistics = projected.column_statistics;
+                }
+            }
+            (stats, rows, base)
         };
 
         let session_statistics = match &self.statistics_registry {
