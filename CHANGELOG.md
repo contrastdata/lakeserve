@@ -179,6 +179,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
   or another expression as their default.
 
+- Structs whose field names differ are refused, as in Spark, where a `CASE`, `if`, `coalesce`,
+  `array` or another function makes one column of them. The fields that only one of them has were
+  lost: `if(c, (a, b), (b, a))` returned other values than it was given. Names that differ in case
+  only are taken as the same, where they failed the query.
+
 - A server short of memory with some twenty or more queries running could panic while it chose
   which of them to take memory back from, failing the query that asked. If the memory governor's
   own thread panicked, the server ran without it until it was restarted.

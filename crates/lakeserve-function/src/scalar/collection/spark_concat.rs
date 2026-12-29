@@ -458,8 +458,36 @@ fn concat_return_type(arg_types: &[DataType]) -> Result<DataType> {
     }
 }
 
+/// Whether the structs of two types that are otherwise equal have the same names in the same order,
+/// ignoring case as Spark does. A cast goes by name, which would swap `(a, b)` and `(b, a)`.
+fn same_field_names(left: &DataType, right: &DataType) -> bool {
+    match (left, right) {
+        (DataType::Struct(left), DataType::Struct(right)) => {
+            left.iter().zip(right).all(|(left, right)| {
+                left.name().to_lowercase() == right.name().to_lowercase()
+                    && same_field_names(left.data_type(), right.data_type())
+            })
+        }
+        (DataType::Map(left, _), DataType::Map(right, _)) => {
+            match (left.data_type(), right.data_type()) {
+                // The names of the entries are not the user's.
+                (DataType::Struct(left), DataType::Struct(right)) => left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_field_names(left.data_type(), right.data_type())),
+                _ => true,
+            }
+        }
+        (DataType::List(left), DataType::List(right)) => {
+            same_field_names(left.data_type(), right.data_type())
+        }
+        _ => true,
+    }
+}
+
 fn merge_list_types(left: &DataType, right: &DataType) -> Option<DataType> {
     match (left, right) {
+        _ if !same_field_names(left, right) => None,
         (DataType::List(left), DataType::List(right)) => {
             let data_type =
                 merge_list_types(left.data_type(), right.data_type()).or_else(|| {

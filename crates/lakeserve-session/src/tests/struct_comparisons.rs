@@ -1,4 +1,5 @@
-//! Comparisons and unions of structs go by the position of their fields, as in Spark.
+//! Comparisons and unions of structs go by the position of their fields, as in Spark, and structs
+//! that become one column by their names.
 
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
@@ -80,5 +81,69 @@ async fn joins_and_unions_match_struct_fields_by_position() -> Result<()> {
     ] {
         assert_eq!(sorted_rows(&tables, query).await?, expected, "{query}");
     }
+    Ok(())
+}
+
+/// Branches and array elements match by the names of their fields. Spark ignores their case.
+#[tokio::test]
+async fn structs_that_become_one_column_have_the_same_names() -> Result<()> {
+    let tables = tables()?;
+    for (value, expected) in [
+        (
+            "CASE WHEN a = 1 THEN named_struct('x', a, 'y', b) ELSE named_struct('X', b, 'Y', a) END",
+            vec![r#"{"x":1,"y":2}"#, r#"{"x":3,"y":3}"#],
+        ),
+        (
+            "if(a = 1, array(named_struct('x', a)), array(named_struct('X', 7L)))",
+            vec![r#"[{"x":1}]"#, r#"[{"x":7}]"#],
+        ),
+        (
+            "array(named_struct('x', a), named_struct('X', b))",
+            vec![r#"[{"x":1},{"x":2}]"#, r#"[{"x":3},{"x":3}]"#],
+        ),
+        (
+            "concat(array(named_struct('x', a)), array(named_struct('X', b)))",
+            vec![r#"[{"x":1},{"x":2}]"#, r#"[{"x":3},{"x":3}]"#],
+        ),
+        (
+            "greatest(named_struct('x', a), named_struct('X', b))",
+            vec![r#"{"x":2}"#, r#"{"x":3}"#],
+        ),
+        (
+            "map(1, named_struct('x', a), 2, named_struct('X', b))",
+            vec![
+                r#"{"1":{"x":1},"2":{"x":2}}"#,
+                r#"{"1":{"x":3},"2":{"x":3}}"#,
+            ],
+        ),
+    ] {
+        let query = format!("SELECT to_json({value}) FROM t WHERE a <= 3");
+        assert_eq!(sorted_rows(&tables, &query).await?, expected, "{value}");
+    }
+    // Fields that only one of the structs has were lost, and those in another order swapped.
+    for value in [
+        "if(a = 1, (a, b), (b, a))",
+        "if(a = 1, array((a, b)), array((b, a)))",
+        "CASE WHEN a = 1 THEN named_struct('x', a, 'y', b) ELSE named_struct('x', a, 'z', b) END",
+        "array(named_struct('x', a, 'y', b), named_struct('x', a, 'z', b))",
+        "coalesce(named_struct('x', a, 'y', b), named_struct('y', b, 'x', a))",
+    ] {
+        let error = sorted_rows(&tables, &format!("SELECT {value} FROM t")).await;
+        let error = error
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(error.contains("DATA_DIFF_TYPES"), "{value}: {error}");
+    }
+    let error = sorted_rows(
+        &tables,
+        "SELECT concat(array((a, b)), array((b, a))) FROM t",
+    )
+    .await;
+    let error = error
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(error.contains("arrays of different types"), "{error}");
     Ok(())
 }

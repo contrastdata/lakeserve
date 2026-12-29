@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef, Fields};
-use datafusion_common::{Column, DFSchema, Result};
+use datafusion_common::{Column, DFSchema, Result, plan_err};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ScalarUDF};
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 
@@ -98,6 +98,30 @@ pub(super) fn union_by_position(
     Ok(Arc::new(
         LogicalPlanBuilder::from(input).project(columns)?.build()?,
     ))
+}
+
+/// `expr`, a branch of a `CASE` or an argument of a function, ready for the cast to `target`, the
+/// type that it shares with the others. As in Spark, structs whose names only differ in case take
+/// the names of `target`, and structs with other names are refused. The cast goes by name, so that
+/// it would lose fields, and mix those of `(a, b)` and `(b, a)` up.
+pub(super) fn cast_by_name(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr> {
+    if !target.is_nested() {
+        return Ok(expr);
+    }
+    let data_type = expr.get_type(schema)?;
+    let renamed = with_case_of(&data_type, target);
+    if have_other_fields(&renamed, target) {
+        return plan_err!(
+            "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"{expr}\" due to data type \
+             mismatch: its structs and those it meets have fields of different names, \
+             {data_type} and {target}"
+        );
+    }
+    Ok(if renamed == data_type {
+        expr
+    } else {
+        rename(expr, renamed)
+    })
 }
 
 fn rename(expr: Expr, data_type: DataType) -> Expr {
@@ -211,6 +235,85 @@ fn with_names_of(data_type: &DataType, names: &DataType) -> DataType {
             DataType::FixedSizeList(inner(field, field.name(), names), *size)
         }
         _ => data_type.clone(),
+    }
+}
+
+/// `data_type` with the names in `target` wherever both have structs whose names only differ in
+/// case.
+pub(super) fn with_case_of(data_type: &DataType, target: &DataType) -> DataType {
+    let inner = |field: &FieldRef, name: &str, target: &FieldRef| {
+        let data_type = with_case_of(field.data_type(), target.data_type());
+        Arc::new(
+            field
+                .as_ref()
+                .clone()
+                .with_name(name)
+                .with_data_type(data_type),
+        )
+    };
+    match (data_type, target) {
+        (DataType::Struct(fields), DataType::Struct(targets)) => {
+            let same = fields.len() == targets.len()
+                && fields
+                    .iter()
+                    .zip(targets)
+                    .all(|(field, target)| same_but_for_case(field.name(), target.name()));
+            DataType::Struct(if same {
+                let fields = fields.iter().zip(targets);
+                fields
+                    .map(|(field, target)| inner(field, target.name(), target))
+                    .collect()
+            } else {
+                let fields = fields.iter();
+                fields
+                    .map(|field| match targets.find(field.name()) {
+                        Some((_, target)) => inner(field, field.name(), target),
+                        None => Arc::clone(field),
+                    })
+                    .collect()
+            })
+        }
+        (DataType::List(field), DataType::List(target)) => {
+            DataType::List(inner(field, field.name(), target))
+        }
+        (DataType::LargeList(field), DataType::LargeList(target)) => {
+            DataType::LargeList(inner(field, field.name(), target))
+        }
+        (DataType::Map(field, sorted), DataType::Map(target, _)) => {
+            DataType::Map(inner(field, field.name(), target), *sorted)
+        }
+        _ => data_type.clone(),
+    }
+}
+
+fn same_but_for_case(left: &str, right: &str) -> bool {
+    left == right || left.to_lowercase() == right.to_lowercase()
+}
+
+/// Whether the types have structs that meet with other fields or an other order of them.
+fn have_other_fields(left: &DataType, right: &DataType) -> bool {
+    match (left, right) {
+        (DataType::Struct(left), DataType::Struct(right)) => {
+            left.len() != right.len()
+                || left.iter().zip(right).any(|(left, right)| {
+                    left.name() != right.name()
+                        || have_other_fields(left.data_type(), right.data_type())
+                })
+        }
+        (DataType::Map(left, _), DataType::Map(right, _)) => {
+            match (left.data_type(), right.data_type()) {
+                // The names of a map's entries, key and value are not the user's.
+                (DataType::Struct(left), DataType::Struct(right)) => left
+                    .iter()
+                    .zip(right)
+                    .any(|(left, right)| have_other_fields(left.data_type(), right.data_type())),
+                _ => false,
+            }
+        }
+        _ => match (element(left), element(right)) {
+            (Some(left), Some(right)) => have_other_fields(left.data_type(), right.data_type()),
+            _ => false,
+        },
     }
 }
 
