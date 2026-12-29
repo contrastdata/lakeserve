@@ -307,6 +307,10 @@ fn push(
             )?;
             return replace_children_if_necessary(plan, vec![child]);
         }
+        // A key computed over a scan, such as the cast of a narrower one, is filtered above it.
+        if is_scan_pipeline(projection.input(), true)? {
+            return insert(plan, keys, restriction, downstream_work, context);
+        }
     } else if let Some(filter) = plan.downcast_ref::<FilterExec>() {
         if !volatile(filter.predicate())? {
             // Preserve existing scan filters below the reduction. Besides avoiding

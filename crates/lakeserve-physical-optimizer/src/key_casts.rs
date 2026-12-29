@@ -18,6 +18,7 @@ use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use lakeserve_common_datafusion::scan::{parquet_scan, scan_bucketings};
 
 use crate::PhysicalOptimizerRule;
 
@@ -175,6 +176,60 @@ fn lower_key(
     Ok((lowered.schema() == plan.schema()).then(|| Arc::new(lowered) as _))
 }
 
+/// The keys of `join`, whose input on `side` now has `key`'s cast of its column `source` as column
+/// `cast`. A join on that column itself takes the cast of both its keys, which `children` then
+/// have: with the column for one join and its cast for another, no rule would know that the keys of
+/// the two are equal, and filters of the one would not reach the inputs of the other.
+fn join_on_cast(
+    join: &HashJoinExec,
+    key: &KeyCast<'_>,
+    (side, source): (usize, usize),
+    cast: usize,
+    children: &mut [Arc<dyn ExecutionPlan>; 2],
+) -> Result<Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)>> {
+    let mut on = join.on().to_vec();
+    // The casts of two bucketed keys would be shuffled, where the keys themselves are not.
+    if reads_buckets(join.left())? && reads_buckets(join.right())? {
+        return Ok(on);
+    }
+    for (left, right) in &mut on {
+        let (own, other) = if side == 0 {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let index = |key: &Arc<dyn PhysicalExpr>| key.downcast_ref::<Column>().map(Column::index);
+        let (Some(own_index), Some(other_index)) = (index(own), index(other)) else {
+            continue;
+        };
+        if own_index != source {
+            continue;
+        }
+        let schema = children[1 - side].schema();
+        let name = format!(
+            "CAST({} AS {})",
+            schema.field(other_index).name(),
+            key.cast.cast_type()
+        );
+        let (child, other_cast) = with_cast(&children[1 - side], key, other_index, &name)?;
+        children[1 - side] = child;
+        let column = |side: usize, index: usize| {
+            let schema = children[side].schema();
+            Arc::new(Column::new(schema.field(index).name(), index)) as Arc<dyn PhysicalExpr>
+        };
+        *own = column(side, cast);
+        *other = column(1 - side, other_cast);
+    }
+    Ok(on)
+}
+
+/// Whether a scan below `plan` reads files that are bucketed by one of its columns.
+fn reads_buckets(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+    plan.exists(|node| {
+        Ok(parquet_scan(node).is_some_and(|(scan, _)| !scan_bucketings(scan).is_empty()))
+    })
+}
+
 /// `plan` with `key`'s cast of its column `column` among its columns, after those it has, and the
 /// cast's index: computed below the joins of `plan`, and once if it already is.
 fn with_cast(
@@ -198,17 +253,17 @@ fn with_cast(
             None if inner => (0..widths[0] + widths[1]).collect(),
             None => (0..widths[side]).collect(),
         };
-        let (child, mut cast) = with_cast(&children[side], key, source, name)?;
-        if inner && side == 0 {
-            // The right input's columns come after the left's, which are now more.
-            let added = child.schema().fields().len() - widths[0];
+        let mut cast;
+        (children[side], cast) = with_cast(&children[side], key, source, name)?;
+        let on = join_on_cast(join, key, (side, source), cast, &mut children)?;
+        let left = children[0].schema().fields().len();
+        if inner {
+            // The right input's columns come after the left's, which may now be more.
             for index in output.iter_mut().filter(|index| **index >= widths[0]) {
-                *index += added;
+                *index = *index - widths[0] + left;
             }
-        } else if inner {
-            cast += widths[0];
+            cast += side * left;
         }
-        children[side] = child;
         let index = output.iter().position(|&index| index == cast);
         let index = index.unwrap_or_else(|| {
             output.push(cast);
@@ -217,6 +272,7 @@ fn with_cast(
         let join = join
             .builder()
             .with_new_children(children.to_vec())?
+            .with_on(on)
             .with_projection(Some(output))
             .reset_state()
             .build_exec()?;
@@ -445,6 +501,42 @@ mod tests {
                 check(Arc::clone(&plan), (0, 3)).await;
                 let plan = join(dimension("z", 4), plan, ("z", "cast_c"), None);
                 check(plan, (0, 3)).await;
+            }
+        }
+    }
+
+    /// A join on the column itself takes its cast too, so that all its keys are known to be equal.
+    #[tokio::test]
+    async fn joins_on_the_column_itself_take_the_cast() {
+        let returns = || {
+            let keys = int((0..9).map(|row| (row != 4).then_some(row % 2)));
+            table(vec![("r", keys), ("amount", bigint(0..9))])
+        };
+        for join_type in [JoinType::Inner, JoinType::LeftSemi, JoinType::LeftAnti] {
+            for swap in [false, true] {
+                let plan = if swap {
+                    join_of(join_type.swap(), returns(), fact(), ("r", "a"), None)
+                } else {
+                    join_of(join_type, fact(), returns(), ("a", "r"), None)
+                };
+                let plan = cast(plan, "a", DataType::Int64);
+                let plan = join(dimension("x", 3), plan, ("x", "cast_a"), None);
+                assert_eq!(casts(&plan), (1, 1));
+                check(Arc::clone(&plan), (0, 2)).await;
+                lower_key_casts(plan)
+                    .unwrap()
+                    .apply(|node| {
+                        if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                            for (left, right) in join.on() {
+                                for (key, input) in [(left, join.left()), (right, join.right())] {
+                                    let key = key.data_type(&input.schema())?;
+                                    assert_eq!(key, DataType::Int64);
+                                }
+                            }
+                        }
+                        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+                    })
+                    .unwrap();
             }
         }
     }
