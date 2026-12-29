@@ -7,8 +7,8 @@
 //!
 //! Past the budget an operator that can spill is refused, scans' reads wait at the scan gate,
 //! and an operator that cannot spill may grow up to the hard limit. Above the hard limit all
-//! growth is refused (light queries aside, see `lakeserve_execution::memory_pool`) and freed
-//! memory goes back to the OS at once; if the process stays above it, the query that holds the
+//! growth is refused (light queries aside, see `lakeserve_execution::memory_pool`) that the caches
+//! below cannot make room for, and freed memory goes back to the OS at once; if the process stays above it, the query that holds the
 //! most is cancelled, which fails it as out of memory so that it may run again alone.
 //!
 //! The governor's thread wakes as the allocator's count crosses the gate's level or the hard
@@ -142,6 +142,8 @@ struct Shared {
     elastic: Vec<Arc<dyn ElasticMemory>>,
     /// Held while elastic memory is resized: its new capacity follows from what it held.
     resizing: Mutex<()>,
+    /// What elastic memory gave to spare a return of all freed memory to the OS since the last.
+    spared: AtomicUsize,
     gate: Arc<ScanGate>,
     /// What the process holds beyond what the allocator counts, as last measured.
     slack: AtomicUsize,
@@ -180,6 +182,7 @@ impl Shared {
             metadata,
             elastic,
             resizing: Mutex::new(()),
+            spared: AtomicUsize::new(0),
             slack: AtomicUsize::new(0),
             recent: Mutex::new(VecDeque::new()),
             metadata_room: AtomicUsize::new(metadata_room),
@@ -279,6 +282,33 @@ impl Shared {
         true
     }
 
+    /// What elastic memory holds.
+    fn elastic_held(&self) -> usize {
+        self.elastic.iter().map(|elastic| elastic.held()).sum()
+    }
+
+    /// Has elastic memory give back what queries lack if that is little; returns whether they fit
+    /// then.
+    ///
+    /// The other way to make room, [`Self::remeasure`], returns all that was freed, which can be
+    /// a gigabyte after a large query, on the thread that asks: the next query, which lacks a few
+    /// megabytes, would wait for it, and fault the pages in again. But elastic memory gives half
+    /// the margin at most until then, so that freed memory left unused does not take its place.
+    fn make_little_room(&self, queries: Held, wanted: usize) -> bool {
+        let _turn = self.resizing.lock().unwrap_or_else(|e| e.into_inner());
+        let excess = self.excess(queries, wanted);
+        let spared = self.spared.load(Ordering::Relaxed).saturating_add(excess);
+        if spared > self.margin() / 2 {
+            return false;
+        }
+        if excess > 0 {
+            self.shed(excess);
+            self.spared.store(spared, Ordering::Relaxed);
+            self.measure();
+        }
+        self.fits(queries, wanted)
+    }
+
     /// Has elastic memory give back `excess` bytes, each part in its turn what the ones before
     /// it could not, and hold no more than it then does; returns what of `excess` none gave. A
     /// part that is asked for nothing keeps what it may hold: one that holds nothing, as the
@@ -328,6 +358,7 @@ impl Shared {
             *remeasured = Some(Instant::now());
         }
         release(true);
+        self.spared.store(0, Ordering::Relaxed);
         self.measure();
     }
 
@@ -391,11 +422,7 @@ impl Shared {
             self.slack.load(Ordering::Relaxed) >> 20,
             queries.reserved >> 20,
             queries.ahead >> 20,
-            self.elastic
-                .iter()
-                .map(|elastic| elastic.held())
-                .sum::<usize>()
-                >> 20,
+            self.elastic_held() >> 20,
             self.options.budget >> 20,
             self.options.hard_limit >> 20,
             self.margin() >> 20
@@ -444,6 +471,11 @@ impl MemoryArbiter for Arbiter {
     fn admit(&self, held: Held, additional: usize, can_spill: bool) -> bool {
         let shared = &self.shared;
         if shared.pressure.load(Ordering::Relaxed) {
+            // What elastic memory holds is no reason to refuse a query, above the hard limit
+            // either, if the process is back within its budget without it.
+            if shared.elastic_held() > 0 && shared.make_room(held, additional) {
+                return true;
+            }
             if !can_spill {
                 shared.report_refusal("above the hard limit", held, additional);
             }
@@ -456,6 +488,9 @@ impl MemoryArbiter for Arbiter {
         // Measured before anything returns to the OS: the growth asked for reuses the pages the
         // process freed, which it would only fault in again.
         if shared.refresh() && shared.fits(held, additional) {
+            return true;
+        }
+        if shared.elastic_held() > 0 && shared.make_little_room(held, additional) {
             return true;
         }
         shared.remeasure(self.release);
@@ -486,12 +521,11 @@ impl MemoryArbiter for Arbiter {
 
     fn room(&self, held: Held) -> Option<usize> {
         let shared = &self.shared;
-        let elastic: usize = shared.elastic.iter().map(|elastic| elastic.held()).sum();
         Some(
             shared
                 .options
                 .budget
-                .saturating_add(elastic)
+                .saturating_add(shared.elastic_held())
                 .saturating_sub(shared.metadata_room.load(Ordering::Relaxed))
                 .saturating_sub(shared.used(held)),
         )
