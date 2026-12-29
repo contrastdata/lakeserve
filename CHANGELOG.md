@@ -170,6 +170,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A server short of memory with some twenty or more queries running could panic while it chose
+  which of them to take memory back from, failing the query that asked. If the memory governor's
+  own thread panicked, the server ran without it until it was restarted.
+
 - `from_json`, `from_csv`, `from_xml`, `to_number` and `try_to_number` no longer fail when a filter
   leaves a batch without rows. `SELECT from_json(v, 'a INT') FROM t WHERE ...` reported a missing
   schema string, although the schema was given

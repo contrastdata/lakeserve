@@ -251,24 +251,31 @@ impl ServerMemoryPool {
         let queries = self.running_queries();
         let is_requester =
             |query: &QueryMemoryPool| requester.is_some_and(|r| std::ptr::eq(r, query));
-        let mut others: Vec<(usize, &QueryMemoryPool)> = queries
+        // Read once each: queries grow and shrink meanwhile, and a sort whose keys change under it
+        // panics.
+        let mut others: Vec<((usize, usize), &QueryMemoryPool)> = queries
             .iter()
             .filter(|query| !is_requester(query))
-            .map(|query| (query.over_share(), query.as_ref()))
+            .map(|query| ((query.over_share(), query.held()), query.as_ref()))
             .collect();
-        others.sort_by_key(|(over, query)| std::cmp::Reverse((*over, query.held())));
+        others.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
         let mut order = Vec::with_capacity(queries.len());
         if let Some(requester) = requester.filter(|r| r.over_share() > 0) {
             order.push(requester);
         }
-        order.extend(others.iter().filter(|(over, _)| *over > 0).map(|(_, q)| *q));
+        order.extend(
+            others
+                .iter()
+                .filter(|((over, _), _)| *over > 0)
+                .map(|(_, q)| *q),
+        );
         if let Some(requester) = requester.filter(|r| r.over_share() == 0) {
             order.push(requester);
         }
         order.extend(
             others
                 .iter()
-                .filter(|(over, _)| *over == 0)
+                .filter(|((over, _), _)| *over == 0)
                 .map(|(_, q)| *q),
         );
         let mut started = 0;
@@ -1592,6 +1599,39 @@ mod tests {
         join.try_grow(150).unwrap();
         assert_eq!(big.reclaimable(), 0);
         assert_eq!(small.reclaimable(), 200);
+    }
+
+    #[test]
+    fn queries_may_grow_and_shrink_while_a_reclaim_orders_them() {
+        let server = server(1 << 30, None);
+        let queries: Vec<_> = (0..200).map(|_| query(&server)).collect();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for part in queries.chunks(100) {
+                let done = &done;
+                scope.spawn(move || {
+                    let held: Vec<_> = part
+                        .iter()
+                        .map(|query| MemoryConsumer::new("build").register(query))
+                        .collect();
+                    for round in 1_usize.. {
+                        if done.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        for (i, held) in held.iter().enumerate() {
+                            held.resize((i * 7919 + round * 104_729) % 4096);
+                        }
+                    }
+                });
+            }
+            let reclaims = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for _ in 0..2000 {
+                    assert_eq!(server.reclaim(1, None, None), 0);
+                }
+            }));
+            done.store(true, Ordering::Relaxed);
+            assert!(reclaims.is_ok());
+        });
     }
 
     #[test]
