@@ -62,6 +62,7 @@ mod filter_pushdown;
 mod input_file_name;
 mod join_reorder;
 mod join_shape;
+mod key_casts;
 mod key_summaries;
 mod mixed_numeric;
 mod narrow_partitioning;
@@ -104,6 +105,8 @@ pub fn get_physical_optimizers(
         // the plan or enforces what an operator needs of its inputs.
         Arc::new(PropagateEmptyInputs),
         Arc::new(statistics::EstimateScalarSubqueries),
+        // Before the rules that move joins: a projection above joins hides them.
+        Arc::new(key_casts::LowerKeyCasts),
         Arc::new(semi_join_pushdown::PushDownSemiJoins),
         // FIXME: DataFusion's CAST statistics can retain invalid exact bounds/null
         // counts. Fix their propagation for non-order-preserving and fallible casts.

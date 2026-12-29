@@ -202,7 +202,7 @@ mod tests {
             .collect();
         let file = PartitionedFile::new(name.to_string(), offset as u64 + 100);
         file.with_extension(ParquetScanMetadata {
-            dictionaries: None,
+            pages: None,
             row_groups,
             columns: vec!["a".to_string()].into(),
         })

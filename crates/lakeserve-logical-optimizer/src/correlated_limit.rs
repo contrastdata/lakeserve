@@ -141,7 +141,7 @@ impl OptimizerRule for DecorrelateLimit {
 
 /// Carry ordering expressions through projections before ranking. The outer
 /// projection restores the LIMIT's original output after the extra keys are used.
-fn extract_ordering(
+pub(crate) fn extract_ordering(
     plan: LogicalPlan,
     skip: usize,
     fetch: Option<usize>,

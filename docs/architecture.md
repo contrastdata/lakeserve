@@ -50,6 +50,8 @@ fn main() -> std::process::ExitCode {
 - `with_endpoint` runs alongside the listeners of `start` and `coordinator`. Use the supplied
   server to execute statements, enforce the supplied authenticator when present, stop accepting
   requests on `stopping` and close connections on `closing`.
+- `with_aggregate_function` adds an aggregate function to SQL. Its name must be free, and workers
+  need the same registration. It cannot be called with `OVER`.
 - `with_execution_codec` lets a custom scan or partition-local operator
   [run on workers](cluster.md#extension-operators). Use the same binary and registrations on
   every node. A planner that produces only built-in operators needs no additional codecs.

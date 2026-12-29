@@ -152,6 +152,7 @@ pub struct IcebergTableWriter {
     memory: WriterMemory,
     equality_index: Option<Arc<IndexWriter>>,
     lookup_dictionary: Vec<String>,
+    narrow_column_pages: bool,
     writes: u64,
     stats: WriterStats,
     /// The spec's non-void fields with the input columns of their values, once seen.
@@ -181,6 +182,7 @@ impl IcebergTableWriter {
             memory,
             equality_index: None,
             lookup_dictionary: Vec::new(),
+            narrow_column_pages: false,
             writes: 0,
             stats: WriterStats::default(),
             partition_columns: None,
@@ -202,6 +204,13 @@ impl IcebergTableWriter {
 
     pub(crate) fn with_lookup_dictionary(mut self, column: Vec<String>) -> Self {
         self.lookup_dictionary = column;
+        self
+    }
+
+    /// Whether the narrow columns of each file get longer data pages than its row limit allows
+    /// (`encoding::narrow_column_pages`).
+    pub(crate) fn with_narrow_column_pages(mut self, enabled: bool) -> Self {
+        self.narrow_column_pages = enabled;
         self
     }
 
@@ -743,6 +752,9 @@ impl IcebergTableWriter {
         )?;
         for key in &self.lookup_dictionary {
             properties = super::encoding::lookup_dictionary(properties, key, sample);
+        }
+        if self.narrow_column_pages {
+            properties = super::encoding::narrow_column_pages(properties, sample);
         }
         let writer = ArrowParquetWriter::try_new_with_pages(
             schema.as_ref(),

@@ -125,14 +125,15 @@ builds the pull request with no secrets and no AWS role. Scoreboard PR (`scorebo
 runs as `main` has it, never as the pull request does:
 
 - it checks with GitHub that the pull request is open at the commit that was built, and that
-  someone who can write to the repository added the label (`approved.py`);
+  someone who can write to the repository added the label after that commit was pushed
+  (`approved.py`), and removes the label;
 - it measures the build against `main`'s last passing build and the last release on a host whose
   instance profile reads `data/` and writes only `untrusted-runs/` in the bucket (see
   [aws/README.md](aws/README.md)), with the nightly plan;
 - it comments the table on the pull request, and records nothing in the history.
 
-A push to the pull request removes the label (`scoreboard-pr-label.yml`), so a maintainer adds it
-again for each commit to measure.
+So a maintainer adds the label again for each commit to measure. If it is still there, because the
+build failed or a commit was pushed before it ended, remove it first: only adding it starts a build.
 
 ## What it costs, and what it uses
 

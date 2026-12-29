@@ -212,6 +212,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `to_char` with a column of formats used the first one for every row of a batch. It is refused when
   the query is planned, as in Spark.
 
+- The names of common table expressions are matched without regard to case, as in Spark, so that
+  `WITH r AS (...) SELECT * FROM R` finds `r`. Of two names that differ only in case the last one
+  is found, where the query failed before. `spark.sql.caseSensitive = true` matches them exactly.
+
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
 
@@ -300,6 +304,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On a single server, repeated `ORDER BY ... LIMIT` queries over one column
   can now skip Parquet rows that cannot affect the result when the limit is
   64 or less. Tracing used to prevent these scans from filling the condition cache.
+- A `LATERAL` subquery may refer to the outer row in any condition, such as `u.v <= t.a`, also
+  beneath an aggregate, `DISTINCT`, a window function, a `LIMIT` or a set operation. Many such
+  queries failed with an internal error. Two kinds returned wrong rows: `SELECT DISTINCT` with a
+  condition other than an equality repeated rows, and an aggregate with `HAVING`, or beneath
+  another join or aggregate, added or missed the row of an outer row without matches. See
+  [the SQL reference](docs/sql-reference.md).
+
 - `ORDER BY` can use an aggregate that only it mentions in a query with `HAVING`, as in
   `GROUP BY k HAVING count(*) > 1 ORDER BY sum(x)`. It used to fail with "cannot resolve new
   ORDER BY aggregate through HAVING".
@@ -489,13 +500,28 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   implements one append call. See
   [Sources that take appends](docs/architecture.md#sources-that-take-appends).
 
+- A server built with `Server::with_aggregate_function` adds an aggregate function to SQL.
+  Workers need the same registration. See
+  [the server's extensions](docs/architecture.md#building-a-server-with-extensions).
+
 - Servers embedding Lakeserve can [run custom scans and partition-local operators on
   workers](docs/cluster.md#extension-operators). A scan defines the units of work that
   the planner must keep together.
 
+- `ORDER BY ... LIMIT` over Parquet files with small pages, such as those of Iceberg tables with a
+  [text index](docs/iceberg.md#text-indexes), reads the columns it only returns for the rows it
+  keeps more often. The choice counted on pages of 20,000 rows, and now takes the number of pages
+  from the files' footers. See `lakeserve.optimizer.late_materialization_min_bytes` in
+  [SQL settings](docs/sql-settings.md).
+
 - [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
+
+- New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
+  columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of
+  1,024 rows. Counts of matches by such a column read and decode fewer, larger pages. Rewrite
+  older files to benefit. An explicit `write.parquet.page-row-limit` still holds for every column.
 
 - Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes) are available by default.
   Use `CREATE INDEX name ON table USING text (column)` to index new and rewritten
@@ -575,6 +601,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Joins with a large table take less CPU time on x86-64 servers that have AVX2, as nearly all do.
+  Scans check each row's join key against a small filter of the other side's keys, which took
+  about a sixth of the CPU time of a TPC-H run and now takes a third of that. On one server,
+  TPC-H ran 12% faster and TPC-DS 3%.
+
 - On a single server, queries that only filter on a string column and queries that return or group
   by it now share the column in the cache of decoded Parquet columns. They read it as different
   types, so each found the other's copy, dropped it and decoded the column once more.
@@ -605,6 +636,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read
   of that file. This saves requests to object storage.
+
+- Joins whose keys have different integer types, such as an `INT` column of a large table and the
+  `BIGINT` key of a small one, are ordered as if the types matched. The cast of the key used to
+  keep the joins below it in the order in which the query named them. TPC-DS q72 at SF 10 with such
+  keys took 0.4 s instead of 12.2 s.
+
+- On a cluster, a join input that aggregates many rows of narrow columns, such as `INT` keys, is
+  computed once and sent to the workers, as one of wide columns already was. Each worker used to
+  compute all of it, which took more memory.
 
 - Several functions take a fraction of the CPU time per row that they did: `split`, `levenshtein`,
   `round` and `bround` of a DOUBLE, `str_to_map`, `date_format`, `from_unixtime`, `parse_json`,

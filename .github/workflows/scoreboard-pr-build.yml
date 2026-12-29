@@ -5,8 +5,8 @@ name: Scoreboard PR build
 #
 # This workflow runs the pull request's code, which may come from a fork, so it gets no secrets, a
 # read-only token and no AWS role, and saves no cache. Everything it produces is data to the
-# workflow that measures it. A push removes the label (scoreboard-pr-label.yml), so each commit is
-# built only after a maintainer adds the label again.
+# workflow that measures it, which removes the label and refuses a commit pushed after the label was
+# added (bench/scoreboard/approved.py). So a maintainer adds the label again for each commit.
 on:
   pull_request:
     types: [labeled]

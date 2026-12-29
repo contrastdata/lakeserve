@@ -51,7 +51,7 @@ impl PlanResolver<'_> {
                     Arc::new(resolved),
                     table_ref.clone(),
                 )?);
-                state.insert_cte(table_ref, aliased, CteKind::ParameterView)?;
+                state.insert_cte(self.cte_name(&table_ref), aliased, CteKind::ParameterView)?;
             }
             let plan_id = ref_plan
                 .plan_id
