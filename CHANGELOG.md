@@ -463,6 +463,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects
   fail with its error classes. These queries were rejected as not implemented.
 
+- Scans of local Parquet files that a text index, equality index or page statistics narrow to some
+  rows now keep the [decoded columns](docs/monitoring.md#decoded-parquet-batches) they read, as full
+  scans do. A grouped count over an indexed text search no longer decodes its grouping column on
+  every run. Columns with few distinct strings take as little as a sixteenth of the memory.
+
 - Queries over strings that repeat within a batch of rows work once on each string: `LIKE`,
   the functions with a regular expression, `length`, and `count(*)` grouped by one string column.
   The rows have to share the string in memory, as those of a dictionary-encoded Parquet page do.

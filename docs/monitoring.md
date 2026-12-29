@@ -219,12 +219,14 @@ A hit still reads the compressed file data. A scan that finds a column among the
 
 Present on a single-process server that keeps decoded columns of local Parquet files
 (`parquet.decoded_batches.enabled`, on by default). A batch is up to `execution.batch_size` rows
-of one column.
+of one column. Scans that an index or page statistics narrow to some pages keep the batches they
+fetched all pages of. A batch of up to 256 distinct strings, as of a dictionary-encoded page, is
+held as those strings and a byte per row.
 
 | Metric | Type | Labels | Meaning | Status |
 |---|---|---|---|---|
 | `lakeserve_parquet_decoded_batches_hits_total` | counter | | Batches found decoded in the cache. | Experimental |
-| `lakeserve_parquet_decoded_batches_hit_bytes_total` | counter | | Bytes of those batches. | Experimental |
+| `lakeserve_parquet_decoded_batches_hit_bytes_total` | counter | | Bytes of those batches, as decoded: a batch of few distinct strings is held in less. | Experimental |
 | `lakeserve_parquet_decoded_batches_misses_total` | counter | | Lookups of batches the cache did not have. A scan can look a batch up twice: before it reads the file, and as it decodes. | Experimental |
 | `lakeserve_parquet_decoded_batches_admitted_total` | counter | | Batches kept: from their first read while the cache is less than half full, then from their second recent one. | Experimental |
 | `lakeserve_parquet_decoded_batches_bytes` | gauge | | Bytes of decoded batches held. | Experimental |

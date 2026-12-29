@@ -17,6 +17,9 @@
 //! that decoded it, which would look as if it held all it leaves in the cache, and one string can
 //! hold on to the bytes of a whole column chunk. The copy holds each string once if enough of them
 //! repeat, which takes less memory, and equal views tell operators to work on each string once.
+//!
+//! A batch of strings with few distinct ones is kept as a byte per row and those strings, a
+//! sixteenth of the memory. That takes less time to write, and to read again, than the views do.
 
 use std::fmt;
 use std::ops::Range;
@@ -26,9 +29,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, ArrayData, ArrayRef, AsArray, ByteView, MAX_INLINE_VIEW_LEN, make_array,
+    Array, ArrayData, ArrayRef, AsArray, ByteView, DictionaryArray, MAX_INLINE_VIEW_LEN,
+    UInt8Array, make_array,
 };
-use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, ToByteSlice};
 use datafusion::parquet::file::page_cache::{ArrayCache, BatchKey};
 use datafusion_common::HashMap;
@@ -60,7 +64,7 @@ const SAMPLE_REPEATS: usize = 16;
 /// A batch is decoded whole for the cache only if it has at least this share of its capacity
 /// free, or if another yields to it: the size of the batch is not known before.
 const FREE_SHARE: u64 = 16;
-/// What a hit saves per byte of the batch: about the time to decompress and decode it.
+/// What a hit saves per byte of the decoded batch: about the time to decompress and decode it.
 const SAVED_NANOS_PER_BYTE: f64 = 1.0;
 
 /// A batch of the file of an identity.
@@ -255,7 +259,12 @@ impl ArrayCache for FileBatches {
         };
         batches.tick();
         c.hits.fetch_add(1, Ordering::Relaxed);
-        c.hit_bytes.fetch_add(bytes, Ordering::Relaxed);
+        // What it saves is to decode the views, not the keys.
+        let decoded = match batch.data_type() {
+            DataType::Dictionary(..) => (16 * batch.len()) as u64,
+            _ => bytes,
+        };
+        c.hit_bytes.fetch_add(decoded, Ordering::Relaxed);
         Some(batch)
     }
 
@@ -293,23 +302,26 @@ impl ArrayCache for FileBatches {
         let now = batches.tick();
         let reads = batches.history.reads(hash, now);
         batches.history.record(hash, now);
-        let bytes = owned_bytes(batch.as_ref());
         let gap = match reads {
-            Some(reads)
-                if reads.count + 1 >= KEEP_AT
-                    && batches.batches.has_room(bytes, reads.gap, now) =>
-            {
-                reads.gap
-            }
+            Some(reads) if reads.count + 1 >= KEEP_AT => reads.gap,
+            Some(_) => return,
             // No other batch yields to one that may never be read again.
-            None if batches.has_room_for_first(bytes) => u64::MAX,
-            _ => return,
+            None => u64::MAX,
         };
-        if batches.batches.capacity() == 0 {
+        let has_room = |bytes| match reads {
+            Some(_) => batches.batches.has_room(bytes, gap, now),
+            None => batches.has_room_for_first(bytes),
+        };
+        // The least it takes, before anything is copied: a key a row.
+        if batches.batches.capacity() == 0 || !has_room(batch.len() as u64) {
             return;
         }
         detached(|| {
-            if let Some(batch) = server_owned(batch.as_ref()) {
+            let kept = packed(batch.as_ref()).or_else(|| {
+                let has_room = has_room(owned_bytes(batch.as_ref()));
+                has_room.then(|| server_owned(batch.as_ref())).flatten()
+            });
+            if let Some(batch) = kept {
                 let bytes = batch.get_array_memory_size() as u64;
                 let kept = batches.batches.insert(key, hash, batch, bytes, gap, now);
                 let admitted = &batches.counters.admitted;
@@ -329,6 +341,106 @@ fn owned_bytes(batch: &dyn Array) -> u64 {
     (strings + 16 * batch.len()) as u64
 }
 
+/// A copy of `batch` as [`server_owned`] makes, but of a key per row and the distinct strings;
+/// `None` if it has no strings, or more distinct ones than a byte can number.
+///
+/// Strings are told apart by their views. Those of equal long strings are the same only if they are
+/// of one entry of a dictionary; the long strings of a plain page are soon too many.
+fn packed(batch: &dyn Array) -> Option<ArrayRef> {
+    let data = batch.to_data();
+    if !matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView) {
+        return None;
+    }
+    let (views, strings) = data.buffers().split_first()?;
+    let views = &views.typed_data::<u128>()[data.offset()..][..data.len()];
+    let mut distinct = DistinctViews::default();
+    let mut keys = vec![0; views.len()];
+    match data.nulls() {
+        None => {
+            for (key, &view) in keys.iter_mut().zip(views) {
+                *key = distinct.key(view)?;
+            }
+        }
+        Some(nulls) => {
+            for ((key, &view), valid) in keys.iter_mut().zip(views).zip(nulls) {
+                // What no row reads can have any bits.
+                *key = distinct.key(if valid { view } else { 0 })?;
+            }
+        }
+    }
+    let mut views = distinct.views;
+    let strings = distinct_strings(&mut views, strings)?;
+    let length = views.len();
+    let values = ArrayData::builder(data.data_type().clone())
+        .len(length)
+        .buffers(std::iter::once(owned(views)).chain(strings).collect());
+    // SAFETY: they are views of a valid array, or empty ones, of the same strings where
+    // `distinct_strings` put them.
+    let values = make_array(unsafe { values.build_unchecked() });
+    let keys = UInt8Array::new(ScalarBuffer::from(owned(keys)), owned_nulls(&data));
+    DictionaryArray::try_new(keys, values)
+        .ok()
+        .map(|batch| Arc::new(batch) as _)
+}
+
+/// Numbers up to 256 distinct views in the order they come.
+struct DistinctViews {
+    views: Vec<u128>,
+    /// A view and one more than its number, at the view's hash or the next free place.
+    table: [(u128, u16); Self::PLACES],
+}
+
+impl Default for DistinctViews {
+    fn default() -> Self {
+        Self {
+            views: vec![],
+            table: [(0, 0); Self::PLACES],
+        }
+    }
+}
+
+impl DistinctViews {
+    const PLACES: usize = 1024;
+
+    /// The number of `view`; `None` if it is one too many.
+    #[inline]
+    fn key(&mut self, view: u128) -> Option<u8> {
+        let folded = (view as u64) ^ ((view >> 64) as u64).rotate_left(29);
+        let hash = folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::PLACES.ilog2());
+        let place = hash as usize % Self::PLACES;
+        match self.table[place] {
+            // Most rows end here, whichever view they have.
+            (found, number) if number > 0 && found == view => Some((number - 1) as u8),
+            _ => self.key_from(place, view),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn key_from(&mut self, mut place: usize, view: u128) -> Option<u8> {
+        loop {
+            match self.table[place] {
+                (_, 0) => {
+                    let key = u8::try_from(self.views.len()).ok()?;
+                    self.views.push(view);
+                    self.table[place] = (view, u16::from(key) + 1);
+                    return Some(key);
+                }
+                (found, number) if found == view => return Some((number - 1) as u8),
+                _ => place = (place + 1) % Self::PLACES,
+            }
+        }
+    }
+}
+
+/// The nulls of `data`, in a buffer that counts toward no query.
+fn owned_nulls(data: &ArrayData) -> Option<NullBuffer> {
+    data.nulls().map(|nulls| {
+        let bits = BooleanBuffer::new(copy(nulls.buffer()), nulls.offset(), nulls.len());
+        NullBuffer::new(bits)
+    })
+}
+
 /// A copy of `batch` that counts toward no query, whichever drops it; `None` if its strings are
 /// too long for one.
 fn server_owned(batch: &dyn Array) -> Option<ArrayRef> {
@@ -337,10 +449,7 @@ fn server_owned(batch: &dyn Array) -> Option<ArrayRef> {
         DataType::Utf8View | DataType::BinaryView => owned_views(&data)?,
         _ => data.buffers().iter().map(copy).collect(),
     };
-    let nulls = data.nulls().map(|nulls| {
-        let bits = BooleanBuffer::new(copy(nulls.buffer()), nulls.offset(), nulls.len());
-        NullBuffer::new(bits)
-    });
+    let nulls = owned_nulls(&data);
     let builder = data.into_builder().buffers(buffers).nulls(nulls);
     // SAFETY: the buffers have the bytes of those of a valid array, aligned for any type, or
     // views of the same strings where `owned_views` put them.
@@ -553,7 +662,8 @@ mod tests {
     use std::collections::HashSet;
 
     use datafusion::arrow::array::{AsArray, BooleanArray, Int64Array, StringViewArray, make_view};
-    use datafusion::arrow::buffer::ScalarBuffer;
+    use datafusion::arrow::compute::take;
+    use datafusion::arrow::datatypes::UInt8Type;
     use lakeserve_memory::{QueryMemory, in_scope};
 
     use super::*;
@@ -779,6 +889,47 @@ mod tests {
         assert_eq!(kept.as_string_view(), &few);
         let distinct = kept.as_string_view().views().iter().collect::<HashSet<_>>();
         assert_eq!(distinct.len(), 8192);
+    }
+
+    #[test]
+    fn a_batch_of_few_strings_is_kept_as_keys() {
+        let batches = DecodedBatches::new(64 << 20).unwrap();
+        let file = batches.file(1);
+        // Entries of a dictionary as a page has them, so that equal strings are equal views.
+        let array = |distinct: usize| -> ArrayRef {
+            let entries = (0..distinct).map(|i| match i % 3 {
+                0 => format!("{i}"),
+                _ => format!("{i} is too long to be inlined"),
+            });
+            let entries = StringViewArray::from_iter_values(entries);
+            let views = (0..8200).map(|row| entries.views()[row * 7 % distinct]);
+            let nulls = NullBuffer::from_iter((0..8200).map(|row| row % 11 != 0));
+            let buffers = entries.data_buffers().to_vec();
+            let views = ScalarBuffer::from(views.collect::<Vec<u128>>());
+            Arc::new(StringViewArray::new(views, buffers, Some(nulls)).slice(8, 8192))
+        };
+        for (index, (distinct, is_packed)) in [(1, true), (6, true), (250, true), (400, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let array = array(distinct);
+            file.offer(&key(index), &array);
+            let kept = file.get(&key(index)).unwrap();
+            kept.to_data().validate_full().unwrap();
+            let values = match kept.as_dictionary_opt::<UInt8Type>() {
+                Some(kept) => take(kept.values(), kept.keys(), None).unwrap(),
+                None => Arc::clone(&kept),
+            };
+            assert_eq!(&values, &array, "{distinct}");
+            let is_dictionary = matches!(kept.data_type(), DataType::Dictionary(..));
+            assert_eq!(is_dictionary, is_packed, "{distinct}");
+            let bytes = kept.get_array_memory_size();
+            assert!(!is_packed || bytes < 8192 + 64 * distinct + 4096, "{bytes}");
+        }
+        // Long strings of a plain page, each its own view.
+        let strings = (0..8192).map(|_| "the same string, written again");
+        assert!(packed(&StringViewArray::from_iter_values(strings)).is_none());
+        assert!(packed(&Int64Array::from_iter_values(0..8192)).is_none());
     }
 
     #[test]
