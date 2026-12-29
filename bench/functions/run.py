@@ -30,7 +30,7 @@ def query(expression):
 
 def base_column(expression):
     """The first column that an expression reads, whose own cost is taken off its time."""
-    words = re.findall(r"[a-z_][a-z0-9_]*", re.sub(r"'(\\.|[^'])*'", "", expression))
+    words = re.findall(r"[a-z_][a-z0-9_]*", re.sub(r"'(\\.|[^'\\])*'", "", expression))
     return next((word for word in words if word in COLUMNS), "id")
 
 
