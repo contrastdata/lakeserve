@@ -480,6 +480,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   cluster, the coordinator and the workers did so again for each query, and the workers
   registered every function anew. They now keep what they made for the last few sets of options.
   Workers also no longer log a warning about a deprecated option for each query.
+- On a cluster, a worker that reads a whole table itself, such as one filtered on the build side of
+  a join, now fetches it from S3 in twice as many streams when the query runs alone there, as a
+  single server already did. Four of six joins over a table of 183 files ran 12% to 42% faster on
+  their first run, and the other two showed no clear change.
 
 - Planning drops the columns of a view or CTE that the query never reads before the other
   analyzer and optimizer rules, not after them. A `count(*)` over a view that names the 105

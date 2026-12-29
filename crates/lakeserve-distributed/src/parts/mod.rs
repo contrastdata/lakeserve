@@ -211,7 +211,7 @@ fn free_reads(
     Ok(scans)
 }
 
-/// Overlap remote reads of existing row-group ranges, or whole files, in an idle local reader.
+/// Overlap remote reads of existing row-group ranges, or whole files, in an idle process.
 /// The number of hash, sort, aggregate and explicitly distributed partitions is unchanged. With
 /// `cached`, the scans read through a cache, which reads what it holds from local disk: only
 /// those that fetch at least [`MIN_REMOTE_BYTES`] of what they read from their store are read in
@@ -224,7 +224,7 @@ pub(super) fn overlap_remote_reads(
     runtime: &RuntimeEnv,
     cached: Option<Cached<'_>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    // Only automatic, read-only local queries call this. A scan may change its
+    // Only automatic, read-only queries that run alone call this. A scan may change its
     // partition count only where its parent accepts an unspecified distribution.
     let free = free_reads(&plan, |node| {
         parquet_scan(node).is_some() || node.is::<IcebergReadFilesExec>()
@@ -256,9 +256,11 @@ pub(super) fn overlap_remote_reads(
         let Some((config, _)) = parquet_scan(&node) else {
             return Ok(Transformed::no(node));
         };
-        if cached
-            .as_ref()
-            .is_some_and(|cached| cached.fetches_less(config, MIN_REMOTE_BYTES))
+        // A scan split between workers has more partitions than cores: it asks the cache nothing.
+        if !may_overlap(config, cores)
+            || cached
+                .as_ref()
+                .is_some_and(|cached| cached.fetches_less(config, MIN_REMOTE_BYTES))
         {
             return Ok(Transformed::no(node));
         }
@@ -332,6 +334,15 @@ impl Cached<'_> {
     }
 }
 
+/// Whether `config`'s file groups may be split for their remote reads to overlap, whatever they
+/// hold: those of a scan of S3 that reads in any order, in at most a partition per core.
+fn may_overlap(config: &FileScanConfig, cores: usize) -> bool {
+    config.object_store_url.as_str().starts_with("s3://")
+        && reads_in_any_order(config)
+        && config.file_groups.len() <= cores
+        && !config.file_groups.iter().any(chosen)
+}
+
 /// `config`'s file groups with each of at least two files and [`MIN_PART_BYTES`] twice over split
 /// in two, the second half read by a partition of its own, while `remaining` holds what the added
 /// partition reads at once: the largest file of its group, of the bytes `held` tells for it. The
@@ -342,11 +353,7 @@ fn remote_read_groups(
     remaining: &mut usize,
     held: impl Fn(&PartitionedFile) -> u64,
 ) -> Option<Vec<FileGroup>> {
-    if !config.object_store_url.as_str().starts_with("s3://")
-        || !reads_in_any_order(config)
-        || config.file_groups.len() > cores
-        || config.file_groups.iter().any(chosen)
-    {
+    if !may_overlap(config, cores) {
         return None;
     }
     let mut groups = Vec::with_capacity(config.file_groups.len().saturating_mul(2));

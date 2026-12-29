@@ -161,6 +161,7 @@ async fn prepare_remainder(
             processes: 1,
             concurrent: 1,
         },
+        running: 1,
         config: &config,
         runtime: &runtime,
         stage: None,

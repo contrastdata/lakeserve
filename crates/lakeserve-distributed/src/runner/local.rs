@@ -58,6 +58,7 @@ pub(super) async fn prepare_here(
             processes: 1,
             concurrent: running.max(1),
         },
+        running,
         config: &config,
         runtime: &runtime,
         stage: None,

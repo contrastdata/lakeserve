@@ -100,6 +100,16 @@ impl Worker {
         Ok((context, ended))
     }
 
+    /// The queries that have work here, of every coordinator.
+    fn running_queries(&self) -> usize {
+        let queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
+        queries
+            .running
+            .values()
+            .filter(|running| !running.ended.is_cancelled() && running.context.strong_count() > 0)
+            .count()
+    }
+
     /// Stops what still runs for `query`, which has ended on the coordinator.
     pub(super) fn end_query(&self, query: &str) {
         let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
@@ -331,6 +341,7 @@ async fn run_plan(
         &request.plan,
         role,
         worker.cores,
+        worker.running_queries(),
         StageBinding {
             stage: 0,
             task: &task,
@@ -401,6 +412,7 @@ async fn start_writer(
         &stage.plan,
         Role::WorkerStage,
         worker.cores,
+        worker.running_queries(),
         StageBinding {
             stage: stage.exchange,
             task,

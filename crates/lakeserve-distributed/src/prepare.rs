@@ -165,10 +165,9 @@ impl Step {
             (Step::PruneExtrema, CoordinatorRemainder) => {
                 No("the partial aggregate runs below the gather")
             }
-            (Step::OverlapRemoteReads, Local) => Yes,
-            (Step::OverlapRemoteReads, WorkerWhole | WorkerStage) => {
-                No("workers already read several partitions per core")
-            }
+            // Of a worker's scans, those that no other worker shares: a scan split between
+            // workers already reads several partitions per core.
+            (Step::OverlapRemoteReads, Local | WorkerWhole | WorkerStage) => Yes,
             (Step::OverlapRemoteReads, CoordinatorRemainder) => {
                 No("the scans left here are small or cannot be split")
             }
@@ -212,6 +211,9 @@ pub(crate) struct StageBinding<'a> {
 pub(crate) struct PrepareEnv<'a> {
     /// Where the piece runs.
     pub(crate) site: Site,
+    /// The queries that run in the process, the piece's with them. On a worker, `site` divides
+    /// the cores as if the piece ran alone.
+    pub(crate) running: usize,
     pub(crate) config: &'a SessionConfig,
     pub(crate) runtime: &'a Arc<RuntimeEnv>,
     /// What a worker's stage binds to; `None` on a coordinator.
@@ -353,7 +355,7 @@ async fn run(
                 MemoryLimit::Finite(limit)
                     if !custom_reader
                         && !partitions_set
-                        && env.site.concurrent == 1
+                        && env.running <= 1
                         && effects(&plan)? == Effects::None =>
                 {
                     overlap_remote_reads(
@@ -503,22 +505,29 @@ mod tests {
             if let Some(reader) = reader {
                 config = config.with_extension(Arc::new(reader));
             }
-            let env = PrepareEnv {
-                site: Site {
-                    role: Role::Local,
-                    process: ProcessResources::with_cores(2),
-                    processes: 1,
-                    concurrent: 1,
-                },
-                config: &config,
-                runtime: &runtime,
-                stage: None,
-            };
-            let plan = run(Step::OverlapRemoteReads, input.clone(), &env).await?;
-            assert_eq!(
-                plan.output_partitioning().partition_count(),
-                if ordinary { 2 } else { 1 }
-            );
+            // Only the query that runs alone reads in more partitions, on a worker too.
+            for role in [Role::Local, Role::WorkerWhole, Role::WorkerStage] {
+                for running in [1, 2] {
+                    let env = PrepareEnv {
+                        site: Site {
+                            role,
+                            process: ProcessResources::with_cores(2),
+                            processes: 1,
+                            concurrent: 1,
+                        },
+                        running,
+                        config: &config,
+                        runtime: &runtime,
+                        stage: None,
+                    };
+                    let plan = run(Step::OverlapRemoteReads, input.clone(), &env).await?;
+                    assert_eq!(
+                        plan.output_partitioning().partition_count(),
+                        if ordinary && running == 1 { 2 } else { 1 },
+                        "{role:?} {running}"
+                    );
+                }
+            }
             let ctx = TaskContext::default()
                 .with_runtime(Arc::clone(&runtime))
                 .with_session_config(config);
@@ -549,6 +558,7 @@ mod tests {
             "attach_file_tables",
             "large_scans_apart",
             "scans_in_parts",
+            "overlap_remote_reads",
             "bind_inputs",
             "attach_filter_builds",
             "steal_joins",

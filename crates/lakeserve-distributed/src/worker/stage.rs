@@ -34,12 +34,14 @@ pub(crate) struct SharedBinding<'a> {
 }
 
 /// The encoded `plan` of the task's stage (`stage` 0) or of the stage producing exchange `stage`,
-/// ready to run on `cores` cores in `role`: decoded, then prepared as every piece of a plan is
-/// (see [`crate::prepare`]); with the values of scalar subqueries that it reads.
+/// ready to run on `cores` cores in `role`, beside the other of the worker's `running` queries:
+/// decoded, then prepared as every piece of a plan is (see [`crate::prepare`]); with the values of
+/// scalar subqueries that it reads.
 pub(super) async fn prepare_stage(
     plan: &[u8],
     role: Role,
     cores: usize,
+    running: usize,
     binding: StageBinding<'_>,
     input: Option<lakeserve_mesh::StreamReceiver>,
 ) -> Result<(Arc<dyn ExecutionPlan>, SubqueryValues)> {
@@ -60,6 +62,7 @@ pub(super) async fn prepare_stage(
             processes: 1,
             concurrent: 1,
         },
+        running,
         config: ctx.session_config(),
         runtime: &runtime,
         stage: Some(binding),
