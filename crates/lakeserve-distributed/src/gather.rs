@@ -790,7 +790,7 @@ impl TaskStream {
             if self
                 .query
                 .shared_sent
-                .first(&self.worker, build.id, Some(&mux))
+                .first(&self.worker, build.id, Some(&mux))?
             {
                 JoinPruningCounters::add(&JOIN_PRUNING.shared_builds_sent, 1);
                 JoinPruningCounters::add(&JOIN_PRUNING.shared_bytes_sent, build.ipc.len());

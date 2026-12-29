@@ -7,7 +7,7 @@ mod stage;
 pub(crate) use stage::SharedBinding;
 mod task;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -79,8 +79,8 @@ struct Worker {
     blocks: Option<Arc<PeerBlocks>>,
     encoder: BatchEncoder,
     background: Handle,
-    /// The queries with a task or stage running here.
-    queries: Mutex<HashMap<String, RunningQuery>>,
+    /// The queries with a task or stage running here, and the last that ended.
+    queries: Mutex<Queries>,
     /// The cores tasks run on.
     cores: usize,
     /// The rows of the build sides that coordinators sent beside the tasks of their queries.
@@ -93,6 +93,30 @@ struct Worker {
     cpu: CpuWatch,
     /// The queues of the steered scans that run here, which coordinators ask to give up pieces.
     steered: Arc<SteeredQueues>,
+}
+
+/// How many ended queries a worker remembers. A task that comes after its query's end was sent
+/// while the coordinator dropped the query, so it follows within moments.
+const KEPT_ENDED_QUERIES: usize = 1024;
+
+/// The queries of this worker's coordinators.
+#[derive(Default)]
+struct Queries {
+    running: HashMap<String, RunningQuery>,
+    /// The last queries that ended, the oldest first. A task of one must not start: no second end
+    /// comes that would let go of what it holds.
+    ended: VecDeque<String>,
+}
+
+impl Queries {
+    /// Forgets `query`, which has ended, and returns what runs of it.
+    fn end(&mut self, query: &str) -> Option<RunningQuery> {
+        if self.ended.len() >= KEPT_ENDED_QUERIES {
+            self.ended.pop_front();
+        }
+        self.ended.push_back(query.to_string());
+        self.running.remove(query)
+    }
 }
 
 /// A query on this worker.

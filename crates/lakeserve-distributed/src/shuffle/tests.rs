@@ -260,6 +260,64 @@ async fn a_writer_stops_when_its_query_ends_without_waiting_for_its_readers() {
     assert!(!inputs_ended);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_writer_whose_inputs_ended_waits_for_no_reader_once_its_query_ends() {
+    // Without rows, with some left in the batch in progress, and with a batch queued.
+    // Repeated, as a writer finds its reader gone and its query ended in either order.
+    for rows in [0, 3, 10_000].repeat(8) {
+        let (_, reader) = oneshot::channel();
+        let (mut writer, _) = writer((0..rows).collect(), false, reader);
+        // As a worker's writer does, whose registry lets go of the readers yet to come.
+        writer.readers = writer.exchanges.claim(&writer.key, 1).unwrap();
+        let (_stop, stop_writer) = stop();
+        let query = stop_writer.query.clone();
+        let (exchanges, key) = (Arc::clone(&writer.exchanges), writer.key.clone());
+        let ctx = Arc::new(TaskContext::default());
+        let held = Arc::downgrade(&ctx);
+        let written = tokio::spawn(writer.run(ctx, stop_writer));
+        // The inputs end within moments, and the reader may still come.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!written.is_finished(), "{rows} rows");
+        query.cancel();
+        let inputs_ended = tokio::time::timeout(Duration::from_secs(1), written)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // The stage's inputs did run to their end, and what it counted is exact.
+        assert!(inputs_ended, "{rows} rows");
+        assert!(held.upgrade().is_none(), "{rows} rows");
+        // A reader that comes after all is told at once.
+        let (late, sender) = stream().await;
+        exchanges.attach(key, 1, 0, sender);
+        let read = receive(late, schema()).collect::<Vec<_>>().await;
+        assert!(
+            matches!(read.as_slice(), [Err(e)] if e.to_string().contains("the query ended")),
+            "{read:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_writer_whose_inputs_ended_waits_for_a_reader_while_its_query_runs() {
+    let (attach, reader) = oneshot::channel();
+    let (writer, _) = writer((0..10_000).collect(), false, reader);
+    let (_stop, stop_writer) = stop();
+    let ctx = Arc::new(TaskContext::default());
+    let written = tokio::spawn(writer.run(ctx, stop_writer));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let (receiver, stream) = stream().await;
+    assert!(attach.send(stream).is_ok());
+    let rows: usize = receive(receiver, schema())
+        .map(|batch| batch.unwrap().num_rows())
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .sum();
+    assert_eq!(rows, 10_000);
+    assert!(written.await.unwrap().unwrap());
+}
+
 #[tokio::test]
 async fn a_writer_whose_inputs_fail_as_its_query_ends_was_stopped() {
     // The writer finds both, and looks at either first.

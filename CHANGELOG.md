@@ -279,6 +279,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   and the scan read its files as they are listed if those reads had not finished when planning
   reached it, or planned them otherwise. It now always plans them, joining the reads in flight, so
   the same query gets the same plan whenever it runs.
+- A cluster query that ended early, such as when its client left, could keep memory on a worker. An
+  exchange that no worker had begun to read held the query's memory grant for up to 30 seconds and
+  logged `no worker read an exchange partition`. Join rows that reached a worker as the query ended
+  stayed there, with the grant, until the worker lost its coordinator.
+
 - On a cluster, producers waiting for a partitioned join's runtime filter that a worker gave up
   on while it still read its build side, as when it ran out of memory or held more keys than the
   filter may, waited until the worker read its partitions to their end: they now learn it at once.

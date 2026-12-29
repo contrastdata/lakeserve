@@ -4,7 +4,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::{DataFusionError, Result, internal_datafusion_err, internal_err};
+use datafusion::common::{
+    DataFusionError, Result, exec_err, internal_datafusion_err, internal_err,
+};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::physical_expr::PhysicalExprRef;
@@ -51,12 +53,15 @@ impl Worker {
         coordinator: &str,
     ) -> Result<(Arc<TaskContext>, CancellationToken)> {
         let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(running) = queries.get(&request.query_id)
+        if let Some(running) = queries.running.get(&request.query_id)
             && let Some(context) = running.context.upgrade()
         {
             return Ok((context, running.ended.clone()));
         }
-        queries.retain(|_, running| running.context.strong_count() > 0);
+        if queries.ended.contains(&request.query_id) {
+            return exec_err!("query {} ended before its task started", request.query_id);
+        }
+        (queries.running).retain(|_, running| running.context.strong_count() > 0);
         let mut config = self.state.config().clone();
         if self.shared {
             // The context is also held by shuffle producers that outlive the task's reply.
@@ -91,14 +96,14 @@ impl Worker {
             context: Arc::downgrade(&context),
             ended: ended.clone(),
         };
-        queries.insert(request.query_id.clone(), running);
+        queries.running.insert(request.query_id.clone(), running);
         Ok((context, ended))
     }
 
     /// Stops what still runs for `query`, which has ended on the coordinator.
     pub(super) fn end_query(&self, query: &str) {
         let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(running) = queries.remove(query) {
+        if let Some(running) = queries.end(query) {
             running.end();
         }
         self.shared_builds.end_query(query);
@@ -107,7 +112,7 @@ impl Worker {
     /// Stops what still runs for every query, as the worker stops.
     pub(super) fn end_all_queries(&self) {
         let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, running) in queries.drain() {
+        for (_, running) in queries.running.drain() {
             running.end();
         }
         self.shared_builds.end_all();
@@ -163,16 +168,23 @@ pub(super) async fn run_task(
     };
     for build in std::mem::take(&mut request.shared_builds) {
         let kept = decode_rows(&build.rows).and_then(|rows| {
-            shared
-                .store
-                .put(&shared.query, &shared.coordinator, build.id, rows, &ctx)
+            shared.store.put(
+                &shared.query,
+                &shared.coordinator,
+                build.id,
+                rows,
+                &ctx,
+                &shared.ended,
+            )
         });
         if let Err(e) = kept {
-            log::warn!(
-                "cannot keep shared build {} of query {}: {e}",
-                build.id,
-                request.query_id
-            );
+            if !shared.ended.is_cancelled() {
+                log::warn!(
+                    "cannot keep shared build {} of query {}: {e}",
+                    build.id,
+                    request.query_id
+                );
+            }
             let _ = fail_stream(sender, &e).await;
             return;
         }

@@ -197,7 +197,22 @@ impl ShuffleWriter {
             self.exchanges.fail(&self.key, &e);
         }
         let _ = state.send(InputsState::Ended(end.result()));
-        let written = join_all(writers).await;
+        let written = join_all(writers);
+        tokio::pin!(written);
+        let written = tokio::select! {
+            written = &mut written => written,
+            // The rows left may wait for a reader that never comes: the query ended before the
+            // task that reads them had started. The writer would hold the query's memory as long.
+            () = query.cancelled(), if matches!(end, InputsEnd::Finished) => {
+                let error = Arc::new(exec_datafusion_err!("the query ended"));
+                self.exchanges.fail(&self.key, &error);
+                let _ = state.send(InputsState::Ended(Err(error)));
+                // No reader is left to fail: a partition whose reader never came may find it gone
+                // before it learns why.
+                let _ = written.await;
+                Ok(())
+            }
+        };
         log::debug!(
             "{:?}: {input_count} inputs in {:?}{}: {}",
             self.key,
@@ -502,14 +517,19 @@ impl PartitionWriter {
         }
     }
 
-    async fn finish(mut self) -> Result<()> {
+    /// Sends the rows left in the batch in progress, once the reader has attached.
+    async fn flush(&mut self) -> Result<()> {
         if !matches!(self.reader, Reader::Cancelled) {
             for batch in self.buffer.finish()? {
                 self.send(batch).await?;
             }
         }
         // A reader that got no rows is ended too.
-        self.attach().await?;
+        self.attach().await
+    }
+
+    /// Ends the partition's stream, all of whose rows were sent.
+    async fn end(self) -> Result<()> {
         let Reader::Attached(stream, _) = self.reader else {
             return Ok(());
         };
@@ -545,7 +565,8 @@ fn send_error(error: MeshError) -> DataFusionError {
 }
 
 /// Streams one exchange partition: what its queue receives, then the rows left in its batch in
-/// progress and the end of the stream, or the inputs' error.
+/// progress and the end of the stream, or the inputs' error, which the query's end is too, also
+/// once the inputs have ended.
 async fn write_partition(
     mut writer: PartitionWriter,
     mut parts: mpsc::Receiver<Handed>,
@@ -580,12 +601,20 @@ async fn write_partition(
         }
     }
     drop(parts);
-    let ended = inputs
+    let mut ended = inputs
         .wait_for(|state| matches!(state, InputsState::Ended(_)))
         .await
         .map(|state| state.clone());
+    if matches!(ended, Ok(InputsState::Ended(Ok(())))) {
+        tokio::select! {
+            flushed = writer.flush() => {
+                flushed?;
+                return writer.end().await;
+            }
+            () = &mut inputs_failed => ended = Ok(inputs.borrow().clone()),
+        }
+    }
     match ended {
-        Ok(InputsState::Ended(Ok(()))) => writer.finish().await,
         Ok(InputsState::Ended(Err(e))) => {
             writer.fail(&e).await;
             Ok(())

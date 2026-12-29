@@ -249,7 +249,8 @@ impl SharedBuildStore {
     }
 
     /// Keeps the rows of build `id` of `query`, reserved in the query's memory pool of `ctx`;
-    /// fails if they do not fit it.
+    /// fails if they do not fit it, or if the query `ended` while they were decoded, as nothing
+    /// would let go of them.
     pub(crate) fn put(
         &self,
         query: &str,
@@ -257,12 +258,17 @@ impl SharedBuildStore {
         id: u64,
         rows: Vec<RecordBatch>,
         ctx: &Arc<TaskContext>,
+        ended: &CancellationToken,
     ) -> Result<()> {
         let size: usize = rows.iter().map(RecordBatch::get_array_memory_size).sum();
         let reservation =
             MemoryConsumer::new(format!("SharedBuild[{id}]")).register(ctx.memory_pool());
         reservation.try_grow(size)?;
+        // The query's end cancels `ended` before it removes the slots.
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if ended.is_cancelled() {
+            return exec_err!("query {query} ended before it kept shared build {id}");
+        }
         let slot = Self::slot(&mut slots, query, id, coordinator);
         slot.rows = Some(Arc::new(rows));
         slot._reservation = Some(reservation);
@@ -435,7 +441,14 @@ mod tests {
         let put = async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             store
-                .put("q", "c", rows.id, decode_rows(&rows.ipc).unwrap(), &ctx)
+                .put(
+                    "q",
+                    "c",
+                    rows.id,
+                    decode_rows(&rows.ipc).unwrap(),
+                    &ctx,
+                    &ended,
+                )
                 .unwrap();
         };
         let (bound, ()) = tokio::join!(waiting, put);
@@ -459,18 +472,24 @@ mod tests {
         let rows = decode_rows(&share_build(&source).unwrap().ipc).unwrap();
         let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16));
         let store = SharedBuildStore::default();
+        let ended = CancellationToken::new();
         assert!(
             store
-                .put("q", "c", 7, rows.clone(), &context(tiny))
+                .put("q", "c", 7, rows.clone(), &context(tiny), &ended)
                 .is_err()
         );
 
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
         let ctx = context(Arc::clone(&pool));
-        store.put("q1", "c1", 1, rows.clone(), &ctx).unwrap();
-        store.put("q2", "c2", 2, rows.clone(), &ctx).unwrap();
+        (store.put("q1", "c1", 1, rows.clone(), &ctx, &ended)).unwrap();
+        (store.put("q2", "c2", 2, rows.clone(), &ctx, &ended)).unwrap();
+        // A query may end while a task of it decodes the rows its request carries.
+        let over = CancellationToken::new();
+        over.cancel();
+        let late = store.put("q3", "c2", 3, rows.clone(), &ctx, &over);
+        assert!(late.unwrap_err().to_string().contains("ended before"));
+        assert_eq!(store.held(), 2);
         store.end_coordinator("c1");
-        let ended = CancellationToken::new();
         let kept = store.get("q2", "c2", 2, &ended).await.unwrap();
         assert_eq!(kept.len(), rows.len());
         store.end_all();

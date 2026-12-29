@@ -474,6 +474,76 @@ async fn a_shared_build_reaches_each_worker_once_and_the_joins_build_from_it() {
     workers.abort_all();
 }
 
+/// A task may be sent as its query is dropped, and reach its worker after the query's end. The
+/// worker does not start it: no second end would come to let go of the rows it carries.
+#[tokio::test]
+async fn a_task_that_comes_after_its_query_ended_leaves_nothing_on_its_worker() {
+    use lakeserve_mesh::proto::{EndQuery, SharedBuild, StartTask};
+    use lakeserve_mesh::{Frame, FrameKind};
+    use prost::Message;
+
+    let store = Arc::new(InMemory::new());
+    let secret = Secret::new(b"join-pruning-late");
+    let (coordinator, address) =
+        Coordinator::bind("127.0.0.1:0", secret.clone(), Handle::current())
+            .await
+            .unwrap();
+    let mut membership = coordinator.membership();
+    let state = session(Some(store)).state();
+    let pool = Arc::clone(&state.runtime_env().memory_pool);
+    let options = WorkerOptions {
+        id: "late-a".into(),
+        coordinators: vec![address.to_string()],
+        secret,
+        mesh_address: "127.0.0.1:0".parse().unwrap(),
+        compression: MeshCompression::None,
+        connections_per_peer: 1,
+        mesh: Handle::current(),
+        background: Handle::current(),
+    };
+    let worker = tokio::spawn(run_worker(state, options));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        membership.wait_for(|membership| membership.workers.len() == 1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mux = Cluster::new(coordinator).worker("late-a").unwrap();
+    let (_, rows) = shared_build_rows((0..50_000).collect());
+    let end = |query: &str| {
+        let query_id = query.to_string();
+        Frame::control(FrameKind::EndQuery, &EndQuery { query_id })
+    };
+    let start = async |query: &str| {
+        let mut reply = mux.open();
+        let request = StartTask {
+            query_id: query.to_string(),
+            shared_builds: vec![SharedBuild {
+                id: 1,
+                rows: rows.ipc.to_vec(),
+            }],
+            ..Default::default()
+        };
+        let request = Frame::new(FrameKind::StartTask, reply.id(), request.encode_to_vec());
+        mux.send(request).await.unwrap();
+        // The request has no plan: the task fails either way.
+        reply.next().await.unwrap().unwrap_err().to_string()
+    };
+
+    let error = start("running").await;
+    assert!(!error.contains("ended before"), "{error}");
+    assert!(pool.reserved() > 0);
+    mux.send(end("running")).await.unwrap();
+    mux.send(end("late")).await.unwrap();
+    for query in ["late", "running"] {
+        let error = start(query).await;
+        assert!(error.contains("ended before its task started"), "{error}");
+        assert_eq!(pool.reserved(), 0, "{query}");
+    }
+    worker.abort();
+}
+
 /// A task whose worker is lost before it starts reruns on another worker, which receives the
 /// shared build's rows and builds from them; a worker that registers again under its name is a
 /// new connection, which a build goes to again, as the lost one let it go.
@@ -578,15 +648,15 @@ async fn a_task_rerun_on_another_worker_receives_the_rows() {
     // Only to the worker that ran the tasks, once.
     assert_eq!(query.shared_sent.sends(), 1);
     assert_eq!(
-        query.shared_sent.workers(),
+        query.shared_sent.end(),
         std::collections::BTreeSet::from(["rerun-b".to_string()])
     );
 
     // A worker whose connection is lost registers again: the same name over a new connection.
     let first = cluster.worker("rerun-b").unwrap();
     let sent = SharedSent::default();
-    assert!(sent.first("rerun-b", 1, Some(&first)));
-    assert!(!sent.first("rerun-b", 1, Some(&first)));
+    assert!(sent.first("rerun-b", 1, Some(&first)).unwrap());
+    assert!(!sent.first("rerun-b", 1, Some(&first)).unwrap());
     first.close();
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -604,8 +674,8 @@ async fn a_task_rerun_on_another_worker_receives_the_rows() {
     .unwrap();
     let second = cluster.worker("rerun-b").unwrap();
     assert!(!second.same_connection(&first));
-    assert!(sent.first("rerun-b", 1, Some(&second)));
-    assert!(!sent.first("rerun-b", 1, Some(&second)));
+    assert!(sent.first("rerun-b", 1, Some(&second)).unwrap());
+    assert!(!sent.first("rerun-b", 1, Some(&second)).unwrap());
     kept.abort();
 }
 

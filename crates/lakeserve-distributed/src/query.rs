@@ -11,7 +11,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use lakeserve_common_datafusion::session::policy::{Grant, QueryPolicy};
 use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_mesh::proto::{self, EndQuery, TaskRole};
-use lakeserve_mesh::{Frame, FrameKind, Mux};
+use lakeserve_mesh::{Frame, FrameKind, MeshError, MeshResult, Mux};
 
 use crate::cluster::Cluster;
 use crate::gather::{GatherExec, Placement};
@@ -95,17 +95,33 @@ pub(crate) struct Query {
 /// the connection each went over: a worker that registers again has let them go.
 #[derive(Debug, Default)]
 pub(crate) struct SharedSent {
-    sent: Mutex<HashMap<(String, u64), Option<Mux>>>,
+    sent: Mutex<Sent>,
     /// The sends, counting a build sent again over a new connection.
     sends: AtomicUsize,
 }
 
+#[derive(Debug, Default)]
+struct Sent {
+    builds: HashMap<(String, u64), Option<Mux>>,
+    /// Whether the query has ended: no worker may receive a build it would not be told to let go.
+    ended: bool,
+}
+
 impl SharedSent {
     /// Whether `worker`, reached over `connection`, is yet to receive build `id`: it never did,
-    /// or did over a connection it has since lost. It counts as received from now on.
-    pub(crate) fn first(&self, worker: &str, id: u64, connection: Option<&Mux>) -> bool {
+    /// or did over a connection it has since lost. It counts as received from now on. Fails once
+    /// the query has ended.
+    pub(crate) fn first(
+        &self,
+        worker: &str,
+        id: u64,
+        connection: Option<&Mux>,
+    ) -> MeshResult<bool> {
         let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = sent.entry((worker.to_string(), id));
+        if sent.ended {
+            return Err(MeshError::Cancelled);
+        }
+        let entry = sent.builds.entry((worker.to_string(), id));
         let first = match entry {
             Entry::Occupied(mut held) => {
                 let same = match (held.get(), connection) {
@@ -126,7 +142,7 @@ impl SharedSent {
         if first {
             self.sends.fetch_add(1, Ordering::Relaxed);
         }
-        first
+        Ok(first)
     }
 
     /// The builds sent to workers so far.
@@ -135,12 +151,11 @@ impl SharedSent {
         self.sends.load(Ordering::Relaxed)
     }
 
-    /// The workers that received a build.
-    pub(crate) fn workers(&self) -> BTreeSet<String> {
-        self.sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
+    /// Ends the query: no build is sent from now on. Returns the workers that received one.
+    pub(crate) fn end(&self) -> BTreeSet<String> {
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        sent.ended = true;
+        (sent.builds.keys())
             .map(|(worker, _)| worker.clone())
             .collect()
     }
@@ -205,7 +220,7 @@ impl Drop for QueryEnd {
             queries
                 .entry(Arc::clone(&query.id))
                 .or_default()
-                .extend(query.shared_sent.workers());
+                .extend(query.shared_sent.end());
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -229,6 +244,7 @@ impl Drop for QueryEnd {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -236,16 +252,20 @@ mod tests {
     #[test]
     fn a_build_goes_to_each_worker_once() {
         let sent = SharedSent::default();
-        assert!(sent.first("a", 1, None));
-        assert!(!sent.first("a", 1, None));
-        assert!(sent.first("a", 2, None));
+        assert!(sent.first("a", 1, None).unwrap());
+        assert!(!sent.first("a", 1, None).unwrap());
+        assert!(sent.first("a", 2, None).unwrap());
         // The rerun of a task of worker a on worker b.
-        assert!(sent.first("b", 1, None));
+        assert!(sent.first("b", 1, None).unwrap());
         assert_eq!(sent.sends(), 3);
         assert_eq!(
-            sent.workers(),
+            sent.end(),
             BTreeSet::from(["a".to_string(), "b".to_string()])
         );
+        // A task that starts as the query ends sends its worker no build.
+        assert!(sent.first("c", 1, None).is_err());
+        assert!(sent.first("a", 1, None).is_err());
+        assert_eq!(sent.sends(), 3);
     }
 
     #[test]
