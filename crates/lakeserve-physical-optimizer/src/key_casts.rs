@@ -16,7 +16,7 @@ use datafusion::error::Result;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::joins::{HashJoinExec, JoinOn};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use lakeserve_common_datafusion::scan::{parquet_scan, scan_bucketings};
 
@@ -186,7 +186,7 @@ fn join_on_cast(
     (side, source): (usize, usize),
     cast: usize,
     children: &mut [Arc<dyn ExecutionPlan>; 2],
-) -> Result<Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)>> {
+) -> Result<JoinOn> {
     let mut on = join.on().to_vec();
     // The casts of two bucketed keys would be shuffled, where the keys themselves are not.
     if reads_buckets(join.left())? && reads_buckets(join.right())? {
