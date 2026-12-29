@@ -236,10 +236,11 @@ fn resident_pages(start: usize, len: usize) -> Result<usize, Box<dyn Error>> {
     pagemap.seek(SeekFrom::Start((start / 4096 * 8) as u64))?;
     let mut entries = vec![0; len / 4096 * 8];
     pagemap.read_exact(&mut entries)?;
-    let present = |entry: &&[u8]| {
-        <[u8; 8]>::try_from(*entry).is_ok_and(|e| u64::from_ne_bytes(e) & PRESENT != 0)
-    };
-    Ok(entries.chunks_exact(8).filter(present).count())
+    let (entries, _) = entries.as_chunks::<8>();
+    Ok(entries
+        .iter()
+        .filter(|entry| u64::from_ne_bytes(**entry) & PRESENT != 0)
+        .count())
 }
 
 /// What is freed in `returning_freed` leaves the process at once, but for the pages it shares with
