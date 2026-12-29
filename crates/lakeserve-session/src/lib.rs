@@ -37,6 +37,7 @@ mod tests {
 
     mod aggregate_arguments;
     mod batch_shapes;
+    mod case_nullability;
     mod column_groups;
     mod computed_nans;
     mod copy_on_write;

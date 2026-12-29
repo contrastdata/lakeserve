@@ -170,6 +170,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `DISTINCT` over a `CASE` that compares the column it returns with another column or a subquery, as
+  in `SELECT DISTINCT CASE WHEN a < b THEN a ELSE 0 END`, no longer fails with "Physical input schema
+  should be the same as the one converted from logical input schema".
+
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
