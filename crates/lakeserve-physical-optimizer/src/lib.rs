@@ -34,6 +34,7 @@ use crate::file_ordering::{
 };
 use crate::filter_pushdown::PostFilterPushdown;
 pub use crate::filter_pushdown::prune_extrema;
+pub use crate::grouping_locality::{GroupingLocality, grouping_locality};
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
     RewriteInputFileMetadataFallback, WrapInputFileMetadataSource,
@@ -59,6 +60,7 @@ mod empty_inputs;
 mod explicit_repartition;
 mod file_ordering;
 mod filter_pushdown;
+mod grouping_locality;
 mod input_file_name;
 mod join_reorder;
 mod join_shape;
