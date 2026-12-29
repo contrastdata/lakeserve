@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,12 +18,20 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 /// How long a server may take to start answering.
 const STARTUP: Duration = Duration::from_secs(120);
 
-/// A free address on this host.
+/// A free address on this host, which no other test here gets. Its port is free until a server
+/// listens on it, so the host may offer it again. Until the second server fails to listen, its
+/// test would talk to the first one.
 fn free_address() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    static TAKEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    loop {
+        let address = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        if TAKEN.lock().unwrap().insert(address.port()) {
+            return address;
+        }
+    }
 }
 
 /// A running coordinator with PostgreSQL and HTTP endpoints.
