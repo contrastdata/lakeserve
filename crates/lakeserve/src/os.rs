@@ -584,9 +584,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_executable_is_read_once_the_preload_finishes() {
-        let Preload(Some(finished)) = preload_executable() else {
-            panic!("nothing is preloaded");
-        };
+        let finished = preload_executable().0.unwrap();
         assert_eq!(finished.await, Ok(()));
     }
 
