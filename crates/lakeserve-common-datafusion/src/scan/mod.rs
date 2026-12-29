@@ -342,35 +342,62 @@ pub struct ParquetScanMetadata {
     pub columns: Arc<[String]>,
 }
 
-impl ParquetScanMetadata {
-    /// The compressed bytes of the dictionary pages of the top-level columns `read` in row group
-    /// `index`, if the file has an offset index.
-    pub fn dictionary_bytes(&self, index: usize, read: &[&str]) -> Option<u64> {
-        let sizes = self.dictionaries.as_ref()?.get(index)?;
-        Some(
-            self.columns
-                .iter()
-                .zip(sizes)
-                .filter(|(column, _)| read.contains(&column.as_str()))
-                .map(|(_, size)| size)
-                .sum(),
-        )
+/// Sums the compressed bytes that top-level columns take in the row groups of a scan's files. It
+/// looks the columns up by name once for the files that have the same columns: a wide table's
+/// names are otherwise compared again for every row group.
+pub struct ColumnBytes<'a> {
+    /// The columns, or `None` for all of a file.
+    names: Option<&'a [&'a str]>,
+    /// The columns of the file last asked for, and the places of `names` among them.
+    places: Option<(Arc<[String]>, Vec<usize>)>,
+}
+
+impl<'a> ColumnBytes<'a> {
+    pub fn new(names: Option<&'a [&'a str]>) -> Self {
+        Self {
+            names,
+            places: None,
+        }
     }
 
-    /// The compressed bytes of row group `index` that reading the top-level columns `read`
-    /// decodes; all of them if `read` is `None`.
-    pub fn read_bytes(&self, index: usize, read: Option<&[&str]>) -> u64 {
-        let group = &self.row_groups[index];
-        let Some(read) = read else {
-            return group.compressed_size;
-        };
-        self.columns
-            .iter()
-            .zip(&group.column_sizes)
-            .filter(|(column, _)| read.contains(&column.as_str()))
-            .map(|(_, size)| size)
-            .sum()
+    /// The compressed bytes of row group `index` of `file` that reading the columns decodes.
+    pub fn read(&mut self, file: &ParquetScanMetadata, index: usize) -> u64 {
+        let group = &file.row_groups[index];
+        match self.places(file) {
+            Some(places) => sum_at(&group.column_sizes, places),
+            None => group.compressed_size,
+        }
     }
+
+    /// The compressed bytes of the columns' dictionary pages in row group `index` of `file`, if
+    /// the file has an offset index.
+    pub fn dictionaries(&mut self, file: &ParquetScanMetadata, index: usize) -> Option<u64> {
+        let sizes = file.dictionaries.as_ref()?.get(index)?;
+        Some(match self.places(file) {
+            Some(places) => sum_at(sizes, places),
+            None => sizes.iter().sum(),
+        })
+    }
+
+    fn places(&mut self, file: &ParquetScanMetadata) -> Option<&[usize]> {
+        let names = self.names?;
+        if self
+            .places
+            .as_ref()
+            .is_none_or(|(columns, _)| *columns != file.columns)
+        {
+            let places = (file.columns.iter().enumerate())
+                .filter(|(_, column)| names.contains(&column.as_str()))
+                .map(|(place, _)| place)
+                .collect();
+            self.places = Some((Arc::clone(&file.columns), places));
+        }
+        self.places.as_ref().map(|(_, places)| places.as_slice())
+    }
+}
+
+fn sum_at(sizes: &[u64], places: &[usize]) -> u64 {
+    places.iter().filter_map(|&place| sizes.get(place)).sum()
 }
 
 #[derive(Debug, Clone)]

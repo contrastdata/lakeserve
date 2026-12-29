@@ -12,8 +12,8 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::scan::{
-    ParquetReaderFactoryProvider, ParquetScanMetadata, large_scan_reader_factory, parquet_scan,
-    planning_files_ahead, read_columns,
+    ColumnBytes, ParquetReaderFactoryProvider, ParquetScanMetadata, large_scan_reader_factory,
+    parquet_scan, planning_files_ahead, read_columns,
 };
 use lakeserve_execution::options::LakeserveOptions;
 
@@ -149,6 +149,7 @@ fn read_bytes(scan: &FileScanConfig) -> u64 {
     let columns = columns
         .as_ref()
         .map(|columns| columns.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut bytes = ColumnBytes::new(columns.as_deref());
     scan.file_groups
         .iter()
         .flat_map(|group| group.iter())
@@ -163,7 +164,7 @@ fn read_bytes(scan: &FileScanConfig) -> u64 {
             // A row group belongs to the range its first page is in.
             (metadata.row_groups.iter().enumerate())
                 .filter(|(_, group)| u64::try_from(group.offset).is_ok_and(|o| range.contains(&o)))
-                .map(|(index, _)| metadata.read_bytes(index, columns.as_deref()))
+                .map(|(index, _)| bytes.read(metadata, index))
                 .sum()
         })
         .sum()

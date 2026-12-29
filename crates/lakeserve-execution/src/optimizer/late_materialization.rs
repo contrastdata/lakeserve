@@ -37,7 +37,9 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
-use lakeserve_common_datafusion::scan::{ParquetScanMetadata, RowGroupStatistics, parquet_scan};
+use lakeserve_common_datafusion::scan::{
+    ColumnBytes, ParquetScanMetadata, RowGroupStatistics, parquet_scan,
+};
 
 use super::columns::{Demand, Inputs, address, inputs, rebuilt, visits};
 use crate::options::LakeserveOptions;
@@ -634,6 +636,7 @@ fn worth_fetching(
     // reads of each column besides: a page, or the whole chunk without an offset index.
     let (mut scanned, mut read) = (0u64, 0u64);
     let (mut groups, mut dictionaries, mut units) = (0u64, 0u64, 0u64);
+    let mut columns = ColumnBytes::new(Some(names));
     for group in &file_scan.file_groups {
         for (position, file) in group.iter().enumerate() {
             let Some(metadata) = file.extensions.get::<ParquetScanMetadata>() else {
@@ -653,13 +656,13 @@ fn worth_fetching(
                 if !u64::try_from(group.offset).is_ok_and(|offset| range.contains(&offset)) {
                     continue;
                 }
-                let bytes = metadata.read_bytes(index, Some(names));
+                let bytes = columns.read(metadata, index);
                 scanned += bytes;
                 if reads {
                     read += bytes;
                 }
                 groups += 1;
-                units += match metadata.dictionary_bytes(index, names) {
+                units += match columns.dictionaries(metadata, index) {
                     Some(dictionary) => {
                         dictionaries += dictionary;
                         let pages = bytes.saturating_sub(dictionary);

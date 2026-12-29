@@ -634,6 +634,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   such as a view of every column of a Parquet file, looks each name up in an index of the
   input's columns rather than comparing it with all of them.
 
+- Planning a scan of a wide table of many files takes less time. It looks up the columns that the
+  query reads once instead of for each row group, checks the bounds of a file once instead of for
+  each range of it, and copies the statistics of the columns read instead of all.
+
 - Planning takes less time, which short queries notice most: about 13% less over the queries of
   TPC-DS. Optimizer passes that rebuild a plan without changing what its nodes return no longer
   derive the order, partitioning and equalities of every node above again.

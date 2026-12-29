@@ -1200,12 +1200,51 @@ fn projected_bytes_follow_iceberg_field_ids_across_renames() -> Result<()> {
     let logical = Schema::new(vec![field("renamed", 1), field("old", 3)]);
     let columns: Arc<[String]> = logical.fields().iter().map(|f| f.name().clone()).collect();
     let mapped = scan_metadata(&footer, Some((&logical, &columns))).expect("mapped metadata");
-    let bytes = |m: &ParquetScanMetadata, name| m.read_bytes(0, Some(&[name]));
+    let bytes = |m: &ParquetScanMetadata, name| ColumnBytes::new(Some(&[name])).read(m, 0);
+    let all = |m: &ParquetScanMetadata| ColumnBytes::new(None).read(m, 0);
     assert_ne!(bytes(&physical, "old"), bytes(&physical, "renamed"));
     assert_eq!(bytes(&mapped, "renamed"), bytes(&physical, "old"));
     assert_eq!(bytes(&mapped, "old"), 0);
-    assert_eq!(mapped.read_bytes(0, None), physical.read_bytes(0, None));
+    assert_eq!(all(&mapped), all(&physical));
+    // One lookup follows files whose columns differ.
+    let names = ["renamed"];
+    let mut renamed = ColumnBytes::new(Some(&names));
+    for file in [&physical, &mapped, &mapped, &physical] {
+        assert_eq!(renamed.read(file, 0), bytes(file, "renamed"));
+    }
     Ok(())
+}
+
+#[test]
+fn column_bytes_sum_the_named_columns_of_each_row_group() {
+    let columns = |names: [&str; 3]| names.map(str::to_owned).to_vec().into();
+    let group = |sizes: [u64; 3]| ParquetRowGroup {
+        offset: 4,
+        compressed_size: 1000,
+        num_rows: 1,
+        column_sizes: sizes.to_vec(),
+    };
+    let file = ParquetScanMetadata {
+        row_groups: vec![group([1, 2, 4]), group([10, 20, 40])],
+        dictionaries: Some(vec![vec![100, 200, 400], vec![0, 0, 7]]),
+        columns: columns(["a", "b", "c"]),
+    };
+    let other = ParquetScanMetadata {
+        dictionaries: None,
+        columns: columns(["c", "b", "d"]),
+        ..file.clone()
+    };
+    let names = ["a", "c"];
+    let mut some = ColumnBytes::new(Some(&names));
+    assert_eq!([some.read(&file, 0), some.read(&file, 1)], [5, 50]);
+    assert_eq!(some.dictionaries(&file, 0), Some(500));
+    assert_eq!(some.dictionaries(&file, 1), Some(7));
+    assert_eq!([some.read(&other, 0), some.read(&other, 1)], [1, 10]);
+    assert_eq!(some.dictionaries(&other, 0), None);
+    let mut all = ColumnBytes::new(None);
+    assert_eq!(all.read(&file, 1), 1000);
+    assert_eq!(all.dictionaries(&file, 0), Some(700));
+    assert_eq!(ColumnBytes::new(Some(&[])).read(&file, 1), 0);
 }
 
 #[tokio::test]

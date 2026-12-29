@@ -28,7 +28,7 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_datasource::{FileRange, PartitionedFile, ScanCost};
 use lakeserve_common_datafusion::options::PlanResources;
 use lakeserve_common_datafusion::scan::{
-    ParquetScanMetadata, RowGroupStatistics, StatisticsForBounds, read_columns,
+    ColumnBytes, ParquetScanMetadata, RowGroupStatistics, StatisticsForBounds, read_columns,
 };
 
 use crate::join_shape::{CollectThresholds, InputSize};
@@ -505,20 +505,30 @@ fn matching_files(scan: &FileScanConfig, source: &ParquetSource) -> Option<Vec<b
         .with_max_in_list_size(source.max_in_list_size())
         .build(filter)?;
     let mut unknown = None;
-    let statistics = scan
+    // The ranges of a file follow each other and share its statistics: test those once.
+    let mut statistics: Vec<Arc<Statistics>> = Vec::new();
+    let tested: Vec<usize> = scan
         .file_groups
         .iter()
         .flat_map(FileGroup::iter)
         .map(|file| {
-            Arc::clone(file.statistics.as_ref().unwrap_or_else(|| {
+            let file = file.statistics.as_ref().unwrap_or_else(|| {
                 unknown.get_or_insert_with(|| Arc::new(Statistics::new_unknown(schema)))
-            }))
+            });
+            if statistics
+                .last()
+                .is_none_or(|last| !Arc::ptr_eq(last, file))
+            {
+                statistics.push(Arc::clone(file));
+            }
+            statistics.len() - 1
         })
         .collect();
     // A failure to evaluate this optional predicate leaves pruning to the reader.
-    predicate
+    let matches = predicate
         .prune(&PrunableStatistics::new(statistics, Arc::clone(schema)))
-        .ok()
+        .ok()?;
+    Some(tested.into_iter().map(|index| matches[index]).collect())
 }
 
 fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<FileGroup>> {
@@ -540,6 +550,7 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
     let read: Option<Vec<&str>> = read
         .as_ref()
         .map(|columns| columns.iter().map(String::as_str).collect());
+    let mut column_bytes = ColumnBytes::new(read.as_deref());
     // Each row group with its size, which decides how many groups there are, and its cost.
     let mut units: Vec<(u64, u64, PartitionedFile)> = Vec::new();
     for (i, file) in scan
@@ -590,7 +601,7 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
             }
             let mut size = group.compressed_size.max(1);
             let mut rows = group.num_rows;
-            let mut cost = metadata.read_bytes(start, read.as_deref()).max(1);
+            let mut cost = column_bytes.read(metadata, start).max(1);
             while next - start < width && next < groups.len() {
                 let more = &groups[next];
                 if file
@@ -600,7 +611,7 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
                 {
                     break;
                 }
-                let bytes = metadata.read_bytes(next, read.as_deref()).max(1);
+                let bytes = column_bytes.read(metadata, next).max(1);
                 if cost.saturating_add(bytes) > 8 << 20 {
                     break;
                 }
@@ -887,11 +898,15 @@ mod tests {
             stats.column_statistics[1].max_value = max;
             file(name, [50, 50]).with_statistics(Arc::new(stats))
         };
-        let mut ranged = bounded("ranged", Exact(ScalarValue::from(6i64)));
-        ranged.range = Some(FileRange {
-            start: 104,
-            end: 300,
-        });
+        let cut = |file: &PartitionedFile, start, end| {
+            let mut cut = file.clone();
+            cut.range = Some(FileRange { start, end });
+            cut
+        };
+        let ranged = cut(&bounded("ranged", Exact(ScalarValue::from(6i64))), 104, 300);
+        // The ranges of a file share its statistics, across groups too.
+        let split = bounded("split", Exact(ScalarValue::from(9i64)));
+        let gone = bounded("gone", Exact(ScalarValue::from(1i64)));
         let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
             .with_file_groups(vec![
                 FileGroup::new(vec![
@@ -899,8 +914,9 @@ mod tests {
                     bounded("estimate", Inexact(ScalarValue::from(2i64))),
                 ]),
                 FileGroup::new(vec![file("unknown", [50, 50]), ranged]),
-                FileGroup::default(),
-                FileGroup::default(),
+                FileGroup::new(vec![cut(&split, 4, 104)]),
+                FileGroup::new(vec![cut(&split, 104, 300), cut(&gone, 4, 104)]),
+                FileGroup::new(vec![cut(&gone, 104, 300)]),
             ])
             .with_projection_indices(Some(vec![0]))?
             .build();
@@ -908,7 +924,7 @@ mod tests {
         // Filter on a non-output column. Keep both row groups when statistics are
         // missing or inexact, and only the assigned range of the matching file.
         let groups = repartition_row_groups(&scan, 1024).unwrap_or_default();
-        assert_eq!(groups.len(), 3);
+        assert_eq!(groups.len(), 4);
         let mut units = groups
             .iter()
             .flat_map(FileGroup::iter)
@@ -921,6 +937,8 @@ mod tests {
                 ("estimate".into(), 4),
                 ("estimate".into(), 104),
                 ("ranged".into(), 104),
+                ("split".into(), 4),
+                ("split".into(), 104),
                 ("unknown".into(), 4),
                 ("unknown".into(), 104),
             ]
