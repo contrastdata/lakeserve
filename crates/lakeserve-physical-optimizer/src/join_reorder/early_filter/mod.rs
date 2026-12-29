@@ -951,8 +951,7 @@ mod tests {
         use datafusion::datasource::listing::PartitionedFile;
         use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
         use datafusion::execution::object_store::ObjectStoreUrl;
-        use datafusion::physical_expr::expressions::CastExpr;
-        use datafusion::physical_expr::expressions::{Literal, binary};
+        use datafusion::physical_expr::expressions::{CastExpr, Literal, binary};
 
         let scan = |file: &str, rows: usize, columns: &[(&str, i64)]| {
             let schema = Arc::new(Schema::new(
