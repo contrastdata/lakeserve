@@ -342,6 +342,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A row-level write reads each Parquet position-delete file a batch at a time, instead of holding
   all of its rows, whose data-file paths the server's memory limit did not count, while it
   collects the positions of one data file.
+- `sum`, `avg`, `stddev`, `variance`, `covar`, `corr` and `regr_*` over a window frame whose start
+  moves, such as `ROWS 10 PRECEDING`, forget the rows that left it. One NaN or infinity made all
+  later rows NaN, and a large value left its rounding error behind: the sum of two ones after
+  `1e16` was -1. Aggregates such as `bool_or`, `max_by` and `skewness` failed over such frames.
+
 - A write into many partitions of an Iceberg table closes its least recently written files when
   the memory pool refuses what its open files hold, instead of failing with `Failed to allocate
   additional ... for IcebergWriter`. Each open file holds the Bloom filters of its integer and

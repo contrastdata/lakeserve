@@ -64,6 +64,7 @@ mod tests {
     mod rewrite_memory;
     mod server_plans;
     mod sf100;
+    mod sliding_aggregates;
     mod statistics_on_write;
     mod storage_credentials;
     mod tables;

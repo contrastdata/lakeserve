@@ -27,6 +27,7 @@ use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
+use datafusion_functions_aggregate_common::sliding::{MergeableAccumulator, MergingAccumulator};
 
 #[derive(PartialEq, Eq, Hash, Debug)]
 pub struct Regr {
@@ -116,6 +117,13 @@ impl AggregateUDFImpl for Regr {
         Ok(Box::new(RegrAccumulator::try_new(&self.regr_type)?))
     }
 
+    /// Spark aggregates each window frame anew. Merging what its rows add is as exact.
+    fn create_sliding_accumulator(&self, _args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        Ok(Box::new(MergingAccumulator::new(RegrAccumulator::try_new(
+            &self.regr_type,
+        )?)))
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         Ok([
             ("count", DataType::UInt64),
@@ -193,7 +201,7 @@ impl AggregateUDFImpl for Regr {
 /// `ck`/`corr_ck` and `m2_*`/`corr_m2_*` hold the same statistic computed with
 /// the two different expression orders of Spark's `Covariance`/`CentralMomentAgg`
 /// and `PearsonCorrelation` buffers, which can differ in the last bits.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RegrAccumulator {
     count: u64,
     /// Mean of X; all Spark buffers update the means identically.
@@ -237,6 +245,49 @@ impl RegrAccumulator {
             sum_y: 0_f64,
             regr_type: regr_type.clone(),
         })
+    }
+
+    fn merge_state(&mut self, other: &Self) {
+        // Assuming two different batches of input have calculated the states:
+        // batch A of Y, X -> {count_a, mean_x_a, mean_y_a, ...}
+        // batch B of Y, X -> {count_b, mean_x_b, mean_y_b, ...}
+        // The states are merged with the merge expressions of Spark's
+        // `Covariance`, `CentralMomentAgg`, `PearsonCorrelation`, and
+        // `Average` buffers, which follow the parallel algorithm:
+        // https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Parallel_algorithm
+        //
+        // Spark merges every partial buffer into a fresh zeroed buffer in
+        // the final aggregation, which perturbs the merged means by up to
+        // an ulp (`(mean / n) * n`); merging here without special-casing
+        // `self.count == 0` reproduces that arithmetic exactly.
+        let count_ab = self.count + other.count;
+        let (n_a, n_b) = (self.count as f64, other.count as f64);
+        let d_x = other.mean_x - self.mean_x;
+        let d_x_n = d_x / count_ab as f64;
+        let d_y = other.mean_y - self.mean_y;
+        let d_y_n = d_y / count_ab as f64;
+
+        self.ck = self.ck + other.ck + d_x * d_y_n * n_a * n_b;
+        self.corr_ck = self.corr_ck + other.corr_ck + d_y * d_x_n * n_a * n_b;
+        self.m2_x = self.m2_x + other.m2_x + d_x * d_x_n * n_a * n_b;
+        self.m2_y = self.m2_y + other.m2_y + d_y * d_y_n * n_a * n_b;
+        self.corr_m2_x = self.corr_m2_x + other.corr_m2_x + d_x * d_x_n * n_a * n_b;
+        self.corr_m2_y = self.corr_m2_y + other.corr_m2_y + d_y * d_y_n * n_a * n_b;
+        self.sum_x += other.sum_x;
+        self.sum_y += other.sum_y;
+        self.mean_x += d_x_n * n_b;
+        self.mean_y += d_y_n * n_b;
+        self.count = count_ab;
+    }
+}
+
+impl MergeableAccumulator for RegrAccumulator {
+    fn merge_from(&mut self, other: &Self) {
+        if self.count == 0 {
+            self.clone_from(other);
+        } else if other.count > 0 {
+            self.merge_state(other);
+        }
     }
 }
 
@@ -362,92 +413,21 @@ impl Accumulator for RegrAccumulator {
             if count_b == 0_u64 {
                 continue;
             }
-
-            // Assuming two different batches of input have calculated the states:
-            // batch A of Y, X -> {count_a, mean_x_a, mean_y_a, ...}
-            // batch B of Y, X -> {count_b, mean_x_b, mean_y_b, ...}
-            // The states are merged with the merge expressions of Spark's
-            // `Covariance`, `CentralMomentAgg`, `PearsonCorrelation`, and
-            // `Average` buffers, which follow the parallel algorithm:
-            // https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Parallel_algorithm
-            //
-            // Spark merges every partial buffer into a fresh zeroed buffer in
-            // the final aggregation, which perturbs the merged means by up to
-            // an ulp (`(mean / n) * n`); merging here without special-casing
-            // `self.count == 0` reproduces that arithmetic exactly.
-            let count_ab = self.count + count_b;
-            let (n_a, n_b) = (self.count as f64, count_b as f64);
-            let d_x = mean_x_arr.value(i) - self.mean_x;
-            let d_x_n = d_x / count_ab as f64;
-            let d_y = mean_y_arr.value(i) - self.mean_y;
-            let d_y_n = d_y / count_ab as f64;
-
-            self.ck = self.ck + ck_arr.value(i) + d_x * d_y_n * n_a * n_b;
-            self.corr_ck = self.corr_ck + corr_ck_arr.value(i) + d_y * d_x_n * n_a * n_b;
-            self.m2_x = self.m2_x + m2_x_arr.value(i) + d_x * d_x_n * n_a * n_b;
-            self.m2_y = self.m2_y + m2_y_arr.value(i) + d_y * d_y_n * n_a * n_b;
-            self.corr_m2_x = self.corr_m2_x + corr_m2_x_arr.value(i) + d_x * d_x_n * n_a * n_b;
-            self.corr_m2_y = self.corr_m2_y + corr_m2_y_arr.value(i) + d_y * d_y_n * n_a * n_b;
-            self.sum_x += sum_x_arr.value(i);
-            self.sum_y += sum_y_arr.value(i);
-            self.mean_x += d_x_n * n_b;
-            self.mean_y += d_y_n * n_b;
-            self.count = count_ab;
+            self.merge_state(&Self {
+                count: count_b,
+                mean_x: mean_x_arr.value(i),
+                mean_y: mean_y_arr.value(i),
+                ck: ck_arr.value(i),
+                corr_ck: corr_ck_arr.value(i),
+                m2_x: m2_x_arr.value(i),
+                m2_y: m2_y_arr.value(i),
+                corr_m2_x: corr_m2_x_arr.value(i),
+                corr_m2_y: corr_m2_y_arr.value(i),
+                sum_x: sum_x_arr.value(i),
+                sum_y: sum_y_arr.value(i),
+                regr_type: self.regr_type.clone(),
+            });
         }
         Ok(())
-    }
-
-    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let values_y = as_float64_array(&values[0])?;
-        let values_x = as_float64_array(&values[1])?;
-
-        for (value_y, value_x) in values_y.iter().zip(values_x) {
-            // skip either x or y is NULL
-            let (value_y, value_x) = match (value_y, value_x) {
-                (Some(y), Some(x)) => (y, x),
-                // skip either x or y is NULL
-                _ => continue,
-            };
-
-            // The algebraic inverse of the update expressions, used by sliding
-            // window frames. Spark itself never retracts (it recomputes each
-            // window frame), so retraction restores the statistics only up to
-            // floating-point rounding.
-            if self.count > 1 {
-                self.count -= 1;
-                let delta_x = value_x - self.mean_x;
-                let delta_y = value_y - self.mean_y;
-                self.mean_x -= delta_x / self.count as f64;
-                self.mean_y -= delta_y / self.count as f64;
-                let delta_x_2 = value_x - self.mean_x;
-                let delta_y_2 = value_y - self.mean_y;
-                self.ck -= delta_x_2 * delta_y;
-                self.corr_ck -= delta_y_2 * delta_x;
-                self.m2_x -= delta_x * delta_x_2;
-                self.m2_y -= delta_y * delta_y_2;
-                self.corr_m2_x -= delta_x * delta_x_2;
-                self.corr_m2_y -= delta_y * delta_y_2;
-                self.sum_x -= value_x;
-                self.sum_y -= value_y;
-            } else {
-                self.count = 0;
-                self.mean_x = 0.0;
-                self.mean_y = 0.0;
-                self.ck = 0.0;
-                self.corr_ck = 0.0;
-                self.m2_x = 0.0;
-                self.m2_y = 0.0;
-                self.corr_m2_x = 0.0;
-                self.corr_m2_y = 0.0;
-                self.sum_x = 0.0;
-                self.sum_y = 0.0;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn supports_retract_batch(&self) -> bool {
-        true
     }
 }
