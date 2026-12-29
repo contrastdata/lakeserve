@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{NullArray, UInt64Array, make_array, new_null_array};
+use datafusion::arrow::array::{ArrayRef, NullArray, UInt64Array, make_array, new_null_array};
 use datafusion::arrow::buffer::NullBuffer;
-use datafusion::arrow::compute::{CastOptions, cast, cast_with_options, take_arrays};
+use datafusion::arrow::compute::{CastOptions, cast, cast_with_options, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use datafusion_expr::{
@@ -68,8 +68,16 @@ impl HigherOrderUDFImpl for SparkRegexpInstr {
     fn invoke_with_args(&self, args: HigherOrderFunctionArgs) -> Result<ColumnarValue> {
         let (string, pattern, index) = regexp_instr_arguments(&args.args)?;
         let string = string.to_array(args.number_rows)?;
-        let pattern = pattern.to_array(args.number_rows)?;
-        let nulls = NullBuffer::union(string.nulls(), pattern.nulls());
+        let nulls = match pattern {
+            ColumnarValue::Scalar(value) if value.is_null() => {
+                return Ok(ColumnarValue::Array(new_null_array(
+                    args.return_type(),
+                    args.number_rows,
+                )));
+            }
+            ColumnarValue::Scalar(_) => string.nulls().cloned(),
+            ColumnarValue::Array(patterns) => NullBuffer::union(string.nulls(), patterns.nulls()),
+        };
         let active_rows = if nulls.as_ref().is_none_or(|nulls| nulls.null_count() == 0) {
             None
         } else {
@@ -112,13 +120,20 @@ impl HigherOrderUDFImpl for SparkRegexpInstr {
         } else {
             index
         };
-        let search = if let Some(rows) = &active_rows {
-            take_arrays(&[string, pattern], &UInt64Array::from(rows.clone()), None)?
-        } else {
-            vec![string, pattern]
+        let indices = active_rows
+            .as_ref()
+            .map(|rows| UInt64Array::from(rows.clone()));
+        let active = |array: &ArrayRef| -> Result<ArrayRef> {
+            match &indices {
+                Some(indices) => Ok(take(array.as_ref(), indices, None)?),
+                None => Ok(Arc::clone(array)),
+            }
         };
-        let [string, pattern] = search.as_slice() else {
-            return exec_err!("regexp_instr requires two search arguments");
+        let string = active(&string)?;
+        // Keep a constant pattern singular for the shared regex evaluator.
+        let pattern = match pattern {
+            ColumnarValue::Scalar(_) => pattern.to_array(1)?,
+            ColumnarValue::Array(patterns) => active(patterns)?,
         };
         let string = make_array(
             string
@@ -127,7 +142,7 @@ impl HigherOrderUDFImpl for SparkRegexpInstr {
                 .nulls(index.logical_nulls())
                 .build()?,
         );
-        let result = evaluate(SparkRegexKind::Instr, &[string, Arc::clone(pattern)])?;
+        let result = evaluate(SparkRegexKind::Instr, &[string, pattern])?;
         let result = cast(result.as_ref(), &DataType::Int32)?;
         let result = match active_rows {
             Some(rows) => scatter_active_rows(result, &rows, args.number_rows)?,
@@ -145,5 +160,71 @@ fn regexp_instr_arguments<V, L>(args: &[ValueOrLambda<V, L>]) -> Result<(&V, &V,
             ValueOrLambda::Lambda(index),
         ] => Ok((string, pattern, index)),
         _ => exec_err!("regexp_instr requires two search arguments and an index lambda"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::StringArray;
+    use datafusion::physical_expr::expressions::Literal;
+    use datafusion_common::ScalarValue;
+    use datafusion_common::cast::as_int32_array;
+    use datafusion_expr::LambdaArgument;
+
+    use super::*;
+
+    #[test]
+    fn select_rows_before_applying_a_constant_pattern() -> Result<()> {
+        let search = |pattern, index| {
+            let values = StringArray::from(vec![None, Some("😀ab"), Some("zz"), Some("ab")]);
+            let index = LambdaArgument::new(
+                vec![Arc::new(Field::new("x", DataType::Null, true))],
+                Arc::new(Literal::new(index)),
+                None,
+                &[],
+            );
+            SparkRegexpInstr::new(true)
+                .invoke_with_args(HigherOrderFunctionArgs {
+                    args: vec![
+                        ValueOrLambda::Value(ColumnarValue::Array(Arc::new(values))),
+                        ValueOrLambda::Value(pattern),
+                        ValueOrLambda::Lambda(index),
+                    ],
+                    arg_fields: vec![],
+                    number_rows: 4,
+                    return_field: Arc::new(Field::new("", DataType::Int32, true)),
+                    config_options: Default::default(),
+                })?
+                .into_array(4)
+        };
+        let scalar = search(
+            ColumnarValue::Scalar(ScalarValue::from("a")),
+            ScalarValue::Int32(Some(0)),
+        )?;
+        assert_eq!(
+            as_int32_array(&scalar)?.iter().collect::<Vec<_>>(),
+            vec![None, Some(3), Some(0), Some(1)]
+        );
+        let patterns = StringArray::from(vec![Some("["), Some("b"), None, Some("a")]);
+        let varying = search(
+            ColumnarValue::Array(Arc::new(patterns)),
+            ScalarValue::Int32(Some(0)),
+        )?;
+        assert_eq!(
+            as_int32_array(&varying)?.iter().collect::<Vec<_>>(),
+            vec![None, Some(4), None, Some(1)]
+        );
+        let skipped = search(
+            ColumnarValue::Scalar(ScalarValue::from("[")),
+            ScalarValue::Int32(None),
+        )?;
+        assert_eq!(skipped.null_count(), 4);
+        // A null pattern must suppress the invalid ANSI index cast.
+        let null_pattern = search(
+            ColumnarValue::Scalar(ScalarValue::Utf8(None)),
+            ScalarValue::from("invalid"),
+        )?;
+        assert_eq!(null_pattern.null_count(), 4);
+        Ok(())
     }
 }

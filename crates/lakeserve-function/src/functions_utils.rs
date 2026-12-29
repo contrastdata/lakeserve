@@ -1,12 +1,12 @@
 /// [Credit]: <https://github.com/apache/datafusion/blob/e6e1eb229440591263c82bb2b913a4d5a16f9b70/datafusion/functions/src/utils.rs>
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use datafusion::arrow::array::ArrayRef;
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::function::Hint;
 use datafusion_expr::{ColumnarValue, ScalarFunctionImplementation};
+use hashbrown::HashMap;
+use hashbrown::hash_map::Entry;
 
 /// Creates a scalar function implementation for the given function.
 /// * `inner` - the function to be executed
