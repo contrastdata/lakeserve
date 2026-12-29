@@ -665,8 +665,8 @@ async fn history_keys_and_observations_survive_encoding_and_decoding() -> Result
     Ok(())
 }
 
-/// What the stage of an exchange's reader sees: the rows of `plan` from a node without inputs
-/// that knows of no partitioning, and `distinct` values of each column named.
+/// What a stage sees of an exchange: `rows` rows, by estimate, from a node without inputs that
+/// declares no partitioning.
 #[derive(Debug)]
 struct Reader {
     plan: Plan,
@@ -675,19 +675,10 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(plan: Plan, rows: usize, distinct: &[(&str, usize)]) -> Plan {
+    fn over(plan: Plan, rows: usize) -> Plan {
         let schema = plan.schema();
         let mut statistics = Statistics::new_unknown(&schema);
         statistics.num_rows = Precision::Inexact(rows);
-        for (field, column) in schema
-            .fields()
-            .iter()
-            .zip(&mut statistics.column_statistics)
-        {
-            if let Some((_, n)) = distinct.iter().find(|(name, _)| name == field.name()) {
-                column.distinct_count = Precision::Inexact(*n);
-            }
-        }
         let partitions = plan.output_partitioning().partition_count();
         Arc::new(Self {
             properties: Arc::new(PlanProperties::new(
@@ -826,8 +817,8 @@ async fn a_stage_that_joins_what_it_reads_of_exchanges_groups_codes() -> Result<
         let sides = input.children();
         let read = Arc::clone(&input).replace_children(
             vec![
-                Reader::new(Arc::clone(sides[0]), 96, &[]),
-                Reader::new(Arc::clone(sides[1]), 3 * 1024, &[]),
+                Reader::over(Arc::clone(sides[0]), 96),
+                Reader::over(Arc::clone(sides[1]), 3 * 1024),
             ],
             recompute(),
         )?;
@@ -852,9 +843,10 @@ async fn a_stage_that_joins_what_it_reads_of_exchanges_groups_codes() -> Result<
     let text = displayable(coded.as_ref()).indent(true).to_string();
     assert!(text.contains("DictionaryEncodeExec: [a, b]"), "{text}");
     assert_eq!(coded.name(), "DictionaryDecodeExec", "{text}");
-    // Partial groups depend on which rows met, so compare what they finish as.
+    // Partial groups depend on which rows met, so compare what they finish as. Both plans hold
+    // the same exchanges, which run once.
     assert_eq!(
-        stage_rows(make_final(plan)?, cfg.clone()).await?,
+        stage_rows(make_final(make()?)?, cfg.clone()).await?,
         stage_rows(make_final(coded)?, cfg).await?
     );
     Ok(())
@@ -880,44 +872,4 @@ fn make_final(partial: Plan) -> Result<Plan> {
         Arc::new(CoalescePartitionsExec::new(partial)),
         schema,
     )?))
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn a_stage_that_finishes_groups_encodes_the_keys_that_repeat() -> Result<()> {
-    let make = |rows, distinct: &[(&str, usize)]| -> Result<Plan> {
-        let masks = vec![vec![false, false], vec![false, true], vec![true, true]];
-        let whole = grouped(joined(true, 1024)?, &["a", "b"], masks, None)?;
-        let exchange = Arc::clone(whole.children()[0]);
-        whole.replace_children(vec![Reader::new(exchange, rows, distinct)], recompute())
-    };
-    let stage = Site {
-        role: Role::WorkerStage,
-        ..site()
-    };
-    let cfg = config();
-    let expected = stage_rows(make(4096, &[])?, cfg.clone()).await?;
-    for (rows, distinct, encoded) in [
-        (4096, &[("a", 5), ("b", 5)][..], Some("[a, b]")),
-        (4096, &[("a", 5), ("b", 4000)], Some("[a]")),
-        (4096, &[("b", 512)], Some("[b]")),
-        // Nearly unique, unknown, and too few rows to repeat them.
-        (4096, &[("a", 513), ("b", 4000)], None),
-        (4096, &[], None),
-        (32, &[("a", 5), ("b", 5)], None),
-    ] {
-        let plan = make(rows, distinct)?;
-        let coded = compress(Arc::clone(&plan), &cfg, &stage)?;
-        let text = displayable(coded.as_ref()).indent(true).to_string();
-        match encoded {
-            Some(names) => {
-                let encode = format!("DictionaryEncodeExec: {names}");
-                assert!(text.contains(&encode), "{text}");
-                assert_eq!(coded.name(), "DictionaryDecodeExec", "{text}");
-            }
-            None => assert!(Arc::ptr_eq(&coded, &plan), "{text}"),
-        }
-        assert_eq!(coded.schema(), plan.schema());
-        assert_eq!(expected, stage_rows(coded, cfg.clone()).await?);
-    }
-    Ok(())
 }

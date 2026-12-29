@@ -5,10 +5,6 @@
 //! would otherwise copy strings onto many rows. Restore the SQL types at the
 //! consumer's output. Run after placement so every dictionary, including one
 //! used by several partitions, lives entirely in one process and one attempt.
-//!
-//! Codes therefore never cross an exchange. A stage that finishes an
-//! aggregation of another stage's groups encodes the text keys that repeat as
-//! it reads them, so that it too hashes, compares and keeps integers.
 
 mod dictionary;
 
@@ -60,14 +56,13 @@ pub fn compress(
     site: &Site,
     forwards: &dyn Fn(&Plan) -> bool,
 ) -> Result<Plan> {
-    // Only a hash join build or the groups of another stage can introduce codes.
-    // Skip the statistics context and column demand analysis even for string
-    // groups on a single scan.
+    // Only a hash join build can introduce codes. Skip the statistics context
+    // and column demand analysis even for string groups on a single scan.
     if !LakeserveOptions::of(config.options())?
         .optimizer
         .dictionary_encoding
         || QueryPolicy::of(config).memory_retry
-        || !plan.exists(|node| Ok(node.is::<HashJoinExec>() || finishes_groups(node)))?
+        || !plan.exists(|node| Ok(node.is::<HashJoinExec>()))?
     {
         return Ok(plan);
     }
@@ -109,13 +104,6 @@ pub fn compress(
                 // Only a complete local plan exposes all users of its partitioning.
                 if matches!(site.role, Role::Local | Role::WorkerWhole)
                     && let Some(plan) = through_final(agg)?
-                {
-                    encoded_final = true;
-                    return Ok(Transformed::yes(plan));
-                }
-                if finishes_groups(&node)
-                    && let Some(plan) =
-                        encode_groups(agg, &estimates, config.batch_size(), &mut room)?
                 {
                     encoded_final = true;
                     return Ok(Transformed::yes(plan));
@@ -174,86 +162,6 @@ fn requirements_kept(plan: &Plan, new: &Plan, role: Role) -> bool {
         children + usize::from(check_input_requirements(plan).is_err())
     }
     input_requirements_hold(new) || (role == Role::WorkerStage && unmet(new) <= unmet(plan))
-}
-
-/// Whether `node` finishes groups that it reads from another stage, by text keys.
-fn finishes_groups(node: &Plan) -> bool {
-    node.downcast_ref::<AggregateExec>().is_some_and(|agg| {
-        matches!(
-            agg.mode(),
-            AggregateMode::Final | AggregateMode::FinalPartitioned
-        ) && agg.input().children().is_empty()
-            && !agg.group_expr().has_grouping_set()
-            && agg
-                .group_expr()
-                .expr()
-                .iter()
-                .zip(agg.schema().fields())
-                .any(|((key, _), field)| key.is::<Column>() && string(field.data_type()))
-    })
-}
-
-/// Encode the text keys of the groups that `agg` reads from another stage where
-/// their values repeat, as those of a small table joined to a large one do. A key
-/// that is almost unique would be hashed and kept twice to save little.
-fn encode_groups(
-    agg: &AggregateExec,
-    estimates: &Estimates<'_>,
-    batch_size: usize,
-    room: &mut u64,
-) -> Result<Option<Plan>> {
-    let input = agg.input();
-    if !unordered(agg) {
-        return Ok(None);
-    }
-    let Ok(statistics) = estimates.statistics(input) else {
-        return Ok(None);
-    };
-    let Some(&rows) = statistics.num_rows.get_value() else {
-        return Ok(None);
-    };
-    if rows < batch_size {
-        return Ok(None);
-    }
-    let schema = input.schema();
-    let (mut encoded, mut decoded) = (vec![], vec![]);
-    for (index, (key, _)) in agg.group_expr().expr().iter().enumerate() {
-        let Some(column) = key.downcast_ref::<Column>().map(Column::index) else {
-            continue;
-        };
-        if !string(schema.field(column).data_type()) {
-            continue;
-        }
-        let distinct = statistics
-            .column_statistics
-            .get(column)
-            .and_then(|column| column.distinct_count.get_value().copied());
-        let Some(distinct) = distinct.filter(|&n| n <= rows / 8 && n <= u32::MAX as usize) else {
-            continue;
-        };
-        // The text itself, unknown, is taken to be as large as the entries.
-        let bytes = (distinct as u64).saturating_mul(2 * BYTES_PER_LABEL as u64);
-        if bytes > *room {
-            continue;
-        }
-        *room -= bytes;
-        let dict = Dictionary::new(&schema.fields()[column])?;
-        encoded.push((column, dict.clone()));
-        decoded.push((index, dict));
-    }
-    if encoded.is_empty() {
-        return Ok(None);
-    }
-    let result = AggregateExec::try_new(
-        *agg.mode(),
-        agg.group_expr().clone(),
-        agg.aggr_expr().to_vec(),
-        agg.filter_expr().to_vec(),
-        DictionaryExec::encode(Arc::clone(input), encoded),
-        agg.input_schema(),
-    )?
-    .with_keeps_aggregating(agg.keeps_aggregating());
-    DictionaryExec::decode(Arc::new(result), decoded, agg.schema()).map(Some)
 }
 
 fn unordered(agg: &AggregateExec) -> bool {
