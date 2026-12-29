@@ -54,7 +54,7 @@ impl PlanResolver<'_> {
                 rows: self.config.cte_recursion_row_limit,
             },
         };
-        state.insert_cte_info(reference, CteInfo::undefined());
+        state.insert_cte_info(self.cte_name(&reference), CteInfo::undefined());
         self.resolve_recursive_definition(query, &recursion, state)
             .await
     }
@@ -84,7 +84,7 @@ impl PlanResolver<'_> {
                 let (anchor, term, operator) = SetOperator::of(op);
                 let anchor = self.resolve_query_plan(anchor, state).await?;
                 let refers_to_itself = state
-                    .get_cte(&recursion.reference)
+                    .get_cte(&self.cte_name(&recursion.reference))
                     .is_some_and(|cte| cte.is_undefined());
                 if refers_to_itself {
                     return self
@@ -147,7 +147,7 @@ impl PlanResolver<'_> {
             recursion.reference.clone(),
         )?);
         let table = CteInfo::try_new(table, CteKind::Definition, state)?;
-        state.insert_cte_info(recursion.reference.clone(), table);
+        state.insert_cte_info(self.cte_name(&recursion.reference), table);
         let term = self.resolve_query_plan(term, state).await?;
 
         if !check_recursive_references(&term, &name)? {

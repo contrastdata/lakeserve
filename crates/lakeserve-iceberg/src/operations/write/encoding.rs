@@ -47,6 +47,11 @@ const TRIAL_ROWS: usize = 1 << 14;
 /// The rows of a first batch below which byte array columns keep their dictionary: too few values
 /// to tell how many distinct ones a row group holds.
 const MIN_TRIAL_ROWS: usize = 4096;
+/// About what a data page of a narrow column of an indexed file holds before compression.
+const NARROW_PAGE_BYTES: usize = 8 << 10;
+/// The most rows in a data page of a file without a text index, unless its table sets another
+/// limit.
+pub(crate) const MAX_PAGE_ROWS: usize = 20_000;
 
 /// `props` with an encoding for every integer column of `schema` that has none, chosen from
 /// `sample` if given.
@@ -213,6 +218,80 @@ pub(crate) fn lookup_dictionary(
         .into_builder()
         .set_column_dictionary_page_size_limit(ColumnPath::new(vec![name.to_owned()]), limit)
         .build()
+}
+
+/// `props` with more rows in the data pages of the narrow top-level columns of `sample`, for a
+/// file whose row limit suits its wide ones.
+///
+/// The small pages of an indexed file keep a sparse match from reading much of a column of text.
+/// A column of a few bits a row gains nothing from them: a page of a thousand rows is a few
+/// hundred bytes, and a scan of all matches pays for a read, a decompression and a decoder for
+/// each. So the pages of such a column hold about [`NARROW_PAGE_BYTES`], and no more rows than
+/// those of a file without an index.
+pub(crate) fn narrow_column_pages(
+    props: WriterProperties,
+    sample: Option<&RecordBatch>,
+) -> WriterProperties {
+    let Some(sample) = sample.filter(|batch| batch.num_rows() >= MIN_TRIAL_ROWS) else {
+        return props;
+    };
+    let sample = sample.slice(0, sample.num_rows().min(TRIAL_ROWS));
+    let limit = props.data_page_row_count_limit();
+    let schema = sample.schema();
+    let limits = schema
+        .fields()
+        .iter()
+        .zip(sample.columns())
+        .filter_map(|(field, values)| {
+            let bytes = page_bytes(values)?.max(1);
+            let rows = (NARROW_PAGE_BYTES * sample.num_rows() / bytes).min(MAX_PAGE_ROWS);
+            (rows > limit).then(|| (ColumnPath::new(vec![field.name().clone()]), rows))
+        })
+        .collect::<Vec<_>>();
+    if limits.is_empty() {
+        return props;
+    }
+    limits
+        .into_iter()
+        .fold(props.into_builder(), |builder, (path, rows)| {
+            builder.set_column_data_page_row_count_limit(path, rows)
+        })
+        .build()
+}
+
+/// The bytes of `values` in data pages before compression, without those of a dictionary. `None`
+/// if they are of a type with wide values, or strings that repeat too little for a dictionary of
+/// at most [`NARROW_PAGE_BYTES`].
+fn page_bytes(values: &ArrayRef) -> Option<usize> {
+    let width = match values.data_type() {
+        DataType::Boolean => return Some(values.len().div_ceil(8)),
+        DataType::Utf8 => return key_bytes(values.as_string::<i32>().iter()),
+        DataType::LargeUtf8 => return key_bytes(values.as_string::<i64>().iter()),
+        DataType::Utf8View => return key_bytes(values.as_string_view().iter()),
+        DataType::Decimal128(precision, _) if *precision > 18 => return None,
+        DataType::Decimal128(..) | DataType::Timestamp(..) | DataType::Time64(_) => 8,
+        DataType::Date32 | DataType::Time32(_) => 4,
+        data_type if data_type.is_integer() => data_type.primitive_width()?.max(4),
+        _ => return None,
+    };
+    let sizes = EncodedSizes::of(&integer_values(values.as_ref())?, width);
+    Some(sizes.dictionary.min(sizes.delta).min(sizes.plain))
+}
+
+/// The bytes of the dictionary keys of `values`, each packed at the width of the largest.
+fn key_bytes<'a>(values: impl ExactSizeIterator<Item = Option<&'a str>>) -> Option<usize> {
+    let rows = values.len();
+    let mut distinct = HashSet::new();
+    let mut dictionary = 0;
+    for value in values.flatten() {
+        if distinct.insert(value) {
+            dictionary += 4 + value.len();
+            if dictionary > NARROW_PAGE_BYTES {
+                return None;
+            }
+        }
+    }
+    Some((rows * bit_width(distinct.len().saturating_sub(1) as u64)).div_ceil(8))
 }
 
 /// `props` without a dictionary for each top-level byte array column of `schema` whose first
@@ -413,6 +492,70 @@ mod tests {
             choose(Arc::new(values))?,
             (true, Some(Encoding::DELTA_BINARY_PACKED))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_narrow_columns_of_an_indexed_file_get_long_pages() -> Result<()> {
+        let rows = 8192_i64;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "level",
+                Arc::new(StringArray::from_iter((0..rows).map(|i| {
+                    (i % 9 > 0).then_some(["info", "warn", "error"][i as usize % 3])
+                }))),
+            ),
+            (
+                "host",
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|i| format!("h{}", i % 500)),
+                )),
+            ),
+            (
+                "text",
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|i| format!("request {i} took {} ms", i % 7)),
+                )),
+            ),
+            (
+                "at",
+                Arc::new(Int64Array::from_iter_values(
+                    (0..rows).map(|i| i * 1000 + i % 300),
+                )),
+            ),
+            (
+                "random",
+                Arc::new(Int64Array::from_iter_values(
+                    (0..rows).map(|i| mix(i as u64)),
+                )),
+            ),
+            (
+                "none",
+                Arc::new(StringArray::from_iter((0..rows).map(|_| None::<&str>))),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter_with_nullable(
+            columns.into_iter().map(|(name, array)| (name, array, true)),
+        )?;
+        let props = || {
+            WriterProperties::builder()
+                .set_data_page_row_count_limit(1024)
+                .build()
+        };
+        let limits = |sample: Option<&RecordBatch>| {
+            let props = narrow_column_pages(props(), sample);
+            ["level", "host", "text", "at", "random", "none"]
+                .map(|name| props.column_data_page_row_count_limit(&ColumnPath::from(name)))
+        };
+        let [level, host, text, at, random, none] = limits(Some(&batch));
+        assert_eq!((level, none), (MAX_PAGE_ROWS, MAX_PAGE_ROWS));
+        // Nine bits a row.
+        assert_eq!(host, 8192 * 8 / 9);
+        assert!((4096..MAX_PAGE_ROWS).contains(&at), "{at}");
+        assert_eq!((text, random), (1024, 1024));
+        // Too few rows to tell.
+        assert_eq!(limits(Some(&batch.slice(0, 1000))), [1024; 6]);
+        assert_eq!(limits(None), [1024; 6]);
         Ok(())
     }
 

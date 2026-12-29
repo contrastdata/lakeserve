@@ -84,7 +84,9 @@ the arguments, then looks the name up in this order:
 1. A function registered with the `CatalogManager` (internal callers only).
 2. `get_built_in_function`: `BUILT_IN_SCALAR_FUNCTIONS`, then `BUILT_IN_GENERATOR_FUNCTIONS`.
 3. `get_built_in_aggregate_function` in `function/aggregate.rs`.
-4. Otherwise `unknown_function_error`. Names in `UNSUPPORTED_SPARK_FUNCTION_NAMES` fail as
+4. An aggregate function that the server registered in the session
+   (`Server::with_aggregate_function`).
+5. Otherwise `unknown_function_error`. Names in `UNSUPPORTED_SPARK_FUNCTION_NAMES` fail as
    "not supported".
 
 Window functions go through `get_built_in_window_function` from

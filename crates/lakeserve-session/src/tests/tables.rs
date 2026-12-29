@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{DataFrame, SessionContext, col};
 use lakeserve_catalog::manager::pins::TablePins;
 use lakeserve_catalog::provider::CatalogProvider;
@@ -15,6 +16,7 @@ use lakeserve_sql_analyzer::statement::from_ast_statement;
 use tempfile::TempDir;
 
 use super::{create_session_of, memory_catalog};
+use crate::optimizer::{default_analyzer_rules, default_optimizer_rules};
 
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -30,6 +32,18 @@ pub(super) struct Tables {
 impl Tables {
     pub(super) fn new() -> Result<Self> {
         Self::sharing(memory_catalog()?, Arc::default())
+    }
+
+    /// A session that optimizes queries with the logical rules of a server's.
+    pub(super) fn with_server_rules() -> Result<Self> {
+        let mut tables = Self::new()?;
+        tables.session = SessionContext::new_with_state(
+            SessionStateBuilder::new_from_existing(tables.session.state())
+                .with_analyzer_rules(default_analyzer_rules())
+                .with_optimizer_rules(default_optimizer_rules())
+                .build(),
+        );
+        Ok(tables)
     }
 
     /// Attach a fresh server cache with the given experimental setting.
@@ -60,13 +74,11 @@ impl Tables {
     ) -> Result<Self> {
         let session = create_session_of(Arc::clone(&catalog), Arc::clone(&pins))?;
         let session = SessionContext::new_with_state(
-            datafusion::execution::session_state::SessionStateBuilder::new_from_existing(
-                session.state(),
-            )
-            .with_physical_optimizer_rules(lakeserve_physical_optimizer::get_physical_optimizers(
-                Default::default(),
-            ))
-            .build(),
+            SessionStateBuilder::new_from_existing(session.state())
+                .with_physical_optimizer_rules(
+                    lakeserve_physical_optimizer::get_physical_optimizers(Default::default()),
+                )
+                .build(),
         );
         session
             .state_ref()

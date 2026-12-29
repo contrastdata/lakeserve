@@ -140,7 +140,7 @@ impl EqualityLookup {
     /// A slow probe must not block the next wave. Mark the files in place as
     /// probes finish, retaining input order for grouping and limits.
     pub(in crate::datasource::scan) async fn select_files(
-        &self,
+        self: &Arc<Self>,
         store: &Arc<dyn ObjectStore>,
         mut files: Vec<PartitionedFile>,
         concurrency: usize,
@@ -148,7 +148,8 @@ impl EqualityLookup {
         limit: Option<ProbeLimit>,
     ) -> Vec<PartitionedFile> {
         let mut keep = vec![true; files.len()];
-        let budget = &ProbeBudget::new(deadline);
+        let budget = &Arc::new(ProbeBudget::new(deadline));
+        let own_tasks = files.len() > 1;
         let mut probed = None;
         let mut remaining = None;
         if let Some([]) = self.row_residual() {
@@ -194,7 +195,12 @@ impl EqualityLookup {
                 });
             stream::iter(wave)
                 .for_each_concurrent(concurrency.max(1), |(file, keep)| async move {
-                    *keep = self.select(store, file, budget).await;
+                    *keep = if own_tasks {
+                        self.probe_on_task(store, file, budget, false).await
+                    } else {
+                        self.probe_file(store, file, budget, false).await
+                    }
+                    .is_none();
                 })
                 .await;
             if self.needs_recheck.load(Ordering::Relaxed) {

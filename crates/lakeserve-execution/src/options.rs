@@ -378,8 +378,8 @@ config_namespace! {
         /// `join_pruning_max_build_bytes` alone.
         pub join_pruning_share_up_to_collected: bool, default = true
         /// The least work a build selected only to be built once must save: the bytes its scans
-        /// decode, a quarter of them for a build that only scans and filters, times the workers
-        /// beyond the first that would run it. Its rows are let go as soon as sending them to
+        /// decode, counting each row as at least 16 bytes, times the workers beyond the first that
+        /// would run it. Its rows are let go as soon as sending them to
         /// each worker would move more bytes than that.
         pub build_once_min_bytes: u64, default = 256 << 20
         /// The most bytes of shared builds a query sends its workers, all told: each build's rows

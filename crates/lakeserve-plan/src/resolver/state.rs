@@ -11,7 +11,9 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::inputs::PlanInputs;
-use crate::resolver::query::{CteInfo, CteKind, MissingInputBoundaries, MissingInputResolution};
+use crate::resolver::query::{
+    CteInfo, CteKind, CteName, MissingInputBoundaries, MissingInputResolution,
+};
 
 /// The field information for fields in the logical plan.
 #[derive(Debug, Clone)]
@@ -121,7 +123,7 @@ pub(super) struct PlanResolverState {
     /// The subqueries resolved so far in the aggregate being resolved, if any, with their plans.
     aggregate_subqueries: Option<Vec<(spec::QueryPlan, LogicalPlan)>>,
     /// The CTEs for the current query.
-    ctes: HashMap<TableReference, Arc<CteInfo>>,
+    ctes: HashMap<CteName, Arc<CteInfo>>,
     /// Output attributes of the CTE definitions referenced so far; later references renew them.
     cte_reference_origins: HashSet<usize>,
     /// Output attributes of the parameter views referenced so far, including renewed ones.
@@ -615,24 +617,24 @@ impl PlanResolverState {
         self.table_sources.0.insert(key, source);
     }
 
-    pub fn get_cte(&self, table_ref: &TableReference) -> Option<Arc<CteInfo>> {
-        self.ctes.get(table_ref).cloned()
+    pub fn get_cte(&self, name: &CteName) -> Option<Arc<CteInfo>> {
+        self.ctes.get(name).cloned()
     }
 
     pub fn insert_cte(
         &mut self,
-        table_ref: TableReference,
+        name: CteName,
         plan: LogicalPlan,
         kind: CteKind,
     ) -> PlanResult<()> {
         let cte = CteInfo::try_new(plan, kind, self)?;
-        self.ctes.insert(table_ref, Arc::new(cte));
+        self.ctes.insert(name, Arc::new(cte));
         Ok(())
     }
 
-    /// Defines the CTE `table_ref` as `cte`.
-    pub(super) fn insert_cte_info(&mut self, table_ref: TableReference, cte: CteInfo) {
-        self.ctes.insert(table_ref, Arc::new(cte));
+    /// Defines the CTE `name` as `cte`.
+    pub(super) fn insert_cte_info(&mut self, name: CteName, cte: CteInfo) {
+        self.ctes.insert(name, Arc::new(cte));
     }
 
     pub fn ctes(&self) -> impl Iterator<Item = &Arc<CteInfo>> {
@@ -892,7 +894,7 @@ impl Drop for AggregateScope<'_> {
 
 pub(crate) struct CteScope<'a> {
     state: &'a mut PlanResolverState,
-    previous_ctes: HashMap<TableReference, Arc<CteInfo>>,
+    previous_ctes: HashMap<CteName, Arc<CteInfo>>,
 }
 
 impl<'a> CteScope<'a> {

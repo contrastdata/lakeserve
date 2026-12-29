@@ -35,6 +35,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
+use datafusion::logical_expr::AggregateUDF;
 use datafusion::optimizer::OptimizerRule;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_planner::ExtensionPlanner;
@@ -138,6 +139,13 @@ impl Server {
         self
     }
 
+    /// Let SQL call an aggregate function by its name, which no other function may have. Workers
+    /// run it too, so register it on every node.
+    pub fn with_aggregate_function(mut self, function: Arc<AggregateUDF>) -> Self {
+        self.extensions.aggregate_functions.push(function);
+        self
+    }
+
     /// Register a physical operator on both coordinator and worker. Its codec also
     /// describes which instances can be split, and at which scan boundaries.
     pub fn with_execution_codec(mut self, codec: Arc<dyn ExecutionCodec>) -> Self {
@@ -216,7 +224,7 @@ fn dispatch(cli: Cli, server: Server) -> Result<(), Box<dyn Error>> {
         }
         Role::Worker(args) => {
             let config = Config::load(file, &server_defaults())?;
-            worker::run(config, memory, args, server.codecs)
+            worker::run(config, memory, args, server)
         }
         Role::Start(args) => start::run(file, memory, args, server),
         Role::Install(args) => service::install(file, args),

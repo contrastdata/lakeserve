@@ -59,6 +59,11 @@ jobs:
             fi
           done
           python3 bench/scoreboard/approved.py pr/pr.json >> "$GITHUB_OUTPUT"
+      # The label is for one commit, and adding it starts a build only if the pull request lacks it.
+      - name: Remove the label
+        env:
+          NUMBER: ${{ steps.pr.outputs.number }}
+        run: gh api -X DELETE "repos/$GH_REPO/issues/$NUMBER/labels/can%20be%20tested" > /dev/null
       - name: Read the configuration
         id: config
         env:

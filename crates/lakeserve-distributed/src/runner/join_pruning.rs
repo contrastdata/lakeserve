@@ -73,9 +73,15 @@ use lakeserve_execution::pruning_keys::{KeySet, PruningBuild};
 use super::DistributedJobRunner;
 use crate::planner::{
     Effects, JoinPruned, classify, effects, mark_evaluated_build, replicated_build_bytes,
-    replicated_scans, scan_bytes_of, strip_orphaned_dynamic_filters, uses_scalar_subquery,
+    replicated_scans, scan_bytes_of, scan_rows_of, strip_orphaned_dynamic_filters,
+    uses_scalar_subquery,
 };
 use crate::shared_build::{SharedRows, share_build};
+
+/// The least bytes that a row read by a build that aggregates counts as, the size of a key and a
+/// value of eight bytes: grouping a row takes about as long, and a group about as much memory,
+/// when its columns are narrower than that.
+const MIN_AGGREGATED_ROW_BYTES: u64 = 16;
 
 /// The most joins of a query whose builds are evaluated first.
 const MAX_JOINS: usize = 8;
@@ -597,8 +603,8 @@ impl Selection {
 struct BuildOnce {
     /// The workers the query is expected to run on.
     workers: usize,
-    /// The least work saved, in decoded bytes ([`build_work`]) times the workers beyond the
-    /// first.
+    /// The least work saved, in decoded bytes ([`build_work`]), each row at least
+    /// [`MIN_AGGREGATED_ROW_BYTES`] of them, times the workers beyond the first.
     min_bytes: u64,
     /// The most bytes that every worker of a stage may decode in scans it reads whole: a larger
     /// build is partitioned rather than collected.
@@ -610,8 +616,8 @@ struct BuildOnce {
 impl BuildOnce {
     /// Whether the build side `build` of a collected join is worth evaluating once; facts the plan
     /// holds, not row estimates: whether every worker's task of the join reads its scans whole
-    /// (the `replicated` scans of the plan's stages), the bytes they decode, and whether it
-    /// computes.
+    /// (the `replicated` scans of the plan's stages), the rows and bytes they decode, and whether
+    /// it computes.
     fn worth(
         &self,
         build: &Arc<dyn ExecutionPlan>,
@@ -621,11 +627,15 @@ impl BuildOnce {
             return Ok(None);
         }
         let mut scans = 0;
+        let mut rows = Some(0u64);
         let mut everywhere = true;
         let mut aggregates = false;
         build.apply(|node| {
-            if parquet_scan(node).is_some() {
+            if let Some((config, _)) = parquet_scan(node) {
                 scans += 1;
+                rows = rows
+                    .zip(scan_rows_of(config))
+                    .map(|(rows, read)| rows.saturating_add(read));
                 everywhere &= replicated.contains(&node_id(node));
             }
             aggregates |= node.is::<datafusion::physical_plan::aggregates::AggregateExec>();
@@ -649,10 +659,11 @@ impl BuildOnce {
         if bytes > self.max_replicated_bytes {
             return Ok(None);
         }
-        let work = build_work(build, bytes)?;
+        let least = rows.map_or(0, |rows| rows.saturating_mul(MIN_AGGREGATED_ROW_BYTES));
+        let work = build_work(build, bytes)?.max(least);
         let saved = work.saturating_mul(self.workers as u64 - 1);
         log::debug!(
-            "join pruning: a build decoding {bytes} bytes, work {work}, saves {saved} on {} workers",
+            "join pruning: a build decoding {bytes} bytes of {rows:?} rows, work {work}, saves {saved} on {} workers",
             self.workers
         );
         Ok((saved >= self.min_bytes).then_some(saved))
