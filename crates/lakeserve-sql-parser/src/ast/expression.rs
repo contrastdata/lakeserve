@@ -4,6 +4,7 @@ use chumsky::input::{Input, MapExtra, ValueInput};
 use chumsky::label::LabelError;
 use chumsky::pratt::{Operator, infix, left, postfix, prefix};
 use chumsky::prelude::{any, choice};
+use chumsky::recursive::recursive;
 use either::Either;
 use lakeserve_sql_macro::{TreeParser, TreeSyntax, TreeText};
 
@@ -668,25 +669,56 @@ pub struct PatternEscape {
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "Expr")]
 pub enum GroupingExpr {
-    GroupingSets(
-        Grouping,
-        Sets,
-        LeftParenthesis,
-        #[parser(function = |e, o| sequence(compose(e, o), unit(o)))] Sequence<GroupingSet, Comma>,
-        RightParenthesis,
-    ),
-    Cube(Cube, #[parser(function = |e, o| compose(e, o))] GroupingSet),
-    Rollup(
-        Rollup,
-        #[parser(function = |e, o| compose(e, o))] GroupingSet,
+    Analytics(
+        #[parser(function = |e, o| {
+            let expression = Clone::clone(&e);
+            compose((e, recursive(|element| compose((expression, element), o))), o)
+        })]
+        GroupingAnalytics,
     ),
     Default(#[parser(function = |e, _| e)] Expr),
 }
 
-// TODO: support nested grouping sets
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Expr, GroupingElement)")]
+pub enum GroupingAnalytics {
+    GroupingSets(
+        Grouping,
+        Sets,
+        LeftParenthesis,
+        #[parser(function = |(_, g), o| sequence(g, unit(o)))] Sequence<GroupingElement, Comma>,
+        RightParenthesis,
+    ),
+    Cube(
+        Cube,
+        #[parser(function = |(e, _), o| compose(e, o))] GroupingColumns,
+    ),
+    Rollup(
+        Rollup,
+        #[parser(function = |(e, _), o| compose(e, o))] GroupingColumns,
+    ),
+}
+
+/// An element of `GROUPING SETS (...)`.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Expr, GroupingElement)")]
+pub enum GroupingElement {
+    Analytics(#[parser(function = |d, o| compose(d, o))] GroupingAnalytics),
+    Set(#[parser(function = |(e, _), o| compose(e, o))] GroupingSet),
+}
+
+/// One grouping set. A list of expressions in parentheses parses as a tuple.
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "Expr")]
-pub struct GroupingSet {
+pub enum GroupingSet {
+    Expression(#[parser(function = |e, _| e)] Expr),
+    Empty(LeftParenthesis, RightParenthesis),
+}
+
+/// The columns of `ROLLUP` or `CUBE`. A tuple is one column of several expressions.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "Expr")]
+pub struct GroupingColumns {
     pub left: LeftParenthesis,
     #[parser(function = |e, o| sequence(e, unit(o)).or_not())]
     pub expressions: Option<Sequence<Expr, Comma>>,

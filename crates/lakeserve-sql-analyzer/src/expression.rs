@@ -4,19 +4,21 @@ use chrono::{NaiveDate, NaiveTime};
 use lakeserve_common::spec::{self};
 use lakeserve_sql_parser::ast::expression::{
     AtomExpr, BinaryOperator, CaseElse, CaseWhen, DuplicateTreatment, Expr, FilterClause,
-    FunctionArgument, FunctionArgumentList, FunctionExpr, GroupingExpr, GroupingSet,
-    LambdaFunctionParameters, NullTreatment, OrderByExpr, OrderDirection, OrderNulls, OverClause,
-    PatternEscape, PatternQuantifier, TableArgumentExprs, TableArgumentOrder,
-    TableArgumentPartitioning, TableArgumentPartitions, TableArgumentSortItems, TableExpr,
-    TrimExpr, UnaryOperator, WindowFrame, WindowFrameBound, WindowModifier, WindowSpec,
-    WithinGroupClause,
+    FunctionArgument, FunctionArgumentList, FunctionExpr, GroupingAnalytics, GroupingColumns,
+    GroupingElement, GroupingExpr, GroupingSet, LambdaFunctionParameters, NullTreatment,
+    OrderByExpr, OrderDirection, OrderNulls, OverClause, PatternEscape, PatternQuantifier,
+    TableArgumentExprs, TableArgumentOrder, TableArgumentPartitioning, TableArgumentPartitions,
+    TableArgumentSortItems, TableExpr, TrimExpr, UnaryOperator, WindowFrame, WindowFrameBound,
+    WindowModifier, WindowSpec, WithinGroupClause,
 };
 use lakeserve_sql_parser::ast::identifier::{ObjectName, QualifiedWildcard};
 use lakeserve_sql_parser::ast::literal::{NumberLiteral, StringLiteral};
+use lakeserve_sql_parser::ast::operator::Comma;
 use lakeserve_sql_parser::ast::query::{
     ClusterByClause, DistributeByClause, IdentList, NamedExpr, OrderByClause, PartitionByClause,
     SortByClause,
 };
+use lakeserve_sql_parser::common::Sequence;
 use lakeserve_sql_parser::tree::TreeText;
 
 use crate::data_type::from_ast_data_type;
@@ -30,6 +32,9 @@ use crate::value::{
     from_ast_boolean_literal, from_ast_number_literal, from_ast_string, from_ast_string_literal,
     from_ast_typed_literal,
 };
+
+/// The most columns of a `CUBE` written out as grouping sets, for 32,768 of them.
+const MAX_EXPANDED_CUBE_COLUMNS: usize = 15;
 
 #[derive(Default)]
 struct WindowModifiers {
@@ -91,9 +96,13 @@ impl TryFrom<Vec<WindowModifier>> for WindowModifiers {
     }
 }
 fn negated(expr: spec::Expr) -> spec::Expr {
+    function_call("not", vec![expr])
+}
+
+fn function_call(name: &str, arguments: Vec<spec::Expr>) -> spec::Expr {
     spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-        function_name: spec::ObjectName::bare("not"),
-        arguments: vec![expr],
+        function_name: spec::ObjectName::bare(name),
+        arguments,
         named_arguments: vec![],
         is_distinct: false,
         is_user_defined_function: false,
@@ -451,56 +460,10 @@ pub fn from_ast_expression(expr: Expr) -> SqlResult<spec::Expr> {
             })
         }
         Expr::Like(expr, not, _, quantifier, pattern, escape) => {
-            let expr = from_ast_expression(*expr)?;
-            let pattern = from_ast_quantified_pattern(quantifier, *pattern)?;
-            let mut arguments = vec![expr, pattern];
-            if let Some(escape) = from_ast_pattern_escape_string(escape)? {
-                arguments.push(spec::Expr::Literal(spec::Literal::Utf8 {
-                    value: Some(escape.to_string()),
-                }))
-            };
-            let expr = spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                function_name: spec::ObjectName::bare("like"),
-                arguments,
-                named_arguments: vec![],
-                is_distinct: false,
-                is_user_defined_function: false,
-                is_internal: None,
-                ignore_nulls: None,
-                filter: None,
-                order_by: None,
-            });
-            if not.is_some() {
-                Ok(negated(expr))
-            } else {
-                Ok(expr)
-            }
+            from_ast_pattern_match("like", *expr, not.is_some(), quantifier, *pattern, escape)
         }
         Expr::ILike(expr, not, _, quantifier, pattern, escape) => {
-            let expr = from_ast_expression(*expr)?;
-            let pattern = from_ast_quantified_pattern(quantifier, *pattern)?;
-            let mut arguments = vec![expr, pattern];
-            if let Some(escape) = from_ast_pattern_escape_string(escape)? {
-                arguments.push(spec::Expr::Literal(spec::Literal::Utf8 {
-                    value: Some(escape.to_string()),
-                }));
-            };
-            let expr = spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                function_name: spec::ObjectName::bare("ilike"),
-                arguments,
-                named_arguments: vec![],
-                is_distinct: false,
-                is_user_defined_function: false,
-                is_internal: None,
-                ignore_nulls: None,
-                filter: None,
-                order_by: None,
-            });
-            if not.is_some() {
-                Ok(negated(expr))
-            } else {
-                Ok(expr)
-            }
+            from_ast_pattern_match("ilike", *expr, not.is_some(), quantifier, *pattern, escape)
         }
         Expr::RLike(expr, not, _, pattern) => {
             let expr = from_ast_expression(*expr)?;
@@ -1228,39 +1191,117 @@ fn table_argument_with_partitioning(
 
 pub(crate) fn from_ast_grouping_expression(expr: GroupingExpr) -> SqlResult<spec::Expr> {
     match expr {
-        GroupingExpr::GroupingSets(_, _, _, grouping, _) => {
-            let expr = grouping
-                .into_items()
-                .map(from_ast_grouping_set)
-                .collect::<SqlResult<Vec<_>>>()?;
-            Ok(spec::Expr::GroupingSets(expr))
+        GroupingExpr::Analytics(GroupingAnalytics::GroupingSets(_, _, _, elements, _)) => Ok(
+            spec::Expr::GroupingSets(from_ast_grouping_elements(elements)?),
+        ),
+        // Only grouping sets can hold a column of several expressions.
+        GroupingExpr::Analytics(GroupingAnalytics::Cube(_, columns)) => {
+            let columns = from_ast_grouping_columns(columns)?;
+            if columns.iter().all(|column| column.len() == 1) {
+                Ok(spec::Expr::Cube(columns.concat()))
+            } else {
+                Ok(spec::Expr::GroupingSets(cube_grouping_sets(&columns)?))
+            }
         }
-        GroupingExpr::Cube(_, grouping) => {
-            let expr = from_ast_grouping_set(grouping)?;
-            Ok(spec::Expr::Cube(expr))
-        }
-        GroupingExpr::Rollup(_, grouping) => {
-            let expr = from_ast_grouping_set(grouping)?;
-            Ok(spec::Expr::Rollup(expr))
+        GroupingExpr::Analytics(GroupingAnalytics::Rollup(_, columns)) => {
+            let columns = from_ast_grouping_columns(columns)?;
+            if columns.iter().all(|column| column.len() == 1) {
+                Ok(spec::Expr::Rollup(columns.concat()))
+            } else {
+                Ok(spec::Expr::GroupingSets(rollup_grouping_sets(&columns)))
+            }
         }
         GroupingExpr::Default(expr) => from_ast_expression(expr),
     }
 }
 
-pub(crate) fn from_ast_grouping_set(grouping: GroupingSet) -> SqlResult<Vec<spec::Expr>> {
-    let GroupingSet {
+/// The grouping sets of `GROUPING SETS (...)`, with those of the `ROLLUP`, `CUBE` and
+/// `GROUPING SETS` nested in it in their place, as in Spark.
+fn from_ast_grouping_elements(
+    elements: Sequence<GroupingElement, Comma>,
+) -> SqlResult<Vec<Vec<spec::Expr>>> {
+    let mut sets = vec![];
+    for element in elements.into_items() {
+        match element {
+            GroupingElement::Analytics(GroupingAnalytics::GroupingSets(_, _, _, elements, _)) => {
+                sets.extend(from_ast_grouping_elements(elements)?);
+            }
+            GroupingElement::Analytics(GroupingAnalytics::Cube(_, columns)) => {
+                sets.extend(cube_grouping_sets(&from_ast_grouping_columns(columns)?)?);
+            }
+            GroupingElement::Analytics(GroupingAnalytics::Rollup(_, columns)) => {
+                sets.extend(rollup_grouping_sets(&from_ast_grouping_columns(columns)?));
+            }
+            GroupingElement::Set(set) => sets.push(from_ast_grouping_set(set)?),
+        }
+    }
+    Ok(sets)
+}
+
+pub(crate) fn from_ast_grouping_set(set: GroupingSet) -> SqlResult<Vec<spec::Expr>> {
+    match set {
+        GroupingSet::Expression(expr) => from_ast_grouping_column(expr),
+        GroupingSet::Empty(_, _) => Ok(vec![]),
+    }
+}
+
+fn from_ast_grouping_columns(columns: GroupingColumns) -> SqlResult<Vec<Vec<spec::Expr>>> {
+    let GroupingColumns {
         left: _,
         expressions,
         right: _,
-    } = grouping;
-    Ok(expressions
-        .map(|x| {
-            x.into_items()
-                .map(from_ast_expression)
-                .collect::<SqlResult<Vec<_>>>()
+    } = columns;
+    expressions
+        .into_iter()
+        .flat_map(Sequence::into_items)
+        .map(from_ast_grouping_column)
+        .collect()
+}
+
+/// The expressions of a grouping set or of a column of `ROLLUP` or `CUBE`: those of a tuple, or
+/// the expression alone. A tuple that names one of its expressions is a struct, as in Spark.
+fn from_ast_grouping_column(expr: Expr) -> SqlResult<Vec<spec::Expr>> {
+    match expr {
+        Expr::Atom(AtomExpr::Tuple(_, expressions, _))
+            if expressions.items().all(|x| x.alias.is_none()) =>
+        {
+            expressions
+                .into_items()
+                .map(|x| from_ast_expression(x.expr))
+                .collect()
+        }
+        expr => Ok(vec![from_ast_expression(expr)?]),
+    }
+}
+
+/// The grouping sets of `ROLLUP (columns)`: every prefix of the columns, the longest first.
+fn rollup_grouping_sets(columns: &[Vec<spec::Expr>]) -> Vec<Vec<spec::Expr>> {
+    (0..=columns.len())
+        .rev()
+        .map(|length| columns[..length].concat())
+        .collect()
+}
+
+/// The grouping sets of `CUBE (columns)`: every subset of the columns, in Spark's order.
+fn cube_grouping_sets(columns: &[Vec<spec::Expr>]) -> SqlResult<Vec<Vec<spec::Expr>>> {
+    if columns.len() > MAX_EXPANDED_CUBE_COLUMNS {
+        return Err(SqlError::unsupported(format!(
+            "CUBE of more than {MAX_EXPANDED_CUBE_COLUMNS} columns in GROUPING SETS or with a column of several expressions"
+        )));
+    }
+    Ok((0..1_usize << columns.len())
+        .rev()
+        .map(|subset| {
+            columns
+                .iter()
+                .rev()
+                .enumerate()
+                .rev()
+                .filter(|(bit, _)| subset & (1 << bit) != 0)
+                .flat_map(|(_, column)| column.iter().cloned())
+                .collect()
         })
-        .transpose()?
-        .unwrap_or_default())
+        .collect())
 }
 
 pub(crate) fn from_ast_identifier_list(identifiers: IdentList) -> SqlResult<Vec<spec::Identifier>> {
@@ -1272,41 +1313,67 @@ pub(crate) fn from_ast_identifier_list(identifiers: IdentList) -> SqlResult<Vec<
     Ok(names.into_items().map(|x| x.value.into()).collect())
 }
 
-fn from_ast_quantified_pattern(
+/// `expr [NOT] LIKE pattern` with `function` as the match, or, with a quantifier, whether it
+/// holds for any or all of several patterns.
+fn from_ast_pattern_match(
+    function: &str,
+    expr: Expr,
+    not: bool,
     quantifier: Option<PatternQuantifier>,
     pattern: Expr,
+    escape: Option<PatternEscape>,
 ) -> SqlResult<spec::Expr> {
+    let expr = from_ast_expression(expr)?;
+    let escape = from_ast_pattern_escape_string(escape)?;
+    let matches = |pattern: Expr| -> SqlResult<spec::Expr> {
+        let mut arguments = vec![expr.clone(), from_ast_expression(pattern)?];
+        if let Some(escape) = escape {
+            arguments.push(spec::Expr::Literal(spec::Literal::Utf8 {
+                value: Some(escape.to_string()),
+            }));
+        }
+        let expr = function_call(function, arguments);
+        Ok(if not { negated(expr) } else { expr })
+    };
     let Some(quantifier) = quantifier else {
-        return from_ast_expression(pattern);
+        return matches(pattern);
     };
-    let quantifier = match quantifier {
-        PatternQuantifier::All(_) => "all",
-        PatternQuantifier::Any(_) => "any",
-        PatternQuantifier::Some(_) => "some",
+    if escape.is_some() {
+        return Err(SqlError::invalid("ESCAPE after LIKE ANY, SOME or ALL"));
+    }
+    let patterns = match pattern {
+        Expr::Atom(AtomExpr::Nested(_, pattern, _)) => vec![matches(*pattern)?],
+        Expr::Atom(AtomExpr::Tuple(_, patterns, _)) => patterns
+            .into_items()
+            .map(|x| {
+                let NamedExpr { expr, alias: None } = x else {
+                    return Err(SqlError::invalid("pattern expression with alias"));
+                };
+                matches(expr)
+            })
+            .collect::<SqlResult<Vec<_>>>()?,
+        _ => return Err(SqlError::invalid("quantified pattern expression")),
     };
-    let Expr::Atom(AtomExpr::Tuple(_, arguments, _)) = pattern else {
-        return Err(SqlError::invalid("quantified pattern expression"));
+    let operator = match quantifier {
+        PatternQuantifier::All(_) => "and",
+        PatternQuantifier::Any(_) | PatternQuantifier::Some(_) => "or",
     };
-    let arguments = arguments
-        .into_items()
-        .map(|x| {
-            let NamedExpr { expr, alias: None } = x else {
-                return Err(SqlError::invalid("pattern expression with alias"));
-            };
-            from_ast_expression(expr)
+    // A balanced tree, since each level of nesting takes planner stack.
+    let mut patterns = patterns;
+    while patterns.len() > 1 {
+        let mut rest = patterns.into_iter();
+        patterns = std::iter::from_fn(|| {
+            let left = rest.next()?;
+            Some(match rest.next() {
+                Some(right) => function_call(operator, vec![left, right]),
+                None => left,
+            })
         })
-        .collect::<SqlResult<Vec<_>>>()?;
-    Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-        function_name: spec::ObjectName::bare(quantifier),
-        arguments,
-        named_arguments: vec![],
-        is_distinct: false,
-        is_user_defined_function: false,
-        is_internal: None,
-        ignore_nulls: None,
-        filter: None,
-        order_by: None,
-    }))
+        .collect();
+    }
+    patterns
+        .pop()
+        .ok_or_else(|| SqlError::invalid("quantified pattern expression"))
 }
 
 fn from_ast_pattern_escape_string(escape: Option<PatternEscape>) -> SqlResult<Option<char>> {
@@ -1380,4 +1447,113 @@ fn typed_literal(value: StringLiteral, type_name: &str) -> SqlResult<String> {
         )));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use lakeserve_common::spec;
+
+    use crate::error::SqlResult;
+    use crate::parser::parse_one_statement;
+    use crate::statement::from_ast_statement;
+
+    fn grouped_by(grouping: &str) -> SqlResult<spec::Plan> {
+        let sql = format!("SELECT count(*) FROM t GROUP BY {grouping}");
+        from_ast_statement(parse_one_statement(&sql)?)
+    }
+
+    #[test]
+    fn grouping_analytics_are_the_grouping_sets_they_stand_for() -> SqlResult<()> {
+        for (grouping, sets) in [
+            ("GROUPING SETS (a, b)", "(a), (b)"),
+            ("GROUPING SETS (a, (a, b), ())", "(a), (a, b), ()"),
+            ("GROUPING SETS ((a) + 1, (b))", "(a + 1), (b)"),
+            ("GROUPING SETS (cube, rollup)", "(`cube`), (`rollup`)"),
+            ("GROUPING SETS (ROLLUP (a, b), c)", "(a, b), (a), (), (c)"),
+            (
+                "GROUPING SETS (c, CUBE (a, b))",
+                "(c), (a, b), (a), (b), ()",
+            ),
+            (
+                "GROUPING SETS (GROUPING SETS (ROLLUP (a), b), (b, a))",
+                "(a), (), (b), (b, a)",
+            ),
+            (
+                "GROUPING SETS (ROLLUP ((a, b), c))",
+                "(a, b, c), (a, b), ()",
+            ),
+            ("ROLLUP ((a, b), c)", "(a, b, c), (a, b), ()"),
+            ("CUBE (a, (b, c))", "(a, b, c), (a), (b, c), ()"),
+            // Two pairs of parentheses, or a name in them, make a struct of the expressions.
+            ("GROUPING SETS (((a, b)), c)", "(struct(a, b)), (c)"),
+            ("GROUPING SETS ((a AS x, b))", "(struct(a AS x, b))"),
+        ] {
+            assert_eq!(
+                grouped_by(grouping)?,
+                grouped_by(&format!("GROUPING SETS ({sets})"))?,
+                "{grouping}"
+            );
+        }
+        // These keep the plan nodes that the optimizer knows.
+        assert_ne!(
+            grouped_by("ROLLUP (a, (b))")?,
+            grouped_by("GROUPING SETS ((a, b), (a), ())")?
+        );
+        assert_eq!(grouped_by("a, b WITH CUBE")?, grouped_by("CUBE (a, (b))")?);
+        assert_eq!(
+            grouped_by("a, b GROUPING SETS (a, (a, b))")?,
+            grouped_by("GROUPING SETS ((a), (a, b))")?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn quantified_patterns_are_the_matches_they_stand_for() -> SqlResult<()> {
+        for (quantified, matches) in [
+            ("a LIKE ANY ('x%', b)", "a LIKE 'x%' OR a LIKE b"),
+            (
+                "a NOT LIKE SOME ('x', 'y')",
+                "a NOT LIKE 'x' OR a NOT LIKE 'y'",
+            ),
+            (
+                "a ILIKE ALL ('x', 'y', 'z')",
+                "(a ILIKE 'x' AND a ILIKE 'y') AND a ILIKE 'z'",
+            ),
+            ("a NOT ILIKE ALL ('x')", "a NOT ILIKE 'x'"),
+        ] {
+            assert_eq!(
+                grouped_by(quantified)?,
+                grouped_by(matches)?,
+                "{quantified}"
+            );
+        }
+        for invalid in [
+            "a LIKE ANY 'x'",
+            "a LIKE ANY ()",
+            "a LIKE ANY ('x') ESCAPE '/'",
+        ] {
+            assert!(grouped_by(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grouping_analytics_that_spark_rejects_or_that_expand_too_far_fail() {
+        let columns = |count: usize| {
+            (0..count)
+                .map(|i| format!("c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for grouping in [
+            "GROUPING SETS ()".to_string(),
+            "GROUPING SETS (a AS x)".to_string(),
+            "ROLLUP (a, ())".to_string(),
+            "()".to_string(),
+            format!("GROUPING SETS (CUBE ({}))", columns(16)),
+        ] {
+            assert!(grouped_by(&grouping).is_err(), "{grouping}");
+        }
+        assert!(grouped_by(&format!("GROUPING SETS (CUBE ({}))", columns(10))).is_ok());
+    }
 }

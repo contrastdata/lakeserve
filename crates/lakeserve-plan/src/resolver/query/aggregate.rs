@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::functions_aggregate::{bit_and_or_xor, bool_and_or, count, min_max, sum};
@@ -8,11 +9,11 @@ use datafusion_common::{
 };
 use datafusion_expr::expr_rewriter::normalize_col;
 use datafusion_expr::logical_plan::{FetchType, SkipType};
-use datafusion_expr::utils::find_aggregate_exprs;
+use datafusion_expr::utils::{enumerate_grouping_sets, find_aggregate_exprs};
 use datafusion_expr::{
     Aggregate, AggregateUDF, Expr, ExprSchemable, Extension, GroupingSet, LogicalPlan,
-    LogicalPlanBuilder, Projection, ScalarUDF, SortExpr, Volatility, bitwise_and,
-    bitwise_shift_right, cast, col, lit,
+    LogicalPlanBuilder, Projection, ScalarUDF, SortExpr, Volatility, bitwise_and, bitwise_or,
+    bitwise_shift_left, bitwise_shift_right, cast, col, lit,
 };
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use lakeserve_common::spec;
@@ -50,6 +51,17 @@ struct ResolvedProjections {
 struct AggregateProjections {
     expressions: Vec<NamedExpr>,
     lateral_columns: Vec<Column>,
+}
+
+/// The expressions of a grouping, by which `grouping` and `grouping_id` read its grouping ID.
+pub(super) struct GroupingColumns {
+    /// The expressions in the order of the grouping as written, the order of Spark's bits.
+    pub(super) written: Vec<Expr>,
+    /// The same expressions in the order of the bits of the grouping ID, the highest first.
+    pub(super) bits: Vec<Expr>,
+    pub(super) has_grouping_set: bool,
+    /// Whether the grouping ID has an ordinal of equal grouping sets above its bits.
+    pub(super) duplicate_sets: bool,
 }
 
 /// A map from a grouping expression to the column that materializes it.
@@ -274,6 +286,8 @@ impl PlanResolver<'_> {
         )
     }
 
+    /// `exprs` with each integer literal in place of a grouping expression, also one of a
+    /// grouping set, replaced by the projection at that position.
     fn resolve_grouping_positions(
         &self,
         exprs: Vec<NamedExpr>,
@@ -282,30 +296,73 @@ impl PlanResolver<'_> {
         if !self.config.group_by_ordinal {
             return Ok(exprs);
         }
-        let num_projections = projections.len() as i64;
+        let projection_at = |expr: &Expr| -> PlanResult<Option<&NamedExpr>> {
+            let position = match expr {
+                Expr::Literal(ScalarValue::Int32(Some(position)), _) => i64::from(*position),
+                Expr::Literal(ScalarValue::Int64(Some(position)), _) => *position,
+                _ => return Ok(None),
+            };
+            usize::try_from(position)
+                .ok()
+                .and_then(|position| projections.get(position.checked_sub(1)?))
+                .map(Some)
+                .ok_or_else(|| {
+                    PlanError::invalid(format!(
+                        "Cannot resolve column position {position}. Valid positions are 1 to {}.",
+                        projections.len()
+                    ))
+                })
+        };
         exprs
             .into_iter()
-            .map(|named_expr| {
-                let NamedExpr { expr, .. } = &named_expr;
-                match expr {
-                    Expr::Literal(scalar_value, _metadata) => {
-                        let position = match scalar_value {
-                            ScalarValue::Int32(Some(position)) => *position as i64,
-                            ScalarValue::Int64(Some(position)) => *position,
-                            _ => return Ok(named_expr),
-                        };
-                        if position > 0_i64 && position <= num_projections {
-                            Ok(projections[(position - 1) as usize].clone())
-                        } else {
-                            Err(PlanError::invalid(format!(
-                                "Cannot resolve column position {position}. Valid positions are 1 to {num_projections}."
-                            )))
-                        }
+            .map(|named| {
+                let Expr::GroupingSet(set) = &named.expr else {
+                    return Ok(projection_at(&named.expr)?.cloned().unwrap_or(named));
+                };
+                let mut projected = HashMap::new();
+                let mut names = HashMap::new();
+                for (expr, name) in Self::grouping_set_columns(set).into_iter().zip(&named.name) {
+                    if let Some(projection) = projection_at(expr)? {
+                        projected.insert(expr.clone(), projection.expr.clone());
+                        names.insert(projection.expr.clone(), projection.name.clone().one()?);
+                    } else {
+                        names.insert(expr.clone(), name.clone());
                     }
-                    _ => Ok(named_expr),
                 }
+                if projected.is_empty() {
+                    return Ok(named);
+                }
+                let expr = named
+                    .expr
+                    .map_children(|expr| {
+                        Ok(match projected.get(&expr) {
+                            Some(projection) => Transformed::yes(projection.clone()),
+                            None => Transformed::no(expr),
+                        })
+                    })
+                    .data()?;
+                let name = match &expr {
+                    Expr::GroupingSet(set) => Self::grouping_set_columns(set)
+                        .into_iter()
+                        .filter_map(|expr| names.get(expr).cloned())
+                        .collect(),
+                    _ => named.name,
+                };
+                Ok(NamedExpr {
+                    name,
+                    expr,
+                    metadata: named.metadata,
+                })
             })
             .collect()
+    }
+
+    /// The expressions that the names of a [`NamedExpr`] of grouping sets are for.
+    fn grouping_set_columns(set: &GroupingSet) -> Vec<&Expr> {
+        match set {
+            GroupingSet::Rollup(exprs) | GroupingSet::Cube(exprs) => exprs.iter().collect(),
+            GroupingSet::GroupingSets(_) => set.distinct_expr(),
+        }
     }
 
     pub(super) fn rewrite_aggregate(
@@ -478,7 +535,8 @@ impl PlanResolver<'_> {
         } = projections;
         let group_exprs = grouping.iter().map(|x| x.expr.clone()).collect::<Vec<_>>();
         let has_grouping_set = Self::has_grouping_set(&group_exprs);
-        let grouping_exprs = Self::distinct_grouping_expressions_from_exprs(&group_exprs);
+        let written = Self::distinct_grouping_expressions_from_exprs(&group_exprs);
+        let group_exprs = Self::expand_grouping_sets(group_exprs)?;
         let duplicate_sets = has_grouping_set
             && Self::correlation_keeps_grouping(&input, &group_exprs)?
             && !having
@@ -488,26 +546,21 @@ impl PlanResolver<'_> {
                 .iter()
                 .any(|x| Self::compares_grouping_with_outer(&x.expr))
             && Self::has_duplicate_grouping_sets(&group_exprs)?;
+        let columns = GroupingColumns {
+            bits: Self::distinct_grouping_expressions_from_exprs(&group_exprs),
+            written,
+            has_grouping_set,
+            duplicate_sets,
+        };
+        if has_grouping_set {
+            state.set_written_grouping(group_exprs.clone(), columns.written.clone());
+        }
         let projections = projections
             .into_iter()
-            .map(|x| {
-                Self::rewrite_grouping_functions(
-                    x,
-                    &grouping_exprs,
-                    has_grouping_set,
-                    duplicate_sets,
-                )
-            })
+            .map(|x| Self::rewrite_grouping_functions(x, &columns))
             .collect::<PlanResult<Vec<_>>>()?;
         let having = having
-            .map(|having| {
-                Self::rewrite_grouping_expr(
-                    having,
-                    &grouping_exprs,
-                    has_grouping_set,
-                    duplicate_sets,
-                )
-            })
+            .map(|having| Self::rewrite_grouping_expr(having, &columns))
             .transpose()?;
         let mut aggregate_candidates = projections
             .iter()
@@ -1050,14 +1103,47 @@ impl PlanResolver<'_> {
         grouping.iter().any(|x| matches!(x, Expr::GroupingSet(_)))
     }
 
+    /// The expressions of a grouping, each once, in the order they first appear in.
     pub(super) fn distinct_grouping_expressions_from_exprs(grouping: &[Expr]) -> Vec<Expr> {
-        grouping
-            .iter()
-            .flat_map(|x| match x {
-                Expr::GroupingSet(g) => g.distinct_expr().into_iter().cloned().collect(),
-                expr => vec![expr.clone()],
-            })
+        Self::without_repeats(grouping.iter().flat_map(|x| match x {
+            Expr::GroupingSet(g) => g.distinct_expr(),
+            expr => vec![expr],
+        }))
+    }
+
+    fn without_repeats<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> Vec<Expr> {
+        let mut seen = HashSet::new();
+        exprs
+            .into_iter()
+            .filter(|expr| seen.insert(*expr))
+            .cloned()
             .collect()
+    }
+
+    /// The one expression that DataFusion makes of grouping sets and the other items of a
+    /// grouping. A ROLLUP or CUBE that repeats an expression, which DataFusion does not take, is
+    /// written out as grouping sets that hold it once.
+    fn expand_grouping_sets(group_exprs: Vec<Expr>) -> PlanResult<Vec<Expr>> {
+        let repeats = |exprs: &[Expr]| Self::without_repeats(exprs).len() < exprs.len();
+        let sets = match group_exprs.as_slice() {
+            [Expr::GroupingSet(GroupingSet::Rollup(exprs))] if repeats(exprs) => (0..=exprs.len())
+                .map(|size| Self::without_repeats(&exprs[..size]))
+                .collect(),
+            // DataFusion reports a CUBE with too many sets.
+            [Expr::GroupingSet(GroupingSet::Cube(exprs))]
+                if repeats(exprs) && exprs.len() <= 16 =>
+            {
+                (0..1_usize << exprs.len())
+                    .map(|set| {
+                        let exprs = exprs.iter().enumerate();
+                        let chosen = exprs.filter(|(index, _)| set & (1 << index) != 0);
+                        Self::without_repeats(chosen.map(|(_, expr)| expr))
+                    })
+                    .collect()
+            }
+            _ => return Ok(enumerate_grouping_sets(group_exprs)?),
+        };
+        Ok(vec![Expr::GroupingSet(GroupingSet::GroupingSets(sets))])
     }
 
     /// Resolve each projection once, deferring only expressions that need the
@@ -1117,9 +1203,7 @@ impl PlanResolver<'_> {
 
     fn rewrite_grouping_functions(
         named_expr: NamedExpr,
-        grouping_exprs: &[Expr],
-        has_grouping_set: bool,
-        duplicate_sets: bool,
+        columns: &GroupingColumns,
     ) -> PlanResult<NamedExpr> {
         let NamedExpr {
             name,
@@ -1128,37 +1212,21 @@ impl PlanResolver<'_> {
         } = named_expr;
         Ok(NamedExpr {
             name,
-            expr: Self::rewrite_grouping_expr(
-                expr,
-                grouping_exprs,
-                has_grouping_set,
-                duplicate_sets,
-            )?,
+            expr: Self::rewrite_grouping_expr(expr, columns)?,
             metadata,
         })
     }
 
-    pub(super) fn rewrite_grouping_expr(
-        expr: Expr,
-        grouping_exprs: &[Expr],
-        has_grouping_set: bool,
-        duplicate_sets: bool,
-    ) -> PlanResult<Expr> {
+    pub(super) fn rewrite_grouping_expr(expr: Expr, columns: &GroupingColumns) -> PlanResult<Expr> {
         Ok(expr
             .transform_down(|expr| {
                 if let Expr::AggregateFunction(function) = expr {
                     match function.func.name() {
                         "grouping" => Ok(Transformed::yes(Self::grouping_on_grouping_id(
-                            function,
-                            grouping_exprs,
-                            has_grouping_set,
-                            duplicate_sets,
+                            function, columns,
                         )?)),
                         "grouping_id" => Ok(Transformed::yes(Self::grouping_id_on_grouping_id(
-                            function,
-                            grouping_exprs,
-                            has_grouping_set,
-                            duplicate_sets,
+                            function, columns,
                         )?)),
                         _ => Ok(Transformed::no(Expr::AggregateFunction(function))),
                     }
@@ -1213,12 +1281,10 @@ impl PlanResolver<'_> {
 
     fn grouping_on_grouping_id(
         function: datafusion_expr::expr::AggregateFunction,
-        grouping_exprs: &[Expr],
-        has_grouping_set: bool,
-        duplicate_sets: bool,
+        columns: &GroupingColumns,
     ) -> DataFusionResult<Expr> {
         Self::reject_grouping_clause(&function)?;
-        if !has_grouping_set {
+        if !columns.has_grouping_set {
             return Err(DataFusionError::Plan(
                 "[UNSUPPORTED_GROUPING_EXPRESSION] grouping functions can only be used with grouping sets, cube, or rollup".to_string(),
             ));
@@ -1229,19 +1295,27 @@ impl PlanResolver<'_> {
                 "grouping requires exactly one argument".to_string(),
             ));
         };
-        let position = grouping_exprs
-            .iter()
-            .position(|expr| expr == arg)
-            .ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "[GROUPING_COLUMN_MISMATCH] grouping column {} is not in grouping columns ({})",
-                    arg,
-                    Self::format_grouping_exprs(grouping_exprs)
-                ))
-            })?;
-        let bitmap_index = grouping_exprs.len() - 1 - position;
+        if !columns.bits.contains(arg) {
+            return Err(DataFusionError::Plan(format!(
+                "[GROUPING_COLUMN_MISMATCH] grouping column {} is not in grouping columns ({})",
+                arg,
+                Self::format_grouping_exprs(&columns.written)
+            )));
+        }
+        Ok(cast(
+            Self::grouping_bit(arg, columns)?,
+            datafusion_common::arrow::datatypes::DataType::Int8,
+        ))
+    }
+
+    /// The bit of the grouping ID for `expr`: 1 in the sets that leave it out.
+    fn grouping_bit(expr: &Expr, columns: &GroupingColumns) -> DataFusionResult<Expr> {
+        let Some(position) = columns.bits.iter().position(|bit| bit == expr) else {
+            return datafusion_common::internal_err!("no grouping bit for {expr}");
+        };
+        let bitmap_index = columns.bits.len() - 1 - position;
         // The duplicate-set ordinal can widen the grouping ID past the literal type.
-        let (grouping_id, width) = if duplicate_sets {
+        let (grouping_id, width) = if columns.duplicate_sets {
             (
                 cast(
                     Self::grouping_id_column(),
@@ -1250,44 +1324,39 @@ impl PlanResolver<'_> {
                 64,
             )
         } else {
-            (Self::grouping_id_column(), grouping_exprs.len())
+            (Self::grouping_id_column(), columns.bits.len())
         };
         let group_bit = bitwise_and(
             grouping_id,
             Self::grouping_bitmask_literal(1_u64 << bitmap_index, width),
         );
-        let shifted = if bitmap_index == 0 {
+        Ok(if bitmap_index == 0 {
             group_bit
         } else {
             bitwise_shift_right(
                 group_bit,
                 Self::grouping_bitmask_literal(bitmap_index as u64, width),
             )
-        };
-        Ok(cast(
-            shifted,
-            datafusion_common::arrow::datatypes::DataType::Int8,
-        ))
+        })
     }
 
     fn grouping_id_on_grouping_id(
         function: datafusion_expr::expr::AggregateFunction,
-        grouping_exprs: &[Expr],
-        has_grouping_set: bool,
-        duplicate_sets: bool,
+        columns: &GroupingColumns,
     ) -> DataFusionResult<Expr> {
         Self::reject_grouping_clause(&function)?;
-        if !has_grouping_set {
+        if !columns.has_grouping_set {
             return Err(DataFusionError::Plan(
                 "[UNSUPPORTED_GROUPING_EXPRESSION] grouping functions can only be used with grouping sets, cube, or rollup".to_string(),
             ));
         }
-        if grouping_exprs.len() > 64 {
+        if columns.written.len() > 64 {
             return Err(DataFusionError::Plan(
                 "[GROUPING_SIZE_LIMIT_EXCEEDED] grouping set size cannot be greater than 64"
                     .to_string(),
             ));
         }
+        let grouping_exprs = columns.written.as_slice();
         let args = &function.params.args;
         if !args.is_empty() && args.as_slice() != grouping_exprs {
             return Err(DataFusionError::Plan(format!(
@@ -1296,7 +1365,25 @@ impl PlanResolver<'_> {
                 Self::format_grouping_exprs(grouping_exprs)
             )));
         }
-        let grouping_id = if duplicate_sets {
+        let grouping_id = if columns.bits != columns.written {
+            // Spark numbers the bits by the grouping as written, and the grouping ID by the
+            // grouping sets it expands to.
+            let last = grouping_exprs.len() - 1;
+            let mut bits = vec![];
+            for (index, expr) in grouping_exprs.iter().enumerate() {
+                let bit = cast(
+                    Self::grouping_bit(expr, columns)?,
+                    datafusion_common::arrow::datatypes::DataType::Int64,
+                );
+                bits.push(bitwise_shift_left(
+                    bit,
+                    datafusion_expr::lit((last - index) as i64),
+                ));
+            }
+            bits.into_iter()
+                .reduce(bitwise_or)
+                .unwrap_or_else(|| datafusion_expr::lit(0_i64))
+        } else if columns.duplicate_sets {
             // Like Spark, keep only the grouping bits: DataFusion packs a duplicate-set
             // ordinal above them.
             let mask = match grouping_exprs.len() {

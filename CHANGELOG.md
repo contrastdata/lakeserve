@@ -185,6 +185,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   memory that they can give back. Several of its threads run out of room at the same time, and
   one was refused when another had just made the room that they all needed.
 
+- `GROUPING SETS (a, b)` takes expressions without parentheses, and `ROLLUP`, `CUBE` and further
+  `GROUPING SETS` nested in it. `ROLLUP` and `CUBE` take columns of several expressions, such as
+  `ROLLUP ((a, b), c)`. All of them take the position of a column in the select list, as in
+  `GROUP BY ROLLUP (1, 2)`. These forms failed to parse, or with `No field named`.
+
+- `grouping_id()` and `grouping(x)` returned the bits of other columns when `GROUP BY` had grouping
+  sets and another item, as in `GROUP BY ROLLUP (a), b`. They also work after `HAVING` in
+  `ORDER BY`, and `ROLLUP` and `CUBE` can repeat a column, both of which failed.
+
+- `LIKE` and `ILIKE` take `ANY`, `SOME` or `ALL` of several patterns, as in
+  `s LIKE ANY ('a%', 'b%')`. They failed to plan.
+
 - A filter on an Iceberg v3 `timestamp` or `timestamp_ns` column that another engine had promoted
   from `date` compared the days in older manifests with timestamps as plain numbers. Queries could
   skip files with matching rows, and a filtered `DELETE` could remove a file whose rows it should

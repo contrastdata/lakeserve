@@ -45,6 +45,7 @@ mod tests {
     mod files_relation;
     mod fingerprint;
     mod functions;
+    mod grouping_sets;
     mod insert;
     mod insert_partition;
     mod kept_plans;

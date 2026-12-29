@@ -75,7 +75,7 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | Recursive common table expressions (`WITH RECURSIVE`) | Not implemented | A recursive definition (a set operation) is rejected. |
 | Set operations | Stable | `UNION`, `INTERSECT`, `EXCEPT` and `MINUS`, with `ALL`, `DISTINCT` and `BY NAME`. |
 | Window functions | Stable | `OVER`, named windows (`WINDOW`), frames and `IGNORE NULLS`. See [window functions](sql-functions.md#window-functions). |
-| `GROUPING SETS`, `ROLLUP`, `CUBE` | Stable | Also `WITH ROLLUP`, `WITH CUBE`, and Hive's `GROUP BY a, b GROUPING SETS (...)` when the sets name the listed expressions in order. |
+| `GROUPING SETS`, `ROLLUP`, `CUBE` | Stable | Also `WITH ROLLUP`, `WITH CUBE`, and Hive's `GROUP BY a, b GROUPING SETS (...)` when the sets name the listed expressions in order. `GROUPING SETS` can nest all three. Over no input rows they return no rows, not even a grand total, as in Spark; PostgreSQL and DuckDB return one. |
 | `PIVOT`, `UNPIVOT` | Experimental | `UNPIVOT` with `INCLUDE NULLS` or `EXCLUDE NULLS` and single or multiple value columns. |
 | `LATERAL VIEW [OUTER]` | Experimental | With the built-in generator functions. |
 | Lateral joins (`LATERAL` subquery or table function) | Experimental | `USING` in a lateral join, and an `ON` condition on a lateral table function, are rejected. |

@@ -3948,7 +3948,7 @@
               }
             },
             {
-              "name": "GroupingExpr",
+              "name": "GroupingAnalytics",
               "node": {
                 "choice": [
                   {
@@ -3963,7 +3963,7 @@
                         "nonTerminal": "Operator(LeftParenthesis)"
                       },
                       {
-                        "nonTerminal": "Sequence(GroupingSet, Operator(Comma))"
+                        "nonTerminal": "Sequence(GroupingElement, Operator(Comma))"
                       },
                       {
                         "nonTerminal": "Operator(RightParenthesis)"
@@ -3976,7 +3976,7 @@
                         "nonTerminal": "Keyword(Cube)"
                       },
                       {
-                        "nonTerminal": "GroupingSet"
+                        "nonTerminal": "GroupingColumns"
                       }
                     ]
                   },
@@ -3986,7 +3986,58 @@
                         "nonTerminal": "Keyword(Rollup)"
                       },
                       {
+                        "nonTerminal": "GroupingColumns"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "GroupingColumns",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Operator(LeftParenthesis)"
+                  },
+                  {
+                    "nonTerminal": "Option(Sequence(Expression, Operator(Comma)))"
+                  },
+                  {
+                    "nonTerminal": "Operator(RightParenthesis)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "GroupingElement",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "GroupingAnalytics"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "GroupingSet"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "GroupingExpr",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "GroupingAnalytics"
                       }
                     ]
                   },
@@ -4003,15 +4054,23 @@
             {
               "name": "GroupingSet",
               "node": {
-                "sequence": [
+                "choice": [
                   {
-                    "nonTerminal": "Operator(LeftParenthesis)"
+                    "sequence": [
+                      {
+                        "nonTerminal": "Expression"
+                      }
+                    ]
                   },
                   {
-                    "nonTerminal": "Option(Sequence(Expression, Operator(Comma)))"
-                  },
-                  {
-                    "nonTerminal": "Operator(RightParenthesis)"
+                    "sequence": [
+                      {
+                        "nonTerminal": "Operator(LeftParenthesis)"
+                      },
+                      {
+                        "nonTerminal": "Operator(RightParenthesis)"
+                      }
+                    ]
                   }
                 ]
               }
@@ -9897,6 +9956,28 @@
                         },
                         {
                           "nonTerminal": "FunctionArgument"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Sequence(GroupingElement, Operator(Comma))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "GroupingElement"
+                  },
+                  {
+                    "zeroOrMore": {
+                      "sequence": [
+                        {
+                          "nonTerminal": "Operator(Comma)"
+                        },
+                        {
+                          "nonTerminal": "GroupingElement"
                         }
                       ]
                     }

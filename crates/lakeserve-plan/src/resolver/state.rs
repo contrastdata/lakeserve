@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef};
 use datafusion_common::{DFSchema, DFSchemaRef, HashMap, HashSet, ScalarValue, TableReference};
-use datafusion_expr::{LogicalPlan, TableSource};
+use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::TableStatus;
 use lakeserve_source::datasource::OptionLayer;
@@ -141,6 +141,9 @@ pub(super) struct PlanResolverState {
     lambda_param_scopes: Vec<Vec<(String, Option<FieldRef>)>>,
     /// The named windows defined in the current query, keyed by window name.
     windows: std::collections::HashMap<String, spec::Window>,
+    /// The expressions of each grouping with grouping sets in the order they were written, by the
+    /// grouping of its aggregate, which has them in another order.
+    written_groupings: HashMap<Vec<Expr>, Vec<Expr>>,
     /// The table sources resolved so far, shared by repeated references to a table.
     table_sources: TableSources,
     /// The catalog entry each table resolved to first in the statement, by the catalog, database
@@ -214,6 +217,7 @@ impl PlanResolverState {
             positional_param_values: Vec::new(),
             lambda_param_scopes: Vec::new(),
             windows: std::collections::HashMap::new(),
+            written_groupings: HashMap::new(),
             table_sources: TableSources::default(),
         }
     }
@@ -497,6 +501,14 @@ impl PlanResolverState {
             AggregateState::Lateral { projections } => projections,
             _ => &[],
         }
+    }
+
+    pub fn set_written_grouping(&mut self, group_exprs: Vec<Expr>, written: Vec<Expr>) {
+        self.written_groupings.insert(group_exprs, written);
+    }
+
+    pub fn get_written_grouping(&self, group_exprs: &[Expr]) -> Option<&[Expr]> {
+        self.written_groupings.get(group_exprs).map(Vec::as_slice)
     }
 
     pub fn get_projections_for_grouping(&self) -> &[NamedExpr] {

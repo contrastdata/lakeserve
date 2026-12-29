@@ -16,6 +16,7 @@ use lakeserve_logical_plan::sort::SortWithinPartitionsNode;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
+use crate::resolver::query::aggregate::GroupingColumns;
 use crate::resolver::state::PlanResolverState;
 
 /// Spark sorts its binary-to-string cast by the original UTF8String bytes,
@@ -97,7 +98,7 @@ impl PlanResolver<'_> {
                 })
                 .collect()
         };
-        let sorts = Self::rebase_query_sort_orders(sorts, &input)?;
+        let sorts = Self::rebase_query_sort_orders(sorts, &input, state)?;
         let (input, sorts) = Self::materialize_binary_sort_keys(input, sorts, state)?;
         let (input, sorts) = Self::materialize_sort_aggregates(input, sorts, state)?;
         let (input, sorts) = if is_global {
@@ -341,7 +342,11 @@ impl PlanResolver<'_> {
     /// ```sql
     /// SELECT a, sum(b) AS s FROM VALUES (1, 2) AS t(a, b) GROUP BY a ORDER BY sum(b)
     /// ```
-    fn rebase_query_sort_orders(sorts: Vec<Sort>, plan: &LogicalPlan) -> PlanResult<Vec<Sort>> {
+    fn rebase_query_sort_orders(
+        sorts: Vec<Sort>,
+        plan: &LogicalPlan,
+        state: &PlanResolverState,
+    ) -> PlanResult<Vec<Sort>> {
         let LogicalPlan::Projection(Projection { input, expr, .. }) = plan else {
             return Ok(sorts);
         };
@@ -350,10 +355,15 @@ impl PlanResolver<'_> {
             .iter()
             .map(|x| Self::rebase_sort_to_projection_input(x.clone(), expr))
             .collect::<PlanResult<Vec<_>>>()?;
-        let sorts = if let Some(aggregate) = aggregate {
+        // HAVING passes the grouping ID through.
+        let grouped = aggregate.or_else(|| match input.as_ref() {
+            LogicalPlan::Filter(having) => Self::input_aggregate(having.input.as_ref()),
+            _ => None,
+        });
+        let sorts = if let Some(aggregate) = grouped {
             sorts
                 .into_iter()
-                .map(|sort| Self::rewrite_sort_grouping_expr(sort, aggregate))
+                .map(|sort| Self::rewrite_sort_grouping_expr(sort, aggregate, state))
                 .collect::<PlanResult<Vec<_>>>()?
         } else {
             sorts
@@ -395,19 +405,30 @@ impl PlanResolver<'_> {
         }
     }
 
-    fn rewrite_sort_grouping_expr(sort: Sort, aggregate: &Aggregate) -> PlanResult<Sort> {
+    fn rewrite_sort_grouping_expr(
+        sort: Sort,
+        aggregate: &Aggregate,
+        state: &PlanResolverState,
+    ) -> PlanResult<Sort> {
         let Sort {
             expr,
             asc,
             nulls_first,
         } = sort;
         let has_grouping_set = Self::has_grouping_set(&aggregate.group_expr);
-        let grouping_exprs = Self::distinct_grouping_expressions_from_exprs(&aggregate.group_expr);
+        let bits = Self::distinct_grouping_expressions_from_exprs(&aggregate.group_expr);
         let duplicate_sets = has_grouping_set
             && Self::correlation_keeps_grouping(&aggregate.input, &aggregate.group_expr)?
             && Self::has_duplicate_grouping_sets(&aggregate.group_expr)?;
-        let expr =
-            Self::rewrite_grouping_expr(expr, &grouping_exprs, has_grouping_set, duplicate_sets)?;
+        let columns = GroupingColumns {
+            written: state
+                .get_written_grouping(&aggregate.group_expr)
+                .map_or_else(|| bits.clone(), <[Expr]>::to_vec),
+            bits,
+            has_grouping_set,
+            duplicate_sets,
+        };
+        let expr = Self::rewrite_grouping_expr(expr, &columns)?;
         Ok(Sort {
             expr,
             asc,
