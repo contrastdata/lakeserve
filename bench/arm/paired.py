@@ -58,6 +58,10 @@ def main():
     rounds, out, data = int(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3]).resolve()
     arms = dict(a.split("=", 1) for a in sys.argv[4:])
     queries = [q.strip().rstrip(";") for q in workloads.clickbench() if q.strip()]
+    # The files hold EventTime as a number of seconds, as LakeServe's ClickBench entry reads it.
+    for function in ("extract(minute FROM {})", "DATE_TRUNC('minute', {})"):
+        queries = [q.replace(function.format("EventTime"), function.format("CAST(EventTime AS TIMESTAMP)"))
+                   for q in queries]
     servers = []
     with tempfile.TemporaryDirectory() as root:
         try:
@@ -71,6 +75,14 @@ def main():
                            for c in columns]
                 view = f"CREATE TEMPORARY VIEW hits AS SELECT {', '.join(columns)} FROM '{data}/*.parquet'"
                 s.session = s.ask(view)[1]["session"]
+            broken = []
+            for q, sql in enumerate(queries):
+                try:
+                    servers[0].ask(sql)
+                except RuntimeError as e:
+                    broken.append(f"Q{q}: {e}")
+            if broken or len(queries) != 43:
+                sys.exit("\n".join([f"{len(queries)} queries"] + broken))
             differ = answers(servers, queries)
             times = {s.name: [[] for _ in queries] for s in servers}
             rng = random.Random(41)
