@@ -6,6 +6,7 @@ use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::*;
 use datafusion::error::{DataFusionError, Result};
 use datafusion_common::{ScalarValue, exec_err, plan_err};
+use datafusion_expr::function::Hint;
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
@@ -143,28 +144,31 @@ impl ScalarUDFImpl for SparkFromCSV {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // A filter can leave a batch without rows. Like Spark, return no rows without reading
+        // the options, whose values are only checked once there is a row to parse.
+        if args.number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(args.return_type())));
+        }
         let session_timezone = self.session_timezone.to_string();
         let ScalarFunctionArgs { args, .. } = args;
+        // The schema and the options are read once, so they are not repeated for each row.
         make_scalar_function(
             move |inner_args| spark_from_csv_inner(inner_args, session_timezone.as_str()),
-            vec![],
+            vec![Hint::Pad, Hint::AcceptsSingular, Hint::AcceptsSingular],
         )(&args)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         match arg_types {
-            [DataType::Utf8, DataType::Utf8] | [DataType::LargeUtf8, DataType::Utf8] => {
-                Ok(vec![arg_types[0].clone(), arg_types[1].clone()])
-            }
+            [
+                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
+                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
+            ] => Ok(vec![DataType::Utf8, DataType::Utf8]),
             [
                 DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
                 DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8,
                 DataType::Map(_, _),
-            ] => Ok(vec![
-                arg_types[0].clone(),
-                arg_types[1].clone(),
-                arg_types[2].clone(),
-            ]),
+            ] => Ok(vec![DataType::Utf8, DataType::Utf8, arg_types[2].clone()]),
             _ => plan_err!(
                 "`{}` function requires 2 or 3 arguments, got {}",
                 Self::FROM_CSV_NAME,

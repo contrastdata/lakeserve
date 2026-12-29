@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::Array;
+use datafusion::arrow::array::{Array, new_empty_array};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarUDFImpl, Signature, Volatility};
@@ -70,6 +70,11 @@ impl ScalarUDFImpl for RaiseError {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        // Spark raises the error for a row. A filter can leave a batch without rows, for which
+        // `assert_true` still evaluates this call.
+        if args.number_rows == 0 {
+            return Ok(ColumnarValue::Array(new_empty_array(args.return_type())));
+        }
         let ScalarFunctionArgs { args, .. } = args;
         let Ok(arg) = args.one() else {
             return internal_err!("raise_error should only be called with one argument");

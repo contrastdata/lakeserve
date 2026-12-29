@@ -170,6 +170,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `from_json`, `from_csv`, `from_xml`, `to_number` and `try_to_number` no longer fail when a filter
+  leaves a batch without rows. `SELECT from_json(v, 'a INT') FROM t WHERE ...` reported a missing
+  schema string, although the schema was given
+  ([#247](https://github.com/contrastdata/lakeserve/issues/247)).
+
+- `assert_true` and `raise_error` no longer raise an error when a filter leaves no row to raise it
+  for.
+
+- `from_csv` accepts a string column of an Iceberg table. It failed unless the column was cast to
+  `STRING`.
+
 - An aggregation near the server's memory limit no longer spills while the caches still hold
   memory that they can give back. Several of its threads run out of room at the same time, and
   one was refused when another had just made the room that they all needed.
