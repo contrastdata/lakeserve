@@ -3,11 +3,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanBuilder, Int32Array, MapArray, StructArray,
+    Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, Int32Array, MapArray, StructArray,
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{filter, take};
 use datafusion::arrow::datatypes::{DataType, Field, Fields};
+use datafusion::arrow::row::{Row, RowConverter, SortField};
 use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
 use lakeserve_common::spec::{
     ARROW_MAP_FIELD_NAME, ARROW_MAP_KEY_FIELD_NAME, ARROW_MAP_VALUE_FIELD_NAME,
@@ -141,6 +142,9 @@ pub fn map_from_keys_values_offsets_nulls(
     )?))
 }
 
+/// The most entries of a map whose keys are compared with each other to find duplicates.
+const SMALL_MAP: usize = 8;
+
 #[allow(clippy::allow_attributes, clippy::mutable_key_type)]
 pub(crate) fn map_deduplicate_keys(
     flat_keys: &ArrayRef,
@@ -151,24 +155,21 @@ pub(crate) fn map_deduplicate_keys(
     values_nulls: Option<&NullBuffer>,
     last_value_wins: bool,
 ) -> Result<(ArrayRef, ArrayRef, OffsetBuffer<i32>)> {
-    let offsets_len = keys_offsets.len();
-    let mut new_offsets = Vec::with_capacity(offsets_len);
-
-    let mut cur_keys_offset = keys_offsets
-        .first()
-        .map(|offset| *offset as usize)
-        .unwrap_or(0);
-    let mut cur_values_offset = values_offsets
-        .first()
-        .map(|offset| *offset as usize)
-        .unwrap_or(0);
-
+    let mut new_offsets = Vec::with_capacity(keys_offsets.len());
     let mut new_last_offset = 0;
     new_offsets.push(new_last_offset);
 
-    let mut keys_mask_builder = BooleanBuilder::new();
-    let mut value_indices = Vec::new();
-    let mut key_to_output_index: HashMap<ScalarValue, usize> = HashMap::new();
+    let first = |offsets: &[i32]| offsets.first().map_or(0, |offset| *offset as usize);
+    let mut cur_keys_offset = first(keys_offsets);
+    let mut cur_values_offset = first(values_offsets);
+
+    let keys = RowConverter::new(vec![SortField::new(flat_keys.data_type().clone())])?
+        .convert_columns(std::slice::from_ref(flat_keys))?;
+    // The keys of a sliced array start after its first ones, and end before its last ones.
+    let mut keys_mask = BooleanBufferBuilder::new(flat_keys.len());
+    keys_mask.append_n(cur_keys_offset, false);
+    let mut value_indices = Vec::<i32>::new();
+    let mut key_to_output_index: HashMap<Row, usize> = HashMap::new();
     for (row_idx, (next_keys_offset, next_values_offset)) in keys_offsets
         .iter()
         .zip(values_offsets.iter())
@@ -188,34 +189,53 @@ pub(crate) fn map_deduplicate_keys(
                 );
             }
             key_to_output_index.clear();
+            let row_start = value_indices.len();
+            // The keys of a small map are compared with each other, which is cheaper than hashing.
+            let hashed = num_keys_entries > SMALL_MAP;
+            let mut row_keys = [0_usize; SMALL_MAP];
             for entry_index in 0..num_keys_entries {
-                let key = ScalarValue::try_from_array(flat_keys, cur_keys_offset + entry_index)?
-                    .compacted();
+                let key_index = cur_keys_offset + entry_index;
+                if flat_keys.is_null(key_index) {
+                    return exec_err!("[NULL_MAP_KEY] Cannot use null as map key.");
+                }
+                let key = keys.row(key_index);
                 let value_index = (cur_values_offset + entry_index) as i32;
-
-                if let Some(&output_index) = key_to_output_index.get(&key) {
+                let output_index = match hashed {
+                    true => key_to_output_index.get(&key).copied(),
+                    false => row_keys[..value_indices.len() - row_start]
+                        .iter()
+                        .position(|&other| keys.row(other) == key)
+                        .map(|other| row_start + other),
+                };
+                if let Some(output_index) = output_index {
                     if last_value_wins {
                         value_indices[output_index] = value_index;
-                        keys_mask_builder.append_value(false);
+                        keys_mask.append(false);
                         continue;
                     }
+                    let key = ScalarValue::try_from_array(flat_keys, key_index)?;
                     return exec_err!(
                         "[DUPLICATED_MAP_KEY] Duplicate map key {key} was found. To allow duplicate keys, set `spark.sql.mapKeyDedupPolicy` to `LAST_WIN`."
                     );
                 }
-                keys_mask_builder.append_value(true);
-                key_to_output_index.insert(key, value_indices.len());
+                keys_mask.append(true);
+                if hashed {
+                    key_to_output_index.insert(key, value_indices.len());
+                } else {
+                    row_keys[value_indices.len() - row_start] = key_index;
+                }
                 value_indices.push(value_index);
                 new_last_offset += 1;
             }
         } else {
-            keys_mask_builder.append_n(num_keys_entries, false);
+            keys_mask.append_n(num_keys_entries, false);
         }
         new_offsets.push(new_last_offset);
         cur_keys_offset += num_keys_entries;
         cur_values_offset += num_values_entries;
     }
-    let keys_mask = keys_mask_builder.finish();
+    keys_mask.append_n(flat_keys.len() - keys_mask.len(), false);
+    let keys_mask = BooleanArray::new(keys_mask.finish(), None);
     let needed_keys = filter(flat_keys, &keys_mask)?;
     let needed_values = take(flat_values, &Int32Array::from(value_indices), None)?;
     let offsets = OffsetBuffer::new(new_offsets.into());

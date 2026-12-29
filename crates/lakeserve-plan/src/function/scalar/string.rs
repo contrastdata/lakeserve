@@ -44,7 +44,7 @@ use lakeserve_function::scalar::string::spark_to_char::SparkToChar;
 use lakeserve_function::scalar::string::spark_to_number::SparkToNumber;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{ScalarFunction, ScalarFunctionInput, require_constant};
 use crate::function::scalar::datetime::date_format;
 use crate::function::scalar::lambda::lambda_with_fresh_parameter;
 
@@ -495,7 +495,10 @@ fn try_validate_utf8(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 }
 
 fn is_valid_utf8(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    Ok(try_validate_utf8(input)?.is_not_null())
+    // NULL for a NULL, which `try_validate_utf8` also returns for a string that is not valid.
+    let value = input.arguments.clone().one()?;
+    let valid = try_validate_utf8(input)?.is_not_null();
+    Ok(when(value.is_not_null(), valid).end()?)
 }
 
 fn in_str_str_out_bool(
@@ -549,7 +552,7 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             match scalar.try_as_str() {
                 Some(Some(name)) => match name.trim().to_lowercase().as_str() {
                     "base64" => Ok(ScalarUDF::from(SparkBase64::new()).call(vec![value])),
-                    "hex" => Ok(math_fn::hex(value)),
+                    "hex" => Ok(math_fn::hex(cast(value, DataType::Binary))),
                     "utf-8" => Ok(ScalarUDF::from(SparkDecode::new()).call(vec![value, format])),
                     invalid => Err(PlanError::invalid(format!(
                         "to_char: the value of the `format` parameter expects one of binary formats 'base64', 'hex', 'utf-8', but got '{invalid}'"
@@ -564,6 +567,7 @@ fn to_char(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             }
         }
         _ => {
+            require_constant("to_char", "format", Some(&format))?;
             let ansi_mode = function_context.plan_config.ansi_mode;
             Ok(ScalarUDF::from(SparkToChar::new(ansi_mode)).call(vec![value, format]))
         }

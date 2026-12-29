@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Duration, NaiveDate, Offset, TimeZone};
 use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::array::{AsArray, PrimitiveArray};
+use datafusion::arrow::array::{AsArray, PrimitiveArray, new_null_array};
+use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{DataType, FieldRef, TimeUnit, TimestampMicrosecondType};
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, internal_err};
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
@@ -11,6 +12,8 @@ use datafusion_expr::{
 };
 use datafusion_functions::datetime::date_trunc::DateTruncFunc;
 use lakeserve_common::utils::datetime::{MICROS_PER_DAY, MICROS_PER_HOUR};
+
+use crate::functions_utils::evaluate_by_name;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkDateTrunc {
@@ -54,6 +57,24 @@ impl ScalarUDFImpl for SparkDateTrunc {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if let [ColumnarValue::Array(units), value] = args.args.as_slice() {
+            let value = value.to_array(args.number_rows)?;
+            let data_type = args.return_field.data_type();
+            let truncated = evaluate_by_name(units, data_type, |unit, rows| {
+                if !UNITS.iter().any(|known| known.eq_ignore_ascii_case(unit)) {
+                    return Ok(new_null_array(data_type, rows.len()));
+                }
+                let unit = ScalarValue::Utf8(Some(unit.to_string()));
+                let value = take(&value, rows, None)?;
+                self.invoke_with_args(ScalarFunctionArgs {
+                    args: vec![ColumnarValue::Scalar(unit), ColumnarValue::Array(value)],
+                    number_rows: rows.len(),
+                    ..args.clone()
+                })?
+                .into_array(rows.len())
+            })?;
+            return Ok(ColumnarValue::Array(truncated));
+        }
         // DataFusion truncates a value with a time zone to an hour or longer in nanoseconds, which
         // fail out of 1677-2262. Time zones have constant offsets there in the zone tables (local
         // mean time before 1677, the last offset after 2099), with which those values truncate.
@@ -128,6 +149,20 @@ impl ScalarUDFImpl for SparkDateTrunc {
         self.inner.documentation()
     }
 }
+
+/// The units of a column of them. Spark returns NULL for another one.
+const UNITS: [&str; 10] = [
+    "microsecond",
+    "millisecond",
+    "second",
+    "minute",
+    "hour",
+    "day",
+    "week",
+    "month",
+    "quarter",
+    "year",
+];
 
 /// The units of `date_trunc` that DataFusion truncates in nanoseconds for a value with a time zone.
 #[derive(Debug, Clone, Copy)]

@@ -3,8 +3,13 @@ use std::sync::Arc;
 /// [Credit]: <https://github.com/datafusion-contrib/datafusion-variant/blob/main/src/variant_get.rs>
 use arrow_schema::{ArrowError, DataType, Field, FieldRef};
 use chumsky::prelude::*;
+use datafusion::arrow::array::{Array, ArrayRef};
+use datafusion::arrow::compute::kernels::zip::zip;
+use datafusion::arrow::compute::{CastOptions, cast, cast_with_options, is_null, take};
 use datafusion::arrow::datatypes::TimeUnit;
-use datafusion_common::{Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err,
+};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
@@ -13,6 +18,7 @@ use parquet_variant::{VariantPath, VariantPathElement};
 use parquet_variant_compute::{GetOptions, VariantType, variant_get};
 
 use crate::error::{generic_exec_err, invalid_arg_count_exec_err, unsupported_data_type_exec_err};
+use crate::functions_utils::evaluate_by_name;
 use crate::scalar::variant::utils::helper::{try_field_as_variant_array, try_parse_string_scalar};
 
 /// Converts a scalar type-hint value to an Arrow [`FieldRef`].
@@ -84,158 +90,104 @@ fn return_field_for_variant_get(name: &str, args: &ReturnFieldArgs) -> Result<Fi
 }
 
 /// Shared invoke logic for `variant_get` / `try_variant_get`.
-///
-/// Handles both scalar and array variant inputs (path is always scalar in Spark).
-/// Based on datafusion-variant's `invoke_variant_get` pattern.
 fn invoke_variant_get(args: ScalarFunctionArgs, name: &str, safe: bool) -> Result<ColumnarValue> {
     let variant_field = args
         .arg_fields
         .first()
         .ok_or_else(|| exec_datafusion_err!("expected argument field type"))?;
-
     try_field_as_variant_array(variant_field.as_ref())?;
 
-    // Extract path string (must be scalar/constant)
-    let path_str = match args.args.get(1) {
-        Some(ColumnarValue::Scalar(scalar)) => match try_parse_string_scalar(scalar)? {
-            Some(s) => s.clone(),
-            None => return Err(generic_exec_err(name, "path must be a non-null string")),
-        },
-        _ => return Err(generic_exec_err(name, "path must be a constant string")),
-    };
-
     // The type hint is optional: the 2-arg form returns a variant.
-    let type_str = if args.args.len() >= 3 {
-        match &args.args[2] {
-            ColumnarValue::Scalar(scalar) => {
-                try_parse_string_scalar(scalar)?.map(|s| s.to_string())
-            }
-            _ => return Err(generic_exec_err(name, "type must be a constant string")),
+    let data_type = match args.args.get(2) {
+        Some(ColumnarValue::Scalar(scalar)) => try_parse_string_scalar(scalar)?
+            .map(|name| spark_type_to_arrow(name))
+            .transpose()?,
+        Some(ColumnarValue::Array(_)) => {
+            return Err(generic_exec_err(name, "type must be a constant string"));
         }
-    } else {
-        None
+        None => None,
     };
 
+    let variants = match (&args.args[0], &args.args[1]) {
+        (ColumnarValue::Array(variants), _) => Arc::clone(variants),
+        (ColumnarValue::Scalar(variant), ColumnarValue::Array(paths)) => {
+            variant.to_array_of_size(paths.len())?
+        }
+        (ColumnarValue::Scalar(variant), ColumnarValue::Scalar(_)) => variant.to_array()?,
+    };
+    let values = match &args.args[1] {
+        ColumnarValue::Scalar(path) => {
+            let path = try_parse_string_scalar(path)?
+                .ok_or_else(|| generic_exec_err(name, "path must be a non-null string"))?;
+            get_path(&variants, path, data_type.as_ref(), name, safe)?
+        }
+        ColumnarValue::Array(paths) => {
+            evaluate_by_name(paths, args.return_field.data_type(), |path, rows| {
+                let variants = take(&variants, rows, None)?;
+                get_path(&variants, path, data_type.as_ref(), name, safe)
+            })?
+        }
+    };
+    if let [ColumnarValue::Scalar(_), ColumnarValue::Scalar(_), ..] = args.args.as_slice() {
+        return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+            &values, 0,
+        )?));
+    }
+    Ok(ColumnarValue::Array(values))
+}
+
+/// The value at `path` of each variant, as a `data_type` or as a variant.
+fn get_path(
+    variants: &ArrayRef,
+    path: &str,
+    data_type: Option<&DataType>,
+    name: &str,
+    safe: bool,
+) -> Result<ArrayRef> {
     // Parse and validate the Spark path expression into a parquet-variant path.
-    let variant_path = spark_path_to_variant_path(&path_str, name)?;
-
-    // Resolve the target type.
-
-    // For Decimal/Timestamp, parquet-variant doesn't support direct extraction,
-    // so we extract as an intermediate type and then cast.
-    // Decimal: extract as Float64 then cast (loses precision beyond ~15 digits;
-    //   a more precise approach would be String→Decimal parsing).
-    // Timestamp: extract as Utf8 then cast (preserves full precision).
-    let final_type = type_str.as_deref().map(spark_type_to_arrow).transpose()?;
-    let (extract_field, needs_post_cast) = match &final_type {
-        Some(DataType::Decimal128(_, _)) => (
-            Some(Arc::new(Field::new(name, DataType::Float64, true))),
-            true,
-        ),
-        Some(DataType::Timestamp(_, _)) => {
-            (Some(Arc::new(Field::new(name, DataType::Utf8, true))), true)
-        }
-        Some(dt) => (Some(Arc::new(Field::new(name, dt.clone(), true))), false),
-        None => (None, false),
+    let path = spark_path_to_variant_path(path, name)?;
+    let cast_options = CastOptions {
+        safe,
+        ..Default::default()
     };
-
-    // Build options
-    let mut options = build_get_options(variant_path.clone(), &extract_field);
-    if safe {
-        options = options.with_cast_options(datafusion::arrow::compute::CastOptions {
-            safe: true,
-            ..Default::default()
-        });
+    let get = |data_type: Option<DataType>| {
+        let field = data_type.map(|data_type| Arc::new(Field::new(name, data_type, true)));
+        let mut options = build_get_options(path.clone(), &field);
+        if safe {
+            options = options.with_cast_options(cast_options.clone());
+        }
+        variant_get(variants, options)
+            .map_err(|e| DataFusionError::Execution(format!("{name}: {e}")))
+    };
+    let Some(data_type) = data_type else {
+        // 2-arg form: convert BinaryView to Binary for PySpark compatibility.
+        let fields = vec![
+            Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, true),
+            variant_metadata_field(DataType::Binary, false),
+        ];
+        return Ok(cast(&get(None)?, &DataType::Struct(fields.into()))?);
+    };
+    // parquet-variant cannot extract a decimal or a timestamp, which are cast from another type.
+    // Decimal: from Float64, which loses precision beyond ~15 digits.
+    // Timestamp: from Utf8, which preserves the full precision.
+    let extracted = match data_type {
+        DataType::Decimal128(_, _) => DataType::Float64,
+        DataType::Timestamp(_, _) => DataType::Utf8,
+        other => other.clone(),
+    };
+    let values = get(Some(extracted.clone()))?;
+    if &extracted != data_type {
+        return Ok(cast_with_options(&values, data_type, &cast_options)?);
     }
-
-    // A scalar is expanded to a single-element array.
-    let variant_arr = match &args.args[0] {
-        ColumnarValue::Array(arr) => arr.clone(),
-        ColumnarValue::Scalar(s) => s.to_array()?,
-    };
-
-    // Execute
-    let result = variant_get(&variant_arr, options)
-        .map_err(|e| datafusion_common::DataFusionError::Execution(format!("{name}: {e}")))?;
-
-    // Fallback: if extracting as numeric type returned all NULLs,
-    // try extracting as Boolean and cast (Spark casts true→1, false→0)
-    let result = if !needs_post_cast && result.null_count() == result.len() && !result.is_empty() {
-        if let Some(ref dt) = final_type {
-            if dt.is_integer() {
-                let bool_field = Some(Arc::new(Field::new(name, DataType::Boolean, true)));
-                let bool_options = build_get_options(variant_path.clone(), &bool_field);
-                let bool_result = variant_get(&variant_arr, bool_options).map_err(|e| {
-                    datafusion_common::DataFusionError::Execution(format!("{name}: {e}"))
-                })?;
-                if bool_result.null_count() < bool_result.len() {
-                    if safe {
-                        datafusion::arrow::compute::cast_with_options(
-                            &bool_result,
-                            dt,
-                            &datafusion::arrow::compute::CastOptions {
-                                safe: true,
-                                ..Default::default()
-                            },
-                        )?
-                    } else {
-                        datafusion::arrow::compute::cast(&bool_result, dt)?
-                    }
-                } else {
-                    result
-                }
-            } else {
-                result
-            }
-        } else {
-            result
+    // Spark reads true as 1 and false as 0.
+    if data_type.is_integer() && values.null_count() > 0 {
+        let booleans = get(Some(DataType::Boolean))?;
+        if booleans.null_count() < booleans.len() {
+            let numbers = cast_with_options(&booleans, data_type, &cast_options)?;
+            return Ok(zip(&is_null(&values)?, &numbers, &values)?);
         }
-    } else {
-        result
-    };
-
-    // Post-cast for types parquet-variant can't extract directly
-    // Use safe cast for try_variant_get to return NULL instead of error
-    let result = if needs_post_cast {
-        if let Some(ref dt) = final_type {
-            if safe {
-                datafusion::arrow::compute::cast_with_options(
-                    &result,
-                    dt,
-                    &datafusion::arrow::compute::CastOptions {
-                        safe: true,
-                        ..Default::default()
-                    },
-                )?
-            } else {
-                datafusion::arrow::compute::cast(&result, dt)?
-            }
-        } else {
-            result
-        }
-    } else if type_str.is_none() {
-        // 2-arg form: convert BinaryView→Binary for PySpark compatibility
-        datafusion::arrow::compute::cast(
-            &result,
-            &DataType::Struct(
-                vec![
-                    Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, true),
-                    variant_metadata_field(DataType::Binary, false),
-                ]
-                .into(),
-            ),
-        )?
-    } else {
-        result
-    };
-
-    // If input was scalar, return scalar
-    if matches!(&args.args[0], ColumnarValue::Scalar(_)) {
-        let scalar = ScalarValue::try_from_array(&result, 0)?;
-        Ok(ColumnarValue::Scalar(scalar))
-    } else {
-        Ok(ColumnarValue::Array(result))
     }
+    Ok(values)
 }
 
 /// Spark-compatible `variant_get(variant, path, type)` / `try_variant_get` function.

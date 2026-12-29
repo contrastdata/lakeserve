@@ -146,7 +146,7 @@ async fn plan(tables: &Tables, statement: &str, found: &mut BTreeSet<String>) ->
 }
 
 /// The statements that the description of function \`name\` gives as examples.
-async fn examples(tables: &Tables, name: &str) -> Result<Vec<String>> {
+pub(super) async fn examples(tables: &Tables, name: &str) -> Result<Vec<String>> {
     let described = format!("DESCRIBE FUNCTION EXTENDED `{name}`");
     let description = rows_of(&tables.sql(&described).await?)?.join("\n");
     let mut statements = vec![];

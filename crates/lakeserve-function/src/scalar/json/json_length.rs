@@ -104,17 +104,7 @@ fn jiter_json_length(opt_json: Option<&str>, path: &[JsonPath]) -> Result<u64, G
                 }
                 Ok(length)
             }
-            Peek::Object => {
-                let mut opt_key = jiter.known_object()?;
-
-                let mut length: u64 = 0;
-                while opt_key.is_some() {
-                    jiter.next_skip()?;
-                    length += 1;
-                    opt_key = jiter.next_key()?;
-                }
-                Ok(length)
-            }
+            // As in Spark, only an array has a length.
             _ => get_err!(),
         }
     } else {

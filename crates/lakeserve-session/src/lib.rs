@@ -35,6 +35,7 @@ mod tests {
     use lakeserve_sql_analyzer::statement::from_ast_statement;
     use lakeserve_system_store::catalog::SystemCatalog;
 
+    mod batch_shapes;
     mod column_groups;
     mod computed_nans;
     mod copy_on_write;

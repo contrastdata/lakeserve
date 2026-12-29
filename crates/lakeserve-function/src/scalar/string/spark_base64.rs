@@ -298,29 +298,39 @@ fn encode_spark_base64_array<'a, O: OffsetSizeTrait>(
     builder.finish()
 }
 
+/// Decodes as Java's MIME decoder, which skips the characters that are not in the alphabet.
 fn decode_spark_base64(value: &str) -> Result<Vec<u8>> {
-    let bytes = value.as_bytes();
-    match SPARK_BASE64_DECODE.decode(bytes) {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            if bytes.iter().any(|byte| !is_spark_base64_byte(*byte)) {
-                let filtered_bytes: Vec<u8> = bytes
-                    .iter()
-                    .copied()
-                    .filter(|byte| is_spark_base64_byte(*byte))
-                    .collect();
-                SPARK_BASE64_DECODE
-                    .decode(filtered_bytes.as_slice())
-                    .map_err(|e| exec_datafusion_err!("Spark `unbase64`: {e}"))
-            } else {
-                Err(exec_datafusion_err!("Spark `unbase64`: {error}"))
-            }
-        }
-    }
+    decode_base64(value)
+        .or_else(|| {
+            let known: String = value.chars().filter(|c| is_spark_base64_char(*c)).collect();
+            decode_base64(&known)
+        })
+        .ok_or_else(|| exec_datafusion_err!("Spark `unbase64`: '{value}' is not valid base64"))
 }
 
-fn is_spark_base64_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+/// Decodes as `to_binary`, which only skips whitespace.
+pub(crate) fn decode_strict_base64(value: &str) -> Option<Vec<u8>> {
+    decode_base64(value).or_else(|| {
+        value
+            .contains(char::is_whitespace)
+            .then(|| value.split_whitespace().collect::<String>())
+            .and_then(|value| decode_base64(&value))
+    })
+}
+
+/// Decodes text without any other characters. The padding can be left out, but not be partial.
+fn decode_base64(value: &str) -> Option<Vec<u8>> {
+    let digits = value.trim_end_matches('=');
+    if digits.len() < value.len()
+        && (!value.len().is_multiple_of(4) || value.len() - digits.len() > 2)
+    {
+        return None;
+    }
+    SPARK_BASE64_DECODE.decode(digits).ok()
+}
+
+fn is_spark_base64_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
 }
 
 fn decode_spark_base64_array<'a, O: OffsetSizeTrait>(

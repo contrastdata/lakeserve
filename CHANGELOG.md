@@ -195,6 +195,30 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   options used the options of the first row for every row of a batch. They are refused when the
   query is planned, as in Spark.
 
+- `to_char` with a column of formats used the first one for every row of a batch. It is refused when
+  the query is planned, as in Spark.
+
+- `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
+  It is 1 or 0 for each row.
+
+- `date_trunc`, `sha2`, `encode`, `decode` and `variant_get` accept a column for the unit, length,
+  character set or path. `sha2` with another length is NULL.
+
+- One value that `try_to_binary` could not read made it return NULL for every row of its batch.
+
+- `to_number` and `try_to_number` check the text against the format as Spark does, and return the
+  decimal type of the format.
+
+- `parse_url` and `try_parse_url` return the parts of a URL as they are written, as Spark does.
+  They lowered the case of the host, resolved `..`, left out a default port, returned no path for
+  `/` and decoded the parameters of a query. A NULL parameter name returned the whole query.
+
+- `unhex`, `conv`, `str_to_map`, `array_except`, `array_union`, `array_intersect` and
+  `arrays_overlap` failed on some string or array columns of a table, though they worked on
+  literals, and so did `to_char` with `hex`, `st_geogfromwkb` and `st_geomfromwkb` on BINARY
+  columns. `json_array_length` of an object, `is_valid_utf8` of a NULL and `array_insert` at a NULL
+  position are NULL.
+
 - `from_json`, `from_csv`, `from_xml`, `to_number` and `try_to_number` no longer fail when a filter
   leaves a batch without rows. `SELECT from_json(v, 'a INT') FROM t WHERE ...` reported a missing
   schema string, although the schema was given
