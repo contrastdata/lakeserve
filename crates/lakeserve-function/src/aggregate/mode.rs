@@ -10,13 +10,15 @@ use datafusion::arrow::array::{
     Array, ArrayAccessor, ArrayIter, ArrayRef, ArrowPrimitiveType, AsArray,
 };
 use datafusion::arrow::datatypes::{
-    ArrowNativeType, DataType, Date32Type, Date64Type, Field, FieldRef, Float16Type, Float32Type,
-    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Time32MillisecondType,
-    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowNativeType, DataType, Date32Type, Date64Type, Decimal128Type, DurationMicrosecondType,
+    Field, FieldRef, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+    Time64NanosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use datafusion::common::cast::{as_list_array, as_primitive_array, as_string_array};
+use datafusion::common::cast::{
+    as_boolean_array, as_list_array, as_primitive_array, as_string_array,
+};
 use datafusion::common::{exec_err, not_impl_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -119,6 +121,14 @@ impl AggregateUDFImpl for ModeFunction {
                 data_type, tie_break,
             )),
 
+            DataType::Decimal128(..) => Box::new(PrimitiveModeAccumulator::<Decimal128Type>::new(
+                data_type, tie_break,
+            )),
+            DataType::Duration(TimeUnit::Microsecond) => {
+                Box::new(PrimitiveModeAccumulator::<DurationMicrosecondType>::new(
+                    data_type, tie_break,
+                ))
+            }
             DataType::Date32 => Box::new(PrimitiveModeAccumulator::<Date32Type>::new(
                 data_type, tie_break,
             )),
@@ -177,6 +187,7 @@ impl AggregateUDFImpl for ModeFunction {
             DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {
                 Box::new(BytesModeAccumulator::new(data_type, tie_break))
             }
+            DataType::Boolean => Box::new(BooleanModeAccumulator::new(tie_break)),
             _ => {
                 return not_impl_err!("Unsupported data type: {:?} for mode function", data_type);
             }
@@ -573,6 +584,91 @@ where
             }
         }
 
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct BooleanModeAccumulator {
+    value_counts: IndexMap<bool, i64>,
+    tie_break: TieBreak,
+}
+
+impl BooleanModeAccumulator {
+    fn new(tie_break: TieBreak) -> Self {
+        Self {
+            value_counts: IndexMap::new(),
+            tie_break,
+        }
+    }
+
+    fn add(&mut self, value: bool, count: usize) {
+        if count > 0 {
+            *self.value_counts.entry(value).or_insert(0) += count as i64;
+        }
+    }
+}
+
+impl Accumulator for BooleanModeAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let array = as_boolean_array(&values[0])?;
+        // The values are kept in the order first seen.
+        if let Some(first) = array.iter().flatten().next() {
+            for value in [first, !first] {
+                let count = if value {
+                    array.true_count()
+                } else {
+                    array.false_count()
+                };
+                self.add(value, count);
+            }
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let mode = match self.tie_break {
+            // `Boolean.hashCode`.
+            TieBreak::Any => {
+                spark_mode(&self.value_counts, |value| if *value { 1231 } else { 1237 })
+            }
+            TieBreak::Lowest | TieBreak::Highest => {
+                let last = self.tie_break == TieBreak::Highest;
+                (self.value_counts.iter())
+                    .max_by_key(|(value, count)| (**count, **value == last))
+                    .map(|(value, _)| *value)
+            }
+        };
+        Ok(ScalarValue::Boolean(mode))
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self) + self.value_counts.capacity() * size_of::<(bool, i64)>()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let (values, counts): (Vec<_>, Vec<_>) = (self.value_counts.iter())
+            .map(|(value, count)| (ScalarValue::from(*value), ScalarValue::from(*count)))
+            .unzip();
+        Ok(vec![
+            ScalarValue::List(ScalarValue::new_list_nullable(&values, &DataType::Boolean)),
+            ScalarValue::List(ScalarValue::new_list_nullable(&counts, &DataType::Int64)),
+        ])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let (values, counts) = (as_list_array(&states[0])?, as_list_array(&states[1])?);
+        for (values, counts) in values.iter().zip(counts.iter()) {
+            let (Some(values), Some(counts)) = (values, counts) else {
+                continue;
+            };
+            let counts = as_primitive_array::<Int64Type>(&counts)?;
+            for (value, count) in as_boolean_array(&values)?.iter().zip(counts) {
+                if let (Some(value), Some(count)) = (value, count) {
+                    self.add(value, count as usize);
+                }
+            }
+        }
         Ok(())
     }
 }

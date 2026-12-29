@@ -170,6 +170,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
+
+- `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
+
+- `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
+
+- `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
+  or another expression as their default.
+
 - A server short of memory with some twenty or more queries running could panic while it chose
   which of them to take memory back from, failing the query that asked. If the memory governor's
   own thread panicked, the server ran without it until it was restarted.
