@@ -20,7 +20,7 @@ use datafusion::arrow::datatypes::{
 use datafusion::common::cast::{
     as_binary_array, as_boolean_array, as_list_array, as_primitive_array, as_string_array,
 };
-use datafusion::common::{exec_err, not_impl_err};
+use datafusion::common::{exec_err, not_impl_err, plan_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
@@ -90,6 +90,17 @@ impl AggregateUDFImpl for ModeFunction {
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         Ok(arg_types[0].clone())
+    }
+
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let Some(value) = arg_fields.first() else {
+            return plan_err!("mode takes the values to count");
+        };
+        // The value's metadata carries Spark's interval qualifiers, which the result keeps.
+        Ok(Arc::new(
+            Field::new(self.name(), value.data_type().clone(), self.is_nullable())
+                .with_metadata(value.metadata().clone()),
+        ))
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
