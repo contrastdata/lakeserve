@@ -609,6 +609,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the session's 300 or so options as text to tell its results from those under other options. It now
   uses the fingerprint of them that the server keeps.
 
+- `ORDER BY ... LIMIT` takes less time where rows arrive in about the opposite of the wanted order,
+  such as the latest rows of a log that was written in time order.
+
+- Text searches that match many scattered rows take less time. A scan found the pages that hold
+  those rows once for every run of neighbouring rows, and now finds them once. Where it reads
+  string columns of few distinct values, it looks up the values of the matching rows only.
+
+- `COUNT(*)` grouped by one string column takes less time where a batch of rows holds at most four
+  distinct values, such as the severity of a log.
+
 - Joins with a large table take less CPU time on x86-64 servers that have AVX2, as nearly all do.
   Scans check each row's join key against a small filter of the other side's keys, which took
   about a sixth of the CPU time of a TPC-H run and now takes a third of that. On one server,
