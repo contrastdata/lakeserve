@@ -138,18 +138,6 @@ where
             })?;
             let actual = expected.clone().map(&f);
             if expected != actual {
-                for (e, g) in expected
-                    .tests
-                    .iter()
-                    .zip(&actual.tests)
-                    .filter(|(e, g)| e != g)
-                {
-                    println!(
-                        "TEMPORARY {:?}\nGOT {:?}",
-                        serde_json::to_string(e).ok(),
-                        serde_json::to_string(g).ok()
-                    );
-                }
                 Err(error(format!(
                     "The test data from {} is not up-to-date. Please run 'env {}=1 cargo test' to save the updates.",
                     path.display(),
