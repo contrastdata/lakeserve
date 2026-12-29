@@ -493,6 +493,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   workers](docs/cluster.md#extension-operators). A scan defines the units of work that
   the planner must keep together.
 
+- `ORDER BY ... LIMIT` over Parquet files with small pages, such as those of Iceberg tables with a
+  [text index](docs/iceberg.md#text-indexes), reads the columns it only returns for the rows it
+  keeps more often. The choice counted on pages of 20,000 rows, and now takes the number of pages
+  from the files' footers. See `lakeserve.optimizer.late_materialization_min_bytes` in
+  [SQL settings](docs/sql-settings.md).
+
 - [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
