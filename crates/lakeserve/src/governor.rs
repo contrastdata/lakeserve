@@ -7,9 +7,10 @@
 //!
 //! Past the budget an operator that can spill is refused, scans' reads wait at the scan gate,
 //! and an operator that cannot spill may grow up to the hard limit. Above the hard limit all
-//! growth is refused (light queries aside, see `lakeserve_execution::memory_pool`) that the caches
-//! below cannot make room for, and freed memory goes back to the OS at once; if the process stays above it, the query that holds the
-//! most is cancelled, which fails it as out of memory so that it may run again alone.
+//! growth is refused (light queries aside, see `lakeserve_execution::memory_pool`), unless the
+//! caches make room for it within the budget, and freed memory goes back to the OS at once; if
+//! the process stays above it, the query that holds the most is cancelled, which fails it as out
+//! of memory so that it may run again alone.
 //!
 //! The governor's thread wakes as the allocator's count crosses the gate's level or the hard
 //! limit, either way, and every tick otherwise.
