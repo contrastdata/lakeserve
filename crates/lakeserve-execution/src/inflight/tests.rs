@@ -9,8 +9,12 @@ use super::*;
 use crate::test_source::{Source, batch};
 
 fn directory() -> Arc<Flights> {
+    directory_with_mode(InflightMode::Exact)
+}
+
+fn directory_with_mode(mode: InflightMode) -> Arc<Flights> {
     Flights::new(InflightConfig {
-        mode: InflightMode::Exact,
+        mode,
         ..Default::default()
     })
     .unwrap()
@@ -331,6 +335,7 @@ fn tiny_inputs_skip_fingerprinting() {
 
     use crate::options::default_session_options;
 
+    let book = directory_with_mode(InflightMode::Compatible);
     let visits = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&visits);
     let fingerprints = PlanFingerprints::new(Fingerprint::from_bytes([0; 16]), move |_, _| {
@@ -341,14 +346,7 @@ fn tiny_inputs_skip_fingerprinting() {
         SessionConfig::from(default_session_options()).with_extension(Arc::new(fingerprints));
     let check = |rows| {
         let plan = grouped_scan(1, rows, "s3://bucket", AggregateMode::Single);
-        Shape::of(
-            &plan,
-            &config,
-            "user",
-            false,
-            MAX_OUTPUT,
-            InflightMode::Compatible,
-        )
+        Shape::of(&plan, &config, "user", false, MAX_OUTPUT, &book)
     };
     assert!(check(65_535).is_none());
     let small = visits.load(Relaxed);
@@ -356,6 +354,7 @@ fn tiny_inputs_skip_fingerprinting() {
     let large = visits.load(Relaxed) - small;
     assert_eq!(small, 0);
     assert!(large > 0);
+    assert!(lock(&book.salts.0).is_empty());
 }
 
 #[test]
@@ -366,6 +365,7 @@ fn compatible_identity_does_not_depend_on_the_query_cache() {
 
     use crate::options::default_session_options;
 
+    let book = directory_with_mode(InflightMode::Compatible);
     let options = default_session_options();
     let plain = SessionConfig::from(options);
     let cached = plain
@@ -373,17 +373,10 @@ fn compatible_identity_does_not_depend_on_the_query_cache() {
         .with_extension(Arc::new(query_fingerprints(plain.options())));
     let key = |config: &SessionConfig| {
         let plan = grouped_scan(1, 1_000_000, "s3://bucket", AggregateMode::Single);
-        Shape::of(
-            &plan,
-            config,
-            "user",
-            false,
-            MAX_OUTPUT,
-            InflightMode::Compatible,
-        )
-        .unwrap()
+        Shape::of(&plan, config, "user", false, MAX_OUTPUT, &book).unwrap()
     };
     let a = key(&plain);
+    assert_eq!(a.exact, key(&plain).exact);
     let b = key(&cached);
     assert_eq!(a.exact, b.exact);
     assert!(a.covers(&b).is_some());
@@ -407,17 +400,11 @@ fn identity_includes_the_reader_snapshot_and_execution_scope() {
 
     use crate::options::default_session_options;
 
+    let book = directory();
     let config = SessionConfig::from(default_session_options());
     let key = |user, snapshot, background, url: &str, mode| {
         let plan = grouped_scan(snapshot, 1_000_000, url, mode);
-        Shape::of(
-            &plan,
-            &config,
-            user,
-            background,
-            MAX_OUTPUT,
-            InflightMode::Exact,
-        )
+        Shape::of(&plan, &config, user, background, MAX_OUTPUT, &book)
     };
     let single = AggregateMode::Single;
     let url = "s3://bucket";
@@ -485,4 +472,92 @@ async fn concurrent_finish_and_cancellation_do_not_mix_runs() {
         assert_eq!(pool.reserved(), 0);
         assert!(lock(&book.directory).open.is_empty());
     }
+}
+
+#[test]
+fn remembered_options_are_weak_and_mutation_invalidates_them() {
+    use datafusion::prelude::SessionConfig;
+
+    use crate::options::default_session_options;
+
+    let salts = Salts::default();
+    let mut config = SessionConfig::from(default_session_options());
+    let before = Arc::downgrade(config.options());
+    let _ = salts.for_query(config.options());
+    let _ = salts.for_query(config.clone().options());
+    assert_eq!(lock(&salts.0).len(), 1);
+    config
+        .options_mut()
+        .set("datafusion.execution.time_zone", "+08:00")
+        .unwrap();
+    assert!(before.upgrade().is_none());
+    let _ = salts.for_query(config.options());
+    let entries = lock(&salts.0);
+    assert_eq!(entries.len(), 1);
+    assert!(std::ptr::eq(
+        entries[0].0.as_ptr(),
+        Arc::as_ptr(config.options())
+    ));
+    let after = Arc::downgrade(config.options());
+    drop(config);
+    assert!(after.upgrade().is_none());
+}
+
+#[test]
+fn foreign_options_and_contended_salt_lookups_bypass_the_memo() {
+    use datafusion::common::extensions_options;
+    use datafusion::config::ConfigExtension;
+    use datafusion::physical_plan::aggregates::AggregateMode;
+
+    use crate::options::default_session_options;
+    extensions_options! {
+        struct Extra {
+            flag: bool, default = false
+        }
+    }
+    impl ConfigExtension for Extra {
+        const PREFIX: &'static str = "extra";
+    }
+
+    let salts = Salts::default();
+    let plan = grouped_scan(1, 1_000_000, "s3://bucket", AggregateMode::Single);
+    let mut options = Arc::new(default_session_options());
+    let check = |options: &Arc<ConfigOptions>| {
+        let direct = query_fingerprints(options).of(&plan).fingerprint.unwrap();
+        assert_eq!(
+            salts.for_query(options).of(&plan).fingerprint.unwrap(),
+            direct
+        );
+    };
+    {
+        let held = lock(&salts.0);
+        check(&options);
+        assert!(held.is_empty());
+    }
+    Arc::make_mut(&mut options)
+        .extensions
+        .insert(Extra::default());
+    check(&options);
+    assert!(lock(&salts.0).is_empty());
+}
+
+#[test]
+fn remembered_options_are_bounded_and_local_to_a_coordinator() {
+    use crate::options::default_session_options;
+
+    let (one, two) = (directory(), directory());
+    let configs = (0..=MAX_OPEN)
+        .map(|_| Arc::new(default_session_options()))
+        .collect::<Vec<_>>();
+    for options in &configs {
+        let _ = one.salts.for_query(options);
+    }
+    assert!(lock(&two.salts.0).is_empty());
+    let entries = lock(&one.salts.0);
+    assert_eq!(entries.len(), MAX_OPEN);
+    assert!(
+        !entries
+            .iter()
+            .any(|(k, _)| std::ptr::eq(k.as_ptr(), Arc::as_ptr(&configs[0])))
+    );
 }

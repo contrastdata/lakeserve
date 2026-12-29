@@ -17,13 +17,15 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError, Wea
 use std::time::Duration;
 
 use datafusion::arrow::array::RecordBatch;
+use datafusion::config::ConfigOptions;
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
-use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
+use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter, PlanFingerprints};
 use datafusion::physical_plan::reuse::PlanReuse;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionContext;
+use lakeserve_common_datafusion::fingerprint::{SessionSalt, query_fingerprints};
 use lakeserve_common_datafusion::options::SessionDefaults;
 use lakeserve_common_datafusion::session::config::SessionConfigService;
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
@@ -81,7 +83,48 @@ pub enum InflightMode {
 /// producer, stream or strong reference back to the directory.
 pub struct Flights {
     directory: Mutex<Directory>,
+    salts: Salts,
     policy: InflightConfig,
+}
+
+/// Only needed when neither rows nor join builds carry a query fingerprint.
+/// As in GroupsMemo, a weak reference prevents address reuse. SessionConfig
+/// changes options via Arc::make_mut, which breaks the weak association even
+/// when there is only one strong owner. Never retain the session or its plan.
+#[derive(Default)]
+struct Salts(Mutex<VecDeque<(Weak<ConfigOptions>, SessionSalt)>>);
+
+impl Salts {
+    fn for_query(&self, options: &Arc<ConfigOptions>) -> PlanFingerprints {
+        // Foreign extensions can change what they report through &self.
+        if !LakeserveOptions::can_share(options) {
+            return query_fingerprints(options);
+        }
+
+        let same = |key: &Weak<ConfigOptions>| std::ptr::eq(key.as_ptr(), Arc::as_ptr(options));
+        let cached = self.0.try_lock().ok().and_then(|entries| {
+            entries
+                .iter()
+                .find(|(key, _)| same(key))
+                .map(|(_, salt)| *salt)
+        });
+        if let Some(salt) = cached {
+            return salt.for_query();
+        }
+
+        // Never serialize or hash options under a lock. Concurrent misses
+        // can simply do the same work as an uncached lookup.
+        let salt = SessionSalt::of(options);
+        if let Ok(mut entries) = self.0.try_lock() {
+            // Drop expired entries and coalesce concurrent fills.
+            entries.retain(|(key, _)| key.strong_count() != 0 && !same(key));
+            if entries.len() == MAX_OPEN {
+                entries.pop_front();
+            }
+            entries.push_back((Arc::downgrade(options), salt));
+        }
+        salt.for_query()
+    }
 }
 
 #[derive(Default)]
@@ -164,6 +207,7 @@ impl Flights {
         }
         Some(Arc::new(Self {
             directory: Mutex::default(),
+            salts: Salts::default(),
             policy,
         }))
     }
@@ -378,8 +422,7 @@ pub async fn share(
             .max_size
             .min(MAX_OUTPUT)
             .min(artifacts.0.room());
-        let Some(shape) = Shape::of(target, config, user, background, bytes, flights.policy.mode)
-        else {
+        let Some(shape) = Shape::of(target, config, user, background, bytes, flights) else {
             return plan;
         };
         let Some(choice) = flights.start(shape, &state.runtime_env().memory_pool) else {

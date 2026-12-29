@@ -78,11 +78,27 @@ pub fn plan_in_query_fingerprints(
     fingerprint_plan_in_query(plan, &fingerprint_salt(options), &rule)
 }
 
+/// The session-dependent part of a plan fingerprint, reusable while the
+/// options used to compute it are unchanged. Each query still walks its own
+/// plan and keeps its own node cache.
+#[derive(Clone, Copy)]
+pub struct SessionSalt(Fingerprint);
+
+impl SessionSalt {
+    pub fn of(options: &ConfigOptions) -> Self {
+        Self(fingerprint_salt(options))
+    }
+
+    pub fn for_query(self) -> PlanFingerprints {
+        PlanFingerprints::new(self.0, rule)
+    }
+}
+
 /// The fingerprints of the plans of one query of a session with `options`, which the parts of
 /// the query that ask for them share: each node's is that of [`plan_fingerprints`], computed
 /// once, under a salt computed once.
 pub fn query_fingerprints(options: &ConfigOptions) -> PlanFingerprints {
-    PlanFingerprints::new(fingerprint_salt(options), rule)
+    SessionSalt::of(options).for_query()
 }
 
 /// The fingerprint of `plan`, without those of the nodes under it, in a query of a session with

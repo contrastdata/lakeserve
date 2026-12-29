@@ -626,6 +626,16 @@ config_namespace! {
 }
 
 impl LakeserveOptions {
+    /// Whether sessions can share these options until the first write.
+    /// Foreign extensions may contain interior mutability and must retain
+    /// their usual per-session deep clone.
+    pub fn can_share(options: &ConfigOptions) -> bool {
+        options
+            .extensions
+            .iter()
+            .all(|(prefix, extension)| prefix == Self::PREFIX && extension.as_any().is::<Self>())
+    }
+
     /// The Lakeserve options of `config`; every session has them.
     pub fn of(config: &ConfigOptions) -> Result<&Self> {
         match config.extensions.get::<Self>() {

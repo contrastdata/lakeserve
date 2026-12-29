@@ -8,6 +8,7 @@ use datafusion::prelude::SessionConfig;
 use lakeserve_common::actor::ActorSystem;
 use lakeserve_common::config::AppConfig;
 use lakeserve_common::runtime::RuntimeHandle;
+use lakeserve_common::utils::datetime::get_system_timezone;
 use lakeserve_common_datafusion::catalog::display::DefaultCatalogDisplay;
 use lakeserve_common_datafusion::session::config::SessionConfigService;
 use lakeserve_common_datafusion::session::plan::PlanService;
@@ -69,7 +70,9 @@ impl ServerSessionMutator for SparkSessionMutator {
                 .session_timezone,
         )?;
         let mut config = config;
-        config.options_mut().execution.time_zone = Some(session_timezone);
+        if config.options().execution.time_zone.as_ref() != Some(&session_timezone) {
+            config.options_mut().execution.time_zone = Some(session_timezone);
+        }
         if let Some(inserts) = &self.inserts {
             config = config.with_extension(Arc::clone(inserts));
         }
@@ -111,16 +114,17 @@ pub fn create_spark_session_manager(
         config: Arc::clone(&config),
         inserts,
     });
-    let sessions = Box::new(ServerSessionFactory::try_new(
-        Arc::clone(&config),
-        runtime.clone(),
-        resources,
-        mutator,
-    )?);
+    let mut sessions =
+        ServerSessionFactory::try_new(Arc::clone(&config), runtime.clone(), resources, mutator)?;
+    // Spark starts in the system zone. If it cannot be resolved here,
+    // keep session creation responsible for validation and error reporting.
+    if let Ok(zone) = config_time_zone(get_system_timezone()) {
+        sessions = sessions.with_initial_time_zone(zone);
+    }
     Ok(create_session_manager(
         &config,
         runtime,
-        sessions,
+        Box::new(sessions),
         job_runners,
         system,
     )?)

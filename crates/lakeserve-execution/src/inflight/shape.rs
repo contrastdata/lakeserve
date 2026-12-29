@@ -18,7 +18,6 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::prelude::SessionConfig;
-use lakeserve_common_datafusion::fingerprint::query_fingerprints;
 use lakeserve_common_datafusion::scan::{
     is_scoped_store_url, parquet_scan, scan_table, unit_bounds,
 };
@@ -90,8 +89,9 @@ impl Shape {
         user: &str,
         background: bool,
         bytes: usize,
-        mode: InflightMode,
+        flights: &Flights,
     ) -> Option<Self> {
+        let mode = flights.policy.mode;
         let agg = node.downcast_ref::<AggregateExec>()?;
         let partitions = node.output_partitioning().partition_count();
         if bytes < 4096
@@ -126,7 +126,7 @@ impl Shape {
         // use the same session salt and the nodes already visited below.
         let fingerprints = config
             .get_extension::<PlanFingerprints>()
-            .unwrap_or_else(|| Arc::new(query_fingerprints(config.options())));
+            .unwrap_or_else(|| Arc::new(flights.salts.for_query(config.options())));
         let digest = fingerprints.of(node);
         if digest.partial || digest.any_valid {
             return None;
