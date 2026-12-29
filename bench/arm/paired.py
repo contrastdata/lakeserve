@@ -25,12 +25,14 @@ import workloads  # noqa: E402
 
 class Server:
     def __init__(self, name, binary, home, port):
-        env = dict(os.environ, HOME=home, LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED="false")
-        self.name, self.port, self.session = name, port, None
+        env = dict(os.environ, HOME=home, LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED="false",
+                   LAKESERVE_PARQUET__BINARY_AS_STRING="true",
+                   LAKESERVE_RUNTIME__TEMPORARY_FILES__PATHS=json.dumps([f"{home}/spill"]))
+        self.name, self.port, self.prefix = name, port, ""
         self.log = open(f"{home}/log", "w")
         self.process = subprocess.Popen(
-            [binary, "start", "--data-dir", f"{home}/data", "--address", f"127.0.0.1:{port + 1}",
-             "--http-address", f"127.0.0.1:{port}", "--pg-address", f"127.0.0.1:{port + 2}"], env=env, stdout=self.log, stderr=self.log)
+            [os.path.abspath(binary), "coordinator", "--address", f"127.0.0.1:{port + 1}",
+             "--http-address", f"127.0.0.1:{port}"], env=env, cwd=home, stdout=self.log, stderr=self.log)
         for _ in range(300):
             try:
                 self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
@@ -41,9 +43,8 @@ class Server:
         sys.exit(f"{name} did not answer: {open(f'{home}/log').read()[-2000:]}")
 
     def ask(self, sql):
-        body = {"sql": sql}
-        if self.session:
-            body["session"] = self.session
+        # A session of its own for each request, as LakeServe's ClickBench entry has it.
+        body = {"sql": self.prefix + sql}
         started = time.perf_counter()
         self.connection.request("POST", "/v1/query", json.dumps(body))
         answer = self.connection.getresponse().read()
@@ -73,8 +74,7 @@ def main():
                 columns = [c["name"] for c in s.ask(f"SELECT * FROM '{data}/*.parquet' LIMIT 1")[1]["columns"]]
                 columns = ["date_from_unix_date(CAST(EventDate AS INT)) AS EventDate" if c == "EventDate" else c
                            for c in columns]
-                view = f"CREATE TEMPORARY VIEW hits AS SELECT {', '.join(columns)} FROM '{data}/*.parquet'"
-                s.session = s.ask(view)[1]["session"]
+                s.prefix = f"WITH hits AS (SELECT {', '.join(columns)} FROM '{data}/*.parquet')\n"
             broken = []
             for q, sql in enumerate(queries):
                 try:
