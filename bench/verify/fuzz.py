@@ -771,7 +771,8 @@ def main():
                 timed_out = True
                 actual, error = None, f"no answer within {actual_timeout:g} s"
             except Exception as e:
-                actual, error = None, str(e).splitlines()[0][:200]
+                # In one line: a planning error lists what differs after its first line.
+                actual, error = None, " ".join(str(e).split())[:600]
             if timed_out:
                 status, detail = "FAIL", error
             elif expected is None and actual is None:
