@@ -625,6 +625,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   1,661 MB, and took 4% less time on a fast network and 21% to 29% less at 3 Gbit/s per worker.
   Most columns whose values differ are recognised from their first 1,024 rows and sent as before.
 
+- A repeated filter that few rows pass reads fewer rows. The query condition cache recorded
+  which granules of 8192 rows of a Parquet file hold no match, and now also which parts of 256
+  rows. Scans skip the parts where that leaves at most an eighth of the rows that skipping
+  granules does. In ClickBench, `URL LIKE '%google%'` matches in one granule in five but in one
+  part in a hundred.
+
+- `COUNT(DISTINCT s)` looks up a string that rows of a batch share once per batch, as
+  `COUNT(*)` grouped by one string column already does.
+
+- Comparisons of integer and timestamp columns with a constant or with each other take a tenth to
+  two thirds of the time on x86-64.
+
 - On a cluster whose workers do not read one another's caches, such as one over local files, a
   stage that reads a few file ranges is divided more evenly. One worker could take up to half a
   range more than the 1.25 shares that `lakeserve.distributed.fanout_load_bound` stands for, such
