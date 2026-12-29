@@ -280,36 +280,38 @@ impl<K: Copy + Eq + Hash, V: Clone> Store<K, V> {
         let hand = self.hand.fetch_add(1, Ordering::Relaxed) as usize;
         let mut worst: Option<Victim<K>> = None;
         let mut seen = 0;
-        for i in 0..SHARDS {
-            let index = (hand + i) % SHARDS;
-            let shard = read(&self.shards[index]);
-            let count = shard.entries.len().min(SAMPLE_OF_SHARD);
-            let start = hand / SHARDS * SAMPLE_OF_SHARD;
-            for j in 0..count {
-                // Neighbours were mostly inserted and read together, so it takes them apart.
-                let at = start + j * shard.entries.len() / count;
-                let entry = &shard.entries[at % shard.entries.len()];
-                let idle = now.saturating_sub(entry.last.load(Ordering::Relaxed));
-                let frequency = f32::from_bits(entry.frequency.load(Ordering::Relaxed));
-                let victim = Victim {
-                    shard: index,
-                    key: entry.key,
-                    measure: match rule {
-                        Rule::Gap => idle as f32,
-                        Rule::Frequency => faded(frequency, idle, self.half_life),
-                    },
-                };
-                let is_worse = |worst: &Victim<K>| match rule {
-                    Rule::Gap => victim.measure > worst.measure,
-                    Rule::Frequency => victim.measure < worst.measure,
-                };
-                if worst.as_ref().is_none_or(is_worse) {
-                    worst = Some(victim);
+        // The batches of few columns are in few shards, which it then looks at more closely.
+        for most in [SAMPLE_OF_SHARD, SAMPLE] {
+            for i in 0..SHARDS {
+                let index = (hand + i) % SHARDS;
+                let shard = read(&self.shards[index]);
+                let count = shard.entries.len().min(most);
+                for j in 0..count {
+                    // Neighbours were mostly inserted and read together, so it takes them apart.
+                    let at = hand + j * shard.entries.len() / count;
+                    let entry = &shard.entries[at % shard.entries.len()];
+                    let idle = now.saturating_sub(entry.last.load(Ordering::Relaxed));
+                    let frequency = f32::from_bits(entry.frequency.load(Ordering::Relaxed));
+                    let victim = Victim {
+                        shard: index,
+                        key: entry.key,
+                        measure: match rule {
+                            Rule::Gap => idle as f32,
+                            Rule::Frequency => faded(frequency, idle, self.half_life),
+                        },
+                    };
+                    let is_worse = |worst: &Victim<K>| match rule {
+                        Rule::Gap => victim.measure > worst.measure,
+                        Rule::Frequency => victim.measure < worst.measure,
+                    };
+                    if worst.as_ref().is_none_or(is_worse) {
+                        worst = Some(victim);
+                    }
                 }
-            }
-            seen += count;
-            if seen >= SAMPLE {
-                break;
+                seen += count;
+                if seen >= SAMPLE {
+                    return worst;
+                }
             }
         }
         worst
