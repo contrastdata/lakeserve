@@ -1,6 +1,6 @@
 //! XPath 1.0, <https://www.w3.org/TR/1999/REC-xpath-19991116/>, as Spark evaluates it through
 //! Java's `javax.xml.xpath`. The documents have no namespaces: a name matches whatever the prefix
-//! of the element, a name with a prefix nothing, and `lang()` is false.
+//! of the element (but see [`is_one_walk`]), a name with a prefix nothing, and `lang()` is false.
 
 use std::borrow::Cow;
 
@@ -89,9 +89,13 @@ enum Test {
     /// `*`, any element, or any attribute of the attribute axis.
     AnyName,
     Name(String),
+    /// A name that elements with a prefix do not have, see [`is_one_walk`].
+    NameWithoutPrefix(String),
     /// A name with a prefix, which no namespace is known for.
     Nothing,
     Text,
+    /// A text that is not only made of CDATA sections, see [`is_one_walk`].
+    TextNotOnlyCdata,
     Comment,
     Instruction(Option<String>),
 }
@@ -415,8 +419,10 @@ impl<'d> Evaluation<'d, '_> {
             Test::Any => true,
             Test::AnyName => has_name,
             Test::Name(name) => has_name && self.document.local_name(node) == name,
+            Test::NameWithoutPrefix(name) => has_name && self.document.name(node) == name,
             Test::Nothing => false,
             Test::Text => kind == NodeKind::Text,
+            Test::TextNotOnlyCdata => kind == NodeKind::Text && !self.document.is_only_cdata(node),
             Test::Comment => kind == NodeKind::Comment,
             Test::Instruction(target) => {
                 kind == NodeKind::Instruction
@@ -809,7 +815,7 @@ impl<'q> Parser<'q> {
             return Ok(expr);
         }
         match expr.returns_nodes() {
-            true => Ok(Expr::Path(Start::Nodes(Box::new(expr), predicates), steps)),
+            true => Ok(path(Start::Nodes(Box::new(expr), predicates), steps)),
             false => Err(exec_datafusion_err!(
                 "a path starts with a value, not nodes"
             )),
@@ -894,7 +900,7 @@ impl<'q> Parser<'q> {
         if !self.rest().starts_with('/') {
             steps.push(self.step()?);
             self.steps_after(&mut steps)?;
-            return Ok(Expr::Path(Start::Context, steps));
+            return Ok(path(Start::Context, steps));
         }
         if !self.rest().starts_with("//") {
             self.take("/");
@@ -904,7 +910,7 @@ impl<'q> Parser<'q> {
             steps.push(self.step()?);
         }
         self.steps_after(&mut steps)?;
-        Ok(Expr::Path(Start::Document, steps))
+        Ok(path(Start::Document, steps))
     }
 
     fn starts_step(&mut self) -> bool {
@@ -915,15 +921,8 @@ impl<'q> Parser<'q> {
     fn steps_after(&mut self, steps: &mut Vec<Step>) -> Result<()> {
         loop {
             if self.take("//") {
-                let mut step = self.step()?;
-                // Without predicates, which would count the children of each node, these are the
-                // descendants.
-                if step.axis == Axis::Child && step.predicates.is_empty() {
-                    step.axis = Axis::Descendant;
-                } else {
-                    steps.push(Step::new(Axis::DescendantOrSelf, Test::Any));
-                }
-                steps.push(step);
+                steps.push(Step::new(Axis::DescendantOrSelf, Test::Any));
+                steps.push(self.step()?);
             } else if self.take("/") {
                 steps.push(self.step()?);
             } else {
@@ -1034,7 +1033,97 @@ impl<'q> Parser<'q> {
     }
 }
 
+/// A path of `steps`, with the oddities of Java's.
+fn path(start: Start, mut steps: Vec<Step>) -> Expr {
+    let is_one_walk = is_one_walk(&start, &steps);
+    let from_self = matches!(
+        steps.first(),
+        Some(step) if matches!(step.axis, Axis::This | Axis::DescendantOrSelf)
+    );
+    if is_one_walk && let Some(last) = steps.last_mut() {
+        if from_self && last.axis == Axis::Descendant {
+            last.axis = Axis::DescendantOrSelf;
+        }
+        last.test = match std::mem::replace(&mut last.test, Test::Any) {
+            Test::Name(name) => Test::NameWithoutPrefix(name),
+            Test::Text => Test::TextNotOnlyCdata,
+            test => test,
+        };
+    }
+    // The children of all descendants are the descendants. A predicate may count the children of
+    // each node, but counts all nodes of a single walk.
+    let mut merged: Vec<Step> = Vec::with_capacity(steps.len());
+    for mut step in steps {
+        if step.axis == Axis::Child
+            && (step.predicates.is_empty() || is_one_walk)
+            && merged.pop_if(|last| last.is_all_descendants()).is_some()
+        {
+            step.axis = Axis::Descendant;
+        }
+        merged.push(step);
+    }
+    Expr::Path(start, merged)
+}
+
+/// Whether Java finds the nodes of a path in one walk over all descendants, such as those of
+/// `//b`, `.//b[c]` and `/descendant::b`. (`isOptimizableForDescendantIterator` in Xalan's
+/// `WalkerFactory`.) It then looks for the type of a node: `//b` does not find `<n:b>`, although
+/// `/a/b` does, and `//text()` no text of CDATA sections only.
+fn is_one_walk(start: &Start, steps: &[Step]) -> bool {
+    let from_document = match start {
+        Start::Document => 1,
+        Start::Context => 0,
+        Start::Nodes(..) => return false,
+    };
+    let Some((last, before)) = steps.split_last() else {
+        return false;
+    };
+    let first = steps[0].axis;
+    let is_walk = match (from_document + steps.len(), last.axis) {
+        (2 | 3, Axis::Child) => before
+            .last()
+            .is_some_and(|step| step.axis == Axis::DescendantOrSelf),
+        (2, Axis::Descendant | Axis::DescendantOrSelf) => {
+            from_document == 1 || matches!(first, Axis::This | Axis::DescendantOrSelf)
+        }
+        _ => false,
+    };
+    is_walk
+        && before
+            .iter()
+            .all(|step| matches!(step.test, Test::Any) && step.predicates.is_empty())
+        && (before.len() < 2 || first == Axis::This)
+        && !last.predicates.iter().any(may_count_in_predicate)
+}
+
+/// Whether Java expects that a predicate depends on the position of the node.
+/// (`mightBeProximate` in Xalan's `WalkerFactory`.)
+fn may_count_in_predicate(predicate: &Expr) -> bool {
+    match predicate {
+        Expr::Literal(_) | Expr::Number(_) | Expr::Compare(Comparison::NotEqual, ..) => true,
+        Expr::Compare(_, left, right) => may_count(left) || may_count(right),
+        expr => may_count(expr),
+    }
+}
+
+/// The same for a part of a predicate.
+fn may_count(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Number(_) | Expr::Path(..) => false,
+        Expr::Call(Function::Last | Function::Position, _) => true,
+        Expr::Call(_, arguments) => arguments.iter().any(may_count),
+        _ => true,
+    }
+}
+
 impl Step {
+    /// Whether this is `descendant-or-self::node()`, which `//` stands for.
+    fn is_all_descendants(&self) -> bool {
+        self.axis == Axis::DescendantOrSelf
+            && matches!(self.test, Test::Any)
+            && self.predicates.is_empty()
+    }
+
     fn new(axis: Axis, test: Test) -> Self {
         Self {
             axis,

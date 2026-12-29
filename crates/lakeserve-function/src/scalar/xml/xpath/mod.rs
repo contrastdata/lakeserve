@@ -146,8 +146,7 @@ fn non_empty(text: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::AsArray;
-    use datafusion::arrow::datatypes::{Float64Type, Int16Type, Int32Type, Int64Type};
-    use datafusion::arrow::error::ArrowError;
+    use datafusion::arrow::datatypes::{Float32Type, Float64Type, Int16Type, Int32Type, Int64Type};
     use serde_json::{Value as Json, json};
 
     use super::*;
@@ -182,17 +181,12 @@ mod tests {
             DataType::Int16 => json!(value.as_primitive::<Int16Type>().value(0)),
             DataType::Int32 => json!(value.as_primitive::<Int32Type>().value(0)),
             DataType::Int64 => json!(value.as_primitive::<Int64Type>().value(0)),
-            // The shortest digits of a float, as Spark writes it, are not those of its double.
-            DataType::Float32 => {
-                let text = datafusion::arrow::util::display::array_value_to_string(&value, 0)?;
-                number(text.parse().map_err(|_| ArrowError::ParseError(text))?)
-            }
+            DataType::Float32 => number(value.as_primitive::<Float32Type>().value(0).into()),
             _ => number(value.as_primitive::<Float64Type>().value(0)),
         })
     }
 
-    /// The answers of Spark 4.3 for expressions of all kinds. `//text()` over a text that is only
-    /// a CDATA section is not among them: Java skips it there, and finds it with `r/text()`.
+    /// The answers of Spark 4.3 for expressions of all kinds.
     #[test]
     fn answers_are_those_of_spark() -> Result<()> {
         let sets: Vec<Json> = serde_json::from_str(include_str!("spark_answers.json"))
@@ -216,10 +210,15 @@ mod tests {
                     for (i, xml) in texts(&set["documents"]).iter().enumerate() {
                         let expected = answers.get(i).unwrap_or(answers);
                         let actual = call(name, xml, path);
+                        // Spark's JSON has fewer digits of a float than its double.
+                        let number = |value: &Json| match name.as_str() {
+                            "xpath_float" => value.as_f64().map(|x| f64::from(x as f32)),
+                            _ => value.as_f64(),
+                        };
                         let is_same = match &actual {
                             Ok(actual) => {
                                 actual == expected
-                                    || (actual.is_number() && actual.as_f64() == expected.as_f64())
+                                    || (actual.is_number() && number(actual) == number(expected))
                             }
                             Err(_) => expected == "error",
                         };
@@ -259,6 +258,12 @@ mod tests {
         assert!(call("xpath_string", &laughs(29), "a").is_err());
         let endless = "<!DOCTYPE a [<!ENTITY e '&e;'>]><a>&e;</a>";
         assert!(call("xpath_string", endless, "a").is_err());
+        let many = format!(
+            "<!DOCTYPE a [<!ENTITY e '{}'>]><a>{}</a>",
+            "x".repeat(1_000_000),
+            "<b>&e;</b>".repeat(20)
+        );
+        assert!(call("xpath_string", &many, "a").is_err());
         let file = "<!DOCTYPE a [<!ENTITY e SYSTEM 'file:///etc/passwd'>]><a>&e;</a>";
         assert!(call("xpath_string", file, "a").is_err());
     }

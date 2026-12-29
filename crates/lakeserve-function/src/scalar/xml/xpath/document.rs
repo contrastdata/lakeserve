@@ -6,8 +6,9 @@ use std::borrow::Cow;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
 use xmlparser::{ElementEnd, EntityDefinition, StrSpan, Token, Tokenizer};
 
-/// How many references to entities a document may have, those in entities included. Few short
-/// entities that refer to each other could otherwise make a text of any length.
+/// How many references to entities a document may have, those in entities included, and how much
+/// text they may stand for in all. A few entities that refer to each other, or one long entity
+/// with many references, could otherwise make texts of any length of a short document.
 const MAX_ENTITY_REFERENCES: usize = 64_000;
 const MAX_ENTITY_DEPTH: usize = 32;
 const MAX_ENTITY_TEXT: usize = 10_000_000;
@@ -31,6 +32,8 @@ struct Node<'a> {
     text: Cow<'a, str>,
     /// The length of the text up to the first border of a CDATA section.
     first_section: usize,
+    /// Whether the text is made of CDATA sections only.
+    is_only_cdata: bool,
     parent: usize,
     /// The number of the first node after this one and all that are in it.
     end: usize,
@@ -106,10 +109,10 @@ impl<'a> Document<'a> {
                 }
                 Token::Text { text } => {
                     let text = entities.expand(text.as_str(), false)?;
-                    document.push_text(text, current);
+                    document.push_text(text, false, current);
                 }
                 Token::Cdata { text, .. } => {
-                    document.push_text(normalize_newlines(text.as_str()), current);
+                    document.push_text(normalize_newlines(text.as_str()), true, current);
                 }
                 Token::Comment { text, .. } => {
                     let text = normalize_newlines(text.as_str());
@@ -149,6 +152,7 @@ impl<'a> Document<'a> {
             name,
             first_section: text.len(),
             text,
+            is_only_cdata: false,
             parent,
             end: number + 1,
         });
@@ -157,13 +161,15 @@ impl<'a> Document<'a> {
 
     /// Adds a text to the element `parent`. Texts and CDATA sections next to each other are one
     /// node for XPath.
-    fn push_text(&mut self, text: Cow<'a, str>, parent: usize) {
+    fn push_text(&mut self, text: Cow<'a, str>, is_cdata: bool, parent: usize) {
         match self.nodes.last_mut() {
             Some(last) if last.kind == NodeKind::Text && last.parent == parent => {
                 last.text.to_mut().push_str(&text);
+                last.is_only_cdata &= is_cdata;
             }
             _ => {
-                self.push(NodeKind::Text, "", text, parent);
+                let number = self.push(NodeKind::Text, "", text, parent);
+                self.nodes[number].is_only_cdata = is_cdata;
             }
         }
     }
@@ -209,6 +215,11 @@ impl<'a> Document<'a> {
     /// The name of an element or attribute with its prefix, or the target of an instruction.
     pub(crate) fn name(&self, node: usize) -> &'a str {
         self.nodes[node].name
+    }
+
+    /// Whether `node` is a text made of CDATA sections only.
+    pub(crate) fn is_only_cdata(&self, node: usize) -> bool {
+        self.nodes[node].is_only_cdata
     }
 
     pub(crate) fn local_name(&self, node: usize) -> &'a str {
@@ -309,6 +320,8 @@ struct Entities<'a> {
     /// The name and the text of each.
     declared: Vec<(&'a str, &'a str)>,
     references: usize,
+    /// The bytes of the declared entities that were put in texts.
+    expanded: usize,
 }
 
 impl<'a> Entities<'a> {
@@ -408,9 +421,10 @@ impl<'a> Entities<'a> {
             return Err(invalid(format!("the entity \"{name}\" has markup")));
         }
         self.references += 1;
+        self.expanded += value.len();
         if self.references > MAX_ENTITY_REFERENCES
             || depth == MAX_ENTITY_DEPTH
-            || text.len() > MAX_ENTITY_TEXT
+            || self.expanded > MAX_ENTITY_TEXT
         {
             return Err(invalid("its entities refer to too many others"));
         }
