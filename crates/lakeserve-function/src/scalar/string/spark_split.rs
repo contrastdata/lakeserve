@@ -242,16 +242,13 @@ pub fn for_each_part<'a>(
             }
         }
         Separator::Regex(regex) => {
-            for captures in java_regex::captures_iter(regex, value) {
-                let captures = captures?;
-                let matched = captures.get(0).ok_or_else(|| {
-                    generic_internal_err(SparkSplit::NAME, "Missing regular expression match")
-                })?;
-                if matched.start() == 0 && matched.end() == 0 {
+            for matched in java_regex::find_iter(regex, value) {
+                let matched = matched?;
+                if matched.end == 0 {
                     continue;
                 }
-                f(&value[start..matched.start()]);
-                start = matched.end();
+                f(&value[start..matched.start]);
+                start = matched.end;
                 parts += 1;
                 if parts == limit {
                     break;

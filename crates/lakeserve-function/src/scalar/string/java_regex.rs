@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::iter::Peekable;
+use std::ops::Range;
 use std::str::Chars;
 
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err, exec_err};
@@ -62,10 +63,35 @@ fn compile_uncached(pattern: &str) -> Result<Regex> {
         .map_err(|error| invalid(&error))
 }
 
+/// The matches of a regular expression in a string, as Java's `Matcher.find` steps through them.
 pub fn captures_iter<'a>(
     regex: &'a Regex,
     value: &'a str,
 ) -> impl Iterator<Item = Result<Captures<'a, str>>> + 'a {
+    successive(
+        value,
+        |input| regex.captures_input(input),
+        |captures| captures.get(0).map(|matched| matched.range()),
+    )
+}
+
+/// Where the matches of [`captures_iter`] are, which takes less time to find than their groups.
+pub fn find_iter<'a>(
+    regex: &'a Regex,
+    value: &'a str,
+) -> impl Iterator<Item = Result<Range<usize>>> + 'a {
+    successive(
+        value,
+        |input| Ok(regex.find_input(input)?.map(|matched| matched.range())),
+        |range| Some(range.clone()),
+    )
+}
+
+fn successive<'a, T: 'a>(
+    value: &'a str,
+    find: impl Fn(RegexInput<'a, str>) -> fancy_regex::Result<Option<T>> + 'a,
+    range: impl Fn(&T) -> Option<Range<usize>> + 'a,
+) -> impl Iterator<Item = Result<T>> + 'a {
     let mut position = Some(0);
     let mut continued = true;
     std::iter::from_fn(move || {
@@ -73,23 +99,23 @@ pub fn captures_iter<'a>(
         let input = RegexInput::new(value)
             .from_pos(start)
             .continue_from_previous_match_end(continued);
-        match regex.captures_input(input) {
-            Ok(Some(captures)) => {
-                let Some(matched) = captures.get(0) else {
+        match find(input) {
+            Ok(Some(found)) => {
+                let Some(matched) = range(&found) else {
                     return Some(exec_err!(
                         "Regular expression did not return its full match"
                     ));
                 };
-                continued = matched.start() != matched.end();
+                continued = !matched.is_empty();
                 position = if continued {
-                    Some(matched.end())
+                    Some(matched.end)
                 } else {
-                    value[matched.end()..]
+                    value[matched.end..]
                         .chars()
                         .next()
-                        .map(|ch| matched.end() + ch.len_utf8())
+                        .map(|ch| matched.end + ch.len_utf8())
                 };
-                Some(Ok(captures))
+                Some(Ok(found))
             }
             Ok(None) => None,
             Err(error) => Some(exec_err!("Regular expression matching failed: {error}")),
@@ -274,13 +300,19 @@ mod tests {
     use super::*;
 
     fn spans(pattern: &str, value: &str) -> Result<Vec<(usize, usize)>> {
-        captures_iter(&compile(pattern)?, value)
+        let regex = compile(pattern)?;
+        let spans = captures_iter(&regex, value)
             .map(|captures| {
                 let captures = captures?;
                 let matched = captures.get(0).expect("full match");
                 Ok((matched.start(), matched.end()))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        let found = find_iter(&regex, value)
+            .map(|matched| matched.map(|matched| (matched.start, matched.end)))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(found, spans, "{pattern}");
+        Ok(spans)
     }
 
     #[test]

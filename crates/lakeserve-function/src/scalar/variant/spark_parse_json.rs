@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 
 /// [Credit]: <https://github.com/datafusion-contrib/datafusion-variant/blob/51e0d4be62d7675e9b7b56ed1c0b0a10ae4a28d7/src/json_to_variant.rs>
@@ -11,18 +10,14 @@ use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
-use jiter::{Jiter, Peek};
 use lakeserve_common_datafusion::variant::{
     VARIANT_METADATA_FIELD_NAME, VARIANT_VALUE_FIELD_NAME, variant_metadata_field,
 };
-use parquet_variant::{
-    ObjectFieldBuilder, Variant, VariantBuilderExt, VariantDecimal4, VariantDecimal8,
-    VariantDecimal16,
-};
-use parquet_variant_compute::{VariantArrayBuilder, VariantType};
+use parquet_variant_compute::VariantType;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::functions_utils::make_scalar_function;
+use crate::scalar::variant::json_writer::{VariantWriter, variant_fields};
 
 /// Returns a Variant from a JSON string.
 ///
@@ -54,197 +49,6 @@ impl Default for SparkParseJson {
     }
 }
 
-/// Deeper values are malformed.
-const MAX_DEPTH: usize = 127;
-
-/// Objects with more keys than this look for a repeated one in a set.
-const FEW_KEYS: usize = 16;
-
-/// Appends the JSON value that starts with `peek` as Spark's `parse_json` reads it into a variant,
-/// or returns `None` if it is malformed, which a repeated key in an object is too. The builders
-/// take back what they have of a value that is not finished.
-fn append_value(
-    json: &mut Jiter,
-    peek: Peek,
-    builder: &mut impl VariantBuilderExt,
-    depth: usize,
-) -> Option<()> {
-    match peek {
-        Peek::Null => {
-            json.known_null().ok()?;
-            builder.append_value(Variant::Null);
-        }
-        Peek::True | Peek::False => builder.append_value(json.known_bool(peek).ok()?),
-        Peek::String => builder.append_value(json.known_str().ok()?),
-        Peek::Array | Peek::Object if depth == MAX_DEPTH => return None,
-        Peek::Array => {
-            let mut list = builder.try_new_list().ok()?;
-            let mut next = json.known_array().ok()?;
-            while let Some(peek) = next {
-                append_value(json, peek, &mut list, depth + 1)?;
-                next = json.array_step().ok()?;
-            }
-            list.finish();
-        }
-        Peek::Object => {
-            let mut object = builder.try_new_object().ok()?;
-            let mut keys = Vec::<String>::new();
-            let mut many = HashSet::new();
-            let mut next = json.known_object().ok()?.map(str::to_string);
-            while let Some(key) = next {
-                if keys.len() < FEW_KEYS {
-                    if keys.contains(&key) {
-                        return None;
-                    }
-                } else {
-                    if many.is_empty() {
-                        many.extend(keys.iter().cloned());
-                    }
-                    if !many.insert(key.clone()) {
-                        return None;
-                    }
-                }
-                let peek = json.peek().ok()?;
-                let mut field = ObjectFieldBuilder::new(&key, &mut object);
-                append_value(json, peek, &mut field, depth + 1)?;
-                keys.push(key);
-                next = json.next_key().ok()?.map(str::to_string);
-            }
-            object.finish();
-        }
-        _ if peek.is_num() => {
-            let literal = std::str::from_utf8(json.known_number_bytes(peek).ok()?).ok()?;
-            if !valid_json_number(literal) {
-                return None;
-            }
-            builder.append_value(variant_number(literal)?);
-        }
-        _ => return None,
-    }
-    Some(())
-}
-
-/// Appends the first JSON value of a text. Spark's `parse_json` and `try_parse_json` accept any
-/// text after it that does not run into it.
-fn append_json(text: &str, builder: &mut impl VariantBuilderExt) -> Option<()> {
-    let mut json = Jiter::new(text.as_bytes());
-    let peek = json.peek().ok()?;
-    if !matches!(peek, Peek::String | Peek::Array | Peek::Object) {
-        const BLANKS: [char; 4] = [' ', '\t', '\r', '\n'];
-        let token = text.trim_start_matches(BLANKS);
-        let ends = if matches!(peek, Peek::Null | Peek::True | Peek::False) {
-            let name = if peek == Peek::False { "false" } else { "true" };
-            let rest = token.get(name.len()..)?;
-            !rest.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'))
-        } else {
-            valid_json_number(token.split(BLANKS).next()?)
-        };
-        if !ends {
-            return None;
-        }
-    }
-    append_value(&mut json, peek, builder, 0)
-}
-
-/// The variant value Spark stores for a JSON number: the narrowest integer for an integer that
-/// fits a long, a decimal for a literal without exponent of at most 38 digits, and a double
-/// otherwise.
-fn variant_number(literal: &str) -> Option<Variant<'static, 'static>> {
-    if !literal.contains(['.', 'e', 'E'])
-        && let Ok(value) = literal.parse::<i64>()
-    {
-        return Some(if let Ok(value) = i8::try_from(value) {
-            value.into()
-        } else if let Ok(value) = i16::try_from(value) {
-            value.into()
-        } else if let Ok(value) = i32::try_from(value) {
-            value.into()
-        } else {
-            value.into()
-        });
-    }
-    if !literal.contains(['e', 'E'])
-        && let Some(value) = variant_decimal(literal)
-    {
-        return Some(value);
-    }
-    literal.parse::<f64>().ok().map(Variant::from)
-}
-
-/// The decimal of a literal of digits with an optional sign and point, if its precision and
-/// scale are at most 38.
-fn variant_decimal(literal: &str) -> Option<Variant<'static, 'static>> {
-    let (negative, digits) = match literal.strip_prefix('-') {
-        Some(digits) => (true, digits),
-        None => (false, literal),
-    };
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    let digits = || whole.bytes().chain(fraction.bytes());
-    let zeros = digits().take_while(|digit| *digit == b'0').count();
-    let (precision, scale) = ((digits().count() - zeros).max(1), fraction.len());
-    if precision > 38 || scale > 38 {
-        return None;
-    }
-    let mut value = digits().fold(0_i128, |value, digit| {
-        value * 10 + i128::from(digit.wrapping_sub(b'0'))
-    });
-    if negative {
-        value = -value;
-    }
-    let scale = u8::try_from(scale).ok()?;
-    if precision <= 9 && scale <= 9 {
-        VariantDecimal4::try_new(i32::try_from(value).ok()?, scale)
-            .ok()
-            .map(Variant::from)
-    } else if precision <= 18 && scale <= 18 {
-        VariantDecimal8::try_new(i64::try_from(value).ok()?, scale)
-            .ok()
-            .map(Variant::from)
-    } else {
-        VariantDecimal16::try_new(value, scale)
-            .ok()
-            .map(Variant::from)
-    }
-}
-
-fn valid_json_number(literal: &str) -> bool {
-    let mut bytes = literal.as_bytes().iter().copied().peekable();
-    if bytes.peek() == Some(&b'-') {
-        bytes.next();
-    }
-    match bytes.next() {
-        Some(b'0') => {}
-        Some(b'1'..=b'9') => {
-            while bytes.peek().is_some_and(u8::is_ascii_digit) {
-                bytes.next();
-            }
-        }
-        _ => return false,
-    }
-    if bytes.peek() == Some(&b'.') {
-        bytes.next();
-        if !bytes.next().is_some_and(|byte| byte.is_ascii_digit()) {
-            return false;
-        }
-        while bytes.peek().is_some_and(u8::is_ascii_digit) {
-            bytes.next();
-        }
-    }
-    if matches!(bytes.peek(), Some(b'e' | b'E')) {
-        bytes.next();
-        if matches!(bytes.peek(), Some(b'+' | b'-')) {
-            bytes.next();
-        }
-        if !bytes.next().is_some_and(|byte| byte.is_ascii_digit()) {
-            return false;
-        }
-        while bytes.peek().is_some_and(u8::is_ascii_digit) {
-            bytes.next();
-        }
-    }
-    bytes.next().is_none()
-}
-
 /// Wrap a JSON-parse failure with Spark's canonical error code so feature
 /// tests and user-facing errors match `[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION]`.
 fn malformed_record_err(record: &str) -> datafusion_common::DataFusionError {
@@ -273,10 +77,7 @@ impl ScalarUDFImpl for SparkParseJson {
         // failing at gRPC serialization. The ideal approach would be BinaryView
         // internally and convert to Binary only at the Spark Connect serialization
         // layer, but that requires a broader refactor of the serialization path.
-        Ok(DataType::Struct(Fields::from(vec![
-            Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, false),
-            variant_metadata_field(DataType::Binary, false),
-        ])))
+        Ok(DataType::Struct(variant_fields()))
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
@@ -350,15 +151,10 @@ fn parse_json_kernel(args: &[ArrayRef], safe: bool, name: &str) -> Result<ArrayR
                 .map_err(|e| exec_datafusion_err!("cast to Utf8View failed: {e}"))?;
             from_utf8view_arr(&view, safe)
         }
-        DataType::Null => {
-            let mut builder = VariantArrayBuilder::new(arr.len());
-            for _ in 0..arr.len() {
-                builder.append_null();
-            }
-            let struct_array: StructArray = builder.build().into();
-            let struct_array = convert_variant_binaryview_to_binary(struct_array)?;
-            Ok(Arc::new(struct_array) as ArrayRef)
-        }
+        DataType::Null => Ok(new_null_array(
+            &DataType::Struct(variant_fields()),
+            arr.len(),
+        )),
         other => Err(unsupported_data_type_exec_err(name, "string", other)),
     }
 }
@@ -374,22 +170,15 @@ pub(crate) fn from_utf8view_arr(arr: &ArrayRef, safe: bool) -> Result<ArrayRef> 
             )
         })?;
 
-    let mut builder = VariantArrayBuilder::new(typed_arr.len());
-
-    for v in typed_arr {
-        match v {
-            Some(json) => match append_json(json, &mut builder) {
-                Some(()) => {}
-                None if safe => builder.append_null(),
-                None => return Err(malformed_record_err(json)),
-            },
-            None => builder.append_null(),
+    let mut writer = VariantWriter::default();
+    for json in typed_arr {
+        match json.map(|json| writer.append_json(json).ok_or(json)) {
+            Some(Ok(())) => {}
+            Some(Err(json)) if !safe => return Err(malformed_record_err(json)),
+            _ => writer.append_null(),
         }
     }
-
-    let variant_array: StructArray = builder.build().into();
-    let variant_array = convert_variant_binaryview_to_binary(variant_array)?;
-    Ok(Arc::new(variant_array) as ArrayRef)
+    Ok(Arc::new(writer.finish()?))
 }
 
 /// Converts a StructArray with BinaryView fields to Binary fields for PySpark compatibility
@@ -460,13 +249,15 @@ pub(crate) fn convert_variant_binaryview_to_binary(
 
 #[cfg(test)]
 mod tests {
+    use arrow::array::AsArray;
     use datafusion::logical_expr::{ReturnFieldArgs, ScalarFunctionArgs};
     use datafusion_common::{DataFusionError, ScalarValue, exec_err};
     use lakeserve_common_datafusion::variant::is_variant_metadata_field;
-    use parquet_variant::{Variant, VariantBuilder};
-    use parquet_variant_compute::VariantArray;
+    use parquet_variant::{Variant, VariantBuilder, VariantDecimal4, VariantDecimal16};
+    use parquet_variant_compute::{VariantArray, VariantArrayBuilder};
 
     use super::*;
+    use crate::scalar::variant::json_writer::MAX_DEPTH;
 
     #[test]
     fn test_variant_builder_output_is_marked_by_variant_binary_conversion() -> Result<()> {
@@ -669,8 +460,11 @@ mod tests {
     #[test]
     fn test_parse_json_numbers_take_spark_variant_types() -> Result<()> {
         let parse = |json: &str| {
-            let mut builder = VariantBuilder::new();
-            append_json(json, &mut builder).map(|()| builder.finish())
+            let mut writer = VariantWriter::default();
+            writer.append_json(json)?;
+            let variants = writer.finish().ok()?;
+            let bytes = |column| variants.column(column).as_binary::<i32>().value(0).to_vec();
+            Some((bytes(1), bytes(0)))
         };
         let number = |json| {
             let (metadata, value) = parse(json)

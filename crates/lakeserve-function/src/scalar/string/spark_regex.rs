@@ -390,7 +390,7 @@ fn evaluate_rows<const SCALAR: bool>(
             ),
             SparkRegexKind::Count => {
                 let count =
-                    java_regex::captures_iter(regex, value).try_fold(0i32, |count, found| {
+                    java_regex::find_iter(regex, value).try_fold(0i32, |count, found| {
                         found?;
                         count
                             .checked_add(1)

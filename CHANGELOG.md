@@ -553,11 +553,21 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   carries statistics to a kept snapshot, it uses a fresh file so a delayed commit cannot
   reattach a path that has since been garbage-collected.
 
+- `try_parse_json` returns NULL, and `parse_json` fails, for text that continues a number or a word,
+  such as `1.2.3`, `1,2` or `truex`, as in Spark. It read the part before that.
+
+- `round` and `bround` of `-0.0` return `0.0`, as in Spark.
+
 ### Faster
 
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read
   of that file. This saves requests to object storage.
+
+- Several functions take a fraction of the CPU time per row that they did: `split`, `levenshtein`,
+  `round` and `bround` of a DOUBLE, `str_to_map`, `date_format`, `from_unixtime`, `parse_json`,
+  `to_json` of a VARIANT and `regexp_count`. [bench/functions](bench/functions) measures about 150
+  functions one at a time.
 
 - Small queries take less CPU time. With `lakeserve.reuse.enabled`, planning wrote all of a
   session's 300 or so options as text up to twice for each scan of an Iceberg table. On a
