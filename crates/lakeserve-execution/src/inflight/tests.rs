@@ -321,7 +321,6 @@ fn grouped_scan(
     use datafusion::physical_plan::aggregates::{AggregateExec, PhysicalGroupBy};
     use lakeserve_common_datafusion::scan::ScanTable;
 
-    use crate::reuse::ArtifactCache;
     use crate::test_source::schema;
 
     let mut file = PartitionedFile::new("same.parquet", 10000);
