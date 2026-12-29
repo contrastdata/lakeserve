@@ -100,6 +100,7 @@ opentelemetry = "0.32.0"
 opentelemetry_sdk = "0.32.1"
 opentelemetry-otlp = { version = "0.32.0", features = ["tls", "tls-roots", "grpc-tonic", "http-json"] }
 opentelemetry-appender-log = "0.32.0"
+opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic-messages", "trace", "with-serde"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 murmur3 = "0.5.2"
 aes = "0.9.3"

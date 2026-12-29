@@ -3,7 +3,7 @@
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::future::Future;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::ipc::reader::StreamReader;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use lakeserve_common::config::{AppConfig, ENV_VAR_PREFIX};
 use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager};
 use lakeserve_common_datafusion::session::job::JobRunner;
@@ -23,6 +25,9 @@ use lakeserve_pgwire::{PgEndpoint, endpoint};
 use lakeserve_session::error::SessionResult;
 use lakeserve_session::runtime::ServerResources;
 use lakeserve_session::session_factory::SessionJobRunnerFactory;
+use lakeserve_source::otlp::proto::collector::trace::v1::{
+    ExportTraceServiceRequest, ExportTraceServiceResponse,
+};
 use lakeserve_spark_connect::entrypoint::{AdmissionControl, Endpoint, ServerServices, serve_with};
 use lakeserve_spark_connect::http::{AllowedHosts, HttpEndpoint};
 use lakeserve_spark_connect::insert::{AsyncInserts, buffer_options};
@@ -37,6 +42,7 @@ use lakeserve_spark_connect::spark::connect::{
     relation,
 };
 use lakeserve_telemetry::telemetry::init_telemetry;
+use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
@@ -567,9 +573,23 @@ async fn ingest(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, serde_json::Value) {
+    let path = format!("/v1/ingest?table={table}");
+    let (status, body) = post(address, &path, headers, body).await;
+    let text = || serde_json::json!(String::from_utf8_lossy(&body));
+    let body = serde_json::from_slice(&body).unwrap_or_else(|_| text());
+    (status, body)
+}
+
+/// The response to a POST of `body` to `path`: its status and its body.
+async fn post(
+    address: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Vec<u8>) {
     let mut stream = TcpStream::connect(address).await.unwrap();
     let mut head = format!(
-        "POST /v1/ingest?table={table} HTTP/1.1\r\nhost: {address}\r\ncontent-length: {}\r\n\
+        "POST {path} HTTP/1.1\r\nhost: {address}\r\ncontent-length: {}\r\n\
          connection: close\r\n",
         body.len()
     );
@@ -581,11 +601,10 @@ async fn ingest(
     stream.write_all(body).await.unwrap();
     let mut response = Vec::new();
     let _ = stream.read_to_end(&mut response).await;
-    let response = String::from_utf8_lossy(&response);
-    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8_lossy(&response[..end]).into_owned();
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    let body = serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!(body));
-    (status, body)
+    (status, response.split_off(end + 4))
 }
 
 const NDJSON: (&str, &str) = ("content-type", "application/x-ndjson");
@@ -2573,6 +2592,161 @@ fn check_mixed_publication(staged: bool) {
             assert_eq!(inserts.stats().writer_jobs > 0, staged);
             assert_eq!(inserts.stats().staged_commits, u64::from(staged));
             assert_eq!(inserts.stats().buffered_bytes, 0);
+        })
+    });
+}
+
+const JSON: (&str, &str) = ("content-type", "application/json");
+
+#[test]
+fn the_first_otlp_request_creates_a_table_that_later_ones_append_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_millis(50), 64 << 20);
+    run(&config.clone(), move || {
+        with_server(config, |addresses| async move {
+            let client = connect(addresses.pg).await;
+            let span = |id: &str, extra: &str| {
+                format!(
+                    r#"{{"traceId": "0102030405060708090a0b0c0d0e0f10", "spanId": "{id}",
+                    "name": "chat", "startTimeUnixNano": "1700000000000000000"{extra}}}"#
+                )
+            };
+            let request = |spans: &str| {
+                format!(
+                    r#"{{"resourceSpans": [{{
+                    "resource": {{"attributes": [
+                        {{"key": "service.name", "value": {{"stringValue": "agent"}}}}]}},
+                    "scopeSpans": [{{"scope": {{"name": "sdk", "version": "1",
+                        "attributes": [{{"key": "s", "value": {{"boolValue": true}}}}]}},
+                        "spans": [{spans}]}}]}}]}}"#
+                )
+            };
+            let full = r#", "parentSpanId": "00000000000000aa", "traceState": "a=b", "kind": 3,
+            "endTimeUnixNano": "1700000001000000005",
+            "status": {"code": 2, "message": "limit"},
+            "attributes": [
+                {"key": "text", "value": {"stringValue": "a \"b\""}},
+                {"key": "cost", "value": {"doubleValue": 0.5}},
+                {"key": "raw", "value": {"bytesValue": "AQI="}},
+                {"key": "messages", "value": {"arrayValue": {"values": [
+                    {"kvlistValue": {"values": [
+                        {"key": "role", "value": {"stringValue": "user"}},
+                        {"key": "n", "value": {"intValue": "1"}}]}}]}}}],
+            "events": [{"timeUnixNano": "1700000000000001000", "name": "retry",
+                "attributes": [{"key": "try", "value": {"intValue": "2"}}]}],
+            "links": [{"traceId": "ffffffffffffffffffffffffffffffff",
+                "spanId": "bbbbbbbbbbbbbbbb", "traceState": "c=d"}]"#;
+            let body = request(&span("00000000000000ab", full));
+            let (status, answer) =
+                post(addresses.http, "/v1/traces", &[JSON], body.as_bytes()).await;
+            assert_eq!((status, answer), (200, b"{}".to_vec()));
+
+            // PostgreSQL clients count from one.
+            for (sql, expected) in [
+                ("date_format(Timestamp, 'yyyy-MM-dd')", "2023-11-14"),
+                ("TraceId", "0102030405060708090a0b0c0d0e0f10"),
+                ("SpanId || ParentSpanId", "00000000000000ab00000000000000aa"),
+                ("TraceState || SpanName || SpanKind", "a=bchatClient"),
+                (
+                    "ServiceName || ResourceAttributes['service.name']",
+                    "agentagent",
+                ),
+                (
+                    "ScopeName || ScopeVersion || ScopeAttributes['s']",
+                    "sdk1true",
+                ),
+                ("SpanAttributes['text']", r#"a "b""#),
+                ("SpanAttributes['cost'] || SpanAttributes['raw']", "0.5AQI="),
+                ("SpanAttributes['messages']", r#"[{"role":"user","n":1}]"#),
+                (
+                    "Duration || StatusCode || StatusMessage",
+                    "1000000005Errorlimit",
+                ),
+                (
+                    "size(Events) || Events[1].Name || Events[1].Attributes['try']",
+                    "1retry2",
+                ),
+                ("Events[1].Timestamp > Timestamp", "t"),
+                (
+                    "Links[1].SpanId || Links[1].TraceState || size(Links[1].Attributes)",
+                    "bbbbbbbbbbbbbbbbc=d0",
+                ),
+            ] {
+                let sql = format!("SELECT {sql} FROM otel_traces");
+                assert_eq!(value(&client, &sql).await, expected, "{sql}");
+            }
+
+            // Protobuf, compressed. One of the spans has no ID.
+            let decoded: ExportTraceServiceRequest = serde_json::from_str(&request(
+                &[span("00000000000000ac", ""), span("0000000000000000", "")].join(","),
+            ))
+            .unwrap();
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+            gzip.write_all(&decoded.encode_to_vec()).unwrap();
+            let headers = [
+                ("content-type", "application/x-protobuf"),
+                ("content-encoding", "gzip"),
+            ];
+            let body = gzip.finish().unwrap();
+            let (status, answer) = post(addresses.http, "/v1/traces", &headers, &body).await;
+            let answer = ExportTraceServiceResponse::decode(answer.as_slice()).unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(answer.partial_success.unwrap().rejected_spans, 1);
+            let sql = "SELECT count(*) || '/' || sum(Duration) FROM otel_traces";
+            assert_eq!(value(&client, sql).await, "2/1000000005");
+
+            // A table of one's own can leave columns out, but not the IDs.
+            for sql in [
+                "CREATE TABLE mine (spanname STRING, traceid STRING, note STRING, spanid STRING) USING iceberg",
+                "CREATE TABLE other (id BIGINT) USING iceberg",
+            ] {
+                client.batch_execute(sql).await.unwrap();
+            }
+            let body = request(&span("00000000000000ad", full));
+            for (table, expected) in [("mine", 200), ("other", 400), ("missing", 404)] {
+                let path = format!("/v1/traces?table={table}");
+                let (status, answer) = post(addresses.http, &path, &[JSON], body.as_bytes()).await;
+                assert_eq!(status, expected, "{}", String::from_utf8_lossy(&answer));
+            }
+            let sql = "SELECT spanname || spanid || (note IS NULL) FROM mine";
+            assert_eq!(value(&client, sql).await, "chat00000000000000adtrue");
+            let (status, _) = post(
+                addresses.http,
+                "/v1/traces",
+                &[JSON],
+                b"{\"resourceSpans\": 1}",
+            )
+            .await;
+            assert_eq!(status, 400);
+            let (status, _) = post(addresses.http, "/v1/traces", &[NDJSON], b"").await;
+            assert_eq!(status, 415);
+        })
+    });
+}
+
+#[test]
+fn a_small_otlp_request_cannot_expand_past_the_insert_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), Duration::from_millis(50), 32 << 20);
+    run(&config.clone(), move || {
+        with_server(config, |addresses| async move {
+            // Each of the rows would repeat a megabyte of the resource.
+            let span =
+                r#"{"traceId": "01010101010101010101010101010101", "spanId": "0202020202020202"}"#;
+            let body = format!(
+                r#"{{"resourceSpans": [{{"resource": {{"attributes": [{{"key": "big", "value":
+                {{"stringValue": "{}"}}}}]}}, "scopeSpans": [{{"spans": [{}]}}]}}]}}"#,
+                "x".repeat(1 << 20),
+                [span; 10_000].join(",")
+            );
+            let (status, answer) =
+                post(addresses.http, "/v1/traces", &[JSON], body.as_bytes()).await;
+            assert_eq!(status, 413, "{}", String::from_utf8_lossy(&answer));
+            let client = connect(addresses.pg).await;
+            assert_eq!(
+                value(&client, "SELECT count(*) FROM otel_traces").await,
+                "0"
+            );
         })
     });
 }

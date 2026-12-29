@@ -307,6 +307,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- `POST /v1/traces` takes traces from OpenTelemetry's SDKs and Collector (OTLP over HTTP) and
+  writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The
+  first request creates `otel_traces`. Table formats can supply rows of their own. See
+  [OpenTelemetry traces](docs/opentelemetry.md).
+
 - The join reorder can price the files and row groups that a join's dynamic filter lets
   the scans of its probe side skip, from the key bounds in the files' footers. Set
   `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's

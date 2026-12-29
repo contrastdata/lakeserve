@@ -78,7 +78,8 @@ none, check that the table was not replaced, and report an unknown outcome as
 `CommitStateUnknownError`. Its documentation has the full contract. To support
 [producer retries](ingest.md#producer-retries), also implement `producer_checkpoint` and advance
 the producers in the same commit. Backlog pressure from small files applies only to Iceberg tables.
-A source can refuse a commit with `UnavailableError`, which asks clients to retry. See the
+A source can refuse a commit with `UnavailableError`, which asks clients to retry. To give
+[OpenTelemetry's spans](opentelemetry.md) columns of its own, a source implements `otlp_spans`. See the
 [integration test](../crates/lakeserve/tests/source_appends.rs).
 
 ## A query, end to end
