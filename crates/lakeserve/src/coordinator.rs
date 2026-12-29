@@ -5,6 +5,7 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use lakeserve_common::config::AppConfig;
 use lakeserve_common_datafusion::history::CardinalityHistory;
@@ -36,7 +37,13 @@ use crate::cli::CoordinatorArgs;
 use crate::config::Config;
 use crate::metrics::Served;
 use crate::node::{Node, Runtimes, TelemetryGuard, finish_cleanups, read_secret, shutdown_signal};
+use crate::os::Preload;
 use crate::spill::place_spill_files;
+
+/// How long a server that is otherwise ready waits for the rest of its executable. The file has
+/// been read since the server began to start, so little is left on all but slow disks, where the
+/// queries of a server that answers late would not be faster for it.
+const PRELOAD_WAIT: Duration = Duration::from_secs(2);
 
 /// Runs the coordinator: its [`Engine`], and the Spark Connect and HTTP endpoints that clients
 /// reach it on, until the process is told to stop.
@@ -152,6 +159,11 @@ pub(crate) fn run(
                 },
             ));
         }
+        // Clients can connect, and their requests wait: the first queries would otherwise compete
+        // with the rest of the executable for the disk, and find their own code missing.
+        if let Some(preload) = engine.preload.take() {
+            preload.finished(PRELOAD_WAIT).await;
+        }
         print_contrast_link(&banner);
         let admission = Arc::clone(&engine.admission);
         serve_with(
@@ -179,6 +191,8 @@ pub(crate) struct Engine {
     pub services: ServerServices,
     /// Where requests wait for a place, which a stopping server closes.
     pub admission: Arc<Admission>,
+    /// The executable, which may still be being read from the disk.
+    pub preload: Option<Preload>,
 }
 
 /// What differs between the ways an [`Engine`] runs.
@@ -251,7 +265,7 @@ pub(crate) fn run_engine(
         let admission = Arc::new(Admission::new(admission));
         // Where the queries of a coordinator with workers run.
         let placements = clustered.then(Arc::<Placements>::default);
-        let node = Node::start(
+        let mut node = Node::start(
             &app,
             &block_cache,
             if clustered {
@@ -343,6 +357,7 @@ pub(crate) fn run_engine(
                 maintenance,
             },
             admission,
+            preload: node.preload.take(),
         };
         let result = body(engine).await;
         match cleanups {
