@@ -32,6 +32,7 @@ use lakeserve_function::scalar::math::spark_decimal_divide::{
 use lakeserve_function::scalar::math::spark_div::SparkDiv;
 use lakeserve_function::scalar::math::spark_negative::SparkNegative;
 use lakeserve_function::scalar::math::spark_pmod::SparkPmod;
+use lakeserve_function::scalar::math::spark_positive_nan::SparkPositiveNan;
 use lakeserve_function::scalar::math::spark_rint::SparkRint;
 use lakeserve_function::scalar::math::spark_round::SparkRound;
 use lakeserve_function::scalar::math::spark_signum::SparkSignum;
@@ -676,7 +677,7 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<Expr> {
 }
 
 fn power(base: Expr, exponent: Expr) -> Expr {
-    cast(expr_fn::power(base, exponent), DataType::Float64)
+    positive_nan(cast(expr_fn::power(base, exponent), DataType::Float64))
 }
 
 fn hypot(expr1: Expr, expr2: Expr) -> Expr {
@@ -849,6 +850,16 @@ fn double(func: impl Fn(Expr) -> Expr) -> impl Fn(Expr) -> Expr {
 
 fn double2(func: impl Fn(Expr, Expr) -> Expr) -> impl Fn(Expr, Expr) -> Expr {
     move |arg1: Expr, arg2| func(cast(arg1, DataType::Float64), cast(arg2, DataType::Float64))
+}
+
+/// `func` of a DOUBLE, with the NaN of an argument out of its domain as Spark's.
+fn double_or_nan(func: impl Fn(Expr) -> Expr) -> impl Fn(Expr) -> Expr {
+    let func = double(func);
+    move |arg: Expr| positive_nan(func(arg))
+}
+
+fn positive_nan(expr: Expr) -> Expr {
+    ScalarUDF::from(SparkPositiveNan::new()).call(vec![expr])
 }
 
 fn spark_sqrt(arg: Expr) -> Expr {
@@ -1038,22 +1049,25 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("/", F::custom(spark_divide)),
         ("abs", F::custom(spark_abs)),
         ("acos", F::unary(double(expr_fn::acos))),
-        ("acosh", F::unary(double(expr_fn::acosh))),
+        ("acosh", F::unary(double_or_nan(expr_fn::acosh))),
         ("asin", F::unary(double(expr_fn::asin))),
         ("asinh", F::unary(double(expr_fn::asinh))),
         ("atan", F::unary(double(expr_fn::atan))),
         ("atan2", F::binary(double2(expr_fn::atan2))),
-        ("atanh", F::unary(double(expr_fn::atanh))),
+        ("atanh", F::unary(double_or_nan(expr_fn::atanh))),
         ("bin", F::custom(spark_bin)),
         ("bround", F::udf(SparkRound::half_even())),
         ("cbrt", F::unary(double(expr_fn::cbrt))),
         ("ceil", F::custom(|arg| ceil_floor(arg, "ceil"))),
         ("ceiling", F::custom(|arg| ceil_floor(arg, "ceil"))),
         ("conv", F::udf(SparkConv::new())),
-        ("cos", F::unary(double(expr_fn::cos))),
+        ("cos", F::unary(double_or_nan(expr_fn::cos))),
         ("cosh", F::unary(double(expr_fn::cosh))),
-        ("cot", F::unary(double(expr_fn::cot))),
-        ("csc", F::unary(double(|arg| lit(1.0) / expr_fn::sin(arg)))),
+        ("cot", F::unary(double_or_nan(expr_fn::cot))),
+        (
+            "csc",
+            F::unary(double_or_nan(|arg| lit(1.0) / expr_fn::sin(arg))),
+        ),
         ("degrees", F::unary(double(expr_fn::degrees))),
         ("div", F::custom(spark_div)),
         ("e", F::nullary(eulers_constant)),
@@ -1084,13 +1098,16 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("random", F::udf(Random::new())),
         ("rint", F::unary(rint)),
         ("round", F::custom(spark_round)),
-        ("sec", F::unary(double(|arg| lit(1.0) / expr_fn::cos(arg)))),
+        (
+            "sec",
+            F::unary(double_or_nan(|arg| lit(1.0) / expr_fn::cos(arg))),
+        ),
         ("sign", F::udf(SparkSignum::new())),
         ("signum", F::udf(SparkSignum::new())),
-        ("sin", F::unary(double(expr_fn::sin))),
+        ("sin", F::unary(double_or_nan(expr_fn::sin))),
         ("sinh", F::unary(double(expr_fn::sinh))),
         ("sqrt", F::unary(spark_sqrt)),
-        ("tan", F::unary(double(expr_fn::tan))),
+        ("tan", F::unary(double_or_nan(expr_fn::tan))),
         ("tanh", F::unary(double(expr_fn::tanh))),
         ("try_add", F::udf(SparkTryAdd::new())),
         ("try_divide", F::udf(SparkTryDiv::new())),

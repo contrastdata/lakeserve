@@ -13,6 +13,7 @@ pub mod spark_div;
 pub mod spark_isnan;
 pub mod spark_negative;
 pub mod spark_pmod;
+pub mod spark_positive_nan;
 pub mod spark_rint;
 pub mod spark_round;
 pub mod spark_signum;

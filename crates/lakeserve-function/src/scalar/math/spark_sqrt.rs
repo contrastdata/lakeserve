@@ -5,6 +5,12 @@ use datafusion::arrow::datatypes::{DataType, Float64Type};
 use datafusion_common::{Result, ScalarValue, exec_err};
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 
+use crate::scalar::math::spark_positive_nan::positive_nan;
+
+fn sqrt(value: f64) -> f64 {
+    positive_nan(value.sqrt())
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkSqrt {
     signature: Signature,
@@ -46,11 +52,11 @@ impl ScalarUDFImpl for SparkSqrt {
             return exec_err!("sqrt expects exactly one argument");
         };
         match arg {
-            ColumnarValue::Scalar(ScalarValue::Float64(value)) => Ok(ColumnarValue::Scalar(
-                ScalarValue::Float64(value.map(f64::sqrt)),
-            )),
+            ColumnarValue::Scalar(ScalarValue::Float64(value)) => {
+                Ok(ColumnarValue::Scalar(ScalarValue::Float64(value.map(sqrt))))
+            }
             ColumnarValue::Array(array) if array.data_type() == &DataType::Float64 => {
-                let values: Float64Array = array.as_primitive::<Float64Type>().unary(f64::sqrt);
+                let values: Float64Array = array.as_primitive::<Float64Type>().unary(sqrt);
                 Ok(ColumnarValue::Array(Arc::new(values) as ArrayRef))
             }
             other => exec_err!(

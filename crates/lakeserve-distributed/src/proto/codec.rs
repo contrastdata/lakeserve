@@ -217,6 +217,7 @@ use lakeserve_function::scalar::math::spark_div::SparkDiv;
 use lakeserve_function::scalar::math::spark_isnan::SparkIsNan;
 use lakeserve_function::scalar::math::spark_negative::SparkNegative;
 use lakeserve_function::scalar::math::spark_pmod::SparkPmod;
+use lakeserve_function::scalar::math::spark_positive_nan::SparkPositiveNan;
 use lakeserve_function::scalar::math::spark_rint::SparkRint;
 use lakeserve_function::scalar::math::spark_round::SparkRound;
 use lakeserve_function::scalar::math::spark_signum::SparkSignum;

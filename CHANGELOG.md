@@ -337,6 +337,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Decoded Iceberg table metadata files take at most `iceberg.metadata_cache.size_limit` bytes,
   a sixty-fourth of the server's memory unless set, rather than up to 4,096 files of any size: a
   table that commits every second kept thousands of versions of its snapshot list.
+- The NaN that `sqrt`, `pow` and trigonometric functions return outside their domain is greater
+  than any number, as in Spark. `WHERE sqrt(x) > 2` left out rows with a negative `x`, `max` and
+  `greatest` passed over their NaN, and `ORDER BY` and `sort_array` put it first.
+
 - `CREATE TABLE` with a `VARIANT` column in an Iceberg REST or local catalog stores Iceberg's
   `variant` type, as `ALTER TABLE ... ADD COLUMN` does. It stored a
   `struct<value: binary, metadata: binary>`, which other engines read as a struct.
