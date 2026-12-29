@@ -32,11 +32,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use datafusion::arrow::array::{
     Array, ArrayData, ArrayRef, AsArray, ByteView, DictionaryArray, MAX_INLINE_VIEW_LEN,
-    UInt8Array, make_array,
+    StringViewArray, UInt8Array, make_array,
 };
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, ToByteSlice, UInt8Type};
 use datafusion::parquet::file::page_cache::{ArrayCache, BatchKey};
+use datafusion::physical_expr_common::distinct_views::{remember_distinct, remembered_bytes};
 use datafusion_common::HashMap;
 use lakeserve_memory::{Shared, detached};
 
@@ -362,7 +363,8 @@ impl ArrayCache for FileBatches {
                     .flatten()
             });
             if let Some(batch) = kept.map(as_strings) {
-                let bytes = batch.get_array_memory_size() as u64;
+                let (batch, remembered) = remembering(batch);
+                let bytes = (batch.get_array_memory_size() + remembered) as u64;
                 let kept = batches.batches.insert(key, hash, batch, bytes, reads, now);
                 let admitted = &batches.counters.admitted;
                 admitted.fetch_add(u64::from(kept), Ordering::Relaxed);
@@ -442,6 +444,22 @@ fn as_strings(batch: ArrayRef) -> ArrayRef {
     match batch.as_dictionary_opt::<UInt8Type>() {
         Some(packed) => Arc::new(packed.with_values(as_strings(Arc::clone(packed.values())))),
         None => batch,
+    }
+}
+
+/// `batch`, and if it has strings, the bytes they take at most to remember which of them are
+/// equal: the first query that works on each distinct string once finds that out for the others.
+/// Of a batch with nulls it is not remembered.
+fn remembering(batch: ArrayRef) -> (ArrayRef, usize) {
+    match batch.as_string_view_opt() {
+        Some(strings) if strings.null_count() == 0 => {
+            let (views, buffers, nulls) = strings.clone().into_parts();
+            let views = remember_distinct(views, |allocates| detached(allocates));
+            // SAFETY: they are the views of a valid array, with its buffers.
+            let strings = unsafe { StringViewArray::new_unchecked(views, buffers, nulls) };
+            (Arc::new(strings), remembered_bytes(batch.len()))
+        }
+        _ => (batch, 0),
     }
 }
 
@@ -724,10 +742,11 @@ mod tests {
     use std::collections::HashSet;
 
     use datafusion::arrow::array::{
-        AsArray, BinaryViewArray, BooleanArray, Int64Array, StringViewArray, make_view,
+        AsArray, BinaryViewArray, BooleanArray, Int64Array, StringViewArray, UInt32Array, make_view,
     };
     use datafusion::arrow::compute::take;
     use datafusion::execution::cache::condition_cache::PART_ROWS;
+    use datafusion::physical_expr_common::distinct_views::distinct_views;
     use lakeserve_memory::{QueryMemory, in_scope};
 
     use super::*;
@@ -1126,6 +1145,29 @@ mod tests {
             (0..300)
                 .all(|index| { file.get(&key(index)).is_some() || !file.wants(&key(index), 8000) })
         );
+    }
+
+    #[test]
+    fn kept_strings_remember_which_are_equal() {
+        let file = DecodedBatches::new(64 << 20).unwrap().file(1);
+        let values: Vec<_> = (0..1000)
+            .map(|i| format!("the value {i}, too long to be inlined"))
+            .collect();
+        let strings: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            (0..8192).map(|row| &values[row * 7 % 1000]),
+        ));
+        file.offer(&key(0), &strings);
+        let kept = file.get(&key(0)).unwrap();
+        assert_eq!(&kept, &strings);
+        let distinct = |batch: &ArrayRef| distinct_views(batch.as_ref()).unwrap().unwrap();
+        // The first asks, and the second is told: another copy of the array knows it, too.
+        let first = distinct(&kept);
+        assert_eq!(first.values.len(), 1000);
+        let again = distinct(&file.get(&key(0)).unwrap());
+        assert_eq!(again.keys, first.keys);
+        assert_eq!(&again.values, &first.values);
+        let rows = UInt32Array::from(again.keys);
+        assert_eq!(&take(&again.values, &rows, None).unwrap(), &strings);
     }
 
     #[test]
