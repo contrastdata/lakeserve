@@ -333,6 +333,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- Queries over strings that repeat within a batch of rows work once on each string: `LIKE`,
+  the functions with a regular expression, `length`, and `count(*)` grouped by one string column.
+  The rows have to share the string in memory, as those of a dictionary-encoded Parquet page do.
+  Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
+  and take less memory.
+
 - `POST /v1/traces` takes traces from OpenTelemetry's SDKs and Collector (OTLP over HTTP) and
   writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The
   first request creates `otel_traces`. Table formats can supply rows of their own. See

@@ -15,7 +15,8 @@
 //!
 //! A batch is kept as a copy that shares no buffer with its pages. Those can belong to the query
 //! that decoded it, which would look as if it held all it leaves in the cache, and one string can
-//! hold on to the bytes of a whole column chunk.
+//! hold on to the bytes of a whole column chunk. The copy holds each string once if enough of them
+//! repeat, which takes less memory, and equal views tell operators to work on each string once.
 
 use std::fmt;
 use std::ops::Range;
@@ -52,6 +53,10 @@ const KEEP_AT: u64 = 2;
 /// top-k picks single rows of every column.
 const KEEP_SPARSE_AT: u64 = 4;
 const SPARSE: usize = 16;
+/// The strings after which a batch is given up if less than one in [`SAMPLE_REPEATS`] of them
+/// repeats another. Fewer of these repeat than of the whole batch, unless repeats lie together.
+const SAMPLE_STRINGS: usize = 1024;
+const SAMPLE_REPEATS: usize = 16;
 /// A batch is decoded whole for the cache only if it has at least this share of its capacity
 /// free, or if another yields to it: the size of the batch is not known before.
 const FREE_SHARE: u64 = 16;
@@ -353,11 +358,58 @@ fn owned_views(data: &ArrayData) -> Option<Vec<Buffer>> {
             *view = 0;
         }
     }
-    let strings = match adjacent_strings(&mut views, strings) {
+    let strings = match repeated_strings(&mut views, strings) {
         Some(copied) => copied,
-        None => distinct_strings(&mut views, strings)?,
+        None => match adjacent_strings(&mut views, strings) {
+            Some(copied) => copied,
+            None => distinct_strings(&mut views, strings)?,
+        },
     };
     Some(std::iter::once(owned(views)).chain(strings).collect())
+}
+
+/// Copies each string of `views` once, whether or not they share its bytes, and points `views`
+/// there, as strings lie anew in every row of a plain page. `None`, with `views` as they were, if
+/// more than three in four of the strings are distinct.
+fn repeated_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer>> {
+    let mut copied = Vec::new();
+    let mut offsets = HashMap::new();
+    let mut placed = Vec::new();
+    for raw in long(views) {
+        let read = placed.len();
+        if read == SAMPLE_STRINGS && (read - offsets.len()) * SAMPLE_REPEATS < read {
+            return None;
+        }
+        let view = ByteView::from(*raw);
+        let start = view.offset as usize;
+        let string = strings
+            .get(view.buffer_index as usize)?
+            .get(start..start + view.length as usize)?;
+        let offset = match offsets.get(string) {
+            Some(&offset) => offset,
+            None => {
+                // Offsets are signed in the format.
+                let offset = i32::try_from(copied.len()).ok()? as u32;
+                copied.extend_from_slice(string);
+                offsets.insert(string, offset);
+                offset
+            }
+        };
+        placed.push(offset);
+    }
+    if offsets.len() * 4 > placed.len() * 3 {
+        return None;
+    }
+    for (raw, offset) in long(views).zip(placed) {
+        *raw = ByteView {
+            buffer_index: 0,
+            offset,
+            ..ByteView::from(*raw)
+        }
+        .as_u128();
+    }
+    copied.shrink_to_fit();
+    Some(vec![owned(copied)])
 }
 
 /// The part of a buffer that a run of views points into.
@@ -484,6 +536,8 @@ fn copy(buffer: &Buffer) -> Buffer {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
+    use std::collections::HashSet;
+
     use datafusion::arrow::array::{AsArray, BooleanArray, Int64Array, StringViewArray, make_view};
     use datafusion::arrow::buffer::ScalarBuffer;
     use lakeserve_memory::{QueryMemory, in_scope};
@@ -640,6 +694,37 @@ mod tests {
             let used = array.total_buffer_bytes_used();
             assert!((used..=used + used / 4).contains(&bytes), "{bytes}, {used}");
         }
+    }
+
+    #[test]
+    fn strings_that_repeat_are_kept_once() {
+        // Each row has its own bytes, as in a plain page.
+        let strings = (0..8192)
+            .map(|row| match row % 5 {
+                0 => None,
+                1 => Some("short".to_string()),
+                _ => Some(format!("{} is too long to be inlined", row % 700)),
+            })
+            .collect::<Vec<_>>();
+        let array = StringViewArray::from_iter(&strings);
+        let kept = server_owned(&array).unwrap();
+        kept.to_data().validate_full().unwrap();
+        let kept = kept.as_string_view();
+        assert_eq!(kept, &array);
+        let distinct = kept.views().iter().copied().collect::<HashSet<_>>();
+        // The rows of 700 whose strings are long, the short string and the null.
+        assert_eq!(distinct.len(), 420 + 2);
+        let bytes = kept.data_buffers().iter().map(Buffer::len).sum::<usize>();
+        assert!(bytes <= 420 * 32, "{bytes}");
+
+        // Repeats of a string that lies elsewhere, but too few of them.
+        let few = StringViewArray::from_iter_values(
+            (0..8192).map(|row| format!("{} is too long to be inlined", row % 7000)),
+        );
+        let kept = server_owned(&few).unwrap();
+        assert_eq!(kept.as_string_view(), &few);
+        let distinct = kept.as_string_view().views().iter().collect::<HashSet<_>>();
+        assert_eq!(distinct.len(), 8192);
     }
 
     #[test]
