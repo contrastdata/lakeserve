@@ -189,10 +189,9 @@ mod tests {
             let changed = VALUES.iter().find_map(|value| {
                 let mut changed = options.clone();
                 changed.set(&entry.key, value).ok()?;
-                option_entries(&changed)
-                    .find(|changed| changed.key == entry.key)
-                    .is_some_and(|changed| changed.value != entry.value)
-                    .then_some(changed)
+                let differs = option_entries(&changed)
+                    .any(|changed| changed.key == entry.key && changed.value != entry.value);
+                differs.then_some(changed)
             });
             let changed = changed.unwrap_or_else(|| panic!("no other value for {}", entry.key));
             assert!(!same_options(&options, &changed), "{}", entry.key);
