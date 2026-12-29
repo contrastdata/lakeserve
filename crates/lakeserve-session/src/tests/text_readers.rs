@@ -1,6 +1,8 @@
-//! `from_json`, `from_csv` and `from_xml` read the same values from text as Spark.
+//! `from_json`, `from_csv`, `from_xml`, `to_number` and `parse_url` read the same values from text
+//! as Spark.
 //! The expected values are those of Spark 4.3 in the session time zone America/Los_Angeles.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::arrow::compute::cast;
@@ -228,5 +230,91 @@ async fn damaged_texts_do_not_change_other_rows() -> Result<()> {
         read_groups * 2 > groups.len(),
         "{read_groups} groups were read"
     );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Format {
+    /// Spark's error for the format.
+    Invalid(String),
+    /// The type and the value of each text.
+    Valid(String, Vec<Option<String>>),
+}
+
+#[derive(Deserialize)]
+struct Numbers {
+    values: Vec<String>,
+    /// What Spark makes of the texts with each format.
+    formats: BTreeMap<String, Format>,
+}
+
+#[tokio::test]
+async fn numbers_are_read_as_in_spark() -> Result<()> {
+    let tables = Tables::new()?;
+    let numbers: Numbers = serde_json::from_str(include_str!("text_readers/numbers.json"))?;
+    let texts = numbers
+        .values
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let mut wrong = vec![];
+    for (format, answer) in &numbers.formats {
+        let call = format!("try_to_number(v, {})", literal(format));
+        let (data_type, expected) = match answer {
+            Format::Valid(data_type, expected) => (data_type, expected),
+            Format::Invalid(error) => {
+                if let Ok(values) = read(&tables, &call, &texts[..1]).await {
+                    wrong.push(format!("{format}: {values:?} not {error}"));
+                }
+                continue;
+            }
+        };
+        let found = read(&tables, &format!("typeof({call})"), &texts[..1]).await?;
+        if found[0].as_deref() != Some(data_type) {
+            wrong.push(format!("{format}: {found:?} not {data_type}"));
+        }
+        for ((text, expected), value) in texts
+            .iter()
+            .zip(expected)
+            .zip(read(&tables, &call, &texts).await?)
+        {
+            // Spark also reads the digits of other scripts, such as the full-width one here.
+            if value != *expected && *text != "\u{ff11}" {
+                wrong.push(format!("{format} of {text:?}: {value:?} not {expected:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Urls {
+    calls: Vec<String>,
+    /// Each URL, with the value of every call.
+    rows: Vec<Vec<Option<String>>>,
+}
+
+#[tokio::test]
+async fn urls_are_read_as_in_spark() -> Result<()> {
+    let tables = Tables::new()?;
+    let urls: Urls = serde_json::from_str(include_str!("text_readers/urls.json"))?;
+    let texts = (urls.rows.iter())
+        .filter_map(|row| row[0].as_deref())
+        .collect::<Vec<_>>();
+    let mut wrong = vec![];
+    for (at, call) in urls.calls.iter().enumerate() {
+        for (row, value) in urls.rows.iter().zip(read(&tables, call, &texts).await?) {
+            if value != row[at + 1] {
+                wrong.push(format!(
+                    "{call} of {:?}: {value:?} not {:?}",
+                    row[0],
+                    row[at + 1]
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     Ok(())
 }

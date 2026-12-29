@@ -4897,7 +4897,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror",
- "url",
  "xee-xpath",
  "xot",
 ]

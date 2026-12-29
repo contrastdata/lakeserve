@@ -1,17 +1,33 @@
 use std::sync::Arc;
 
+use datafusion::arrow::array::{Array, ArrayAccessor, AsArray, BinaryBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::functions::encoding::expr_fn::decode;
-use datafusion::functions::encoding::inner::DecodeFunc;
-use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
-use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion_expr::{Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, expr};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
+use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
-use datafusion_expr_common::signature::{Signature, TypeSignature, Volatility};
-use lakeserve_common_datafusion::utils::items::ItemTaker;
+use datafusion_expr_common::signature::{Signature, Volatility};
 
-use crate::scalar::math::spark_unhex::SparkUnHex;
-use crate::scalar::string::spark_base64::SparkUnbase64;
+use crate::scalar::math::spark_unhex::unhex;
+use crate::scalar::string::spark_base64::decode_strict_base64;
+
+/// How `to_binary` reads a string.
+#[derive(Debug, Clone, Copy)]
+enum BinaryFormat {
+    Hex,
+    Utf8,
+    Base64,
+}
+
+impl BinaryFormat {
+    fn parse(format: &str) -> Option<Self> {
+        match format.trim().to_lowercase().as_str() {
+            "hex" => Some(Self::Hex),
+            "utf-8" | "utf8" => Some(Self::Utf8),
+            "base64" => Some(Self::Base64),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkToBinary {
@@ -27,10 +43,7 @@ impl Default for SparkToBinary {
 impl SparkToBinary {
     pub fn new() -> Self {
         Self {
-            signature: Signature::one_of(
-                vec![TypeSignature::Any(1), TypeSignature::Any(2)],
-                Volatility::Immutable,
-            ),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 }
@@ -48,127 +61,12 @@ impl ScalarUDFImpl for SparkToBinary {
         Ok(DataType::Binary)
     }
 
-    // This will only be called by TryToBinary
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if args.args.len() != 1 && args.args.len() != 2 {
-            return exec_err!(
-                "Spark `to_binary` function requires 1 or 2 arguments, got {}",
-                args.args.len()
-            );
-        }
-        if args.args.len() == 1 {
-            SparkUnHex::new().invoke_with_args(args)
-        } else {
-            match &args.args[1] {
-                ColumnarValue::Scalar(ScalarValue::Utf8(Some(s)))
-                | ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some(s)))
-                | ColumnarValue::Scalar(ScalarValue::Utf8View(Some(s)))
-                    if s.trim().to_lowercase() == "utf-8" || s.trim().to_lowercase() == "utf8" =>
-                {
-                    args.args[0].cast_to(&DataType::Binary, None)
-                }
-                ColumnarValue::Scalar(ScalarValue::Utf8(Some(s)))
-                | ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some(s)))
-                | ColumnarValue::Scalar(ScalarValue::Utf8View(Some(s)))
-                    if s.trim().to_lowercase() == "hex" =>
-                {
-                    let ScalarFunctionArgs {
-                        args,
-                        arg_fields,
-                        number_rows,
-                        return_field,
-                        config_options,
-                    } = args;
-                    let args = ScalarFunctionArgs {
-                        args: args[0..1].to_vec(),
-                        arg_fields: arg_fields[0..1].to_vec(),
-                        number_rows,
-                        return_field,
-                        config_options,
-                    };
-                    SparkUnHex::new().invoke_with_args(args)
-                }
-                ColumnarValue::Scalar(ScalarValue::Utf8(Some(s)))
-                | ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some(s)))
-                | ColumnarValue::Scalar(ScalarValue::Utf8View(Some(s)))
-                    if s.trim().to_lowercase() == "base64" =>
-                {
-                    let ScalarFunctionArgs {
-                        args,
-                        arg_fields,
-                        number_rows,
-                        return_field,
-                        config_options,
-                    } = args;
-                    let args = ScalarFunctionArgs {
-                        args: args[0..1].to_vec(),
-                        arg_fields: arg_fields[0..1].to_vec(),
-                        number_rows,
-                        return_field,
-                        config_options,
-                    };
-                    SparkUnbase64::new().invoke_with_args(args)
-                }
-                _ => DecodeFunc::new().invoke_with_args(args),
-            }
-        }
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        coerce("to_binary", arg_types)
     }
 
-    fn simplify(&self, args: Vec<Expr>, _info: &SimplifyContext) -> Result<ExprSimplifyResult> {
-        if args.len() != 1 && args.len() != 2 {
-            return exec_err!(
-                "Spark `to_binary` function requires 1 or 2 arguments, got {}",
-                args.len()
-            );
-        }
-        if args.len() == 1 {
-            let expr = args.one()?;
-            Ok(ExprSimplifyResult::Simplified(Expr::ScalarFunction(
-                expr::ScalarFunction {
-                    func: Arc::new(ScalarUDF::from(SparkUnHex::new())),
-                    args: vec![expr],
-                },
-            )))
-        } else {
-            let (expr, format) = args.two()?;
-            match &format {
-                Expr::Literal(ScalarValue::Utf8(Some(s)), _metadata)
-                | Expr::Literal(ScalarValue::Utf8View(Some(s)), _metadata)
-                | Expr::Literal(ScalarValue::LargeUtf8(Some(s)), _metadata)
-                    if s.trim().to_lowercase() == "utf-8" || s.trim().to_lowercase() == "utf8" =>
-                {
-                    Ok(ExprSimplifyResult::Simplified(Expr::Cast(expr::Cast::new(
-                        Box::new(expr),
-                        DataType::Binary,
-                    ))))
-                }
-                Expr::Literal(ScalarValue::Utf8(Some(s)), _metadata)
-                | Expr::Literal(ScalarValue::Utf8View(Some(s)), _metadata)
-                | Expr::Literal(ScalarValue::LargeUtf8(Some(s)), _metadata)
-                    if s.trim().to_lowercase() == "hex" =>
-                {
-                    Ok(ExprSimplifyResult::Simplified(Expr::ScalarFunction(
-                        expr::ScalarFunction {
-                            func: Arc::new(ScalarUDF::from(SparkUnHex::new())),
-                            args: vec![expr],
-                        },
-                    )))
-                }
-                Expr::Literal(ScalarValue::Utf8(Some(s)), _metadata)
-                | Expr::Literal(ScalarValue::Utf8View(Some(s)), _metadata)
-                | Expr::Literal(ScalarValue::LargeUtf8(Some(s)), _metadata)
-                    if s.trim().to_lowercase() == "base64" =>
-                {
-                    Ok(ExprSimplifyResult::Simplified(Expr::ScalarFunction(
-                        expr::ScalarFunction {
-                            func: Arc::new(ScalarUDF::from(SparkUnbase64::new())),
-                            args: vec![expr],
-                        },
-                    )))
-                }
-                _ => Ok(ExprSimplifyResult::Simplified(decode(expr, format))),
-            }
-        }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        to_binary("to_binary", &args.args, false)
     }
 }
 
@@ -186,10 +84,7 @@ impl Default for SparkTryToBinary {
 impl SparkTryToBinary {
     pub fn new() -> Self {
         Self {
-            signature: Signature::one_of(
-                vec![TypeSignature::Any(1), TypeSignature::Any(2)],
-                Volatility::Immutable,
-            ),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 }
@@ -216,11 +111,103 @@ impl ScalarUDFImpl for SparkTryToBinary {
         Ok(Arc::new(Field::new(self.name(), DataType::Binary, true)))
     }
 
+    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        coerce("try_to_binary", arg_types)
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let result = SparkToBinary::new().invoke_with_args(args);
-        match result {
-            Ok(result) => Ok(result),
-            Err(_) => Ok(ColumnarValue::Scalar(ScalarValue::Binary(None))),
+        to_binary("try_to_binary", &args.args, true)
+    }
+}
+
+/// Spark casts the value to a string. Bytes stay as they are, so that they need no valid UTF-8.
+fn coerce(name: &str, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+    let value = match arg_types {
+        [value] | [value, _] => match value {
+            DataType::Utf8View | DataType::LargeUtf8 => value.clone(),
+            DataType::Binary | DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
+            _ => DataType::Utf8,
+        },
+        _ => {
+            return plan_err!(
+                "Spark `{name}` function requires 1 or 2 arguments, got {}",
+                arg_types.len()
+            );
         }
+    };
+    Ok(std::iter::once(value)
+        .chain(arg_types.get(1).map(|_| DataType::Utf8))
+        .collect())
+}
+
+fn to_binary(name: &str, args: &[ColumnarValue], safe: bool) -> Result<ColumnarValue> {
+    let null = || Ok(ColumnarValue::Scalar(ScalarValue::Binary(None)));
+    let (value, format) = match args {
+        [value] => (value, BinaryFormat::Hex),
+        [value, ColumnarValue::Scalar(format)] => {
+            let Some(format) = format.try_as_str().flatten() else {
+                return null();
+            };
+            match BinaryFormat::parse(format) {
+                Some(format) => (value, format),
+                None if safe => return null(),
+                None => {
+                    return exec_err!(
+                        "Spark `{name}`: the format must be 'hex', 'utf-8', 'utf8' or 'base64', got '{format}'"
+                    );
+                }
+            }
+        }
+        _ => return exec_err!("Spark `{name}`: the format must be a constant"),
+    };
+    let decode = match format {
+        BinaryFormat::Utf8 => return value.cast_to(&DataType::Binary, None),
+        BinaryFormat::Hex => unhex,
+        BinaryFormat::Base64 => decode_strict_base64,
+    };
+    let text = match value.data_type() {
+        DataType::Binary => &value.cast_to(&DataType::Utf8, None)?,
+        _ => value,
+    };
+    strings_to_binary(text, |text| match decode(text) {
+        None if !safe => exec_err!(
+            "Spark `{name}`: the value '{text}' ('{format:?}') cannot be converted to BINARY because it is malformed"
+        ),
+        bytes => Ok(bytes),
+    })
+}
+
+/// Applies `decode` to each string.
+pub(crate) fn strings_to_binary(
+    value: &ColumnarValue,
+    decode: impl Fn(&str) -> Result<Option<Vec<u8>>>,
+) -> Result<ColumnarValue> {
+    fn array<'a>(
+        strings: impl ArrayAccessor<Item = &'a str>,
+        decode: impl Fn(&str) -> Result<Option<Vec<u8>>>,
+    ) -> Result<ColumnarValue> {
+        let mut builder = BinaryBuilder::with_capacity(strings.len(), 0);
+        for i in 0..strings.len() {
+            match strings.is_valid(i) {
+                true => builder.append_option(decode(strings.value(i))?),
+                false => builder.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+    match value {
+        ColumnarValue::Scalar(scalar) => {
+            let bytes = match scalar.try_as_str().flatten() {
+                Some(text) => decode(text)?,
+                None => None,
+            };
+            Ok(ColumnarValue::Scalar(ScalarValue::Binary(bytes)))
+        }
+        ColumnarValue::Array(strings) => match strings.data_type() {
+            DataType::Utf8 => array(strings.as_string::<i32>(), decode),
+            DataType::LargeUtf8 => array(strings.as_string::<i64>(), decode),
+            DataType::Utf8View => array(strings.as_string_view(), decode),
+            other => internal_err!("expected strings, got {other}"),
+        },
     }
 }

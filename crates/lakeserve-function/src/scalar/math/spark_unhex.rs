@@ -2,18 +2,18 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    BinaryBuilder, OffsetSizeTrait, StringArray, as_dictionary_array, as_largestring_array,
-    as_string_array,
+    StringArray, as_dictionary_array, as_largestring_array, as_string_array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int32Type};
 use datafusion::logical_expr::{ColumnarValue, ScalarUDFImpl, Signature, Volatility};
 use datafusion_common::cast::{
-    as_binary_array, as_fixed_size_binary_array, as_generic_string_array, as_int64_array,
-    as_string_view_array,
+    as_binary_array, as_fixed_size_binary_array, as_int64_array, as_string_view_array,
 };
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, internal_err};
+use datafusion_common::{DataFusionError, Result, exec_err, internal_err};
 use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs};
 use datafusion_expr_common::signature::TypeSignature;
+
+use crate::scalar::string::spark_to_binary::strings_to_binary;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkUnHex {
@@ -63,8 +63,10 @@ impl ScalarUDFImpl for SparkUnHex {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
-        spark_unhex(&args)
+        let [text] = args.args.as_slice() else {
+            return exec_err!("unhex takes 1 argument, but got: {}", args.args.len());
+        };
+        strings_to_binary(text, |text| Ok(unhex(text)))
     }
 }
 
@@ -213,123 +215,17 @@ pub fn spark_hex(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionErro
 
 // [Credit]: <https://github.com/apache/datafusion-comet/blob/bfd7054c02950219561428463d3926afaf8edbba/native/spark-expr/src/scalar_funcs/unhex.rs>
 
-/// The value of a hex digit.
-fn unhex_digit(c: u8) -> Result<u8, DataFusionError> {
-    match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'A'..=b'F' => Ok(10 + c - b'A'),
-        b'a'..=b'f' => Ok(10 + c - b'a'),
-        _ => Err(DataFusionError::Execution(
-            "Input to unhex_digit is not a valid hex digit".to_string(),
-        )),
+/// The bytes that `text` writes in hex, or `None` if it is not hex. An odd number of digits is read
+/// as if a zero preceded them.
+pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |c: u8| char::from(c).to_digit(16).map(|digit| digit as u8);
+    let (first, pairs) = text.as_bytes().split_at(text.len() % 2);
+    let mut bytes = Vec::with_capacity(text.len().div_ceil(2));
+    if let [c] = first {
+        bytes.push(digit(*c)?);
     }
-}
-
-/// Convert a hex string to binary and store the result in `result`. Returns an error if the input
-/// is not a valid hex string.
-fn unhex(hex_str: &str, result: &mut Vec<u8>) -> Result<(), DataFusionError> {
-    let bytes = hex_str.as_bytes();
-
-    let mut i = 0;
-
-    if (bytes.len() & 0x01) != 0 {
-        let v = unhex_digit(bytes[0])?;
-
-        result.push(v);
-        i += 1;
+    for pair in pairs.as_chunks::<2>().0 {
+        bytes.push((digit(pair[0])? << 4) | digit(pair[1])?);
     }
-
-    while i < bytes.len() {
-        let first = unhex_digit(bytes[i])?;
-        let second = unhex_digit(bytes[i + 1])?;
-        result.push((first << 4) | second);
-
-        i += 2;
-    }
-
-    Ok(())
-}
-
-fn spark_unhex_inner<T: OffsetSizeTrait>(
-    array: &ColumnarValue,
-    fail_on_error: bool,
-) -> Result<ColumnarValue, DataFusionError> {
-    match array {
-        ColumnarValue::Array(array) => {
-            let string_array = as_generic_string_array::<T>(array)?;
-
-            let mut encoded = Vec::new();
-            let mut builder = BinaryBuilder::new();
-
-            for item in string_array.iter() {
-                if let Some(s) = item {
-                    if unhex(s, &mut encoded).is_ok() {
-                        builder.append_value(encoded.as_slice());
-                    } else if fail_on_error {
-                        return exec_err!("Input to unhex is not a valid hex string: {s}");
-                    } else {
-                        builder.append_null();
-                    }
-                    encoded.clear();
-                } else {
-                    builder.append_null();
-                }
-            }
-            Ok(ColumnarValue::Array(Arc::new(builder.finish())))
-        }
-        ColumnarValue::Scalar(ScalarValue::Utf8(Some(string)))
-        | ColumnarValue::Scalar(ScalarValue::Utf8View(Some(string)))
-        | ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some(string))) => {
-            let mut encoded = Vec::new();
-
-            if unhex(string, &mut encoded).is_ok() {
-                Ok(ColumnarValue::Scalar(ScalarValue::Binary(Some(encoded))))
-            } else if fail_on_error {
-                exec_err!("Input to unhex is not a valid hex string: {string}")
-            } else {
-                Ok(ColumnarValue::Scalar(ScalarValue::Binary(None)))
-            }
-        }
-        ColumnarValue::Scalar(ScalarValue::Utf8(None))
-        | ColumnarValue::Scalar(ScalarValue::Utf8View(None))
-        | ColumnarValue::Scalar(ScalarValue::LargeUtf8(None)) => {
-            Ok(ColumnarValue::Scalar(ScalarValue::Binary(None)))
-        }
-        _ => {
-            exec_err!(
-                "The first argument must be a string scalar or array, but got: {:?}",
-                array
-            )
-        }
-    }
-}
-
-/// Spark-compatible `unhex` expression
-pub fn spark_unhex(args: &[ColumnarValue]) -> Result<ColumnarValue, DataFusionError> {
-    if args.len() > 2 {
-        return exec_err!("unhex takes at most 2 arguments, but got: {}", args.len());
-    }
-
-    let val_to_unhex = &args[0];
-    let fail_on_error = if args.len() == 2 {
-        match &args[1] {
-            ColumnarValue::Scalar(ScalarValue::Boolean(Some(fail_on_error))) => *fail_on_error,
-            _ => {
-                return exec_err!(
-                    "The second argument must be boolean scalar, but got: {:?}",
-                    args[1]
-                );
-            }
-        }
-    } else {
-        false
-    };
-
-    match val_to_unhex.data_type() {
-        DataType::Utf8 | DataType::Utf8View => {
-            spark_unhex_inner::<i32>(val_to_unhex, fail_on_error)
-        }
-        DataType::LargeUtf8 => spark_unhex_inner::<i64>(val_to_unhex, fail_on_error),
-        other => exec_err!("The first argument must be a Utf8, Utf8View, or LargeUtf8: {other:?}"),
-    }
+    Some(bytes)
 }

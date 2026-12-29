@@ -1,41 +1,22 @@
-use std::collections::HashSet;
-use std::fmt::Display;
-use std::ops::Deref;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, StringArray, *};
-use datafusion::arrow::datatypes::{DataType, *};
-use datafusion_common::{
-    DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err, internal_err,
-};
-use datafusion_expr::function::Hint;
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Builder, new_empty_array};
+use datafusion::arrow::datatypes::{DECIMAL128_MAX_PRECISION, DataType, Field, FieldRef};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature,
 };
 use datafusion_expr_common::signature::Volatility;
-use lazy_static::lazy_static;
-use regex::{Captures, Regex};
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
-use crate::functions_nested_utils::downcast_arg;
-use crate::functions_utils::make_scalar_function;
+
+/// The type of a NULL format, as in Spark.
+const NULL_FORMAT_TYPE: DataType = DataType::Decimal128(10, 0);
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkToNumber {
     safe: bool,
     signature: Signature,
-}
-
-lazy_static! {
-    static ref FORMAT_REGEX: Regex = {
-        #[expect(clippy::unwrap_used)]
-        // `numbers` uses `*` (not `+`) so "no integer part" formats like `.99`
-        // are accepted; the fully-empty case (no digits anywhere) is rejected
-        // explicitly in `RegexSpec::try_from(&Captures)`.
-        Regex::new(r"^(?<sign_left>MI|S)?(?<currency_left>L|\$)?(?<numbers>[09G,]*)(?<dot>[.D])?(?<decimals>[09]+)?(?<currency_right>L|\$)?(?<sign_right>PR|MI|S)?$")
-            .map_err(|e| exec_datafusion_err!("Failed to compile regex: {e}"))
-            .unwrap()
-    };
 }
 
 impl SparkToNumber {
@@ -84,56 +65,58 @@ impl ScalarUDFImpl for SparkToNumber {
     /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/numberFormatExpressions.scala#L145>
     /// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Expression.scala#L720>
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let ReturnFieldArgs {
-            scalar_arguments, ..
-        } = args;
-        let format: &str = match scalar_arguments.get(1) {
-            Some(Some(format)) => match format {
-                ScalarValue::Utf8(Some(format))
-                | ScalarValue::LargeUtf8(Some(format))
-                | ScalarValue::Utf8View(Some(format)) => Ok(format.deref()),
-                // NULL format: safe mode returns all-NULL, strict mode errors at runtime
-                ScalarValue::Utf8(None)
-                | ScalarValue::LargeUtf8(None)
-                | ScalarValue::Utf8View(None)
-                | ScalarValue::Null => {
-                    return Ok(Arc::new(Field::new(
-                        self.name(),
-                        DataType::Decimal256(38, 18),
-                        true,
-                    )));
-                }
-                _ => internal_err!("Expected UTF-8 format string"),
-            }?,
-            Some(None) | None => {
-                return Ok(Arc::new(Field::new(
-                    self.name(),
-                    DataType::Decimal256(38, 18),
-                    true,
-                )));
-            }
+        let Some(Some(format)) = args.scalar_arguments.get(1) else {
+            // The type depends on the format, so Spark requires a constant too.
+            return plan_err!(
+                "`{}` function requires the format argument to be a string literal",
+                self.name()
+            );
         };
-
-        let format_spec: RegexSpec = RegexSpec::try_from(format)?;
-        let NumberComponents {
-            precision, scale, ..
-        } = NumberComponents::try_from(&format_spec)?;
-        let return_type = DataType::Decimal256(precision, scale);
-        Ok(Arc::new(Field::new(self.name(), return_type, true)))
+        let data_type = match format.try_as_str() {
+            Some(Some(format)) => NumberFormat::try_new(format)?.data_type(),
+            Some(None) => NULL_FORMAT_TYPE,
+            None if format.is_null() => NULL_FORMAT_TYPE,
+            None => return internal_err!("Expected UTF-8 format string"),
+        };
+        Ok(Arc::new(Field::new(self.name(), data_type, true)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        // A filter can leave a batch without rows, which has no format to read.
-        if args.number_rows == 0 {
-            return Ok(ColumnarValue::Array(new_empty_array(args.return_type())));
+        let [values, format] = args.args.as_slice() else {
+            return Err(invalid_arg_count_exec_err(
+                self.name(),
+                (2, 2),
+                args.args.len(),
+            ));
+        };
+        let format = match format {
+            ColumnarValue::Scalar(format) => format.try_as_str().flatten().map(str::to_string),
+            // A constant can arrive expanded, so the rows of an array hold the same format.
+            ColumnarValue::Array(formats) if formats.is_empty() => {
+                return Ok(ColumnarValue::Array(new_empty_array(args.return_type())));
+            }
+            ColumnarValue::Array(formats) => ScalarValue::try_from_array(formats, 0)?
+                .try_as_str()
+                .flatten()
+                .map(str::to_string),
+        };
+        let Some(format) = format else {
+            return Ok(ColumnarValue::Scalar(ScalarValue::try_from(
+                &NULL_FORMAT_TYPE,
+            )?));
+        };
+        let format = NumberFormat::try_new(&format)?;
+        match values {
+            ColumnarValue::Scalar(value) => {
+                let numbers = to_numbers(&value.to_array()?, &format, self.safe)?;
+                Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                    &numbers, 0,
+                )?))
+            }
+            ColumnarValue::Array(values) => Ok(ColumnarValue::Array(to_numbers(
+                values, &format, self.safe,
+            )?)),
         }
-        let safe = self.safe;
-        let ScalarFunctionArgs { args, .. } = args;
-        // The format is read once, so it is not repeated for each row.
-        make_scalar_function(
-            move |a| spark_to_number_impl(a, safe),
-            vec![Hint::Pad, Hint::AcceptsSingular],
-        )(&args)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -159,532 +142,253 @@ impl ScalarUDFImpl for SparkToNumber {
     }
 }
 
-fn spark_to_number_impl(args: &[ArrayRef], safe: bool) -> Result<ArrayRef> {
-    let format_arr = downcast_arg!(&args[1], StringArray);
-    if format_arr.is_null(0) {
-        let values = downcast_arg!(&args[0], StringArray);
-        return Ok(new_null_array(&DataType::Decimal256(38, 18), values.len()));
+fn to_numbers(values: &ArrayRef, format: &NumberFormat, safe: bool) -> Result<ArrayRef> {
+    let mut numbers =
+        Decimal128Builder::with_capacity(values.len()).with_data_type(format.data_type());
+    for value in values.as_string::<i32>().iter() {
+        match value.map(|value| (value, format.parse(value))) {
+            Some((_, Some(number))) => numbers.append_value(number),
+            Some((value, None)) if !safe => {
+                return exec_err!("The value '{value}' does not match the number format");
+            }
+            Some((_, None)) | None => numbers.append_null(),
+        }
     }
-    let format: &str = format_arr.value(0);
-    let format_spec: RegexSpec = RegexSpec::try_from(format)?;
-    let number_components: NumberComponents = NumberComponents::try_from(&format_spec)?;
-    let NumberComponents {
-        precision, scale, ..
-    } = number_components;
-    let value_regex: Regex = create_regex_expression(&format_spec)?;
-    let values: &StringArray = downcast_arg!(&args[0], StringArray);
+    Ok(Arc::new(numbers.finish()))
+}
 
-    let scalars: Result<Vec<ScalarValue>> = values
-        .iter()
-        .map(|value| match value {
-            None => Ok(ScalarValue::Decimal256(None, precision, scale)),
-            Some(value) => {
-                let result = ParsedNumber::try_from_value(
-                    value,
-                    &format_spec,
-                    &value_regex,
-                    &number_components,
-                )
-                .map(|parsed| {
-                    ScalarValue::Decimal256(Some(parsed.value), parsed.precision, parsed.scale)
+/// A run of digits in a format. A run that starts with `0` takes exactly as many digits as it is
+/// long, one that starts with `9` takes at most as many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DigitRun {
+    len: usize,
+    exact: bool,
+}
+
+/// An optional sign: `S` allows `+` and `-`, `MI` only `-`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sign {
+    plus: bool,
+}
+
+/// A number format of `to_number`, as Spark's `ToNumberParser` reads it.
+/// <https://github.com/apache/spark/blob/v4.2.0/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/util/ToNumberParser.scala>
+#[derive(Debug, PartialEq, Eq)]
+struct NumberFormat {
+    leading_sign: Option<Sign>,
+    trailing_sign: Option<Sign>,
+    /// `PR`: a negative number is written between angle brackets.
+    brackets: bool,
+    dollar: bool,
+    /// The digit runs before the decimal point, which thousands separators divide, from the last
+    /// to the first.
+    whole: Vec<DigitRun>,
+    point: bool,
+    fraction: usize,
+    precision: u8,
+}
+
+impl NumberFormat {
+    fn try_new(format: &str) -> Result<Self> {
+        let upper = format.to_uppercase();
+        let digits = upper.bytes().filter(|b| matches!(b, b'0' | b'9')).count();
+        if digits == 0 {
+            return exec_err!(
+                "The format is invalid: '{format}'. The format string requires at least one number digit."
+            );
+        }
+        if digits > usize::from(DECIMAL128_MAX_PRECISION) {
+            return exec_err!(
+                "The format is invalid: '{format}'. A number has at most {DECIMAL128_MAX_PRECISION} digits."
+            );
+        }
+        let mut rest = upper.as_str();
+        let leading_sign = take_sign_token(&mut rest);
+        let dollar = take(&mut rest, '$');
+        let whole = take_while(&mut rest, |c| matches!(c, '0' | '9' | ',' | 'G'));
+        let point = take(&mut rest, '.') || take(&mut rest, 'D');
+        let fraction = if point {
+            take_while(&mut rest, |c| matches!(c, '0' | '9')).len()
+        } else {
+            0
+        };
+        if rest.starts_with('$') {
+            return exec_err!(
+                "The format is invalid: '{format}'. Currency characters must appear before digits in the number format."
+            );
+        }
+        if point && rest.starts_with([',', 'G']) {
+            return exec_err!(
+                "The format is invalid: '{format}'. Thousands separators (, or G) must appear before the decimal point."
+            );
+        }
+        let trailing_sign = take_sign_token(&mut rest);
+        let brackets = trailing_sign.is_none() && rest == "PR";
+        if brackets {
+            rest = "";
+        }
+        if !rest.is_empty() {
+            return exec_err!("The format is invalid: '{format}'. Unexpected '{rest}'.");
+        }
+
+        if leading_sign.is_some() && leading_sign == trailing_sign {
+            return exec_err!("The format is invalid: '{format}'. It has the same sign twice.");
+        }
+
+        let mut runs = vec![];
+        if !whole.is_empty() {
+            for run in whole.rsplit([',', 'G']) {
+                if run.is_empty() {
+                    return exec_err!(
+                        "The format is invalid: '{format}'. Thousands separators (, or G) must have digits on both sides."
+                    );
+                }
+                runs.push(DigitRun {
+                    len: run.len(),
+                    exact: run.starts_with('0'),
                 });
-                if safe {
-                    Ok(result.unwrap_or(ScalarValue::Decimal256(None, precision, scale)))
-                } else {
-                    result.map_err(|e| exec_datafusion_err!("{}", e))
+            }
+        }
+        Ok(Self {
+            leading_sign,
+            trailing_sign,
+            brackets,
+            dollar,
+            whole: runs,
+            point,
+            fraction,
+            precision: digits as u8,
+        })
+    }
+
+    fn data_type(&self) -> DataType {
+        DataType::Decimal128(self.precision, self.fraction as i8)
+    }
+
+    /// The unscaled value of the number written as this format describes it.
+    fn parse(&self, value: &str) -> Option<i128> {
+        let mut rest = value;
+        let mut number = Digits::default();
+        let opened = self.brackets && take(&mut rest, '<');
+        let mut negative = opened;
+        negative ^= take_sign(&mut rest, self.leading_sign);
+        if self.dollar && !take(&mut rest, '$') {
+            return None;
+        }
+
+        if !self.whole.is_empty() {
+            // The groups are compared from the last one, and a value can leave out the first ones.
+            let mut lengths = [0_usize; DECIMAL128_MAX_PRECISION as usize];
+            let mut last = 0;
+            loop {
+                lengths[last] = number.take(&mut rest);
+                if !take(&mut rest, ',') {
+                    break;
+                }
+                last += 1;
+                if last == self.whole.len() {
+                    return None;
                 }
             }
-        })
-        .collect();
-
-    ScalarValue::iter_to_array(scalars?)
-}
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct NumberComponents {
-    pub numbers: String,
-    pub decimals: Option<String>,
-    pub precision: u8,
-    pub scale: i8,
-}
-
-impl TryFrom<&RegexSpec> for NumberComponents {
-    type Error = DataFusionError;
-
-    fn try_from(format_spec: &RegexSpec) -> Result<Self, Self::Error> {
-        let numbers: String = format_spec.numbers.replace(",", "").replace("G", "");
-        let decimals: Option<String> = format_spec.decimals.clone();
-        let scale = decimals.as_ref().map_or(0, |d| d.len()) as i8;
-        let precision = numbers.len() as u8 + scale as u8;
-
-        Ok(Self {
-            numbers,
-            decimals,
-            precision,
-            scale,
-        })
-    }
-}
-
-impl TryFrom<&Captures<'_>> for NumberComponents {
-    type Error = DataFusionError;
-
-    fn try_from(captures: &Captures<'_>) -> Result<Self, Self::Error> {
-        // `RegexSpec` is meant for the captures of the format pattern, and these captures can come
-        // from a different regex. That is fine here: only the number and decimal parts are used.
-        let spec = RegexSpec::try_from(captures)?;
-        let spec: NumberComponents = NumberComponents::try_from(&spec)?;
-        Ok(spec)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ParsedNumber {
-    pub value: i256,
-    pub precision: u8,
-    pub scale: i8,
-}
-
-impl TryFrom<&RegexSpec> for ParsedNumber {
-    type Error = DataFusionError;
-
-    fn try_from(format_spec: &RegexSpec) -> Result<Self, Self::Error> {
-        let NumberComponents {
-            precision, scale, ..
-        } = NumberComponents::try_from(format_spec)?;
-        Ok(Self {
-            value: i256::from(0),
-            precision,
-            scale,
-        })
-    }
-}
-impl ParsedNumber {
-    pub fn try_from_value(
-        value: &str,
-        format_spec: &RegexSpec,
-        value_regex: &Regex,
-        number_components: &NumberComponents,
-    ) -> Result<Self> {
-        parse_number(value, format_spec, value_regex, number_components)
-    }
-}
-
-macro_rules! get_opt_capture_group {
-    ($captures:expr_2021, $group_name:expr_2021) => {
-        $captures
-            .name($group_name)
-            .map(|m| m.as_str().trim().to_string())
-    };
-}
-
-macro_rules! get_capture_group {
-    ($captures:expr_2021, $group_name:expr_2021) => {
-        get_opt_capture_group!($captures, $group_name).ok_or_else(|| {
-            exec_datafusion_err!(
-                "Missing '{}' group in the format regex or not well formed.",
-                $group_name
-            )
-        })
-    };
-}
-
-// Borrowing variants of the `get_*_capture_group` macros: return `&str` instead
-// of an owned `String`. Used on the per-row value-parsing path where the capture
-// is only inspected (compared, measured), never stored, which avoids an
-// allocation per row per group.
-macro_rules! get_opt_capture_str {
-    ($captures:expr_2021, $group_name:expr_2021) => {
-        $captures.name($group_name).map(|m| m.as_str().trim())
-    };
-}
-
-macro_rules! get_capture_str {
-    ($captures:expr_2021, $group_name:expr_2021) => {
-        get_opt_capture_str!($captures, $group_name).ok_or_else(|| {
-            exec_datafusion_err!(
-                "Missing '{}' group in the format regex or not well formed.",
-                $group_name
-            )
-        })
-    };
-}
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct RegexSpec {
-    left_sign: Option<String>,
-    currency_left: Option<String>,
-    numbers: String,
-    dot: Option<String>,
-    decimals: Option<String>,
-    currency_right: Option<String>,
-    right_sign: Option<String>,
-}
-impl TryFrom<&str> for RegexSpec {
-    type Error = DataFusionError;
-
-    fn try_from(format: &str) -> Result<Self, Self::Error> {
-        // Spark uppercases the format before parsing, making the format tokens
-        // (G, D, L, MI, PR, S) case-insensitive (e.g. `9g999` == `9G999`).
-        let format = format.to_uppercase();
-        let captures: Captures = match_regex(&format, &FORMAT_REGEX)?;
-        RegexSpec::try_from(&captures)
-    }
-}
-
-impl TryFrom<&Captures<'_>> for RegexSpec {
-    type Error = DataFusionError;
-
-    fn try_from(captures: &Captures<'_>) -> Result<Self, Self::Error> {
-        let numbers: String = get_capture_group!(captures, "numbers")?;
-        let decimals: Option<String> = get_opt_capture_group!(captures, "decimals");
-
-        // Spark rejects formats with no digit at all (`S`, `.`, `$`, …).
-        // `numbers` may be empty (e.g. `.99`), but then `decimals` must be present.
-        if numbers.is_empty() && decimals.is_none() {
-            return exec_err!(
-                "The format is invalid. The format string requires at least one number digit."
-            );
-        }
-
-        // Thousands separators (`,` / `G`) must have digits on both sides
-        // (`INVALID_FORMAT.CONT_THOUSANDS_SEPS`): reject `,999`, `999,`, `9,,9`.
-        validate_thousands_separator_positions(&numbers)?;
-
-        // Spark: currency characters must appear BEFORE digits. `$999` is valid;
-        // `999$` raises `INVALID_FORMAT.CUR_MUST_BEFORE_DIGIT`. The FORMAT_REGEX
-        // accepts a trailing currency because the grammar is shared with other
-        // SQL dialects, so reject it explicitly here for Spark compatibility.
-        let currency_right: Option<String> = get_opt_capture_group!(captures, "currency_right");
-        if currency_right.is_some() {
-            return exec_err!(
-                "The format is invalid. Currency characters must appear before digits in the number format."
-            );
-        }
-
-        Ok(Self {
-            left_sign: get_opt_capture_group!(captures, "sign_left"),
-            currency_left: get_opt_capture_group!(captures, "currency_left"),
-            numbers,
-            dot: get_opt_capture_group!(captures, "dot"),
-            decimals,
-            currency_right,
-            right_sign: get_opt_capture_group!(captures, "sign_right"),
-        })
-    }
-}
-
-/// Reject thousands-separator positions that Spark classifies as
-/// `INVALID_FORMAT.CONT_THOUSANDS_SEPS`: separators (`,` or `G`) must have
-/// digits on both sides. Rejects leading (`,999`), trailing (`999,`), and
-/// consecutive (`9,,9`) separators.
-fn validate_thousands_separator_positions(numbers: &str) -> Result<()> {
-    let bytes = numbers.as_bytes();
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    let is_sep = |b: u8| b == b',' || b == b'G';
-    if is_sep(bytes[0]) || is_sep(bytes[bytes.len() - 1]) {
-        return exec_err!(
-            "The format is invalid: '{numbers}'. Thousands separators (, or G) must have digits on both sides."
-        );
-    }
-    for &[left, right] in bytes.array_windows::<2>() {
-        if is_sep(left) && is_sep(right) {
-            return exec_err!(
-                "The format is invalid: '{numbers}'. Thousands separators (, or G) must have digits between them."
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Parses a numeric value from a string using a specified format string.
-pub fn parse_number(
-    value: &str,
-    format_spec: &RegexSpec,
-    value_regex: &Regex,
-    number_components: &NumberComponents,
-) -> Result<ParsedNumber> {
-    let NumberComponents {
-        precision: f_precision,
-        scale: f_scale,
-        ..
-    } = number_components;
-
-    // Matching the raw value pattern weather it's correct or not is not
-    let value_captures: Captures = match_regex(value, value_regex)?;
-    match_angled_condition(value)?;
-    let factor: i8 = get_sign_factor(&value_captures);
-
-    // Check if the numbers groupings match the format
-    match_grouping(&value_captures, format_spec)?;
-
-    // Getting the numbers, decimals, precision and scale from the value captures
-    let NumberComponents {
-        numbers: v_numbers,
-        decimals: v_decimals,
-        precision: v_precision,
-        scale: v_scale,
-    } = NumberComponents::try_from(&value_captures)?;
-
-    // Check if the value's precision and scale are greater than the format's
-    if f_precision < &v_precision || f_scale < &v_scale {
-        return exec_err!(
-            "Value's precision and scale are greater than the format's: Value ({v_precision}, {v_scale}) vs Format ({f_precision}, {f_scale})"
-        );
-    }
-
-    let right_zeros: String = Vec::from_iter(0..f_scale - v_scale)
-        .into_iter()
-        .map(|_| '0')
-        .collect::<String>();
-
-    // Format the value with the decimals if present
-    let value: String = if let Some(decimals) = v_decimals {
-        format!("{v_numbers}{decimals}{right_zeros}")
-    } else {
-        let decimals: String = right_zeros;
-        format!("{v_numbers}{decimals}")
-    };
-
-    // Parse the value to i256 and return the result
-    let value: i256 = value
-        .parse::<i256>()
-        .map_err(|e| exec_datafusion_err!("Failed to parse composed number '{value}': {e}"))?;
-
-    let value: i256 = i256::from(factor) * value;
-
-    Ok(ParsedNumber {
-        value,
-        precision: *f_precision,
-        scale: *f_scale,
-    })
-}
-
-// Pattern expressions and functions
-
-#[derive(Debug, Clone)]
-pub enum PatternExpression {
-    LeftSign(bool),                   // only_negative
-    RightSign(bool),                  // only_negative
-    Currency(String),                 // currency character
-    Brackets(Box<PatternExpression>), // repr: <expression>
-    Number,
-    Dot(String), // decimal separator character
-    Decimal,
-    Group(Vec<PatternExpression>), // repr: [expression]
-    Empty,                         // empty expression
-}
-
-impl PatternExpression {
-    pub fn append(self, expr: PatternExpression) -> Result<Self> {
-        match self {
-            PatternExpression::Group(mut group) => {
-                group.push(expr);
-                Ok(PatternExpression::Group(group))
-            }
-            _ => Ok(PatternExpression::Group(vec![self, expr])),
-        }
-    }
-
-    pub fn prepend(self, expr: PatternExpression) -> Result<Self> {
-        match self {
-            PatternExpression::Group(mut group) => {
-                group.insert(0, expr);
-                Ok(PatternExpression::Group(group))
-            }
-            _ => Ok(PatternExpression::Group(vec![expr, self])),
-        }
-    }
-    pub fn try_from(format: &RegexSpec) -> Result<Self> {
-        let expr: PatternExpression = PatternExpression::Number;
-        let expr: PatternExpression = handle_decimal(format)?.prepend(expr)?;
-        let expr: PatternExpression = handle_currency(format, &expr)?;
-        let expr: PatternExpression = handle_sign(format, &expr)?;
-        handle_brackets(format, &expr)
-    }
-}
-
-impl Display for PatternExpression {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PatternExpression::LeftSign(only_negative) => {
-                if *only_negative {
-                    // MI: minus or space (space = positive)
-                    write!(f, "(?<sign_left>[- ])?")
-                } else {
-                    write!(f, "(?<sign_left>[+-])?")
+            for (i, run) in self.whole.iter().enumerate() {
+                let len = last.checked_sub(i).map_or(0, |group| lengths[group]);
+                if len > run.len || run.exact && len != run.len {
+                    return None;
                 }
             }
-            PatternExpression::RightSign(only_negative) => {
-                if *only_negative {
-                    write!(f, "(?<sign_right>[- ])?")
-                } else {
-                    write!(f, "(?<sign_right>[+-])?")
+        }
+        let mut fraction = 0;
+        if self.point && take(&mut rest, '.') && self.fraction > 0 {
+            fraction = number.take(&mut rest);
+            if fraction > self.fraction {
+                return None;
+            }
+        }
+
+        negative ^= take_sign(&mut rest, self.trailing_sign);
+        if opened && !take(&mut rest, '>') || !rest.is_empty() || number.count == 0 {
+            return None;
+        }
+        // The value has no more digits than the format, which has at most 38.
+        let unscaled = number.value * 10_i128.pow((self.fraction - fraction) as u32);
+        Some(if negative { -unscaled } else { unscaled })
+    }
+}
+
+/// The digits read so far.
+#[derive(Default)]
+struct Digits {
+    value: i128,
+    count: usize,
+}
+
+impl Digits {
+    /// Reads digits and the whitespace between them, and returns the number of digits.
+    fn take(&mut self, rest: &mut &str) -> usize {
+        let before = self.count;
+        loop {
+            match rest.as_bytes().first() {
+                Some(digit @ b'0'..=b'9') => {
+                    // Too many digits do not match any format, so their value does not matter.
+                    self.value = self
+                        .value
+                        .wrapping_mul(10)
+                        .wrapping_add(i128::from(digit - b'0'));
+                    self.count += 1;
+                    *rest = &rest[1..];
                 }
+                Some(_) => match rest.chars().next() {
+                    Some(c) if is_java_whitespace(c) => *rest = &rest[c.len_utf8()..],
+                    _ => break,
+                },
+                None => break,
             }
-            PatternExpression::Currency(currency) => write!(f, "(?<currency>[{currency}])"),
-            PatternExpression::Brackets(expr) => {
-                // PR format: <123> for negative, space-padded for positive
-                write!(f, "(?<angled_left>[< ])?{expr}(?<angled_right>[> ])?")
-            }
-            // `*` (not `+`) so values with no integer part (e.g. `.5` against
-            // format `.99`) match; an entirely empty value is rejected downstream.
-            PatternExpression::Number => write!(f, "(?<numbers>[0-9,]*)"),
-            PatternExpression::Dot(_dot) => write!(f, "(?<dot>[.])?"),
-            PatternExpression::Decimal => write!(f, "(?<decimals>[0-9]+)?"),
-            PatternExpression::Group(group) => {
-                write!(
-                    f,
-                    "{}",
-                    group
-                        .iter()
-                        .fold(String::new(), |acc, expr| { format!("{acc}{expr}") })
-                )
-            }
-            PatternExpression::Empty => write!(f, ""),
         }
+        self.count - before
     }
 }
 
-/// Validates and adjusts a `PatternExpression` to include brackets if applicable.
-fn handle_brackets(format_spec: &RegexSpec, expr: &PatternExpression) -> Result<PatternExpression> {
-    match format_spec.right_sign.clone() {
-        Some(sign) if sign.as_str() == "PR" => {
-            Ok(PatternExpression::Brackets(Box::new(expr.clone())))
+/// Reads the longest prefix whose characters are accepted.
+fn take_while<'a>(rest: &mut &'a str, accept: fn(char) -> bool) -> &'a str {
+    let end = rest.find(|c| !accept(c)).unwrap_or(rest.len());
+    let (taken, after) = rest.split_at(end);
+    *rest = after;
+    taken
+}
+
+/// Reads the sign token of a format.
+fn take_sign_token(rest: &mut &str) -> Option<Sign> {
+    let (after, plus) = match rest.strip_prefix('S') {
+        Some(after) => (after, true),
+        None => (rest.strip_prefix("MI")?, false),
+    };
+    *rest = after;
+    Some(Sign { plus })
+}
+
+fn take(rest: &mut &str, expected: char) -> bool {
+    match rest.strip_prefix(expected) {
+        Some(after) => {
+            *rest = after;
+            true
         }
-        _ => Ok(expr.clone()),
+        None => false,
     }
 }
 
-/// Modifies a `PatternExpression` to incorporate sign information based on regex captures.
-fn handle_sign(format_spec: &RegexSpec, expr: &PatternExpression) -> Result<PatternExpression> {
-    match (
-        format_spec.left_sign.clone(),
-        format_spec.right_sign.clone(),
-    ) {
-        (Some(left_sign), Some(right_sign)) if right_sign.as_str() == "PR" => {
-            Ok(PatternExpression::LeftSign(left_sign.as_str() == "MI").append(expr.clone())?)
+/// Reads an optional sign and returns whether it is a minus.
+fn take_sign(rest: &mut &str, sign: Option<Sign>) -> bool {
+    let Some(sign) = sign else { return false };
+    take(rest, '-') || {
+        if sign.plus {
+            take(rest, '+');
         }
-        (Some(left_sign), Some(right_sign)) => {
-            let expr: PatternExpression =
-                PatternExpression::RightSign(right_sign.as_str() == "MI").prepend(expr.clone())?;
-            Ok(PatternExpression::LeftSign(left_sign.as_str() == "MI").append(expr.clone())?)
-        }
-        (Some(sign), None) => {
-            Ok(PatternExpression::LeftSign(sign.as_str() == "MI").append(expr.clone())?)
-        }
-        (None, Some(sign)) if sign.as_str() != "PR" => {
-            Ok(PatternExpression::RightSign(sign.as_str() == "MI").prepend(expr.clone())?)
-        }
-        _ => Ok(expr.clone()),
+        false
     }
 }
 
-/// Appends decimal handling to a `PatternExpression` based on regex information.
-pub fn handle_decimal(format_spec: &RegexSpec) -> Result<PatternExpression> {
-    match (format_spec.dot.clone(), format_spec.decimals.clone()) {
-        (Some(dot), Some(_)) => PatternExpression::Dot(dot).append(PatternExpression::Decimal),
-        (None, None) => Ok(PatternExpression::Empty),
-        _ => exec_err!(
-            "{}",
-            "Dot and decimal groups are not well formed".to_string()
-        ),
-    }
-}
-
-/// Modifies a `PatternExpression` to include currency information based on regex match.
-pub fn handle_currency(
-    format_spec: &RegexSpec,
-    expr: &PatternExpression,
-) -> Result<PatternExpression> {
-    match (
-        format_spec.currency_left.clone(),
-        format_spec.currency_right.clone(),
-    ) {
-        (Some(_), Some(_)) => exec_err!("{}", "Currency group is not well formed".to_string()),
-        (Some(currency), None) => PatternExpression::Currency(currency).append(expr.clone()),
-        (None, Some(currency)) => PatternExpression::Currency(currency).prepend(expr.clone()),
-        _ => Ok(expr.clone()),
-    }
-}
-
-// Matching functions
-
-/// Extracts the positions of grouping characters in a numeric string.
-fn get_grouping_positions(numbers: &str) -> HashSet<(usize, char)> {
-    numbers
-        .chars()
-        .rev()
-        .enumerate()
-        .filter(|(_, c)| *c == ',' || *c == 'G')
-        .collect::<HashSet<_>>()
-}
-
-/// Computes the sign factor based on captured sign information.
-fn get_sign_factor(captures: &Captures) -> i8 {
-    let angle_factor =
-        get_opt_capture_str!(captures, "angled_left").map_or(1, |s| if s == "<" { -1 } else { 1 });
-    let sign_left_factor =
-        get_opt_capture_str!(captures, "sign_left").map_or(1, |s| if s == "-" { -1 } else { 1 });
-    let sign_right_factor =
-        get_opt_capture_str!(captures, "sign_right").map_or(1, |s| if s == "-" { -1 } else { 1 });
-    angle_factor * sign_left_factor * sign_right_factor
-}
-
-/// Validates the angled brackets in the format string
-fn match_angled_condition(value: &str) -> Result<()> {
-    let has_left = value.contains('<');
-    let has_right = value.contains('>');
-    if has_left != has_right {
-        return exec_err!("Angled brackets are not well formed");
-    }
-    Ok(())
-}
-/// Validates the grouping of numbers against the format.
-fn match_grouping(value_captures: &Captures, format_spec: &RegexSpec) -> Result<()> {
-    let numbers = get_capture_str!(value_captures, "numbers")?;
-    let format_numbers = &format_spec.numbers;
-
-    let format_positions = get_grouping_positions(format_numbers);
-
-    // Reject formats that mix ',' and 'G' separators (e.g. "9,9G9" is invalid in Spark)
-    let has_comma = format_positions.iter().any(|(_, d)| *d == ',');
-    let has_g = format_positions.iter().any(|(_, d)| *d == 'G');
-    if has_comma && has_g {
-        return exec_err!(
-            "Malformed integer format related groupings: {format_numbers}. Cannot mix ',' and 'G' separators."
-        );
-    }
-
-    // Each grouping of the format must be at the same position in the value.
-    // G in format means ',' in input
-    for (pos, _sep) in &format_positions {
-        if pos < &numbers.len() && numbers.chars().rev().nth(*pos) != Some(',') {
-            return exec_err!("Malformed integer format related groupings: {format_numbers}.");
-        }
-    }
-
-    Ok(())
-}
-
-/// The regex that values of a format must match.
-fn create_regex_expression(format_spec: &RegexSpec) -> Result<Regex> {
-    let format_pattern: PatternExpression = PatternExpression::try_from(format_spec)?;
-    // Allow surrounding spaces (Spark trims the input on both sides before matching).
-    let pattern_string: String = format!("^\\s*{format_pattern}\\s*$");
-    Regex::new(pattern_string.as_str())
-        .map_err(|e| exec_datafusion_err!("Failed to compile regex: {e}"))
-}
-
-/// Matches `value` against `regex`, capturing groups.
-fn match_regex<'a>(value: &'a str, regex: &Regex) -> Result<Captures<'a>> {
-    if regex.is_match(value) {
-        regex
-            .captures(value)
-            .ok_or_else(|| exec_datafusion_err!("Value '{value}' does not match the format"))
-    } else {
-        exec_err!("String '{value}' does not match the expected regex pattern.")
-    }
+/// Java's `Character.isWhitespace`.
+fn is_java_whitespace(c: char) -> bool {
+    matches!(c, '\u{1c}'..='\u{1f}')
+        || c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}')
 }

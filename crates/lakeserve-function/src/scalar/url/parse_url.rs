@@ -1,17 +1,18 @@
 use std::sync::Arc;
 
-use datafusion::arrow::array::{
-    Array, ArrayRef, GenericStringBuilder, LargeStringArray, StringArray, StringArrayType,
-};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringBuilder, StringViewArray};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion::common::{Result, exec_datafusion_err, exec_err, internal_err, plan_err};
-use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
+use datafusion::common::{Result, exec_err, internal_err, plan_err};
+use datafusion_expr::function::Hint;
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use url::Url;
+use fancy_regex::Regex;
 
-use crate::functions_utils::make_scalar_function;
+use super::java_uri::JavaUri;
+use crate::functions_utils::{StrMemo, make_scalar_function};
+use crate::scalar::string::java_regex;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct ParseUrl {
@@ -28,108 +29,6 @@ impl ParseUrl {
     pub fn new() -> Self {
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
-        }
-    }
-    /// Parses a URL and extracts the component named by `part`, or with `"QUERY"` and a `key`,
-    /// the value of that query parameter.
-    ///
-    /// # Arguments
-    ///
-    /// * `value` - The URL string to parse
-    /// * `part` - The component of the URL to extract. Valid values are:
-    ///   - `"HOST"` - The hostname (e.g., "example.com")
-    ///   - `"PATH"` - The path portion (e.g., "/path/to/resource")
-    ///   - `"QUERY"` - The query string or a specific query parameter
-    ///   - `"REF"` - The fragment/anchor (the part after #)
-    ///   - `"PROTOCOL"` - The URL scheme (e.g., "https", "http")
-    ///   - `"FILE"` - The path with query string (e.g., "/path?query=value")
-    ///   - `"AUTHORITY"` - The authority component (host:port)
-    ///   - `"USERINFO"` - The user information (username:password)
-    /// * `key` - Optional parameter used only with `"QUERY"`. When provided, extracts
-    ///   the value of the specific query parameter with this key name.
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(Some(String))` - The extracted URL component as a string
-    /// * `Ok(None)` - If the requested component doesn't exist or is empty
-    /// * `Err(DataFusionError)` - If the URL is malformed and cannot be parsed
-    fn parse(value: &str, part: &str, key: Option<&str>) -> Result<Option<String>> {
-        if !is_java_uri(value) {
-            return exec_err!(
-                "[INVALID_URL] The url is invalid: {value}. Use \"try_parse_url\" to tolerate invalid URL and return NULL instead."
-            );
-        }
-        match Url::parse(value) {
-            Ok(url) => Ok(match part {
-                "HOST" => url.host_str().map(String::from),
-                "PATH" => {
-                    let path = url.path().to_string();
-                    let path = if path == "/" { "".to_string() } else { path };
-                    Some(path)
-                }
-                "QUERY" => match key {
-                    None => url.query().map(String::from),
-                    Some(key) => url
-                        .query_pairs()
-                        .find(|(k, _)| k == key)
-                        .map(|(_, v)| v.into_owned()),
-                },
-                "REF" => url.fragment().map(String::from),
-                "PROTOCOL" => Some(url.scheme().to_string()),
-                "FILE" => {
-                    let path = url.path();
-                    match url.query() {
-                        Some(query) => Some(format!("{path}?{query}")),
-                        None => Some(path.to_string()),
-                    }
-                }
-                "AUTHORITY" => Some(url.authority().to_string()),
-                "USERINFO" => {
-                    let username = url.username();
-                    if username.is_empty() {
-                        return Ok(None);
-                    }
-                    match url.password() {
-                        Some(password) => Some(format!("{username}:{password}")),
-                        None => Some(username.to_string()),
-                    }
-                }
-                _ => None,
-            }),
-            Err(url::ParseError::RelativeUrlWithoutBase) => {
-                // Spark's java.net.URI treats schemeless strings as relative URIs.
-                // Parse the components manually: path?query#fragment
-                let (without_fragment, fragment) = match value.find('#') {
-                    Some(i) => (&value[..i], Some(&value[i + 1..])),
-                    None => (value, None),
-                };
-                let (path, query) = match without_fragment.find('?') {
-                    Some(i) => (&without_fragment[..i], Some(&without_fragment[i + 1..])),
-                    None => (without_fragment, None),
-                };
-                Ok(match part {
-                    "PATH" => Some(path.to_string()),
-                    "QUERY" => match key {
-                        None => query.map(String::from),
-                        Some(key) => query.and_then(|q| {
-                            q.split('&')
-                                .filter_map(|pair| pair.split_once('='))
-                                .find(|(k, _)| *k == key)
-                                .map(|(_, v)| v.to_string())
-                        }),
-                    },
-                    "REF" => fragment.map(String::from),
-                    "FILE" => {
-                        let file = match query {
-                            Some(q) => format!("{path}?{q}"),
-                            None => path.to_string(),
-                        };
-                        Some(file)
-                    }
-                    _ => None,
-                })
-            }
-            Err(e) => Err(exec_datafusion_err!("{e:?}")),
         }
     }
 }
@@ -194,7 +93,7 @@ impl ScalarUDFImpl for ParseUrl {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs { args, .. } = args;
-        make_scalar_function(spark_parse_url, vec![])(&args)
+        invoke_parse_url(&args, false)
     }
 }
 
@@ -222,26 +121,6 @@ pub(crate) fn parse_url_return_type(name: &str, arg_types: &[DataType]) -> Resul
     }
 }
 
-/// Whether `java.net.URI`, which Spark parses URLs with, accepts the characters of `value`: no
-/// space, control character or ASCII character a URI never contains, a `%` only before two hex
-/// digits, and one `#` at most.
-fn is_java_uri(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    let escapes_valid = bytes.iter().enumerate().all(|(i, b)| {
-        *b != b'%'
-            || bytes
-                .get(i + 1..i + 3)
-                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-    });
-    escapes_valid
-        && value.matches('#').count() <= 1
-        && !value.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}')
-        })
-}
-
 fn is_string_type(dt: &DataType) -> bool {
     matches!(
         dt,
@@ -249,438 +128,183 @@ fn is_string_type(dt: &DataType) -> bool {
     )
 }
 
-/// `parse_url` over arrays.
-///
-/// # Arguments
-///
-/// * `args[0]` - The URLs to parse
-/// * `args[1]` - The URL components to extract (HOST, PATH, QUERY, etc.)
-/// * `args[2]` (optional) - For the QUERY part, the parameter names to extract
-///
-/// Returns a StringArray, or a LargeStringArray for LargeUtf8 inputs, with NULL where
-/// extraction failed or the component does not exist.
-fn spark_parse_url(args: &[ArrayRef]) -> Result<ArrayRef> {
-    spark_handled_parse_url(args, |x| x)
+/// The part of a URL with this name, which has to be in upper case.
+fn part_of<'a>(uri: &JavaUri<'a>, name: &str) -> Option<&'a str> {
+    match name {
+        "HOST" => uri.host,
+        "PATH" => uri.path,
+        "QUERY" => uri.query,
+        "REF" => uri.fragment,
+        "PROTOCOL" => uri.scheme,
+        "FILE" => uri.file,
+        "AUTHORITY" => uri.authority,
+        "USERINFO" => uri.user_info,
+        _ => None,
+    }
 }
 
-pub fn spark_handled_parse_url(
-    args: &[ArrayRef],
-    handler_err: impl Fn(Result<Option<String>>) -> Result<Option<String>>,
-) -> Result<ArrayRef> {
-    if args.len() < 2 || args.len() > 3 {
-        return exec_err!(
-            "{} expects 2 or 3 arguments, but got {}",
-            "`parse_url`",
-            args.len()
-        );
+/// A parameter of a query. Spark puts its name into a regular expression as it is.
+enum Parameter {
+    Text(String),
+    Pattern(Box<Regex>),
+}
+
+impl Parameter {
+    fn new(name: &str) -> Result<Self> {
+        if name.contains(|c| r"\.[]{}()*+-?^$|".contains(c)) {
+            let pattern = java_regex::compile(&format!("(&|^){name}=([^&]*)"))?;
+            return Ok(Self::Pattern(Box::new(pattern)));
+        }
+        Ok(Self::Text(format!("{name}=")))
     }
-    // Required arguments
-    let url = &args[0];
-    let part = &args[1];
 
-    if args.len() == 3 {
-        // In this case, the 'key' argument is passed
-        let key = &args[2];
-
-        // Handle all 27 combinations - 3 arguments, each argument can have 3 different data types
-        // The result data type would be LargeStringArray if there is any argument with LargeUtf8 data type
-        // Else the StringArray would be returned
-        match (url.data_type(), part.data_type(), key.data_type()) {
-            (DataType::Utf8, DataType::Utf8, DataType::Utf8) => {
-                process_parse_url::<_, _, _, StringArray>(
-                    as_string_array(url)?,
-                    as_string_array(part)?,
-                    as_string_array(key)?,
-                    handler_err,
-                )
+    /// The value of the first parameter with this name.
+    fn value<'a>(&self, query: &'a str) -> Result<Option<&'a str>> {
+        match self {
+            Self::Text(name) => {
+                let starts =
+                    std::iter::once(0).chain(query.match_indices('&').map(|(at, _)| at + 1));
+                Ok(starts
+                    .filter_map(|start| query.get(start..)?.strip_prefix(name.as_str()))
+                    .map(|value| value.split('&').next().unwrap_or_default())
+                    .next())
             }
-            (DataType::Utf8, DataType::Utf8, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, StringArray>(
-                    as_string_array(url)?,
-                    as_string_array(part)?,
-                    as_string_view_array(key)?,
-                    handler_err,
-                )
+            Self::Pattern(pattern) => {
+                let captures = java_regex::captures_iter(pattern, query)
+                    .next()
+                    .transpose()?;
+                let value = captures.and_then(|found| Some(found.get(2)?.range()));
+                Ok(value.and_then(|range| query.get(range)))
             }
-            (DataType::Utf8, DataType::Utf8, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_array(url)?,
-                    as_string_array(part)?,
-                    as_large_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8, DataType::Utf8View, DataType::Utf8) => {
-                process_parse_url::<_, _, _, StringArray>(
-                    as_string_array(url)?,
-                    as_string_view_array(part)?,
-                    as_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8, DataType::Utf8View, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, StringArray>(
-                    as_string_array(url)?,
-                    as_string_view_array(part)?,
-                    as_string_view_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8, DataType::Utf8View, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_array(url)?,
-                    as_string_view_array(part)?,
-                    as_large_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8, DataType::LargeUtf8, DataType::Utf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_array(url)?,
-                    as_large_string_array(part)?,
-                    as_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_array(url)?,
-                    as_large_string_array(part)?,
-                    as_string_view_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8, DataType::LargeUtf8, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_array(url)?,
-                    as_large_string_array(part)?,
-                    as_large_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8View, DataType::Utf8, DataType::Utf8) => {
-                process_parse_url::<_, _, _, StringArray>(
-                    as_string_view_array(url)?,
-                    as_string_array(part)?,
-                    as_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8View, DataType::Utf8, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, StringArray>(
-                    as_string_view_array(url)?,
-                    as_string_array(part)?,
-                    as_string_view_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8View, DataType::Utf8, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_view_array(url)?,
-                    as_string_array(part)?,
-                    as_large_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8View, DataType::Utf8View, DataType::Utf8) => {
-                process_parse_url::<_, _, _, StringArray>(
-                    as_string_view_array(url)?,
-                    as_string_view_array(part)?,
-                    as_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8View, DataType::Utf8View, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, StringArray>(
-                    as_string_view_array(url)?,
-                    as_string_view_array(part)?,
-                    as_string_view_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8View, DataType::Utf8View, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_view_array(url)?,
-                    as_string_view_array(part)?,
-                    as_large_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8View, DataType::LargeUtf8, DataType::Utf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_view_array(url)?,
-                    as_large_string_array(part)?,
-                    as_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8View, DataType::LargeUtf8, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_view_array(url)?,
-                    as_large_string_array(part)?,
-                    as_string_view_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8View, DataType::LargeUtf8, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_view_array(url)?,
-                    as_large_string_array(part)?,
-                    as_large_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::Utf8, DataType::Utf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_string_array(part)?,
-                    as_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::Utf8, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_string_array(part)?,
-                    as_string_view_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::Utf8, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_string_array(part)?,
-                    as_large_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::Utf8View, DataType::Utf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_string_view_array(part)?,
-                    as_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::Utf8View, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_string_view_array(part)?,
-                    as_string_view_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::Utf8View, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_string_view_array(part)?,
-                    as_large_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::LargeUtf8, DataType::Utf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_large_string_array(part)?,
-                    as_string_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::LargeUtf8, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_large_string_array(part)?,
-                    as_string_view_array(key)?,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::LargeUtf8, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_large_string_array(part)?,
-                    as_large_string_array(key)?,
-                    handler_err,
-                )
-            }
-            _ => exec_err!("{} expects STRING arguments, got {:?}", "`parse_url`", args),
-        }
-    } else {
-        // The 'key' argument is omitted, assume all values are null
-        // Create 'null' string array for 'key' argument
-        let mut builder: GenericStringBuilder<i32> = GenericStringBuilder::new();
-        for _ in 0..args[0].len() {
-            builder.append_null();
-        }
-        let key = builder.finish();
-
-        // Handle 9 combinations - 2 arguments, each argument can have 3 different data types
-        // The result data type would be LargeStringArray if there is any argument with LargeUtf8 data type
-        // Else the StringArray would be returned
-        match (url.data_type(), part.data_type()) {
-            (DataType::Utf8, DataType::Utf8) => process_parse_url::<_, _, _, StringArray>(
-                as_string_array(url)?,
-                as_string_array(part)?,
-                &key,
-                handler_err,
-            ),
-            (DataType::Utf8, DataType::Utf8View) => process_parse_url::<_, _, _, StringArray>(
-                as_string_array(url)?,
-                as_string_view_array(part)?,
-                &key,
-                handler_err,
-            ),
-            (DataType::Utf8, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_array(url)?,
-                    as_large_string_array(part)?,
-                    &key,
-                    handler_err,
-                )
-            }
-            (DataType::Utf8View, DataType::Utf8) => process_parse_url::<_, _, _, StringArray>(
-                as_string_view_array(url)?,
-                as_string_array(part)?,
-                &key,
-                handler_err,
-            ),
-            (DataType::Utf8View, DataType::Utf8View) => process_parse_url::<_, _, _, StringArray>(
-                as_string_view_array(url)?,
-                as_string_view_array(part)?,
-                &key,
-                handler_err,
-            ),
-            (DataType::Utf8View, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_string_view_array(url)?,
-                    as_large_string_array(part)?,
-                    &key,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::Utf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_string_array(part)?,
-                    &key,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::Utf8View) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_string_view_array(part)?,
-                    &key,
-                    handler_err,
-                )
-            }
-            (DataType::LargeUtf8, DataType::LargeUtf8) => {
-                process_parse_url::<_, _, _, LargeStringArray>(
-                    as_large_string_array(url)?,
-                    as_large_string_array(part)?,
-                    &key,
-                    handler_err,
-                )
-            }
-            _ => exec_err!("{} expects STRING arguments, got {:?}", "`parse_url`", args),
         }
     }
 }
 
-fn process_parse_url<'a, A, B, C, T>(
-    url_array: &'a A,
-    part_array: &'a B,
-    key_array: &'a C,
-    handle: impl Fn(Result<Option<String>>) -> Result<Option<String>>,
-) -> Result<ArrayRef>
-where
-    &'a A: StringArrayType<'a>,
-    &'a B: StringArrayType<'a>,
-    &'a C: StringArrayType<'a>,
-    T: Array + FromIterator<Option<String>> + 'static,
-{
-    url_array
+/// Evaluates `parse_url`, or if `is_try` the `try_parse_url` that returns NULL for an invalid URL.
+pub(super) fn invoke_parse_url(args: &[ColumnarValue], is_try: bool) -> Result<ColumnarValue> {
+    // The part and the parameter are most often literals, which are read once.
+    let hints = vec![Hint::Pad, Hint::AcceptsSingular, Hint::AcceptsSingular];
+    make_scalar_function(move |args| parse_urls(args, is_try), hints)(args)
+}
+
+fn parse_urls(args: &[ArrayRef], is_try: bool) -> Result<ArrayRef> {
+    let (urls, parts, names) = match args {
+        [urls, parts] => (urls, parts, None),
+        [urls, parts, names] => (urls, parts, Some(names)),
+        _ => {
+            return exec_err!(
+                "`parse_url` expects 2 or 3 arguments, but got {}",
+                args.len()
+            );
+        }
+    };
+    let types = args
         .iter()
-        .zip(part_array.iter())
-        .zip(key_array.iter())
-        .map(|((url, part), key)| {
-            if let (Some(url), Some(part), key) = (url, part, key) {
-                handle(ParseUrl::parse(url, part, key))
-            } else {
-                Ok(None)
+        .map(|arg| arg.data_type().clone())
+        .collect::<Vec<_>>();
+    let data_type = parse_url_return_type("parse_url", &types)?;
+    let views = |array: &ArrayRef| cast(array, &DataType::Utf8View);
+    let (urls, parts) = (views(urls)?, views(parts)?);
+    let (urls, parts) = (urls.as_string_view(), parts.as_string_view());
+    let names = names.map(views).transpose()?;
+    let names = names.as_ref().map(|names| names.as_string_view());
+    let at = |array: &StringViewArray, row: usize| if array.len() == 1 { 0 } else { row };
+
+    let mut parameters = StrMemo::new();
+    let mut values = StringBuilder::with_capacity(urls.len(), 0);
+    for row in 0..urls.len() {
+        let part_row = at(parts, row);
+        if urls.is_null(row) || parts.is_null(part_row) {
+            values.append_null();
+            continue;
+        }
+        let name = parts.value(part_row);
+        let parameter = match names {
+            None => None,
+            // Only a query has parameters, and Spark does not read the URL for another part.
+            Some(names) if names.is_null(at(names, row)) || name != "QUERY" => {
+                values.append_null();
+                continue;
             }
-        })
-        .collect::<Result<T>>()
-        .map(|array| Arc::new(array) as ArrayRef)
+            Some(names) => {
+                let parameter = names.value(at(names, row));
+                Some(parameters.get_or_try_insert_ref(parameter, Parameter::new)?)
+            }
+        };
+        let url = urls.value(row);
+        let Some(uri) = JavaUri::parse(url) else {
+            if is_try {
+                values.append_null();
+                continue;
+            }
+            return exec_err!(
+                "[INVALID_URL] The url is invalid: {url}. Use \"try_parse_url\" to tolerate invalid URL and return NULL instead."
+            );
+        };
+        let value = part_of(&uri, name);
+        values.append_option(match (parameter, value) {
+            (Some(parameter), Some(query)) => parameter.value(query)?,
+            (_, value) => value,
+        });
+    }
+    let values: ArrayRef = Arc::new(values.finish());
+    Ok(cast(&values, &data_type)?)
 }
 
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::StringArray;
-    use datafusion_common::Result;
+    use datafusion::common::cast::as_string_array;
 
     use super::*;
 
-    #[test]
-    fn test_parse_url() -> Result<()> {
-        let url = Arc::new(StringArray::from(vec![
-            Some("http://userinfo@spark.apache.org/path?query=1#Ref"),
-            Some("http://userinfo@spark.apache.org/path?query=1#Ref"),
-            Some("http://userinfo@spark.apache.org/path?query=1#Ref"),
-            Some("http://userinfo@spark.apache.org/path?query=1#Ref"),
-            Some("http://userinfo@spark.apache.org/path?query=1#Ref"),
-            Some("http://userinfo@spark.apache.org/path?query=1#Ref"),
-            Some("http://userinfo@spark.apache.org/path?query=1#Ref"),
-            Some("http://userinfo@spark.apache.org/path?query=1#Ref"),
-            None,
-        ]));
-        let part = Arc::new(StringArray::from(vec![
-            Some("HOST"),
-            Some("PATH"),
-            Some("QUERY"),
-            Some("REF"),
-            Some("PROTOCOL"),
-            Some("FILE"),
-            Some("AUTHORITY"),
-            Some("USERINFO"),
-            None,
-        ]));
-        let expected = StringArray::from(vec![
-            Some("spark.apache.org"),
-            Some("/path"),
-            Some("query=1"),
-            Some("Ref"),
-            Some("http"),
-            Some("/path?query=1"),
-            Some("userinfo@spark.apache.org"),
-            Some("userinfo"),
-            None,
-        ]);
-
-        let result = spark_parse_url(&[url.clone(), part.clone()])?;
-        let result = as_string_array(&result)?;
-
-        assert_eq!(&expected, result);
-
-        Ok(())
+    fn parse(url: &str, names: &[&str]) -> Result<Vec<Option<String>>> {
+        let url: ArrayRef = Arc::new(StringArray::from(vec![url; names.len()]));
+        let names: ArrayRef = Arc::new(StringArray::from(names.to_vec()));
+        let values = parse_urls(&[url, names], false)?;
+        Ok(as_string_array(&values)?
+            .iter()
+            .map(|value| value.map(str::to_string))
+            .collect())
     }
 
     #[test]
-    fn rejects_what_java_uri_rejects() {
-        for url in [
-            "http://spark.apache.org/path?query=1",
-            "/path?q=%20#ref",
-            "http://example.com/caf\u{e9}",
-        ] {
-            assert!(is_java_uri(url), "{url}");
-        }
-        for url in [
-            "inva lid://spark.apache.org/path?query=1",
-            "http://example.com/a%2",
-            "http://example.com/a%zz",
-            "http://example.com/{x}",
-            "http://example.com/#a#b",
-        ] {
-            assert!(!is_java_uri(url), "{url}");
-        }
+    fn parts_are_as_written() -> Result<()> {
+        let names = [
+            "HOST",
+            "PATH",
+            "QUERY",
+            "REF",
+            "PROTOCOL",
+            "FILE",
+            "AUTHORITY",
+            "USERINFO",
+            "host",
+        ];
+        let some = |text: &str| Some(text.to_string());
+        assert_eq!(
+            parse("HTTP://u:p@Example.com:80/a/../b?q=%20+#Ref", &names)?,
+            [
+                some("Example.com"),
+                some("/a/../b"),
+                some("q=%20+"),
+                some("Ref"),
+                some("HTTP"),
+                some("/a/../b?q=%20+"),
+                some("u:p@Example.com:80"),
+                some("u:p"),
+                None
+            ]
+        );
+        assert_eq!(
+            parse("http://a_b.com", &["HOST", "AUTHORITY"])?,
+            [None, some("a_b.com")]
+        );
+        assert_eq!(
+            parse("mailto:a@b.com", &["PATH", "PROTOCOL"])?,
+            [None, some("mailto")]
+        );
+        assert!(parse("http://a.com/b c", &["HOST"]).is_err());
+        Ok(())
     }
 }

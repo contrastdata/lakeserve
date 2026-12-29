@@ -3,13 +3,15 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, ListBuilder, StringArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{DataFusionError, Result, internal_err, plan_err};
+use datafusion_common::{
+    DataFusionError, Result, exec_datafusion_err, exec_err, internal_err, plan_err,
+};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use xee_xpath::{Documents, Item, Queries, Query};
+use xee_xpath::{DocumentHandle, Documents, Item, Queries, Query};
 
-use crate::functions_utils::make_scalar_function;
+use crate::functions_utils::{StrMemo, make_scalar_function};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct Xpath {
@@ -94,53 +96,51 @@ fn xpath_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
             DataFusionError::Internal("xpath expected a string array for path".to_string())
         })?;
 
+    let mut queries = StrMemo::new();
     let mut builder = ListBuilder::new(StringBuilder::new());
-    for row in 0..xmls.len() {
-        let values = if xmls.is_null(row) || paths.is_null(row) {
-            None
-        } else {
-            evaluate_xpath(xmls.value(row), paths.value(row))?
+    for (xml, path) in xmls.iter().zip(paths) {
+        let (Some(xml), Some(path)) = (non_empty(xml), non_empty(path)) else {
+            builder.append(false);
+            continue;
         };
-        match values {
-            Some(values) => {
-                for value in values {
-                    builder.values().append_option(value);
+        // Compiling a path takes far longer than evaluating it.
+        let query = queries.get_or_try_insert_ref(path, |path| {
+            Queries::default()
+                .sequence(path)
+                .map_err(|error| exec_datafusion_err!("Invalid XPath '{path}': {error}"))
+        })?;
+        let (mut documents, document) = parse(xml)?;
+        let value = query
+            .execute(&mut documents, document)
+            .map_err(|error| exec_datafusion_err!("Error loading expression '{path}': {error}"))?;
+        for item in value.iter() {
+            match item {
+                Item::Node(node) => builder
+                    .values()
+                    .append_option(node_value(documents.xot(), node)),
+                Item::Atomic(_) | Item::Function(_) => {
+                    return exec_err!(
+                        "Error loading expression '{path}': Cannot convert XPath result to a NodeList"
+                    );
                 }
-                builder.append(true);
             }
-            None => builder.append(false),
         }
+        builder.append(true);
     }
     Ok(Arc::new(builder.finish()))
 }
 
-fn evaluate_xpath(xml: &str, path: &str) -> Result<Option<Vec<Option<String>>>> {
-    if xml.is_empty() || path.is_empty() {
-        return Ok(None);
-    }
+/// Spark returns NULL for an empty document or path.
+pub(super) fn non_empty(text: Option<&str>) -> Option<&str> {
+    text.filter(|text| !text.is_empty())
+}
 
+pub(super) fn parse(xml: &str) -> Result<(Documents, DocumentHandle)> {
     let mut documents = Documents::new();
     let document = documents
         .add_string_without_uri(xml)
-        .map_err(|error| DataFusionError::Execution(format!("Invalid XML document: {error}")))?;
-    let query = Queries::default()
-        .sequence(path)
-        .map_err(|error| DataFusionError::Execution(format!("Invalid XPath '{path}': {error}")))?;
-    let value = query.execute(&mut documents, document).map_err(|error| {
-        DataFusionError::Execution(format!("Error loading expression '{path}': {error}"))
-    })?;
-
-    Ok(Some(
-        value
-            .iter()
-            .map(|item| match item {
-                Item::Node(node) => Ok(node_value(documents.xot(), node)),
-                Item::Atomic(_) | Item::Function(_) => Err(DataFusionError::Execution(format!(
-                    "Error loading expression '{path}': Cannot convert XPath result to a NodeList"
-                ))),
-            })
-            .collect::<Result<Vec<_>>>()?,
-    ))
+        .map_err(|error| exec_datafusion_err!("Invalid XML document: {error}"))?;
+    Ok((documents, document))
 }
 
 fn node_value(xot: &xot::Xot, node: xot::Node) -> Option<String> {
