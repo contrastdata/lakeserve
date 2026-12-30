@@ -7,17 +7,19 @@ use std::time::Duration;
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Result, plan_err};
+use datafusion::common::{JoinType, NullEquality, Result, plan_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
-    EquivalenceProperties, Partitioning, PhysicalExpr, PhysicalSortExpr,
+    EquivalenceProperties, KeyGroupedPartitioning, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::memory::MemoryStream;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream, common,
 };
@@ -59,10 +61,14 @@ impl History {
             DataType::Int64,
             false,
         )]));
-        let order = PhysicalSortExpr::new_default(Arc::new(Column::new("event", 0)));
+        let event = Arc::new(Column::new("event", 0)) as Arc<dyn PhysicalExpr>;
+        let order = PhysicalSortExpr::new_default(Arc::clone(&event));
+        // Two scans hold the same rows in each partition only if their keys are the same.
+        let scheme = format!("history{keys:?}").into();
+        let grouped = KeyGroupedPartitioning::try_new(vec![event], vec![scheme], keys.len());
         let properties = PlanProperties::new(
             EquivalenceProperties::new_with_orderings(schema, [[order]]),
-            Partitioning::UnknownPartitioning(keys.len()),
+            Partitioning::KeyGrouped(grouped.unwrap()),
             EmissionType::Incremental,
             Boundedness::Bounded,
         );
@@ -461,6 +467,54 @@ async fn row_costs_choose_between_whole_spread_and_gather_before_map() -> Result
                 assert!(!runs[0] && runs[1] != runs[2], "{explain}");
             }
         }
+    }
+    Ok(())
+}
+
+/// Workers read the same units of every scan whose groups match, so a join needs no exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scans_with_the_same_groups_share_a_stage() -> Result<()> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let registry = codecs(1, &count);
+    let workers = vec![Arc::clone(&registry), Arc::clone(&registry)];
+    let (runner, _) = start_cluster_with_codecs(registry, workers).await;
+    let mut options = default_session_options();
+    options.set("lakeserve.distributed.single_worker_threshold", "0")?;
+    let ctx = SessionContext::new_with_config(SessionConfig::from(options));
+    let keys: Vec<u8> = (0..12).rev().collect();
+    let event = Arc::new(Column::new("event", 0)) as Arc<dyn PhysicalExpr>;
+    let joined = HashJoinExec::try_new(
+        History::scan(keys.clone()),
+        History::scan(keys.clone()),
+        vec![(Arc::clone(&event), event)],
+        None,
+        &JoinType::Inner,
+        Some(vec![0]),
+        PartitionMode::Partitioned,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?;
+    let same = UnionExec::try_new(vec![
+        History::scan(keys.clone()),
+        History::scan(keys.clone()),
+    ])?;
+    // Unit 0 of one scan holds other keys than that of the other.
+    let other = UnionExec::try_new(vec![History::scan(keys), History::scan((0..12).collect())])?;
+    let events: Vec<i64> = (0..12).flat_map(|k| 10 * k..10 * k + 4).collect();
+    let twice: Vec<i64> = events.iter().flat_map(|&e| [e, e]).collect();
+    for (plan, stages, expected) in [
+        (Arc::new(joined) as Arc<dyn ExecutionPlan>, 1, &events),
+        (same, 1, &twice),
+        (other, 2, &twice),
+    ] {
+        let explain = runner.explain(&ctx, Arc::clone(&plan))?.unwrap();
+        assert!(explain.contains("fan_out(2)"), "{explain}");
+        assert_eq!(explain.matches("\nStage of ").count(), stages, "{explain}");
+        assert!(!explain.contains("RepartitionExec"), "{explain}");
+        let result = common::collect(runner.execute(&ctx, plan).await?).await?;
+        let mut actual: Vec<_> = result.iter().flat_map(values).copied().collect();
+        actual.sort_unstable();
+        assert_eq!(&actual, expected);
     }
     Ok(())
 }

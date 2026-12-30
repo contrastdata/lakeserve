@@ -1538,7 +1538,9 @@ impl<'a> StagePlanner<'a> {
             Some(StagePlan::Leaf { plan, partitioned }) => {
                 self.leaf_gather(plan, &partitioned, gather)
             }
-            Some(StagePlan::Extension { plan, scan }) => self.extension_gather(plan, scan, gather),
+            Some(StagePlan::Extension { plan, scans }) => {
+                self.extension_gather(plan, &scans, gather)
+            }
             Some(StagePlan::Intermediate {
                 plan,
                 inputs,
@@ -1686,13 +1688,20 @@ impl<'a> StagePlanner<'a> {
                 .unwrap_or_else(|| WhyNot::of(Reason::Operator))
         } else if leaf.replicated_bytes > self.options.replicated_scan_max_size {
             WhyNot::of(Reason::ReplicatedBytes)
-        } else if let Some(scan) = leaf.extension {
-            // Different providers' units have no common key-group contract. Writers size
-            // their output partitions from file assignments, which these scans do not have.
-            if leaf.partitioned.is_empty() && !qualify::is_writer(plan) {
-                return Some(StagePlan::Extension { plan, scan });
+        } else if !leaf.extensions.is_empty() {
+            // The files of a table and the units of a provider have no key groups in common.
+            // Writers size their output partitions from file assignments, which these scans
+            // do not have.
+            if !leaf.partitioned.is_empty() || qualify::is_writer(plan) {
+                WhyNot::of(Reason::Operator)
+            } else if !qualify::same_units(&leaf.extensions) {
+                WhyNot::of(Reason::KeyGroups)
+            } else {
+                return Some(StagePlan::Extension {
+                    plan,
+                    scans: leaf.extensions,
+                });
             }
-            WhyNot::of(Reason::Operator)
         } else if !leaf.has_files() {
             WhyNot::of(Reason::NoFiles)
         } else if !leaf.disjoint() {

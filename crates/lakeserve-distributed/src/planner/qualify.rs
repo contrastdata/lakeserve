@@ -193,7 +193,8 @@ impl std::fmt::Display for WhyNot {
 pub(super) struct StageInputs<'a> {
     /// The registry of the cluster making the placement decision, if any.
     pub(super) codecs: Option<Arc<ExecutionCodecs>>,
-    pub(super) extension: Option<ExtensionScan<'a>>,
+    /// The scans of linked-in providers, whose units the stage divides between workers.
+    pub(super) extensions: Vec<ExtensionScan<'a>>,
     /// The most bytes of rows held in memory that the stage's plan may carry to every worker
     /// (`replicated_rows_inline_max_size`), all told; none by default.
     pub(super) rows_inline_max: u64,
@@ -279,6 +280,25 @@ pub(super) fn key_groups(partitioned: &[PartitionedScan<'_>]) -> Option<Option<u
         return None;
     }
     counts.all(|count| count == first).then_some(first)
+}
+
+/// Whether unit `i` of every scan holds the same keys, so that one worker can read it of all of
+/// them: their partitions are the same groups, under the same schemes. One scan always can.
+pub(super) fn same_units(scans: &[ExtensionScan<'_>]) -> bool {
+    let grouped = |scan: &ExtensionScan<'_>| match scan.node.output_partitioning() {
+        Partitioning::KeyGrouped(grouped) => {
+            Some((grouped.partition_count(), grouped.schemes().to_vec()))
+        }
+        _ => None,
+    };
+    let [first, rest @ ..] = scans else {
+        return true;
+    };
+    rest.is_empty()
+        || grouped(first).is_some_and(|first| {
+            rest.iter()
+                .all(|scan| grouped(scan).as_ref() == Some(&first))
+        })
 }
 
 /// A hash repartition that an intermediate stage reads through an exchange.
@@ -431,8 +451,8 @@ pub(super) fn leaf_qualifies<'a>(
             .as_ref()
             .and_then(|c| c.placement(plan.as_ref()))
         {
-            Some(ExecutionPlacement::Scan(scan)) if inputs.extension.is_none() => {
-                inputs.extension = Some(ExtensionScan { node: plan, scan });
+            Some(ExecutionPlacement::Scan(scan)) => {
+                inputs.extensions.push(ExtensionScan { node: plan, scan });
                 return true;
             }
             Some(ExecutionPlacement::PerPartition) => true,

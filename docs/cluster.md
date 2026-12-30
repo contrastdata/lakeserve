@@ -259,7 +259,12 @@ the following.
   its input already groups and orders each key's rows.
 
 The planner can place the whole query on one worker or split a leaf stage at the scan's unit
-boundaries. The latter accepts one partitioned extension scan and can feed a hash exchange.
+boundaries. The latter can feed a hash exchange. It accepts several extension scans if they all
+report `Partitioning::KeyGrouped` with the same schemes and partition count. Unit `i` of each scan
+then goes to the same worker, so joins and aggregations on the keys of the groups need no exchange.
+Name the scheme after everything that decides which keys a partition holds, such as the snapshot,
+the filter and the ranges, because equal schemes promise that partition `i` holds the same keys.
+Scans that do not match run in stages of their own.
 The scan's `with_units` rebuilds the assigned subset at the original snapshot, with the same
 schema and per-partition ordering. Report the actual partitioning and order in DataFusion's
 `PlanProperties`. Global order still requires a merge. File-range steering does not split these
