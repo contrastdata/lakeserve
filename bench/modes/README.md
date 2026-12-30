@@ -79,3 +79,33 @@ Suites: `tpch:DATABASE` (the queries of `bench/tpch`), `tpcds:DATABASE` (DataFus
 `TPCDS_QUERIES` names their directory), `json:FILE` (a list of `[name, sql]`). Environment:
 `MODES_WAREHOUSE` (the local Iceberg warehouse that holds the databases), `MODES_LOCK` (a file every
 benchmark on the host locks, so that only one runs at a time).
+
+## Testing a change on new inputs
+
+For a change to Parquet scans, text filters or grouping, try a seed while developing it. Freeze
+both binaries before choosing another seed for confirmation. Keep all the results, including
+controls and any slower cases. If you tune on the second set, confirm again on fresh data.
+
+`scan_cases.py` needs Python 3.9+ and PyArrow. It writes the same data with plain strings,
+dictionary encoding enabled (the writer can fall back to plain pages), and delta-length strings.
+Plain pages interleave lengths and text. Delta-length pages keep the text contiguous. Seeds vary
+the length of runs, the shift from popular to less common keys, nulls, text lengths and row groups.
+The queries cover short and long strings, Unicode, a match that would cross a value boundary,
+grouping, a semi join with duplicate build keys and a numeric control.
+
+Run from this directory with `MODES_WAREHOUSE` set as above. Use new output directories each time.
+
+```sh
+python3 scan_cases.py sample --seed 17 --rows 262144
+python3 run.py --binary base="$BASE" --binary cand="$CAND" --suite json:sample/checks.json \
+    --rounds 1 --passes 1 --out answers
+python3 compare.py answers
+python3 run.py --binary base="$BASE" --binary cand="$CAND" --suite json:sample/queries.json \
+    --env LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED=false --rounds 4 --passes 3 --out scans
+python3 compare.py scans --p90
+```
+
+The checks assert answers computed in Python from the generated rows. Use the separate queries
+for timing. Repeat at defaults and with a different row count. Inspect individual queries and
+all three layouts. For a change to cache admission, also time the first scan on a fresh server.
+The timed passes here follow a warm-up, and queries in a suite can share cached columns.

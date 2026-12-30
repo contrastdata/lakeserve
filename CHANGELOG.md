@@ -189,6 +189,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
+  the types of their results.
+
 - `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
   comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
   THEN p ELSE q END, b LIMIT 10`.
@@ -672,6 +675,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `round` and `bround` of `-0.0` return `0.0`, as in Spark.
 
 ### Faster
+
+- Grouping by integers, dates and timestamps can use less CPU. When sending rows straight to
+  partitions, the engine can hash the keys as it packs them. Five such ClickBench queries on
+  six million rows used 3% less CPU on four cores.
+- Aggregates over windows take a fraction of the CPU time that they took: running totals, moving
+  sums, averages, counts, minimums, maximums, deviations and percentiles, `collect_list`,
+  `collect_set`, `first` and `last`, over `ROWS` and `RANGE` frames. The frames of many rows are
+  found and evaluated in one loop, where each row took a search, arrays of one row and a boxed value
+  of its own. Running medians and moving `collect_set`s no longer take time that grows with the
+  square of the rows.
 
 - Short queries that shuffle rows between many partitions start and end sooner. A shuffle between
   192 partitions on each side costs 1.2 ms where it cost 7.6 ms (x86-64, 4 cores).

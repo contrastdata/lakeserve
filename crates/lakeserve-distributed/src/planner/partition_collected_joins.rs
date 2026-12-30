@@ -18,7 +18,8 @@ use super::qualify::{StageInputs, build_side_not_preserved, replicated, without_
 /// large for every worker to read whole, into partitioned joins.
 ///
 /// A partitioned join runs on the workers as a stage above two exchanges, where a collected join
-/// that cannot be cut runs on the coordinator with everything under its build side.
+/// that cannot be cut runs on the coordinator with everything under its build side. Sides whose
+/// partitions already hold the same keys, such as scans with the same key groups, need no exchange.
 ///
 /// A collected join's output is partitioned as its probe side is; the partitioned join's, by its
 /// keys. A parent that relied on the probe side's partitioning, such as a partitioned join on
@@ -67,6 +68,17 @@ impl PartitionCollectedJoins {
         // A probe side hashed by the join keys already, such as an aggregate grouped by them,
         // keeps its partitions, and the build side is hashed to match them.
         let probe = join.right();
+        if probe.output_partitioning().partition_count() > 1 {
+            let in_place = partitioned(join, Arc::clone(&build), Arc::clone(probe))?;
+            let requirements = in_place.input_distribution_requirements();
+            let sides = [build.as_ref(), probe.as_ref()];
+            if requirements
+                .unsatisfied_co_partitioned_children(in_place.name(), &sides)?
+                .is_empty()
+            {
+                return Ok(Transformed::yes(in_place));
+            }
+        }
         let keyed = Distribution::KeyPartitioned(right_keys.clone());
         let (right, partitions): (Arc<dyn ExecutionPlan>, _) = match probe.output_partitioning() {
             Partitioning::Hash(_, count)
@@ -87,13 +99,7 @@ impl PartitionCollectedJoins {
             }
         };
         let left = RepartitionExec::try_new(build, Partitioning::Hash(left_keys, partitions))?;
-        let partitioned = join
-            .builder()
-            .with_partition_mode(PartitionMode::Partitioned)
-            .with_new_children(vec![Arc::new(left), right])?
-            .reset_state()
-            .build_exec()?;
-        Ok(Transformed::yes(partitioned))
+        Ok(Transformed::yes(partitioned(join, Arc::new(left), right)?))
     }
 
     /// Partitions the collected joins of `node` bottom up. A node above a rewritten join has each
@@ -115,10 +121,13 @@ impl PartitionCollectedJoins {
         }
         let node = if below {
             let required = node.input_distribution_requirements().into_per_child();
+            // Rows that are together by some of the keys are together by all of them. That is
+            // not enough for a join, whose sides must also agree on where they are.
+            let some_keys = required.len() == 1;
             let children = children
                 .into_iter()
                 .zip(required)
-                .map(|(child, required)| satisfying(child, required))
+                .map(|(child, required)| satisfying(child, required, some_keys))
                 .collect::<Result<Vec<_>>>()?;
             super::replace_children(node, children)?
         } else {
@@ -133,8 +142,21 @@ impl PartitionCollectedJoins {
     }
 }
 
+fn partitioned(
+    join: &HashJoinExec,
+    left: Arc<dyn ExecutionPlan>,
+    right: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    join.builder()
+        .with_partition_mode(PartitionMode::Partitioned)
+        .with_new_children(vec![left, right])?
+        .reset_state()
+        .build_exec()
+}
+
 /// `child`, satisfying `required` if its partitioning does not: hashed again by the keys it
-/// requires, into as many partitions as it has, or gathered into one partition.
+/// requires, into as many partitions as it has, or gathered into one partition. With `some_keys`,
+/// a partitioning by some of the keys satisfies it.
 #[expect(
     deprecated,
     reason = "HashPartitioned is accepted during the KeyPartitioned migration"
@@ -142,6 +164,7 @@ impl PartitionCollectedJoins {
 fn satisfying(
     child: Arc<dyn ExecutionPlan>,
     required: Distribution,
+    some_keys: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let keys = match &required {
         Distribution::KeyPartitioned(keys) | Distribution::HashPartitioned(keys) => keys,
@@ -152,7 +175,7 @@ fn satisfying(
     };
     let partitioning = child.output_partitioning();
     if partitioning
-        .satisfaction(&required, child.equivalence_properties(), false)
+        .satisfaction(&required, child.equivalence_properties(), some_keys)
         .is_satisfied()
     {
         return Ok(child);
