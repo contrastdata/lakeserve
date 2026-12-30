@@ -85,7 +85,7 @@ fn verifying_finds_another_plan_and_other_names() -> PlanResult<()> {
     let kept = KeptPlan {
         plan: plan(1)?,
         fields: Some(vec!["value".to_string()]),
-        files: vec![],
+        inputs: Default::default(),
         last_alias: 0,
         bytes: 0,
         physical: Default::default(),
@@ -126,7 +126,7 @@ fn a_plan_too_large_is_not_kept() -> PlanResult<()> {
         Ok(KeptPlan {
             plan: plan(1)?,
             fields: None,
-            files: vec![],
+            inputs: Default::default(),
             last_alias: 0,
             bytes,
             physical: Default::default(),
