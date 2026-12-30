@@ -969,6 +969,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   longer makes others be planned anew. TPC-DS over Iceberg tables, its queries run in turn, takes 15%
   less time at scale 1 and 5% less at scale 10.
 
+- A server also keeps the plans of queries of Iceberg tables with position deletes or deletion vectors,
+  which it planned from their files each time. With 1% of the rows deleted, repeated TPC-H queries
+  take 15 to 20% less time at scale 1. Row counts of tables with deletion vectors are exact without
+  reading them, so that `SELECT count(*)` reads no file.
+
 - The files that a scan of an Iceberg table was planned to are kept for later queries also where
   planning tested the files' Bloom filters, as it does for a filter such as `year = 2001`, or read
   samples of them. Such scans were planned from their files each time.
