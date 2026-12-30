@@ -230,9 +230,9 @@ impl SparkTryArithmetic {
 /// The qualifier of an interval that a number scaled: twice an `INTERVAL SECOND` is an
 /// `INTERVAL DAY TO SECOND`.
 fn full_interval_metadata(data_type: &DataType) -> Result<HashMap<String, String>> {
-    let unit = match data_type {
-        &YEAR_MONTH => spec::IntervalUnit::YearMonth,
-        &DAY_TIME => spec::IntervalUnit::DayTime,
+    let unit = match *data_type {
+        YEAR_MONTH => spec::IntervalUnit::YearMonth,
+        DAY_TIME => spec::IntervalUnit::DayTime,
         _ => return Ok(HashMap::new()),
     };
     let external = |error| DataFusionError::External(Box::new(error));
@@ -577,22 +577,22 @@ fn interval(operation: TryOperation, left: &ArrayRef, right: &ArrayRef) -> Optio
     } else {
         (left, right)
     };
-    match interval.data_type() {
-        &YEAR_MONTH => scale_interval::<IntervalYearMonthType>(
+    match *interval.data_type() {
+        YEAR_MONTH => scale_interval::<IntervalYearMonthType>(
             interval.as_primitive(),
             number,
             divide,
-            |months| i64::from(months),
+            i64::from,
             |months| i32::try_from(months).ok(),
         ),
-        &DAY_TIME => scale_interval::<DurationMicrosecondType>(
+        DAY_TIME => scale_interval::<DurationMicrosecondType>(
             interval.as_primitive(),
             number,
             divide,
             |micros| micros,
             Some,
         ),
-        &CALENDAR => Some(map::<_, _, IntervalMonthDayNanoType>(
+        CALENDAR => Some(map::<_, _, IntervalMonthDayNanoType>(
             interval.as_primitive::<IntervalMonthDayNanoType>(),
             number.as_primitive_opt::<Float64Type>()?,
             |interval, number| scale_calendar_interval(interval, number, divide),
