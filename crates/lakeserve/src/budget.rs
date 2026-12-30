@@ -367,8 +367,8 @@ mod tests {
         const MIB: usize = 1 << 20;
         let mut config = crate::config::tests::load();
         config.memory.fraction = 0.75;
-        let limits = |config: &Config, mib: usize| {
-            let budget = MemoryBudget::new(config, mib * MIB, NodeRole::Worker).unwrap();
+        let limits = |config: &Config, mib: u64| {
+            let budget = MemoryBudget::new(config, mib << 20, NodeRole::Worker).unwrap();
             let governor = budget.governor();
             (governor.budget / MIB, governor.hard_limit / MIB)
         };
