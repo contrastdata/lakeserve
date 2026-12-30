@@ -119,10 +119,14 @@ impl SparkRegex {
             move |args| evaluate(kind, args),
             vec![Hint::Pad, Hint::AcceptsSingular, Hint::AcceptsSingular],
         );
-        if kind != SparkRegexKind::Replace || !can_extract(&args.args)? {
+        if kind != SparkRegexKind::Replace {
             return fallback(&args.args);
         }
+        let Some(extract) = extraction(&args.args)? else {
+            return fallback(&args.args);
+        };
         let terminated = match &args.args[0] {
+            _ if matches!(extract, Extraction::Exact(_)) => None,
             ColumnarValue::Scalar(s) if s.try_as_str().flatten().is_some_and(has_terminator) => {
                 return fallback(&args.args);
             }
@@ -144,11 +148,18 @@ impl SparkRegex {
                 ))
             })
             .transpose()?;
-        args.args[2] = ColumnarValue::Scalar(match args.args[0].data_type() {
-            DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some("${1}".to_owned())),
-            DataType::Utf8View => ScalarValue::Utf8View(Some("${1}".to_owned())),
-            _ => ScalarValue::Utf8(Some("${1}".to_owned())),
-        });
+        let string_type = args.args[0].data_type();
+        let scalar = |s| {
+            ColumnarValue::Scalar(match string_type {
+                DataType::LargeUtf8 => ScalarValue::LargeUtf8(Some(s)),
+                DataType::Utf8View => ScalarValue::Utf8View(Some(s)),
+                _ => ScalarValue::Utf8(Some(s)),
+            })
+        };
+        if let Extraction::Exact(pattern) | Extraction::Guarded(pattern) = extract {
+            args.args[1] = scalar(pattern);
+        }
+        args.args[2] = scalar("${1}".to_owned());
         let fast = match RegexpReplaceFunc::new().invoke_with_args(args)? {
             ColumnarValue::Array(array) => cast(&array, &DataType::Utf8View)?,
             ColumnarValue::Scalar(value) => {
@@ -276,28 +287,124 @@ fn no_terminators(values: &StringViewArray, views: &[u128]) -> bool {
             .is_some_and(|bytes| !possible_terminator(bytes))
 }
 
-fn can_extract(args: &[ColumnarValue]) -> Result<bool> {
+enum Extraction {
+    /// The original pattern already ends in `.*$`.
+    Original,
+    /// Equivalent on inputs with no Java line terminators.
+    Guarded(String),
+    /// Equivalent on every input, including embedded and final newlines.
+    Exact(String),
+}
+
+fn extraction(args: &[ColumnarValue]) -> Result<Option<Extraction>> {
     let (ColumnarValue::Scalar(pattern), ColumnarValue::Scalar(replacement)) = (&args[1], &args[2])
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Some(Some(pattern)), Some(Some("$1"))) = (pattern.try_as_str(), replacement.try_as_str())
     else {
-        return Ok(false);
+        return Ok(None);
     };
+    if pattern.ends_with(r"\z") {
+        return Ok(absolute_extract(pattern));
+    }
     let Some(short) = pattern.strip_suffix(".*$") else {
-        return Ok(false);
+        return Ok(None);
     };
-    if !pattern.starts_with('^')
-        || !regex_syntax::parse(short).is_ok_and(|p| {
+    if !single_capture(short) {
+        return Ok(None);
+    }
+    java_regex::translate(pattern)?;
+    Ok(Some(Extraction::Original))
+}
+
+fn single_capture(short: &str) -> bool {
+    short.starts_with('^')
+        && regex_syntax::parse(short).is_ok_and(|p| {
             p.properties().look_set_prefix().contains(Look::Start)
                 && p.properties().explicit_captures_len() == 1
         })
-    {
-        return Ok(false);
+}
+
+/// DataFusion extracts a single capture from `^prefix.*$`. With an absolute
+/// end anchor, any trailing class that accepts every non-line-terminator
+/// can stand in for the dot on the same rows. Keep the original expression
+/// for the rows with line terminators.
+fn absolute_extract(pattern: &str) -> Option<Extraction> {
+    use fancy_regex::{Assertion, Expr};
+    use regex_syntax::hir::{Class, HirKind};
+
+    // Use the Java front end first. In particular, possessive repeats and
+    // lookarounds do not have Rust regex semantics. Invalid patterns still
+    // go through the usual lazy error path.
+    let regex = java_regex::compile(pattern).ok()?;
+    let Expr::Concat(mut parts) = Expr::parse_tree(regex.as_str()).ok()?.expr else {
+        return None;
+    };
+    let Expr::Assertion(Assertion::EndText) = parts.pop()? else {
+        return None;
+    };
+    let Expr::Repeat {
+        child,
+        lo: 0,
+        hi: usize::MAX,
+        ..
+    } = parts.pop()?
+    else {
+        return None;
+    };
+    // Rust's dot excludes only LF. Every other class needs the Java
+    // terminator check before using the shortened match.
+    let exact = match *child {
+        Expr::Any { .. } => false,
+        Expr::Delegate { inner, .. } => {
+            let HirKind::Class(Class::Unicode(mut class)) =
+                regex_syntax::parse(&inner).ok()?.into_kind()
+            else {
+                return None;
+            };
+            class.negate();
+            if !class.iter().all(|r| {
+                (r.start()..=r.end())
+                    .all(|ch| matches!(ch, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'))
+            }) {
+                return None;
+            }
+            matches!(class.ranges(), [r] if r.start() == '\n' && r.end() == '\n')
+        }
+        _ => return None,
+    };
+
+    // Expr::to_str only supports nodes that fancy-regex can delegate.
+    // Exclude zero-count repeats too. Simplification can erase a capture
+    // without renumbering the remaining groups.
+    let prefix = Expr::Concat(parts);
+    if prefix.has_descendant(|e| {
+        !matches!(
+            e,
+            Expr::Assertion(Assertion::StartText)
+                | Expr::Literal { .. }
+                | Expr::Delegate { .. }
+                | Expr::Any { .. }
+                | Expr::Concat(_)
+                | Expr::Group(_)
+                | Expr::Alt(_)
+                | Expr::Repeat { hi: 1.., .. }
+        )
+    }) {
+        return None;
     }
-    java_regex::translate(pattern)?;
-    Ok(true)
+    let mut short = String::new();
+    prefix.to_str(&mut short, 0);
+    if !single_capture(&short) {
+        return None;
+    }
+    short.push_str(".*$");
+    Some(if exact {
+        Extraction::Exact(short)
+    } else {
+        Extraction::Guarded(short)
+    })
 }
 
 pub(crate) fn evaluate(kind: SparkRegexKind, args: &[ArrayRef]) -> Result<ArrayRef> {
@@ -600,6 +707,74 @@ mod tests {
     }
 
     #[test]
+    fn absolute_capture_matches_java_replacement() -> Result<()> {
+        let values = strings(vec![
+            None,
+            Some(""),
+            Some("id=α;"),
+            Some("id=雪;rest\r"),
+            Some("id=1;abc\n"),
+            Some("id=a;b\nc;tail"),
+            Some("id=\n;tail"),
+            Some("id=a;\u{85}b\u{2028}c\u{2029}"),
+            Some("id=longer-than-an-inline-view;tail"),
+            Some("ID=7;other"),
+            Some("no match"),
+        ]);
+        for (pattern, exact) in [
+            (r"\Aid=([^;]+);[^\n]*\z", true),
+            (r"^id=(.*?);[^\x0a]*\z", true),
+            (r"(?d)^id=([^;]+);.*\z", true),
+            (r"^id=([^;]+);[^\r\n]*\z", false),
+            (r"(?i)^id=([^;]+);.*\z", false),
+            (r"(?s)^id=(.*?);.*\z", false),
+            (r"^(id=)?[\s\S]*\z", false),
+        ] {
+            let args = vec![
+                ColumnarValue::Array(Arc::clone(&values)),
+                ColumnarValue::Scalar(ScalarValue::from(pattern)),
+                ColumnarValue::Scalar(ScalarValue::from("$1")),
+            ];
+            let Some(extract) = extraction(&args)? else {
+                return exec_err!("expected extraction for {pattern}");
+            };
+            assert_eq!(matches!(extract, Extraction::Exact(_)), exact, "{pattern}");
+            let actual = invoke(SparkRegexKind::Replace, args)?.into_array(values.len())?;
+            let expected = evaluate(
+                SparkRegexKind::Replace,
+                &[
+                    Arc::clone(&values),
+                    strings(vec![Some(pattern)]),
+                    strings(vec![Some("$1")]),
+                ],
+            )?;
+            assert_eq!(actual.as_ref(), expected.as_ref(), "{pattern}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn absolute_capture_requires_equivalent_prefix_and_tail() {
+        for pattern in [
+            r"(a).*\z",
+            r"^a|(b).*\z",
+            r"^(a)(b).*\z",
+            r"^(a){0}(b).*\z",
+            r"^(a)[^;]*\z",
+            r"^(a)[^\n]+\z",
+            r"^(a)[^\n]{0,2}\z",
+            r"^(a).*\\z",
+            r"^(a)\1.*\z",
+            r"^(a)++.*\z",
+            r"^(?=a)(a).*\z",
+            r"(?m)^(a).*\z",
+            r"^(a[.*\z",
+        ] {
+            assert!(absolute_extract(pattern).is_none(), "{pattern}");
+        }
+    }
+
+    #[test]
     fn spark_regex_line_terminators() -> Result<()> {
         for terminator in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
             let value = format!("a{terminator}");
@@ -659,7 +834,7 @@ mod tests {
             ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pattern.to_owned()))),
             ColumnarValue::Scalar(ScalarValue::Utf8View(Some("$1".to_owned()))),
         ];
-        assert!(can_extract(&args)?);
+        assert!(extraction(&args)?.is_some());
         let output = invoke(SparkRegexKind::Replace, args)?.into_array(2)?;
         assert_eq!(as_string_view_array(&output)?.value(0), "google.ru");
         assert!(output.is_null(1));
@@ -702,11 +877,11 @@ mod tests {
             ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pattern.to_owned()))),
             ColumnarValue::Scalar(ScalarValue::Utf8View(Some("$1".to_owned()))),
         ];
-        assert!(can_extract(&args)?);
+        assert!(extraction(&args)?.is_some());
         for input in inputs {
             let mut scalar_args = args.clone();
             scalar_args[0] = ColumnarValue::Scalar(ScalarValue::Utf8View(input.map(str::to_owned)));
-            assert!(can_extract(&scalar_args)?);
+            assert!(extraction(&scalar_args)?.is_some());
         }
         let output = invoke(SparkRegexKind::Replace, args)?.into_array(inputs.len())?;
         let output = as_string_view_array(&output)?;
@@ -776,7 +951,7 @@ mod tests {
                 ColumnarValue::Scalar(ScalarValue::Utf8View(Some(pattern.to_owned()))),
                 ColumnarValue::Scalar(ScalarValue::Utf8View(Some("$1".to_owned()))),
             ];
-            assert!(can_extract(&args)?);
+            assert!(extraction(&args)?.is_some());
             assert_eq!(
                 inputs
                     .iter()
