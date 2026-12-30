@@ -26,7 +26,7 @@ import workloads  # noqa: E402
 
 
 class Server:
-    def __init__(self, name, binary, home, port):
+    def __init__(self, name, binary, home, port, more=()):
         env = dict(os.environ, HOME=home, LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED="false",
                    LAKESERVE_PARQUET__BINARY_AS_STRING="true",
                    LAKESERVE_RUNTIME__TEMPORARY_FILES__PATHS=json.dumps([f"{home}/spill"]))
@@ -34,7 +34,7 @@ class Server:
         self.log = open(f"{home}/log", "w")
         self.process = subprocess.Popen(
             [os.path.abspath(binary), "coordinator", "--address", f"127.0.0.1:{port + 1}",
-             "--http-address", f"127.0.0.1:{port}"], env=env, cwd=home, stdout=self.log, stderr=self.log)
+             "--http-address", f"127.0.0.1:{port}", *more], env=env, cwd=home, stdout=self.log, stderr=self.log)
         for _ in range(300):
             try:
                 self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
