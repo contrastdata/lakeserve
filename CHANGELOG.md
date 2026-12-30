@@ -618,6 +618,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the session's 300 or so options as text to tell its results from those under other options. It now
   uses the fingerprint of them that the server keeps.
 
+- Integer and floating-point columns of Parquet files are decoded up to a fifth faster: the
+  reader no longer fills their memory with zeros before it writes the values. TPC-H queries take
+  1 to 3% less CPU time.
+
 - `ORDER BY ... LIMIT` takes less time where rows arrive in about the opposite of the wanted order,
   such as the latest rows of a log that was written in time order.
 
