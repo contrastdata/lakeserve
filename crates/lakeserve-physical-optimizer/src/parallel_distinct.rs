@@ -29,6 +29,7 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::buffer::BufferExec;
+use datafusion::physical_plan::execution_plan::renewed_plan;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
@@ -463,7 +464,10 @@ fn count_apart(
     }
     let args = others.iter().map(|expr| expr.expressions());
     let used = keys().chain(args.flatten()).collect();
-    let (input, exprs) = narrowed(partial.input(), used)?;
+    // Two copies of a scan that share its metrics would each report the rows of both, and as they
+    // read other columns, each would replace what the other keeps to open its files.
+    let own = renewed_plan(partial.input())?.unwrap_or_else(|| Arc::clone(partial.input()));
+    let (input, exprs) = narrowed(&own, used)?;
     let (keys, mut args) = exprs.split_at(n);
     let mut aggregates = vec![];
     for expr in others {
@@ -638,14 +642,17 @@ mod tests {
     use datafusion::arrow::datatypes::Field;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::common::{ScalarValue, Statistics, assert_batches_sorted_eq};
+    use datafusion::common::{ScalarValue, Statistics, assert_batches_sorted_eq, internal_err};
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+    use datafusion::datasource::physical_plan::{
+        FileGroup, FileScanConfigBuilder, FileSource, ParquetSource,
+    };
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::TaskContext;
     use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
     use datafusion::physical_plan::collect;
+    use datafusion::physical_plan::metrics::MetricBuilder;
     use lakeserve_common_datafusion::scan::ParquetRowGroup;
     use lakeserve_function::aggregate::avg::spark_avg_udaf;
 
@@ -914,7 +921,14 @@ mod tests {
             assert_eq!(plan.schema(), input.schema());
             let mut joins = vec![];
             let mut scanned = vec![];
+            let mut metrics = vec![];
             plan.apply(|node| {
+                if let Some((_, parquet)) = node
+                    .downcast_ref::<DataSourceExec>()
+                    .and_then(|scan| scan.downcast_to_file_source::<ParquetSource>())
+                {
+                    metrics.push(parquet.metrics().clone());
+                }
                 if let Some(join) = node.downcast_ref::<HashJoinExec>() {
                     joins.push((*join.join_type(), join.right().is::<BufferExec>()));
                 }
@@ -929,6 +943,13 @@ mod tests {
             })?;
             assert_eq!(joins, [(JoinType::Right, true)]);
             assert_eq!(scanned, [["k", "v"], ["k", "x"]]);
+            // Neither scan counts the rows of the other.
+            let [one, other] = metrics.as_slice() else {
+                return internal_err!("{} scans", metrics.len());
+            };
+            MetricBuilder::new(one).global_counter("rows").add(1);
+            assert!(one.clone_inner().sum_by_name("rows").is_some());
+            assert!(other.clone_inner().sum_by_name("rows").is_none());
         }
         Ok(())
     }
