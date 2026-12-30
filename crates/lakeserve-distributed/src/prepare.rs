@@ -27,6 +27,7 @@ use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::session::parallelism::Parallelism;
 use lakeserve_common_datafusion::session::topology::{Role, Site};
+use lakeserve_execution::optimizer::compression::compress;
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::reuse_rows::reuse_stage;
 use lakeserve_execution::row_fetch::RowFetchExec;
@@ -43,7 +44,7 @@ use crate::runtime_filter::attach_filter_builds;
 use crate::shared_build::bind_shared_builds;
 use crate::shuffle::{TaskInputs, bind_inputs, reads_exchange};
 use crate::spilling::{ordered_join_budget, spilling_joins};
-use crate::steal_joins::steal_worker_joins;
+use crate::steal_joins::{StealJoinExec, steal_worker_joins};
 use crate::worker::SharedBinding;
 
 /// Whether a step applies to a role.
@@ -402,7 +403,10 @@ async fn run(
             _ => Ok(plan),
         },
         Step::CompressColumns => {
-            lakeserve_execution::optimizer::compression::compress(plan, env.config, &env.site)
+            // Joins steal by now: such a join returns the rows of the join that it runs.
+            compress(plan, env.config, &env.site, &|node| {
+                node.is::<StealJoinExec>()
+            })
         }
         Step::SpillingJoins => spilling_joins(
             plan,

@@ -851,6 +851,76 @@ async fn phrases_keep_order_and_require_complete_positions() {
     assert!(word.selection().await.unwrap().row_count() >= 4 * 16384);
 }
 
+/// Words of all frequencies, some of whose blocks have no document of the others, with
+/// different numbers of positions in each document.
+#[tokio::test]
+async fn phrases_of_rare_and_common_words_match_a_scan() {
+    use super::inverted::Lookup;
+
+    let meta = inverted_object();
+    let path = sidecar_path(&meta.location).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let url = ObjectStoreUrl::local_filesystem();
+    let mut state = 1u64;
+    let mut random = |below: usize| {
+        state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        (state >> 33) as usize % below
+    };
+    let values = (0..60_000)
+        .map(|row| {
+            // Documents of 'late' and 'rare' alone in long stretches of the rows.
+            let words = match row {
+                20_000..30_000 => &["common", "other"][..],
+                _ => &["common", "common", "common", "other", "half", "late"],
+            };
+            let mut value = (0..random(12))
+                .map(|_| words[random(words.len())])
+                .collect::<Vec<_>>();
+            if random(300) == 0 {
+                value.insert(random(value.len() + 1), "rare");
+            }
+            value.join(" ")
+        })
+        .collect::<Vec<_>>();
+    let texts = values.iter().map(|v| Some(v.as_str())).collect::<Vec<_>>();
+    let bytes = inverted_index(&meta, 2, Analyzer::Text, &texts);
+    store.put(&path, bytes.into()).await.unwrap();
+    for phrase in [
+        "common common",
+        "common other",
+        "other half late",
+        "late late late late",
+        "common rare",
+        "rare common common",
+        "common rare half",
+        "rare rare",
+    ] {
+        let lookup = Lookup::phrase(phrase, 16).unwrap();
+        let rows = values.len() as u64;
+        let hits = probe(&store, &url, &meta, rows, 2, &lookup, &cache())
+            .await
+            .unwrap();
+        assert!(!hits.needs_recheck);
+        let mut row = 0;
+        let mut found = vec![];
+        for run in hits.selection().await.unwrap().iter() {
+            if !run.skip {
+                found.extend(row..row + run.row_count);
+            }
+            row += run.row_count;
+        }
+        let words = phrase.split(' ').collect::<Vec<_>>();
+        let expected = (0..values.len())
+            .filter(|&row| {
+                let value = values[row].split(' ').collect::<Vec<_>>();
+                value.windows(words.len()).any(|window| window == words)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(expected.is_empty(), phrase == "rare rare");
+        assert_eq!(found, expected, "{phrase}");
+    }
+}
+
 #[tokio::test]
 async fn a_compact_dictionary_serves_cold_counts_from_one_tail_and_checks_every_page() {
     let meta = inverted_object();

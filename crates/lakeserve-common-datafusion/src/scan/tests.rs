@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::task::Poll;
 
-use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::physical_plan::parquet::DefaultParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
@@ -1205,6 +1205,46 @@ fn projected_bytes_follow_iceberg_field_ids_across_renames() -> Result<()> {
     assert_eq!(bytes(&mapped, "renamed"), bytes(&physical, "old"));
     assert_eq!(bytes(&mapped, "old"), 0);
     assert_eq!(mapped.read_bytes(0, None), physical.read_bytes(0, None));
+    Ok(())
+}
+
+#[test]
+fn a_footer_tells_about_how_many_pages_its_columns_have() -> Result<()> {
+    let rows = 100_000;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|row| format!("row {row}")),
+            )),
+        ),
+    ])?;
+    for page_rows in [1_000, 10_000] {
+        let properties = WriterProperties::builder()
+            .set_data_page_row_count_limit(page_rows)
+            .set_write_batch_size(page_rows)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties))?;
+        writer.write(&batch)?;
+        let metadata = scan_metadata(&writer.close()?, None).expect("metadata");
+        let pages = rows as u64 / page_rows as u64;
+        for column in ["id", "text"] {
+            let found = metadata
+                .column_pages(0, &[column])
+                .expect("an offset index");
+            assert_eq!(found.dictionary_bytes, 0);
+            assert!(
+                (pages / 2..=pages).contains(&found.data_pages),
+                "{column}: {} of {pages}",
+                found.data_pages
+            );
+        }
+    }
     Ok(())
 }
 

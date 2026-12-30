@@ -188,7 +188,7 @@ impl Joining {
 
 /// How the rows of a listing become the files of the read.
 pub(crate) struct FileRows {
-    pub(super) lookup: Option<super::equality::EqualityLookup>,
+    pub(super) lookup: Option<Arc<super::equality::EqualityLookup>>,
     /// The URL of the table whose files these are.
     pub table_url: String,
     pub store_ctx: StoreContext,

@@ -156,7 +156,8 @@ fn column_sizes(planned: &ListFilesResult) -> usize {
         .flat_map(|group| group.iter())
         .filter_map(|file| file.extensions.get::<ParquetScanMetadata>())
         .map(|metadata| {
-            let lists = 1 + usize::from(metadata.dictionaries.is_some());
+            // Two sizes of the pages of each column, if its file has an offset index.
+            let lists = 1 + 2 * usize::from(metadata.pages.is_some());
             metadata.row_groups.len() * metadata.columns.len() * lists
         })
         .sum()

@@ -17,7 +17,8 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::{CastOptions, cast, cast_with_options};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
-use datafusion::common::{Result, ScalarValue, Statistics};
+use datafusion::common::tree_node::TreeNode;
+use datafusion::common::{ColumnStatistics, Result, ScalarValue, Statistics};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
@@ -240,14 +241,29 @@ pub(super) fn expression_distinct(
     }
     let once = counts.values().filter(|&&count| count == 1).count();
     let distinct = duj1(sampled, counts.len(), once, rows);
-    let column_distinct = statistics
-        .column_statistics
-        .get(column.index())
-        .and_then(|column| column.distinct_count.get_value().copied())
+    let column = statistics.column_statistics.get(column.index());
+    let volatile = expr.exists(|expr| Ok(expr.is_volatile_node()))?;
+    let column_distinct = column
+        .and_then(|column| {
+            let distinct = column.distinct_count.get_value().copied();
+            distinct.or_else(|| whole_values(column, data_type).filter(|_| !volatile))
+        })
         .unwrap_or(rows);
     Ok(Some(
         (distinct.round() as usize).clamp(1, column_distinct.min(rows).max(1)),
     ))
+}
+
+/// The values from the least to the greatest of a column of whole numbers or days, which its
+/// distinct values cannot outnumber. Evenly spaced values of a longer range all differ, and so
+/// would tell a column of a year's days and a row of each in millions from none that repeat.
+fn whole_values(column: &ColumnStatistics, data_type: &DataType) -> Option<usize> {
+    if !data_type.is_integer() && *data_type != DataType::Date32 {
+        return None;
+    }
+    let low = to_f64(column.min_value.get_value()?)?;
+    let high = to_f64(column.max_value.get_value()?)?;
+    (low <= high).then_some((high - low + 1.0) as usize)
 }
 
 /// The results of `expr` on `values` of `column`: a batch of the values, with nulls for the other
@@ -359,9 +375,11 @@ mod tests {
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
     use datafusion::physical_expr::create_physical_expr;
     use datafusion::physical_expr::execution_props::ExecutionProps;
+    use datafusion::physical_expr::expressions::CastExpr;
     use datafusion::physical_expr::projection::ProjectionExprs;
     use datafusion::physical_plan::projection::ProjectionExpr;
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    use datafusion::physical_plan::test::exec::StatisticsExec;
     use datafusion::prelude::col;
     use lakeserve_common_datafusion::scan::ColumnSamples;
 
@@ -442,7 +460,7 @@ mod tests {
             "phone".to_string(),
             Arc::new(StringArray::from(phones)) as ArrayRef,
         )]);
-        let mut column = datafusion::common::ColumnStatistics::new_unknown();
+        let mut column = ColumnStatistics::new_unknown();
         column.distinct_count = Precision::Inexact(1000);
         // The scan names its column as Spark's plans do.
         let source = ParquetSource::new(Arc::clone(&schema))
@@ -516,5 +534,23 @@ mod tests {
         assert_eq!(duj1(2000, 25, 0, 1_000_000), 25.0);
         // Values each seen once in the sample are as many as the rows.
         assert_eq!(duj1(2000, 2000, 2000, 1_000_000), 1_000_000.0);
+    }
+
+    /// The dates of a year's sales, cast to join them with wider ones, repeat many times: no more
+    /// than the days of the year are distinct.
+    #[test]
+    fn expressions_of_whole_numbers_have_no_more_values_than_the_numbers_range() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("d", DataType::Int32, true)]);
+        let mut statistics = Statistics::new_unknown(&schema);
+        statistics.num_rows = Precision::Exact(14_000_000);
+        let column = &mut statistics.column_statistics[0];
+        column.min_value = Precision::Exact(ScalarValue::Int32(Some(2_450_815)));
+        column.max_value = Precision::Exact(ScalarValue::Int32(Some(2_452_653)));
+        let input: Arc<dyn ExecutionPlan> =
+            Arc::new(StatisticsExec::new(statistics.clone(), schema));
+        let cast = CastExpr::new(Arc::new(Column::new("d", 0)), DataType::Int64, None);
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(cast);
+        assert_eq!(expression_distinct(&expr, &input, &statistics)?, Some(1839));
+        Ok(())
     }
 }

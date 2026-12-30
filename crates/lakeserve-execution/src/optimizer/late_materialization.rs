@@ -593,7 +593,8 @@ fn is_placeholder_schema(
 /// in the scan.
 const FETCH_SHARE: u64 = 4;
 
-/// The most rows of a page of a column, as writers cut them: Parquet's default.
+/// The most rows of a page of a column, as writers cut them: Parquet's default. A file with an
+/// offset index tells about how many pages it has.
 const PAGE_ROWS: u64 = 20_000;
 
 /// The most bytes of a page of a column, as writers cut them: Parquet's default, which bounds
@@ -659,14 +660,15 @@ fn worth_fetching(
                     read += bytes;
                 }
                 groups += 1;
-                units += match metadata.dictionary_bytes(index, names) {
-                    Some(dictionary) => {
-                        dictionaries += dictionary;
-                        let pages = bytes.saturating_sub(dictionary);
+                units += match metadata.column_pages(index, names) {
+                    Some(pages) => {
+                        dictionaries += pages.dictionary_bytes;
+                        let bytes = bytes.saturating_sub(pages.dictionary_bytes);
                         group
                             .num_rows
                             .div_ceil(PAGE_ROWS)
-                            .max(pages.div_ceil(PAGE_BYTES * names.len().max(1) as u64))
+                            .max(bytes.div_ceil(PAGE_BYTES * names.len().max(1) as u64))
+                            .max(pages.data_pages)
                             .max(1)
                     }
                     None => 1,
@@ -844,6 +846,7 @@ mod tests {
     use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::{Partitioning, collect};
+    use lakeserve_common_datafusion::scan::{ColumnPages, ParquetRowGroup};
 
     use super::*;
     use crate::options::default_session_options;
@@ -1468,5 +1471,43 @@ mod tests {
             candidates(touching, true, 100),
             Some(vec!["a".to_string(), "b".to_string()])
         );
+    }
+
+    #[test]
+    fn small_pages_make_a_late_read_worth_it() {
+        const MIB: u64 = 1 << 20;
+        let schema = Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, true)]));
+        // Files of one row group of 600,000 rows and 4 MiB of text, in `pages` data pages.
+        let worth = |pages: u64, rows: usize| {
+            let files = (0..17)
+                .map(|number| {
+                    PartitionedFile::new(format!("{number}.parquet"), 5 * MIB).with_extension(
+                        ParquetScanMetadata {
+                            row_groups: vec![ParquetRowGroup {
+                                offset: 4,
+                                compressed_size: 4 * MIB,
+                                num_rows: 600_000,
+                                column_sizes: vec![4 * MIB],
+                            }],
+                            pages: Some(vec![vec![ColumnPages {
+                                dictionary_bytes: 0,
+                                data_pages: pages,
+                            }]]),
+                            columns: ["text".to_string()].into(),
+                        },
+                    )
+                })
+                .collect();
+            let source = Arc::new(ParquetSource::new(Arc::clone(&schema)));
+            let scan = FileScanConfigBuilder::new(url(), source)
+                .with_file_groups(vec![FileGroup::new(files)])
+                .build();
+            worth_fetching(&scan, &["text"], None, rows, 16 * MIB)
+        };
+        // A page of 20,000 rows for each row kept is over a quarter of the text with
+        // the requests, one of 1,000 rows little.
+        assert!(!worth(30, 100));
+        assert!(worth(600, 100));
+        assert!(!worth(600, 1000));
     }
 }

@@ -1,7 +1,7 @@
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use datafusion::config::ConfigOptions;
-use datafusion::execution::DiskManager;
 use datafusion::execution::cache::Cache as _;
 use datafusion::execution::cache::cache_manager::{
     CacheManagerConfig, FileMetadataCache, FileStatisticsCache, ListFilesCache,
@@ -10,10 +10,13 @@ use datafusion::execution::cache::condition_cache::ConditionCache;
 use datafusion::execution::disk_manager::DiskManagerMode;
 use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::{DiskManager, SessionStateDefaults};
 use datafusion::optimizer::OptimizerRule;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_planner::ExtensionPlanner;
-use datafusion_common::Result;
+use datafusion::prelude::SessionContext;
+use datafusion_common::{Result, plan_err};
+use datafusion_expr::AggregateUDF;
 use lakeserve_catalog::provider::CatalogProvider;
 use lakeserve_common::config::{AppConfig, CacheType, TemporaryFilesMaxSize};
 use lakeserve_common::runtime::RuntimeHandle;
@@ -24,6 +27,7 @@ use lakeserve_execution::options::default_session_options;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
 use lakeserve_object_store::{DynamicObjectStoreRegistry, ObjectStoreLayers};
+use lakeserve_plan::function::is_built_in_function;
 use lakeserve_source::datasource::DataSource;
 use lakeserve_storage::file_listing_cache::MokaFileListingCache;
 use lakeserve_storage::file_metadata_cache::MokaFileMetadataCache;
@@ -34,13 +38,21 @@ use log::debug;
 /// server has chosen it from the disk.
 pub const DEFAULT_MAX_TEMPORARY_FILES_BYTES: u64 = 64 << 30;
 
+/// A final, fallible setup step for one session on the coordinator.
+pub type SessionInitializer = Arc<dyn Fn(&SessionContext) -> Result<()> + Send + Sync>;
+
 /// Additional providers and planning rules shared by all sessions on a coordinator.
 #[derive(Clone, Default)]
 pub struct SessionExtensions {
+    /// Run in registration order before the session accepts statements.
+    pub initializers: Vec<SessionInitializer>,
     pub sources: Vec<Arc<dyn DataSource>>,
     pub catalogs: Vec<Arc<dyn CatalogProvider>>,
     pub rewriters: Vec<Arc<dyn LogicalRewriter>>,
     pub planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>>,
+    /// Further aggregate functions, called in SQL by their lowercase names. A worker needs the
+    /// same ones, see [`check_aggregate_functions`].
+    pub aggregate_functions: Vec<Arc<AggregateUDF>>,
     /// Further logical optimizer rules, for the server that composes the sessions: they run
     /// after the defaults and [`server_optimizer_rules`](crate::optimizer::server_optimizer_rules).
     pub optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
@@ -52,6 +64,28 @@ pub struct SessionExtensions {
     /// enforcement of distribution, after
     /// [`server_partitioning_rules`](crate::optimizer::server_partitioning_rules).
     pub partitioning_rules: Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>,
+}
+
+/// Fails for a function that SQL cannot call by its name, or whose name something else has.
+/// Workers look functions up by name, so they check and register the same ones.
+pub fn check_aggregate_functions(functions: &[Arc<AggregateUDF>]) -> Result<()> {
+    let mut taken = SessionStateDefaults::default_aggregate_functions()
+        .iter()
+        .flat_map(|function| names(function).map(str::to_string).collect::<Vec<_>>())
+        .collect::<HashSet<_>>();
+    for name in functions.iter().flat_map(|function| names(function)) {
+        if name.is_empty() || name != name.to_ascii_lowercase() {
+            return plan_err!("the function name {name:?} is not lowercase");
+        }
+        if is_built_in_function(name) || !taken.insert(name.to_string()) {
+            return plan_err!("there is already a function {name:?}");
+        }
+    }
+    Ok(())
+}
+
+fn names(function: &AggregateUDF) -> impl Iterator<Item = &str> {
+    std::iter::once(function.name()).chain(function.aliases().iter().map(String::as_str))
 }
 
 /// What every session of a server shares with the rest of the process.
@@ -273,6 +307,39 @@ impl RuntimeEnvFactory {
                 let size_limit = shared.cache_limit() as u64;
                 Arc::new(MokaFileMetadataCache::new(config.ttl, Some(size_limit)))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion_common::not_impl_err;
+    use datafusion_expr::{Volatility, create_udaf};
+
+    use super::*;
+
+    #[test]
+    fn a_registered_aggregate_function_has_a_name_of_its_own() {
+        let named = |name: &&str| {
+            let integer = Arc::new(DataType::Int32);
+            Arc::new(create_udaf(
+                name,
+                vec![],
+                integer,
+                Volatility::Immutable,
+                Arc::new(|_| not_impl_err!("only its name matters")),
+                Arc::default(),
+            ))
+        };
+        let check = |names: &[&str]| {
+            check_aggregate_functions(&names.iter().map(named).collect::<Vec<_>>()).is_ok()
+        };
+        assert!(check(&["highest", "lowest"]));
+        assert!(!check(&["highest", "highest"]));
+        // Functions of Lakeserve, of a worker, and one that SQL cannot call.
+        for name in ["max", "upper", "explode", "approx_distinct", "Highest", ""] {
+            assert!(!check(&[name]), "{name}");
         }
     }
 }

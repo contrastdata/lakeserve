@@ -219,8 +219,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the query is planned, as in Spark.
 
 - The names of common table expressions are matched without regard to case, as in Spark, so that
-  `WITH r AS (...) SELECT * FROM R` finds `r`. Of two names that differ only in case the last one
-  is found, where the query failed before. `spark.sql.caseSensitive = true` matches them exactly.
+  `WITH r AS (...) SELECT * FROM R` finds `r`. `spark.sql.caseSensitive = true` matches them
+  exactly. As in Spark 4.2, one `WITH` clause cannot define two names that differ only in case.
 
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
@@ -506,13 +506,28 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   implements one append call. See
   [Sources that take appends](docs/architecture.md#sources-that-take-appends).
 
+- A server built with `Server::with_aggregate_function` adds an aggregate function to SQL.
+  Workers need the same registration. See
+  [the server's extensions](docs/architecture.md#building-a-server-with-extensions).
+
 - Servers embedding Lakeserve can [run custom scans and partition-local operators on
   workers](docs/cluster.md#extension-operators). A scan defines the units of work that
   the planner must keep together.
 
+- `ORDER BY ... LIMIT` over Parquet files with small pages, such as those of Iceberg tables with a
+  [text index](docs/iceberg.md#text-indexes), reads the columns it only returns for the rows it
+  keeps more often. The choice counted on pages of 20,000 rows, and now takes the number of pages
+  from the files' footers. See `lakeserve.optimizer.late_materialization_min_bytes` in
+  [SQL settings](docs/sql-settings.md).
+
 - [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
+
+- New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
+  columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of
+  1,024 rows. Counts of matches by such a column read and decode fewer, larger pages. Rewrite
+  older files to benefit. An explicit `write.parquet.page-row-limit` still holds for every column.
 
 - Experimental [Iceberg text indexes](docs/iceberg.md#text-indexes) are available by default.
   Use `CREATE INDEX name ON table USING text (column)` to index new and rewritten
@@ -595,10 +610,52 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `xpath` and the functions like it take an eighth of the CPU time for small documents, and a tenth
   to a fifth for one of 4 MB, with about half of the memory. They read a document in one pass.
 
+- Phrase searches on a [text index](docs/iceberg.md#text-indexes) whose words are about equally
+  common read the positions of the words faster. The position reader added up the counts of up
+  to 127 other rows for every row it checked.
+
+- Planning takes about a millisecond less for queries whose filters are sampled. Each sample wrote
+  the session's 300 or so options as text to tell its results from those under other options. It now
+  uses the fingerprint of them that the server keeps.
+
+- `ORDER BY ... LIMIT` takes less time where rows arrive in about the opposite of the wanted order,
+  such as the latest rows of a log that was written in time order.
+
+- Text searches that match many scattered rows take less time. A scan found the pages that hold
+  those rows once for every run of neighbouring rows, and now finds them once. Where it reads
+  string columns of few distinct values, it looks up the values of the matching rows only.
+
+- `COUNT(*)` grouped by one string column takes less time where a batch of rows holds at most four
+  distinct values, such as the severity of a log.
+
+- A part of a query that filters by `IN`, `EXISTS` or `INTERSECT` and that the query reads in
+  several places is computed once, as other repeated parts are. On one server, TPC-DS q14 at
+  SF 10 takes 0.7 s in place of 1.2 s, and its second form 0.7 s in place of 0.9 s.
+
 - Joins with a large table take less CPU time on x86-64 servers that have AVX2, as nearly all do.
   Scans check each row's join key against a small filter of the other side's keys, which took
   about a sixth of the CPU time of a TPC-H run and now takes a third of that. On one server,
   TPC-H ran 12% faster and TPC-DS 3%.
+
+- Searches that combine words of a [text index](docs/iceberg.md#text-indexes) use several cores.
+  The index of each data file is now searched on its own task, where one task searched all
+  of them in turn once they were cached.
+
+- A repeated filter that few rows pass reads fewer rows. The query condition cache recorded
+  which granules of 8192 rows of a Parquet file hold no match, and now also which parts of 256
+  rows. Scans skip the parts where that leaves at most an eighth of the rows that skipping
+  granules does. In ClickBench, `URL LIKE '%google%'` matches in one granule in five but in one
+  part in a hundred.
+
+- `COUNT(DISTINCT s)` looks up a string that rows of a batch share once per batch, as
+  `COUNT(*)` grouped by one string column already does.
+
+- `COUNT(DISTINCT s)` of a string column no longer copies every distinct string only to count it
+  on a single server. ClickBench's query of that kind takes 9% to 16% less time.
+
+- Comparisons of integer, timestamp and double columns with a constant or with each other take a
+  tenth to a third of the time on x86-64 servers that have AVX2, and up to two thirds on older ones.
+  On one server TPC-DS ran 4.5% faster and TPC-H 2%.
 
 - On a single server, queries that only filter on a string column and queries that return or group
   by it now share the column in the cache of decoded Parquet columns. They read it as different
@@ -610,6 +667,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   one for a query that is repeated and one for many that take turns, and follows the one that
   saves more. See [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches).
 
+- On a cluster, a string column whose values repeat within a batch is sent between workers with
+  each value once and a short number per row. At SF 10, TPC-DS q67 sends 731 MB instead of
+  1,661 MB, and took 4% less time on a fast network and 21% to 29% less at 3 Gbit/s per worker.
+  Most columns whose values differ are recognised from their first 1,024 rows and sent as before.
+
+- On a cluster, a grouped aggregation by the strings of a joined dimension uses short integer
+  codes for them also when both sides of the join are exchanged between workers, as it did when
+  workers read the dimension whole. At SF 10 with joins exchanged, TPC-DS q67 takes 11% less
+  time and 19% less memory on a worker, q57 12% less time and q47 18% less. A join that uses
+  codes does not take its table from an earlier query, which made repeats of four TPC-DS queries
+  2% to 3% slower. Set `lakeserve.optimizer.dictionary_encoding = false` to turn codes off.
+
 - On a cluster whose workers do not read one another's caches, such as one over local files, a
   stage that reads a few file ranges is divided more evenly. One worker could take up to half a
   range more than the 1.25 shares that `lakeserve.distributed.fanout_load_bound` stands for, such
@@ -618,6 +687,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - When planning an Iceberg scan and sampling its filter need the same part of a Parquet
   footer at the same time, the disk block cache can fetch it once, even on the first read
   of that file. This saves requests to object storage.
+
+- Joins whose keys have different integer types, such as an `INT` column of a large table and the
+  `BIGINT` key of a small one, are ordered as if the types matched. The cast of the key used to
+  keep the joins below it in the order in which the query named them. TPC-DS q72 at SF 10 with such
+  keys took 0.4 s instead of 12.2 s.
+
+- On a cluster, a join input that aggregates many rows of narrow columns, such as `INT` keys, is
+  computed once and sent to the workers, as one of wide columns already was. Each worker used to
+  compute all of it, which took more memory.
 
 - Several functions take a fraction of the CPU time per row that they did: `split`, `levenshtein`,
   `round` and `bround` of a DOUBLE, `str_to_map`, `date_format`, `from_unixtime`, `parse_json`,
@@ -673,6 +751,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Queries over wide views plan faster. A select list that names many columns of a wide input,
   such as a view of every column of a Parquet file, looks each name up in an index of the
   input's columns rather than comparing it with all of them.
+
+- The first queries after a reboot no longer wait for the server's own code. A server reads its
+  executable (about 300 MB) from the disk as it starts, but answered before the end of it. It now
+  takes connections as before and answers once the file is read, or 2 seconds after the rest is
+  ready.
 
 - Planning takes less time, which short queries notice most: about 13% less over the queries of
   TPC-DS. Optimizer passes that rebuild a plan without changing what its nodes return no longer

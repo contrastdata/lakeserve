@@ -1129,12 +1129,13 @@ pub fn from_ast_with(
     ctes: Sequence<NamedQuery, Comma>,
     recursive: bool,
 ) -> SqlResult<Vec<spec::CommonTableExpression>> {
-    // As Spark, which lets the last of two names that differ only in case hide the other.
+    // As Spark 4.2, the names of a WITH clause differ in more than case, whatever
+    // `spark.sql.caseSensitive` is. Spark 4.1 let the last of two such names hide the other.
     let mut names = std::collections::HashSet::new();
     let mut duplicates = vec![];
     for cte in ctes.items() {
-        let name = &cte.name.value;
-        if !names.insert(name) && !duplicates.contains(&name) {
+        let name = cte.name.value.to_lowercase();
+        if !names.insert(name.clone()) && !duplicates.contains(&name) {
             duplicates.push(name);
         }
     }

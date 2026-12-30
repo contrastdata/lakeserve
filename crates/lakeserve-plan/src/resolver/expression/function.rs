@@ -3,6 +3,7 @@ use std::sync::Arc;
 use arrow::datatypes::DataType;
 use datafusion_common::DFSchemaRef;
 use datafusion_expr::expr::ScalarFunction;
+use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::utils::{expand_qualified_wildcard, expand_wildcard};
 use datafusion_expr::{EmptyRelation, Expr, ExprSchemable, LogicalPlan, cast, expr};
 use datafusion_functions::core::getfield::GetFieldFunc;
@@ -16,7 +17,9 @@ use lakeserve_function::scalar::multi_expr::MultiExpr;
 use lakeserve_function::scalar::vector::norm::VectorNorm;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{AggFunctionInput, FunctionContextInput, ScalarFunctionInput};
+use crate::function::common::{
+    AggFunction, AggFunctionBuilder, AggFunctionInput, FunctionContextInput, ScalarFunctionInput,
+};
 use crate::function::{
     get_built_in_aggregate_function, get_built_in_function, is_higher_order_function,
     unknown_function_error,
@@ -165,7 +168,7 @@ impl PlanResolver<'_> {
                         func(input)?
                     }
                     _ => {
-                        match get_built_in_aggregate_function(&canonical_function_name) {
+                        match self.aggregate_function(&canonical_function_name) {
                             Ok(func) => {
                                 let filter = match filter {
                                     Some(x) => Some(Box::new(
@@ -313,6 +316,14 @@ impl PlanResolver<'_> {
         } else {
             Ok(NamedExpr::new(vec![name], func))
         }
+    }
+
+    /// A built-in aggregate function, or else one that the server registered in the session.
+    fn aggregate_function(&self, name: &str) -> PlanResult<AggFunction> {
+        get_built_in_aggregate_function(name).or_else(|error| {
+            let function = self.ctx.udaf(name).map_err(|_| error)?;
+            Ok(AggFunctionBuilder::default(move || Arc::clone(&function)))
+        })
     }
 
     pub(super) async fn resolve_expression_call_function(

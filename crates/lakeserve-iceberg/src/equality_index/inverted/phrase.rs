@@ -4,11 +4,15 @@
 use datafusion::arrow::array::BooleanBufferBuilder;
 use futures::{StreamExt, stream};
 use parquet::arrow::arrow_reader::RowSelection;
-use tantivy::postings::{Postings, SegmentPostings, TermInfo};
+use tantivy::positions::PositionReader;
+use tantivy::postings::{BlockSegmentPostings, Postings, SegmentPostings, TermInfo};
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocSet, TERMINATED};
 
 use super::{FieldReader, MAX_POSITION_BYTES, MAX_POSTING_BYTES, MAX_POSTINGS, PAGE};
+
+/// The documents of a full block of postings.
+const BLOCK: u32 = 128;
 
 // Match the space tradeoff for single-word masks. Repeating a word
 // requires another offset in the key but reads no additional bytes.
@@ -45,29 +49,138 @@ pub(super) fn within_budget(terms: &[TermInfo], mut bytes: usize) -> bool {
         })
 }
 
-fn positions(postings: &mut SegmentPostings, offset: u32, out: &mut Vec<u32>) -> Option<()> {
-    let count = postings.term_freq() as usize;
-    // Bound scratch even for one enormous value filled with the same word.
-    if !(1..=65_536).contains(&count) {
-        return None;
-    }
-    postings.positions_with_offset(offset, out);
-    (out.len() == count).then_some(())
+/// The documents of one word of the phrase, in order, and where they hold it.
+#[derive(Clone)]
+enum Word {
+    Blocks(Box<Blocks>),
+    /// Skips the blocks between two documents, but adds up the frequencies before a document
+    /// in its block for every one whose positions are read.
+    Seeks(Box<SegmentPostings>),
 }
 
-async fn open_word(reader: &FieldReader, info: &TermInfo) -> Option<SegmentPostings> {
-    reader
-        .with_postings(
-            info.postings_range.clone(),
-            Some(info.positions_range.clone()),
-            async {
-                reader
-                    .reader
-                    .read_postings_from_terminfo(info, IndexRecordOption::WithFreqsAndPositions)
-                    .ok()
-            },
-        )
-        .await
+/// Visits every block, so that the number of positions before a document is at hand.
+#[derive(Clone)]
+struct Blocks {
+    postings: BlockSegmentPostings,
+    positions: PositionReader,
+    /// The current document in the current block.
+    at: usize,
+    /// The number of positions of all documents before the current one.
+    before: u64,
+}
+
+impl Blocks {
+    fn doc(&self) -> u32 {
+        self.postings
+            .docs()
+            .get(self.at)
+            .copied()
+            .unwrap_or(TERMINATED)
+    }
+
+    /// Moves to the first document that is not before `target`.
+    fn seek(&mut self, target: u32) -> u32 {
+        while self.postings.docs().last().is_some_and(|&d| d < target) {
+            self.skip(self.postings.docs().len());
+            self.postings.advance();
+            self.at = 0;
+        }
+        // Those before `target` in the block, which ends at or after it.
+        let docs = &self.postings.docs()[self.at..];
+        let ahead = docs.iter().take_while(|&&d| d < target).count();
+        self.skip(self.at + ahead);
+        self.doc()
+    }
+
+    fn skip(&mut self, to: usize) {
+        let skipped = &self.postings.freqs()[self.at..to];
+        self.before += skipped.iter().map(|&n| u64::from(n)).sum::<u64>();
+        self.at = to;
+    }
+}
+
+impl Word {
+    /// The rarest word has `rarest` documents. Decoding a block takes about as long as
+    /// adding up its frequencies a few times, which pays off if most blocks are visited.
+    async fn open(reader: &FieldReader, info: &TermInfo, rarest: u32) -> Option<Self> {
+        let option = IndexRecordOption::WithFreqsAndPositions;
+        let positions = info.positions_range.clone();
+        reader
+            .with_postings(
+                info.postings_range.clone(),
+                Some(positions.clone()),
+                async {
+                    if info.doc_freq / BLOCK > rarest {
+                        let postings = reader.reader.read_postings_from_terminfo(info, option);
+                        return Some(Self::Seeks(Box::new(postings.ok()?)));
+                    }
+                    let postings = reader
+                        .reader
+                        .read_block_postings_from_terminfo(info, option)
+                        .ok()?;
+                    // Without frequencies there are no positions either.
+                    if postings.freqs().len() != postings.docs().len() {
+                        return None;
+                    }
+                    let positions = reader.positions.read_bytes_slice(positions).ok()?;
+                    Some(Self::Blocks(Box::new(Blocks {
+                        postings,
+                        positions: PositionReader::open(positions).ok()?,
+                        at: 0,
+                        before: 0,
+                    })))
+                },
+            )
+            .await
+    }
+
+    fn doc_freq(&self) -> u32 {
+        match self {
+            Self::Blocks(word) => word.postings.doc_freq(),
+            Self::Seeks(word) => word.doc_freq(),
+        }
+    }
+
+    fn doc(&self) -> u32 {
+        match self {
+            Self::Blocks(word) => word.doc(),
+            Self::Seeks(word) => word.doc(),
+        }
+    }
+
+    fn seek(&mut self, target: u32) -> u32 {
+        match self {
+            Self::Blocks(word) => word.seek(target),
+            Self::Seeks(word) => word.seek(target),
+        }
+    }
+
+    /// Writes the positions in the current document to `out`, each `offset` further on.
+    fn positions(&mut self, offset: u32, out: &mut Vec<u32>) -> Option<()> {
+        let count = match self {
+            Self::Blocks(word) => *word.postings.freqs().get(word.at)?,
+            Self::Seeks(word) => word.term_freq(),
+        } as usize;
+        // Bound scratch even for one enormous value filled with the same word.
+        if !(1..=65_536).contains(&count) {
+            return None;
+        }
+        match self {
+            Self::Blocks(word) => {
+                out.clear();
+                out.resize(count, 0);
+                word.positions.read(word.before, out);
+                // Each is stored as the distance from the one before.
+                let mut position = offset;
+                for out in out.iter_mut() {
+                    position = position.checked_add(*out)?;
+                    *out = position;
+                }
+            }
+            Self::Seeks(word) => word.positions_with_offset(offset, out),
+        }
+        (out.len() == count).then_some(())
+    }
 }
 
 pub(super) async fn selection(
@@ -80,11 +193,12 @@ pub(super) async fn selection(
     // are required and already within the phrase byte budget. Open up to four
     // distinct words at once, in order, under the scan's large-decode permit.
     let words = (0..terms.len()).filter(|&i| !terms[..i].contains(&terms[i]));
-    let mut opened = stream::iter(words.map(|i| open_word(reader, &terms[i]))).buffered(4);
+    let rarest = terms.iter().map(|info| info.doc_freq).min()?;
+    let mut opened = stream::iter(words.map(|i| Word::open(reader, &terms[i], rarest))).buffered(4);
 
     // Shift each position to the corresponding end of the phrase. Equal
     // numbers in all streams then prove adjacency in the original order.
-    let mut lists: Vec<(u32, SegmentPostings)> = Vec::with_capacity(terms.len());
+    let mut lists: Vec<(u32, Word)> = Vec::with_capacity(terms.len());
     for (i, info) in terms.iter().enumerate() {
         let postings = if let Some(j) = terms[..i].iter().position(|term| term == info) {
             // Repeated words share the compressed buffers, even with no cache.
@@ -126,9 +240,9 @@ pub(super) async fn selection(
                 continue 'docs;
             }
         }
-        positions(first, *offset, &mut candidates)?;
+        first.positions(*offset, &mut candidates)?;
         for (shift, other) in rest.iter_mut() {
-            positions(other, *shift, &mut next)?;
+            other.positions(*shift, &mut next)?;
             let mut right = next.as_slice();
             candidates.retain(|left| {
                 while right.first().is_some_and(|r| r < left) {
@@ -143,7 +257,8 @@ pub(super) async fn selection(
         if !candidates.is_empty() {
             bits.set_bit(doc as usize, true);
         }
-        doc = first.advance();
+        // Not past the end, which stands for no document.
+        doc = first.seek(doc + 1);
     }
     Some(RowSelection::from_boolean_buffer(bits.finish()))
 }

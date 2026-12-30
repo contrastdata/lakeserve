@@ -23,6 +23,7 @@ use parquet::schema::types::ColumnPath;
 use serde::{Deserialize, Serialize};
 
 use crate::operations::write::config::VariantShreddingConfig;
+use crate::operations::write::encoding::MAX_PAGE_ROWS;
 use crate::options::r#gen::IcebergWriteOptions;
 use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::write_requirements::WriteRequirements;
@@ -367,7 +368,8 @@ impl IcebergWriterExecOptions {
             }
             Ok(value)
         };
-        // Sparse hits still read whole data pages in projected columns.
+        // Sparse hits still read whole data pages in projected columns. The
+        // writer lengthens the pages of narrow ones (`narrow_column_pages`).
         // Keep dictionary sizing independent: repeated dimensions can share
         // one dictionary across many such pages.
         let (page_bytes, page_rows) = if crate::equality_index::configured_columns(properties)
@@ -376,7 +378,7 @@ impl IcebergWriterExecOptions {
         {
             (64 * 1024, 1024)
         } else {
-            (1024 * 1024, 20_000)
+            (1024 * 1024, MAX_PAGE_ROWS)
         };
         // Lists and maps take the Parquet spec's level names (`element`, `key_value`), as
         // Iceberg Java writes them.
@@ -500,6 +502,15 @@ pub(crate) fn bytes_per_encoder(properties: &HashMap<String, String>) -> Result<
         return datafusion_common::plan_err!("Iceberg {KEY} must be positive");
     }
     Ok(Some(bytes))
+}
+
+/// Whether narrow columns get longer data pages than `write.parquet.page-row-limit` defaults to
+/// for a table with a text index. An explicit limit holds for every column.
+pub(crate) fn narrow_column_pages(properties: &HashMap<String, String>) -> bool {
+    !properties.contains_key("write.parquet.page-row-limit")
+        && crate::equality_index::configured_columns(properties)
+            .next()
+            .is_some()
 }
 
 /// Whether a table's data files leave uncompressed the columns their codec barely shrinks,
@@ -925,6 +936,7 @@ mod tests {
         let indexed = options.parquet_properties(&table, &[])?;
         assert_eq!(indexed.data_page_size_limit(), 64 * 1024);
         assert_eq!(indexed.data_page_row_count_limit(), 1024);
+        assert!(narrow_column_pages(&table));
         assert_eq!(
             indexed.dictionary_page_size_limit(),
             DEFAULT_DICTIONARY_PAGE_BYTES
@@ -936,11 +948,13 @@ mod tests {
         let custom = options.parquet_properties(&table, &[])?;
         assert_eq!(custom.data_page_size_limit(), 262144);
         assert_eq!(custom.data_page_row_count_limit(), 4096);
+        assert!(!narrow_column_pages(&table));
         assert_eq!(custom.dictionary_page_size_limit(), 131072);
         let disabled = HashMap::from([(crate::equality_index::COLUMN.to_string(), String::new())]);
         let standard = options.parquet_properties(&disabled, &[])?;
         assert_eq!(standard.data_page_size_limit(), 1024 * 1024);
         assert_eq!(standard.data_page_row_count_limit(), 20_000);
+        assert!(!narrow_column_pages(&disabled));
         assert_eq!(
             standard.dictionary_page_size_limit(),
             DEFAULT_DICTIONARY_PAGE_BYTES

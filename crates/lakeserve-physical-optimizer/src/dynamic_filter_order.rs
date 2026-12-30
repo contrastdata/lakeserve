@@ -415,7 +415,7 @@ mod tests {
                 num_rows: 1000,
                 column_sizes: sizes.to_vec(),
             }],
-            dictionaries: None,
+            pages: None,
             columns: ["date", "item", "customer", "quantity"]
                 .map(String::from)
                 .into(),
@@ -579,7 +579,7 @@ mod tests {
                     column_sizes: vec![100, 2000, 0, 0],
                 },
             ],
-            dictionaries: None,
+            pages: None,
             columns: ["date", "item", "customer", "quantity"]
                 .map(String::from)
                 .into(),

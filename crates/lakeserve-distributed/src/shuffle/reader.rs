@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result, exec_datafusion_err, internal_err};
+use datafusion::common::{DataFusionError, Result, Statistics, exec_datafusion_err, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{
@@ -24,6 +24,7 @@ use datafusion::physical_plan::fingerprint::{
     Fingerprint, Fingerprinter, NoFingerprint, NodeFingerprint,
 };
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
@@ -40,7 +41,7 @@ use super::TaskInputs;
 use crate::error::{without_kind_prefix, worker_lost};
 use crate::ipc::BatchDecoder;
 use crate::runtime_filter::unread_filter_parts;
-use crate::stage_input::{StageInputExec, exchanged};
+use crate::stage_input::{StageInputExec, exchanged, of_whole};
 
 /// Replaces the stage inputs that stand for exchanges with readers of them.
 pub(crate) fn bind_inputs(
@@ -56,12 +57,13 @@ pub(crate) fn bind_inputs(
             return internal_err!("no input for exchange {exchange}");
         };
         // The reader keeps what the coordinator found of the exchange's rows, so that the nodes
-        // above it, rebuilt on it, plan as they did.
+        // above it, rebuilt on it, plan as they did, and what it estimated of them.
         let reader = ShuffleReaderExec::new(
             Arc::clone(task),
             exchange,
             Arc::clone(read),
             exchanged(node.properties().equivalence_properties()),
+            Arc::clone(input.estimates()),
         );
         Ok(Transformed::yes(Arc::new(reader) as Arc<dyn ExecutionPlan>))
     })
@@ -84,6 +86,7 @@ pub(crate) struct ShuffleReaderExec {
     task: Arc<TaskInputs>,
     exchange: u32,
     input: Arc<ShuffleInput>,
+    statistics: Arc<Statistics>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -103,6 +106,7 @@ impl ShuffleReaderExec {
         exchange: u32,
         input: Arc<ShuffleInput>,
         equivalence: EquivalenceProperties,
+        statistics: Arc<Statistics>,
     ) -> Self {
         // Streams are opened eagerly and yield as channel receivers do.
         let properties = PlanProperties::new(
@@ -117,6 +121,7 @@ impl ShuffleReaderExec {
             task,
             exchange,
             input,
+            statistics,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -154,6 +159,8 @@ impl ExecutionPlan for ShuffleReaderExec {
             task: _,
             exchange: _,
             input,
+            // Estimates, by which the nodes above were planned: the rows are the same.
+            statistics: _,
             properties: _,
             metrics: _,
         } = self;
@@ -245,6 +252,14 @@ impl ExecutionPlan for ShuffleReaderExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        Ok(of_whole(&self.statistics, &self.schema(), args))
     }
 
     fn execute(
@@ -448,7 +463,8 @@ pub(crate) fn reading_in(task: TaskInputs, input: ShuffleInput) -> Arc<dyn Execu
         task,
         exchange,
         Arc::new(input),
-        EquivalenceProperties::new(schema),
+        EquivalenceProperties::new(Arc::clone(&schema)),
+        Arc::new(Statistics::new_unknown(&schema)),
     ))
 }
 

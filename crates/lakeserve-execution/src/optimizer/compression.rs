@@ -16,7 +16,9 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_expr::expressions::{Column, Literal};
-use datafusion::physical_optimizer::sanity_checker::input_requirements_hold;
+use datafusion::physical_optimizer::sanity_checker::{
+    check_input_requirements, input_requirements_hold,
+};
 use datafusion::physical_plan::aggregates::{
     AggregateExec, AggregateMode, GroupClusteringMode, PhysicalGroupBy,
 };
@@ -45,7 +47,15 @@ const BYTES_PER_LABEL: usize = 64;
 /// Allocate dictionaries only after splitting the query into local plans.
 /// Estimates guide admission only. Actual storage is charged to the query's
 /// memory pool, and a retry under memory pressure keeps the original plan.
-pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan> {
+///
+/// `forwards` tells the nodes of the caller's own that return the rows of their
+/// only input as they are, in whatever partitions.
+pub fn compress(
+    plan: Plan,
+    config: &SessionConfig,
+    site: &Site,
+    forwards: &dyn Fn(&Plan) -> bool,
+) -> Result<Plan> {
     // Only a hash join build can introduce codes. Skip the statistics context
     // and column demand analysis even for string groups on a single scan.
     if !LakeserveOptions::of(config.options())?
@@ -111,6 +121,7 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
             }
             let mut region = Region {
                 estimates: &estimates,
+                forwards,
                 batch_size: config.batch_size(),
                 room,
                 replacements: HashMap::new(),
@@ -126,7 +137,9 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
         },
     );
     match rewritten {
-        Ok(new) if !new.transformed || input_requirements_hold(&new.data) => Ok(new.data),
+        Ok(new) if !new.transformed || requirements_kept(&plan, &new.data, site.role) => {
+            Ok(new.data)
+        }
         // In particular, a parent may still need the original string hash.
         Ok(_) => Ok(plan),
         // A prepared build, for example, cannot accept a different input.
@@ -135,6 +148,20 @@ pub fn compress(plan: Plan, config: &SessionConfig, site: &Site) -> Result<Plan>
             Ok(plan)
         }
     }
+}
+
+/// Whether `new` meets every input requirement that `plan` met. A worker's stage
+/// does not meet them all by its own account: the rows it reads of an exchange
+/// are partitioned by their keys, which their reader, holding some of the
+/// partitions, does not declare. There a requirement that `new` breaks adds to
+/// those that `plan` does not meet, as new nodes only lose properties, and codes
+/// decide the partition of no row. Elsewhere they may ([`through_final`]).
+fn requirements_kept(plan: &Plan, new: &Plan, role: Role) -> bool {
+    fn unmet(plan: &Plan) -> usize {
+        let children = plan.children().into_iter().map(unmet).sum::<usize>();
+        children + usize::from(check_input_requirements(plan).is_err())
+    }
+    input_requirements_hold(new) || (role == Role::WorkerStage && unmet(new) <= unmet(plan))
 }
 
 fn unordered(agg: &AggregateExec) -> bool {
@@ -230,6 +257,7 @@ fn prune_completed_groups(input: &Plan, fetch: usize, order: &LexOrdering) -> Re
 
 struct Region<'a> {
     estimates: &'a Estimates<'a>,
+    forwards: &'a dyn Fn(&Plan) -> bool,
     batch_size: usize,
     room: u64,
     replacements: HashMap<usize, Plan>,
@@ -340,6 +368,11 @@ impl Region<'_> {
             .any(|(d, f)| matches!(d, Demand::Passed(_)) && string(f.data_type()))
         {
             return Ok(());
+        }
+        if (self.forwards)(node)
+            && let [input] = node.children().as_slice()
+        {
+            return self.find(input, demand);
         }
         match inputs(node, demand) {
             Some(Inputs::One(child, demand)) => self.find(child, demand)?,

@@ -90,6 +90,12 @@ pub fn is_built_in_generator_function(name: &str) -> bool {
     BUILT_IN_GENERATOR_FUNCTIONS.contains_key(name)
 }
 
+/// Whether SQL calls a built-in function by this lowercase name, or reads it as syntax.
+pub fn is_built_in_function(name: &str) -> bool {
+    list_built_in_function_names().contains(&name)
+        || UNSUPPORTED_SPARK_FUNCTION_NAMES.contains(&name)
+}
+
 fn list_built_in_function_names() -> Vec<&'static str> {
     let mut names = BUILT_IN_SCALAR_FUNCTIONS
         .keys()

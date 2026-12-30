@@ -17,7 +17,7 @@ use datafusion::physical_plan::fingerprint::{
     Fingerprint, Fingerprinter, PlanFingerprint, PlanFingerprints,
 };
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{ExecutionPlan, PlanProperties};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, PlanProperties};
 use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_common_datafusion::utils::plan::node_id;
@@ -41,7 +41,7 @@ use crate::proto::{
 };
 use crate::reports::{UNKNOWN_REDUCTION, history_read};
 use crate::shared_build::{SharedRows, with_shared_references};
-use crate::stage_input::{StageInputExec, exchanged};
+use crate::stage_input::{StageInputExec, exchanged, share_of};
 use crate::steer::TaskSteering;
 
 /// How a subtree runs on the workers, so that the union of their outputs is its output.
@@ -806,7 +806,12 @@ impl StagePlanner<'_> {
                     EmissionType::Incremental,
                     Boundedness::Bounded,
                 );
-                let input = StageInputExec::new(exchange.id as usize, Arc::new(properties));
+                let mut input = StageInputExec::new(exchange.id as usize, Arc::new(properties));
+                if let Ok(statistics) = self.estimates.statistics(&node) {
+                    let partitions = node.output_partitioning().partition_count();
+                    let share = share_of(&statistics, owned, partitions);
+                    input = input.with_statistics(Arc::new(share));
+                }
                 Ok(Transformed::yes(Arc::new(input) as Arc<dyn ExecutionPlan>))
             })
             .map(|t| t.data)

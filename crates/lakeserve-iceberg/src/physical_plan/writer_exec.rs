@@ -76,7 +76,8 @@ mod input_pool;
 use input_pool::InputPools;
 
 use crate::physical_plan::writer_options::{
-    IcebergWriterExecOptions, adaptive_compression, bytes_per_encoder, default_bloom_filter_columns,
+    IcebergWriterExecOptions, adaptive_compression, bytes_per_encoder,
+    default_bloom_filter_columns, narrow_column_pages,
 };
 use crate::spec::{DataFile, FormatVersion, Transform};
 use crate::utils::get_object_store_from_context;
@@ -101,6 +102,8 @@ pub struct IcebergWriterExec {
     parquet_properties: WriterProperties,
     equality_index: Option<IndexConfig>,
     lookup_dictionary: Vec<String>,
+    /// Whether narrow columns get longer data pages than the wide ones of an indexed file.
+    narrow_column_pages: bool,
     /// The columns that get Bloom filters by default, without the table naming them.
     default_bloom_filter_columns: Arc<[String]>,
     /// Whether data files write uncompressed the columns their codec barely shrinks.
@@ -271,6 +274,7 @@ impl IcebergWriterExec {
             &properties,
         )
         .map_err(DataFusionError::Plan)?;
+        let narrow_column_pages = narrow_column_pages(&properties);
         // A text equality may have to read the original value to
         // verify punctuation and word order. Respect explicit limits.
         let lookup_dictionary = crate::equality_index::configured_columns(&properties)
@@ -308,6 +312,7 @@ impl IcebergWriterExec {
             parquet_properties,
             equality_index,
             lookup_dictionary,
+            narrow_column_pages,
             default_bloom_filter_columns: default_bloom_filter_columns.into(),
             adaptive_compression,
             bytes_per_encoder,
@@ -581,6 +586,7 @@ impl ExecutionPlan for IcebergWriterExec {
         let parquet_properties = self.parquet_properties.clone();
         let equality_index = self.equality_index.clone();
         let lookup_dictionary = self.lookup_dictionary.clone();
+        let narrow_column_pages = self.narrow_column_pages;
         let default_bloom_filter_columns = Arc::clone(&self.default_bloom_filter_columns);
         let adaptive_compression = self.adaptive_compression;
         let bytes_per_encoder = self.bytes_per_encoder;
@@ -745,7 +751,8 @@ impl ExecutionPlan for IcebergWriterExec {
                 memory,
             )
             .with_equality_index(equality_index, context.memory_pool())
-            .with_lookup_dictionary(lookup_dictionary);
+            .with_lookup_dictionary(lookup_dictionary)
+            .with_narrow_column_pages(narrow_column_pages);
 
             let mut position_deletes = if writes_position_deletes {
                 let base_table_context = base_table_context.ok_or_else(|| {

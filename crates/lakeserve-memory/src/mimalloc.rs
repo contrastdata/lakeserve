@@ -3,7 +3,9 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use rustfs_mimalloc_sys::{
     mi_collect, mi_free, mi_malloc_aligned, mi_option_set, mi_option_t, mi_realloc_aligned,
@@ -169,8 +171,9 @@ pub(crate) fn collect_if_requested() {
     let requested = REQUESTED.load(Ordering::Relaxed);
     if COLLECTED.get() != requested {
         COLLECTED.set(requested);
-        // SAFETY: mi_collect visits the calling thread's heap. Let the governor
-        // force arena purges and release the large mappings.
+        // SAFETY: mi_collect visits the calling thread's heap. It also purges arenas that are
+        // due, but `set_purge_delay` leaves none due: that work takes long after a query that
+        // freed gigabytes, and this thread may be about to start the next one.
         unsafe { mi_collect(false) };
     }
 }
@@ -183,9 +186,16 @@ pub(crate) fn collect_if_requested() {
 /// otherwise returns only whole: a process above its memory limit gives back what huge pages
 /// hold beyond its allocations, at the cost of splitting them.
 pub fn collect(force: bool) {
-    // Short of forcing, a collection purges a quarter of the arenas whose memory is due: four
-    // reach them all.
-    let collections = if force { 1 } else { 4 };
+    let delay = PURGE_DELAY_MS.load(Ordering::Relaxed);
+    let now = now_ms();
+    let due = now.saturating_sub(PURGED_AT_MS.load(Ordering::Relaxed)) >= delay;
+    let purge = force || (delay > 0 && due);
+    if purge {
+        PURGED_AT_MS.store(now, Ordering::Relaxed);
+    }
+    // Where mimalloc keeps its own delay, a collection purges a quarter of the arenas whose memory
+    // is due: four reach them all.
+    let collections = if purge || delay > 0 { 1 } else { 4 };
     if force {
         // Only a hint. No data is published, and the governor still measures
         // the process before crediting freed memory. This thread is about to
@@ -196,7 +206,7 @@ pub fn collect(force: bool) {
     }
     for _ in 0..collections {
         // SAFETY: mi_collect takes no pointers and may be called from any thread.
-        unsafe { mi_collect(force) };
+        unsafe { mi_collect(purge) };
     }
     #[cfg(target_os = "linux")]
     large::collect(force);
@@ -241,17 +251,43 @@ pub fn set_transparent_huge_pages(allow: bool) {
 /// mimalloc's `allow_thp` mode that asks for huge pages and purges only whole ones.
 const WHOLE_HUGE_PAGES: core::ffi::c_long = 2;
 
-/// Returns freed memory to the OS once it has been free for `milliseconds`, in arenas and the
-/// mappings of large allocations as well (mimalloc's defaults: 1 s, and 4 s in arenas).
+/// How long freed memory in mimalloc's arenas stays there, in milliseconds, if [`collect`] keeps
+/// the time; zero if mimalloc does.
+static PURGE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+/// When [`collect`] last purged the arenas, in milliseconds of [`now_ms`].
+static PURGED_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds since this was first asked.
+fn now_ms() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Has [`collect`] return freed memory to the OS every `milliseconds`, in arenas, and once it has
+/// been free that long in the mappings of large allocations.
+///
+/// In arenas mimalloc would return it on whichever thread collects once it is due, for the whole
+/// process, and it has no collection that does not. So nothing there is ever due to mimalloc, and
+/// `collect` forces the purge when it is time.
 pub fn set_purge_delay(milliseconds: i32) {
+    PURGE_DELAY_MS.store(u64::try_from(milliseconds).unwrap_or(0), Ordering::Relaxed);
+    let delay = if milliseconds > 0 {
+        NEVER_DUE
+    } else {
+        milliseconds
+    };
     // SAFETY: setting an option takes no pointers; mimalloc reads these on each purge.
     unsafe {
-        mi_option_set(mi_option_t::mi_option_purge_delay, milliseconds.into());
+        mi_option_set(mi_option_t::mi_option_purge_delay, delay.into());
         mi_option_set(mi_option_t::mi_option_arena_purge_mult, 1);
     }
     #[cfg(target_os = "linux")]
     large::set_delay(milliseconds);
 }
+
+/// A purge delay in milliseconds that no memory reaches: 24 days, and each forced purge starts it
+/// again.
+const NEVER_DUE: i32 = i32::MAX;
 
 #[cfg(test)]
 mod tests {

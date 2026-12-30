@@ -596,6 +596,15 @@ message StageInputExecNode {
   EquivalenceProperties eq_properties = 2;
   bytes partitioning = 3;
   bool bounded = 4;
+  // What the planner estimated of the rows that the stage reads of the input.
+  StageInputEstimates estimates = 5;
+}
+
+message StageInputEstimates {
+  optional uint64 rows = 1;
+  optional uint64 bytes = 2;
+  // By column, one more than its distinct values, or 0 if their number is unknown.
+  repeated uint64 distinct = 3;
 }
 
 message SystemTableExecNode {
