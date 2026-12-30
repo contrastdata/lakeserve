@@ -230,7 +230,9 @@ const RETIRED_FOR: usize = 4;
 /// Forcing returns free memory down to mimalloc's 64 KiB slices even inside huge pages, which it
 /// otherwise returns only whole: a process above its memory limit gives back what huge pages
 /// hold beyond its allocations, at the cost of splitting them.
-pub fn collect(force: bool) {
+///
+/// Returns whether it purged, or left that to mimalloc, which purges what is due.
+pub fn collect(force: bool) -> bool {
     let delay = PURGE_DELAY_MS.load(Ordering::Relaxed);
     let now = now_ms();
     let due = now.saturating_sub(PURGED_AT_MS.load(Ordering::Relaxed)) >= delay;
@@ -260,6 +262,7 @@ pub fn collect(force: bool) {
     if force {
         set_minimal_purge_kib(0);
     }
+    purge || delay == 0
 }
 
 /// mimalloc's arena slice in KiB, its smallest unit of purging.

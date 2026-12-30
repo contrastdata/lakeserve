@@ -690,6 +690,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A query that grows after another one freed memory gets that memory at once. On a server at its memory
+  budget, its first operator to grow could return all of it to the operating system first, while
+  the query waited: about 0.4 seconds on a server with 20 GiB, for queries that take 0.15.
 - A server that runs short of memory gets back the empty memory that its idle threads kept, rather
   than count it against queries. On workers with 2 GiB, large joins and aggregates spill less.
 - An allocation starts to load the free block that the next one takes, which it otherwise waits for.

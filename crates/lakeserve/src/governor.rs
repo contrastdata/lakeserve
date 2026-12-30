@@ -102,6 +102,9 @@ type ReadMemory = Box<dyn Fn() -> Option<ProcessMemory> + Send + Sync>;
 /// The resident bytes of freed memory that allocations took for reuse, ever, wrapping around:
 /// [`reused_memory`] in a server.
 type ReusedMemory = Box<dyn Fn() -> usize + Send + Sync>;
+/// Returns freed memory to the OS, all of it if told to, else if it is time; returns whether it
+/// did: [`release_freed_memory`] in a server.
+type Release = fn(bool) -> bool;
 
 /// Memory the server holds for itself that it gives back to queries that need it: the
 /// decompressed Parquet pages, and the artifacts kept for later queries.
@@ -152,6 +155,10 @@ struct Shared {
     gate: Arc<ScanGate>,
     /// What the process holds beyond what the allocator counts, as last measured.
     slack: AtomicUsize,
+    /// The least slack measured since freed memory last went back to the OS, or since the first
+    /// measurement. What the slack has beyond it was freed since, and waits for allocations to
+    /// reuse it or for the next return.
+    kept_slack: AtomicUsize,
     /// The process's anonymous memory as measured within [`SLACK_MEMORY`], oldest first.
     recent: Mutex<VecDeque<(Instant, usize)>>,
     /// The room queries leave decoded metadata, as last measured.
@@ -188,6 +195,7 @@ impl Shared {
             elastic,
             resizing: Mutex::new(()),
             slack: AtomicUsize::new(0),
+            kept_slack: AtomicUsize::new(usize::MAX),
             recent: Mutex::new(VecDeque::new()),
             metadata_room: AtomicUsize::new(metadata_room),
             pressure: AtomicBool::new(false),
@@ -331,7 +339,7 @@ impl Shared {
 
     /// Measures the slack again once freed memory is returned to the OS, unless another refusal
     /// just did.
-    fn remeasure(&self, release: fn(bool)) {
+    fn remeasure(&self, release: Release) {
         {
             let mut remeasured = self.remeasured.lock().unwrap_or_else(|e| e.into_inner());
             if remeasured.is_some_and(|at| at.elapsed() < REMEASURE_EVERY) {
@@ -340,7 +348,7 @@ impl Shared {
             *remeasured = Some(Instant::now());
         }
         release(true);
-        self.measure();
+        self.measure_returned();
     }
 
     /// Measures the process, and from it the slack.
@@ -377,8 +385,46 @@ impl Shared {
             .load(Ordering::Relaxed)
             .saturating_sub(freed)
             .saturating_sub(reused);
-        self.slack.store(fresh.max(kept), Ordering::Relaxed);
+        let slack = fresh.max(kept);
+        self.slack.store(slack, Ordering::Relaxed);
+        self.kept_slack.fetch_min(slack, Ordering::Relaxed);
         Some(memory)
+    }
+
+    /// Measures the process once freed memory went back to the OS: the slack left is none that
+    /// was freed.
+    fn measure_returned(&self) -> Option<ProcessMemory> {
+        let memory = self.measure();
+        self.kept_slack
+            .store(self.slack.load(Ordering::Relaxed), Ordering::Relaxed);
+        memory
+    }
+
+    /// What the process holds while queries hold `held`, less what was freed since freed memory
+    /// last went back to the OS: what allocations take next reuses that, or the next return takes
+    /// it. All of it counts within half the margin of the hard limit, as allocations may not fit
+    /// in what was freed.
+    fn used_beside_freed(&self, held: Held) -> usize {
+        let used = self.used(held);
+        if used > self.options.hard_limit.saturating_sub(self.margin() / 2) {
+            return used;
+        }
+        let slack = self.slack.load(Ordering::Relaxed);
+        used.saturating_sub(slack.saturating_sub(self.kept_slack.load(Ordering::Relaxed)))
+    }
+
+    /// Whether `additional` more bytes fit in the budget beside what queries that hold `held`
+    /// freed, and below the hard limit less half the margin with it.
+    ///
+    /// Returning gigabytes takes tenths of a second. The first operator to grow after a query
+    /// freed them would do that on its own thread while its query waits, and then fault in again
+    /// what it asked for.
+    fn fits_in_freed(&self, held: Held, additional: usize) -> bool {
+        self.used_beside_freed(held)
+            .saturating_add(additional)
+            .saturating_add(self.metadata_room.load(Ordering::Relaxed))
+            <= self.options.budget
+            && self.admit_below_hard_limit(held, additional)
     }
 
     /// Logs the governor's view of the process when it refuses an operator that cannot spill,
@@ -445,7 +491,7 @@ impl Shared {
 
 struct Arbiter {
     shared: Arc<Shared>,
-    release: fn(bool),
+    release: Release,
 }
 
 impl MemoryArbiter for Arbiter {
@@ -469,6 +515,9 @@ impl MemoryArbiter for Arbiter {
         // Measured before anything returns to the OS: the growth asked for reuses the pages the
         // process freed, which it would only fault in again.
         if shared.refresh() && shared.fits(held, additional) {
+            return true;
+        }
+        if shared.fits_in_freed(held, additional) {
             return true;
         }
         shared.remeasure(self.release);
@@ -671,7 +720,7 @@ impl Watch {
     fn reclaim_ahead(&mut self, now: Instant) {
         let shared = &self.shared;
         let watermark = shared.watermark();
-        let used = shared.used(self.pool.held_by_queries());
+        let used = shared.used_beside_freed(self.pool.held_by_queries());
         if used <= watermark
             || self
                 .reclaimed
@@ -687,23 +736,28 @@ impl Watch {
     /// Measures the process once `release` returned freed memory to the OS: what has been free
     /// for the allocator's purge delay on every tick, or every [`RELEASE_WITH_ROOM_EVERY`] while
     /// the process has room, and all of it at once whenever the process is above its hard limit.
-    fn sample(&mut self, now: Instant, release: fn(bool)) {
+    fn sample(&mut self, now: Instant, release: Release) {
         let every = if self.roomy {
             self.release_with_room_every
         } else {
             RELEASE_EVERY
         };
-        if now.duration_since(self.last_release) >= every {
-            release(false);
+        let returned = now.duration_since(self.last_release) >= every && {
             self.last_release = now;
-        }
+            release(false)
+        };
         let shared = &self.shared;
-        let Some(mut memory) = shared.measure() else {
+        let measured = if returned {
+            shared.measure_returned()
+        } else {
+            shared.measure()
+        };
+        let Some(mut memory) = measured else {
             return;
         };
         if memory.charged() > shared.options.hard_limit {
             release(true);
-            memory = shared.measure().unwrap_or(memory);
+            memory = shared.measure_returned().unwrap_or(memory);
         }
         self.roomy = memory.charged() <= shared.options.budget / 4 * ROOMY_SHARE;
         self.tick(now, memory.charged(), release);
@@ -711,7 +765,7 @@ impl Watch {
 
     /// Acts on a measurement of the process's anonymous memory, resident or swapped out, the
     /// slack already taken from it.
-    fn tick(&mut self, now: Instant, anonymous: usize, release: fn(bool)) {
+    fn tick(&mut self, now: Instant, anonymous: usize, release: Release) {
         let shared = &self.shared;
         let options = &shared.options;
         let over = anonymous > options.hard_limit;
@@ -766,7 +820,7 @@ impl Watch {
     /// what costs the memory, and are kept. They are not taken up again once given up: the kernel
     /// would make them only as it collapses ranges, and the queries that left the slack may
     /// return.
-    fn keep_huge_pages_within_slack(&mut self, now: Instant, slack: usize, release: fn(bool)) {
+    fn keep_huge_pages_within_slack(&mut self, now: Instant, slack: usize, release: Release) {
         let shared = &self.shared;
         let Some(limit) = shared.options.huge_page_slack else {
             return;
@@ -818,9 +872,13 @@ impl Watch {
         let shared = &self.shared;
         let _turn = shared.resizing.lock().unwrap_or_else(|e| e.into_inner());
         let budget = shared.options.budget;
-        let held = shared.used(self.pool.held_by_queries());
+        let queries = self.pool.held_by_queries();
+        let held = shared.used(queries);
         if held > budget {
-            shared.shed(held - budget);
+            let lacking = shared.used_beside_freed(queries).saturating_sub(budget);
+            if lacking > 0 {
+                shared.shed(lacking);
+            }
             return;
         }
         let free = budget
@@ -887,12 +945,13 @@ fn returning_freed<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Returns freed memory to the OS; with `force`, all of it now.
-fn release_freed_memory(force: bool) {
+/// Returns freed memory to the OS if it is time, and with `force` all of it now; returns whether
+/// it did.
+fn release_freed_memory(force: bool) -> bool {
     #[cfg(feature = "mimalloc")]
-    lakeserve_memory::mimalloc::collect(force);
+    return lakeserve_memory::mimalloc::collect(force);
     #[cfg(not(feature = "mimalloc"))]
-    let _ = force;
+    force
 }
 
 #[cfg(test)]

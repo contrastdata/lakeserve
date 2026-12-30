@@ -90,7 +90,7 @@ impl Process {
 fn arbiter(shared: &Arc<Shared>) -> Arbiter {
     Arbiter {
         shared: Arc::clone(shared),
-        release: |_| {},
+        release: |_| true,
     }
 }
 
@@ -119,18 +119,18 @@ fn auto_huge_pages_are_given_up_once_their_slack_outlasts_its_share_near_the_bud
     };
     watch.huge_page_bytes = || Some(4096 * MIB);
     let start = Instant::now();
-    watch.sample(start, |_| {});
+    watch.sample(start, |_| true);
     assert_eq!(watch.huge_pages, HugePageWatch::Kept(None));
     // Within the margin of the budget, it does, once it outlasts a second measurement:
     // huge pages go, once.
     process.allocate((1800 * MIB).cast_signed());
-    watch.sample(start, |_| {});
+    watch.sample(start, |_| true);
     assert_eq!(watch.huge_pages, HugePageWatch::Checking(start));
-    watch.sample(start + TICK, |_| {});
+    watch.sample(start + TICK, |_| true);
     assert_eq!(GAVE_UP.load(Ordering::Relaxed), 0);
     let later = start + SLACK_MEMORY + TICK;
-    watch.sample(later, |_| {});
-    watch.sample(later + TICK, |_| {});
+    watch.sample(later, |_| true);
+    watch.sample(later + TICK, |_| true);
     assert_eq!(GAVE_UP.load(Ordering::Relaxed), 1);
     assert_eq!(watch.huge_pages, HugePageWatch::GivenUp);
 }
@@ -149,9 +149,9 @@ fn slack_that_huge_pages_do_not_hold_keeps_them() {
     // MiB of the process in huge pages: giving them up cannot return what it lacks.
     watch.huge_page_bytes = || Some(100 * MIB);
     let start = Instant::now();
-    watch.sample(start, |_| {});
+    watch.sample(start, |_| true);
     let later = start + SLACK_MEMORY + TICK;
-    watch.sample(later, |_| {});
+    watch.sample(later, |_| true);
     assert_eq!(
         watch.huge_pages,
         HugePageWatch::Kept(Some(later + HUGE_PAGE_RECHECK))
@@ -168,7 +168,7 @@ fn huge_pages_whose_slack_is_within_its_share_are_kept_near_the_budget() {
     let shared = process.shared(options, Box::new(|| 0));
     let mut watch = Watch::new(Arc::clone(&shared), pool(), Instant::now());
     watch.give_up_huge_pages = || {};
-    watch.sample(Instant::now(), |_| {});
+    watch.sample(Instant::now(), |_| true);
     assert_eq!(watch.huge_pages, HugePageWatch::Kept(None));
 }
 
@@ -236,10 +236,11 @@ fn memory_counted_before_it_is_written_does_not_hide_the_slack() {
 #[test]
 fn a_refusal_measures_the_process_before_it_returns_freed_memory() {
     static FORCED: AtomicUsize = AtomicUsize::new(0);
-    fn release(force: bool) {
+    fn release(force: bool) -> bool {
         if force {
             FORCED.fetch_add(1, Ordering::Relaxed);
         }
+        true
     }
     // The process holds 3072 MiB, all of it allocated.
     let process = Process::new(3072 * MIB, 3072 * MIB);
@@ -264,12 +265,13 @@ fn a_refusal_measures_the_process_before_it_returns_freed_memory() {
 fn a_refusal_returns_freed_memory_when_a_measurement_leaves_no_room() {
     static ANONYMOUS: AtomicUsize = AtomicUsize::new(3584 * MIB);
     static FORCED: AtomicUsize = AtomicUsize::new(0);
-    fn release(force: bool) {
+    fn release(force: bool) -> bool {
         if force {
             FORCED.fetch_add(1, Ordering::Relaxed);
             // Of the 3584 MiB the process holds, it allocated 1536: the rest it had freed.
             ANONYMOUS.store(1536 * MIB, Ordering::Relaxed);
         }
+        true
     }
     let server: &'static ServerMemory = Box::leak(Box::new(ServerMemory::new()));
     server.add((1536 * MIB).cast_signed());
@@ -298,6 +300,71 @@ fn a_refusal_returns_freed_memory_when_a_measurement_leaves_no_room() {
     // more, and returning what it freed makes it.
     assert!(arbiter.admit(Held::reserved(0), 1024 * MIB, true));
     assert_eq!(FORCED.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_query_is_granted_what_was_freed_since_the_last_return() {
+    static FORCED: AtomicUsize = AtomicUsize::new(0);
+    fn release(force: bool) -> bool {
+        if force {
+            FORCED.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+    // Of the 3584 MiB that the process holds, 512 are slack that no return takes.
+    let process = Process::new(3072 * MIB, 3584 * MIB);
+    let shared = process.shared(options(), Box::new(|| 0));
+    let arbiter = Arbiter {
+        shared: Arc::clone(&shared),
+        release,
+    };
+    // A query frees 2048 MiB, which the process still holds.
+    process.server.add(-(2048 * MIB).cast_signed());
+    // The next one gets them at once, rather than return them and fault them in again.
+    assert!(arbiter.admit(Held::reserved(0), 2304 * MIB, true));
+    assert_eq!(FORCED.load(Ordering::Relaxed), 0);
+    // It does not get the slack that was there before.
+    assert!(!arbiter.admit(Held::reserved(0), 2560 * MIB + 1, true));
+    assert_eq!(FORCED.load(Ordering::Relaxed), 1);
+    // Once a return took nothing, what the process holds beyond its allocations was not freed.
+    assert!(!arbiter.admit(Held::reserved(0), 2304 * MIB, true));
+}
+
+#[test]
+fn freed_memory_counts_near_the_hard_limit() {
+    let process = Process::new(4864 * MIB, 4864 * MIB);
+    let shared = process.shared(options(), Box::new(|| 0));
+    process.server.add(-(3840 * MIB).cast_signed());
+    shared.measure();
+    // The hard limit is 6144 MiB and half the margin 128: of 6016, the process holds 4864.
+    assert!(shared.fits_in_freed(Held::reserved(0), 1152 * MIB));
+    assert!(!shared.fits_in_freed(Held::reserved(0), 1153 * MIB));
+    process.anonymous.store(6017 * MIB, Ordering::Relaxed);
+    shared.measure();
+    assert_eq!(shared.used_beside_freed(Held::reserved(0)), 6017 * MIB);
+}
+
+#[test]
+fn freed_memory_takes_nothing_from_the_pages() {
+    // The pages hold 1024 of the 4096 MiB that the process holds, all of its budget.
+    let pages = Pages::new(1024 * MIB, 1024 * MIB);
+    let process = Process::new(4096 * MIB, 4096 * MIB);
+    let elastic = Arc::clone(&pages) as Arc<dyn ElasticMemory>;
+    let shared = process.with_elastic(options(), Box::new(|| 0), Some(elastic));
+    let watch = Watch::new(Arc::clone(&shared), pool(), Instant::now());
+    // A query frees 2048 MiB, and what comes next allocates 1024 before a return: the process
+    // is 1024 past its budget until it does.
+    process.server.add(-(2048 * MIB).cast_signed());
+    shared.measure();
+    process.allocate((1024 * MIB).cast_signed());
+    shared.measure();
+    assert_eq!(shared.used(Held::reserved(0)), 5120 * MIB);
+    watch.resize_elastic();
+    assert_eq!(pages.held(), 1024 * MIB);
+    // Had it freed nothing, the pages would give what is past the budget.
+    shared.measure_returned();
+    watch.resize_elastic();
+    assert_eq!(pages.held(), 0);
 }
 
 #[test]
@@ -364,10 +431,10 @@ fn above_the_hard_limit_queries_may_not_grow() {
     let mut watch = Watch::new(Arc::clone(&shared), pool(), Instant::now());
     let arbiter = arbiter(&shared);
     process.allocate((7168 * MIB).cast_signed());
-    watch.sample(Instant::now(), |_| {});
+    watch.sample(Instant::now(), |_| true);
     assert!(!arbiter.admit(Held::reserved(0), 1, false));
     process.allocate(-(7168 * MIB).cast_signed());
-    watch.sample(Instant::now(), |_| {});
+    watch.sample(Instant::now(), |_| true);
     assert!(arbiter.admit(Held::reserved(0), 1, false));
 }
 
@@ -380,7 +447,7 @@ fn swapped_out_memory_keeps_the_process_above_the_hard_limit() {
     process.allocate((7168 * MIB).cast_signed());
     // What is resident falls below the hard limit of 6144 MiB, but the process holds as much.
     process.swap_out(3072 * MIB);
-    watch.sample(Instant::now(), |_| {});
+    watch.sample(Instant::now(), |_| true);
     assert!(shared.pressure.load(Ordering::Relaxed));
     assert!(!arbiter.admit(Held::reserved(0), 1, false));
 }
@@ -389,12 +456,13 @@ fn swapped_out_memory_keeps_the_process_above_the_hard_limit() {
 fn above_the_hard_limit_the_governor_returns_freed_memory_at_once() {
     static ANONYMOUS: AtomicUsize = AtomicUsize::new(7168 * MIB);
     static FORCED: AtomicUsize = AtomicUsize::new(0);
-    fn release(force: bool) {
+    fn release(force: bool) -> bool {
         if force {
             FORCED.fetch_add(1, Ordering::Relaxed);
             // What the process freed brings it back under its hard limit.
             ANONYMOUS.store(4096 * MIB, Ordering::Relaxed);
         }
+        true
     }
     let server: &'static ServerMemory = Box::leak(Box::new(ServerMemory::new()));
     server.add((4096 * MIB).cast_signed());
@@ -429,8 +497,9 @@ fn above_the_hard_limit_the_governor_returns_freed_memory_at_once() {
 #[test]
 fn freed_memory_stays_longer_while_the_process_has_room() {
     static RELEASED: AtomicUsize = AtomicUsize::new(0);
-    fn release(_: bool) {
+    fn release(_: bool) -> bool {
         RELEASED.fetch_add(1, Ordering::Relaxed);
+        true
     }
     let process = Process::new(1024 * MIB, 3072 * MIB);
     let shared = process.shared(options(), Box::new(|| 0));
@@ -473,10 +542,10 @@ fn staying_above_the_hard_limit_cancels_the_query_that_holds_the_most() {
     let mut watch = Watch::new(Arc::clone(&shared), Arc::clone(&pool), Instant::now());
     let start = Instant::now();
     process.allocate((7168 * MIB).cast_signed());
-    watch.sample(start, |_| {});
+    watch.sample(start, |_| true);
     // A moment above it cancels nothing.
     assert!(queries.iter().all(|query| !query.memory().is_cancelled()));
-    watch.sample(start + CANCEL_AFTER, |_| {});
+    watch.sample(start + CANCEL_AFTER, |_| true);
     assert!(!queries[0].memory().is_cancelled());
     assert!(queries[1].memory().is_cancelled());
     assert!(consumers[1].try_grow(1).is_err());
@@ -487,7 +556,7 @@ fn the_gate_closes_past_the_budget_less_the_slack_and_opens_below_it() {
     let process = Process::new(1024 * MIB, 1536 * MIB);
     let shared = process.shared(options(), Box::new(|| 2048 * MIB));
     let mut watch = Watch::new(Arc::clone(&shared), pool(), Instant::now());
-    watch.sample(Instant::now(), |_| {});
+    watch.sample(Instant::now(), |_| true);
     // 4096 MiB less 512 of slack and 512 of room for metadata.
     assert_eq!(shared.gate_level(), 3072 * MIB);
     assert!(shared.gate.is_open(2048 * MIB));
@@ -813,15 +882,15 @@ fn pages_shrink_above_the_budget_and_grow_back_below_it() {
     let mut watch = Watch::new(Arc::clone(&shared), pool(), Instant::now());
     // 256 MiB over the budget of 4096.
     process.allocate((2816 * MIB).cast_signed());
-    watch.sample(Instant::now(), |_| {});
+    watch.sample(Instant::now(), |_| true);
     assert_eq!(pages.held(), 768 * MIB);
     assert_eq!(pages.capacity(), 768 * MIB);
     // 1024 below it, less the margin of 256: 768 more.
     process.allocate(-(1024 * MIB).cast_signed());
-    watch.sample(Instant::now(), |_| {});
+    watch.sample(Instant::now(), |_| true);
     assert_eq!(pages.capacity(), 1536 * MIB);
     process.allocate(-(2048 * MIB).cast_signed());
-    watch.sample(Instant::now(), |_| {});
+    watch.sample(Instant::now(), |_| true);
     assert_eq!(pages.capacity(), 2048 * MIB);
 }
 fn keep<T: Send + Sync + 'static>(

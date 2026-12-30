@@ -48,7 +48,9 @@ fn a_thread_gives_back_its_empty_pages_before_it_waits() -> Result<(), Box<dyn E
     set_transparent_huge_pages(false);
     // The governor asks as memory runs short, and each time it returns what has been free for
     // the purge delay.
-    given_back_after(|| collect(true))?;
+    given_back_after(|| {
+        collect(true);
+    })?;
     set_purge_delay(1);
     given_back_after(|| {
         std::thread::sleep(Duration::from_millis(2));
