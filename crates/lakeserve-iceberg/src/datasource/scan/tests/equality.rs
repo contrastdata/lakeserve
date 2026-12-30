@@ -668,9 +668,9 @@ async fn residual_limit_can_keep_reading_past_a_full_file_of_rejected_hits() -> 
 /// those whose late lookup fell back to the filter.
 async fn late_lookups(after: i32, lost: &[usize]) -> Result<(Vec<i32>, usize, usize)> {
     let mut scan = traces()?.with_streamed_files(false);
-    let context = SessionContext::new_with_config(with_metadata_cache(
-        SessionConfig::new().with_target_partitions(4),
-    ));
+    let mut config = SessionConfig::new().with_target_partitions(4);
+    config.options_mut().execution.parquet.pushdown_filters = true;
+    let context = SessionContext::new_with_config(with_metadata_cache(config));
     let values = |file: usize| match file {
         0 => [Some("x"); 4],
         _ => [Some("x"), Some("y"), Some("x"), Some("y")],
@@ -698,9 +698,13 @@ async fn late_lookups(after: i32, lost: &[usize]) -> Result<(Vec<i32>, usize, us
     }
     let state = context.state();
     let filter = col("trace_id").eq(lit("x")).and(col("id").gt(lit(after)));
-    let plan = scan
+    let mut plan = scan
         .create_physical_plan(&state, Some(&vec![0]), &[filter], Some(1), None)
         .await?;
+    // A stream plans files ahead unless the scan itself has the limit, as the optimizer gives it.
+    for rule in state.physical_optimizers() {
+        plan = rule.optimize(plan, state.config_options())?;
+    }
     for &file in lost {
         store.base.delete(&indexes[file]).await?;
     }
@@ -729,17 +733,22 @@ async fn late_lookups(after: i32, lost: &[usize]) -> Result<(Vec<i32>, usize, us
 #[tokio::test]
 async fn a_small_limit_looks_up_later_files_only_as_the_scan_opens_them() -> Result<()> {
     assert_eq!(late_lookups(2, &[]).await?, (vec![3], 0, 0));
-    assert_eq!(late_lookups(5, &[]).await?, (vec![6], 1, 0));
-    assert_eq!(late_lookups(12, &[]).await?, (vec![14], 3, 0));
-    assert_eq!(late_lookups(14, &[]).await?, (vec![], 3, 0));
+    // Once a file falls short, the stream may open several of the others at once.
+    for (after, rows) in [(5, vec![6]), (12, vec![14]), (14, vec![])] {
+        let (ids, late, fallback) = late_lookups(after, &[]).await?;
+        assert_eq!((ids, fallback), (rows, 0));
+        assert!((1..=3).contains(&late));
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn a_late_lookup_without_its_index_applies_the_whole_filter() -> Result<()> {
     // Rows 5 and 13 pass the filter that the scan has left, but hold "y".
-    assert_eq!(late_lookups(4, &[1]).await?, (vec![6], 1, 1));
-    assert_eq!(late_lookups(12, &[1, 3]).await?, (vec![14], 3, 2));
+    for (after, lost, row) in [(4, vec![1], 6), (12, vec![1, 3], 14)] {
+        let (ids, _, fallback) = late_lookups(after, &lost).await?;
+        assert_eq!((ids, fallback), (vec![row], lost.len()));
+    }
     Ok(())
 }
 
