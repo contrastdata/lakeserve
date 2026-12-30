@@ -536,7 +536,9 @@ impl StagePlanner<'_> {
                             filter.without_wait();
                         }
                         if scans.read_by_extension(&scans.reading(id)) {
-                            filter.applied_late();
+                            filter.in_extension_scans(
+                                self.options.runtime_filter_scan_summary_wait_ms,
+                            );
                         }
                         waits |= filter.waited_for();
                     }
@@ -555,7 +557,9 @@ impl StagePlanner<'_> {
                                     filter.without_wait();
                                 }
                                 if scans.read_by_extension(&injection.places()) {
-                                    filter.applied_late();
+                                    filter.in_extension_scans(
+                                        self.options.runtime_filter_scan_summary_wait_ms,
+                                    );
                                 }
                                 waits |= filter.waited_for();
                                 injected.push(injection);

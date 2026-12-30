@@ -74,6 +74,8 @@ pub(super) struct PlannedFilter {
     /// Whether the scans apply the filter if it comes after their wait: when its summaries
     /// likely rule out most of the probe side's pages, or the scans are an embedding server's.
     apply_late: bool,
+    /// Whether the build side is small and [`selective`].
+    selective: bool,
     /// The narrowest gap between keys that the summaries leave out, by key column, as the
     /// join's `key_summary_min_gaps` (none for none).
     summary_min_gaps: Vec<u64>,
@@ -156,9 +158,14 @@ impl PlannedFilter {
         self.scan_wait_ms = 0;
     }
 
-    /// Has the producers' scans take the filter however late it comes.
-    pub(super) fn applied_late(&mut self) {
+    /// Has the scans of an embedding server take the filter however late it comes. They may look
+    /// its keys up rather than read their rows, so one that they wait for and that rules out
+    /// enough rows is worth `wait_ms`, as one by which Parquet scans skip files is.
+    pub(super) fn in_extension_scans(&mut self, wait_ms: u64) {
         self.apply_late = true;
+        if self.selective && self.scan_wait_ms > 0 {
+            self.scan_wait_ms = self.scan_wait_ms.max(wait_ms);
+        }
     }
 
     /// Whether the producers wait for the filter before their scans read.
@@ -386,10 +393,11 @@ fn join_filters(
         inputs.iter().any(|input| under_build.contains(&input.node))
     );
     // Producers wait for the filter of a small collected join that starts at once.
+    let selective = small_selective_build(join, &rows, scans.max_rows);
     let quick = local
         && scans.wait_ms > 0
         && !inputs.iter().any(|input| under_build.contains(&input.node))
-        && small_selective_build(join, &rows, scans.max_rows);
+        && selective;
     // A partitioned join's filter needs the parts of every worker; producers wait for it when
     // its build side is small, so that the workers build it soon.
     let small_partitioned = !local
@@ -453,6 +461,7 @@ fn join_filters(
             scan_wait_ms,
             summarize,
             apply_late: skips_most,
+            selective,
             summary_min_gaps: join.key_summary_min_gaps.clone(),
             inject,
             join_filter: dynamic_filter.filter(|_| probe_types == build_types),
@@ -1278,7 +1287,7 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let filters = runtime_filters(
+        let mut filters = runtime_filters(
             &join,
             &exchanges,
             0,
@@ -1292,6 +1301,17 @@ mod tests {
         assert_eq!(filters[0].scan_filter, Some(dynamic));
         assert!(!filters[0].summarize);
         assert_eq!(filters[0].scan_wait_ms, 100);
+        // Scans that may look the keys up wait longer, if the build leaves keys out.
+        assert!(!filters[0].use_message(2).apply_late);
+        for (selective, wait) in [(false, 100), (true, 1000)] {
+            filters[0].selective = selective;
+            filters[0].in_extension_scans(1000);
+            assert_eq!(filters[0].scan_wait_ms, wait);
+            assert!(filters[0].use_message(2).apply_late);
+        }
+        filters[0].without_wait();
+        filters[0].in_extension_scans(1000);
+        assert!(!filters[0].waited_for());
     }
 
     #[test]
@@ -1437,6 +1457,7 @@ mod tests {
             scan_wait_ms: 0,
             summarize: false,
             apply_late: false,
+            selective: false,
             summary_min_gaps: vec![],
             inject: false,
             join_filter: None,
