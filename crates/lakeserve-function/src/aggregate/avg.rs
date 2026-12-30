@@ -20,6 +20,7 @@ use datafusion_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator,
     ReversedUDAF, Signature,
 };
+use datafusion_functions_aggregate_common::running::running_primitive;
 
 pub fn spark_avg_udaf() -> Arc<AggregateUDF> {
     static AVG: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| {
@@ -293,6 +294,14 @@ where
 /// Reads the sum and the count of the averaged values from an upstream accumulator's state.
 type ReadState<S> = fn(&[ScalarValue]) -> Result<(Option<<S as ArrowPrimitiveType>::Native>, u64)>;
 
+/// [`running_averages`] of one input type.
+type RunningAverages<S, O> = fn(
+    &DecimalAverage<S>,
+    &ArrayRef,
+    &[usize],
+    Option<(<S as ArrowPrimitiveType>::Native, u64)>,
+) -> Result<PrimitiveArray<O>>;
+
 /// The state of `avg`: the count, then the sum.
 fn sum_and_count<S: DecimalType>(state: &[ScalarValue]) -> Result<(Option<S::Native>, u64)>
 where
@@ -351,10 +360,37 @@ where
     Ok(Box::new(RoundedAvgAccumulator::<S, O> {
         inner,
         read_state,
+        running: running_averages::<I, S, O>,
         average: DecimalAverage::try_new(sum_type, &return_type)?,
         return_type,
         _output: PhantomData,
     }))
+}
+
+/// The averages of the values up to each row, see [`Accumulator::update_running`]. `state` is the
+/// sum and the count before the first row.
+fn running_averages<I, S, O>(
+    average: &DecimalAverage<S>,
+    values: &ArrayRef,
+    starts: &[usize],
+    mut state: Option<(S::Native, u64)>,
+) -> Result<PrimitiveArray<O>>
+where
+    I: DecimalType,
+    S: DecimalType,
+    O: DecimalType,
+    I::Native: Into<S::Native>,
+    S::Native: DecimalCast,
+    O::Native: DecimalCast,
+{
+    running_primitive::<I, O, _>(
+        values.as_primitive(),
+        starts,
+        &mut state,
+        |value| Ok((value.into(), 1)),
+        |(sum, count), value| Ok((sum.add_wrapping(value.into()), count + 1)),
+        |(sum, count)| average.average::<O>(sum, count),
+    )
 }
 
 fn rounded_groups_accumulator<S, O>(
@@ -381,6 +417,7 @@ where
 struct RoundedAvgAccumulator<S: DecimalType, O: DecimalType> {
     inner: Box<dyn Accumulator>,
     read_state: ReadState<S>,
+    running: RunningAverages<S, O>,
     average: DecimalAverage<S>,
     return_type: DataType,
     _output: PhantomData<O>,
@@ -424,6 +461,25 @@ where
 
     fn supports_retract_batch(&self) -> bool {
         self.inner.supports_retract_batch()
+    }
+
+    fn supports_running_update(&self) -> bool {
+        self.inner.supports_running_update()
+    }
+
+    fn update_running(&mut self, values: &[ArrayRef], starts: &[usize]) -> Result<ArrayRef> {
+        let (sum, count) = (self.read_state)(&self.inner.state()?)?;
+        let state = sum.filter(|_| count > 0).map(|sum| (sum, count));
+        let averages = (self.running)(&self.average, &values[0], starts, state)?;
+        match starts.last() {
+            None => self.inner.update_batch(values)?,
+            // Only the rows after the last start are in the state.
+            Some(start) => {
+                let last = values[0].slice(*start, values[0].len() - start);
+                self.inner.update_running(&[last], &[0])?;
+            }
+        }
+        Ok(Arc::new(averages.with_data_type(self.return_type.clone())))
     }
 }
 
@@ -559,6 +615,10 @@ mod tests {
         ScalarValue::Decimal128(Some(value), 14, 6)
     }
 
+    fn outputs(values: &[i128]) -> ArrayRef {
+        Arc::new(Decimal128Array::from(values.to_vec()).with_data_type(OUTPUT))
+    }
+
     /// 0.01 and 31 zeros average 0.0003125, half way between two outputs.
     fn half_way(sign: i128) -> Vec<i128> {
         let mut values = vec![0; 32];
@@ -649,6 +709,28 @@ mod tests {
         accumulator.update_batch(&[decimals(&[1, 2, 2, 5])])?;
         accumulator.retract_batch(&[decimals(&[5])])?;
         assert_eq!(accumulator.evaluate()?, output(16_667));
+        Ok(())
+    }
+
+    #[test]
+    fn running_decimal_averages_are_those_of_each_prefix() -> Result<()> {
+        let mut accumulator = with_args(false, |args| SparkAvg::new().accumulator(args))?;
+        assert!(accumulator.supports_running_update());
+        accumulator.update_batch(&[decimals(&[1])])?;
+        let averages = accumulator.update_running(&[decimals(&[2, 2])], &[])?;
+        assert_eq!(averages.as_ref(), outputs(&[15_000, 16_667]).as_ref());
+        // The first row still belongs to the values before; then two runs start anew.
+        let averages = accumulator.update_running(&[decimals(&[3, -1, -2, -2, 7])], &[1, 4])?;
+        assert_eq!(
+            averages.as_ref(),
+            outputs(&[20_000, -10_000, -15_000, -16_667, 70_000]).as_ref()
+        );
+        // What follows goes on from the last run.
+        accumulator.update_batch(&[decimals(&[8])])?;
+        assert_eq!(accumulator.evaluate()?, output(75_000));
+
+        let distinct = with_args(true, |args| SparkAvg::new().accumulator(args))?;
+        assert!(!distinct.supports_running_update());
         Ok(())
     }
 

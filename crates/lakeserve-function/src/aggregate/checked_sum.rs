@@ -10,6 +10,7 @@ use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility,
 };
+use datafusion_functions_aggregate_common::running::running_primitive;
 use indexmap::IndexSet;
 
 use super::utils::filtered_null_mask;
@@ -188,6 +189,20 @@ impl Accumulator for Sum {
                 .as_ref()
                 .map_or(0, |s| s.capacity() * size_of::<i64>())
     }
+    fn supports_running_update(&self) -> bool {
+        self.seen.is_none()
+    }
+    fn update_running(&mut self, values: &[ArrayRef], starts: &[usize]) -> Result<ArrayRef> {
+        let sums = running_primitive::<Int64Type, Int64Type, _>(
+            values[0].as_primitive(),
+            starts,
+            &mut self.total,
+            Ok,
+            checked_add,
+            Ok,
+        )?;
+        Ok(Arc::new(sums))
+    }
 }
 
 /// Add into zero even on the first row. Presence is separate so the
@@ -365,6 +380,28 @@ mod tests {
         sum.update_batch(&[input(&[None, Some(-7), Some(2), None, Some(5)])])?;
         sum.merge_batch(&[input(&[None])])?;
         assert_eq!(sum.evaluate()?, ScalarValue::Int64(Some(0)));
+        Ok(())
+    }
+
+    #[test]
+    fn running_sums_fail_where_a_prefix_overflows() -> Result<()> {
+        let sum = || Sum {
+            total: None,
+            seen: None,
+        };
+        let values = [input(&[Some(i64::MAX), None, Some(-1), Some(1), Some(7)])];
+        assert_eq!(
+            sum().update_running(&values, &[0, 4])?.as_ref(),
+            input(&[
+                Some(i64::MAX),
+                Some(i64::MAX),
+                Some(i64::MAX - 1),
+                Some(i64::MAX),
+                Some(7)
+            ])
+            .as_ref()
+        );
+        assert!(sum().update_running(&values, &[]).is_err());
         Ok(())
     }
 
