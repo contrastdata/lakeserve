@@ -110,7 +110,9 @@ def one_session(arms, queries, data, rounds, rng, times):
             for _ in range(rounds):
                 for q in rng.sample(range(len(queries)), len(queries)):
                     for s in rng.sample(servers, len(servers)):
-                        times[s.name][q].append(s.ask(queries[q])[0])
+                        # TRIES: that many runs in a row, of which the best but the first counts, as in ClickBench.
+                        tries = [s.ask(queries[q])[0] for _ in range(int(os.environ.get("TRIES", "1")))]
+                        times[s.name][q].append(min(tries[1:] or tries))
             peaks = {s.name: next(int(x.split()[1]) // 1024 for x in open(f"/proc/{s.process.pid}/status")
                                   if x.startswith("VmHWM")) for s in servers}
         finally:
