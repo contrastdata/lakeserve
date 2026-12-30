@@ -48,8 +48,18 @@ class Server:
         # A session of its own for each request, as LakeServe's ClickBench entry has it.
         body = {"sql": self.prefix + sql}
         started = time.perf_counter()
-        self.connection.request("POST", "/v1/query", json.dumps(body))
-        answer = self.connection.getresponse().read()
+        try:
+            self.connection.request("POST", "/v1/query", json.dumps(body))
+            answer = self.connection.getresponse().read()
+        except OSError:
+            # While it starts, nothing is there to answer yet.
+            if self.prefix:
+                time.sleep(1)
+                print(f"LOST {self.name}, exit code {self.process.poll()}, asked {sql[:200]}")
+                print(open(self.log.name).read()[-3000:])
+                subprocess.run("free -m; sudo dmesg | tail -15", shell=True)
+                sys.stdout.flush()
+            raise
         seconds = time.perf_counter() - started
         answer = json.loads(answer)
         if "error" in answer:
