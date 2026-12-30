@@ -23,6 +23,7 @@ pub(crate) fn background_runtime(stack_size: usize) -> std::io::Result<Runtime> 
         .thread_stack_size(stack_size)
         .enable_all()
         .on_thread_start(lower_priority)
+        .on_thread_park(lakeserve_memory::before_idle)
         .build()
 }
 

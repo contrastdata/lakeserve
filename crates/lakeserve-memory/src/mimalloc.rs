@@ -208,16 +208,24 @@ pub(crate) fn collect_if_requested() {
     let requested = REQUESTED.load(Ordering::Relaxed);
     if COLLECTED.get() != requested {
         COLLECTED.set(requested);
-        // SAFETY: mi_collect visits the calling thread's heap. It also purges arenas that are
-        // due, but `set_purge_delay` leaves none due: that work takes long after a query that
-        // freed gigabytes, and this thread may be about to start the next one.
-        unsafe { mi_collect(false) };
+        for _ in 0..RETIRED_FOR {
+            // SAFETY: mi_collect visits the calling thread's heap. It also purges arenas that are
+            // due, but `set_purge_delay` leaves none due: that work takes long after a query that
+            // freed gigabytes, and this thread may be about to start the next one.
+            unsafe { mi_collect(false) };
+        }
     }
 }
 
+/// How many collections of its heap a thread keeps an empty page for, where the page's blocks are
+/// larger than 10 KiB: mimalloc's `MI_RETIRE_CYCLES / 4`. Such pages are 512 KiB or 4 MiB, one for
+/// each size of block that the thread used last. A page of smaller blocks is 64 KiB, and stays.
+const RETIRED_FOR: usize = 4;
+
 /// Purge shared arenas and large mappings after the purge delay, or immediately
-/// with `force`. Forcing also asks workers to return empty pages at their next
-/// scope boundary. The governor can purge those pages on subsequent passes.
+/// with `force`. Whenever it purges, it also asks threads to return empty pages
+/// at their next scope boundary, or before they next wait for work. The governor
+/// can purge those pages on subsequent passes.
 ///
 /// Forcing returns free memory down to mimalloc's 64 KiB slices even inside huge pages, which it
 /// otherwise returns only whole: a process above its memory limit gives back what huge pages
@@ -233,12 +241,14 @@ pub fn collect(force: bool) {
     // Where mimalloc keeps its own delay, a collection purges a quarter of the arenas whose memory
     // is due: four reach them all.
     let collections = if purge || delay > 0 { 1 } else { 4 };
-    if force {
+    if purge {
         // Only a hint. No data is published, and the governor still measures
         // the process before crediting freed memory. This thread is about to
         // collect its own heap, so it has already answered the request.
         let previous = REQUESTED.fetch_add(1, Ordering::Relaxed);
         COLLECTED.set(previous.wrapping_add(1));
+    }
+    if force {
         set_minimal_purge_kib(SLICE_KIB);
     }
     for _ in 0..collections {

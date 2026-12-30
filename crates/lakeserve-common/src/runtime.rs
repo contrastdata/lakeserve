@@ -41,9 +41,13 @@ impl RuntimeManager {
 }
 
 /// Build a Tokio runtime whose async workers request a short scheduling slice when they
-/// first park. The blocking pool can grow later, from a worker already using that slice.
+/// first park, and which give back memory the governor asked for whenever they do. The blocking
+/// pool can grow later, from a worker already using that slice.
+///
+/// The builder holds one `on_thread_park`: a caller that sets its own replaces both.
 pub fn runtime_builder(worker_slice_us: u64) -> Builder {
     let mut builder = Builder::new_multi_thread();
+    builder.on_thread_park(lakeserve_memory::before_idle);
     if worker_slice_us != 0 {
         // Linux can copy a custom slice into a new thread. Give new threads the runtime
         // creator's original slice before Tokio distinguishes workers from blocking threads.
@@ -58,7 +62,10 @@ pub fn runtime_builder(worker_slice_us: u64) -> Builder {
                 ask_slice_ns(original);
             }
         });
-        builder.on_thread_park(move || ask_latency_slice_once(worker_slice_us));
+        builder.on_thread_park(move || {
+            ask_latency_slice_once(worker_slice_us);
+            lakeserve_memory::before_idle();
+        });
     }
     builder
 }

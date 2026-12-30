@@ -4138,6 +4138,7 @@ dependencies = [
  "half",
  "iana-time-zone",
  "icu_casemap",
+ "lakeserve-memory",
  "libc",
  "log",
  "num-traits",

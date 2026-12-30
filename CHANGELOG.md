@@ -680,6 +680,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A server that runs short of memory gets back the empty memory that its idle threads kept, rather
+  than count it against queries. On workers with 2 GiB, large joins and aggregates spill less.
 - An allocation starts to load the free block that the next one takes, which it otherwise waits for.
   TPC-DS at scale 10 uses 1.4% less CPU.
 - Scans, joins and aggregates over columns with NULLs, and joins on integer keys, use less CPU.
