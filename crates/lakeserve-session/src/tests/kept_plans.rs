@@ -363,7 +363,7 @@ async fn sessions_share_a_plan_only_if_all_that_it_depends_on_agrees() -> Result
     };
     for (key, value, before) in [
         ("datafusion.execution.time_zone", "Asia/Tokyo", ""),
-        ("datafusion.execution.batch_size", "100", "16384"),
+        ("datafusion.execution.batch_size", "100", "8192"),
         ("datafusion.optimizer.max_passes", "2", "3"),
         ("lakeserve.optimizer.materialize_ctes", "false", "true"),
         ("lakeserve.reuse.rows", "false", "true"),

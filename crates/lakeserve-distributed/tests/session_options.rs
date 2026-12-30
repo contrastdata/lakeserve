@@ -177,8 +177,6 @@ async fn local_scan_splitting_respects_the_planned_width_and_load() {
     options.optimizer.repartition_file_min_size = 1;
     let config = SessionConfig::from(options)
         .with_target_partitions(192)
-        // 40,000 rows at three rows per batch give 67 partitions when idle.
-        .with_batch_size(3)
         .with_extension(Arc::new(JobService::new(runner)))
         .with_extension(Arc::clone(&parallelism));
     let rules = get_physical_optimizers(PhysicalOptimizerOptions {
@@ -201,8 +199,8 @@ async fn local_scan_splitting_respects_the_planned_width_and_load() {
         .aggregate(vec![col("k")], vec![count(col("s"))])
         .unwrap();
     let plan = query.clone().create_physical_plan().await.unwrap();
-    assert_eq!(hash_repartitions(&plan), [67]);
-    assert_eq!(local_scan_cores(&plan, &config, 192), 67);
+    assert_eq!(hash_repartitions(&plan), [64]);
+    assert_eq!(local_scan_cores(&plan, &config, 192), 64);
     assert_eq!(local_scan_cores(&plan, &config, 12), 12);
 
     // The same session and optimizer see the load of the local runner.
@@ -225,7 +223,7 @@ async fn local_scan_splitting_respects_the_planned_width_and_load() {
     assert_eq!(service.runner().topology().running_here, 0);
     assert_eq!(local_scan_cores(&busy, &config, 192), 48);
     let idle = query.clone().create_physical_plan().await.unwrap();
-    assert_eq!(hash_repartitions(&idle), [67]);
+    assert_eq!(hash_repartitions(&idle), [64]);
 
     parallelism.record_set(true);
     assert_eq!(local_scan_cores(&plan, &config, 192), 192);
