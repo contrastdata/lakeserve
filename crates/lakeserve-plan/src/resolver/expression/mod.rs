@@ -28,6 +28,7 @@ mod udf;
 mod wildcard;
 mod window;
 
+pub(crate) use predicate::coerce_comparison_predicate;
 pub(super) use predicate::{ansi_float_comparison_types, spark_interval_metadata_for_expression};
 
 #[derive(Debug, Clone, PartialEq)]

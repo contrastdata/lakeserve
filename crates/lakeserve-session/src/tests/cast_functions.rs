@@ -197,6 +197,60 @@ async fn the_legacy_insert_policy_writes_null_for_what_does_not_convert() -> Res
 }
 
 #[tokio::test]
+async fn a_string_takes_the_type_it_is_compared_with_without_ansi() -> Result<()> {
+    let tables = Tables::new()?;
+    for (value, predicates, expected) in [
+        (
+            "'1.9'",
+            "x = 1, x > 1L, x <=> 1, x > 1.5",
+            "true|false|true|true",
+        ),
+        ("'x'", "x = 1, x <> 1L, x <=> 1, x < 1.5D", "||false|"),
+        (
+            "'x'",
+            "x = true, x = DATE '2024-01-01', x BETWEEN 1 AND 9",
+            "||",
+        ),
+        ("'yes'", "x = true, false = x", "true|false"),
+        // A list compares strings.
+        (
+            "'1.9'",
+            "x IN (1, 2) AS a, x NOT IN (1, 2) AS b, 7 IN (x, '7') AS c",
+            "false|true|true",
+        ),
+        ("' 7 '", "x IN (7), x = 7", "false|true"),
+        (
+            "7",
+            "x IN ('7', '8') AS a, x IN ('07') AS b, x IN ('8', NULL) AS c, \
+             x IN ('x', '7') AS d, x IN ('3000000000') AS e, x NOT IN (6, '7') AS f",
+            "true|false||true|false|false",
+        ),
+        ("'x'", "CASE x WHEN 7 THEN 1 ELSE 0 END", "0"),
+        (
+            "'x'",
+            "nullif(x, 7) AS a, nullif(7, x) AS b, nullif(x, DATE '2024-01-01') AS c",
+            "x|7|x",
+        ),
+        ("' 7 '", "nullif(x, 7) AS a, nullif(7, x) AS b", "|"),
+    ] {
+        for source in [
+            format!("(SELECT {value} AS x)"),
+            // A column, which the planner does not evaluate.
+            format!("(SELECT if(id = 0, {value}, NULL) AS x FROM range(1))"),
+        ] {
+            let config = PlanConfig {
+                ansi_mode: false,
+                ..Default::default()
+            };
+            let sql = format!("SELECT {predicates} FROM {source}");
+            let rows = rows_of(&tables.sql_with_config(&sql, config).await?)?;
+            assert_eq!(rows, [expected], "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_cast_function_names_its_column_after_the_argument() -> Result<()> {
     let tables = Tables::new()?;
     let batches = tables
@@ -205,5 +259,24 @@ async fn a_cast_function_names_its_column_after_the_argument() -> Result<()> {
     let schema = batches[0].schema();
     let names = schema.fields().iter().map(|field| field.name().as_str());
     assert_eq!(names.collect::<Vec<_>>(), ["x", "(x + 1)", "sum(x)"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_list_of_strings_written_as_integers_prunes_without_ansi() -> Result<()> {
+    let tables = Tables::new()?;
+    tables.create("numbers", "a INT", "parquet").await?;
+    tables
+        .sql("INSERT INTO numbers VALUES (5), (6), (7)")
+        .await?;
+    for (list, prunes) in [("'5', '6'", true), ("'5', 'x'", false)] {
+        let config = PlanConfig {
+            ansi_mode: false,
+            ..Default::default()
+        };
+        let sql = format!("EXPLAIN SELECT a FROM numbers WHERE a IN ({list})");
+        let plan = rows_of(&tables.sql_with_config(&sql, config).await?)?.concat();
+        assert_eq!(plan.contains("pruning_predicate"), prunes, "{plan}");
+    }
     Ok(())
 }

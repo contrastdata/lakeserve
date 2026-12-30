@@ -9,7 +9,9 @@ use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use lakeserve_common::spec;
 use lakeserve_function::scalar::array::spark_array_transform::SparkArrayTransform;
+use lakeserve_function::scalar::datetime::spark_date::SparkDate;
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
+use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_function::scalar::update_struct_field::UpdateStructField;
@@ -346,7 +348,7 @@ fn timestamp_string_coercion_requires_rewrite(
 }
 
 /// Apply Spark's numeric precision and timestamp parsing rules before native coercion.
-pub(super) fn coerce_comparison_predicate(
+pub(crate) fn coerce_comparison_predicate(
     expression: expr::Expr,
     schema: &DFSchemaRef,
     config: &PlanConfig,
@@ -369,6 +371,28 @@ pub(super) fn coerce_comparison_predicate(
             let mut data_types = Vec::with_capacity(list_types.len() + 1);
             data_types.push(expr_type.clone());
             data_types.extend(list_types.iter().cloned());
+
+            if !config.ansi_mode
+                && compares_legacy_list_as_strings(&data_types)
+                && !strings_are_written_as_integers(&expr_type, &list, &list_types)
+            {
+                let as_string = |(value, data_type): (expr::Expr, &DataType)| {
+                    stringify_non_ansi_expression(
+                        value,
+                        data_type,
+                        schema,
+                        &config.session_timezone,
+                    )
+                };
+                let expr = as_string((*expr, &expr_type))?;
+                let list = list.into_iter().zip(&list_types).map(as_string);
+                let list = list.collect::<DataFusionResult<_>>()?;
+                return Ok(expr::Expr::InList(InList::new(
+                    Box::new(expr),
+                    list,
+                    negated,
+                )));
+            }
 
             let mut widened = false;
             let column = matches!(expr.as_ref(), expr::Expr::Column(_));
@@ -788,7 +812,78 @@ fn coerce_comparison_pair(
         let left = coerce_string_to_timestamp(left, timezone, config.ansi_mode)?;
         return Ok((left, right));
     }
+    if !config.ansi_mode {
+        if is_string_type(&left_type) {
+            return Ok(legacy_string_comparison(left, right, &right_type));
+        }
+        if is_string_type(&right_type) {
+            let (right, left) = legacy_string_comparison(right, left, &left_type);
+            return Ok((left, right));
+        }
+    }
     Ok((left, right))
+}
+
+/// The operands that Spark compares without ANSI mode instead of `string` and `other`: the string
+/// takes the other's type, and is NULL if it does not convert. With a DECIMAL both are a DOUBLE.
+fn legacy_string_comparison(
+    string: expr::Expr,
+    other: expr::Expr,
+    other_type: &DataType,
+) -> (expr::Expr, expr::Expr) {
+    let (string_type, other) = if other_type.is_decimal() {
+        let other = cast_comparison_operand(other, other_type, &DataType::Float64);
+        (&DataType::Float64, other)
+    } else {
+        (other_type, other)
+    };
+    let string = if let Some(cast) = SparkStringCast::try_new(string_type) {
+        ScalarUDF::from(cast).call(vec![string])
+    } else if string_type == &DataType::Date32 {
+        ScalarUDF::from(SparkDate::new(true)).call(vec![string])
+    } else {
+        string
+    };
+    (string, other)
+}
+
+/// Whether the value of an `IN` list is an integer, and the strings in the list are constants that
+/// Spark would write the same integers as. A comparison of integers then has the same result as one
+/// of strings, and can use the statistics of a column.
+fn strings_are_written_as_integers(
+    value_type: &DataType,
+    list: &[expr::Expr],
+    list_types: &[DataType],
+) -> bool {
+    let is_written = |text: &str| {
+        text.parse::<i64>().is_ok_and(|number| {
+            number.to_string() == text
+                && ScalarValue::Int64(Some(number)).cast_to(value_type).is_ok()
+        })
+    };
+    value_type.is_integer()
+        && list
+            .iter()
+            .zip(list_types)
+            .all(|(value, data_type)| match value {
+                _ if !is_string_type(data_type) => data_type.is_integer() || data_type.is_null(),
+                expr::Expr::Literal(value, _) => {
+                    value.try_as_str().flatten().is_some_and(is_written)
+                }
+                _ => false,
+            })
+}
+
+/// Whether Spark compares the values of an `IN` list of these types as strings, which it does
+/// without ANSI mode if some are strings and others numbers or dates.
+fn compares_legacy_list_as_strings(data_types: &[DataType]) -> bool {
+    let has = |matches: fn(&DataType) -> bool| data_types.iter().any(matches);
+    let other = |t: &DataType| t.is_numeric() || t == &DataType::Date32;
+    has(is_string_type)
+        && data_types.iter().any(other)
+        && data_types
+            .iter()
+            .all(|t| is_string_type(t) || other(t) || t.is_null())
 }
 
 fn coerce_string_to_timestamp(

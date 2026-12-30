@@ -19,6 +19,7 @@ use crate::function::common::{
 use crate::function::datetime_utils::{
     cast_to_session_timestamp, coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
 };
+use crate::resolver::coerce_comparison_predicate;
 
 fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
@@ -164,19 +165,26 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let right_type = right.get_type(schema)?;
     // The first argument is evaluated twice, so a volatile one keeps the native function.
     // TODO: The native function returns the common type rather than the first argument's type.
-    let condition =
-        if left.is_volatile() {
-            return Ok(expr_fn::nullif(left, right));
-        } else if is_timestamp_ntz_mix(&[left_type.clone(), right_type.clone()]) {
-            let timezone = &function_context.plan_config.session_timezone_label();
-            cast_to_session_timestamp(left.clone(), &left_type, timezone)
-                .eq(cast_to_session_timestamp(right, &right_type, timezone))
-        } else if left_type.is_nested() {
-            // The native function matches the fields of structs by name, `=` by position.
-            left.clone().eq(right)
-        } else {
-            return Ok(expr_fn::nullif(left, right));
-        };
+    let condition = if left.is_volatile() {
+        return Ok(expr_fn::nullif(left, right));
+    } else if is_timestamp_ntz_mix(&[left_type.clone(), right_type.clone()]) {
+        let timezone = &function_context.plan_config.session_timezone_label();
+        cast_to_session_timestamp(left.clone(), &left_type, timezone).eq(cast_to_session_timestamp(
+            right,
+            &right_type,
+            timezone,
+        ))
+    } else if left_type.is_nested() {
+        // The native function matches the fields of structs by name, `=` by position.
+        left.clone().eq(right)
+    } else if !function_context.plan_config.ansi_mode
+        && is_string_type(&left_type) != is_string_type(&right_type)
+    {
+        // The native function would refuse a string that does not convert.
+        coerce_comparison_predicate(left.clone().eq(right), schema, function_context.plan_config)?
+    } else {
+        return Ok(expr_fn::nullif(left, right));
+    };
     Ok(when(condition, lit(ScalarValue::try_from(&left_type)?)).otherwise(left)?)
 }
 

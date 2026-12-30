@@ -324,6 +324,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `assert_true` and `raise_error` no longer raise an error when a filter leaves no row to raise it
   for.
 
+- With `spark.sql.ansi.enabled = false`, a string compared with a number, a BOOLEAN or a DATE takes the
+  other's type, and is NULL if it does not convert: `'x' = 1` failed the query. An `IN` list of
+  strings and numbers compares them as strings, as in Spark, so that `' 7 ' IN (7)` is false.
+
 - `from_csv` accepts a string column of an Iceberg table. It failed unless the column was cast to
   `STRING`.
 

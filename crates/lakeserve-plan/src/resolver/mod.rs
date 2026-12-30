@@ -20,6 +20,8 @@ mod schema;
 mod state;
 mod tree;
 
+pub(crate) use expression::coerce_comparison_predicate;
+
 /// The target of an upload, as resolved before reading its body.
 pub struct AppendSchema {
     pub version: TableSchemaVersion,
