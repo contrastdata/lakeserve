@@ -573,10 +573,11 @@ config_namespace! {
 config_namespace! {
     /// Options of the optimized logical plans that a server keeps of its queries.
     pub struct KeepPlansOptions {
-        /// Whether a query that reads only files by their paths takes the optimized logical plan
+        /// Whether a query of tables and of files by their paths takes the optimized logical plan
         /// that the server kept when it last ran, in any session with the same user, settings
-        /// and current database, instead of resolving and optimizing its text again. The schema
-        /// of the files is read again for each run, and a plan over another is planned anew.
+        /// and current database, instead of resolving and optimizing its text again. Each run
+        /// asks the catalogs for the tables and reads the schemas of the files again, and plans
+        /// anew if a table changed, or a schema.
         pub enabled: bool, default = true
 
         /// Whether such a query also takes a copy of the physical plan that the server kept

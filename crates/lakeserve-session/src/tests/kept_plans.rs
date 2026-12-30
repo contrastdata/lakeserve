@@ -11,6 +11,7 @@ use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, Partitioning, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -22,6 +23,8 @@ use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::parallelism::Parallelism;
 use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::options::default_session_options;
+use lakeserve_execution::reuse::ArtifactCache;
+use lakeserve_iceberg::cache::IcebergMetadataCache;
 use lakeserve_physical_optimizer::parallelism::local_parallelism;
 use lakeserve_physical_optimizer::{PhysicalOptimizerOptions, get_physical_optimizers};
 use lakeserve_plan::config::PlanConfig;
@@ -37,6 +40,9 @@ use crate::optimizer::{default_analyzer_rules, default_optimizer_rules};
 struct Fixture {
     tables: Tables,
     plans: Arc<KeptPlans>,
+    iceberg: Arc<IcebergMetadataCache>,
+    /// What the scans of tables planned: a copy of a physical plan needs it kept.
+    artifacts: Arc<ArtifactCache>,
 }
 
 impl Fixture {
@@ -46,6 +52,8 @@ impl Fixture {
         let fixture = Self {
             tables,
             plans: Arc::default(),
+            iceberg: Arc::new(IcebergMetadataCache::new(&Default::default())),
+            artifacts: ArtifactCache::new(64 << 20).ok_or("no cache")?,
         };
         fixture.share_plans(&fixture.tables.session);
         fixture.write("one", vec![("a", ints(1..4)), ("s", text(3))])?;
@@ -60,6 +68,9 @@ impl Fixture {
         let mut options = SessionConfig::from(default_session_options());
         std::mem::swap(options.options_mut(), config.options_mut());
         config.set_extension(Arc::clone(&self.plans));
+        config.set_extension(Arc::clone(&self.iceberg));
+        let artifacts = Arc::clone(&self.artifacts) as Arc<dyn PlanArtifacts>;
+        config.set_extension(Arc::new(PlanReuse(artifacts)));
         // The server runs its queries itself.
         let runner = LocalJobRunner::new("kept".to_string());
         config.set_extension(Arc::new(JobService::new(Box::new(runner))));
@@ -442,7 +453,7 @@ async fn queries_that_may_mean_something_else_next_time_are_not_kept() -> Result
     tables.sql(&sql).await?;
     let sql = fixture.sql("CREATE VIEW persistent AS SELECT a FROM $t");
     tables.sql(&sql).await?;
-    tables.create("stored", "a BIGINT", "parquet").await?;
+    tables.create("stored", "a BIGINT", "iceberg").await?;
     tables.sql("INSERT INTO stored VALUES (1), (2)").await?;
     for sql in [
         "SELECT now() > DATE'2020-01-01' AND a > 0 FROM $t",
@@ -461,9 +472,11 @@ async fn queries_that_may_mean_something_else_next_time_are_not_kept() -> Result
         "SELECT count(*) FROM temporary",
         "SELECT count(*) FROM $t x JOIN temporary y ON x.a = y.a",
         "SELECT count(*) FROM persistent",
-        "SELECT count(*) FROM stored",
-        "SELECT count(*) FROM $t WHERE a IN (SELECT a FROM stored)",
+        "SELECT count(*) FROM stored x JOIN persistent y ON x.a = y.a",
+        "SELECT count(*) >= 0 FROM stored TABLESAMPLE (50 PERCENT)",
         "SELECT count(*) FROM IDENTIFIER('stored')",
+        "SELECT count(*) FROM stored.snapshots",
+        "SELECT count(*) FROM stored VERSION AS OF 'main'",
         "SELECT * FROM (SELECT a, s FROM $t) PIVOT (sum(a) FOR (s) IN ('s0', 's1'))",
         "WITH RECURSIVE r AS (SELECT a FROM $t) SELECT count(*) FROM r",
         "SELECT * FROM range(3)",
@@ -764,6 +777,184 @@ async fn a_repeated_grouping_runs_in_the_partitions_that_took_less_time() -> Res
     let set = GROUPS.replace("AS n", "AS o");
     for _ in 0..4 {
         assert_eq!(run(&set, |_| 0).await?, 192);
+    }
+    Ok(())
+}
+
+/// A server with the Iceberg tables `t`, of the columns `a` and `s`, and `u`, of `a` and `b`.
+async fn fixture_of_tables() -> Result<Fixture> {
+    let fixture = Fixture::new()?;
+    let tables = &fixture.tables;
+    tables.create("t", "a BIGINT, s STRING", "iceberg").await?;
+    tables.create("u", "a BIGINT, b BIGINT", "iceberg").await?;
+    tables
+        .sql("INSERT INTO t SELECT id, concat('s', id % 10) FROM range(1000)")
+        .await?;
+    tables
+        .sql("INSERT INTO u SELECT id, id * 2 FROM range(0, 1000, 5)")
+        .await?;
+    Ok(fixture)
+}
+
+/// Queries of the tables, their rows, and whether their physical plans can be copied.
+const OF_TABLES: [(&str, &str, bool); 6] = [
+    (
+        "SELECT count(*), sum(a) FROM t WHERE a < 100",
+        "100,4950",
+        true,
+    ),
+    (
+        "SELECT s, sum(b) FROM t JOIN u ON t.a = u.a WHERE b > 100 GROUP BY s ORDER BY s",
+        "s0,98700|s5,99750",
+        true,
+    ),
+    ("SELECT a FROM t ORDER BY a DESC LIMIT 2", "999|998", true),
+    (
+        "WITH c AS (SELECT a FROM t WHERE s = 's3') SELECT count(*) FROM c x JOIN c y ON x.a = y.a",
+        "100",
+        true,
+    ),
+    (
+        "SELECT count(*) FROM t WHERE a IN (SELECT a FROM $t)",
+        "3",
+        true,
+    ),
+    (
+        "SELECT count(*) FROM t WHERE a > (SELECT avg(b) FROM u)",
+        "4",
+        false,
+    ),
+];
+
+#[tokio::test]
+async fn repeated_queries_of_tables_take_their_kept_plans() -> Result<()> {
+    let fixture = fixture_of_tables().await?;
+    let session = &fixture.tables.session;
+    let run = |sql| fixture.run_once(session, PlanConfig::default(), sql);
+    for (sql, rows, copies) in OF_TABLES {
+        let before = fixture.plans.physical_plans_copied();
+        for turn in 0..5 {
+            let (taken, found) = run(sql).await?;
+            assert_eq!(found, expected(rows), "{sql}, run {turn}");
+            assert_eq!(taken, turn > 1, "{sql}, run {turn}");
+        }
+        let copied = fixture.plans.physical_plans_copied() - before;
+        assert_eq!(copied > 0, copies, "{sql}: {copied}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_table_that_changed_is_planned_anew() -> Result<()> {
+    let fixture = fixture_of_tables().await?;
+    let tables = &fixture.tables;
+    let run = |sql| fixture.run_once(&tables.session, PlanConfig::default(), sql);
+    const ALL: &str = "SELECT * FROM t WHERE a >= 998 ORDER BY a";
+    const COUNT: &str = "SELECT count(*), max(a) FROM t";
+    let mut rows = strings(&["998|s8", "999|s9"]);
+    for sql in [ALL, COUNT] {
+        run(sql).await?;
+        run(sql).await?;
+    }
+    assert_eq!(run(ALL).await?, (true, rows.clone()));
+    assert_eq!(run(COUNT).await?, (true, strings(&["1000|999"])));
+
+    for (change, all, count) in [
+        (
+            "INSERT INTO t VALUES (2000, 'new')",
+            vec!["998|s8", "999|s9", "2000|new"],
+            "1001|2000",
+        ),
+        (
+            "DELETE FROM t WHERE a = 999",
+            vec!["998|s8", "2000|new"],
+            "1000|2000",
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN more BIGINT",
+            vec!["998|s8|", "2000|new|"],
+            "1000|2000",
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN s TO text",
+            vec!["998|s8|", "2000|new|"],
+            "1000|2000",
+        ),
+    ] {
+        tables.sql(change).await?;
+        rows = strings(&all);
+        assert_eq!(run(ALL).await?, (false, rows.clone()), "{change}");
+        assert_eq!(run(ALL).await?, (true, rows.clone()), "{change}");
+        assert_eq!(run(COUNT).await?, (false, strings(&[count])), "{change}");
+        assert_eq!(run(COUNT).await?, (true, strings(&[count])), "{change}");
+    }
+    // Another table's changes are nothing to it.
+    tables.sql("INSERT INTO u VALUES (1, 1)").await?;
+    assert_eq!(run(ALL).await?, (true, rows));
+
+    // A view that takes the table's name, and another table of that name.
+    tables
+        .sql("CREATE TEMPORARY VIEW t AS SELECT 1 AS a, 'view' AS s")
+        .await?;
+    assert_eq!(run(COUNT).await?, (false, strings(&["1|1"])));
+    assert_eq!(run(COUNT).await?, (false, strings(&["1|1"])));
+    tables.sql("DROP VIEW t").await?;
+    tables.sql("DROP TABLE t").await?;
+    assert!(run(COUNT).await.is_err());
+    tables.create("t2", "a BIGINT", "iceberg").await?;
+    tables.sql("INSERT INTO t2 VALUES (7)").await?;
+    tables.sql("ALTER TABLE t2 RENAME TO t").await?;
+    assert_eq!(run(COUNT).await?, (false, strings(&["1|7"])));
+    Ok(())
+}
+
+#[tokio::test]
+async fn sessions_share_the_plans_of_tables_that_each_of_them_reads() -> Result<()> {
+    let fixture = fixture_of_tables().await?;
+    const SUM: &str = "SELECT count(*), sum(a) FROM t";
+    fixture.run(SUM).await?;
+    assert!(fixture.run(SUM).await?.0);
+    // Another session of the server.
+    let other = Tables::sharing(
+        Arc::clone(&fixture.tables.catalog),
+        Arc::clone(&fixture.tables.pins),
+    )?;
+    fixture.share_plans(&other.session);
+    let run = |session| fixture.run_once(session, PlanConfig::default(), SUM);
+    let rows = strings(&["1000|499500"]);
+    assert_eq!(run(&other.session).await?, (true, rows.clone()));
+
+    // One whose catalog has no such table, and has another by the same name.
+    let elsewhere = Tables::new()?;
+    fixture.share_plans(&elsewhere.session);
+    assert!(run(&elsewhere.session).await.is_err());
+    elsewhere
+        .create("t", "a BIGINT, s STRING", "iceberg")
+        .await?;
+    elsewhere.sql("INSERT INTO t VALUES (5, 'five')").await?;
+    assert_eq!(run(&elsewhere.session).await?, (false, strings(&["1|5"])));
+    assert_eq!(run(&elsewhere.session).await?, (true, strings(&["1|5"])));
+    assert_eq!(run(&other.session).await?.1, rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn kept_plans_of_tables_are_those_made_anew() -> Result<()> {
+    let fixture = fixture_of_tables().await?;
+    let session = &fixture.tables.session;
+    let run = |sql| fixture.run_once(session, PlanConfig::default(), sql);
+    for (sql, rows, _) in OF_TABLES {
+        for verify in ["false", "false", "true", "true", "false"] {
+            session
+                .state_ref()
+                .write()
+                .config_mut()
+                .options_mut()
+                .set("lakeserve.optimizer.keep_plans.verify", verify)?;
+            for _ in 0..3 {
+                assert_eq!(run(sql).await?.1, expected(rows), "{sql}");
+            }
+        }
     }
     Ok(())
 }

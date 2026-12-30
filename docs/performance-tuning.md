@@ -205,18 +205,20 @@ that path. A nondefault `dynamic_scans_prior_rate` takes precedence over local r
 A change to either `dynamic_scans_cold_us` or
 `dynamic_scans_cold_percent` keeps the configured prices.
 
-## Repeated queries over files
+## Repeated queries
 
-A server keeps the optimized logical plan of a query that reads only files by their paths, such as
-`` parquet.`/data/*.parquet` `` or `read_parquet(...)`, when it runs for the second time, and takes
-it when an equal query comes again (`lakeserve.optimizer.keep_plans.enabled`, on by default). Over
-a view of a hundred columns that saves a few milliseconds a run. Sessions share a plan if they have
-the same user, settings, time zone and current database.
+A server keeps the optimized logical plan of a query that reads tables, or files by their paths,
+such as `` parquet.`/data/*.parquet` `` or `read_parquet(...)`, when it runs for the second time,
+and takes it when an equal query comes again (`lakeserve.optimizer.keep_plans.enabled`, on by
+default). Over a table of a hundred columns that saves a few milliseconds a run. Sessions share a
+plan if they have the same user, settings, time zone and current database.
 
-The rows are always those of the files as they are: each run reads the schema of the files again,
-plans anew if it is another, and lists the files itself. Plans that no query takes for ten minutes
-are dropped, and so are the least used past 32 MiB. A very large query, such as one with thousands
-of literals, is planned each time.
+The rows are always those of the tables and files as they are. Each run asks the catalog for the
+tables as its own session, which must have access to them, and plans anew if a commit changed one;
+`lakeserve.max_staleness_secs` applies as it does without a kept plan. It reads the schema of the
+files again, plans anew if it is another, and lists the files itself. Plans that no query takes for
+ten minutes are dropped, and so are the least used past 32 MiB. A very large query, such as one with
+thousands of literals, is planned each time.
 
 A single-process server also keeps the physical plan of such a query, from which each further run
 takes a copy of its own (`lakeserve.optimizer.keep_plans.physical`, on by default). It holds as long
@@ -235,7 +237,8 @@ Setting `datafusion.execution.target_partitions`, or turning
 
 These queries are planned each time:
 
-- those that read a table, a view or a temporary view;
+- those that read a view, a temporary view or a metadata table such as `t.snapshots`;
+- those that read a table with storage credentials of its own or that its catalog vended;
 - those that call `now()`, `current_date`, `rand()` or another function whose value changes;
 - samples, `PIVOT`, recursive `WITH`, `IDENTIFIER(...)` and time travel;
 - those whose paths are URLs with a query or a password, which may be secret.

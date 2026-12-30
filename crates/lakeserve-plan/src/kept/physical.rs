@@ -300,9 +300,8 @@ impl KeptQuery {
         let registry = state.extension::<DataSourceRegistry>().ok()?;
         let mut files = vec![];
         for scan in scans(&self.plan.plan) {
-            let mut reads = self.plan.files.iter();
-            let read = reads.find(|read| Arc::ptr_eq(read.source(), &scan.source))?;
-            let planned = read.planned_files(&registry, &scan, state).await?;
+            let inputs = &self.plan.inputs;
+            let planned = inputs.planned_files(&registry, &scan, state).await?;
             files.push(Arc::downgrade(&planned));
         }
         Some(PlannedFiles(files))

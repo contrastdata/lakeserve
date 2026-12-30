@@ -226,7 +226,7 @@ impl Table {
             }
         };
         read_scan.set_table_metadata(&self.metadata, self.text_indexes)?;
-        Ok(read_scan)
+        Ok(read_scan.made_from(&self.metadata))
     }
 
     fn select_snapshot(&self, options: &IcebergReadOptions) -> Result<Option<(Schema, Snapshot)>> {

@@ -5,7 +5,7 @@ use lakeserve_execution::options::LakeserveOptions;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
-use crate::resolver::inputs::PlanInputs;
+use crate::resolver::inputs::{PlanInputs, TableRead};
 use crate::resolver::state::PlanResolverState;
 
 #[derive(Debug)]
@@ -48,6 +48,22 @@ impl PlanResolver<'_> {
             .resolve_plan_to_run(spec::Plan::Query(query), &mut state)
             .await?;
         Ok((named, state.inputs.unwrap_or_default()))
+    }
+
+    /// Reads the table that `read` names as a query that names it does, and returns the read; none
+    /// if the name is no longer that of a table.
+    pub(crate) async fn resolve_table_again(
+        &self,
+        read: spec::ReadNamedTable,
+    ) -> PlanResult<Option<TableRead>> {
+        let mut state = PlanResolverState::new();
+        state.inputs = Some(PlanInputs::default());
+        state.read_only_query = true;
+        state.set_max_staleness(self.max_staleness()?);
+        self.resolve_query_read_named_table(read, &mut state)
+            .await?;
+        let mut inputs = state.inputs.unwrap_or_default();
+        Ok(inputs.tables.pop().filter(|_| !inputs.others))
     }
 
     /// The named plan that `plan` runs, which `EXPLAIN` of it describes too.
