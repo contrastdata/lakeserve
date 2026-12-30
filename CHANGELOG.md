@@ -684,6 +684,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   common read the positions of the words faster. The position reader added up the counts of up
   to 127 other rows for every row it checked.
 
+- Searches for common words of a [text index](docs/iceberg.md#text-indexes) take less time and
+  CPU. The rows that hold a word are now marked 128 at a time, where they were marked one by one.
+
 - Substring and simple regular expression searches on a
   [text index](docs/iceberg.md#text-indexes) with many different words read fewer of them. The
   index now records which pairs of letters occur in each group of 256 words. Most distinct words
