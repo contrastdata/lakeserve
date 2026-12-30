@@ -6,17 +6,49 @@ permissions:
   contents: read
   actions: read
 jobs:
-  bench:
+  build:
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [H, DS, HL, DSL]
+        arm: [BASE, NEW]
+        include:
+          - { arm: BASE, commit: 62bf15ede85681d5b1d4628239d046177fe7a354 }
+          - { arm: NEW, commit: 3a9b65ced4e1939b17f626a8d7aff035e67974a6 }
+    runs-on: ${{ matrix.runner }}
+    container: 'amazonlinux:2023'
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - run: dnf install -y clang cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.commit }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+        with:
+          toolchain: '1.99.0'
+      - run: cargo build --locked --profile fast-release -p lakeserve
+      - run: mkdir dist && cp target/fast-release/lakeserve dist/ && ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.runner }}-${{ matrix.arm }}
+          path: dist
+  bench:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        part: [H, DS, HL, DSL, S192, S0]
         include:
           - { part: H, kind: h, shape: 6x4 }
           - { part: DS, kind: ds, shape: 4x3 }
           - { part: HL, kind: h, shape: 3x3, limit: '3221225472' }
           - { part: DSL, kind: ds, shape: 3x2, limit: '3221225472' }
+          - { part: S192, slots: 192 }
+          - { part: S0, slots: 0 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 340
     steps:
@@ -27,18 +59,24 @@ jobs:
         with:
           pattern: ${{ matrix.runner }}-*
           path: got
-          run-id: 52717655460
-          github-token: ${{ github.token }}
-      - name: Fetch the files of hits
+      - name: Set up the arms
         run: |
-          mkdir -p data bin/BASE bin/BASE2 bin/B16 bin/B32
-          cp got/${{ matrix.runner }}-NEW/lakeserve bin/BASE/; cp bin/BASE/lakeserve bin/BASE2/; rm -r got
-          for n in 16 32; do
-            printf '#!/bin/sh\nLAKESERVE_EXECUTION__BATCH_SIZE=%s exec %s "$@"\n' $((n * 1024)) "$PWD/bin/BASE/lakeserve" > bin/B$n/lakeserve
+          mkdir -p data bin/BASE bin/BASE2 bin/NEW bin/F8 bin/B16 bin/B32
+          cp got/${{ matrix.runner }}-BASE/lakeserve bin/BASE/; cp got/${{ matrix.runner }}-NEW/lakeserve bin/NEW/; cp bin/BASE/lakeserve bin/BASE2/; rm -r got
+          for n in F8:8 B16:16 B32:32; do
+            printf '#!/bin/sh\nLAKESERVE_EXECUTION__BATCH_SIZE=%s exec %s "$@"\n' $((${n#*:} * 1024)) "$PWD/bin/NEW/lakeserve" > bin/${n%:*}/lakeserve
           done
-          chmod +x bin/*/lakeserve; cat bin/B16/lakeserve bin/B32/lakeserve
+          chmod +x bin/*/lakeserve; cat bin/F8/lakeserve bin/B16/lakeserve bin/B32/lakeserve
           lscpu; free -m; sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc; df -h .
+      - name: Fetch the files of hits
+        if: startsWith(matrix.part, 'S')
+        run: |
+          for i in $(seq 0 19); do
+            curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
+          done
+          wait; [ "$(ls data | wc -l)" = 20 ]
       - name: Generate the tables and fetch the queries
+        if: "!startsWith(matrix.part, 'S')"
         run: |
           python3 -m venv venv && venv/bin/pip -q install duckdb==1.4.5
           for sf in 1 10; do venv/bin/python bench/arm/generate.py ${{ matrix.kind }} $sf data$sf; done
@@ -50,9 +88,14 @@ jobs:
         env:
           TPCDS: df/datafusion/core/tests/tpc-ds
           LIMIT: ${{ matrix.limit }}
+          SLOTS: ${{ matrix.slots }}
         run: |
           set -o pipefail
-          ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve B16=bin/B16/lakeserve B32=bin/B32/lakeserve"
+          ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve F8=bin/F8/lakeserve B16=bin/B16/lakeserve B32=bin/B32/lakeserve"
+          if [ -n "$SLOTS" ]; then
+            TRIES=3 ALONE=1 LAKESERVE_EXECUTION__DEFAULT_PARALLELISM=$SLOTS python3 bench/arm/paired.py 12x3 times.json data $ARMS | tee report.md
+            exit
+          fi
           SCALE=1 python3 bench/arm/tpc.py ${{ matrix.kind }} 1x1 smoke.json data1 $ARMS | tail -130 | cut -c1-400
           if [ -n "$LIMIT" ]; then export LAKESERVE_MEMORY__LIMIT=$LIMIT; fi
           python3 bench/arm/tpc.py ${{ matrix.kind }} ${{ matrix.shape }} times.json data10 $ARMS | tee report.md
