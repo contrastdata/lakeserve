@@ -70,6 +70,7 @@ fn embedded(footer: &ParquetMetaData) -> Option<&str> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use std::cell::Cell;
 
