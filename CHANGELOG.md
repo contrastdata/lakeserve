@@ -213,8 +213,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the query is planned, as in Spark.
 
 - The names of common table expressions are matched without regard to case, as in Spark, so that
-  `WITH r AS (...) SELECT * FROM R` finds `r`. Of two names that differ only in case the last one
-  is found, where the query failed before. `spark.sql.caseSensitive = true` matches them exactly.
+  `WITH r AS (...) SELECT * FROM R` finds `r`. `spark.sql.caseSensitive = true` matches them
+  exactly. As in Spark 4.2, one `WITH` clause cannot define two names that differ only in case.
 
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
@@ -609,6 +609,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the session's 300 or so options as text to tell its results from those under other options. It now
   uses the fingerprint of them that the server keeps.
 
+- `ORDER BY ... LIMIT` takes less time where rows arrive in about the opposite of the wanted order,
+  such as the latest rows of a log that was written in time order.
+
+- Text searches that match many scattered rows take less time. A scan found the pages that hold
+  those rows once for every run of neighbouring rows, and now finds them once. Where it reads
+  string columns of few distinct values, it looks up the values of the matching rows only.
+
+- `COUNT(*)` grouped by one string column takes less time where a batch of rows holds at most four
+  distinct values, such as the severity of a log.
+
 - Joins with a large table take less CPU time on x86-64 servers that have AVX2, as nearly all do.
   Scans check each row's join key against a small filter of the other side's keys, which took
   about a sixth of the CPU time of a TPC-H run and now takes a third of that. On one server,
@@ -617,6 +627,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Searches that combine words of a [text index](docs/iceberg.md#text-indexes) use several cores.
   The index of each data file is now searched on its own task, where one task searched all
   of them in turn once they were cached.
+
+- A repeated filter that few rows pass reads fewer rows. The query condition cache recorded
+  which granules of 8192 rows of a Parquet file hold no match, and now also which parts of 256
+  rows. Scans skip the parts where that leaves at most an eighth of the rows that skipping
+  granules does. In ClickBench, `URL LIKE '%google%'` matches in one granule in five but in one
+  part in a hundred.
+
+- `COUNT(DISTINCT s)` looks up a string that rows of a batch share once per batch, as
+  `COUNT(*)` grouped by one string column already does.
+
+- Comparisons of integer and timestamp columns with a constant or with each other take a tenth to
+  two thirds of the time on x86-64.
 
 - On a single server, queries that only filter on a string column and queries that return or group
   by it now share the column in the cache of decoded Parquet columns. They read it as different
@@ -712,6 +734,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Queries over wide views plan faster. A select list that names many columns of a wide input,
   such as a view of every column of a Parquet file, looks each name up in an index of the
   input's columns rather than comparing it with all of them.
+
+- The first queries after a reboot no longer wait for the server's own code. A server reads its
+  executable (about 300 MB) from the disk as it starts, but answered before the end of it. It now
+  takes connections as before and answers once the file is read, or 2 seconds after the rest is
+  ready.
 
 - Planning takes less time, which short queries notice most: about 13% less over the queries of
   TPC-DS. Optimizer passes that rebuild a plan without changing what its nodes return no longer

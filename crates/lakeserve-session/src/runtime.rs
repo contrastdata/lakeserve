@@ -14,6 +14,7 @@ use datafusion::execution::{DiskManager, SessionStateDefaults};
 use datafusion::optimizer::OptimizerRule;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_planner::ExtensionPlanner;
+use datafusion::prelude::SessionContext;
 use datafusion_common::{Result, plan_err};
 use datafusion_expr::AggregateUDF;
 use lakeserve_catalog::provider::CatalogProvider;
@@ -37,9 +38,14 @@ use log::debug;
 /// server has chosen it from the disk.
 pub const DEFAULT_MAX_TEMPORARY_FILES_BYTES: u64 = 64 << 30;
 
+/// A final, fallible setup step for one session on the coordinator.
+pub type SessionInitializer = Arc<dyn Fn(&SessionContext) -> Result<()> + Send + Sync>;
+
 /// Additional providers and planning rules shared by all sessions on a coordinator.
 #[derive(Clone, Default)]
 pub struct SessionExtensions {
+    /// Run in registration order before the session accepts statements.
+    pub initializers: Vec<SessionInitializer>,
     pub sources: Vec<Arc<dyn DataSource>>,
     pub catalogs: Vec<Arc<dyn CatalogProvider>>,
     pub rewriters: Vec<Arc<dyn LogicalRewriter>>,
