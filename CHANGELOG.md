@@ -637,6 +637,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `COUNT(DISTINCT s)` looks up a string that rows of a batch share once per batch, as
   `COUNT(*)` grouped by one string column already does.
 
+- `COUNT(DISTINCT s)` of a string column no longer copies every distinct string only to count it
+  on a single server. ClickBench's query of that kind takes 9% to 16% less time.
+
 - Comparisons of integer, timestamp and double columns with a constant or with each other take a
   tenth to a third of the time on x86-64 servers that have AVX2, and up to two thirds on older ones.
   On one server TPC-DS ran 4.5% faster and TPC-H 2%.
