@@ -13,8 +13,8 @@ jobs:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
         arm: [BASE, NEW]
         include:
-          - { arm: BASE, commit: 62bf15ede85681d5b1d4628239d046177fe7a354 }
-          - { arm: NEW, commit: aaa5e883d6820a9437e4c01efd682a7ba6a555d3 }
+          - { arm: BASE, commit: 2d4b829413733039c158173717d782264def61be }
+          - { arm: NEW, commit: 77a4b024a198e48ec36f525b4a89cd0ecfe38a83 }
     runs-on: ${{ matrix.runner }}
     container: 'amazonlinux:2023'
     timeout-minutes: 120
@@ -41,9 +41,10 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [H]
+        part: [S0, S192]
         include:
-          - { part: H, kind: h, shape: 6x3 }
+          - { part: S192, slots: 192 }
+          - { part: S0, slots: 0 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 340
     steps:
