@@ -446,7 +446,7 @@ fn quotient_with_guard_bits(
 }
 
 /// The cast of `input` to `to`, and the first row that does not fit.
-fn cast(
+pub(super) fn cast(
     input: &ArrayRef,
     to: &DataType,
     mode: NumericCastMode,

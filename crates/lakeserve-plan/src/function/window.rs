@@ -947,12 +947,13 @@ mod tests {
     use arrow::datatypes::Schema;
     use datafusion::prelude::SessionContext;
     use datafusion_common::DFSchema;
-    use datafusion_expr::{ExprSchemable, col, try_cast};
+    use datafusion_expr::{ExprSchemable, col};
 
     use super::*;
     use crate::config::PlanConfig;
     use crate::function::BUILT_IN_SCALAR_FUNCTIONS;
     use crate::function::common::FunctionContextInput;
+    use crate::function::scalar::math::string_to_double;
     use crate::testing::{execute_sql, execute_sql_error};
 
     /// Spark's window functions that are not aggregate functions.
@@ -1204,11 +1205,7 @@ mod tests {
             let expr::Expr::WindowFunction(sum) = expression else {
                 return Err(PlanError::internal("expected window SUM expression"));
             };
-            let expected_argument = if ansi_mode {
-                cast(col("value"), DataType::Float64)
-            } else {
-                try_cast(col("value"), DataType::Float64)
-            };
+            let expected_argument = string_to_double(col("value"), ansi_mode);
             assert_eq!(sum.params.args, vec![expected_argument]);
             assert_eq!(sum.params.partition_by, partition_by);
             assert_eq!(sum.params.order_by, order_by);

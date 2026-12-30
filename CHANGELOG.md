@@ -201,6 +201,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
 
+- With `spark.sql.ansi.enabled = false`, a string that does not convert to a number or a BOOLEAN is
+  NULL, as in Spark: `CAST('x' AS BIGINT)` failed the query. An integer type takes `'1.9'` as 1, and a
+  BOOLEAN no longer takes `'on'` or `'tru'`. The same holds in arrays, maps and structs, where dates,
+  timestamps and numbers that do not fit now convert as elsewhere too, and for an `INSERT` with
+  `spark.sql.storeAssignmentPolicy = LEGACY`. ANSI mode, the default, has not changed.
+
 - `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
   comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
   THEN p ELSE q END, b LIMIT 10`.

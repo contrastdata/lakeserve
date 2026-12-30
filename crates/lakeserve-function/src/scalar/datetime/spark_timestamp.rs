@@ -3,8 +3,8 @@ use std::collections::hash_map::Entry;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use datafusion::arrow::array::Array;
 use datafusion::arrow::array::timezone::Tz;
+use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
 use datafusion_common::arrow::array::PrimitiveArray;
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
@@ -250,6 +250,15 @@ impl SparkTimestamp {
 
     pub fn is_try(&self) -> bool {
         self.is_try
+    }
+
+    pub(crate) fn cast_strings(&self, array: &ArrayRef) -> Result<ArrayRef> {
+        let values = string_array_iter(array.as_ref())?.map(|value| match value {
+            Some(value) => self.parser.string_to_microseconds(value, self.safe()),
+            None => Ok(None),
+        });
+        let values = values.collect::<Result<PrimitiveArray<TimestampMicrosecondType>>>()?;
+        Ok(Arc::new(values.with_timezone_opt(self.timezone.clone())))
     }
 
     /// Whether a parse/cast failure yields NULL: `try_*` always, or the strict

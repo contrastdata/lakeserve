@@ -67,6 +67,13 @@ pub fn is_spark_whitespace_or_iso_control(byte: u8) -> bool {
 /// `value` without [`SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS`] at either end, as Spark's
 /// `UTF8String#trimAll` strips it before parsing a number.
 pub fn spark_trim_all(value: &str) -> &str {
+    // Few values have anything to strip, and the ends tell.
+    let strips =
+        |byte: Option<&u8>| byte.is_some_and(|byte| is_spark_whitespace_or_iso_control(*byte));
+    let bytes = value.as_bytes();
+    if !strips(bytes.first()) && !strips(bytes.last()) {
+        return value;
+    }
     value.trim_matches(|c: char| c.is_ascii() && is_spark_whitespace_or_iso_control(c as u8))
 }
 
@@ -169,6 +176,9 @@ mod tests {
         assert_eq!(spark_trim_all("\u{a0}12\u{3000}"), "\u{a0}12\u{3000}");
         assert_eq!(spark_trim_all(" 1 2 "), "1 2");
         assert_eq!(spark_trim_all(" \n"), "");
+        assert_eq!(spark_trim_all(""), "");
+        assert_eq!(spark_trim_all("12\t"), "12");
+        assert_eq!(spark_trim_all("\u{a0} "), "\u{a0}");
     }
 
     #[test]

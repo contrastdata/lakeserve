@@ -1947,12 +1947,25 @@ fn test_round_trip_normalize_float_keys_udf() -> Result<()> {
 }
 
 #[test]
-fn test_round_trip_spark_cast_string_to_int32_udf() -> Result<()> {
-    let decoded = round_trip_udf(ScalarUDF::from(SparkCastStringToInt32::new()))?;
-
-    downcast_udf::<SparkCastStringToInt32>(&decoded, "SparkCastStringToInt32")?;
-    assert_eq!(decoded.name(), "spark_cast_string_to_int32");
-
+fn test_round_trip_spark_string_cast_udfs() -> Result<()> {
+    for target in [
+        DataType::Boolean,
+        DataType::Int8,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::Float32,
+        DataType::Float64,
+    ] {
+        let cast = SparkStringCast::try_new(&target);
+        let decoded = round_trip_udf(ScalarUDF::from(cast.ok_or_else(|| {
+            datafusion::common::internal_datafusion_err!("no cast to {target}")
+        })?))?;
+        downcast_udf::<SparkStringCast>(&decoded, "SparkStringCast")?;
+        assert_eq!(decoded.return_type(&[DataType::Utf8])?, target);
+    }
+    let decoded = round_trip_udf(ScalarUDF::from(SparkLegacyNestedCast::new()))?;
+    downcast_udf::<SparkLegacyNestedCast>(&decoded, "SparkLegacyNestedCast")?;
     Ok(())
 }
 

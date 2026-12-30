@@ -17,7 +17,7 @@ use datafusion_expr::expr::{
 };
 use datafusion_expr::{
     AggregateUDF, BinaryExpr, ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, cast, expr, lit,
-    try_cast, when,
+    when,
 };
 use datafusion_spark::function::aggregate::try_sum::SparkTrySum;
 use lakeserve_common::spec::ARROW_LIST_FIELD_NAME;
@@ -66,6 +66,7 @@ use crate::function::common::{
     get_null_treatment, hll_args_with_default_lg, hll_union_args_with_default_allow_different_lg,
     theta_args_with_default_lg,
 };
+use crate::function::scalar::math::string_to_double;
 use crate::function::transform_count_star_wildcard_expr;
 use crate::function::tuple_sketch::{is_sketch_key_type, key_type_error};
 
@@ -227,19 +228,16 @@ pub(super) fn coerce_string_sum_arguments(
             let argument_type = argument.get_type(schema)?;
             match argument_type {
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-                    if ansi_mode {
-                        let argument = if let Some(filter) = filter {
-                            // Grouped aggregates evaluate arguments before FILTER, so mask
-                            // excluded rows before applying the fallible ANSI cast.
+                    let argument = match filter {
+                        // Grouped aggregates evaluate arguments before FILTER, so mask
+                        // excluded rows before applying the fallible ANSI cast.
+                        Some(filter) if ansi_mode => {
                             let null_value = ScalarValue::try_from(&argument_type)?;
                             when(filter.clone(), argument).otherwise(lit(null_value))?
-                        } else {
-                            argument
-                        };
-                        Ok(cast(argument, DataType::Float64))
-                    } else {
-                        Ok(try_cast(argument, DataType::Float64))
-                    }
+                        }
+                        _ => argument,
+                    };
+                    Ok(string_to_double(argument, ansi_mode))
                 }
                 // Spark sums NULLs as DOUBLE.
                 DataType::Null => Ok(cast(argument, DataType::Float64)),
@@ -1789,7 +1787,7 @@ mod tests {
                 coerce_string_sum_arguments(vec![col("value")], None, schema.as_ref(), false)?;
             assert_eq!(
                 legacy_arguments,
-                vec![try_cast(col("value"), DataType::Float64)]
+                vec![string_to_double(col("value"), false)]
             );
         }
         Ok(())
