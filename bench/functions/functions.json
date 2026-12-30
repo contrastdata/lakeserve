@@ -21,6 +21,8 @@
     ["to_csv", "to_csv(st)"],
     ["from_xml", "from_xml(x,'id INT, name STRING').name"],
     ["xpath_string", "xpath_string(x,'p/name')"],
+    ["xpath_int", "xpath_int(x,'p/id')"],
+    ["xpath", "size(xpath(x,'//*'))"],
     ["to_xml", "to_xml(st)"]
   ],
   "url": [
