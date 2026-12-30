@@ -6,31 +6,62 @@ permissions:
   contents: read
   actions: read
 jobs:
-  bench:
+  build:
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        pages: [advised, always]
+        arm: [BASE, NEW]
+        include:
+          - { arm: BASE, commit: 75ea71e7c0c0caa8d3654dd42f697fd88b49e629 }
+          - { arm: NEW, commit: 6b0b9f174430b254d1d17762c5fbffe7957d8104 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
+    container: 'amazonlinux:2023'
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - run: dnf install -y clang cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.commit }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+        with:
+          toolchain: '1.99.0'
+      - run: cargo build --locked --profile fast-release -p lakeserve
+      - run: mkdir dist && cp target/fast-release/lakeserve dist/ && ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.runner }}-${{ matrix.arm }}
+          path: dist
+  bench:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        part: [S192, S0, C, T]
+        include:
+          - { part: S192, slots: 192 }
+          - { part: S0, slots: 0 }
+          - { part: C, slots: 0 }
+          - { part: T, slots: 0, limit: '6442450944' }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ${{ matrix.runner }}-NEW
-          path: bin/BASE
-          merge-multiple: true
-          run-id: 52675364226
-          github-token: ${{ github.token }}
+          pattern: ${{ matrix.runner }}-*
+          path: got
       - name: Fetch the files of hits
         run: |
-          mkdir data bin/BASE2 bin/KEEP
-          cp bin/BASE/lakeserve bin/BASE2/
-          printf '#!/bin/sh\nMIMALLOC_PURGE_DELAY=10000 exec %s "$@"\n' "$PWD/bin/BASE/lakeserve" > bin/KEEP/lakeserve
-          chmod +x bin/*/lakeserve; ls -l bin/*/lakeserve; cat bin/KEEP/lakeserve
+          mkdir -p data bin/BASE bin/BASE2 bin/NEW
+          cp got/${{ matrix.runner }}-BASE/lakeserve bin/BASE/; cp bin/BASE/lakeserve bin/BASE2/
+          cp got/${{ matrix.runner }}-NEW/lakeserve bin/NEW/; rm -r got; chmod +x bin/*/lakeserve; sha256sum bin/*/lakeserve
           lscpu; free -m
           for i in $(seq 0 19); do
             curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
@@ -39,18 +70,23 @@ jobs:
       - name: Measure
         shell: bash
         env:
-          QUERIES: '4 5 8 9 12 13 14 15 16 18 20 22 27 28 30 31 32 33 34 35'
           TRIES: '3'
           ALONE: '1'
-          LAKESERVE_MEMORY__HUGE_PAGES: ${{ matrix.pages }}
-          LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: 192
-        run: >-
-          python3 bench/arm/paired.py 12x4 times.json data
-          BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve KEEP=bin/KEEP/lakeserve | tee report.md
+          LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: ${{ matrix.slots }}
+          PART: ${{ matrix.part }}
+          LIMIT: ${{ matrix.limit }}
+        run: |
+          set -o pipefail
+          ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve NEW=bin/NEW/lakeserve"
+          if [ -n "$LIMIT" ]; then export LAKESERVE_MEMORY__LIMIT=$LIMIT; fi
+          case $PART in
+            S*) python3 bench/arm/paired.py 12x3 times.json data $ARMS ;;
+            *) python3 bench/arm/clients.py 10 10 times.json data $ARMS ;;
+          esac | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: times-${{ matrix.pages }}-${{ matrix.runner }}
+          name: times-${{ matrix.part }}-${{ matrix.runner }}
           path: |
             report.md
             times.json
