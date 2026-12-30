@@ -202,7 +202,6 @@ pub(super) fn pack(
     // Keep borrowed slices until we know the exact room for
     // postings, positions, terms and the directory. Growing
     // the buffer for the final footer would otherwise double its size.
-    let records;
     let mut payload = Vec::with_capacity(3);
     let mut body_len = body.len();
     for (path, file) in &files {
@@ -283,7 +282,7 @@ pub(super) fn pack(
     }
     // A large dictionary gets a record of its letter pairs. Dictionaries that one small read
     // returns, or that are resident below, are scanned as fast without.
-    records = readers
+    let records = readers
         .iter()
         .enumerate()
         .filter(|(_, reader)| reader.terms().file_slice_for_range(.., None).len() > MAX_EXPANDED)

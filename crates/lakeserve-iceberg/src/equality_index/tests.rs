@@ -1219,13 +1219,16 @@ async fn substring_union_is_complete_or_abandoned_before_use() {
             _ => None,
         })
         .collect();
-    spans.sort_unstable_by_key(|r| r.start);
+    spans.sort_unstable_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
     assert_eq!(
         spans.len(),
-        3,
-        "two separated posting lists and one complete dictionary"
+        6,
+        "two separated posting lists, the words of id0, two word groups of needle and the pairs"
     );
     assert!(spans[2].len() > 256 << 10);
+    // The first group of needle starts the dictionary, as the words of id0 do.
+    assert_eq!(spans[3].start, spans[2].start);
+    assert!(spans[3..5].iter().all(|r| r.len() < 32 << 10));
     bytes[spans[1].start] ^= 1;
     store.put(&path, bytes.clone().into()).await.unwrap();
     let cold = cache();
@@ -1297,7 +1300,7 @@ async fn prefix_and_phrase_cache_keys_do_not_alias() {
 async fn substrings_read_only_the_word_groups_that_hold_their_letter_pairs() {
     use lakeserve_function::scalar::string::spark_regex::TokenPattern;
 
-    use super::reader::Page;
+    use super::reader::{Block, Page};
 
     let mut meta = inverted_object();
     meta.size = 48 << 20;
@@ -1310,10 +1313,11 @@ async fn substrings_read_only_the_word_groups_that_hold_their_letter_pairs() {
         })
         .collect();
     let refs: Vec<_> = values.iter().map(|v| Some(v.as_str())).collect();
-    let bytes = inverted_index(&meta, 2, Analyzer::Text, &refs);
+    let mut bytes = inverted_index(&meta, 2, Analyzer::Text, &refs);
     let path = sidecar_path(&meta.location).unwrap();
-    store.put(&path, bytes.into()).await.unwrap();
-    // The last two are in the identifiers, whose groups hold all pairs of digits.
+    store.put(&path, bytes.clone().into()).await.unwrap();
+    let mut record = None;
+    // "beef" and "12345" are in the identifiers, whose groups hold all pairs of digits.
     for (literal, read_all) in [
         ("che", false),
         ("Cach", false),
@@ -1324,7 +1328,13 @@ async fn substrings_read_only_the_word_groups_that_hold_their_letter_pairs() {
         ("absent", false),
         ("beef", true),
         ("12345", true),
+        // Once its record is damaged, the file has its whole dictionary read.
+        ("che", true),
     ] {
+        if let Some(start) = record.filter(|_| (literal, read_all) == ("che", true)) {
+            bytes[start] ^= 1;
+            store.put(&path, bytes.clone().into()).await.unwrap();
+        }
         let shared = cache();
         let needle =
             inverted::Lookup::pattern(literal, TokenPattern::substring(literal).unwrap()).unwrap();
@@ -1341,6 +1351,12 @@ async fn substrings_read_only_the_word_groups_that_hold_their_letter_pairs() {
                 _ => None,
             })
             .sum();
+        // The record is the last file before the directory.
+        let ranges = shared.iter().filter_map(|(key, _)| match &key.block {
+            Block::Range(_, range) => Some(range.start),
+            _ => None,
+        });
+        record = record.or(ranges.max());
         let expected: Vec<_> = values.iter().map(|v| v.contains(literal)).collect();
         if hits.count() == Some(0) {
             assert!(!expected.contains(&true), "{literal}");
