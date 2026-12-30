@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, AsArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::exec_err;
@@ -206,7 +206,7 @@ impl SparkFirstLastValueEvaluator {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{Array, BooleanArray, Int32Array};
+    use datafusion::arrow::array::{BooleanArray, Int32Array};
 
     use super::*;
 
