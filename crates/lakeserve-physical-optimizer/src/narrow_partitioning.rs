@@ -19,7 +19,7 @@ use lakeserve_common_datafusion::fingerprint::{fingerprint_salt, plan_in_query_f
 use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_common_datafusion::utils::plan::node_id;
 
-use crate::statistics::column_groups::grouped_columns_estimate;
+use crate::statistics::column_groups::column_combinations;
 use crate::statistics::session_statistics;
 
 /// The fewest distinct values, for each partition, of the keys that the groups of an aggregate are
@@ -204,7 +204,7 @@ impl<'a> Narrowing<'a> {
     /// Whether the keys are estimated to have the values to spread the rows over the partitions.
     fn spreads(&self, estimates: &Estimates<'_>) -> Result<bool> {
         let statistics = estimates.statistics(self.aggregate)?;
-        let values = grouped_columns_estimate(self.aggregate, &statistics, &self.columns, false)?;
+        let values = column_combinations(self.aggregate, &statistics, &self.columns)?;
         Ok(values
             .is_some_and(|values| values >= self.partitions.saturating_mul(VALUES_PER_PARTITION)))
     }

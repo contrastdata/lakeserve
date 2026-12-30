@@ -387,6 +387,24 @@ pub(crate) fn grouped_columns_estimate(
     Ok(Some(product.saturating_mul(groups)))
 }
 
+/// The combinations of values that the output `columns` of `input` hold, of output `statistics`:
+/// [`grouped_columns_estimate`], or the product of their distinct values where that cannot tell;
+/// `None` if a column's are unknown.
+pub(crate) fn column_combinations(
+    input: &Arc<dyn ExecutionPlan>,
+    statistics: &Statistics,
+    columns: &[usize],
+) -> Result<Option<usize>> {
+    if let Some(estimate) = grouped_columns_estimate(input, statistics, columns, false)? {
+        return Ok(Some(estimate));
+    }
+    Ok(columns.iter().try_fold(1usize, |product, &column| {
+        let column = statistics.column_statistics.get(column)?;
+        let distinct = *column.distinct_count.get_value()?;
+        Some(product.saturating_mul(distinct.max(1)))
+    }))
+}
+
 /// The tables of `tables`, by their positions, that `input` joins on a key of theirs, a column
 /// with a distinct value in each row, with a column of another of them whose scan counts groups of
 /// its columns.

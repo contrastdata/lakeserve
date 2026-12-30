@@ -18,7 +18,7 @@ use datafusion::physical_plan::joins::HashJoinExec;
 use lakeserve_common_datafusion::statistics::Estimates;
 
 use crate::statistics::base_column;
-use crate::statistics::column_groups::{grouped_columns_estimate, repeated_groups};
+use crate::statistics::column_groups::{column_combinations, repeated_groups};
 
 /// What hashing the rows of an aggregation by a join's key saves it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,16 +100,7 @@ pub fn grouping_locality(
         }
         let whole = (0..key_leaves.len()).all(|key| kept.clone().any(|i| key_of[i] == Some(key)));
         finished &= whole;
-        let combinations = |columns: &[usize]| -> Result<Option<usize>> {
-            if let Some(estimate) = grouped_columns_estimate(input, &statistics, columns, false)? {
-                return Ok(Some(estimate));
-            }
-            Ok(columns.iter().try_fold(1usize, |product, &column| {
-                let column = statistics.column_statistics.get(column)?;
-                let distinct = *column.distinct_count.get_value()?;
-                Some(product.saturating_mul(distinct.max(1)))
-            }))
-        };
+        let combinations = |columns: &[usize]| column_combinations(input, &statistics, columns);
         let Some(groups) = combinations(&set)? else {
             return Ok(None);
         };
