@@ -20,7 +20,9 @@ use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
+use datafusion::datasource::physical_plan::{
+    FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource,
+};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{
@@ -41,7 +43,7 @@ use datafusion::physical_plan::{
 };
 use datafusion_spark::function::hash::xxhash64::SparkXxhash64;
 use futures::TryStreamExt;
-use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan};
+use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan, unpacking_pages};
 
 /// The most bits of a row id that hold its file's key: the index of a row in its file takes
 /// the others, at least 24.
@@ -574,6 +576,18 @@ impl RowFetch {
                 ))?
         else {
             return internal_err!("a row fetch reads some of its source's columns");
+        };
+        // A few rows lie in as many pages, of a file whose row group one task reads.
+        let source = match source.downcast_ref::<ParquetSource>() {
+            Some(parquet) => match parquet.parquet_file_reader_factory() {
+                Some(factory) => Arc::new(
+                    parquet
+                        .clone()
+                        .with_parquet_file_reader_factory(unpacking_pages(Arc::clone(factory))),
+                ),
+                None => source,
+            },
+            None => source,
         };
         let config = FileScanConfigBuilder::from(self.config.clone())
             .with_source(source)

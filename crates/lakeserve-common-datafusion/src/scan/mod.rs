@@ -16,6 +16,7 @@ mod reader;
 mod row_group_bounds;
 mod samples;
 mod table;
+mod unpack;
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -68,6 +69,7 @@ pub use reader::{
 pub use row_group_bounds::{ClusteredColumn, RowGroupBounds, ordinal};
 pub use samples::{ColumnSamples, Sampling, sampled_column, sampled_columns};
 pub use table::{ScanTable, scan_table};
+pub use unpack::unpacking_pages;
 
 use crate::schema_evolution::{StructFieldMatching, create_column_mapping};
 

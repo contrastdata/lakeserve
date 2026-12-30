@@ -4170,6 +4170,7 @@ dependencies = [
  "either",
  "futures",
  "lakeserve-common",
+ "lakeserve-memory",
  "log",
  "num-bigint 0.5.1",
  "object_store",

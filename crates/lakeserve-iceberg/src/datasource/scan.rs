@@ -49,7 +49,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitio
 use datafusion_datasource::file_scan_config::output_range_partitioning_from_split_points;
 use lakeserve_common_datafusion::scan::{
     ColumnGroupStatistics, FileBounds, FileBucket, FileBuckets, ScanTable, parquet_reader_factory,
-    sampled_columns, uncached_parquet_reader_factory,
+    sampled_columns, uncached_parquet_reader_factory, unpacking_pages,
 };
 use lakeserve_common_datafusion::schema_evolution::{
     SchemaEvolutionCastColumnExpr, SchemaEvolutionPhysicalExprAdapterFactoryWithMatching,
@@ -2187,8 +2187,16 @@ impl IcebergScan {
             }) {
                 options.global.condition_cache = false;
             }
-            parquet_source =
-                Arc::new(Arc::unwrap_or_clone(parquet_source).with_table_parquet_options(options));
+            let mut source =
+                Arc::unwrap_or_clone(parquet_source).with_table_parquet_options(options);
+            // The rows of a small request lie in many pages of the few files it reads, which it
+            // reads one at a time.
+            if limit.is_some_and(|n| (1..=equality::SMALL_LIMIT).contains(&n))
+                && let Some(factory) = source.parquet_file_reader_factory().cloned()
+            {
+                source = source.with_parquet_file_reader_factory(unpacking_pages(factory));
+            }
+            parquet_source = Arc::new(source);
         }
         let file_scan_config = FileScanConfigBuilder::new(object_store_url, parquet_source)
             .with_file_groups(file_groups)
