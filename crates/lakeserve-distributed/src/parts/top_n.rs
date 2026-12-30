@@ -39,7 +39,8 @@ use lakeserve_common_datafusion::scan::{
 use lakeserve_common_datafusion::schema_evolution::{file_field_of, widens_exactly};
 
 use super::{
-    FilePages, PageLayout, chosen, footers, page_layouts, part_plans, plan_each, reads_in_any_order,
+    FilePages, FirstSchema, PageLayout, chosen, footers, page_layouts, part_plans, plan_each,
+    reads_in_any_order,
 };
 
 /// A Parquet scan that a top-N reads directly.
@@ -407,6 +408,7 @@ impl TopNScan {
             read: self.read.clone(),
             descending: self.descending,
             parts,
+            file_schemas: FirstSchema::default(),
         };
         let ranges = files
             .iter()
@@ -550,6 +552,8 @@ struct FileParts {
     read: Vec<usize>,
     descending: bool,
     parts: usize,
+    /// The Arrow schema of the files.
+    file_schemas: FirstSchema<Schema>,
 }
 
 impl FileParts {
@@ -599,7 +603,13 @@ impl FileParts {
             .copied()
             .filter(|&column| pages_bound(file, &self.schema, column))
             .collect();
-        let pages = ColumnPages::of_file(footer, &self.schema, &columns, &row_groups);
+        let pages = ColumnPages::of_file(
+            footer,
+            &self.file_schemas,
+            &self.schema,
+            &columns,
+            &row_groups,
+        );
         let base = self.part_base(file.statistics.as_deref());
         let parts = self.place(file, plans, |plan| {
             Some(part_statistics(&base, footer, plan, &pages))
@@ -770,14 +780,15 @@ impl ColumnPages {
     /// another field id than the table column's is not the same column.
     fn of_file(
         footer: &ParquetMetaData,
+        file_schemas: &FirstSchema<Schema>,
         table_schema: &Schema,
         columns: &[usize],
         row_groups: &HashSet<usize>,
     ) -> Vec<Self> {
-        let parquet_schema = footer.file_metadata().schema_descr();
-        let Ok(file_schema) =
-            parquet_to_arrow_schema(parquet_schema, footer.file_metadata().key_value_metadata())
-        else {
+        let metadata = footer.file_metadata();
+        let Some(file_schema) = file_schemas.get(footer, || {
+            parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata()).ok()
+        }) else {
             return vec![];
         };
         columns

@@ -6,12 +6,13 @@
 //! the page index. A scan below a top-N reads its ranges in parts of their own bounds: see
 //! [`top_n`].
 
+mod first_schema;
 mod top_n;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::runtime::SpawnedTask;
@@ -39,7 +40,7 @@ use datafusion::physical_expr::utils::{collect_columns, conjunction, split_conju
 use datafusion::physical_expr_adapter::{
     DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory,
 };
-use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
+use datafusion::physical_optimizer::pruning::{PruningPredicate, PruningPredicateBuilder};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -49,6 +50,7 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, Distribution, ExecutionPlan, ReplaceChildrenOptions,
 };
 use datafusion_datasource::ScanCost;
+use first_schema::FirstSchema;
 use lakeserve_common_datafusion::scan::{
     CachedBytes, MetadataReads, ParquetScanMetadata, ScanPart, cached_footer,
     file_metadata_cache_for, parquet_scan, read_and_fetched, read_columns,
@@ -941,6 +943,39 @@ struct FilePages {
     /// The scan's file schema, which the predicate is over.
     schema: SchemaRef,
     adapter: Arc<dyn PhysicalExprAdapterFactory>,
+    adapted: Arc<FirstSchema<AdaptedPredicate>>,
+}
+
+/// The predicate of [`FilePages`] adapted to the files of one schema, and what prunes them by it.
+struct AdaptedPredicate {
+    predicate: Arc<dyn PhysicalExpr>,
+    /// The schema the files are read as.
+    file: SchemaRef,
+    /// `None` if no pruning by statistics can be built of the predicate.
+    statistics: OnceLock<Option<PruningPredicate>>,
+    pages: OnceLock<PagePruningAccessPlanFilter>,
+}
+
+impl AdaptedPredicate {
+    /// What prunes row groups by their statistics.
+    fn statistics(&self) -> Option<&PruningPredicate> {
+        self.statistics
+            .get_or_init(|| {
+                PruningPredicateBuilder::new()
+                    .with_file_schema(Arc::clone(&self.file))
+                    .try_build(Arc::clone(&self.predicate))
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// The filter of the files' pages, which finds a column's chunk in `file` by the place of
+    /// its name.
+    fn pages(&self) -> &PagePruningAccessPlanFilter {
+        self.pages.get_or_init(|| {
+            PagePruningAccessPlanFilter::new(&self.predicate, Arc::clone(&self.file))
+        })
+    }
 }
 
 impl FilePages {
@@ -972,6 +1007,7 @@ impl FilePages {
                 .expr_adapter_factory
                 .clone()
                 .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory)),
+            adapted: Arc::default(),
         })
     }
 
@@ -994,6 +1030,7 @@ impl FilePages {
         }
         Some(Self {
             predicate: conjunction(conjuncts),
+            adapted: Arc::default(),
             ..pages
         })
     }
@@ -1002,18 +1039,15 @@ impl FilePages {
     /// that the predicate may keep; `None` if the predicate cannot be adapted to the file or
     /// prunes nothing by statistics.
     fn row_groups_kept(&self, footer: &ParquetMetaData) -> Option<Vec<bool>> {
-        let (predicate, file) = self.adapted(footer)?;
-        let pruning = PruningPredicateBuilder::new()
-            .with_file_schema(Arc::clone(&file))
-            .try_build(predicate)
-            .ok()?;
+        let adapted = self.adapted(footer)?;
+        let pruning = adapted.statistics()?;
         if pruning.always_true() {
             return None;
         }
         let metrics = ParquetFileMetrics::new(0, "parts", &ExecutionPlanMetricsSet::new());
         let mut filter =
             RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(footer.num_row_groups()));
-        filter.prune_by_statistics_with_metadata(&file, footer, &pruning, &metrics);
+        filter.prune_by_statistics_with_metadata(&adapted.file, footer, pruning, &metrics);
         let plan = filter.build();
         Some(
             (0..footer.num_row_groups())
@@ -1022,9 +1056,12 @@ impl FilePages {
         )
     }
 
-    /// The predicate adapted to the file with metadata `footer`, and the schema the file is read
-    /// as; `None` if it cannot be adapted.
-    fn adapted(&self, footer: &ParquetMetaData) -> Option<(Arc<dyn PhysicalExpr>, SchemaRef)> {
+    /// The predicate adapted to the file with metadata `footer`; `None` if it cannot be.
+    fn adapted(&self, footer: &ParquetMetaData) -> Option<Arc<AdaptedPredicate>> {
+        self.adapted.get(footer, || self.adapt(footer))
+    }
+
+    fn adapt(&self, footer: &ParquetMetaData) -> Option<AdaptedPredicate> {
         let metadata = footer.file_metadata();
         let mut file =
             parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata()).ok()?;
@@ -1039,21 +1076,12 @@ impl FilePages {
         let predicate = PhysicalExprSimplifier::new(&file)
             .simplify(adapter.rewrite(Arc::clone(&self.predicate)).ok()?)
             .ok()?;
-        Some((predicate, file))
-    }
-
-    /// The filter of the pages of the file with metadata `footer`, and the schema the file is
-    /// read as, which the filter finds a column's chunk in by the place of its name. `None` if
-    /// the predicate cannot be adapted to the file.
-    fn of_file(
-        &self,
-        footer: &ParquetMetaData,
-    ) -> Option<(PagePruningAccessPlanFilter, SchemaRef)> {
-        let (predicate, file) = self.adapted(footer)?;
-        Some((
-            PagePruningAccessPlanFilter::new(&predicate, Arc::clone(&file)),
+        Some(AdaptedPredicate {
+            predicate,
             file,
-        ))
+            statistics: OnceLock::new(),
+            pages: OnceLock::new(),
+        })
     }
 }
 
@@ -1064,11 +1092,11 @@ impl FilePages {
 /// Unless the files prune their pages as planned (see [`files_prune_as_planned`]), this only
 /// places the parts' edges: each part prunes its pages again when it opens the file.
 fn kept_rows(pages: &FilePages, footer: &ParquetMetaData) -> Option<Vec<Option<RowSelection>>> {
-    let (filter, file_schema) = pages.of_file(footer)?;
+    let adapted = pages.adapted(footer)?;
     let metrics = ParquetFileMetrics::new(0, "parts", &ExecutionPlanMetricsSet::new());
-    let plan = filter.prune_plan_with_page_index(
+    let plan = adapted.pages().prune_plan_with_page_index(
         ParquetAccessPlan::new_all(footer.num_row_groups()),
-        &file_schema,
+        &adapted.file,
         footer.file_metadata().schema_descr(),
         footer,
         &metrics,

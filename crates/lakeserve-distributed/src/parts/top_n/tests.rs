@@ -680,8 +680,15 @@ async fn a_file_column_of_another_field_id_has_no_bounds_for_the_table_s() {
     .unwrap();
     let rows = vec![(0, std::iter::once(0..10).collect())];
     let row_groups = HashSet::from([0]);
-    let pages =
-        |field: Field| ColumnPages::of_file(&footer, &Schema::new(vec![field]), &[0], &row_groups);
+    let pages = |field: Field| {
+        ColumnPages::of_file(
+            &footer,
+            &FirstSchema::default(),
+            &Schema::new(vec![field]),
+            &[0],
+            &row_groups,
+        )
+    };
     assert!(pages(field("a", 1))[0].bounds(&rows).is_some());
     assert!(pages(field("a", 7)).is_empty());
     assert!(pages(field("a", 1).with_data_type(DataType::Utf8)).is_empty());
@@ -733,7 +740,13 @@ async fn a_file_column_stored_narrower_has_bounds_in_the_table_s_type() {
     let rows = vec![(0, std::iter::once(0..1_000).collect())];
     let row_groups = HashSet::from([0]);
     let bounds = |field: Field| {
-        let pages = ColumnPages::of_file(&footer, &Schema::new(vec![field]), &[0], &row_groups);
+        let pages = ColumnPages::of_file(
+            &footer,
+            &FirstSchema::default(),
+            &Schema::new(vec![field]),
+            &[0],
+            &row_groups,
+        );
         let statistics = pages.first()?.bounds(&rows)?;
         Some((
             statistics.min_value.get_value()?.clone(),
