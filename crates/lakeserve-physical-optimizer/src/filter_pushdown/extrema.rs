@@ -8,6 +8,9 @@ use std::sync::Arc;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Result, ScalarValue, Statistics};
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::physical_plan::parquet::{
+    DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection,
+};
 use datafusion::datasource::physical_plan::{FileScanConfig, ParquetSource};
 use datafusion::execution::cache::condition_cache::{ConditionKey, PART_ROWS};
 use datafusion::functions_aggregate::min_max::{Max, Min};
@@ -22,11 +25,11 @@ use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion_datasource::file_groups::FileGroup;
-use lakeserve_common_datafusion::scan::{RowGroupStatistics, parquet_scan};
+use lakeserve_common_datafusion::scan::{RowGroupStatistics, ScanPart, Steered, parquet_scan};
 
 use crate::statistics::base_column;
 
-/// Restore the dynamic filter for a scalar aggregate when its local scan
+/// Restore the dynamic filter for a scalar aggregate when its scan
 /// has enough queued work to repay maintaining all the bounds. By now the
 /// result lookup missed and the scan has its final partition count.
 pub fn prune_extrema(
@@ -285,11 +288,22 @@ fn worth_pushing(aggregate: &AggregateExec, config: &ConfigOptions) -> Option<bo
     let mut files = Vec::with_capacity(units);
     let mut total = 0_u128;
     for file in scan.file_groups.iter().flat_map(FileGroup::iter) {
-        // Only row-group estimates count the rows of a split. Counting the
-        // entire file per range can make a small scan look arbitrarily large.
+        // A steered scan can give away the very files that would establish
+        // the bounds. A part or a selection may read few of the file's rows.
+        if file.extensions.contains::<Steered>()
+            || file.extensions.contains::<ScanPart>()
+            || file.extensions.contains::<ParquetAccessPlan>()
+            || file.extensions.contains::<ParquetRowSelection>()
+            || file.extensions.contains::<DeferredParquetRowSelection>()
+        {
+            return None;
+        }
+        // Placement gives even a whole file an explicit range. Its statistics
+        // travel with it, but the estimates of individual row groups do not.
+        // Never charge a partial range for the rows of its entire file.
         let stats = match file.extensions.get::<RowGroupStatistics>() {
             Some(group) => group.0.as_ref(),
-            None if file.range.is_none() => file.statistics.as_deref()?,
+            None if file.range() == (0, file.object_meta.size) => file.statistics.as_deref()?,
             None => return None,
         };
         let cost = file.scan_cost();
