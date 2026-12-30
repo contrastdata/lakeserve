@@ -41,10 +41,11 @@ jobs:
         env:
           QUERIES: '4 5 8 9 12 13 14 15 16 18 20 22 27 28 30 31 32 33 34 35'
           TRIES: '3'
+          ALONE: '1'
           LAKESERVE_MEMORY__HUGE_PAGES: ${{ matrix.pages }}
           LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: 192
         run: >-
-          python3 bench/arm/paired.py 10x5 times.json data
+          python3 bench/arm/paired.py 12x4 times.json data
           BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve KEEP=bin/KEEP/lakeserve | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

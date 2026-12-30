@@ -92,6 +92,13 @@ def main():
 
 
 def one_session(arms, queries, data, rounds, rng, times):
+    # ALONE: the arms' servers run one after the other, so that each has the machine's memory to itself.
+    if os.environ.get("ALONE") and len(arms) > 1:
+        differ, peaks = {}, {}
+        for name, binary in rng.sample(list(arms.items()), len(arms)):
+            found, peak = one_session({name: binary}, queries, data, rounds, rng, times)
+            peaks.update(peak)
+        return differ, peaks
     servers = []
     with tempfile.TemporaryDirectory() as root:
         try:
