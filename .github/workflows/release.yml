@@ -11,9 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        arm: [NEW]
+        arm: [VAR, BASE]
         include:
-          - { arm: NEW, commit: 86543d271b69fb0140db4c2513f4a811f9792417 }
+          - { arm: VAR, commit: 2de2d21650c5b0fa7b7c28d0e7d207085a9447a3 }
+          - { arm: BASE, commit: b2487f760ff2001b5c9384a0355728d9a21283d0 }
     runs-on: ${{ matrix.runner }}
     container: 'amazonlinux:2023'
     timeout-minutes: 120
@@ -41,12 +42,10 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [A, D, User, Watch]
+        part: [S0, S64]
         include:
-          - { part: A, files: 20, queries: '0 8 9 10 11 13', slots: 0 }
-          - { part: D, files: 20, queries: '8 9', slots: 64 }
-          - { part: User, files: 20, queries: '9', slots: 0, column: UserID }
-          - { part: Watch, files: 20, queries: '9', slots: 0, column: WatchID }
+          - { part: S0, files: 20, queries: '8 9', slots: 0 }
+          - { part: S64, files: 20, queries: '8 9', slots: 64 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     steps:
@@ -55,19 +54,16 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ${{ matrix.runner }}-NEW
-          path: bin/NEW
+          pattern: ${{ matrix.runner }}-VAR
+          path: bin/VAR
           merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: ${{ matrix.runner }}-BASE
-          path: bin/BASE
-          merge-multiple: true
-          run-id: 52663657213
-          github-token: ${{ github.token }}
       - name: Fetch the files of hits
         run: |
-          chmod +x bin/*/lakeserve; mkdir bin/BASE2 data; cp bin/BASE/lakeserve bin/BASE2/; ls -l bin/*/lakeserve; lscpu; free -m
+          chmod +x bin/VAR/lakeserve; mkdir data
+          for v in shared own nobuf; do
+            printf '#!/bin/sh\nLS_APART=%s exec %s/bin/VAR/lakeserve "$@"\n' $v "$PWD" > bin/$v; chmod +x bin/$v; cat bin/$v
+          done
+          lscpu; free -m
           for i in $(seq 0 $((${{ matrix.files }} - 1))); do
             curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
           done
@@ -84,7 +80,7 @@ jobs:
           LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: ${{ matrix.slots }}
         run: >-
           python3 bench/arm/paired.py 12x15 times.json data
-          BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve NEW=bin/NEW/lakeserve | tee report.md
+          SHARED=bin/shared OWN=bin/own NOBUF=bin/nobuf | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
