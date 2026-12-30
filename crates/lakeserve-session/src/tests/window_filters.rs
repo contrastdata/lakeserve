@@ -109,6 +109,23 @@ async fn filters_of_window_aggregates_take_subqueries_and_null_treatments() -> R
             "sum(x) FILTER (WHERE x > (SELECT avg(x) FROM t)) OVER ()",
             "90 90 90 90 90 90 90 90",
         ),
+        // The columns of ORDER BY are no conditions.
+        (
+            "first(o) IGNORE NULLS OVER (ORDER BY o > 2, o DESC, g)",
+            "2 2 2 2 2 2 2 2",
+        ),
+        (
+            "first(o) FILTER (WHERE g > 1) OVER (ORDER BY o > 2, o DESC, g)",
+            "2 - 2 2 2 2 2 2",
+        ),
+        (
+            "last(x) IGNORE NULLS OVER (ORDER BY o > 2, o DESC, g)",
+            "10 - 30 40 10 20 5 7",
+        ),
+        (
+            "last(x) FILTER (WHERE g < 3) OVER (ORDER BY o > 2, o DESC, g)",
+            "10 - 30 40 - 20 5 -",
+        ),
         (
             "last(x) FILTER (WHERE o > 1) RESPECT NULLS OVER (PARTITION BY g ORDER BY o)",
             "- - 30 40 - 20 5 -",

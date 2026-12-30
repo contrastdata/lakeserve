@@ -83,11 +83,12 @@ impl WindowUDFImpl for SparkFirstLastValue {
 
     fn partition_evaluator(
         &self,
-        _partition_evaluator_args: PartitionEvaluatorArgs,
+        partition_evaluator_args: PartitionEvaluatorArgs,
     ) -> Result<Box<dyn PartitionEvaluator>> {
         Ok(Box::new(SparkFirstLastValueEvaluator {
             kind: self.kind,
             ignore_nulls: self.ignore_nulls,
+            has_condition: partition_evaluator_args.input_exprs().len() == 2,
         }))
     }
 
@@ -128,6 +129,9 @@ impl WindowUDFImpl for SparkFirstLastValue {
 struct SparkFirstLastValueEvaluator {
     kind: SparkFirstLastValueKind,
     ignore_nulls: bool,
+    /// Whether the second value is the condition, as the columns of `ORDER BY` follow the
+    /// arguments.
+    has_condition: bool,
 }
 
 impl PartitionEvaluator for SparkFirstLastValueEvaluator {
@@ -136,7 +140,7 @@ impl PartitionEvaluator for SparkFirstLastValueEvaluator {
         let nulls = array
             .nulls()
             .filter(|x| self.ignore_nulls && x.null_count() > 0);
-        let matching = match values.get(1) {
+        let matching = match values.get(1).filter(|_| self.has_condition) {
             Some(condition) => match condition.as_boolean_opt() {
                 Some(condition) if condition.null_count() == 0 => Some(condition.values()),
                 _ => return exec_err!("the condition of a FILTER is not a BOOLEAN without NULLs"),
@@ -238,11 +242,14 @@ mod tests {
                         SparkFirstLastValueKind::Last,
                     ];
                     for (kind, expected) in kinds.into_iter().zip(expected) {
-                        let mut evaluator = SparkFirstLastValueEvaluator { kind, ignore_nulls };
-                        let arguments = &arguments[..1 + usize::from(filtered)];
+                        let mut evaluator = SparkFirstLastValueEvaluator {
+                            kind,
+                            ignore_nulls,
+                            has_condition: filtered,
+                        };
                         let expected = expected.filter(|i| values.is_valid(*i)).map(|i| i as i32);
                         assert_eq!(
-                            evaluator.evaluate(arguments, &(start..end))?,
+                            evaluator.evaluate(&arguments, &(start..end))?,
                             ScalarValue::Int32(expected),
                             "{kind:?} {start}..{end} {ignore_nulls} {filtered}"
                         );
