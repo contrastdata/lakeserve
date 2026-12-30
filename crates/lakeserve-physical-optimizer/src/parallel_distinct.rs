@@ -466,7 +466,12 @@ fn count_apart(
     let used = keys().chain(args.flatten()).collect();
     // Two copies of a scan that share its metrics would each report the rows of both, and as they
     // read other columns, each would replace what the other keeps to open its files.
-    let own = renewed_plan(partial.input())?.unwrap_or_else(|| Arc::clone(partial.input()));
+    let variant = std::env::var("LS_APART").unwrap_or_default();
+    let own = if variant.contains("shared") {
+        Arc::clone(partial.input())
+    } else {
+        renewed_plan(partial.input())?.unwrap_or_else(|| Arc::clone(partial.input()))
+    };
     let (input, exprs) = narrowed(&own, used)?;
     let (keys, mut args) = exprs.split_at(n);
     let mut aggregates = vec![];
@@ -480,7 +485,11 @@ fn count_apart(
     }
     let rest = aggregate(input, PhysicalGroupBy::new_single(named(keys)), aggregates)?;
     // Both sides start at once.
-    let rest = Arc::new(BufferExec::new(rest, BUFFERED_GROUPS));
+    let rest: Arc<dyn ExecutionPlan> = if variant.contains("nobuf") {
+        rest
+    } else {
+        Arc::new(BufferExec::new(rest, BUFFERED_GROUPS))
+    };
 
     let on = (0..n)
         .map(|i| (column(&counted.schema(), i), column(&rest.schema(), i)))
