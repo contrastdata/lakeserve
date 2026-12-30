@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Weak};
 
-use datafusion::arrow::array::BooleanBufferBuilder;
+use datafusion::arrow::buffer::{BooleanBuffer, Buffer};
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::execution::object_store::ObjectStoreUrl;
 pub(super) use frequent::{Dictionary, Frequent};
@@ -1026,37 +1026,40 @@ impl Matches {
             return None;
         }
         let mut ranges: Vec<Range<usize>> = Vec::new();
-        let mut mask: Option<BooleanBufferBuilder> = None;
+        let mut mask: Option<RowBits> = None;
         // Two runs (skip and select) per isolated position. Amortize the
         // bitmap allocation on small files and cap sparse run growth.
         let threshold = (self.rows / (16 * size_of::<parquet::arrow::arrow_reader::RowSelector>()))
             .clamp(32, 4096);
-        let decode = visit_postings(&self.reader.reader, &info, self.rows, |pos| {
+        let decode = visit_postings(&self.reader.reader, &info, self.rows, |docs| {
             if let Some(bits) = &mut mask {
-                bits.set_bit(pos, true);
-            } else if let Some(last) = ranges.last_mut()
-                && last.end == pos
-            {
-                last.end += 1;
-            } else if ranges.len() >= threshold {
-                let mut bits = BooleanBufferBuilder::new(self.rows);
-                bits.advance(self.rows);
-                for run in std::mem::take(&mut ranges) {
-                    for i in run {
-                        bits.set_bit(i, true);
+                bits.set(docs);
+                return;
+            }
+            for (i, &doc) in docs.iter().enumerate() {
+                let pos = doc as usize;
+                if let Some(last) = ranges.last_mut()
+                    && last.end == pos
+                {
+                    last.end += 1;
+                } else if ranges.len() >= threshold {
+                    let mut bits = RowBits::new(self.rows);
+                    for run in std::mem::take(&mut ranges) {
+                        bits.set_run(run);
                     }
+                    bits.set(&docs[i..]);
+                    mask = Some(bits);
+                    return;
+                } else {
+                    ranges.push(pos..pos + 1);
                 }
-                bits.set_bit(pos, true);
-                mask = Some(bits);
-            } else {
-                ranges.push(pos..pos + 1);
             }
         });
         self.reader
             .with_postings(info.postings_range.clone(), None, decode)
             .await?;
         Some(match mask {
-            Some(mut bits) => RowSelection::from_boolean_buffer(bits.finish()),
+            Some(bits) => RowSelection::from_boolean_buffer(bits.finish()),
             None => RowSelection::from_consecutive_ranges(ranges.into_iter(), self.rows),
         })
     }
@@ -1069,8 +1072,7 @@ async fn decode_union(
     max_gap: usize,
 ) -> Option<RowSelection> {
     // Sorted by term, not by document. Overlapping words set the same bit.
-    let mut bits = BooleanBufferBuilder::new(rows);
-    bits.advance(rows);
+    let mut bits = RowBits::new(rows);
     // Prefixes occupy a single run. An infix may require several.
     // Do not return a partial union if any page is unavailable.
     let mut ranges = Vec::new();
@@ -1080,7 +1082,7 @@ async fn decode_union(
     reader
         .with_posting_runs(ranges, async {
             for info in terms {
-                visit_postings(&reader.reader, info, rows, |pos| bits.set_bit(pos, true)).await?;
+                visit_postings(&reader.reader, info, rows, |docs| bits.set(docs)).await?;
             }
             Some(())
         })
@@ -1088,11 +1090,67 @@ async fn decode_union(
     Some(RowSelection::from_boolean_buffer(bits.finish()))
 }
 
+/// One bit per row of a file, set a block of postings at a time.
+struct RowBits {
+    words: Vec<u64>,
+    rows: usize,
+}
+
+impl RowBits {
+    fn new(rows: usize) -> Self {
+        Self {
+            words: vec![0; rows.div_ceil(64)],
+            rows,
+        }
+    }
+
+    /// Sets the bits of a nonempty `run` of the file's rows.
+    fn set_run(&mut self, run: Range<usize>) {
+        let last = run.end - 1;
+        let words = &mut self.words[run.start / 64..=last / 64];
+        let (from, to) = (!0 << (run.start % 64), !0 >> (63 - last % 64));
+        match words {
+            [word] => *word |= from & to,
+            [first, between @ .., end] => {
+                *first |= from;
+                between.fill(!0);
+                *end |= to;
+            }
+            [] => {}
+        }
+    }
+
+    /// Sets the bits of `docs`, rows of the file in ascending order without repeats.
+    fn set(&mut self, docs: &[u32]) {
+        let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {
+            return;
+        };
+        if (last - first) as usize == docs.len() - 1 {
+            return self.set_run(first as usize..last as usize + 1);
+        }
+        // Scattered rows change words unpredictably. Always write the word,
+        // which costs less than guessing whether the next row shares it.
+        let base = (first / 64) as usize;
+        let words = &mut self.words[base..=(last / 64) as usize];
+        for &doc in docs {
+            if let Some(word) = words.get_mut((doc / 64) as usize - base) {
+                *word |= 1 << (doc % 64);
+            }
+        }
+    }
+
+    fn finish(self) -> BooleanBuffer {
+        BooleanBuffer::new(Buffer::from_vec(self.words), 0, self.rows)
+    }
+}
+
+/// Gives `visit` each block of postings, whose rows are in the file and
+/// ascend without repeats, also from block to block.
 async fn visit_postings(
     reader: &InvertedIndexReader,
     info: &TermInfo,
     rows: usize,
-    mut visit: impl FnMut(usize),
+    mut visit: impl FnMut(&[u32]),
 ) -> Option<()> {
     // No term frequency, positions or seeks here. Consume each decoded
     // block directly, checking order across block boundaries as well.
@@ -1107,14 +1165,16 @@ async fn visit_postings(
         if count > info.doc_freq {
             return None;
         }
-        for &doc in docs {
-            let pos = doc as usize;
-            if pos < end || pos >= rows {
-                return None;
-            }
-            visit(pos);
-            end = pos + 1;
+        // Compare all pairs, without a branch each. Blocks are short.
+        let ascending = docs
+            .windows(2)
+            .fold(true, |ascending, pair| ascending & (pair[0] < pair[1]));
+        let (&first, &last) = (docs.first()?, docs.last()?);
+        if !ascending || (first as usize) < end || last as usize >= rows {
+            return None;
         }
+        visit(docs);
+        end = last as usize + 1;
         if count.is_multiple_of(65_536) {
             tokio::task::yield_now().await;
         }
@@ -1129,6 +1189,34 @@ async fn visit_postings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_of_rows_set_exactly_their_bits() {
+        // Runs within a word, across words and to the last row, then scattered rows.
+        let blocks: [&[u32]; 8] = [
+            &[0],
+            &[3, 4, 5],
+            &[60, 61, 62, 63, 64, 65],
+            &[127, 128],
+            &[130, 140, 191, 192, 300],
+            &[320, 384, 385],
+            &[448, 449, 450],
+            &[998, 999],
+        ];
+        for rows in [1000, 1024] {
+            let mut bits = RowBits::new(rows);
+            blocks.iter().for_each(|docs| bits.set(docs));
+            bits.set_run(500..700);
+            // Rows that another list already set.
+            bits.set(&[4, 61, 550]);
+            let mut expected = blocks.concat();
+            expected.extend(500..700);
+            expected.sort_unstable();
+            let bits = bits.finish();
+            assert_eq!(bits.len(), rows);
+            assert_eq!(bits.set_indices_u32().collect::<Vec<_>>(), expected);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn dropping_a_parallel_decode_stops_its_pending_work() {
