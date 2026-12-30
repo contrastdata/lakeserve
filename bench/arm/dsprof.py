@@ -27,7 +27,7 @@ for size in sys.argv[5:]:
         for t in sorted(p.name for p in data.iterdir()):
             ask(s, f"CREATE OR REPLACE TEMPORARY VIEW {t} AS SELECT * FROM parquet.`{data}/{t}`", session)
         for n in wanted:
-            for q, sql in workloads.tpcds(os.environ["TPCDS"], int(n)):
+            for q, sql in workloads.tpch("{}", "sf10", [int(n)]) if "TPCDS" not in os.environ else workloads.tpcds(os.environ["TPCDS"], int(n)):
                 for _ in range(4):
                     ask(s, sql, session)
                 plan = ask(s, "EXPLAIN ANALYZE " + sql, session)[1]
