@@ -1753,6 +1753,8 @@ async fn cold_probes_arriving_after_headers_share_the_body() {
     let path = Path::from("f");
     let mut first = store.get_opts(&path, probe(16..40));
     assert!(futures::poll!(&mut first).is_pending());
+    // The request is made by a task of its own.
+    tokio::task::yield_now().await;
     assert_eq!(store.requests(), 1);
     let next = store.get_opts(&path, probe(0..88));
     let (a, b) = futures::try_join!(first, next).unwrap();
@@ -1866,6 +1868,30 @@ async fn cancelling_the_first_cold_probe_releases_its_waiters() {
     drop(first);
     let bytes = next.await.unwrap().bytes().await.unwrap();
     assert_eq!(&bytes[..], &data[64..128]);
+    assert_eq!(store.requests(), 1);
+}
+
+/// As the inputs of a join do: the reader that came first is not polled again before the one that
+/// waits for its request has finished.
+#[tokio::test(start_paused = true)]
+async fn a_first_cold_probe_that_is_not_polled_holds_up_no_other() {
+    let (store, data) = slow_store().await;
+    let path = Path::from("f");
+    let mut first = store.get_opts(&path, probe(0..123));
+    assert!(futures::poll!(&mut first).is_pending());
+    let next = store.get_opts(&path, probe(64..128));
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(1), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&bytes[..], &data[64..128]);
+    assert_eq!(
+        &first.await.unwrap().bytes().await.unwrap()[..],
+        &data[..123]
+    );
     assert_eq!(store.requests(), 1);
 }
 
