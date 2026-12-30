@@ -696,6 +696,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Sorts of more than 256 MiB a partition in memory merge at most about 256 sorted parts at once.
+  They made one of each MiB before, so that the merge waited for memory with thousands of them. On
+  one server, `CREATE TABLE ... AS SELECT ... ORDER BY` over 28.8 million rows took 40% less time.
+
 - A server that runs short of memory gets back the empty memory that its idle threads kept, rather
   than count it against queries. On workers with 2 GiB, large joins and aggregates spill less.
 - An allocation starts to load the free block that the next one takes, which it otherwise waits for.
