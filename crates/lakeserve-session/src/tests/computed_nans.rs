@@ -70,7 +70,7 @@ async fn nans_with_their_sign_bit_set() -> Result<()> {
     .await?;
     check(
         format!(
-            "SELECT max(x - x), max(-x), max_by(k, -x), max(float(x) - float(x)) FROM {values}"
+            "SELECT max(x - x), max(-x), max_by(k, -x), max(float(x) - float(x)) AS f FROM {values}"
         ),
         &["NaN|NaN|5|NaN"],
     )

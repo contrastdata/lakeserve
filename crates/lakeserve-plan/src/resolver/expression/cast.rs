@@ -282,6 +282,29 @@ impl PlanResolver<'_> {
                     )
                 }
             }
+            // An interval that ends in days, hours or minutes is a number of those.
+            (DataType::Duration(TimeUnit::Microsecond), to, is_try)
+                if (to.is_integer() || to.is_decimal())
+                    && let Some(field) = whole_day_time_unit(expr_field.as_ref())? =>
+            {
+                let units = cast(expr, DataType::Int64).div(lit(field));
+                if is_try {
+                    try_cast(units, to)
+                } else {
+                    cast(units, to)
+                }
+            }
+            (from, DataType::Boolean, _) if from.is_decimal() => {
+                expr.not_eq(lit(ScalarValue::new_zero(&from)?))
+            }
+            (DataType::Boolean, to, is_try) if to.is_decimal() => {
+                let number = cast(expr, DataType::Int32);
+                if is_try {
+                    try_cast(number, to)
+                } else {
+                    cast(number, to)
+                }
+            }
             (DataType::Duration(time_unit), to, _) if to.is_numeric() => cast(
                 lit(1.0)
                     .div(lit(time_unit_to_multiplier(&time_unit)))
@@ -432,6 +455,23 @@ impl PlanResolver<'_> {
             (_, to, _) => cast(expr, to),
         })
     }
+}
+
+/// The microseconds in the last field of a day-time interval's type, unless that is SECOND, which
+/// has a fraction.
+fn whole_day_time_unit(field: &Field) -> PlanResult<Option<i64>> {
+    let Some(metadata) = field.metadata().get(spec::SPARK_INTERVAL_METADATA_KEY) else {
+        return Ok(None);
+    };
+    Ok(match spec::SparkIntervalMetadata::from_json(metadata)? {
+        spec::SparkIntervalMetadata::DayTime { end_field, .. } => match end_field {
+            spec::DayTimeIntervalField::Day => Some(86_400_000_000),
+            spec::DayTimeIntervalField::Hour => Some(3_600_000_000),
+            spec::DayTimeIntervalField::Minute => Some(60_000_000),
+            spec::DayTimeIntervalField::Second => None,
+        },
+        spec::SparkIntervalMetadata::YearMonth { .. } => None,
+    })
 }
 
 pub(super) fn decimal_float_cast(expr: expr::Expr, to: &DataType) -> expr::Expr {

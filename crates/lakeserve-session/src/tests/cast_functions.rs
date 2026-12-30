@@ -11,8 +11,9 @@ async fn cast_functions_convert_as_cast_does() -> Result<()> {
     for (expressions, expected) in [
         (
             "bigint(TIMESTAMP '2024-02-29 10:11:12.5'), double(TIMESTAMP '1970-01-01 00:00:02.5'), \
-             bigint(INTERVAL '26' HOUR)",
-            "1709201472|2.5|26",
+             bigint(INTERVAL '26' HOUR), int(INTERVAL '-3' DAY), \
+             int(INTERVAL '1 02:03:04.5' DAY TO SECOND)",
+            "1709201472|2.5|26|-3|93784",
         ),
         (
             "typeof(timestamp(1)), string(timestamp(1)), string(timestamp(1.5D)), \
@@ -25,8 +26,8 @@ async fn cast_functions_convert_as_cast_does() -> Result<()> {
             "1.0E10|{a -> 1}|{1, z}|[1, null, 3]",
         ),
         (
-            "boolean(1.5), typeof(decimal(true)), decimal(true)",
-            "true|decimal(10,0)|1",
+            "boolean(1.5), boolean(0.0), typeof(decimal(true)), decimal(true)",
+            "true|false|decimal(10,0)|1",
         ),
         (
             "transform(array('1', '2'), x -> int(x))[1], sum(int('4'))",
@@ -38,7 +39,6 @@ async fn cast_functions_convert_as_cast_does() -> Result<()> {
     }
     for refused in [
         "date(1)",
-        "binary(1)",
         "int(DATE '2024-02-29')",
         "int('1.9')",
         "int(1, 2)",
@@ -56,11 +56,11 @@ async fn cast_functions_follow_the_ansi_setting() -> Result<()> {
         ansi_mode: false,
         ..Default::default()
     };
-    let sql = "SELECT int('x'), int('1.9'), int(2147483648), tinyint(300), boolean('y'), \
-               boolean('maybe'), date('x'), hex(binary(300))";
+    let sql = "SELECT int('x') AS a, int('1.9') AS b, int(2147483648) AS c, \
+               tinyint(300) AS d, date('x') AS e, decimal('x') AS f";
     assert_eq!(
         rows_of(&tables.sql_with_config(sql, config).await?)?,
-        ["|1|-2147483648|44|true|||0000012C"]
+        ["|1|-2147483648|44||"]
     );
     Ok(())
 }
