@@ -72,7 +72,7 @@ use self::background::{Background, RERUN_MEMORY_WAIT, polled_on};
 use self::group_limits::explained_group_limits;
 pub(crate) use self::join_pruning::RowGroupBounds;
 pub use self::join_pruning::{JOIN_PRUNING, JoinPruningCounters};
-use self::local::{LocalQueries, LocalQuery, prepare_here};
+use self::local::{LocalQueries, LocalQuery, Work, prepare_here};
 use self::recursion::evaluated_once;
 pub use self::repeated_parts::{REPEATED_PARTS, RepeatedPartsCounters};
 use self::rerun::{
@@ -171,8 +171,8 @@ impl DistributedJobRunner {
     ) -> Result<(SendableRecordBatchStream, bool)> {
         let plan = paging(ctx, plan)?;
         let Some(cluster) = &self.cluster else {
-            let (query, running) = self.local_queries.start();
-            let plan = prepare_here(ctx, plan, Role::Local, running).await?;
+            let (query, running) = self.local_queries.start(Work::of(ctx));
+            let plan = prepare_here(ctx, plan, Role::Local, running.sharing).await?;
             let (plan, kept) = reusing_subplans(ctx, &plan, Arc::clone(&plan), keeps)?;
             // A single boundary per admitted local job. The producer has its grant
             // and its execution slot and never waits for another producer.
@@ -1159,8 +1159,8 @@ async fn place(
     log::debug!("a query runs whole on the coordinator: {}", why.label());
     cluster.placements().unplaced(why);
     let plan = sized_for(plan, planned, partitions, state.config_options())?;
-    let (query, running) = local_queries.start();
-    let plan = prepare_here(ctx, plan, Role::Local, running).await?;
+    let (query, running) = local_queries.start(Work::of(ctx));
+    let plan = prepare_here(ctx, plan, Role::Local, running.sharing).await?;
     Ok((plan, Some(query)))
 }
 

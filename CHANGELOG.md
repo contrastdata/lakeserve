@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- On a single server, queries are planned as if [table maintenance](docs/maintenance.md) did not
+  run beside them: its threads run at a lower priority and give way. A compaction used to count
+  as another query, so that a `count(DISTINCT)` over a whole table was merged on one core, and
+  scans were split for half of the cores.
+
 - A server that holds at most three quarters of its memory budget returns freed memory to the
   operating system every ten seconds rather than every half second. Queries in quick
   succession no longer fault the same memory in again. Its resident memory can stay up to ten
