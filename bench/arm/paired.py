@@ -84,8 +84,11 @@ def main():
     differ, rng = {}, random.Random(41)
     for session in range(sessions):
         found, peaks = one_session(arms, queries, data, rounds, rng, times)
-        for q, d in found.items():
-            differ.setdefault(q, []).append(d)
+        for q, seen in enumerate(found):
+            first = seen[list(arms)[0]]
+            other = [name for name, v in seen.items() if not v <= first]
+            if other or len(first) > 1:
+                differ.setdefault(q, []).append({"base": len(first), "other": other})
         print(f"session {session + 1}: peak RSS, MB: {peaks}", flush=True)
     json.dump({"sessions": sessions, "times": times, "differ": differ}, open(out, "w"))
     report(times, differ, sessions, rounds)
@@ -94,11 +97,13 @@ def main():
 def one_session(arms, queries, data, rounds, rng, times):
     # ALONE: the arms' servers run one after the other, so that each has the machine's memory to itself.
     if os.environ.get("ALONE") and len(arms) > 1:
-        differ, peaks = {}, {}
+        found, peaks = [{} for _ in queries], {}
         for name, binary in rng.sample(list(arms.items()), len(arms)):
-            found, peak = one_session({name: binary}, queries, data, rounds, rng, times)
+            seen, peak = one_session({name: binary}, queries, data, rounds, rng, times)
             peaks.update(peak)
-        return differ, peaks
+            for q, v in enumerate(seen):
+                found[q].update(v)
+        return found, peaks
     servers = []
     with tempfile.TemporaryDirectory() as root:
         try:
@@ -113,7 +118,7 @@ def one_session(arms, queries, data, rounds, rng, times):
                 columns = ["date_from_unix_date(CAST(EventDate AS INT)) AS EventDate" if c == "EventDate" else c
                            for c in columns]
                 s.prefix = f"WITH hits AS (SELECT {', '.join(columns)} FROM '{data}/*.parquet')\n"
-            differ = answers(servers, queries, list(arms)[0], rng)
+            found = answers(servers, queries, rng)
             for _ in range(rounds):
                 for q in rng.sample(range(len(queries)), len(queries)):
                     for s in rng.sample(servers, len(servers)):
@@ -127,23 +132,20 @@ def one_session(arms, queries, data, rounds, rng, times):
                 s.process.terminate()
             for s in servers:
                 s.process.wait(60)
-    return differ, peaks
+    return found, peaks
 
 
-def answers(servers, queries, base, rng):
-    """Warms every query up with 4 runs; the queries whose answers differ from the first arm's."""
-    differ = {}
-    for q, sql in enumerate(queries):
+def answers(servers, queries, rng):
+    """Warms every query up with 4 runs; the hashes of each server's answers to each query."""
+    found = []
+    for sql in queries:
         seen = {}
         for s in rng.sample(servers, len(servers)):
             for _ in range(4):
                 rows = sorted(json.dumps(r) for r in s.ask(sql)[1].get("rows", []))
                 seen.setdefault(s.name, set()).add(hashlib.sha256("\n".join(rows).encode()).hexdigest())
-        first = seen[base]
-        other = [name for name, v in seen.items() if not v <= first]
-        if other or len(first) > 1:
-            differ[q] = {"base": len(first), "other": other}
-    return differ
+        found.append(seen)
+    return found
 
 
 def report(times, differ, sessions, rounds):
