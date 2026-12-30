@@ -22,10 +22,8 @@ jobs:
           grep -n "arrow" Cargo.toml | head -30; sed -n 1,60p .github/actions/fetch-arrow-rs/action.yaml
       - name: Fetch Arrow where the fork expects it
         run: |
-          ref=$(grep -oE '[0-9a-f]{40}' fork/.github/actions/fetch-arrow-rs/action.yaml fork/.github/workflows/rust.yml | head -1 | grep -oE '[0-9a-f]{40}'); echo "arrow $ref"
-          path=$(grep -oE 'path = "[^"]*arrow[^"]*"' fork/Cargo.toml | head -1); echo "$path"
-          git clone -q https://github.com/contrastdata/contrast-arrow-rs contrast-arrow-rs; git -C contrast-arrow-rs checkout -q "$ref"
-          ln -s contrast-arrow-rs arrow-rs
+          ref=$(grep -oE 'ARROW_RS_REF: .*' fork/.github/actions/fetch-arrow-rs/action.yaml | cut -d' ' -f2); echo "$ref"
+          git clone --quiet --depth 1 --branch "$ref" https://github.com/contrastdata/contrast-arrow-rs.git arrow-rs
       - name: Build both
         run: |
           cd fork
