@@ -1,15 +1,18 @@
 //! Spread large exact counts over (group, value) pairs. A distinct accumulator
 //! sends all the values of a hot group to one task. The ordinary hash aggregate
 //! can split their merge across tasks, then count the surviving non-null values.
+//! The other aggregates of few groups are computed beside the pairs, from a scan
+//! of their own; those of many groups travel with the pairs.
 //! A listing scan first has its Parquet statistics here, after logical planning.
 //! Run before distribution enforcement so both aggregates get their exchanges.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Schema};
-use datafusion::common::Result;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::{JoinType, NullEquality, Result};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -22,8 +25,11 @@ use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFuncti
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, Literal, cast, is_not_null, lit,
 };
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::buffer::BufferExec;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -279,12 +285,20 @@ fn rewrite(
                     })
                 })
     };
+    // Beside few groups, the other aggregates cost less over a scan of their own, with a state
+    // for each group, than as states of each of the many pairs. A scan that filters is not
+    // repeated: it may cost more than the pairs do.
+    let apart = mixed && small_integer_key && files.file_source.filter().is_none();
     let null_free = keys.iter().chain([&col]).all(|key| {
         stats.column_statistics[key.index()].null_count == Precision::Exact(0)
             || unfiltered_null_free(key)
     });
-    if !concentrated && (!(small_integer_key || narrow) || mixed || !null_free) {
+    let carries = mixed && !apart;
+    if !concentrated && (!(small_integer_key || narrow) || carries || !null_free) {
         return Ok(None);
+    }
+    if apart {
+        return count_apart(last, partial, Arc::clone(value), rows, query_memory);
     }
     combine(last, partial, Arc::clone(value), rows, query_memory)
 }
@@ -365,6 +379,153 @@ fn add(
             .build()?,
     ));
     Ok(index)
+}
+
+/// The bytes that a partition of the aggregates beside a distinct count buffers of its groups
+/// while the pairs are counted.
+const BUFFERED_GROUPS: usize = 1 << 20;
+
+/// `input` with only the columns of `exprs`, and each of `exprs` over it.
+fn narrowed(
+    input: &Arc<dyn ExecutionPlan>,
+    exprs: Vec<PhysicalExprRef>,
+) -> Result<(Arc<dyn ExecutionPlan>, Vec<PhysicalExprRef>)> {
+    let used: BTreeSet<usize> = exprs
+        .iter()
+        .flat_map(collect_columns)
+        .map(|column| column.index())
+        .collect();
+    let schema = input.schema();
+    let columns = used
+        .iter()
+        .map(|&i| ProjectionExpr::new(column(&schema, i), schema.field(i).name().clone()));
+    let input = Arc::new(ProjectionExec::try_new(columns, Arc::clone(input))?);
+    let exprs = exprs
+        .into_iter()
+        .map(|expr| {
+            expr.transform(|node| {
+                Ok(match node.downcast_ref::<Column>() {
+                    Some(column) => {
+                        let index = used.range(..column.index()).count();
+                        Transformed::yes(Arc::new(Column::new(column.name(), index)) as _)
+                    }
+                    None => Transformed::no(node),
+                })
+            })
+            .data()
+        })
+        .collect::<Result<_>>()?;
+    Ok((input, exprs))
+}
+
+/// `last` as the join of two aggregations, each over a scan of its own: one counts the distinct
+/// `value`s from their pairs with the groups, as in [`combine`], and one computes the other
+/// aggregates. Each has one row for each group.
+fn count_apart(
+    last: &AggregateExec,
+    partial: &AggregateExec,
+    value: PhysicalExprRef,
+    rows: usize,
+    query_memory: Option<u64>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let groups = partial.group_expr().expr();
+    let n = groups.len();
+    // As in `combine`, but the pairs hold no states.
+    let pair_bytes = (n + 1) * size_of::<u64>();
+    if query_memory.is_some_and(|limit| rows.saturating_mul(pair_bytes) as u64 > limit) {
+        return Ok(None);
+    }
+    let named = |exprs: &[PhysicalExprRef]| -> Vec<_> {
+        let names = groups.iter().map(|(_, name)| name.clone());
+        exprs.iter().cloned().zip(names).collect()
+    };
+    let keys = || groups.iter().map(|(key, _)| Arc::clone(key));
+
+    let (input, mut exprs) = narrowed(partial.input(), keys().chain([value]).collect())?;
+    let mut pair = named(&exprs);
+    pair.extend(
+        exprs
+            .pop()
+            .map(|value| (value, "__distinct_key".to_string())),
+    );
+    let pairs = aggregate(input, PhysicalGroupBy::new_single(pair), vec![])?;
+    let mut count = vec![];
+    add(&mut count, &pairs, count_udaf(), column(&pairs.schema(), n))?;
+    let counted = aggregate(pairs, partial.group_expr().as_final(), count)?;
+
+    let others: Vec<_> = partial
+        .aggr_expr()
+        .iter()
+        .filter(|expr| !expr.is_distinct())
+        .collect();
+    if others.iter().any(|expr| !expr.order_bys().is_empty()) {
+        return Ok(None);
+    }
+    let args = others.iter().map(|expr| expr.expressions());
+    let used = keys().chain(args.flatten()).collect();
+    let (input, exprs) = narrowed(partial.input(), used)?;
+    let (keys, mut args) = exprs.split_at(n);
+    let mut aggregates = vec![];
+    for expr in others {
+        let (own, rest) = args.split_at(expr.expressions().len());
+        args = rest;
+        let Some(expr) = expr.with_new_expressions(own.to_vec(), vec![]) else {
+            return Ok(None);
+        };
+        aggregates.push(Arc::new(expr));
+    }
+    let rest = aggregate(input, PhysicalGroupBy::new_single(named(keys)), aggregates)?;
+    // Both sides start at once.
+    let rest = Arc::new(BufferExec::new(rest, BUFFERED_GROUPS));
+
+    let on = (0..n)
+        .map(|i| (column(&counted.schema(), i), column(&rest.schema(), i)))
+        .collect();
+    // Both sides have every group. Joining for each of `rest` rather than for those of both keeps
+    // the join from filtering a scan by the groups of the other, which are all of its groups.
+    let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+        counted,
+        rest,
+        on,
+        None,
+        &JoinType::Right,
+        None,
+        PartitionMode::Partitioned,
+        NullEquality::NullEqualsNull,
+        false,
+    )?);
+    let schema = join.schema();
+    let out = last.schema();
+    // The join has the groups and the count, then the groups again and the other aggregates.
+    let count = column(&schema, n);
+    let mut projected: Vec<_> = (0..n)
+        .map(|i| ProjectionExpr::new(column(&schema, n + 1 + i), out.field(i).name().clone()))
+        .collect();
+    let mut next = 2 * n + 1;
+    for expr in partial.aggr_expr() {
+        let result = if expr.is_distinct() {
+            counted_or_zero(Arc::clone(&count))?
+        } else {
+            next += 1;
+            column(&schema, next - 1)
+        };
+        projected.push(ProjectionExpr::new(result, expr.name().to_owned()));
+    }
+    let projected = ProjectionExec::try_new(projected, join)?;
+    if projected.schema() != out {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(projected)))
+}
+
+/// `count`, which every group has though its field is nullable. This is a native expression: a
+/// scalar UDF under a top-k would make automatic parallelism keep the full exchange width.
+fn counted_or_zero(count: PhysicalExprRef) -> Result<PhysicalExprRef> {
+    Ok(Arc::new(CaseExpr::try_new(
+        None,
+        vec![(is_not_null(Arc::clone(&count))?, count)],
+        Some(lit(0i64)),
+    )?))
 }
 
 fn combine(
@@ -450,14 +611,8 @@ fn combine(
     for (expr, index) in partial.aggr_expr().iter().zip(outputs) {
         let mut result = column(&schema, index);
         if !expr.is_distinct() && expr.fun().inner().is::<Count>() {
-            // Every group has a count, but SUM's field is nullable. Use
-            // a native expression here. A scalar UDF under a top-k would
-            // make automatic parallelism keep the full exchange width.
-            result = Arc::new(CaseExpr::try_new(
-                None,
-                vec![(is_not_null(Arc::clone(&result))?, result)],
-                Some(lit(0i64)),
-            )?);
+            // A sum of counts.
+            result = counted_or_zero(result)?;
         } else if expr.fun().inner().is::<Avg>() || expr.fun().inner().is::<SparkAvg>() {
             let count = column(&schema, index + 1);
             let valid = Arc::new(BinaryExpr::new(Arc::clone(&count), Operator::Gt, lit(0i64)));
@@ -482,6 +637,7 @@ mod tests {
     use datafusion::arrow::array::{Int16Array, Int32Array, Int64Array};
     use datafusion::arrow::datatypes::Field;
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::common::{ScalarValue, Statistics, assert_batches_sorted_eq};
     use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::memory::MemorySourceConfig;
@@ -588,25 +744,34 @@ mod tests {
             .ok_or_else(|| {
                 datafusion::common::internal_datafusion_err!("expected partial aggregate")
             })?;
-        let result =
-            combine(last, partial, column(&batch.schema(), 1), 10, None)?.ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("expected mixed rewrite")
-            })?;
-        assert_eq!(result.schema(), plan.schema());
-        let result = EnsureRequirements::new().optimize(result, &config())?;
-        let rows = collect(result, Arc::new(TaskContext::default())).await?;
-        assert_batches_sorted_eq!(
-            [
-                "+---+------+------+-----+-------+---------+",
-                "| g | rows | mean | ids | total | present |",
-                "+---+------+------+-----+-------+---------+",
-                "|   | 2    | 1.0  | 1   | 2     | 2       |",
-                "| 1 | 6    | 2.5  | 1   | 10    | 4       |",
-                "| 2 | 2    |      | 0   |       | 0       |",
-                "+---+------+------+-----+-------+---------+",
-            ],
-            &rows
-        );
+        type Rewrite = fn(
+            &AggregateExec,
+            &AggregateExec,
+            PhysicalExprRef,
+            usize,
+            Option<u64>,
+        ) -> Result<Option<Arc<dyn ExecutionPlan>>>;
+        for rewrite in [combine as Rewrite, count_apart as Rewrite] {
+            let result =
+                rewrite(last, partial, column(&batch.schema(), 1), 10, None)?.ok_or_else(|| {
+                    datafusion::common::internal_datafusion_err!("expected mixed rewrite")
+                })?;
+            assert_eq!(result.schema(), plan.schema());
+            let result = EnsureRequirements::new().optimize(result, &config())?;
+            let rows = collect(result, Arc::new(TaskContext::default())).await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+---+------+------+-----+-------+---------+",
+                    "| g | rows | mean | ids | total | present |",
+                    "+---+------+------+-----+-------+---------+",
+                    "|   | 2    | 1.0  | 1   | 2     | 2       |",
+                    "| 1 | 6    | 2.5  | 1   | 10    | 4       |",
+                    "| 2 | 2    |      | 0   |       | 0       |",
+                    "+---+------+------+-----+-------+---------+",
+                ],
+                &rows
+            );
+        }
         Ok(())
     }
 
@@ -724,16 +889,47 @@ mod tests {
             scan(Precision::Inexact(32 << 20), 96 << 20, 1 << 20, false)?,
             scan(Precision::Exact(1 << 20), 4 << 20, 1 << 20, false)?,
             scan(rows, 1 << 20, 1 << 20, false)?,
-            scan(rows, 96 << 20, 32 << 20, true)?,
         ] {
             let optimized = rule.optimize(Arc::clone(&original), &config())?;
             assert!(Arc::ptr_eq(&original, &optimized));
         }
-        rule.query_memory = Some(1 << 30);
+        rule.query_memory = Some(1 << 28);
         assert!(Arc::ptr_eq(
             &large,
             &rule.optimize(Arc::clone(&large), &config())?
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn aggregates_beside_a_count_of_few_groups_have_a_scan_of_their_own() -> Result<()> {
+        let rule = ParallelDistinct {
+            scope: Arc::new(AutoDistinctRewrite::new(Deployment::SingleProcess)),
+            query_memory: None,
+        };
+        // Whether or not the grouping key is concentrated.
+        for key_bytes in [1 << 20, 32 << 20] {
+            let input = scan(Precision::Exact(32 << 20), 96 << 20, key_bytes, true)?;
+            let plan = rule.optimize(Arc::clone(&input), &config())?;
+            assert_eq!(plan.schema(), input.schema());
+            let mut joins = vec![];
+            let mut scanned = vec![];
+            plan.apply(|node| {
+                if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                    joins.push((*join.join_type(), join.right().is::<BufferExec>()));
+                }
+                // The columns that each side takes of the scan.
+                if let Some(projection) = node.downcast_ref::<ProjectionExec>()
+                    && projection.input().is::<ProjectionExec>()
+                {
+                    let names = projection.expr().iter().map(|expr| expr.alias.clone());
+                    scanned.push(names.collect::<Vec<_>>());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            assert_eq!(joins, [(JoinType::Right, true)]);
+            assert_eq!(scanned, [["k", "v"], ["k", "x"]]);
+        }
         Ok(())
     }
 

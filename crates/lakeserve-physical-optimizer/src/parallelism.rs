@@ -2,6 +2,7 @@
 //! splitting and hash distribution must see the same target. Leave the
 //! session and the runner's accounting of the machine's cores alone.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use datafusion::arrow::datatypes::DataType;
@@ -17,12 +18,13 @@ use datafusion::functions_aggregate::average::Avg;
 use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::min_max::{Max, Min};
 use datafusion::functions_aggregate::sum::Sum;
-use datafusion::physical_expr::expressions::{CastExpr, TryCastExpr};
+use datafusion::physical_expr::expressions::{CastExpr, Column, TryCastExpr};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::filter::FilterExec;
@@ -159,8 +161,25 @@ fn makes_strings(data_type: &DataType) -> bool {
         || matches!(data_type, DataType::Boolean | DataType::Null))
 }
 
-/// Accept only reductions over bounded inputs. A semi or anti join cannot
-/// multiply its probe rows. Both sides must qualify and receive the same
+/// Whether `join` finds each row of its right side at most one of its left, whose groups by the
+/// join's keys the left side has a row each of.
+fn joins_groups(join: &HashJoinExec) -> bool {
+    let Some(aggregate) = join.left().downcast_ref::<AggregateExec>() else {
+        return false;
+    };
+    let keys: HashSet<usize> = join
+        .on()
+        .iter()
+        .filter_map(|(key, _)| Some(key.downcast_ref::<Column>()?.index()))
+        .collect();
+    *join.join_type() == JoinType::Right
+        && aggregate.mode() == &AggregateMode::FinalPartitioned
+        && aggregate.group_expr().is_single()
+        && (0..aggregate.group_expr().expr().len()).all(|group| keys.contains(&group))
+}
+
+/// Accept only reductions over bounded inputs. A semi or anti join, or one with
+/// the groups of an aggregate by its keys, cannot multiply its probe rows. Both sides must qualify and receive the same
 /// target. A general join, a full sort, an explicit repartition, a writer
 /// or an unfamiliar operator leaves the whole plan unchanged.
 pub(super) fn scan_target(
@@ -211,16 +230,17 @@ pub(super) fn scan_target(
             } else if let Some(join) = node.downcast_ref::<HashJoinExec>() {
                 // Residual conditions and matching nulls can require many
                 // comparisons for each probe, even with bounded output.
-                if *join.partition_mode() != PartitionMode::Partitioned
-                    || join.filter().is_some()
-                    || join.null_equality() != NullEquality::NullEqualsNothing
-                    || !matches!(
+                let reduction = join.null_equality() == NullEquality::NullEqualsNothing
+                    && matches!(
                         join.join_type(),
                         JoinType::LeftSemi
                             | JoinType::RightSemi
                             | JoinType::LeftAnti
                             | JoinType::RightAnti
-                    )
+                    );
+                if *join.partition_mode() != PartitionMode::Partitioned
+                    || join.filter().is_some()
+                    || !(reduction || joins_groups(join))
                 {
                     return Ok(TreeNodeRecursion::Stop);
                 }
@@ -233,6 +253,7 @@ pub(super) fn scan_target(
                 || node.is::<GlobalLimitExec>()
                 || node.is::<LocalLimitExec>()
                 || node.is::<OutputRequirementExec>()
+                || node.is::<BufferExec>()
                 || (prepared
                     && (node.is::<CoalescePartitionsExec>()
                         || node.is::<SortPreservingMergeExec>()
