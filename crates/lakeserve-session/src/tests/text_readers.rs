@@ -141,10 +141,12 @@ async fn structs_are_read_as_in_spark() -> Result<()> {
         if texts.is_empty() {
             continue;
         }
-        // The day can end between the two.
-        let mut days = read(&tables, "current_date()", &[""]).await?;
+        // The day in the time zone that `read` sets, where `current_date()` would be the day in
+        // the one of `tables`. It can end between the two.
+        let today = "CAST(current_timestamp() AS DATE)";
+        let mut days = read(&tables, today, &[""]).await?;
         let values = read(&tables, call, &texts).await;
-        days.extend(read(&tables, "current_date()", &[""]).await?);
+        days.extend(read(&tables, today, &[""]).await?);
         match values {
             Ok(values) => {
                 for ((text, expected), value) in passing.iter().zip(values) {
