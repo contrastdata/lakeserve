@@ -24,6 +24,7 @@ use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource,
 };
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
@@ -34,12 +35,14 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use lakeserve_common_datafusion::scan::{
-    FileBounds, RequiredRowSelection, ScanPart, parquet_scan, read_columns, steered,
+    FileBounds, Parts, RequiredRowSelection, ScanPart, parquet_scan, read_columns, steered,
 };
 use lakeserve_common_datafusion::schema_evolution::{file_field_of, widens_exactly};
 
+use super::work::Recorded;
 use super::{
-    FilePages, PageLayout, chosen, footers, page_layouts, part_plans, plan_each, reads_in_any_order,
+    FilePages, MIN_PART_BYTES, PageLayout, chosen, finer, footers, page_layouts, part_plans,
+    plan_each, reads_in_any_order,
 };
 
 /// A Parquet scan that a top-N reads directly.
@@ -368,7 +371,7 @@ impl TopNScan {
         runtime: &RuntimeEnv,
         cores: usize,
         parts: usize,
-    ) -> Option<Arc<dyn ExecutionPlan>> {
+    ) -> Option<Parts> {
         let (config, source) = parquet_scan(&self.scan)?;
         if !reads_in_any_order(config) || config.file_groups.iter().any(chosen) {
             return None;
@@ -392,6 +395,8 @@ impl TopNScan {
                 return None;
             }
         };
+        // Before the layouts, so that a chunk located meanwhile counts as new.
+        let located = ParquetMetaData::learned_column_chunks();
         let pages = FilePages::of_scan(config, source);
         let schema = Arc::clone(file_schema);
         let layouts: Vec<Arc<PageLayout>> =
@@ -406,18 +411,37 @@ impl TopNScan {
             ordered_by: self.ordered_by.clone(),
             read: self.read.clone(),
             descending: self.descending,
-            parts,
         };
+        // The parts of a file without the bounds of its pages have the bounds of the file: they
+        // only spread its work, as those of any other scan do.
+        let spread = (config.object_store_url == ObjectStoreUrl::local_filesystem())
+            .then(|| {
+                finer(
+                    &files,
+                    &of_file,
+                    &footers,
+                    &layouts,
+                    &Recorded::default(),
+                    cores,
+                    0,
+                )
+            })
+            .flatten();
         let ranges = files
             .iter()
             .zip(of_file)
-            .map(|(&file, object)| {
+            .enumerate()
+            .map(|(index, (&file, object))| {
                 let (footer, layout) = (&footers[object], &layouts[object]);
-                (file.clone(), Arc::clone(footer), Arc::clone(layout))
+                let count = match has_page_bounds(footer) {
+                    true => parts,
+                    false => spread.as_ref().map_or(1, |counts| counts[index]),
+                };
+                (file.clone(), Arc::clone(footer), Arc::clone(layout), count)
             })
             .collect();
-        let planned = plan_each(ranges, cores, move |(file, footer, layout)| {
-            planner.parts_of(file, footer, layout)
+        let planned = plan_each(ranges, cores, move |(file, footer, layout, count)| {
+            planner.parts_of(file, footer, layout, *count)
         })
         .await
         .ok()?;
@@ -448,10 +472,12 @@ impl TopNScan {
         for (index, part) in in_parts.into_iter().enumerate() {
             groups[index % partitions].push(part);
         }
-        let config = FileScanConfigBuilder::from(config.clone())
-            .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
-            .build();
-        Some(DataSourceExec::from_data_source(config))
+        Some(Parts {
+            groups: Some(groups.into_iter().map(FileGroup::new).collect()),
+            pruned: false,
+            located: (layouts.iter().any(|layout| layout.learns)).then_some(located),
+            unrecorded: None,
+        })
     }
 
     /// The bound of the leading column of `part` that its first row in the top-N's order may
@@ -549,7 +575,6 @@ struct FileParts {
     ordered_by: Vec<usize>,
     read: Vec<usize>,
     descending: bool,
-    parts: usize,
 }
 
 impl FileParts {
@@ -562,15 +587,17 @@ impl FileParts {
         file: &PartitionedFile,
         footer: &ParquetMetaData,
         layout: &PageLayout,
+        parts: usize,
     ) -> (Vec<PartitionedFile>, usize) {
         let plans: Vec<ParquetAccessPlan> = part_plans(
             footer.row_groups(),
             file.range.as_ref(),
-            self.parts,
+            parts,
             &layout.kept,
             &layout.starts,
             false,
             false,
+            MIN_PART_BYTES,
         )
         .into_iter()
         .filter(|plan| plan.row_group_index_iter().next().is_some())
@@ -764,6 +791,13 @@ struct Page {
     bounds: Option<(ScalarValue, ScalarValue)>,
 }
 
+/// Whether the file with footer `footer` has a page index with the bounds of its pages.
+fn has_page_bounds(footer: &ParquetMetaData) -> bool {
+    footer.page_index().is_some_and(|page_index| {
+        page_index.has_column_indexes() && page_index.has_offset_indexes()
+    })
+}
+
 impl ColumnPages {
     /// The pages of the `row_groups` of a file with footer `footer` of each of the table
     /// `columns` of `table_schema` that the file has page statistics of. A file column of
@@ -774,6 +808,9 @@ impl ColumnPages {
         columns: &[usize],
         row_groups: &HashSet<usize>,
     ) -> Vec<Self> {
+        if !has_page_bounds(footer) {
+            return vec![];
+        }
         let parquet_schema = footer.file_metadata().schema_descr();
         let Ok(file_schema) =
             parquet_to_arrow_schema(parquet_schema, footer.file_metadata().key_value_metadata())
@@ -807,9 +844,7 @@ impl ColumnPages {
         field: &Field,
         row_groups: &HashSet<usize>,
     ) -> Option<HashMap<usize, Option<Vec<Page>>>> {
-        let page_index = footer.page_index().filter(|page_index| {
-            page_index.has_column_indexes() && page_index.has_offset_indexes()
-        })?;
+        let page_index = footer.page_index()?;
         let page_index = page_index.as_ref();
         let parquet_schema = footer.file_metadata().schema_descr();
         // The file's column as the scan reads it. Casting page endpoints need not preserve their

@@ -79,15 +79,14 @@ impl RuntimeJobRunner {
             loop {
                 tokio::select! {
                     () = sender.closed() => break,
-                    batch = stream.next() => match batch {
-                        Some(batch) => {
-                            let failed = batch.is_err();
-                            if sender.send(batch).await.is_err() || failed {
-                                break;
-                            }
+                    batch = stream.next() => {
+                        // The end is sent as well, so that the reader does not wait for the plan
+                        // to be freed, which takes longer the more partitions it ran in.
+                        let last = !matches!(batch, Some(Ok(_)));
+                        if sender.send(batch).await.is_err() || last {
+                            break;
                         }
-                        None => break,
-                    },
+                    }
                 }
             }
         });
@@ -206,7 +205,8 @@ impl<T> Drop for AbortOnDrop<T> {
 /// and dropping it aborts the task, which drops the plan's stream at its next yield.
 struct PolledStream {
     schema: SchemaRef,
-    receiver: mpsc::Receiver<Result<RecordBatch>>,
+    /// What the task polls, with the `None` at the end of the stream.
+    receiver: mpsc::Receiver<Option<Result<RecordBatch>>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -214,10 +214,20 @@ impl Stream for PolledStream {
     type Item = Result<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(batch) = ready!(self.receiver.poll_recv(cx)) {
-            return Poll::Ready(Some(batch));
+        if self.task.is_none() {
+            return Poll::Ready(None);
         }
-        // The channel also closes when the task panics, which must not read as the stream's end.
+        match ready!(self.receiver.poll_recv(cx)) {
+            Some(Some(batch)) => return Poll::Ready(Some(batch)),
+            // The task only has the plan left to drop.
+            Some(None) => {
+                self.task = None;
+                return Poll::Ready(None);
+            }
+            None => {}
+        }
+        // The channel closes without the end when the task fails or panics, which must not read as
+        // the stream's end.
         let Some(task) = self.task.as_mut() else {
             return Poll::Ready(None);
         };
@@ -242,5 +252,78 @@ impl Drop for PolledStream {
         if let Some(task) = &self.task {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use datafusion::arrow::array::{ArrayRef, Int32Array};
+
+    use super::*;
+
+    struct NoJobs;
+
+    impl SessionJobRunnerFactory for NoJobs {
+        fn create(&self, _session_id: String) -> SessionResult<Box<dyn JobRunner>> {
+            let runner = lakeserve_execution::job_runner::LocalJobRunner::new(String::new());
+            Ok(Box::new(runner))
+        }
+    }
+
+    /// Dropped only once it is told to, as a plan of many partitions takes a while.
+    struct Plan(std::sync::mpsc::Receiver<()>);
+
+    impl Drop for Plan {
+        fn drop(&mut self) {
+            let _ = self.0.recv();
+        }
+    }
+
+    /// Holds its plan until it is dropped, not until its end.
+    struct Rows {
+        batches: Vec<RecordBatch>,
+        schema: SchemaRef,
+        _plan: Plan,
+    }
+
+    impl Stream for Rows {
+        type Item = Result<RecordBatch>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.batches.pop().map(Ok))
+        }
+    }
+
+    impl RecordBatchStream for Rows {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.schema)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_ends_before_its_plan_is_dropped() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let runner = RuntimeJobRunner {
+            inner: NoJobs.create(String::new()).unwrap().into(),
+            runtime: runtime.handle().clone(),
+        };
+        let column: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let batch = RecordBatch::try_from_iter([("a", column)]).unwrap();
+        let (drop_plan, dropped) = std::sync::mpsc::channel();
+        let rows = Rows {
+            schema: batch.schema(),
+            batches: vec![batch],
+            _plan: Plan(dropped),
+        };
+        let mut stream = runner.polled_on_runtime(Box::pin(rows));
+        assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+        drop_plan.send(()).unwrap();
+        runtime.shutdown_background();
     }
 }

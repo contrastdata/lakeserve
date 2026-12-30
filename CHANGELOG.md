@@ -950,6 +950,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   read fetched and decompressed the whole chunk. They were kept from the fourth read. A repeated
   `SELECT *` with a `LIMIT` over filtered rows is fast from its third run rather than its fifth.
 
+- Local Parquet files without a page index are read in parts, as files with one are, once a scan
+  has read their columns whole: it notes where their pages are. Scans on many cores are cut
+  by the work that their rows take, so that one large file no longer keeps a query waiting.
+
+- Short queries on machines with many cores start faster: each partition of a merge, an exchange
+  or an aggregation is set up in its own task, not one after another.
+
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
   used to miss the cache on every run. Different time zones still get separate results.

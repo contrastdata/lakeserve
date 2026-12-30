@@ -7,8 +7,8 @@ use bytes::Bytes;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{
-    CachedParquetFileReaderFactory, ParquetFileMetrics, ParquetFilePrefetch, ParquetFileReader,
-    ParquetFileReaderFactory, ParquetRowSelection, PrefetchReach, ScanStop,
+    CachedParquetFileReaderFactory, ParquetFilePrefetch, ParquetFileReader,
+    ParquetFileReaderFactory, ParquetReadMetrics, ParquetRowSelection, PrefetchReach, ScanStop,
 };
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::cache::condition_cache::ConditionCache;
@@ -236,7 +236,7 @@ impl ParquetFileReaderFactory for PrefetchingReaderFactory {
         metrics: &ExecutionPlanMetricsSet,
     ) -> datafusion::common::Result<Box<dyn AsyncFileReader + Send>> {
         let location = partitioned_file.object_meta.location.clone();
-        let file_metrics = ParquetFileMetrics::new(partition_index, location.as_ref(), metrics);
+        let file_metrics = ParquetReadMetrics::new(partition_index, location.as_ref(), metrics);
         let object_meta = partitioned_file.object_meta.clone();
         let store = Arc::new(
             self.store_for(&partitioned_file)
@@ -571,7 +571,7 @@ mod tests {
             "memory://test".to_string(),
         ));
         let metrics = ExecutionPlanMetricsSet::new();
-        let file_metrics = ParquetFileMetrics::new(0, path.as_ref(), &metrics);
+        let file_metrics = ParquetReadMetrics::new(0, path.as_ref(), &metrics);
         let scanned = file_metrics.bytes_scanned.clone();
         let inner = ParquetFileReader::new(
             file_metrics,

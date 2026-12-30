@@ -7,6 +7,7 @@
 //! [`top_n`].
 
 mod top_n;
+mod work;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -21,7 +22,7 @@ use datafusion::datasource::listing::{FileRange, PartitionedFile};
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{
     PagePruningAccessPlanFilter, ParquetAccessPlan, ParquetFileMetrics, ParquetRowSelection,
-    RowGroupAccess, RowGroupAccessPlanFilter, apply_file_schema_type_coercions,
+    RowGroupAccess, RowGroupAccessPlanFilter, apply_file_schema_type_coercions, condition_hash,
 };
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
@@ -31,7 +32,9 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
-use datafusion::parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, RowGroupMetaData};
+use datafusion::parquet::file::metadata::{
+    ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, RowGroupMetaData,
+};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::simplifier::PhysicalExprSimplifier;
@@ -55,7 +58,9 @@ use lakeserve_common_datafusion::scan::{
 };
 use lakeserve_iceberg::physical_plan::{IcebergReadFilesExec, ReadOverlap};
 use lakeserve_memory::detached;
+use top_n::TopNScan;
 pub(crate) use top_n::{FilteredTopN, filtered_top_n, uses_index_bounds};
+use work::{Recorded, RowWork, finer, may_be_finer};
 
 /// The most parts a file range is read in on fewer cores than this; on more, a part per core.
 const MAX_READ_PARTS: usize = 8;
@@ -66,6 +71,15 @@ const UNINDEXED_CORES_PER_RANGE: usize = 4;
 /// The fewest compressed bytes of row groups in a part: several pages of each column, since the
 /// parts on both sides of a slice's edge decode the pages there.
 const MIN_PART_BYTES: u128 = 8 << 20;
+
+/// The same where the pages of the columns that the scan reads are known, and its cost asks for
+/// more parts than that ([`work::finer`]): only the pages at their edges are decoded twice.
+const MIN_LOCATED_PART_BYTES: u128 = 1 << 20;
+
+/// A column chunk of at most as many bytes, a page or two, is read whole by each part of its row
+/// group about as fast as by one: whether its pages are known decides nothing. A scan may never
+/// learn them, as of a column that holds one value in the file, which it does not read.
+const SMALL_CHUNK_BYTES: i64 = 64 << 10;
 
 /// The fewest bytes that a scan reading through a cache fetches from its store for its remote
 /// reads to overlap in more partitions: fewer take a round trip or two, which its streams
@@ -117,9 +131,11 @@ pub(crate) async fn scans_in_parts(
     let made_for = PartsFor {
         cores,
         largest_part,
+        top_n: None,
     };
+    let row_work = RowWork::of(&plan);
     let mut parted: Vec<_> = futures::future::join_all(scans.into_iter().map(|scan| async {
-        let parts = kept_or_planned(runtime, &scan, made_for).await?;
+        let parts = kept_or_planned(runtime, &scan, made_for, row_work.above(&scan)).await?;
         Some((scan, parts))
     }))
     .await
@@ -127,14 +143,11 @@ pub(crate) async fn scans_in_parts(
     .flatten()
     .collect();
     for scan in top_n::top_n_scans(&plan)? {
-        // The top-N's files first, then the parts of those it reads.
-        let selected = scan.select_files();
-        let scan = selected.as_ref().unwrap_or(&scan);
-        let parts = match top_n_parts >= 2 {
-            true => scan.in_parts(runtime, cores, top_n_parts).await,
-            false => None,
+        let made_for = PartsFor {
+            top_n: Some(top_n_parts),
+            ..made_for
         };
-        let Some(parts) = parts.or_else(|| selected.as_ref().map(|s| Arc::clone(s.scan()))) else {
+        let Some(parts) = kept_or_planned_top_n(runtime, &scan, made_for).await else {
             continue;
         };
         // Replace this merge's subtree only: another consumer of the scan may rely on its
@@ -168,11 +181,13 @@ async fn kept_or_planned(
     runtime: &RuntimeEnv,
     scan: &Arc<dyn ExecutionPlan>,
     made_for: PartsFor,
+    row_work: u32,
 ) -> Option<Arc<dyn ExecutionPlan>> {
     let (config, source) = parquet_scan(scan)?;
     let place = KeptParts::of(config);
     let groups = &config.file_groups;
-    if let Some(parts) = place.and_then(|place| place.get(groups, made_for)) {
+    let kept = place.and_then(|place| place.get(groups, made_for));
+    if let Some(parts) = kept.filter(|parts| !recorded_since(source, parts)) {
         return in_groups(config, source, parts);
     }
     // Which rows are kept is only known of files whose footers are.
@@ -186,12 +201,75 @@ async fn kept_or_planned(
     // that hold only such ranges would start and finish without rows.
     let kept = without_pruned_ranges(runtime, config, source, made_for.cores).await;
     let base = kept.as_ref().unwrap_or(groups);
-    let parts = scan_in_parts(runtime, config, source, base, made_for)
+    let mut parts = scan_in_parts(runtime, config, source, base, made_for, row_work)
         .await
         .unwrap_or(Parts {
-            groups: kept,
+            groups: None,
             pruned: false,
+            located: None,
+            unrecorded: None,
         });
+    parts.groups = parts.groups.or(kept);
+    if let Some(place) = place {
+        // What is kept outlives the query, so it is allocated for none.
+        detached(|| place.put(groups, made_for, &parts));
+    }
+    in_groups(config, source, parts)
+}
+
+/// Whether the condition cache now knows the filter of the scan of `source` on the file that it
+/// knew nothing of when `parts` were planned.
+fn recorded_since(source: &ParquetSource, parts: &Parts) -> bool {
+    let Some(key) = &parts.unrecorded else {
+        return false;
+    };
+    let cache = source
+        .parquet_file_reader_factory()
+        .and_then(|f| f.condition_cache());
+    cache.is_some_and(|cache| cache.get(key).is_some())
+}
+
+/// As [`kept_or_planned`], for the scan of a top-N.
+async fn kept_or_planned_top_n(
+    runtime: &RuntimeEnv,
+    top_n: &TopNScan,
+    made_for: PartsFor,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let (config, source) = parquet_scan(top_n.scan())?;
+    let place = KeptParts::of(config);
+    let groups = &config.file_groups;
+    if let Some(parts) = place.and_then(|place| place.get(groups, made_for)) {
+        return in_groups(config, source, parts);
+    }
+    // The top-N's files first, then the parts of those it reads.
+    let selected = top_n.select_files();
+    let top_n = selected.as_ref().unwrap_or(top_n);
+    let parts = match made_for.top_n {
+        Some(parts) if parts >= 2 => top_n.in_parts(runtime, made_for.cores, parts).await,
+        _ => None,
+    };
+    // The files may be read as planned because a footer could not be read, which may pass.
+    let place = place.filter(|_| {
+        parts.is_some()
+            || parquet_scan(top_n.scan()).is_some_and(|(config, _)| {
+                let files: Vec<_> = config
+                    .file_groups
+                    .iter()
+                    .flat_map(FileGroup::iter)
+                    .collect();
+                let (footers, _) = cached_footers(runtime, config, &files);
+                footers.iter().all(Option::is_some)
+            })
+    });
+    let parts = parts.unwrap_or_else(|| Parts {
+        groups: selected
+            .as_ref()
+            .and_then(|selected| parquet_scan(selected.scan()))
+            .map(|(config, _)| config.file_groups.clone()),
+        pruned: false,
+        located: None,
+        unrecorded: None,
+    });
     if let Some(place) = place {
         // What is kept outlives the query, so it is allocated for none.
         detached(|| place.put(groups, made_for, &parts));
@@ -738,12 +816,17 @@ async fn scan_in_parts(
     PartsFor {
         cores,
         largest_part,
+        ..
     }: PartsFor,
+    row_work: u32,
 ) -> Option<Parts> {
     if !reads_in_any_order(config) {
         return None;
     }
-    let split = split_of(groups, cores, largest_part)?;
+    let mut split = split_of(groups, cores, largest_part);
+    if split.is_none() && !may_be_finer(groups, cores) {
+        return None;
+    }
     let files: Vec<&PartitionedFile> = groups.iter().flat_map(FileGroup::iter).collect();
     let ranges = files.len();
     let (footers, of_file) = match footers(runtime, config, &files).await {
@@ -753,6 +836,8 @@ async fn scan_in_parts(
             return None;
         }
     };
+    // Before the layouts, so that a chunk located meanwhile counts as new.
+    let located = ParquetMetaData::learned_column_chunks();
     let layouts = page_layouts(
         FilePages::of_scan(config, source),
         read_columns(config),
@@ -762,6 +847,44 @@ async fn scan_in_parts(
     .await
     .ok()?;
     let pruned = files_prune_as_planned(source, &layouts);
+    // Remote files are read in fewer, larger requests than such parts would make.
+    let cut = |recorded: &Recorded| {
+        finer(
+            &files, &of_file, &footers, &layouts, recorded, cores, row_work,
+        )
+    };
+    let local = config.object_store_url == ObjectStoreUrl::local_filesystem();
+    let mut finer = local.then(|| cut(&Recorded::default())).flatten();
+    let mut unrecorded = None;
+    if local && (finer.is_some() || matches!(split, Some(Split::Packed(..)))) {
+        let recorded = Recorded::of(source, &files, &of_file, &layouts);
+        if let Some(Split::Packed(counts, _)) = &mut split {
+            for ((count, file), &object) in counts.iter_mut().zip(&files).zip(&of_file) {
+                *count = recorded.share(*count, file, object, &footers[object]);
+            }
+        }
+        finer = cut(&recorded);
+        unrecorded = recorded.missing;
+    }
+    let split = match (split, &finer) {
+        (Some(split), None) => split,
+        (None, Some(finer)) => Split::Packed(finer.clone(), groups.len()),
+        (Some(Split::Packed(counts, partitions)), Some(finer)) => {
+            let counts = counts.iter().zip(finer).map(|(&a, &b)| a.max(b)).collect();
+            Split::Packed(counts, partitions)
+        }
+        (Some(split @ Split::Spread(_)), Some(_)) => split,
+        (None, None) => {
+            let learns = layouts.iter().any(|layout| layout.learns);
+            // Read as planned, until the pages of its columns are known.
+            return learns.then_some(Parts {
+                groups: None,
+                pruned: false,
+                located: Some(located),
+                unrecorded: None,
+            });
+        }
+    };
     // Local files are read again cheaply, which the parts of a range without an offset index do.
     // Their parts give up reading whole chunks, which the caches of decoded pages serve: only a
     // scan of a few ranges for its cores gains more from them.
@@ -785,6 +908,10 @@ async fn scan_in_parts(
                 &layout.starts,
                 pruned,
                 rereads,
+                match finer {
+                    Some(_) => MIN_LOCATED_PART_BYTES,
+                    None => MIN_PART_BYTES,
+                },
             )
             .into_iter()
             .map(move |plan| (file, index, plan))
@@ -846,6 +973,8 @@ async fn scan_in_parts(
     Some(Parts {
         groups: Some(groups),
         pruned,
+        located: (layouts.iter().any(|layout| layout.learns)).then_some(located),
+        unrecorded,
     })
 }
 
@@ -951,10 +1080,15 @@ struct PageLayout {
     /// See [`kept_rows`]; `None` for every row group of a file that the scan's predicate was
     /// not adapted to.
     kept: Vec<Option<RowSelection>>,
+    /// What the condition cache knows the scan's filter on the file by.
+    condition: Option<u64>,
     /// Whether [`FilePages`] adapted the scan's predicate to the file.
     adapted: bool,
     /// See [`page_starts`].
     starts: Vec<Option<Vec<u128>>>,
+    /// Whether the pages of a column chunk that the scan reads are not known, but will be once
+    /// the chunk is read.
+    learns: bool,
 }
 
 /// The [`PageLayout`] of each of `footers`, for a scan that reads `columns` and keeps the rows
@@ -966,11 +1100,23 @@ async fn page_layouts(
     cores: usize,
 ) -> Result<Vec<PageLayout>> {
     plan_each(footers.to_vec(), cores, move |footer| {
-        let kept = pages.as_ref().and_then(|pages| kept_rows(pages, footer));
+        let adapted = pages.as_ref().and_then(|pages| pages.adapted(footer));
+        let condition = adapted
+            .as_ref()
+            .and_then(|(predicate, file)| condition_hash(predicate, file));
+        let kept = adapted.map(|(predicate, file)| kept_rows(&predicate, &file, footer));
+        let leaves = read_leaves(footer, columns.as_deref());
         PageLayout {
+            condition,
             adapted: kept.is_some(),
             kept: kept.unwrap_or_else(|| vec![None; footer.num_row_groups()]),
-            starts: page_starts(footer, columns.as_deref()),
+            starts: page_starts(footer, &leaves),
+            learns: (0..footer.num_row_groups()).any(|group| {
+                leaves.iter().any(|&leaf| {
+                    footer.learns_page_locations(group, leaf)
+                        && !is_small(footer.row_group(group).column(leaf))
+                })
+            }),
         }
     })
     .await
@@ -981,7 +1127,6 @@ async fn page_layouts(
 /// that the file's footer gives by the scan's expression adapter, which finds a table column in
 /// the file as the scan does (by field ID or name mapping, for Iceberg) and casts the file's
 /// type to the table's, so that the page index is read in the type the file stores.
-#[derive(Clone)]
 struct FilePages {
     predicate: Arc<dyn PhysicalExpr>,
     /// The scan's file schema, which the predicate is over.
@@ -1087,48 +1232,37 @@ impl FilePages {
             .ok()?;
         Some((predicate, file))
     }
-
-    /// The filter of the pages of the file with metadata `footer`, and the schema the file is
-    /// read as, which the filter finds a column's chunk in by the place of its name. `None` if
-    /// the predicate cannot be adapted to the file.
-    fn of_file(
-        &self,
-        footer: &ParquetMetaData,
-    ) -> Option<(PagePruningAccessPlanFilter, SchemaRef)> {
-        let (predicate, file) = self.adapted(footer)?;
-        Some((
-            PagePruningAccessPlanFilter::new(&predicate, Arc::clone(&file)),
-            file,
-        ))
-    }
 }
 
-/// The rows of each row group of a file with metadata `footer` that the scan's predicate keeps,
-/// as `pages` adapts it to the file and finds them from the file's page index; `None` for a row
-/// group it keeps whole, and for the file if the predicate cannot be adapted to it.
+/// The rows of each row group of a file with metadata `footer` that `predicate` keeps, which is
+/// the scan's as [`FilePages::adapted`] to the file and its schema `file`, as the file's page index
+/// tells; `None` for a row group it keeps whole.
 ///
 /// Unless the files prune their pages as planned (see [`files_prune_as_planned`]), this only
 /// places the parts' edges: each part prunes its pages again when it opens the file.
-fn kept_rows(pages: &FilePages, footer: &ParquetMetaData) -> Option<Vec<Option<RowSelection>>> {
-    let (filter, file_schema) = pages.of_file(footer)?;
+fn kept_rows(
+    predicate: &Arc<dyn PhysicalExpr>,
+    file: &SchemaRef,
+    footer: &ParquetMetaData,
+) -> Vec<Option<RowSelection>> {
+    // It finds a column's chunk in the file's schema by the place of its name.
+    let filter = PagePruningAccessPlanFilter::new(predicate, Arc::clone(file));
     let metrics = ParquetFileMetrics::new(0, "parts", &ExecutionPlanMetricsSet::new());
     let plan = filter.prune_plan_with_page_index(
         ParquetAccessPlan::new_all(footer.num_row_groups()),
-        &file_schema,
+        file,
         footer.file_metadata().schema_descr(),
         footer,
         &metrics,
     );
-    Some(
-        plan.inner()
-            .iter()
-            .map(|access| match access {
-                RowGroupAccess::Scan => None,
-                RowGroupAccess::Skip => Some(RowSelection::from(vec![])),
-                RowGroupAccess::Selection(selection) => Some(selection.clone()),
-            })
-            .collect(),
-    )
+    plan.inner()
+        .iter()
+        .map(|access| match access {
+            RowGroupAccess::Scan => None,
+            RowGroupAccess::Skip => Some(RowSelection::from(vec![])),
+            RowGroupAccess::Selection(selection) => Some(selection.clone()),
+        })
+        .collect()
 }
 
 /// The access plans of the parts of what `range` reads of a file with row groups `groups`, of
@@ -1137,11 +1271,12 @@ fn kept_rows(pages: &FilePages, footer: &ParquetMetaData) -> Option<Vec<Option<R
 ///
 /// Of the rows of the row groups whose first page is in the range, in order, up to `parts` parts
 /// read the slices of [`part_slices`]: the kept rows, and in one part the rows before and after
-/// them, which it prunes when it opens the file. Without an offset index on every column chunk, with which a
-/// reader reads some rows of a row group cheaply, one part reads the range whole, unless re-reading
-/// whole column chunks is cheap (`rereads`) and no column repeats; see [`slices_rows`]. If the
+/// them, which it prunes when it opens the file. Where the pages of the column chunks are not
+/// known, with which a reader reads some rows of a row group cheaply, one part reads the range
+/// whole, unless re-reading whole column chunks is cheap (`rereads`) and no column repeats; see
+/// [`slices_rows`]. If the
 /// files prune their pages as `kept` does (`pruned`), the parts read the kept rows only, and none
-/// the others.
+/// the others. A part has at least `least` compressed bytes of its row groups.
 fn part_plans(
     groups: &[RowGroupMetaData],
     range: Option<&FileRange>,
@@ -1150,8 +1285,9 @@ fn part_plans(
     pages: &[Option<Vec<u128>>],
     pruned: bool,
     rereads: bool,
+    least: u128,
 ) -> Vec<ParquetAccessPlan> {
-    let plans = plans_of_slices(groups, range, parts, kept, pages, pruned, rereads);
+    let plans = plans_of_slices(groups, range, parts, kept, pages, pruned, rereads, least);
     if !pruned {
         return plans;
     }
@@ -1196,18 +1332,19 @@ fn plans_of_slices(
     pages: &[Option<Vec<u128>>],
     pruned: bool,
     rereads: bool,
+    least: u128,
 ) -> Vec<ParquetAccessPlan> {
     let read = row_groups_in(groups, range);
     let rows = |index: usize| u128::try_from(groups[index].num_rows()).unwrap_or(0);
     let total: u128 = read.iter().map(|&index| rows(index)).sum();
-    if !slices_rows(groups, &read, rereads) || total == 0 {
+    if !slices_rows(groups, &read, pages, rereads) || total == 0 {
         let mut plan = vec![RowGroupAccess::Skip; groups.len()];
         for &index in &read {
             plan[index] = RowGroupAccess::Scan;
         }
         return vec![ParquetAccessPlan::new(plan)];
     }
-    part_slices(groups, &read, parts, kept, pages, !pruned)
+    part_slices(groups, &read, parts, kept, pages, !pruned, least)
         .into_iter()
         .map(|slices| {
             let mut plan = vec![RowGroupAccess::Skip; groups.len()];
@@ -1239,7 +1376,7 @@ fn plans_of_slices(
 /// ranges of their positions among those rows.
 ///
 /// The `kept` rows (all of a row group that keeps `None`) are split in equal slices, as many as
-/// they fill with the kept rows in [`MIN_PART_BYTES`] and at most `parts`, each from the first
+/// they fill with the kept rows in `least` bytes and at most `parts`, each from the first
 /// kept row of its share to the first of the next, so that no part reads past the kept rows.
 /// Edges move to the nearest row of `pages` at which the row group's widest column starts a page,
 /// so that the parts on its two sides do not both decode that page. A part beyond them reads the
@@ -1253,6 +1390,7 @@ fn part_slices(
     kept: &[Option<RowSelection>],
     pages: &[Option<Vec<u128>>],
     outside: bool,
+    least: u128,
 ) -> Vec<Vec<Range<u128>>> {
     let rows = |index: usize| u128::try_from(groups[index].num_rows()).unwrap_or(0);
     let kept_in = |index: usize| match kept.get(index) {
@@ -1274,7 +1412,7 @@ fn part_slices(
             size * weight / rows(index).max(1)
         })
         .sum();
-    let grid = (total * MIN_PART_BYTES).div_ceil(bytes.max(1)).max(1);
+    let grid = (total * least.max(1)).div_ceil(bytes.max(1)).max(1);
     // The row, of all the rows in order, of the `nth` kept row, and the row group it is in.
     let row_of = |nth: u128| {
         let (mut start, mut before) = (0, 0);
@@ -1304,6 +1442,9 @@ fn part_slices(
                 let Some(Some(starts)) = pages.get(index) else {
                     return row;
                 };
+                if starts.is_empty() {
+                    return row;
+                }
                 let nearest = starts
                     .iter()
                     .copied()
@@ -1351,37 +1492,50 @@ fn part_slices(
     parted
 }
 
-/// For each row group of the file with metadata `footer`, the rows at which the pages of its
-/// widest column of `columns` (all, if `None`) start, from its offset index; `None` for a row
-/// group without one.
-fn page_starts(footer: &ParquetMetaData, columns: Option<&[String]>) -> Vec<Option<Vec<u128>>> {
-    let groups = footer.num_row_groups();
-    let Some(page_index) = footer
-        .page_index()
-        .filter(|page_index| page_index.has_offset_indexes())
-    else {
-        return vec![None; groups];
-    };
+/// The leaf columns of the file with metadata `footer` that `columns` (all, if `None`) name.
+fn read_leaves(footer: &ParquetMetaData, columns: Option<&[String]>) -> Vec<usize> {
     let schema = footer.file_metadata().schema_descr();
-    let read = |leaf: usize| {
+    let read = |&leaf: &usize| {
         let name = schema.column(leaf).path().parts().first().cloned();
         columns.is_none_or(|columns| name.is_some_and(|name| columns.contains(&name)))
     };
-    (0..groups)
+    (0..schema.num_columns()).filter(read).collect()
+}
+
+/// For each row group of the file with metadata `footer`, the rows at which the pages of its
+/// widest column of `leaves` start (none if that is not known); `None` for a row group in which the
+/// pages of one of them are not known, neither from the file's offset index nor from an earlier read
+/// of the column chunk, unless the chunk is so small that each part may read it whole.
+fn page_starts(footer: &ParquetMetaData, leaves: &[usize]) -> Vec<Option<Vec<u128>>> {
+    (0..footer.num_row_groups())
         .map(|index| {
             let group = footer.row_group(index);
-            let widest = (0..group.num_columns())
-                .filter(|&leaf| read(leaf))
-                .max_by_key(|&leaf| group.column(leaf).compressed_size())?;
-            let locations = page_index.offset_index(index, widest)?.page_locations();
+            let size = |leaf: &usize| group.column(*leaf).compressed_size();
+            let located = |leaf: &usize| {
+                footer.offset_index(index, *leaf).is_some() || is_small(group.column(*leaf))
+            };
+            if !leaves.iter().all(located) {
+                return None;
+            }
+            let widest = leaves.iter().copied().max_by_key(size)?;
+            let Some(pages) = footer.offset_index(index, widest) else {
+                return Some(vec![]);
+            };
             Some(
-                locations
+                pages
+                    .page_locations()
                     .iter()
                     .map(|page| u128::try_from(page.first_row_index).unwrap_or(0))
                     .collect(),
             )
         })
         .collect()
+}
+
+/// Whether the parts of its row group may each read all of `chunk`: see [`SMALL_CHUNK_BYTES`].
+/// The pages of a repeated column do not tell which rows they hold.
+fn is_small(chunk: &ColumnChunkMetaData) -> bool {
+    chunk.compressed_size() <= SMALL_CHUNK_BYTES && chunk.column_descr().max_rep_level() == 0
 }
 
 /// The position in its row group of the `nth` row that `selection` selects.
@@ -1413,13 +1567,21 @@ fn row_groups_in(groups: &[RowGroupMetaData], range: Option<&FileRange>) -> Vec<
         .collect()
 }
 
-/// Whether parts may read slices of the rows of the row groups `read` of `groups`: with an offset
-/// index on every column chunk, a part reads only the pages of its rows. Without one, each part
-/// reads the column chunks whole, which `rereads` says is cheap, as from a local disk, and skips
-/// the pages before its rows by their headers, without decompressing them, where no column
-/// repeats: a page's values are then its rows.
-fn slices_rows(groups: &[RowGroupMetaData], read: &[usize], rereads: bool) -> bool {
+/// Whether parts may read slices of the rows of the row groups `read` of `groups`: where the pages
+/// of the columns are known, by the file's offset index or by `pages` (see [`page_starts`]), a part
+/// reads only those of its rows. Elsewhere, each part reads the column chunks whole, which
+/// `rereads` says is cheap, as from a local disk, and skips the pages before its rows by their
+/// headers, without decompressing them, where no column repeats: a page's values are then its rows.
+fn slices_rows(
+    groups: &[RowGroupMetaData],
+    read: &[usize],
+    pages: &[Option<Vec<u128>>],
+    rereads: bool,
+) -> bool {
     has_offset_indexes(groups, read)
+        || read
+            .iter()
+            .all(|&index| pages.get(index).is_some_and(Option::is_some))
         || rereads
             && read.iter().all(|&index| {
                 groups[index]

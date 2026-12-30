@@ -55,8 +55,8 @@ const FIRST_READ_ROWS: usize = 2;
 /// A batch read this often recently is kept, however much the others take.
 const KEEP_AT: u64 = 2;
 /// Likewise a batch of which each read needs less than a [`SPARSE`]th of the rows, as when a
-/// top-k picks single rows of every column, unless each such read has to fetch the column's whole
-/// chunk, next to which decoding the batch costs little. A scan that skips the parts of a file in
+/// top-k picks single rows of every column, unless the file has no offset index: such a read has to
+/// fetch the column's whole chunk, at least once, next to which decoding the batch costs little. A scan that skips the parts of a file in
 /// which its filter matched no row reads at least 256 rows of a batch: it reads the same again
 /// next time.
 const KEEP_SPARSE_AT: u64 = 4;
@@ -279,6 +279,36 @@ impl FileBatches {
     }
 }
 
+/// The recent reads after which a batch is kept of which a read needs `rows` rows.
+fn keep_at(key: &BatchKey, rows: usize, whole_chunk: bool) -> u64 {
+    if rows < key.batch_size / SPARSE && !whole_chunk {
+        KEEP_SPARSE_AT
+    } else {
+        KEEP_AT
+    }
+}
+
+impl FileBatches {
+    /// Whether the batch under `key`, whose hash is `hash`, is to be kept at the next read of
+    /// `rows` of its rows.
+    fn keeps_next(&self, key: &BatchKey, hash: u64, rows: usize, keep_at: u64) -> bool {
+        let Self { batches, .. } = self;
+        let now = batches.now();
+        let capacity = batches.batches.capacity();
+        let free = capacity / FREE_SHARE;
+        capacity > 0
+            && match batches.history.reads(hash, now) {
+                Some(reads) => {
+                    reads.count + 1 >= keep_at && batches.batches.has_room(free, reads, now)
+                }
+                None => {
+                    rows >= key.batch_size / FIRST_READ_ROWS
+                        && batches.batches.has_room_for_first(free)
+                }
+            }
+    }
+}
+
 impl ArrayCache for FileBatches {
     fn get(&self, key: &BatchKey) -> Option<ArrayRef> {
         let Self { batches, .. } = self;
@@ -315,25 +345,9 @@ impl ArrayCache for FileBatches {
 
     fn wants(&self, key: &BatchKey, rows: usize, whole_chunk: bool) -> bool {
         let Self { batches, .. } = self;
-        let keep_at = if rows < key.batch_size / SPARSE && !whole_chunk {
-            KEEP_SPARSE_AT
-        } else {
-            KEEP_AT
-        };
+        let keep_at = keep_at(key, rows, whole_chunk);
         let hash = self.key(key).hash64();
-        let now = batches.now();
-        let capacity = batches.batches.capacity();
-        let free = capacity / FREE_SHARE;
-        let wanted = capacity > 0
-            && match batches.history.reads(hash, now) {
-                Some(reads) => {
-                    reads.count + 1 >= keep_at && batches.batches.has_room(free, reads, now)
-                }
-                None => {
-                    rows >= key.batch_size / FIRST_READ_ROWS
-                        && batches.batches.has_room_for_first(free)
-                }
-            };
+        let wanted = self.keeps_next(key, hash, rows, keep_at);
         // If it is wanted, the read that decodes it offers it, and is counted then.
         if !wanted {
             let bytes = key.batch_size as u64 * TYPICAL_VALUE_BYTES;
@@ -343,6 +357,13 @@ impl ArrayCache for FileBatches {
             });
         }
         wanted
+    }
+
+    fn will_want(&self, key: &BatchKey, rows: usize, whole_chunk: bool) -> bool {
+        let kept = self.key(key);
+        let hash = kept.hash64();
+        self.keeps_next(key, hash, rows, keep_at(key, rows, whole_chunk))
+            && !self.batches.batches.contains(&kept, hash)
     }
 
     fn offer(&self, key: &BatchKey, batch: &ArrayRef) {
@@ -1264,9 +1285,18 @@ mod tests {
         let file = DecodedBatches::new(64 << 20).unwrap().file(1);
         let wanted = (0..KEEP_SPARSE_AT).map(|_| file.wants(&key(0), 1, false));
         assert_eq!(wanted.collect::<Vec<_>>(), [false, false, false, true]);
-        // Each of its reads fetched the whole chunk.
-        let wanted = (0..KEEP_AT).map(|_| file.wants(&key(2), 1, true));
+        // The file has no offset index. To ask ahead does not count as a read.
+        let wanted = (0..KEEP_AT).map(|_| {
+            let ahead = [(); 3].map(|()| file.will_want(&key(2), 1, true));
+            let wanted = file.wants(&key(2), 1, true);
+            assert_eq!(ahead, [wanted; 3]);
+            wanted
+        });
         assert_eq!(wanted.collect::<Vec<_>>(), [false, true]);
+        let batch: ArrayRef = Arc::new(UInt8Array::from(vec![7; key(2).batch_size]));
+        file.offer(&key(2), &batch);
+        assert!(file.get(&key(2)).is_some());
+        assert!(!file.will_want(&key(2), 1, true), "it is kept already");
         // The least that a scan reads of a batch by a filter whose matches it knows.
         let wanted = (0..KEEP_AT).map(|_| file.wants(&key(1), PART_ROWS, false));
         assert_eq!(wanted.collect::<Vec<_>>(), [false, true]);

@@ -3,9 +3,11 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
-use datafusion::config::ConfigOptions;
+use datafusion::config::{ConfigOptions, TableParquetOptions};
 use datafusion::datasource::physical_plan::ParquetSource;
+use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
 use datafusion::execution::TaskContext;
+use datafusion::execution::cache::condition_cache::ConditionCache;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{JoinType, Operator};
 use datafusion::object_store::memory::InMemory;
@@ -587,19 +589,28 @@ fn parts_read_slices_of_the_rows_of_a_range() {
             end: range.1,
         };
         let (kept, pages) = (vec![None; groups.len()], vec![None; groups.len()]);
-        part_plans(groups, Some(&range), parts, &kept, &pages, false, false)
-            .iter()
-            .map(|plan| {
-                plan.inner()
-                    .iter()
-                    .map(|access| match access {
-                        RowGroupAccess::Skip => 0,
-                        RowGroupAccess::Scan => 1_000_000,
-                        RowGroupAccess::Selection(selection) => selection.row_count(),
-                    })
-                    .collect()
-            })
-            .collect()
+        part_plans(
+            groups,
+            Some(&range),
+            parts,
+            &kept,
+            &pages,
+            false,
+            false,
+            MIN_PART_BYTES,
+        )
+        .iter()
+        .map(|plan| {
+            plan.inner()
+                .iter()
+                .map(|access| match access {
+                    RowGroupAccess::Skip => 0,
+                    RowGroupAccess::Scan => 1_000_000,
+                    RowGroupAccess::Selection(selection) => selection.row_count(),
+                })
+                .collect()
+        })
+        .collect()
     };
     let indexed = row_groups(3, true);
     let whole = (0, 2 << 30);
@@ -625,7 +636,16 @@ fn parts_read_slices_of_the_rows_of_a_range() {
     };
     let unindexed = row_groups(3, false);
     let (kept, pages) = (vec![None; 3], vec![None; 3]);
-    let plans = part_plans(&unindexed, Some(&range), 3, &kept, &pages, false, true);
+    let plans = part_plans(
+        &unindexed,
+        Some(&range),
+        3,
+        &kept,
+        &pages,
+        false,
+        true,
+        MIN_PART_BYTES,
+    );
     assert_eq!(plans.len(), 3);
     assert!(plans.iter().all(|plan| {
         plan.inner()
@@ -638,7 +658,7 @@ fn parts_read_slices_of_the_rows_of_a_range() {
 fn parts_share_the_rows_the_scan_keeps_and_one_more_prunes_the_rest() {
     let groups = row_groups(1, true);
     let slices = |parts, kept: &[Option<RowSelection>], pages: &[Option<Vec<u128>>]| {
-        part_slices(&groups, &[0], parts, kept, pages, true)
+        part_slices(&groups, &[0], parts, kept, pages, true, MIN_PART_BYTES)
     };
     let (whole, unknown): ([Option<RowSelection>; 1], [Option<Vec<u128>>; 1]) = ([None], [None]);
     // The predicate keeps 250K rows from row 600K, 128 MiB: the grid is 15625 kept rows.
@@ -719,7 +739,16 @@ fn parts_of_files_that_prune_as_planned_read_only_the_kept_rows() {
         start: 0,
         end: 2 << 30,
     };
-    let plans = part_plans(&groups, Some(&range), 3, &kept, &pages, true, false);
+    let plans = part_plans(
+        &groups,
+        Some(&range),
+        3,
+        &kept,
+        &pages,
+        true,
+        false,
+        MIN_PART_BYTES,
+    );
     // No part reads the rows outside the kept ones, and each kept row is read once.
     let mut read = vec![];
     for plan in &plans {
@@ -750,7 +779,17 @@ fn parts_of_files_that_prune_as_planned_read_only_the_kept_rows() {
     }));
     // Pruned again in the opener instead, one more part reads the rows outside.
     assert_eq!(
-        part_plans(&groups, Some(&range), 3, &kept, &pages, false, false).len(),
+        part_plans(
+            &groups,
+            Some(&range),
+            3,
+            &kept,
+            &pages,
+            false,
+            false,
+            MIN_PART_BYTES
+        )
+        .len(),
         plans.len() + 1
     );
 }
@@ -960,6 +999,7 @@ async fn copies_of_a_kept_scan_are_read_in_the_same_parts() {
         let made_for = PartsFor {
             cores,
             largest_part: None,
+            top_n: None,
         };
         place.get(&config.file_groups, made_for)
     };
@@ -1496,4 +1536,133 @@ async fn parts_of_a_file_written_as_snowflake_writes_read_only_its_kept_pages() 
     assert_eq!(rows(scan).await, selected);
     // The file read whole keeps the same pages when it opens.
     assert_eq!(rows(whole).await, selected);
+}
+
+/// The pages of a file without an offset index are known once a scan has read its column chunks
+/// whole: the next scan cuts it, and the copies of a kept plan are cut anew.
+#[tokio::test]
+async fn a_file_without_an_offset_index_is_cut_once_its_pages_are_known() {
+    let values = |salt: i32| -> ArrayRef {
+        let values = (0..3_000_000i32).map(|i| i.wrapping_mul(salt));
+        Arc::new(Int32Array::from_iter_values(values))
+    };
+    let batch =
+        RecordBatch::try_from_iter([("a", values(0x9E37_79B1_u32 as i32)), ("b", values(77))])
+            .unwrap();
+    let store = Arc::new(InMemory::new());
+    write_parquet(&store, "f.parquet", &batch, false).await;
+    let ctx = Arc::new(TaskContext::default());
+    let runtime = ctx.runtime_env();
+    let url = ObjectStoreUrl::parse("memory://").unwrap();
+    runtime.register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+    let meta = store.head(&Path::from("f.parquet")).await.unwrap();
+    let cache = file_metadata_cache_for(&runtime.cache_manager, &url);
+    let source = ParquetSource::new(batch.schema()).with_parquet_file_reader_factory(Arc::new(
+        CachedParquetFileReaderFactory::new(store, cache),
+    ));
+    let groups = [FileGroup::new(vec![PartitionedFile::from(meta)])];
+    let config = FileScanConfigBuilder::new(url, Arc::new(source))
+        .with_file_groups(KeptParts::attach(&groups))
+        .with_projection_indices(Some(vec![0]))
+        .unwrap()
+        .build();
+    let mut partitions = vec![];
+    for _ in 0..4 {
+        let scan = DataSourceExec::from_data_source(config.clone());
+        let scan = scans_in_parts(&runtime, scan, 2, 16, None).await.unwrap();
+        partitions.push(scan.properties().partitioning.partition_count());
+        let read = collect_partitioned(scan, Arc::clone(&ctx)).await.unwrap();
+        let mut read: Vec<i32> = read
+            .iter()
+            .flatten()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        let mut written = batch
+            .column(0)
+            .as_primitive::<Int32Type>()
+            .values()
+            .to_vec();
+        read.sort_unstable();
+        written.sort_unstable();
+        assert!(read == written);
+    }
+    assert_eq!(partitions[0], 1);
+    assert!(partitions[2] > 1, "{partitions:?}");
+    assert_eq!(partitions[2], partitions[3]);
+}
+
+/// A kept plan's scan is cut by what its filter leaves of the files as soon as the condition cache
+/// knows that, under the key that the scan itself recorded it by.
+#[tokio::test]
+async fn a_scan_is_cut_by_the_rows_its_filter_is_known_to_leave() {
+    let values = (0..3_000_000i32).map(|i| i.wrapping_mul(0x9E37_79B1_u32 as i32) | 1);
+    let column: ArrayRef = Arc::new(Int32Array::from_iter_values(values));
+    let batch = RecordBatch::try_from_iter([("a", column)]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f.parquet");
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        batch.schema(),
+        Some(
+            WriterProperties::builder()
+                .set_dictionary_enabled(false)
+                .build(),
+        ),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let ctx = Arc::new(TaskContext::default());
+    let runtime = ctx.runtime_env();
+    let url = ObjectStoreUrl::local_filesystem();
+    let store = runtime.object_store(&url).unwrap();
+    let location = Path::from_filesystem_path(&path).unwrap();
+    let meta = store.head(&location).await.unwrap();
+    let conditions = Arc::new(ConditionCache::new(1 << 20));
+    let factory = CachedParquetFileReaderFactory::new(
+        store,
+        file_metadata_cache_for(&runtime.cache_manager, &url),
+    );
+    let factory = factory.with_condition_cache(Some(Arc::clone(&conditions)));
+    // No value is even, which the file's statistics do not tell.
+    let mut options = TableParquetOptions::default();
+    options.global.adaptive_row_filters = true;
+    let source = ParquetSource::new(batch.schema())
+        .with_table_parquet_options(options)
+        .with_parquet_file_reader_factory(Arc::new(factory))
+        .with_predicate(Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(2)))),
+        )))
+        .with_pushdown_filters(true);
+    let cost = ScanCost(meta.size);
+    let file = PartitionedFile::from(meta).with_extension(cost);
+    let config = FileScanConfigBuilder::new(url, Arc::new(source))
+        .with_file_groups(KeptParts::attach(&[FileGroup::new(vec![file])]))
+        .build();
+    let mut parts = vec![];
+    for _ in 0..3 {
+        let scan = DataSourceExec::from_data_source(config.clone());
+        let scan = scans_in_parts(&runtime, scan, 8, 16, None).await.unwrap();
+        let (read, _) = parquet_scan(&scan).unwrap();
+        parts.push(read.file_groups.iter().map(FileGroup::len).sum::<usize>());
+        let read = collect_partitioned(scan, Arc::clone(&ctx)).await.unwrap();
+        assert_eq!(
+            read.iter()
+                .flatten()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            0
+        );
+    }
+    assert_eq!(conditions.len(), 1);
+    assert!(parts[0] > 4, "{parts:?}");
+    assert_eq!(parts[1..], [1, 1]);
 }

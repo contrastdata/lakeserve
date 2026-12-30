@@ -62,6 +62,26 @@ pub(super) fn reset_for_rerun(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Ex
     reset_plan_states(plan)
 }
 
+/// The runs of a query by [`rerun_once`]. Its fields are dropped in this order when the reader
+/// stops: what the plan built is to go before the record of the query's memory, which goes with
+/// the stream.
+struct Runs<F> {
+    /// The run to come, which holds the plan.
+    rerun: Option<F>,
+    /// The output of the current run.
+    stream: Option<SendableRecordBatchStream>,
+    /// Whether a batch was passed on.
+    emitted: bool,
+}
+
+impl<F> Runs<F> {
+    /// Ends the query, whose next batch is none.
+    fn stop(&mut self) {
+        drop(self.rerun.take());
+        drop(self.stream.take());
+    }
+}
+
 /// Runs the query once more when it fails as `when` applies before any of its output was passed
 /// on; `rerun` gets the error, to fail with if it cannot run.
 pub(super) fn rerun_once<F>(
@@ -75,47 +95,52 @@ where
         + 'static,
 {
     let schema = first.schema();
-    let state = (Some(first), Some(rerun), false);
-    let stream = futures::stream::unfold(
-        state,
-        move |(mut stream, mut rerun, mut emitted)| async move {
-            loop {
-                match stream.as_mut()?.next().await {
-                    Some(Ok(batch)) => {
-                        emitted = true;
-                        // It will not run, and holds the plan: what the plan built is to go before
-                        // the record of the query's memory, which goes with the stream.
-                        drop(rerun.take());
-                        return Some((Ok(batch), (stream, rerun, emitted)));
+    let state = Runs {
+        rerun: Some(rerun),
+        stream: Some(first),
+        emitted: false,
+    };
+    let stream = futures::stream::unfold(state, move |mut runs| async move {
+        loop {
+            match runs.stream.as_mut()?.next().await {
+                Some(Ok(batch)) => {
+                    // It will not run, and holds the plan, which goes first. Not before the
+                    // first batch is passed on, which most queries have no other than: a plan
+                    // of many partitions takes long to free.
+                    if runs.emitted {
+                        drop(runs.rerun.take());
                     }
-                    Some(Err(e)) if !emitted && when.applies(&e) => {
-                        let Some(rerun) = rerun.take() else {
-                            return Some((Err(e), (None, None, emitted)));
-                        };
-                        log::warn!("running a query again ({when:?}): {e}");
-                        // Stop the first run, and return its memory, before the second starts.
-                        drop(stream.take());
-                        match rerun(e).await {
-                            Ok(second) => stream = Some(second),
-                            Err(e) => return Some((Err(e), (None, None, emitted))),
-                        }
-                    }
-                    Some(Err(e)) if emitted => {
-                        return Some((Err(when.after_output(e)), (None, None, emitted)));
-                    }
-                    Some(Err(e)) => {
-                        // The plan it holds first, as above.
-                        drop(rerun.take());
-                        return Some((Err(e), (None, None, emitted)));
-                    }
-                    None => {
-                        drop_in_background((rerun, stream));
-                        return None;
+                    runs.emitted = true;
+                    return Some((Ok(batch), runs));
+                }
+                Some(Err(e)) if !runs.emitted && when.applies(&e) => {
+                    let Some(rerun) = runs.rerun.take() else {
+                        runs.stop();
+                        return Some((Err(e), runs));
+                    };
+                    log::warn!("running a query again ({when:?}): {e}");
+                    // Stop the first run, and return its memory, before the second starts.
+                    drop(runs.stream.take());
+                    match rerun(e).await {
+                        Ok(second) => runs.stream = Some(second),
+                        Err(e) => return Some((Err(e), runs)),
                     }
                 }
+                Some(Err(e)) => {
+                    let e = match runs.emitted {
+                        true => when.after_output(e),
+                        false => e,
+                    };
+                    runs.stop();
+                    return Some((Err(e), runs));
+                }
+                None => {
+                    drop_in_background(runs);
+                    return None;
+                }
             }
-        },
-    );
+        }
+    });
     Box::pin(RecordBatchStreamAdapter::new(schema, stream))
 }
 
@@ -394,6 +419,22 @@ mod tests {
         let out: Vec<_> = twice.collect().await;
         assert_eq!(out.len(), 1);
         assert!(out[0].is_err());
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_passed_on_before_the_plan_is_dropped() {
+        let held = Arc::new(());
+        let kept = Arc::clone(&held);
+        let rerun = move |_| -> BoxFuture<'static, Result<SendableRecordBatchStream>> {
+            let _kept = kept;
+            Box::pin(async { Ok(stream(vec![])) })
+        };
+        let batches = stream(vec![Ok(batch()), Ok(batch())]);
+        let mut running = rerun_once(batches, Rerun::WorkerLost, rerun);
+        assert!(running.next().await.unwrap().is_ok());
+        assert_eq!(Arc::strong_count(&held), 2);
+        assert!(running.next().await.unwrap().is_ok());
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     #[tokio::test]
