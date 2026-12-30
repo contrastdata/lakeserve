@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- A server that holds at most three quarters of its memory budget returns freed memory to the
+  operating system every ten seconds rather than every half second. Queries in quick
+  succession no longer fault the same memory in again. Its resident memory can stay up to ten
+  seconds longer at what the last queries took. `MIMALLOC_PURGE_DELAY=500` restores the time.
+
 - `POST /v1/query` without a `session` no longer leaves a session behind after a query, a
   write to a table's rows or another statement that cannot have changed it. Such sessions counted
   against `spark.max_sessions` for at least a minute, so that a client that never sent a session

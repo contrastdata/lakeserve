@@ -40,6 +40,12 @@ const MIN_INTERVAL: Duration = Duration::from_millis(10);
 /// How often freed memory is returned to the OS when nothing else asks for it: as often as it
 /// becomes due, as the threads that run queries leave it to this one.
 const RELEASE_EVERY: Duration = TICK;
+/// How often instead while the process holds at most [`ROOMY_SHARE`] of its budget, where freed
+/// memory takes nothing that queries need: a return takes all of it, also what the next query
+/// would allocate again, which then faults it back in page by page.
+const RELEASE_WITH_ROOM_EVERY: Duration = Duration::from_secs(10);
+/// See [`RELEASE_WITH_ROOM_EVERY`]: this many quarters of the budget.
+const ROOMY_SHARE: usize = 3;
 /// A refusal measures the slack again at most this often: measuring returns freed memory to the
 /// OS first, which takes the allocator's locks.
 const REMEASURE_EVERY: Duration = Duration::from_millis(50);
@@ -611,6 +617,10 @@ struct Watch {
     shared: Arc<Shared>,
     pool: Arc<ServerMemoryPool>,
     last_release: Instant,
+    /// How often freed memory returns to the OS while the process has room.
+    release_with_room_every: Duration,
+    /// Whether the process had room when last measured.
+    roomy: bool,
     /// Since when the process has been above its hard limit.
     over_since: Option<Instant>,
     /// When the governor last took memory back from operators.
@@ -640,6 +650,13 @@ impl Watch {
             shared,
             pool,
             last_release: now,
+            // An operator who sets mimalloc's delay has mimalloc keep the time: see
+            // `configure_allocator`.
+            release_with_room_every: match std::env::var_os("MIMALLOC_PURGE_DELAY") {
+                Some(_) => RELEASE_EVERY,
+                None => RELEASE_WITH_ROOM_EVERY,
+            },
+            roomy: false,
             over_since: None,
             reclaimed: None,
             give_up_huge_pages,
@@ -668,10 +685,15 @@ impl Watch {
     }
 
     /// Measures the process once `release` returned freed memory to the OS: what has been free
-    /// for the allocator's purge delay on every tick, and all of it at once whenever the process
-    /// is above its hard limit.
+    /// for the allocator's purge delay on every tick, or every [`RELEASE_WITH_ROOM_EVERY`] while
+    /// the process has room, and all of it at once whenever the process is above its hard limit.
     fn sample(&mut self, now: Instant, release: fn(bool)) {
-        if now.duration_since(self.last_release) >= RELEASE_EVERY {
+        let every = if self.roomy {
+            self.release_with_room_every
+        } else {
+            RELEASE_EVERY
+        };
+        if now.duration_since(self.last_release) >= every {
             release(false);
             self.last_release = now;
         }
@@ -683,6 +705,7 @@ impl Watch {
             release(true);
             memory = shared.measure().unwrap_or(memory);
         }
+        self.roomy = memory.charged() <= shared.options.budget / 4 * ROOMY_SHARE;
         self.tick(now, memory.charged(), release);
     }
 

@@ -427,6 +427,34 @@ fn above_the_hard_limit_the_governor_returns_freed_memory_at_once() {
 }
 
 #[test]
+fn freed_memory_stays_longer_while_the_process_has_room() {
+    static RELEASED: AtomicUsize = AtomicUsize::new(0);
+    fn release(_: bool) {
+        RELEASED.fetch_add(1, Ordering::Relaxed);
+    }
+    let process = Process::new(1024 * MIB, 3072 * MIB);
+    let shared = process.shared(options(), Box::new(|| 0));
+    let start = Instant::now();
+    let mut watch = Watch::new(shared, pool(), start);
+    watch.release_with_room_every = RELEASE_WITH_ROOM_EVERY;
+    let mut released_at = |after: Duration| {
+        watch.sample(start + after, release);
+        RELEASED.swap(0, Ordering::Relaxed)
+    };
+    // At three quarters of the budget, from the first measurement on.
+    assert_eq!(released_at(TICK), 1);
+    assert_eq!(released_at(2 * TICK), 0);
+    assert_eq!(released_at(RELEASE_WITH_ROOM_EVERY), 0);
+    assert_eq!(released_at(RELEASE_WITH_ROOM_EVERY + TICK), 1);
+    // Past that, on the tick after the measurement that finds it, and on every one from then on.
+    process.allocate(MIB.cast_signed());
+    let later = RELEASE_WITH_ROOM_EVERY + TICK;
+    assert_eq!(released_at(later + TICK), 0);
+    assert_eq!(released_at(later + 2 * TICK), 1);
+    assert_eq!(released_at(later + 3 * TICK), 1);
+}
+
+#[test]
 fn staying_above_the_hard_limit_cancels_the_query_that_holds_the_most() {
     let process = Process::new(0, 0);
     let shared = process.shared(options(), Box::new(|| 0));

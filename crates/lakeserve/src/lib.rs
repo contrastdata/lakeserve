@@ -71,7 +71,8 @@ static GLOBAL: lakeserve_memory::TrackingAllocator<std::alloc::System> =
 /// Freed memory leaves the process after 500 ms rather than mimalloc's 1-4 s, which keeps
 /// gigabytes of slack out of a busy worker, and the memory governor's thread returns it rather
 /// than the threads that run queries. A shorter delay returns memory the next query allocates
-/// again, which it then faults back in.
+/// again, which it then faults back in. While the process is well below its budget, the governor
+/// returns it every ten seconds only.
 ///
 /// mimalloc asks for no transparent huge pages until a server applies `memory.huge_pages` (see
 /// `huge_pages`), so that what it maps before that keeps to the setting.
