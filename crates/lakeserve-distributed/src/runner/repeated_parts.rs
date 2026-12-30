@@ -280,7 +280,7 @@ impl DistributedJobRunner {
         let result = async {
             // A copy with state of its own, whose joins keep their dynamic filters; filters that
             // nodes outside it fill are left out of it, as no node of the copy fills them.
-            let copy = strip_orphaned_dynamic_filters(fresh_copy(part)?)?;
+            let copy = strip_orphaned_dynamic_filters(fresh_copy(part)?, self.codecs())?;
             // EXPLAIN ANALYZE shows how the query ran, and not the parts it evaluated first.
             let unrecorded = &Self {
                 analysis: self.analysis.clone().filter(|a| a.reuse.is_none()),

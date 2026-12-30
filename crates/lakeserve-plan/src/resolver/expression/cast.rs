@@ -18,8 +18,9 @@ use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
 };
-use lakeserve_function::scalar::spark_cast_string_to_int32::SparkCastStringToInt32;
+use lakeserve_function::scalar::spark_legacy_nested_cast::SparkLegacyNestedCast;
 use lakeserve_function::scalar::spark_numeric_cast::{NumericCastMode, SparkNumericCast};
+use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
 use lakeserve_function::scalar::spark_string_to_decimal::SparkStringToDecimal;
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 use lakeserve_function::scalar::spark_to_string::{SparkToLargeUtf8, SparkToUtf8, SparkToUtf8View};
@@ -182,6 +183,19 @@ impl PlanResolver<'_> {
         let expr_field = expr.to_field(schema)?.1;
         let expr_type = expr_field.data_type().clone();
         let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
+        let (expr, expr_type) = if !ansi && !is_try && !expr_is_variant && expr_type.is_nested() {
+            // First the values that Arrow would cast otherwise, then the rest.
+            let first = legacy_nested_cast_type(&expr_type, &cast_to_type);
+            if first == expr_type {
+                (expr, expr_type)
+            } else {
+                let arguments = vec![expr, lit(ScalarValue::try_from(&first)?)];
+                let cast = ScalarUDF::new_from_impl(SparkLegacyNestedCast::new());
+                (cast.call(arguments), first)
+            }
+        } else {
+            (expr, expr_type)
+        };
         let override_string_cast = matches!(
             expr_type,
             DataType::Float32
@@ -247,10 +261,10 @@ impl PlanResolver<'_> {
                     lit(data_type_string),
                 ])
             }
-            (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, DataType::Int32, false)
-                if !ansi =>
+            (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, to, false)
+                if !ansi && let Some(cast) = SparkStringCast::try_new(&to) =>
             {
-                ScalarUDF::new_from_impl(SparkCastStringToInt32::new()).call(vec![expr])
+                ScalarUDF::new_from_impl(cast).call(vec![expr])
             }
             (from, DataType::Timestamp(time_unit, _) | DataType::Duration(time_unit), _)
                 if from.is_numeric() =>
@@ -574,6 +588,60 @@ fn decimal_cast_can_overflow(from: &DataType, precision: u8, scale: i8) -> bool 
         DataType::Int32 | DataType::UInt32 => scale < 0 || integer_digits < 10,
         DataType::Int64 | DataType::UInt64 => scale < 0 || integer_digits < 20,
         _ => true,
+    }
+}
+
+/// The nested type `from` with the element, map value and field types of `to` that Spark casts to
+/// otherwise than Arrow without ANSI mode. Fields correspond by position. Map keys keep their type:
+/// Spark refuses a cast that could make one NULL.
+fn legacy_nested_cast_type(from: &DataType, to: &DataType) -> DataType {
+    let cast_field = |from: &Arc<Field>, to: &Arc<Field>| {
+        let data_type = legacy_nested_cast_type(from.data_type(), to.data_type());
+        if data_type == *from.data_type() {
+            return Arc::clone(from);
+        }
+        let nullable = from.is_nullable() || !data_type.is_nested();
+        let field = from.as_ref().clone().with_data_type(data_type);
+        Arc::new(field.with_nullable(nullable))
+    };
+    let string = matches!(
+        from,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    );
+    match (from, to) {
+        (DataType::Struct(from), DataType::Struct(to)) if from.len() == to.len() => {
+            let fields = from.iter().zip(to).map(|(from, to)| cast_field(from, to));
+            DataType::Struct(fields.collect())
+        }
+        (DataType::List(from), DataType::List(to)) => DataType::List(cast_field(from, to)),
+        (DataType::LargeList(from), DataType::LargeList(to)) => {
+            DataType::LargeList(cast_field(from, to))
+        }
+        (DataType::FixedSizeList(from, size), DataType::FixedSizeList(to, _)) => {
+            DataType::FixedSizeList(cast_field(from, to), *size)
+        }
+        (DataType::Map(from, sorted), DataType::Map(to, _)) => {
+            let entries = match (from.data_type(), to.data_type()) {
+                (DataType::Struct(from), DataType::Struct(to))
+                    if let ([key, from], [_, to]) = (from.as_ref(), to.as_ref()) =>
+                {
+                    DataType::Struct(vec![Arc::clone(key), cast_field(from, to)].into())
+                }
+                (from, _) => from.clone(),
+            };
+            let entries = from.as_ref().clone().with_data_type(entries);
+            DataType::Map(Arc::new(entries), *sorted)
+        }
+        (
+            _,
+            DataType::Decimal128(..)
+            | DataType::Decimal256(..)
+            | DataType::Date32
+            | DataType::Timestamp(TimeUnit::Microsecond, _),
+        ) if string => to.clone(),
+        (_, to) if string && SparkStringCast::try_new(to).is_some() => to.clone(),
+        (from, to) if spark_numeric_cast_differs(from, to) => to.clone(),
+        (from, _) => from.clone(),
     }
 }
 

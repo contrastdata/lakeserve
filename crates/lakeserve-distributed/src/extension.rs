@@ -7,13 +7,20 @@ use std::time::Duration;
 
 use datafusion::common::{Result, plan_datafusion_err, plan_err};
 use datafusion::execution::TaskContext;
+use datafusion::physical_expr::PhysicalExprRef;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use datafusion_proto::physical_plan::from_proto::parse_physical_exprs;
+use datafusion_proto::physical_plan::to_proto::serialize_physical_exprs;
+use datafusion_proto::physical_plan::{PhysicalPlanDecodeContext, PhysicalProtoConverterExtension};
+use datafusion_proto::protobuf::PhysicalExprNode;
 use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::ExtensionNode;
+use prost::Message;
 use twox_hash::XxHash3_64;
 
 use crate::fingerprint::build_fingerprint;
 use crate::planner::portability::is_builtin;
+use crate::scan_predicates::with_predicates;
 
 /// One indivisible output partition of a scan, in the scan's partition order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +43,32 @@ pub trait DistributedScan {
     /// Rebuild the scan at the same snapshot, reading only these original partition indices
     /// (sorted, unique), one output partition per index. Keep schema and ordering unchanged.
     fn with_units(&self, indices: &[usize]) -> Result<Arc<dyn ExecutionPlan>>;
+
+    /// The conjuncts over this scan's output columns by which it reads less, or None if it takes
+    /// none (the default). A scan that takes them also takes part in runtime filters: a hash
+    /// join above, on any worker, narrows it to the keys of its build side.
+    ///
+    /// Report every `DynamicFilterPhysicalExpr` the scan accepted from DataFusion's filter
+    /// pushdown here, and a conjunct that is not dynamic too if the scan needs it on a worker.
+    /// Lakeserve sends the conjuncts with the scan and restores them with
+    /// [`Self::with_predicates`], so leave them out of [`ExecutionCodec::encode`].
+    ///
+    /// A dynamic filter only spares reads. The join above still drops the rows that do not
+    /// match, so the scan may return rows that the filter rules out. Lakeserve removes a filter
+    /// that nothing will fill, adds one where a join's keys come from this scan, and fills it
+    /// before the scan is executed or while it runs. So evaluate its current value again as the
+    /// scan reads on, and do not wait for it. The keys of a small build arrive as an
+    /// `InListExpr` of the join's keys, or of a `struct` of several, among the conjuncts of a
+    /// `KeySetExpr`'s inner test, as they do in one process.
+    fn predicates(&self) -> Option<&[PhysicalExprRef]> {
+        None
+    }
+
+    /// Rebuild the scan with these conjuncts in place of [`Self::predicates`]. Keep its units,
+    /// schema and ordering unchanged. [`Self::with_units`] keeps the conjuncts in turn.
+    fn with_predicates(&self, _predicates: Vec<PhysicalExprRef>) -> Result<Arc<dyn ExecutionPlan>> {
+        plan_err!("this scan takes no predicates")
+    }
 }
 
 /// What a worker may do with a particular read-only operator.
@@ -186,17 +219,24 @@ impl ExecutionCodecs {
     pub(crate) fn encode_extension(
         &self,
         plan: &dyn ExecutionPlan,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Option<ExtensionNode>> {
         let Some(codec) = self.entries.get(plan.name()) else {
             return Ok(None);
         };
-        if self.placement(plan).is_none() {
-            return plan_err!("{} cannot run on a worker", plan.name());
-        }
+        let predicates = match self.placement(plan) {
+            None => return plan_err!("{} cannot run on a worker", plan.name()),
+            Some(ExecutionPlacement::Scan(scan)) => scan.predicates().unwrap_or_default(),
+            Some(ExecutionPlacement::PerPartition) => &[],
+        };
+        // Encoded with the plan's other expressions, so that a dynamic filter stays one with that
+        // of the join that fills it.
+        let predicates = serialize_physical_exprs(predicates, self, proto_converter)?;
         Ok(Some(ExtensionNode {
             name: codec.name().into(),
             version: codec.version(),
             payload: codec.encode(plan)?,
+            predicates: predicates.iter().map(Message::encode_to_vec).collect(),
         }))
     }
 
@@ -205,6 +245,7 @@ impl ExecutionCodecs {
         node: ExtensionNode,
         inputs: &[Arc<dyn ExecutionPlan>],
         ctx: &TaskContext,
+        proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let codec = self
             .entries
@@ -224,6 +265,23 @@ impl ExecutionCodecs {
         {
             return plan_err!("invalid plan returned by execution codec {}", node.name);
         }
-        Ok(plan)
+        if node.predicates.is_empty() {
+            return Ok(plan);
+        }
+        let Some(ExecutionPlacement::Scan(scan)) = self.placement(plan.as_ref()) else {
+            return plan_err!("{} has predicates but is not a scan", node.name);
+        };
+        let predicates = node
+            .predicates
+            .iter()
+            .map(|bytes| {
+                PhysicalExprNode::decode(bytes.as_slice())
+                    .map_err(|e| plan_datafusion_err!("failed to decode a scan's predicate: {e}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let decode = PhysicalPlanDecodeContext::new(ctx, self);
+        let predicates =
+            parse_physical_exprs(&predicates, &decode, &plan.schema(), proto_converter)?;
+        with_predicates(plan.as_ref(), scan, predicates)
     }
 }

@@ -1198,6 +1198,88 @@ async fn buffered_sort_distributes_disjoint_ranges() -> Result<()> {
     Ok(())
 }
 
+/// A second stride through the sample can see just one of eight interleaved
+/// days. Keep whole days when balanced, but still split a single hot day.
+#[tokio::test]
+async fn buffered_ranges_keep_balanced_partitions_whole() -> Result<()> {
+    use datafusion::datasource::memory::MemorySourceConfig;
+
+    const ROWS: i64 = 131_072;
+    let schema = Fixture::schema();
+    let payload = "x".repeat(256);
+    for (days, hash) in [(1, false), (8, false), (8, true)] {
+        let fixture = Fixture::new();
+        let (spec, columns) = by_day();
+        let mut table = fixture.table(spec, true, "2").await;
+        table.properties.insert(
+            "write.target-file-size-bytes".into(),
+            (128 << 20).to_string(),
+        );
+        if hash {
+            table
+                .properties
+                .insert("write.distribution-mode".into(), "hash".into());
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(
+                    (0..ROWS).map(|i| i * 31 % ROWS),
+                )),
+                Arc::new(Date32Array::from_iter(
+                    (0..ROWS).map(|i| (i % days != 0).then_some(19000 + (i % days) as i32)),
+                )),
+                Arc::new(StringArray::from(vec![payload.as_str(); ROWS as usize])),
+            ],
+        )?;
+        let input = MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+        let plan = fixture
+            .insert_plan(input, &table, columns, Default::default())
+            .await;
+        let rendered = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(rendered.contains("writers=2, clustered"), "{rendered}");
+        let mut node = &plan;
+        while !node.is::<IcebergWriterExec>() {
+            node = node.children()[0];
+        }
+        let writer = node.downcast_ref::<IcebergWriterExec>().unwrap();
+        if hash {
+            assert!(rendered.contains("partitioning=Hash("), "{rendered}");
+        }
+        let aligned = days == 8 && !hash;
+        assert_eq!(
+            rendered.contains("Range([__iceberg_partition_0@3 ASC]"),
+            aligned,
+            "{rendered}"
+        );
+        assert_eq!(
+            writer.options().range_batch_rows,
+            aligned.then(|| fixture.session.state().config().batch_size().div_ceil(2))
+        );
+        collect(plan, fixture.session.task_ctx()).await?;
+        let mut files = fixture.written_ids().await;
+        if days == 8 {
+            assert_eq!(files.len(), 8, "{rendered}");
+            files.sort_by_key(|rows| rows[0] % days);
+            for (key, ids) in (0..days).zip(files) {
+                assert!(
+                    ids.into_iter()
+                        .eq((0..ROWS / days).rev().map(|i| i * days + key))
+                );
+            }
+        } else {
+            assert!(
+                rendered.contains("Range([__iceberg_partition_0@3 ASC, id@0 DESC"),
+                "{rendered}"
+            );
+            assert_eq!(files.len(), 2, "{rendered}");
+            files.sort_by_key(|rows| std::cmp::Reverse(rows[0]));
+            assert!(files.into_iter().flatten().eq((0..ROWS).rev()));
+        }
+    }
+    Ok(())
+}
+
 /// A hash exchange can split a large input into batches too small for a
 /// per-file dictionary trial. Check what the resulting Parquet files use.
 #[tokio::test]

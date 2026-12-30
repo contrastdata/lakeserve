@@ -97,6 +97,15 @@ async fn selective_writes_and_reads_of_a_merge_on_read_table_see_every_delete() 
             }
             check(&tables, &model, "p IN (1, 3)", |q| q == 1 || q == 3).await?;
             check(&tables, &model, "true", |_| true).await?;
+            let count = "SELECT count(*) FROM t";
+            assert_eq!(
+                rows_of(&tables.sql(count).await?)?,
+                [model.len().to_string()],
+                "format version {version}: {statement}"
+            );
+            // Metadata counts the rows that deletion vectors leave.
+            let plan = rows_of(&tables.sql(&format!("EXPLAIN {count}")).await?)?.join("\n");
+            assert_eq!(plan.contains("DataSourceExec"), version == 2, "{plan}");
         }
         let count = rows_of(&tables.sql("SELECT count(*) FROM t WHERE p = 1").await?)?;
         assert_eq!(

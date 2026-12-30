@@ -139,7 +139,8 @@ pub struct Topology {
     pub has_mesh: bool,
     /// The live workers that can run its queries; empty without a mesh, or before any joined.
     pub workers: Arc<[ProcessResources]>,
-    /// The queries running in this process when the snapshot was taken.
+    /// The users' queries running in this process when the snapshot was taken. The server's own
+    /// work, such as table maintenance, gives way to them and is not counted.
     pub running_here: usize,
     /// Changes whenever the workers do.
     pub version: u64,

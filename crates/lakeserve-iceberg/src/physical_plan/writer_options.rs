@@ -122,6 +122,10 @@ pub struct IcebergWriterExecOptions {
     /// of the session's batch size: `rewrite_data_files` of rows of long strings.
     #[serde(default)]
     pub batch_rows: Option<usize>,
+    /// Target rows for the range exchange alone. Leave the sort's output
+    /// batches large enough for per-file Parquet encoding decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_batch_rows: Option<usize>,
     /// Whether the write's input runs in half of the query's memory, leaving the writer the
     /// rest: `rewrite_data_files`, whose sort would otherwise hold all of it as it merges.
     #[serde(default)]
@@ -174,6 +178,7 @@ impl Default for IcebergWriterExecOptions {
             rewrite_lineage: false,
             max_rows: None,
             batch_rows: None,
+            range_batch_rows: None,
             share_memory_with_input: false,
         }
     }
@@ -208,6 +213,7 @@ impl From<IcebergWriteOptions> for IcebergWriterExecOptions {
             rewrite_lineage: false,
             max_rows: None,
             batch_rows: None,
+            range_batch_rows: None,
             share_memory_with_input: false,
         }
     }

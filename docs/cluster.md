@@ -271,6 +271,20 @@ schema and per-partition ordering. Report the actual partitioning and order in D
 `PlanProperties`. Global order still requires a merge. File-range steering does not split these
 units.
 
+A scan that finds rows by key can also take the filters of joins above it. Return the conjuncts
+that the scan accepted from DataFusion's filter pushdown from `predicates` (an empty list if there
+are none yet), and rebuild the scan with others in `with_predicates`. Lakeserve carries them
+beside the codec's payload. From then on, the scan takes part in
+[runtime filters](internal-settings.md#joins-runtime-filters) as a Parquet scan does. A join on
+any worker sends its build keys to the workers that run the scan, and they fill the dynamic filter
+among the scan's conjuncts. A build with at most
+`datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values` keys per worker arrives as an
+`IN` list of the keys, which the scan can look up in an index. A larger one arrives as a test of
+each row. The workers wait a little for the filter before the scan runs. A later filter is
+applied as it arrives, so read the filter's current value again as the scan reads on. Report the
+scan's rows in its statistics too, as only a build with an estimate is waited for. See the
+[keyed scan test](../crates/lakeserve-distributed/tests/topology_parity/scan_filters.rs).
+
 Encode only the operator's own portable state, such as a snapshot ID and ranges. Lakeserve
 carries the children separately. Resolve stores and credentials on the worker. A stage that
 cannot be encoded stays on the coordinator. See the

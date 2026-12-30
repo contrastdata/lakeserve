@@ -22,6 +22,7 @@ use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::job::{JobRunner, JobService};
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, planning_state};
+use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::PlacementClass;
 use lakeserve_distributed::{
     BackgroundOptions, Cluster, DistributedJobRunnerFactory, WorkerOptions, run_worker,
@@ -224,6 +225,23 @@ async fn local_scan_splitting_respects_the_planned_width_and_load() {
     assert_eq!(local_scan_cores(&busy, &config, 192), 48);
     let idle = query.clone().create_physical_plan().await.unwrap();
     assert_eq!(hash_repartitions(&idle), [64]);
+
+    // The server's own work gives way to the queries of users, which plan as if it did not run.
+    let mut state = ctx.state();
+    QueryPolicy {
+        background: true,
+        ..QueryPolicy::of(state.config())
+    }
+    .install(state.config_mut());
+    let maintenance = SessionContext::new_with_state(state);
+    let read = (maintenance.read_empty().unwrap().create_physical_plan())
+        .await
+        .unwrap();
+    let held = service.runner().execute(&maintenance, read).await.unwrap();
+    assert_eq!(service.runner().topology().running_here, 0);
+    let beside = query.clone().create_physical_plan().await.unwrap();
+    assert_eq!(hash_repartitions(&beside), [67]);
+    drop(held);
 
     parallelism.record_set(true);
     assert_eq!(local_scan_cores(&plan, &config, 192), 192);

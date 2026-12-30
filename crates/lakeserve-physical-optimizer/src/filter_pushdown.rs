@@ -132,7 +132,7 @@ impl PhysicalOptimizerRule for PostFilterPushdown {
 /// several shared bounds and evaluating their disjunction can still cost more than
 /// the scan saves, especially with many partitions or missing file statistics.
 /// Decline that producer before pushdown, using AggregateExec's own cleanup for
-/// a child that took no filters. Local preparation can restore it once it
+/// a child that took no filters. Preparation can restore it once it
 /// knows the scan's queue and that the query needs to run (see [`prune_extrema`]).
 fn suppress_multi_aggregate_filters(
     plan: Arc<dyn ExecutionPlan>,
@@ -416,7 +416,7 @@ mod tests {
         )?))
     }
 
-    fn unit(i: i64, rows: usize, overlap: bool) -> PartitionedFile {
+    fn unit_stats(i: i64, rows: usize, overlap: bool) -> Arc<Statistics> {
         let column = |lo, hi| {
             ColumnStatistics::new_unknown()
                 .with_min_value(Precision::Inexact(ScalarValue::Int64(Some(lo))))
@@ -428,13 +428,16 @@ mod tests {
         } else {
             column(low, low + 99)
         };
-        let stats = Statistics {
+        Arc::new(Statistics {
             num_rows: Precision::Exact(rows),
             total_byte_size: Precision::Absent,
             column_statistics: vec![column(low, low + 99), second],
-        };
+        })
+    }
+
+    fn unit(i: i64, rows: usize, overlap: bool) -> PartitionedFile {
         PartitionedFile::new(format!("{i}.parquet"), 1 << 20)
-            .with_extension(RowGroupStatistics(Arc::new(stats)))
+            .with_extension(RowGroupStatistics(unit_stats(i, rows, overlap)))
     }
 
     // Eight streams of 32 row groups, each with bounds inherited from its file.
@@ -475,6 +478,63 @@ mod tests {
         config.execution.enable_file_stream_work_stealing = true;
         config.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
         assert!(!pushed(&config, groups(16384, false))?);
+        Ok(())
+    }
+
+    #[test]
+    fn placed_files_need_bounds_for_the_work_this_worker_keeps() -> Result<()> {
+        use datafusion::datasource::physical_plan::parquet::{
+            ParquetAccessPlan, ParquetRowSelection,
+        };
+        use datafusion::parquet::arrow::arrow_reader::RowSelector;
+        use lakeserve_common_datafusion::scan::{ScanPart, Steered};
+
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = 2;
+        let pushed = |files| -> Result<bool> {
+            let input = aggregate_plan(true, vec![FileGroup::new(files)])?;
+            let plan = PostFilterPushdown::default().optimize(input, &config)?;
+            let plan = prune_extrema(plan, &config)?;
+            Ok(!plan.dynamic_expressions_produced().is_empty())
+        };
+        // As decoded on a worker, only file statistics and ranges survive.
+        let files = |order: Vec<i64>| {
+            order
+                .into_iter()
+                .map(|i| {
+                    PartitionedFile::new(format!("{i}.parquet"), 1 << 20)
+                        .with_range(0, 1 << 20)
+                        .with_statistics(unit_stats(i, 16384, false))
+                })
+                .collect::<Vec<_>>()
+        };
+        let early = files([0, 15].into_iter().chain(1..15).collect());
+        assert!(pushed(early.clone())?);
+        assert!(!pushed(files((0..16).collect()))?);
+        assert!(!pushed(early[..6].to_vec())?);
+        let mut missing = early.clone();
+        missing[1].statistics = None;
+        assert!(!pushed(missing)?);
+        for changed in [
+            early[1].clone().with_range(1, 1 << 20),
+            early[1].clone().with_range(0, (1 << 20) - 1),
+            early[1]
+                .clone()
+                .with_extension(ParquetAccessPlan::new_none(1)),
+            early[1].clone().with_extension(ParquetRowSelection::new(
+                vec![RowSelector::skip(16384)].into(),
+            )),
+            early[1]
+                .clone()
+                .with_extension(ScanPart { index: 0, of: 2 }),
+            early[1]
+                .clone()
+                .with_extension(Steered { scan: 1, task: 2 }),
+        ] {
+            let mut copy = early.clone();
+            copy[1] = changed;
+            assert!(!pushed(copy)?);
+        }
         Ok(())
     }
 

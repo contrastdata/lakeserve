@@ -36,3 +36,14 @@ pub use query::{CancelWatch, MemoryExceeded, QueryMemory, Work};
 pub use scope::{current, detached, hand_to_caller, handed, in_scope, inheriting, works_for};
 pub use tracked::{Tracked, run_blocking};
 pub use tracker::{MemoryTracker, SERVER, ServerMemory};
+
+/// Gives back the empty pages that the allocator keeps for this thread, if the governor asked for
+/// them since the thread last did.
+///
+/// A thread calls this before it waits for work: only the thread itself can give them back, and
+/// one that waits does nothing until work arrives. Unless the governor asked, this costs a load.
+#[inline]
+pub fn before_idle() {
+    #[cfg(feature = "mimalloc")]
+    mimalloc::collect_if_requested();
+}

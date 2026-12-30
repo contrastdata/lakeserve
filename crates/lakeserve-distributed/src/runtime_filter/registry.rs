@@ -14,6 +14,7 @@ use tokio::time::Instant;
 
 use super::FilterKey;
 use super::bloom::{Arriving, Bloom, Chunk};
+use super::key_list::{KeyList, ScanKeys};
 use crate::shuffle::ExchangeKey;
 
 /// The most intervals of the summary of a filter's keys, which a scan tests the bounds of its row
@@ -43,6 +44,8 @@ pub(crate) struct RuntimeFilter {
     ready: OnceLock<Vec<Bloom>>,
     /// The summaries of all parts' keys, one per key column, set with `ready`.
     summaries: OnceLock<Vec<Option<Arc<KeySummary>>>>,
+    /// The keys of all parts, set with `ready`, if every owner listed its own.
+    list: OnceLock<KeyList>,
     created: Instant,
     /// Rows checked and kept so far.
     checked: AtomicU64,
@@ -56,17 +59,14 @@ pub(crate) struct RuntimeFilter {
     settled: Notify,
 }
 
-/// The summaries of an owner's keys, one per key column, if it has them.
-type OwnerSummaries = Vec<Option<KeySummary>>;
-
 /// The summaries of a filter's keys, one per key column, if every owner has them.
 type Summaries = [Option<Arc<KeySummary>>];
 
 /// The parts of a filter so far, and the memory they take.
 struct Arrived {
     parts: Vec<Option<Arriving>>,
-    /// The summaries of each owner's keys that came with its part, if any.
-    summaries: Vec<OwnerSummaries>,
+    /// What came with each owner's part for scans.
+    of_scans: Vec<ScanKeys>,
     /// The memory of the parts, from the pool of the writer's query once the writer holds the
     /// filter: parts that arrive before it are counted then.
     reservation: Option<MemoryReservation>,
@@ -89,12 +89,13 @@ impl RuntimeFilter {
             owner_of: OnceLock::new(),
             arrived: Mutex::new(Arrived {
                 parts: (0..owners).map(|_| None).collect(),
-                summaries: vec![vec![]; owners],
+                of_scans: vec![ScanKeys::default(); owners],
                 reservation: None,
                 bytes: 0,
             }),
             ready: OnceLock::new(),
             summaries: OnceLock::new(),
+            list: OnceLock::new(),
             created: Instant::now(),
             checked: AtomicU64::new(0),
             kept: AtomicU64::new(0),
@@ -151,6 +152,12 @@ impl RuntimeFilter {
             self.ready.get()?.as_slice(),
             self.summaries.get().map_or(&[][..], Vec::as_slice),
         ))
+    }
+
+    /// The keys themselves, once the filter is complete, if they are few.
+    pub(super) fn listed(&self) -> Option<&KeyList> {
+        self.complete()?;
+        self.list.get()
     }
 
     /// Waits until the filter is complete or abandoned, for at most `timeout`.
@@ -237,15 +244,15 @@ impl RuntimeFilter {
         let Some(part) = arrived.parts.get_mut(owner) else {
             return;
         };
-        let (arriving, summaries) = match arrival {
-            Arrival::Whole(bloom, summaries) => (Err(bloom), summaries),
-            Arrival::Chunk(chunk, summaries) => (Ok(chunk), summaries),
+        let (arriving, of_scans) = match arrival {
+            Arrival::Whole(bloom, of_scans) => (Err(bloom), of_scans),
+            Arrival::Chunk(chunk, of_scans) => (Ok(chunk), of_scans),
         };
-        // An owner's summaries come whole, with its first chunk.
-        if !summaries.is_empty()
-            && let Some(of_owner) = arrived.summaries.get_mut(owner)
+        // An owner's summaries and list come whole, with its first chunk.
+        if (!of_scans.summaries.is_empty() || of_scans.list.is_some())
+            && let Some(of_owner) = arrived.of_scans.get_mut(owner)
         {
-            *of_owner = summaries;
+            *of_owner = of_scans;
         }
         let added = match (part.as_mut(), arriving) {
             (Some(part), Ok(chunk)) => {
@@ -276,7 +283,11 @@ impl RuntimeFilter {
                 .filter_map(Option::take)
                 .map(Arriving::into_bloom)
                 .collect();
-            let _ = self.summaries.set(union_summaries(&arrived.summaries));
+            let _ = self.summaries.set(union_summaries(&arrived.of_scans));
+            let lists = arrived.of_scans.iter().map(|keys| keys.list.as_ref());
+            if let Some(Ok(list)) = KeyList::union(lists) {
+                let _ = self.list.set(list);
+            }
             let _ = self.ready.set(parts);
             self.settled.notify_waiters();
         }
@@ -285,24 +296,28 @@ impl RuntimeFilter {
 
 /// The summaries of the keys of all owners, one per key column: none for a column whose keys
 /// some owner did not summarize.
-fn union_summaries(owners: &[OwnerSummaries]) -> Vec<Option<Arc<KeySummary>>> {
-    let columns = owners.iter().map(Vec::len).max().unwrap_or(0);
+fn union_summaries(owners: &[ScanKeys]) -> Vec<Option<Arc<KeySummary>>> {
+    let columns = owners
+        .iter()
+        .map(|keys| keys.summaries.len())
+        .max()
+        .unwrap_or(0);
     (0..columns)
         .map(|column| {
             let summaries = owners
                 .iter()
-                .map(|summaries| summaries.get(column).and_then(Option::as_ref))
+                .map(|keys| keys.summaries.get(column).and_then(Option::as_ref))
                 .collect::<Option<Vec<_>>>()?;
             KeySummary::union(&summaries, SUMMARY_INTERVALS).map(Arc::new)
         })
         .collect()
 }
 
-/// What arrives of an owner's part of a filter: a chunk of it, or all of it, with the summaries of
-/// its keys if it has them (a part's first chunk carries them).
+/// What arrives of an owner's part of a filter: a chunk of it, or all of it, with what it tells
+/// scans of its keys (a part's first chunk carries that).
 enum Arrival<'a> {
-    Whole(Bloom, OwnerSummaries),
-    Chunk(&'a Chunk, OwnerSummaries),
+    Whole(Bloom, ScanKeys),
+    Chunk(&'a Chunk, ScanKeys),
 }
 
 /// The runtime filters of this worker's writers, by query, attempt, exchange and filter.
@@ -361,17 +376,17 @@ impl RuntimeFilterRegistry {
         self.state().filter(key, owners).abandon();
     }
 
-    /// Adds one owner's part of a filter, with the summaries of its keys if it has them, unless
-    /// its writer finished.
+    /// Adds one owner's part of a filter, with what it tells scans of its keys, unless its writer
+    /// finished.
     pub(super) fn add(
         &self,
         key: &FilterKey,
         owner: usize,
         owners: usize,
         bloom: Bloom,
-        summaries: OwnerSummaries,
+        of_scans: impl Into<ScanKeys>,
     ) {
-        self.arrive(key, owner, owners, Arrival::Whole(bloom, summaries));
+        self.arrive(key, owner, owners, Arrival::Whole(bloom, of_scans.into()));
     }
 
     /// Adds a chunk of a part that another worker sent.
@@ -400,7 +415,10 @@ impl RuntimeFilterRegistry {
                     .flatten()
             })
             .collect();
-        let arrival = Arrival::Chunk(&chunk, summaries);
+        let list = (!part.key_list.is_empty())
+            .then(|| KeyList::try_from_bytes(&part.key_list).ok())
+            .flatten();
+        let arrival = Arrival::Chunk(&chunk, ScanKeys { summaries, list });
         self.arrive(&key, part.owner as usize, part.owners as usize, arrival);
         Ok(())
     }

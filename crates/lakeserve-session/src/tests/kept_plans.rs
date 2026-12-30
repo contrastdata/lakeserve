@@ -951,6 +951,54 @@ async fn a_table_that_changed_is_planned_anew() -> Result<()> {
     Ok(())
 }
 
+/// The files of a table with position deletes or deletion vectors are kept with those, each
+/// session reads them itself, and a later delete is seen at once.
+#[tokio::test]
+async fn plans_of_tables_with_deletes_are_copied() -> Result<()> {
+    const COUNT: &str = "SELECT count(*) FROM d";
+    const SOME: &str = "SELECT count(*), sum(b) FROM d WHERE a < 100";
+    const JOIN: &str = "SELECT count(*), sum(d.b) FROM d JOIN u ON d.a = u.a WHERE u.b < 100";
+    for version in [2, 3] {
+        let fixture = fixture_of_tables().await?;
+        let tables = &fixture.tables;
+        tables
+            .sql(&format!(
+                "CREATE TABLE d (a BIGINT, b BIGINT) USING iceberg LOCATION '{}' TBLPROPERTIES \
+                 ('format-version' = '{version}', 'write.delete.mode' = 'merge-on-read')",
+                tables.dir.path().join("d").display()
+            ))
+            .await?;
+        tables
+            .sql("INSERT INTO d SELECT id, 1 FROM range(1000)")
+            .await?;
+        let other = Tables::sharing(Arc::clone(&tables.catalog), Arc::clone(&tables.pins))?;
+        fixture.share_plans(&other.session);
+        for (delete, count, some, join) in [
+            ("a % 10 = 1", "900", "90|90", "10|10"),
+            // The deletes of a file that has some.
+            ("a % 10 = 5 AND a < 500", "850", "80|80", "5|5"),
+        ] {
+            tables.sql(&format!("DELETE FROM d WHERE {delete}")).await?;
+            for (sql, rows) in [(COUNT, count), (SOME, some), (JOIN, join)] {
+                let run = |session| fixture.run_once(session, PlanConfig::default(), sql);
+                for turn in 0..5 {
+                    let found = run(&tables.session).await?.1;
+                    assert_eq!(found, strings(&[rows]), "v{version} {sql}, run {turn}");
+                }
+                let copied = fixture.plans.physical_plans_copied();
+                assert_eq!(run(&other.session).await?, (true, strings(&[rows])));
+                assert_eq!(run(&tables.session).await?, (true, strings(&[rows])));
+                assert_eq!(
+                    fixture.plans.physical_plans_copied() - copied,
+                    2,
+                    "v{version} {sql}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Plans that rule out every file, read a constant column from metadata or hold a subquery.
 #[tokio::test]
 async fn plans_of_files_ruled_out_constants_and_subqueries_follow_their_tables() -> Result<()> {

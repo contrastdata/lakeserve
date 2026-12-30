@@ -8,10 +8,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+<<<<<<< HEAD
 - `execution.batch_size` is 16,384 rows by default, not 8,192. Scans and aggregations spend less
   time on each batch. `datafusion.execution.batch_size` sets it for a session, as before. The
   number of partitions that the planner picks for a grouping on a large server now depends on the
   rows it reads alone, and stays as it was with the old default.
+=======
+- On a single server, queries are planned as if [table maintenance](docs/maintenance.md) did not
+  run beside them: its threads run at a lower priority and give way. A compaction used to count
+  as another query, so that a `count(DISTINCT)` over a whole table was merged on one core, and
+  scans were split for half of the cores.
+>>>>>>> origin/main
 
 - A server that holds at most three quarters of its memory budget returns freed memory to the
   operating system every ten seconds rather than every half second. Queries in quick
@@ -200,6 +207,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
+
+- With `spark.sql.ansi.enabled = false`, a string that does not convert to a number or a BOOLEAN is
+  NULL, as in Spark: `CAST('x' AS BIGINT)` failed the query. An integer type takes `'1.9'` as 1, and a
+  BOOLEAN no longer takes `'on'` or `'tru'`. The same holds in arrays, maps and structs, where dates,
+  timestamps and numbers that do not fit now convert as elsewhere too, and for an `INSERT` with
+  `spark.sql.storeAssignmentPolicy = LEGACY`. ANSI mode, the default, has not changed.
 
 - `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
   comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
@@ -553,6 +566,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- On a cluster, a scan that an embedding server registers can take part in
+  [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
+  others to the keys of its build side. A filter of a small build now carries the keys
+  themselves, as in one process, so that such a scan can look them up in an index.
+
 - Recursive common table expressions: `WITH RECURSIVE r AS (anchor UNION ALL recursive term)`, on
   one node and on a cluster. `MAX RECURSION LEVEL n`, `spark.sql.cteRecursionLevelLimit` (100) and
   `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects
@@ -685,6 +703,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A server that runs short of memory gets back the empty memory that its idle threads kept, rather
+  than count it against queries. On workers with 2 GiB, large joins and aggregates spill less.
 - An allocation starts to load the free block that the next one takes, which it otherwise waits for.
   TPC-DS at scale 10 uses 1.4% less CPU.
 - Scans, joins and aggregates over columns with NULLs, and joins on integer keys, use less CPU.
@@ -721,6 +741,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `xpath` and the functions like it take an eighth of the CPU time for small documents, and a tenth
   to a fifth for one of 4 MB, with about half of the memory. They read a document in one pass.
+
+- On a cluster, a worker computing several `min` or `max` values in one scan can skip
+  Parquet reads once it has seen values the remaining files cannot improve on. Each worker
+  estimates the savings from the files assigned to it.
 
 - Phrase searches on a [text index](docs/iceberg.md#text-indexes) whose words are about equally
   common read the positions of the words faster. The position reader added up the counts of up
@@ -973,6 +997,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   that come in turn find theirs again. A row count that a query learned to be a little higher no
   longer makes others be planned anew. TPC-DS over Iceberg tables, its queries run in turn, takes 15%
   less time at scale 1 and 5% less at scale 10.
+
+- A server also keeps the plans of queries of Iceberg tables with position deletes or deletion vectors,
+  which it planned from their files each time. With 1% of the rows deleted, repeated TPC-H queries
+  take 15 to 20% less time at scale 1. Row counts of tables with deletion vectors are exact without
+  reading them, so that `SELECT count(*)` reads no file.
 
 - The files that a scan of an Iceberg table was planned to are kept for later queries also where
   planning tested the files' Bloom filters, as it does for a filter such as `year = 2001`, or read

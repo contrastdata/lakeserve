@@ -8,7 +8,7 @@ use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::datetime::spark_date::SparkDate;
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
-use lakeserve_function::scalar::spark_cast_string_to_int32::SparkCastStringToInt32;
+use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_logical_optimizer::type_coercion::with_names_of_first;
 
@@ -332,7 +332,7 @@ fn nullifzero(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             let value = if ansi_mode {
                 cast(arg.clone(), DataType::Int64)
             } else {
-                ScalarUDF::from(SparkCastStringToInt32::new()).call(vec![arg.clone()])
+                ScalarUDF::from(SparkStringCast::int32()).call(vec![arg.clone()])
             };
             value.eq(lit(0_i32))
         }

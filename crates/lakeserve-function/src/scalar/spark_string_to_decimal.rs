@@ -226,7 +226,7 @@ fn convert<'a, T: DecimalType>(
     Ok(Arc::new(out.with_precision_and_scale(precision, scale)?))
 }
 
-fn convert_strings<T: DecimalType>(
+pub(super) fn convert_strings<T: DecimalType>(
     array: &ArrayRef,
     precision: u8,
     scale: i8,

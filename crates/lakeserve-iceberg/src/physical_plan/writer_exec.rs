@@ -16,7 +16,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::Schema;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::execution::context::TaskContext;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -28,6 +28,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, SpillMetrics, Time,
 };
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -191,6 +192,25 @@ impl IcebergWriterExec {
         row_level_mode: Option<RowLevelWriteMode>,
     ) -> Result<Self> {
         write_context.validate_table_state(table_exists)?;
+        // DataFusion resets the exchange batch size when it decodes the
+        // plan or replaces the input. Apply it when building the writer
+        // so the local and remote plans agree. A sampled insert has one
+        // range exchange, sometimes under a sort.
+        let input = if let Some(rows) = options.range_batch_rows {
+            input
+                .transform_down(|node| {
+                    if let Some(exchange) = node.downcast_ref::<RepartitionExec>()
+                        && matches!(exchange.partitioning(), Partitioning::Range(_))
+                    {
+                        let exchange = exchange.clone().with_batch_size(rows)?;
+                        return Ok(Transformed::complete(Arc::new(exchange)));
+                    }
+                    Ok(Transformed::no(node))
+                })?
+                .data
+        } else {
+            input
+        };
         let schema = match iceberg_action_schema() {
             Ok(s) => s,
             Err(e) => {

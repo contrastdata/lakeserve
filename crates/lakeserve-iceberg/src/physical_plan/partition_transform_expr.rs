@@ -81,6 +81,11 @@ impl PhysicalExpr for IcebergPartitionTransformExpr {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let input = self.input.evaluate(batch)?.into_array(batch.num_rows())?;
+        // Both Date32 and Iceberg days count days from the Unix epoch.
+        // Keep the array, including its validity bitmap and slice offset.
+        if self.transform == Transform::Day && input.data_type() == &DataType::Date32 {
+            return Ok(ColumnarValue::Array(input));
+        }
         let input_type = arrow_type_to_iceberg(input.data_type())?;
         let transformed_type = self
             .transform
@@ -149,6 +154,28 @@ mod tests {
     use datafusion::physical_expr::expressions::Column;
 
     use super::*;
+
+    #[test]
+    fn day_transform_reuses_dates() {
+        let dates: datafusion::arrow::array::ArrayRef = Arc::new(Date32Array::from(vec![
+            Some(19_000),
+            Some(-1),
+            None,
+            Some(0),
+            Some(1),
+        ]));
+        let batch = RecordBatch::try_from_iter([("d", dates)])
+            .expect("date batch")
+            .slice(1, 4);
+        let expression =
+            IcebergPartitionTransformExpr::new(Arc::new(Column::new("d", 0)), Transform::Day);
+        let actual = expression
+            .evaluate(&batch)
+            .expect("day transform")
+            .into_array(batch.num_rows())
+            .expect("day array");
+        assert!(Arc::ptr_eq(&actual, batch.column(0)));
+    }
 
     #[test]
     fn day_transform_groups_timestamps_by_iceberg_day() {

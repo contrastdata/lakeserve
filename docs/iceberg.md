@@ -249,8 +249,18 @@ partition at a time. Many distinct keys in disjoint runs can still use fanout.
 The optional sort needs room in the query memory budget. Table sort orders and
 explicit distribution settings still apply.
 
-The planner uses the sample to estimate compressed size and to set range
-boundaries for ordered writes. For a sampled write,
+For a range write, the planner can keep whole partitions together when the
+ordering starts with partition transforms. It uses a bounded sample and
+looks for a partition boundary near each even split. For example, four writers
+can each take two of eight equally busy days and still sort each day by ID.
+If a day is too busy for this, the planner can split it using the full sort
+order. Each writer still sorts its rows by the table order. For balanced
+ranges, the exchange targets a writer's share of a batch to avoid copying
+rows into larger batches just before the sort. File size limits
+and separate write jobs can still produce several files for one partition.
+
+The planner uses the value sample to estimate compressed size and to set range
+boundaries when it needs the full sort order. For a sampled write,
 `write.parquet.adaptive-compression.enabled` makes one choice per column.
 When an exchange needs that choice, the planner makes it before the exchange.
 For a small append that needs only one writer, the

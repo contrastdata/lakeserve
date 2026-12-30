@@ -159,10 +159,8 @@ impl Step {
             (Step::RankedDistinct, CoordinatorRemainder) => {
                 No("the aggregate the rule replaces runs below the gathers")
             }
-            (Step::PruneExtrema, Local) => Yes,
-            (Step::PruneExtrema, WorkerWhole | WorkerStage) => {
-                No("a worker gets a different queue of ranges and may lack their statistics")
-            }
+            // Cost each worker's own queue after placement and splitting.
+            (Step::PruneExtrema, Local | WorkerWhole | WorkerStage) => Yes,
             (Step::PruneExtrema, CoordinatorRemainder) => {
                 No("the partial aggregate runs below the gather")
             }
@@ -563,6 +561,7 @@ mod tests {
             "large_scans_apart",
             "scans_in_parts",
             "overlap_remote_reads",
+            "prune_extrema",
             "bind_inputs",
             "attach_filter_builds",
             "steal_joins",

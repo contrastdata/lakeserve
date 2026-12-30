@@ -39,6 +39,7 @@ use lakeserve_function::scalar::math::spark_sqrt::SparkSqrt;
 use lakeserve_function::scalar::math::spark_unhex::SparkUnHex;
 use lakeserve_function::scalar::math::spark_uniform::SparkUniform;
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
+use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
 use lakeserve_function::scalar::spark_to_string::{SparkToLargeUtf8, SparkToUtf8, SparkToUtf8View};
 
 use crate::error::{PlanError, PlanResult};
@@ -953,11 +954,11 @@ fn negate_literal(arg: &Expr) -> Option<Expr> {
     Some(lit(negated))
 }
 
-pub(super) fn string_to_double(arg: Expr, ansi_mode: bool) -> Expr {
+pub(in crate::function) fn string_to_double(arg: Expr, ansi_mode: bool) -> Expr {
     if ansi_mode {
         cast(arg, DataType::Float64)
     } else {
-        try_cast(arg, DataType::Float64)
+        ScalarUDF::from(SparkStringCast::float64()).call(vec![arg])
     }
 }
 

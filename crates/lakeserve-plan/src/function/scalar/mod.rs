@@ -15,7 +15,7 @@ mod hash;
 mod json;
 mod lambda;
 mod map;
-mod math;
+pub(super) mod math;
 mod misc;
 mod predicate;
 mod string;

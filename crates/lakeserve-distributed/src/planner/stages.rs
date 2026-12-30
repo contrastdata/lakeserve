@@ -6,10 +6,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource};
-use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
-use datafusion::physical_expr::utils::{conjunction, split_conjunction};
 use datafusion::physical_expr::{Partitioning, PhysicalExpr, PhysicalExprRef};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -33,6 +30,7 @@ use super::runtime_filters::{
 use super::split::owned_ranges;
 use super::write::{resize_leaf_writer, size_writer_assignments, writer_partitions};
 use super::{Reason, StagePlanner, WhyNot};
+use crate::extension::{BUILTINS, ExecutionCodecs};
 use crate::gather::{GatherExec, GatherMode, Placement, StageTask};
 use crate::locality::RangeRead;
 use crate::ownership::Ownership;
@@ -40,6 +38,7 @@ use crate::proto::{
     RemoteExecutionCodec, encode_remote_physical_expr, encode_remote_physical_plan,
 };
 use crate::reports::{UNKNOWN_REDUCTION, history_read};
+use crate::scan_predicates::FilteredScan;
 use crate::shared_build::{SharedRows, with_shared_references};
 use crate::stage_input::{StageInputExec, exchanged, share_of};
 use crate::steer::TaskSteering;
@@ -312,7 +311,7 @@ impl StagePlanner<'_> {
         plan: &Arc<dyn ExecutionPlan>,
     ) -> Result<Option<PlanFingerprint>> {
         self.reuse
-            .map(|fingerprints| stage_fingerprint(plan, fingerprints))
+            .map(|fingerprints| stage_fingerprint(plan, fingerprints, self.query.cluster.codecs()))
             .transpose()
     }
 
@@ -361,7 +360,14 @@ impl StagePlanner<'_> {
         let of_stage = self.fingerprint_of(plan)?;
         let mut fingerprints = BTreeMap::new();
         if let (Some(of_query), Some(of_stage)) = (self.reuse, &of_stage) {
-            exchange_fingerprints(plan, of_stage, inputs, of_query, &mut fingerprints)?;
+            exchange_fingerprints(
+                plan,
+                of_stage,
+                inputs,
+                of_query,
+                self.query.cluster.codecs(),
+                &mut fingerprints,
+            )?;
         }
         let mut histories = BTreeMap::new();
         if self.query.cluster.reports().is_some() {
@@ -483,7 +489,7 @@ impl StagePlanner<'_> {
             // scans stay there, for the producers to fill; the others go, as nothing fills them.
             // A filter traced to an exchange whose scans do not read its join's dynamic filter
             // is applied by the writer alone.
-            let scans = stage_scans(&exchange.input)?;
+            let scans = stage_scans(&exchange.input, self.query.cluster.codecs())?;
             let mut filled = HashSet::new();
             let mut waits = false;
             let mut injected = vec![];
@@ -529,13 +535,18 @@ impl StagePlanner<'_> {
                         if !filter.local && scans.gated {
                             filter.without_wait();
                         }
+                        if scans.read_by_extension(&scans.reading(id)) {
+                            filter.in_extension_scans(
+                                self.options.runtime_filter_scan_summary_wait_ms,
+                            );
+                        }
                         waits |= filter.waited_for();
                     }
                     // No dynamic filter of the join reached the scans: the coordinator places one
                     // in the scans that the filter's keys come from, but not a collected join's
                     // in a stage that its own joins gate.
                     _ if filter.inject && enabled && (!filter.local || !scans.gated) => {
-                        match Injection::of(filter, exchange)? {
+                        match Injection::of(filter, exchange, self.query.cluster.codecs())? {
                             Some(injection)
                                 if filter.local || scans.apply_in(&injection.places()) =>
                             {
@@ -544,6 +555,11 @@ impl StagePlanner<'_> {
                                 filled.insert(id);
                                 if !filter.local && scans.gated {
                                     filter.without_wait();
+                                }
+                                if scans.read_by_extension(&injection.places()) {
+                                    filter.in_extension_scans(
+                                        self.options.runtime_filter_scan_summary_wait_ms,
+                                    );
                                 }
                                 waits |= filter.waited_for();
                                 injected.push(injection);
@@ -573,7 +589,7 @@ impl StagePlanner<'_> {
             {
                 producers.reads_by_worker[worker].extend(reads.iter().cloned());
                 producers.owned_by_worker[worker].extend(self.owned_ranges(&plan, Some(worker)));
-                let plan = inject_scan_filters(plan, &injected)?;
+                let plan = inject_scan_filters(plan, &injected, self.query.cluster.codecs())?;
                 let file_tables = self.file_tables(&plan);
                 let Some(encoded) = self.encode_stage(plan, &filled)? else {
                     self.refuse(WhyNot::of(Reason::Unencodable));
@@ -674,7 +690,10 @@ impl StagePlanner<'_> {
                 continue;
             }
             let plan = input.input.plan();
-            if stage_scans(&input.input)?.read.contains(&id) {
+            if stage_scans(&input.input, self.query.cluster.codecs())?
+                .read
+                .contains(&id)
+            {
                 // A build that aggregates by the keys a table these scans read holds every key
                 // they see: waiting for its filter would hold them back for nothing, as when a
                 // query compares two aggregations of one table by the same keys.
@@ -824,8 +843,9 @@ impl StagePlanner<'_> {
 fn stage_fingerprint(
     plan: &Arc<dyn ExecutionPlan>,
     fingerprints: &PlanFingerprints,
+    codecs: &ExecutionCodecs,
 ) -> Result<PlanFingerprint> {
-    let plan = strip_orphaned_dynamic_filters(Arc::clone(plan))?;
+    let plan = strip_orphaned_dynamic_filters(Arc::clone(plan), codecs)?;
     Ok(fingerprints.plan(&plan))
 }
 
@@ -865,6 +885,7 @@ fn exchange_fingerprints(
     of_stage: &PlanFingerprint,
     inputs: &[PlannedExchange<'_>],
     of_query: &PlanFingerprints,
+    codecs: &ExecutionCodecs,
     fingerprints: &mut BTreeMap<u32, (Fingerprint, bool)>,
 ) -> Result<()> {
     for exchange in inputs {
@@ -873,7 +894,7 @@ fn exchange_fingerprints(
         let of_plan = match fingerprint_of_node(stage, of_stage, node_id(plan)) {
             Some(of_plan) if of_plan.fingerprint.is_ok() => of_plan,
             _ => {
-                alone = stage_fingerprint(plan, of_query)?;
+                alone = stage_fingerprint(plan, of_query, codecs)?;
                 &alone
             }
         };
@@ -888,7 +909,7 @@ fn exchange_fingerprints(
             }
         }
         if let StagePlan::Intermediate { inputs, .. } = &exchange.input {
-            exchange_fingerprints(plan, of_plan, inputs, of_query, fingerprints)?;
+            exchange_fingerprints(plan, of_plan, inputs, of_query, codecs, fingerprints)?;
         }
     }
     Ok(())
@@ -918,12 +939,12 @@ fn history_reads(
     }
 }
 
-/// The tables of the scans of `plan` that read the dynamic filter `id`.
+/// The tables of the Parquet scans of `plan` that read the dynamic filter `id`.
 fn scanned_tables(plan: &Arc<dyn ExecutionPlan>, id: u64) -> impl Iterator<Item = String> {
     let mut tables = vec![];
     let _ = plan.apply(|node| {
         if let Some((config, _)) = parquet_scan(node)
-            && super::node_scan_dynamic_filters(node).contains(&id)
+            && super::node_scan_dynamic_filters(node, &BUILTINS).contains(&id)
         {
             tables.extend(scan_tables(config));
         }
@@ -1055,8 +1076,8 @@ struct Sized {
 
 /// A runtime filter that the coordinator places in the scans of the stage that produces its
 /// exchange: a dynamic filter of its keys as the exchange's rows hold them, and the scans those
-/// keys come from, by their place among the stage's Parquet scans, each with the table columns
-/// that the keys are in it.
+/// keys come from, by their place among the stage's scans that take predicates, each with the
+/// columns of its predicate that the keys are.
 struct Injection {
     filter: Arc<DynamicFilterPhysicalExpr>,
     scans: Vec<(usize, Vec<Arc<dyn PhysicalExpr>>)>,
@@ -1064,7 +1085,11 @@ struct Injection {
 
 impl Injection {
     /// The filter's injection into the scans of `exchange`'s stage, if its keys come from any.
-    fn of(filter: &PlannedFilter, exchange: &PlannedExchange<'_>) -> Result<Option<Self>> {
+    fn of(
+        filter: &PlannedFilter,
+        exchange: &PlannedExchange<'_>,
+        codecs: &ExecutionCodecs,
+    ) -> Result<Option<Self>> {
         // A collected join's filter checks its key columns, a partitioned join's the hash keys.
         let columns: Option<Vec<usize>> = match filter.local {
             true => Some(filter.key_columns.iter().map(|&c| c as usize).collect()),
@@ -1074,11 +1099,15 @@ impl Injection {
                 .map(|expr| expr.downcast_ref::<Column>().map(Column::index))
                 .collect::<Option<Vec<_>>>(),
         };
-        Ok(Self::of_columns(columns, exchange))
+        Ok(Self::of_columns(columns, exchange, codecs))
     }
 
     /// The injection into the scans of `exchange`'s stage of a filter of `columns` of its rows.
-    fn of_columns(columns: Option<Vec<usize>>, exchange: &PlannedExchange<'_>) -> Option<Self> {
+    fn of_columns(
+        columns: Option<Vec<usize>>,
+        exchange: &PlannedExchange<'_>,
+        codecs: &ExecutionCodecs,
+    ) -> Option<Self> {
         let plan = exchange.input.plan();
         let inputs = exchange.input.inputs();
         let schema = plan.schema();
@@ -1094,8 +1123,8 @@ impl Injection {
         let keys = keys?;
         let stops: HashSet<usize> = inputs.iter().map(|input| input.node).collect();
         let mut found = vec![];
-        keyed_scans(plan, &keys, &stops, &mut found);
-        let order = scan_order(plan, &stops);
+        keyed_scans(plan, &keys, &stops, codecs, &mut found);
+        let order = scan_order(plan, &stops, codecs);
         let scans: Vec<_> = found
             .into_iter()
             .filter_map(|(node, columns)| {
@@ -1106,7 +1135,8 @@ impl Injection {
                 if places.next().is_some() {
                     return None;
                 }
-                Some((place, table_columns(scan, &columns)?))
+                let columns = FilteredScan::of(scan, codecs)?.predicate_columns(&columns)?;
+                Some((place, columns))
             })
             .collect();
         if scans.is_empty() {
@@ -1128,35 +1158,19 @@ impl Injection {
     }
 }
 
-/// The table columns that `columns` of the output of `scan`, a Parquet scan, are, which its
-/// predicate reads: those its projection outputs as they are.
-fn table_columns(
-    scan: &Arc<dyn ExecutionPlan>,
-    columns: &[usize],
-) -> Option<Vec<Arc<dyn PhysicalExpr>>> {
-    let (_, source) = parquet_scan(scan)?;
-    let projection = source.projection()?;
-    columns
-        .iter()
-        .map(|&c| {
-            let expr = &projection.iter().nth(c)?.expr;
-            expr.is::<Column>().then(|| Arc::clone(expr))
-        })
-        .collect()
-}
-
-/// The Parquet scans of `plan` in the order a walk of its leaves meets them, by node, without
-/// those under `stops`.
+/// The scans of `plan` that take predicates, in the order a walk of its leaves meets them, by
+/// node, without those under `stops`.
 fn scan_order(
     plan: &Arc<dyn ExecutionPlan>,
     stops: &HashSet<usize>,
+    codecs: &ExecutionCodecs,
 ) -> Vec<(usize, Arc<dyn ExecutionPlan>)> {
     let mut order = vec![];
     let _ = plan.apply(|node| {
         if stops.contains(&node_id(node)) {
             return Ok(TreeNodeRecursion::Jump);
         }
-        if parquet_scan(node).is_some() {
+        if FilteredScan::of(node, codecs).is_some() {
             order.push((node_id(node), Arc::clone(node)));
         }
         Ok(TreeNodeRecursion::Continue)
@@ -1169,18 +1183,19 @@ fn scan_order(
 fn inject_scan_filters(
     plan: Arc<dyn ExecutionPlan>,
     injected: &[Injection],
+    codecs: &ExecutionCodecs,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if injected.is_empty() {
         return Ok(plan);
     }
     let mut place = 0;
     plan.transform_up(|node| {
-        let Some((config, source)) = parquet_scan(&node) else {
+        let Some(scan) = FilteredScan::of(&node, codecs) else {
             return Ok(Transformed::no(node));
         };
         let here = place;
         place += 1;
-        let mut conjuncts = source.filter().into_iter().collect::<Vec<_>>();
+        let mut conjuncts = scan.conjuncts();
         let before = conjuncts.len();
         for injection in injected {
             for (_, children) in injection.scans.iter().filter(|(scan, _)| *scan == here) {
@@ -1191,21 +1206,17 @@ fn inject_scan_filters(
         if conjuncts.len() == before {
             return Ok(Transformed::no(node));
         }
-        let config = FileScanConfigBuilder::from(config.clone())
-            .with_source(Arc::new(source.with_predicate(conjunction(conjuncts))))
-            .build();
-        Ok(Transformed::yes(
-            DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>
-        ))
+        scan.with_conjuncts(conjuncts).map(Transformed::yes)
     })
     .map(|t| t.data)
 }
 
 /// The dynamic filters that the scans of a stage read, not those of the stages under it.
-fn stage_scans(stage: &StagePlan<'_>) -> Result<StageScans> {
+fn stage_scans(stage: &StagePlan<'_>, codecs: &ExecutionCodecs) -> Result<StageScans> {
     let plan = stage.plan();
     let inputs = stage.inputs();
     let mut reads = vec![];
+    let mut extensions = vec![];
     let mut produced = HashSet::new();
     plan.apply(|node| {
         if inputs.iter().any(|input| input.node == node_id(node)) {
@@ -1216,8 +1227,9 @@ fn stage_scans(stage: &StagePlan<'_>) -> Result<StageScans> {
                 .iter()
                 .filter_map(|expr| expr.expression_id()),
         );
-        if parquet_scan(node).is_some() {
-            reads.push(super::node_scan_dynamic_filters(node));
+        if let Some(scan) = FilteredScan::of(node, codecs) {
+            extensions.push(matches!(scan, FilteredScan::Extension(..)));
+            reads.push(scan.dynamic_filters());
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -1235,6 +1247,7 @@ fn stage_scans(stage: &StagePlan<'_>) -> Result<StageScans> {
             .collect(),
         gated: scans.iter().any(|(_, gated)| *gated),
         aggregated: ends_in_partial_aggregate(plan),
+        extensions,
         scans,
     })
 }
@@ -1259,9 +1272,11 @@ struct StageScans {
     gated: bool,
     /// Whether the stage ends in a partial aggregate, which its writer's filters follow.
     aggregated: bool,
-    /// Each Parquet scan, in the order [`scan_order`] meets them: the ids of the dynamic filters
-    /// it reads, and whether one of them is filled by a node of the stage.
+    /// Each scan that takes predicates, in the order [`scan_order`] meets them: the ids of the
+    /// dynamic filters it reads, and whether one of them is filled by a node of the stage.
     scans: Vec<(Vec<u64>, bool)>,
+    /// Which of `scans` are an embedding server's.
+    extensions: Vec<bool>,
 }
 
 impl StageScans {
@@ -1270,6 +1285,12 @@ impl StageScans {
         (0..self.scans.len())
             .filter(|&place| self.scans[place].0.contains(&id))
             .collect()
+    }
+
+    /// Whether a scan at `places` is an embedding server's: it takes a filter however late, as it
+    /// finds rows by key without decoding the others first.
+    fn read_by_extension(&self, places: &[usize]) -> bool {
+        places.iter().any(|&place| self.extensions[place])
     }
 
     /// Whether the producers apply a partitioned join's filter in the scans at `places`. In a
@@ -1295,7 +1316,7 @@ impl StagePlanner<'_> {
         filled: &HashSet<u64>,
     ) -> Result<Option<EncodedStage>> {
         let session = self.build_session;
-        let plan = strip_dynamic_filters_but(plan, filled)?;
+        let plan = strip_dynamic_filters_but(plan, filled, self.query.cluster.codecs())?;
         let (plan, builds) = with_shared_references(plan)?;
         let routing_builds = match session {
             Some(session) => super::join_build_keys(&plan, session)?
@@ -1329,14 +1350,16 @@ pub(super) struct EncodedStage {
 /// every row group.
 pub(crate) fn strip_orphaned_dynamic_filters(
     plan: Arc<dyn ExecutionPlan>,
+    codecs: &ExecutionCodecs,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    strip_dynamic_filters_but(plan, &HashSet::new())
+    strip_dynamic_filters_but(plan, &HashSet::new(), codecs)
 }
 
 /// [`strip_orphaned_dynamic_filters`], but for those of `kept`.
 fn strip_dynamic_filters_but(
     plan: Arc<dyn ExecutionPlan>,
     kept: &HashSet<u64>,
+    codecs: &ExecutionCodecs,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut produced = kept.clone();
     plan.apply(|node| {
@@ -1354,32 +1377,16 @@ fn strip_dynamic_filters_but(
                 .is_some_and(|id| produced.contains(&id))
     };
     plan.transform_up(|node| {
-        let Some((config, source)) = parquet_scan(&node) else {
+        let Some(scan) = FilteredScan::of(&node, codecs) else {
             return Ok(Transformed::no(node));
         };
-        let Some(predicate) = source.filter() else {
-            return Ok(Transformed::no(node));
-        };
-        let conjuncts = split_conjunction(&predicate);
-        if !conjuncts.iter().any(|expr| orphaned(expr)) {
+        let mut conjuncts = scan.conjuncts();
+        let before = conjuncts.len();
+        conjuncts.retain(|expr| !orphaned(expr));
+        if conjuncts.len() == before {
             return Ok(Transformed::no(node));
         }
-        let kept = conjuncts
-            .into_iter()
-            .filter(|expr| !orphaned(expr))
-            .cloned()
-            .collect::<Vec<_>>();
-        let predicate = if kept.is_empty() {
-            lit(true)
-        } else {
-            conjunction(kept)
-        };
-        let config = FileScanConfigBuilder::from(config.clone())
-            .with_source(Arc::new(source.with_predicate(predicate)))
-            .build();
-        Ok(Transformed::yes(
-            DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>
-        ))
+        scan.with_conjuncts(conjuncts).map(Transformed::yes)
     })
     .map(|t| t.data)
 }
@@ -1389,8 +1396,11 @@ fn strip_dynamic_filters_but(
 mod tests {
     use datafusion::common::JoinType;
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource};
+    use datafusion::datasource::source::DataSourceExec;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+    use datafusion::physical_expr::utils::{conjunction, split_conjunction};
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::joins::{HashJoinExec, HashJoinExecBuilder, PartitionMode};
@@ -1503,15 +1513,15 @@ mod tests {
         .unwrap();
         let keys = k();
         let exchange = exchange_of(&union, &keys);
-        let injection = Injection::of_columns(Some(vec![0]), &exchange).unwrap();
+        let injection = Injection::of_columns(Some(vec![0]), &exchange, &BUILTINS).unwrap();
         let id = injection.id();
-        let injected = inject_scan_filters(Arc::clone(&union), &[injection]).unwrap();
+        let injected = inject_scan_filters(Arc::clone(&union), &[injection], &BUILTINS).unwrap();
         assert_eq!(
             scan_dynamic_filters(&injected),
             vec![(id, vec!["b@1".to_string()]), (id, vec!["c@0".to_string()])]
         );
         // Each worker's copy of the stage is the same: a second copy takes the same filter.
-        let again = Injection::of_columns(Some(vec![0]), &exchange).unwrap();
+        let again = Injection::of_columns(Some(vec![0]), &exchange, &BUILTINS).unwrap();
         assert_ne!(again.id(), id, "every planning makes its own filter");
     }
 
@@ -1523,14 +1533,17 @@ mod tests {
         let scan = scan_of_columns(&["a", "b"]);
         let union = UnionExec::try_new(vec![keyed(&scan, "a"), keyed(&scan, "b")]).unwrap();
         let keys = k();
-        assert!(Injection::of_columns(Some(vec![0]), &exchange_of(&union, &keys)).is_none());
+        assert!(
+            Injection::of_columns(Some(vec![0]), &exchange_of(&union, &keys), &BUILTINS).is_none()
+        );
         // Two scans of the same table, each its own node, take one each.
         let union = UnionExec::try_new(vec![
             keyed(&scan_of_columns(&["a", "b"]), "a"),
             keyed(&scan_of_columns(&["a", "b"]), "b"),
         ])
         .unwrap();
-        let injection = Injection::of_columns(Some(vec![0]), &exchange_of(&union, &keys)).unwrap();
+        let injection =
+            Injection::of_columns(Some(vec![0]), &exchange_of(&union, &keys), &BUILTINS).unwrap();
         assert_eq!(injection.scans.len(), 2);
     }
 
@@ -1544,9 +1557,10 @@ mod tests {
         let positive: Arc<dyn PhysicalExpr> =
             Arc::new(BinaryExpr::new(Arc::clone(&a), Operator::Gt, lit(1i64)));
         let scan = parquet_scan_with(conjunction([Arc::clone(&positive), Arc::clone(&orphan)]));
-        let stripped = strip_orphaned_dynamic_filters(scan).unwrap();
+        let stripped = strip_orphaned_dynamic_filters(scan, &BUILTINS).unwrap();
         assert_eq!(scan_predicate(&stripped), Some(positive.to_string()));
-        let stripped = strip_orphaned_dynamic_filters(parquet_scan_with(orphan)).unwrap();
+        let stripped =
+            strip_orphaned_dynamic_filters(parquet_scan_with(orphan), &BUILTINS).unwrap();
         assert_eq!(scan_predicate(&stripped), Some("true".to_string()));
     }
 
@@ -1558,7 +1572,7 @@ mod tests {
         let filter = sort.dynamic_expressions_produced().pop().unwrap();
         let plan =
             replace_children(Arc::new(sort), vec![parquet_scan_with(Arc::clone(&filter))]).unwrap();
-        let kept = strip_orphaned_dynamic_filters(plan).unwrap();
+        let kept = strip_orphaned_dynamic_filters(plan, &BUILTINS).unwrap();
         assert_eq!(scan_predicate(&kept), Some(filter.to_string()));
     }
 
@@ -1594,13 +1608,24 @@ mod tests {
                 partitioned: vec![],
             };
             let stage = sorted(plan);
-            let of_stage = stage_fingerprint(&stage, &config).unwrap();
+            let of_stage = stage_fingerprint(&stage, &config, &BUILTINS).unwrap();
             // The walk of the stage holds what a walk of the plan alone returns.
             let of_plan = fingerprint_of_node(&stage, &of_stage, node_id(plan));
-            assert_eq!(of_plan, Some(&stage_fingerprint(plan, &config).unwrap()));
+            assert_eq!(
+                of_plan,
+                Some(&stage_fingerprint(plan, &config, &BUILTINS).unwrap())
+            );
             let inputs = [exchange(1, plan, keys, input)];
             let mut fingerprints = BTreeMap::new();
-            exchange_fingerprints(&stage, &of_stage, &inputs, &config, &mut fingerprints).unwrap();
+            exchange_fingerprints(
+                &stage,
+                &of_stage,
+                &inputs,
+                &config,
+                &BUILTINS,
+                &mut fingerprints,
+            )
+            .unwrap();
             fingerprints.remove(&1)
         };
         let table = scan("t.parquet");
@@ -1657,10 +1682,18 @@ mod tests {
             partitions: 4,
         };
         let stage = sorted(&states);
-        let of_stage = stage_fingerprint(&stage, &config).unwrap();
+        let of_stage = stage_fingerprint(&stage, &config, &BUILTINS).unwrap();
         let inputs = [exchange(1, &states, &keys, fed)];
         let mut fingerprints = BTreeMap::new();
-        exchange_fingerprints(&stage, &of_stage, &inputs, &config, &mut fingerprints).unwrap();
+        exchange_fingerprints(
+            &stage,
+            &of_stage,
+            &inputs,
+            &config,
+            &BUILTINS,
+            &mut fingerprints,
+        )
+        .unwrap();
         assert_eq!(fingerprints.get(&1), Some(&(of_states, true)));
         assert_eq!(fingerprints.get(&2), Some(&(rows, false)));
         // A scan that reads the filter of the sort above its exchange has no fingerprint in the
@@ -1670,7 +1703,7 @@ mod tests {
         let filter = top.dynamic_expressions_produced().pop().unwrap();
         let filtered = parquet_scan_of(files(&["t.parquet"]), Some(filter));
         let stage = replace_children(Arc::new(top), vec![filtered]).unwrap();
-        let of_stage = stage_fingerprint(&stage, &config).unwrap();
+        let of_stage = stage_fingerprint(&stage, &config, &BUILTINS).unwrap();
         let filtered = stage.children()[0];
         let of_filtered = fingerprint_of_node(&stage, &of_stage, node_id(filtered)).unwrap();
         assert!(of_filtered.fingerprint.is_err());
@@ -1680,7 +1713,15 @@ mod tests {
         };
         let inputs = [exchange(1, filtered, &keys, input)];
         let mut fingerprints = BTreeMap::new();
-        exchange_fingerprints(&stage, &of_stage, &inputs, &config, &mut fingerprints).unwrap();
+        exchange_fingerprints(
+            &stage,
+            &of_stage,
+            &inputs,
+            &config,
+            &BUILTINS,
+            &mut fingerprints,
+        )
+        .unwrap();
         assert_eq!(fingerprints.remove(&1), of(&unfiltered, &keys));
     }
 
@@ -1756,7 +1797,7 @@ mod tests {
             plan,
             partitioned: vec![],
         };
-        let scans = stage_scans(&stage).unwrap();
+        let scans = stage_scans(&stage, &BUILTINS).unwrap();
         (scans.read, scans.gated)
     }
 
@@ -1808,7 +1849,7 @@ mod tests {
             plan,
             partitioned: vec![],
         };
-        let scans = stage_scans(&stage(&join)).unwrap();
+        let scans = stage_scans(&stage(&join), &BUILTINS).unwrap();
         assert!(scans.gated && !scans.apply_in(&[0]));
         let groups = PhysicalGroupBy::new_single(vec![(
             Arc::new(Column::new("k", 0)) as PhysicalExprRef,
@@ -1825,7 +1866,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let scans = stage_scans(&stage(&aggregated)).unwrap();
+        let scans = stage_scans(&stage(&aggregated), &BUILTINS).unwrap();
         assert!(scans.gated && scans.apply_in(&[0]));
         // A stage that reads an exchange too: the filter, applied without a wait, holds back
         // neither its joins nor the waits of the exchange's producers.
@@ -1842,7 +1883,7 @@ mod tests {
             }],
             partitions: 4,
         };
-        let scans = stage_scans(&reading).unwrap();
+        let scans = stage_scans(&reading, &BUILTINS).unwrap();
         assert!(scans.gated && scans.apply_in(&[0]));
     }
 

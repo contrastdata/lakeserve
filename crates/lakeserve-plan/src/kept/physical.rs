@@ -444,6 +444,9 @@ fn scan_read_by(
     let source = source.clone().with_parquet_file_reader_factory(factory);
     let mut config = config.clone();
     config.file_source = Arc::new(source);
+    if let Ok(registry) = state.extension::<DataSourceRegistry>() {
+        registry.read_files_by(runtime, state.config(), &mut config.file_groups)?;
+    }
     let scan = scan.clone().with_equivalent_data_source(Arc::new(config));
     Ok(Some(Arc::new(scan)))
 }

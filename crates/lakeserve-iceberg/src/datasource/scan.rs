@@ -65,7 +65,7 @@ use crate::datasource::expressions::simplify_expr;
 use crate::datasource::partition_defaults::{
     IdentityPartitionDefaults, create_data_scan, observe_lookup,
 };
-use crate::datasource::position_deletes::{PositionDeleteReader, PositionDeletes};
+use crate::datasource::position_deletes::{PositionDeleteReader, PositionDeletes, read_deletes_by};
 use crate::datasource::predicate::Predicate;
 use crate::datasource::type_converter::{iceberg_field_id, iceberg_schema_to_spark_arrow};
 use crate::io::StoreContext;
@@ -596,8 +596,7 @@ impl IcebergScan {
     /// The planned files that a scan with `projection`, `filters` and `limit` would take, if they
     /// are kept and are all that its physical plan is made from: the same `Arc` for as long as
     /// planning the scan again gives the same plan. `None` for a scan that planning may answer
-    /// otherwise the next time, as by the Bloom filters and indexes that it probes, or that reads
-    /// deletes with a reader of its session's.
+    /// otherwise the next time, as by the Bloom filters and indexes that it probes.
     pub(crate) async fn kept_files(
         &self,
         session: &dyn Session,
@@ -1983,7 +1982,13 @@ impl IcebergScan {
             .map(ColumnStatistics::to_inexact)
             .collect();
         if has_deletes {
-            statistics.num_rows = statistics.num_rows.to_inexact();
+            let deleted: Option<usize> = tasks.iter().map(|task| task.deleted_rows()).sum();
+            statistics.num_rows = match (deleted, statistics.num_rows) {
+                (Some(deleted), Precision::Exact(rows)) if deleted <= rows => {
+                    Precision::Exact(rows - deleted)
+                }
+                (_, rows) => rows.to_inexact(),
+            };
         }
         let parquet = &session.config_options().execution.parquet;
         let index_hint = !pushdown_filters.is_empty()
@@ -2076,12 +2081,15 @@ impl IcebergScan {
             Some(kept) => {
                 // Grouped for another session's partitions, the files are grouped again: planning
                 // a file does not depend on its group.
-                let groups = if kept.partitions == partitions {
+                let mut groups = if kept.partitions == partitions {
                     kept.groups.clone()
                 } else {
                     let files = kept.groups.iter().flat_map(FileGroup::iter).cloned();
                     Self::create_file_groups(files.collect(), partitions)
                 };
+                if !planned.deletes.is_empty() {
+                    read_deletes_by(session.runtime_env(), session.config(), &mut groups)?;
+                }
                 // The counts of groups of columns, which the files share with those of earlier
                 // queries, note what this query's estimates want.
                 if let Some(column_groups) = groups

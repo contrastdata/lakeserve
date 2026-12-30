@@ -10,6 +10,8 @@
 mod common;
 #[path = "topology_parity/extensions.rs"]
 mod extensions;
+#[path = "topology_parity/scan_filters.rs"]
+mod scan_filters;
 
 use std::sync::Arc;
 

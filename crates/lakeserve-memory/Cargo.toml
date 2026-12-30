@@ -37,6 +37,10 @@ harness = false
 required-features = ["mimalloc"]
 
 [[test]]
+name = "idle"
+required-features = ["mimalloc"]
+
+[[test]]
 name = "mimalloc"
 required-features = ["mimalloc"]
 

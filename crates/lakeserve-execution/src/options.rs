@@ -275,7 +275,9 @@ config_namespace! {
         /// wait about a second for their runtime filters. A build that gives up on its filter
         /// (too many keys) ends the wait at once, and such a filter late by then is applied as it
         /// arrives. A build estimated past the rows its workers summarize waits as one without
-        /// summaries.
+        /// summaries. The scans of an embedding server wait as long for a build that reads at most
+        /// `runtime_filter_scan_max_rows` rows and keeps at most half of them, as they may look
+        /// its keys up.
         pub runtime_filter_scan_summary_wait_ms: u64, default = 1000
         /// The most build rows, as estimated, of a partitioned join whose filter producers wait
         /// for (`runtime_filter_scan_partitioned_wait_ms`): a larger build side is built too late

@@ -34,6 +34,7 @@ use lakeserve_mesh::{Frame, FrameKind};
 use tokio::task::JoinHandle;
 
 use super::bloom::{AtomicBloom, Bloom, filter_bytes};
+use super::key_list::{KeyLister, ScanKeys};
 use super::registry::SUMMARY_INTERVALS;
 use super::{BITS_PER_KEY, FilterKey, filter_id, key_hashes, max_filter_keys};
 use crate::shuffle::{ExchangeKey, TaskInputs};
@@ -41,7 +42,7 @@ use crate::shuffle::{ExchangeKey, TaskInputs};
 /// The share of the query's memory a filter's keys may take beside the join building alongside.
 const MEMORY_SHARE: usize = 16;
 /// Build rows whose key hashes a worker always keeps, sizing its filter by the distinct keys.
-const EXACT_HASHES: usize = 1 << 16;
+pub(super) const EXACT_HASHES: usize = 1 << 16;
 /// The most build rows whose key hashes a worker keeps where a filter of the most keys takes more
 /// memory than they do: the filter is then filled once the build is complete, at the size that
 /// its rows need, and past this many rows that would hold it up for longer than a few
@@ -72,7 +73,14 @@ pub(crate) fn attach_filter_builds(
     if builds.is_empty() {
         return Ok(plan);
     }
-    let max_bytes = LakeserveOptions::of(ctx.session_config().options())?
+    let config = ctx.session_config().options();
+    // The keys a join in this process would list for its own scans.
+    let listed = &config.optimizer;
+    let (listed_keys, listed_bytes) = (
+        listed.hash_join_inlist_pushdown_max_distinct_values,
+        listed.hash_join_inlist_pushdown_max_size,
+    );
+    let max_bytes = LakeserveOptions::of(config)?
         .distributed
         .runtime_filter_max_size;
     // Hash joins are numbered in pre-order, as the coordinator numbers them.
@@ -106,7 +114,8 @@ pub(crate) fn attach_filter_builds(
             ctx.memory_pool(),
             max_bytes,
         )
-        .with_empty_summaries(&join.left().schema());
+        .with_empty_summaries(&join.left().schema())
+        .with_key_list(&join.left().schema(), listed_keys, listed_bytes);
         wrap_build_side(node, builder).map(Transformed::yes)
     })
     .map(|t| t.data)
@@ -129,9 +138,8 @@ fn wrap_build_side(
     )
 }
 
-/// The keys of a complete build side, with their summaries by key column if the build
-/// summarizes them.
-type Complete = (Keys, Option<Vec<Option<KeySummary>>>);
+/// The keys of a complete build side, and what it tells scans of them.
+type Complete = (Keys, ScanKeys);
 
 /// What a worker has of a filter's keys.
 enum Keys {
@@ -233,6 +241,12 @@ struct RuntimeFilterBuilder {
     /// key column has no summary. A partitioned join's parts each summarize the keys of their
     /// owner's partitions, which the producers unite.
     summarizing: AtomicBool,
+    /// The keys themselves, for a filter that producers apply in their scans, while they are few.
+    lister: Mutex<Option<KeyLister>>,
+    /// Whether the batches' keys are still listed.
+    listing: AtomicBool,
+    /// Whether producers apply the filter in their scans.
+    in_scans: bool,
     targets: Vec<Target>,
     local: bool,
     owner: u32,
@@ -334,6 +348,9 @@ impl RuntimeFilterBuilder {
                 .map(|&gap| u128::from(gap))
                 .collect(),
             summarizing: AtomicBool::new(summarize),
+            lister: Mutex::new(None),
+            listing: AtomicBool::new(false),
+            in_scans: builds.iter().any(|build| build.in_scans),
             targets,
             local: build.local,
             owner,
@@ -368,6 +385,42 @@ impl RuntimeFilterBuilder {
             }
         }
         self
+    }
+
+    /// Lists the keys, of the types of `schema`, for a filter that producers apply in their
+    /// scans, as long as they are at most `max_keys` of at most `max_bytes`.
+    fn with_key_list(self, schema: &Schema, max_keys: usize, max_bytes: usize) -> Self {
+        let lister = self
+            .in_scans
+            .then(|| KeyLister::try_new(&self.key_exprs, schema, max_keys, max_bytes))
+            .flatten();
+        Self {
+            listing: AtomicBool::new(lister.is_some()),
+            lister: Mutex::new(lister),
+            ..self
+        }
+    }
+
+    fn lister(&self) -> MutexGuard<'_, Option<KeyLister>> {
+        self.lister.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds the keys of `batch` to the list, or drops the list once it takes no more.
+    fn list(&self, batch: &RecordBatch) {
+        let keys = self
+            .key_exprs
+            .iter()
+            .map(|expr| expr.evaluate(batch)?.into_array(batch.num_rows()))
+            .collect::<Result<Vec<_>>>();
+        let mut lister = self.lister();
+        let listed = match (lister.as_mut(), keys) {
+            (Some(lister), Ok(keys)) => lister.add(keys).unwrap_or(false),
+            _ => false,
+        };
+        if !listed {
+            *lister = None;
+            self.listing.store(false, Ordering::Relaxed);
+        }
     }
 
     fn collected(&self) -> MutexGuard<'_, Collected> {
@@ -408,6 +461,9 @@ impl RuntimeFilterBuilder {
             if collected.summaries.is_none() {
                 self.summarizing.store(false, Ordering::Relaxed);
             }
+        }
+        if self.listing.load(Ordering::Relaxed) {
+            self.list(batch);
         }
         // Partitions fill an atomic filter at once, without the lock.
         if let Some(bloom) = self.collect(hashes) {
@@ -538,7 +594,11 @@ impl RuntimeFilterBuilder {
                         })
                         .collect()
                 });
-                Some((keys, summaries))
+                let keys_of_scans = ScanKeys {
+                    summaries: summaries.unwrap_or_default(),
+                    list: self.lister().take().and_then(KeyLister::finish),
+                };
+                Some((keys, keys_of_scans))
             }
         }
     }
@@ -620,7 +680,7 @@ impl RuntimeFilterBuilder {
 
     /// The filter of `keys`: added to this worker's own filters if local, or else the frames
     /// that carry it to each producer.
-    fn build(&self, (keys, summaries): Complete) -> Vec<(String, Frame)> {
+    fn build(&self, (keys, of_scans): Complete) -> Vec<(String, Frame)> {
         let (keys, bloom) = match keys {
             Keys::Exact(hashes) if hashes.len() > EXACT_HASHES => {
                 // Setting a few bits a row counts the distinct keys for less than sorting does.
@@ -669,20 +729,12 @@ impl RuntimeFilterBuilder {
                 continue;
             }
             if self.local {
-                let summaries = summaries.clone().unwrap_or_default();
                 self.task
                     .local_filters
-                    .add(&key, 0, 1, bloom.clone(), summaries);
+                    .add(&key, 0, 1, bloom.clone(), of_scans.clone());
                 continue;
             }
-            let parts = part_frames(
-                &key,
-                self.owner,
-                self.owners,
-                &bloom,
-                &chunks,
-                summaries.as_deref().unwrap_or_default(),
-            );
+            let parts = part_frames(&key, self.owner, self.owners, &bloom, &chunks, &of_scans);
             for producer in &target.producers {
                 frames.extend(parts.iter().map(|part| (producer.clone(), part.clone())));
             }
@@ -692,16 +744,18 @@ impl RuntimeFilterBuilder {
 }
 
 /// The frames that carry `bloom`, whose bytes are `chunks`, to a producer as the part of `owner`
-/// of `owners` of the filter `key`, a chunk each; the first carries the `summaries` of the
-/// owner's keys, if any.
+/// of `owners` of the filter `key`, a chunk each; the first carries what `of_scans` tells of the
+/// owner's keys.
 fn part_frames(
     key: &FilterKey,
     owner: u32,
     owners: u32,
     bloom: &Bloom,
     chunks: &[Bytes],
-    summaries: &[Option<KeySummary>],
+    of_scans: &ScanKeys,
 ) -> Vec<Frame> {
+    // Without its list, a filter still tests every row.
+    let list = of_scans.list.as_ref().and_then(|list| list.to_bytes().ok());
     let parts = chunks
         .iter()
         .enumerate()
@@ -717,8 +771,14 @@ fn part_frames(
             chunk: chunk as u32,
             chunks: chunks.len() as u32,
             abandoned: false,
+            key_list: if chunk == 0 {
+                list.clone().unwrap_or_default()
+            } else {
+                vec![]
+            },
             summaries: if chunk == 0 {
-                summaries
+                of_scans
+                    .summaries
                     .iter()
                     .map(|summary| {
                         summary
@@ -794,7 +854,7 @@ fn unread_parts(task: &TaskInputs, exchange: u32) -> Vec<(String, Frame)> {
             build.owners,
             &nothing,
             &nothing.to_chunks(),
-            &[],
+            &ScanKeys::default(),
         );
         for producer in &build.producers {
             frames.extend(parts.iter().map(|part| (producer.clone(), part.clone())));
@@ -1144,7 +1204,7 @@ mod tests {
         let chunks = [words.slice(..half), words.slice(half..)];
         let keys: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
         let summaries = [KeySummary::try_new(&[keys], SUMMARY_INTERVALS).unwrap()];
-        let frames = part_frames(&key, 0, 2, &bloom, &chunks, &summaries);
+        let frames = part_frames(&key, 0, 2, &bloom, &chunks, &summaries.to_vec().into());
         let parts: Vec<RuntimeFilterPart> = frames
             .iter()
             .map(|frame| frame.decode_message().unwrap())
@@ -1153,7 +1213,7 @@ mod tests {
         assert_eq!(parts[0].summaries.len(), 1);
         assert!(parts[1].summaries.is_empty());
         // A filter without summaries sends none.
-        let frames = part_frames(&key, 0, 2, &bloom, &chunks, &[]);
+        let frames = part_frames(&key, 0, 2, &bloom, &chunks, &ScanKeys::default());
         assert!(frames.iter().all(|frame| {
             frame
                 .decode_message::<RuntimeFilterPart>()

@@ -38,6 +38,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitio
 use lakeserve_common_datafusion::scan::{parquet_scan, scan_table};
 use lakeserve_execution::window_group_limit::{Placement, Ranked, WindowGroupLimitExec};
 
+use crate::extension::BUILTINS;
 use crate::planner::{scan_bytes_of, strip_orphaned_dynamic_filters};
 
 type Plan = Arc<dyn ExecutionPlan>;
@@ -204,7 +205,7 @@ fn probe_for_passes(
     }
     // Each preparatory pass needs a new file queue, even when instrumentation
     // wraps the reader. Rebuild the reader from the same pinned configuration.
-    strip_orphaned_dynamic_filters(DataSourceExec::from_data_source(scan.clone())).ok()
+    strip_orphaned_dynamic_filters(DataSourceExec::from_data_source(scan.clone()), &BUILTINS).ok()
 }
 
 fn fixed_predicate(expr: &Expr) -> bool {

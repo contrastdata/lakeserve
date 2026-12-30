@@ -6,53 +6,105 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use datafusion::common::Result;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
+use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::{ProcessResources, Role, Site};
 use lakeserve_execution::inflight::Flights;
 
 use crate::prepare::{PrepareEnv, prepare};
 
+/// Whose work a query does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Work {
+    User,
+    /// The server's own, such as table maintenance. It runs in the background whatever it reads,
+    /// and its threads give way to those of the users' queries.
+    Server,
+}
+
+impl Work {
+    /// The work that the session of `ctx` does.
+    pub(super) fn of(ctx: &SessionContext) -> Self {
+        match QueryPolicy::of(ctx.state_ref().read().config()).background {
+            true => Self::Server,
+            false => Self::User,
+        }
+    }
+}
+
 /// The queries running in this process, which share its cores.
 #[derive(Default)]
 pub(super) struct LocalQueries {
-    running: AtomicUsize,
+    users: AtomicUsize,
+    server: AtomicUsize,
     flights: Option<Arc<Flights>>,
 }
 
 /// One of the queries running in this process, until dropped.
-pub(super) struct LocalQuery(Arc<LocalQueries>);
+pub(super) struct LocalQuery {
+    queries: Arc<LocalQueries>,
+    work: Work,
+}
+
+/// The queries running in this process as one of them started, itself included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Running {
+    pub(super) all: usize,
+    /// Those that the query shares the cores with: a user's query plans as if the server's own
+    /// work, which gives way to it, did not run.
+    pub(super) sharing: usize,
+}
 
 impl LocalQueries {
     pub(super) fn with_flights(flights: Arc<Flights>) -> Self {
         Self {
-            running: AtomicUsize::new(0),
             flights: Some(flights),
+            ..Self::default()
         }
     }
 
     // Use the count we already took on admission. The first job never
     // consults sharing policy, session identity or the plan's eligibility.
-    pub(super) fn overlap(&self, running: usize) -> Option<&Arc<Flights>> {
-        if running <= 1 {
+    pub(super) fn overlap(&self, running: Running) -> Option<&Arc<Flights>> {
+        if running.all <= 1 {
             return None;
         }
         self.flights.as_ref()
     }
 
-    /// The queries running in this process now.
+    /// The users' queries running in this process now, which a next one shares the cores with.
     pub(super) fn running(&self) -> usize {
-        self.running.load(Ordering::Relaxed)
+        self.users.load(Ordering::Relaxed)
     }
 
-    /// Counts a query in, and returns it with how many are running, itself included.
-    pub(super) fn start(self: &Arc<Self>) -> (LocalQuery, usize) {
-        let running = self.running.fetch_add(1, Ordering::Relaxed) + 1;
-        (LocalQuery(Arc::clone(self)), running)
+    fn count(&self, work: Work) -> &AtomicUsize {
+        match work {
+            Work::User => &self.users,
+            Work::Server => &self.server,
+        }
+    }
+
+    /// Counts a query that does `work` in, and returns it with those running.
+    pub(super) fn start(self: &Arc<Self>, work: Work) -> (LocalQuery, Running) {
+        self.count(work).fetch_add(1, Ordering::Relaxed);
+        let users = self.users.load(Ordering::Relaxed);
+        let all = users + self.server.load(Ordering::Relaxed);
+        let sharing = match work {
+            Work::User => users,
+            Work::Server => all,
+        };
+        let query = LocalQuery {
+            queries: Arc::clone(self),
+            work,
+        };
+        (query, Running { all, sharing })
     }
 }
 
 impl Drop for LocalQuery {
     fn drop(&mut self) {
-        self.0.running.fetch_sub(1, Ordering::Relaxed);
+        self.queries
+            .count(self.work)
+            .fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -108,20 +160,21 @@ mod tests {
         use lakeserve_execution::inflight::InflightConfig;
         use lakeserve_execution::reuse::ArtifactCache;
 
-        assert!(LocalQueries::default().overlap(2).is_none());
+        let two = Running { all: 2, sharing: 2 };
+        assert!(LocalQueries::default().overlap(two).is_none());
         let flights = Flights::new(
             InflightConfig::default(),
             ArtifactCache::new(64 << 20).unwrap(),
         )
         .unwrap();
         let queries = Arc::new(LocalQueries::with_flights(flights));
-        let (first, running) = queries.start();
+        let (first, running) = queries.start(Work::User);
         assert!(queries.overlap(running).is_none());
-        let (second, concurrent) = queries.start();
+        let (second, concurrent) = queries.start(Work::User);
         assert!(queries.overlap(concurrent).is_some());
         assert!(queries.overlap(running).is_none());
         drop((first, second));
-        let (_next, running) = queries.start();
+        let (_next, running) = queries.start(Work::User);
         assert!(queries.overlap(running).is_none());
     }
 
@@ -129,14 +182,29 @@ mod tests {
     fn queries_are_counted_while_they_run() {
         let queries = Arc::new(LocalQueries::default());
         assert_eq!(queries.running(), 0);
-        let (first, running) = queries.start();
+        let (first, running) = queries.start(Work::User);
         assert_eq!(queries.running(), 1);
-        assert_eq!(running, 1);
-        let (_second, running) = queries.start();
-        assert_eq!(running, 2);
+        assert_eq!(running, Running { all: 1, sharing: 1 });
+        let (_second, running) = queries.start(Work::User);
+        assert_eq!(running, Running { all: 2, sharing: 2 });
         drop(first);
-        let (_third, running) = queries.start();
-        assert_eq!(running, 2);
+        let (_third, running) = queries.start(Work::User);
+        assert_eq!(running, Running { all: 2, sharing: 2 });
+    }
+
+    #[test]
+    fn a_users_query_does_not_count_the_servers_own_work() {
+        let queries = Arc::new(LocalQueries::default());
+        let (_maintenance, running) = queries.start(Work::Server);
+        assert_eq!(running, Running { all: 1, sharing: 1 });
+        assert_eq!(queries.running(), 0);
+        let (query, running) = queries.start(Work::User);
+        assert_eq!(running, Running { all: 2, sharing: 1 });
+        assert_eq!(queries.running(), 1);
+        let (_statistics, running) = queries.start(Work::Server);
+        assert_eq!(running, Running { all: 3, sharing: 3 });
+        drop(query);
+        assert_eq!(queries.running(), 0);
     }
 
     #[tokio::test]

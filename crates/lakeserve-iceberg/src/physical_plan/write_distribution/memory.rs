@@ -18,7 +18,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::AsArray;
-use datafusion::arrow::compute::{cast, concat_batches};
+use datafusion::arrow::compute::{
+    LexicographicalComparator, SortColumn, cast, concat_batches, lexsort_to_indices,
+};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
@@ -29,11 +31,13 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_expr::expressions::{CastExpr, Column};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::REPARTITION_RANDOM_STATE;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion_common::{ScalarValue, SplitPoint};
 use futures::{StreamExt, TryStreamExt};
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::parallelism::spread_partitions;
@@ -47,8 +51,8 @@ use crate::operations::write::compression::{MIN_SAMPLE_ROWS, measure};
 use crate::operations::write::encoding::{bounded_by_rows, integer_encodings, plain_columns};
 use crate::physical_plan::write_context::IcebergWriteContext;
 use crate::physical_plan::write_requirements::{
-    FANOUT_ENABLED, WriteCommand, WriteDistribution, partition_value_exprs,
-    table_write_requirements,
+    FANOUT_ENABLED, WriteCommand, WriteDistribution, WriteKey, WriteSortKey, partition_value_exprs,
+    sort_exprs, table_write_requirements,
 };
 use crate::physical_plan::writer_options::{
     IcebergWriterExecOptions, SampledEncoding, adaptive_compression,
@@ -68,7 +72,14 @@ pub(in crate::physical_plan) struct MemoryWrite {
     pub(super) bytes: u64,
     pub(super) writers: usize,
     pub(super) partitions: Option<u64>,
-    pub(super) range_sample: Option<RecordBatch>,
+    pub(super) range_sample: Option<RangeSample>,
+}
+
+pub(super) enum RangeSample {
+    /// Sample the full ordering, including the sort keys within a partition.
+    Rows(RecordBatch),
+    /// The partition transforms alone gave balanced ranges.
+    PartitionBounds(Vec<SplitPoint>),
 }
 
 pub(in crate::physical_plan) fn plan_memory_write(
@@ -100,7 +111,7 @@ pub(in crate::physical_plan) fn plan_memory_write(
     ) && context.sort_order.is_unsorted()
     {
         input
-            .keys(sources)
+            .keys(sources, KEY_WINDOWS)
             .and_then(|batch| partition_sample(&batch, context).ok())
     } else {
         None
@@ -196,12 +207,134 @@ pub(in crate::physical_plan) fn plan_memory_write(
         "Iceberg memory write: {rows} rows, {decoded} decoded bytes, {bytes} estimated file bytes, {writers} writers, fanout={}",
         options.requirements.fanout
     );
+    let range_sample = if writers > 1
+        && let WriteDistribution::Ordered(keys) = &mut options.requirements.distribution
+        && let Some((prefix, bounds)) =
+            partition_bounds(&input, sources, context, keys, writers, sample.as_ref())
+    {
+        // Shorten only the exchange key. Each writer still sorts by the full ordering.
+        keys.truncate(prefix);
+        // The exchange sends about a writer's share of a batch to each sort.
+        // Coalescing it back to a full batch can copy the whole input again.
+        if !options.requirements.ordering.is_empty() {
+            options.range_batch_rows = Some(session.config().batch_size().div_ceil(writers));
+        }
+        Some(RangeSample::PartitionBounds(bounds))
+    } else {
+        sample.filter(|_| range).map(RangeSample::Rows)
+    };
     Ok(Some(MemoryWrite {
         bytes,
         writers,
         partitions: spread,
-        range_sample: if range { sample } else { None },
+        range_sample,
     }))
+}
+
+/// Keep a partition on one writer when a prefix of the range ordering
+/// can do that without materially unbalancing the writers.
+fn partition_bounds(
+    input: &ResidentInput<'_>,
+    sources: &[String],
+    context: &IcebergWriteContext,
+    keys: &[WriteSortKey],
+    writers: usize,
+    sample: Option<&RecordBatch>,
+) -> Option<(usize, Vec<SplitPoint>)> {
+    let spec = context.writer_partition_spec.as_ref()?;
+    // Only an exact transform is known to be constant within a partition.
+    // For example, sorting by timestamp also clusters by day, but a range
+    // of timestamps can still split a day.
+    let prefix = keys
+        .iter()
+        .take_while(|sort| {
+            let WriteKey::Field {
+                source_id,
+                transform,
+            } = sort.key
+            else {
+                return false;
+            };
+            // UUIDs may be normalized by project_write_input before the
+            // exchange. Sample those through the projected plan as before.
+            if context
+                .writer_schema
+                .field_by_id(source_id)
+                .is_some_and(|field| {
+                    matches!(
+                        field.field_type.as_ref(),
+                        crate::spec::Type::Primitive(crate::spec::PrimitiveType::Uuid)
+                    )
+                })
+            {
+                return false;
+            }
+            spec.fields()
+                .iter()
+                .any(|field| field.source_id == source_id && field.transform == transform)
+        })
+        .count();
+    if prefix == 0 {
+        return None;
+    }
+
+    // Keep the same number of full windows for wide and narrow rows.
+    // If payloads shortened the runs, resample just the partition sources.
+    let sample = match sample {
+        Some(rows) if rows.num_rows() == VALUE_WINDOWS * WINDOW_ROWS => rows.clone(),
+        _ => input.keys(sources, VALUE_WINDOWS)?,
+    };
+    let order = sort_exprs(&keys[..prefix], &sample.schema(), context).ok()??;
+    let bounds = balanced_bounds(&sample, &order, writers).ok()??;
+    Some((prefix, bounds))
+}
+
+fn balanced_bounds(
+    sample: &RecordBatch,
+    order: &LexOrdering,
+    writers: usize,
+) -> Result<Option<Vec<SplitPoint>>> {
+    if sample.num_rows() < writers {
+        return Ok(None);
+    }
+    let columns = order
+        .iter()
+        .map(|sort| {
+            Ok(SortColumn {
+                values: sort.expr.evaluate(sample)?.into_array(sample.num_rows())?,
+                options: Some(sort.options),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let indices = lexsort_to_indices(&columns, None)?;
+    let rows = indices.values();
+    let comparator = LexicographicalComparator::try_new(&columns)?;
+
+    // Move each cut by at most 5% of one writer's share. Even if its two
+    // cuts move apart, a writer gets at most about 10% extra sampled rows.
+    let tolerance = rows.len() / writers / 20;
+    let mut bounds = vec![];
+    for i in 1..writers {
+        let target = i * rows.len() / writers;
+        let key = rows[target] as usize;
+        let before = rows.partition_point(|&row| comparator.compare(row as usize, key).is_lt());
+        let after = rows.partition_point(|&row| !comparator.compare(row as usize, key).is_gt());
+        let at = if target - before < after - target {
+            before
+        } else {
+            after
+        };
+        if at == 0 || at == rows.len() || at.abs_diff(target) > tolerance {
+            return Ok(None);
+        }
+        // DataFusion includes the split point in the range on its right.
+        let values = columns
+            .iter()
+            .map(|column| ScalarValue::try_from_array(&column.values, rows[at] as usize))
+            .collect::<Result<Vec<_>>>()?;
+        bounds.push(SplitPoint::new(values));
+    }
+    Ok(Some(bounds))
 }
 
 #[expect(
@@ -352,7 +485,7 @@ impl<'a> ResidentInput<'a> {
         self.sample(&self.schema, &self.indices, VALUE_WINDOWS, length)
     }
 
-    fn keys(&self, sources: &[String]) -> Option<RecordBatch> {
+    fn keys(&self, sources: &[String], windows: usize) -> Option<RecordBatch> {
         let projection = sources
             .iter()
             .map(|name| self.schema.index_of(name))
@@ -363,7 +496,7 @@ impl<'a> ResidentInput<'a> {
             .into_iter()
             .map(|i| self.indices[i])
             .collect::<Vec<_>>();
-        self.sample(&schema, &indices, KEY_WINDOWS, WINDOW_ROWS)
+        self.sample(&schema, &indices, windows, WINDOW_ROWS)
     }
 
     fn sample(
@@ -636,6 +769,37 @@ mod tests {
     }
 
     #[test]
+    fn partition_bounds_follow_the_first_key_on_the_right() -> Result<()> {
+        use datafusion::physical_expr::PhysicalSortExpr;
+
+        let order = LexOrdering::new([
+            PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0))),
+            PhysicalSortExpr::new_default(Arc::new(Column::new("b", 1))).desc(),
+        ])
+        .ok_or_else(|| datafusion_common::internal_datafusion_err!("missing order"))?;
+        let bounds = |left: usize| {
+            let batch = RecordBatch::try_from_iter([
+                ("a", Arc::new(Int64Array::from(vec![1; 100])) as ArrayRef),
+                (
+                    "b",
+                    Arc::new(Int64Array::from_iter_values(
+                        (0..100).map(|i| if i < left { 2 } else { 1 }),
+                    )) as ArrayRef,
+                ),
+            ])?;
+            balanced_bounds(&batch, &order, 2)
+        };
+        let split = SplitPoint::new(vec![ScalarValue::from(1_i64), ScalarValue::from(1_i64)]);
+        for left in [48, 50, 52] {
+            assert_eq!(bounds(left)?, Some(vec![split.clone()]));
+        }
+        for left in [0, 25, 47, 53, 75, 100] {
+            assert!(bounds(left)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn wide_payloads_do_not_hide_recurring_keys() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("key", DataType::Int64, false),
@@ -672,7 +836,9 @@ mod tests {
             return datafusion_common::internal_err!("expected a view cast");
         };
         assert_eq!(
-            source.keys(&["part".into()]).map(|batch| batch.num_rows()),
+            source
+                .keys(&["part".into()], KEY_WINDOWS)
+                .map(|batch| batch.num_rows()),
             Some(4096)
         );
         assert!(

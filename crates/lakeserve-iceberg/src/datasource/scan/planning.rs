@@ -30,6 +30,22 @@ pub struct IcebergFileScanTask {
 }
 
 impl IcebergFileScanTask {
+    /// How many of the file's rows its deletes delete, if the table's metadata says so: it does
+    /// for a deletion vector, which is the only one of its file, while files of position deletes
+    /// may name a row twice, and equality deletes name none.
+    pub(super) fn deleted_rows(&self) -> Option<usize> {
+        match (
+            self.deletes.positional.as_slice(),
+            self.deletes.equality.is_empty(),
+        ) {
+            ([], true) => Some(0),
+            ([delete], true) if delete.data_file.is_deletion_vector() => {
+                usize::try_from(delete.data_file.record_count()).ok()
+            }
+            _ => None,
+        }
+    }
+
     /// The delete files that apply to the file.
     pub fn delete_files(&self) -> usize {
         self.deletes.positional.len() + self.deletes.equality.len()

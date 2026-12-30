@@ -36,8 +36,7 @@ use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileSource};
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, KeySetExpr};
-use datafusion::physical_expr::utils::split_conjunction;
+use datafusion::physical_expr::expressions::{Column, KeySetExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
@@ -97,6 +96,7 @@ use crate::partitioned_union::PartitionedUnionExec;
 use crate::placements::Unplaced;
 use crate::query::Query;
 use crate::runner::{JOIN_PRUNING, JoinPruningCounters};
+use crate::scan_predicates::FilteredScan;
 use crate::{ExecutionCodecs, ExecutionPlacement, ScanUnit};
 
 /// A query with no more ranges than a worker has cores runs on a single worker up to this many
@@ -159,11 +159,12 @@ impl Distributed {
         planned: &Arc<dyn ExecutionPlan>,
         placed: Arc<dyn ExecutionPlan>,
         class: PlacementClass,
+        codecs: &ExecutionCodecs,
     ) -> Result<Self> {
         let summary = PlacementSummary {
             class,
             residue: coordinator_residue(&placed)?,
-            stripped_filters: stripped_dynamic_filters(planned, &placed)?,
+            stripped_filters: stripped_dynamic_filters(planned, &placed, codecs)?,
         };
         Ok(Self::Placed {
             plan: placed,
@@ -373,16 +374,18 @@ fn rows_of(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
 fn stripped_dynamic_filters(
     planned: &Arc<dyn ExecutionPlan>,
     placed: &Arc<dyn ExecutionPlan>,
+    codecs: &ExecutionCodecs,
 ) -> Result<usize> {
-    Ok(stripped_filter_ids(planned, placed)?.len())
+    Ok(stripped_filter_ids(planned, placed, codecs)?.len())
 }
 
 /// The ids of the dynamic filters that [`stripped_dynamic_filters`] counts.
 fn stripped_filter_ids(
     planned: &Arc<dyn ExecutionPlan>,
     placed: &Arc<dyn ExecutionPlan>,
+    codecs: &ExecutionCodecs,
 ) -> Result<HashSet<u64>> {
-    let read = scan_dynamic_filters(planned)?;
+    let read = scan_dynamic_filters(planned, codecs)?;
     if read.is_empty() {
         return Ok(read);
     }
@@ -395,7 +398,7 @@ fn stripped_filter_ids(
             kept.extend(uses.filter_map(|used| used.scan_filter));
             return Ok(TreeNodeRecursion::Jump);
         }
-        kept.extend(node_scan_dynamic_filters(node));
+        kept.extend(node_scan_dynamic_filters(node, codecs));
         Ok(TreeNodeRecursion::Continue)
     })?;
     for stage in stages {
@@ -409,7 +412,7 @@ fn stripped_filter_ids(
             Ok(TreeNodeRecursion::Continue)
         })?;
         kept.extend(
-            scan_dynamic_filters(&stage)?
+            scan_dynamic_filters(&stage, codecs)?
                 .into_iter()
                 .filter(|id| produced.contains(id)),
         );
@@ -425,14 +428,15 @@ fn unfiltered_scan_bytes(
     planned: &Arc<dyn ExecutionPlan>,
     placed: &Arc<dyn ExecutionPlan>,
     estimates: &Estimates<'_>,
+    codecs: &ExecutionCodecs,
 ) -> Result<u64> {
-    let stripped = stripped_filter_ids(planned, placed)?;
+    let stripped = stripped_filter_ids(planned, placed, codecs)?;
     if stripped.is_empty() {
         return Ok(0);
     }
     let mut bytes = 0u64;
     planned.apply(|node| {
-        if node_scan_dynamic_filters(node)
+        if node_scan_dynamic_filters(node, codecs)
             .iter()
             .any(|id| stripped.contains(id))
         {
@@ -449,25 +453,21 @@ fn unfiltered_scan_bytes(
 }
 
 /// The ids of the dynamic filters that the scans of `plan` read.
-fn scan_dynamic_filters(plan: &Arc<dyn ExecutionPlan>) -> Result<HashSet<u64>> {
+fn scan_dynamic_filters(
+    plan: &Arc<dyn ExecutionPlan>,
+    codecs: &ExecutionCodecs,
+) -> Result<HashSet<u64>> {
     let mut ids = HashSet::new();
     plan.apply(|node| {
-        ids.extend(node_scan_dynamic_filters(node));
+        ids.extend(node_scan_dynamic_filters(node, codecs));
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(ids)
 }
 
-/// The ids of the dynamic filters in the predicate of `node`, if it is a Parquet scan.
-pub(super) fn node_scan_dynamic_filters(node: &Arc<dyn ExecutionPlan>) -> Vec<u64> {
-    let Some(predicate) = parquet_scan(node).and_then(|(_, source)| source.filter()) else {
-        return vec![];
-    };
-    split_conjunction(&predicate)
-        .into_iter()
-        .filter(|expr| expr.is::<DynamicFilterPhysicalExpr>())
-        .filter_map(|expr| expr.expression_id())
-        .collect()
+/// The ids of the dynamic filters in the predicate of `node`, if it is a scan with one.
+fn node_scan_dynamic_filters(node: &Arc<dyn ExecutionPlan>, codecs: &ExecutionCodecs) -> Vec<u64> {
+    FilteredScan::of(node, codecs).map_or(vec![], |scan| scan.dynamic_filters())
 }
 
 /// The plan of a query with its stages placed on the live workers, or why it runs whole on the
@@ -512,7 +512,12 @@ pub(crate) fn distribute_summarizing(
     });
     if let Some(buffered) = buffered {
         return match buffered.place(query, &workers, options)? {
-            Some(placed) => Distributed::placed(&plan, placed, PlacementClass::SingleWorker),
+            Some(placed) => Distributed::placed(
+                &plan,
+                placed,
+                PlacementClass::SingleWorker,
+                cluster.codecs(),
+            ),
             None => Ok(Distributed::Unplaced(Unplaced::SmallWrite, None)),
         };
     }
@@ -536,7 +541,12 @@ pub(crate) fn distribute_summarizing(
         (reuse.enabled && reuse.join_builds != JoinBuildReuse::Off && !reuse.verify)
             .then_some(session);
     if let Some(single) = planner.single_worker_plan(&plan)? {
-        return Distributed::placed(&plan, single, PlacementClass::SingleWorker);
+        return Distributed::placed(
+            &plan,
+            single,
+            PlacementClass::SingleWorker,
+            cluster.codecs(),
+        );
     }
     // A group limit that admits the groups its partitions see does so in one process: the
     // partial aggregations of several workers would each admit others. The filters it handed the
@@ -585,19 +595,19 @@ pub(crate) fn distribute_summarizing(
             planner.counting(|p| p.exchanged_unions(planned, cut, config))?
         {
             cluster.placements().fanout(stats);
-            return Distributed::placed(&rewritten, cut, fan_out);
+            return Distributed::placed(&rewritten, cut, fan_out, cluster.codecs());
         }
         if let (Some(branches), stats) =
             planner.counting(|p| p.union_branch_stages(planned, cut, config))?
         {
             cluster.placements().fanout(stats);
-            return Distributed::placed(planned, branches, fan_out);
+            return Distributed::placed(planned, branches, fan_out, cluster.codecs());
         }
     }
     match placed {
         Some((planned, cut, stats)) => {
             cluster.placements().fanout(stats);
-            Distributed::placed(&planned, cut, fan_out)
+            Distributed::placed(&planned, cut, fan_out, cluster.codecs())
         }
         None => Ok(Distributed::Unplaced(
             Unplaced::NotStaged,
@@ -1440,7 +1450,7 @@ impl<'a> StagePlanner<'a> {
             return Ok(None);
         }
         // Scans left here lose the dynamic filters no node produces, as a partitioned join's.
-        let placed = strip_orphaned_dynamic_filters(placed.data)?;
+        let placed = strip_orphaned_dynamic_filters(placed.data, self.query.cluster.codecs())?;
         // The cut runs after the physical optimizer: check the plan again.
         match check_plan_tree_sanity(&placed, &config.optimizer) {
             Ok(_) => Ok(Some(placed)),
@@ -1576,8 +1586,9 @@ impl<'a> StagePlanner<'a> {
     ) -> Result<Option<Exchanged>> {
         let here = match cut {
             Some(cut) if coordinator_residue(cut)?.is_empty() => return Ok(None),
-            Some(cut) => coordinator_input_bytes(cut, &self.estimates)
-                .saturating_add(unfiltered_scan_bytes(planned, cut, &self.estimates)?),
+            Some(cut) => coordinator_input_bytes(cut, &self.estimates).saturating_add(
+                unfiltered_scan_bytes(planned, cut, &self.estimates, self.query.cluster.codecs())?,
+            ),
             None => u64::MAX,
         };
         log::debug!(
@@ -1602,7 +1613,12 @@ impl<'a> StagePlanner<'a> {
         };
         let residue = coordinator_residue(&exchanged)?;
         let there = coordinator_input_bytes(&exchanged, &self.estimates).saturating_add(
-            unfiltered_scan_bytes(&rewritten, &exchanged, &self.estimates)?,
+            unfiltered_scan_bytes(
+                &rewritten,
+                &exchanged,
+                &self.estimates,
+                self.query.cluster.codecs(),
+            )?,
         );
         if residue.iter().any(|name| name == "PartitionedUnionExec")
             || (cut.is_some() && there >= here)
@@ -1642,8 +1658,9 @@ impl<'a> StagePlanner<'a> {
             }
             // Both placements count each gathered stage at most the bytes of the input it
             // returns rows of: a semi join of exchanges often has no statistics.
-            Some(cut) => gathered_bytes(cut, true, &self.estimates)
-                .saturating_add(unfiltered_scan_bytes(planned, cut, &self.estimates)?),
+            Some(cut) => gathered_bytes(cut, true, &self.estimates).saturating_add(
+                unfiltered_scan_bytes(planned, cut, &self.estimates, self.query.cluster.codecs())?,
+            ),
             None => u64::MAX,
         };
         if here <= exchange_bytes(self.options) {
@@ -1655,8 +1672,13 @@ impl<'a> StagePlanner<'a> {
         let Some(branches) = branches? else {
             return Ok(None);
         };
-        let there = gathered_bytes(&branches, true, &self.estimates)
-            .saturating_add(unfiltered_scan_bytes(planned, &branches, &self.estimates)?);
+        let there =
+            gathered_bytes(&branches, true, &self.estimates).saturating_add(unfiltered_scan_bytes(
+                planned,
+                &branches,
+                &self.estimates,
+                self.query.cluster.codecs(),
+            )?);
         if there >= here {
             return Ok(None);
         }

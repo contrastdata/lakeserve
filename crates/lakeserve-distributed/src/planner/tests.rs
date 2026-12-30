@@ -26,6 +26,7 @@ use lakeserve_mesh::{Coordinator, Secret};
 use tokio::runtime::Handle;
 
 use super::*;
+use crate::extension::BUILTINS;
 use crate::options::OptionChanges;
 use crate::test::{fetched_schema, files, hash_join, parquet_scan_of, scan_with_row_id, worker};
 
@@ -76,7 +77,7 @@ fn a_build_run_whole_by_every_worker_returns_the_same_rows_on_each() {
 fn plans_that_read_no_table_files_stay_here_by_design() {
     let options = DistributedOptions::default();
     let workers = [worker("a", 4), worker("b", 4)];
-    let codecs = &crate::extension::BUILTINS;
+    let codecs = &BUILTINS;
     let values: Arc<dyn ExecutionPlan> = Arc::new(
         datafusion::physical_plan::empty::EmptyExec::new(Arc::new(Schema::empty())),
     );
@@ -225,7 +226,10 @@ async fn gathering_and_finishing_rows_is_no_residue() {
         .unwrap();
     assert!(placed.exists(|node| Ok(node.is::<GatherExec>())).unwrap());
     assert!(coordinator_residue(&placed).unwrap().is_empty());
-    assert_eq!(stripped_dynamic_filters(&plan, &placed).unwrap(), 0);
+    assert_eq!(
+        stripped_dynamic_filters(&plan, &placed, &BUILTINS).unwrap(),
+        0
+    );
     let summary = PlacementSummary {
         class: PlacementClass::FanOut { workers: 2 },
         residue: vec![],
@@ -283,7 +287,10 @@ async fn scans_left_on_the_coordinator_lose_dynamic_filters_nothing_produces() {
         coordinator_residue(&placed).unwrap(),
         ["UnionExec", "DataSourceExec"]
     );
-    assert_eq!(stripped_dynamic_filters(&plan, &placed).unwrap(), 1);
+    assert_eq!(
+        stripped_dynamic_filters(&plan, &placed, &BUILTINS).unwrap(),
+        1
+    );
     let mut predicates = vec![];
     placed
         .apply(|node| {
@@ -315,12 +322,15 @@ async fn a_placement_that_strips_a_scan_s_dynamic_filter_counts_the_scan() {
         .cut_checked(Arc::clone(&plan), &ConfigOptions::default())
         .unwrap()
         .unwrap();
-    assert_eq!(stripped_dynamic_filters(&plan, &placed).unwrap(), 1);
+    assert_eq!(
+        stripped_dynamic_filters(&plan, &placed, &BUILTINS).unwrap(),
+        1
+    );
     let (config, _) = parquet_scan(&filtered).unwrap();
     let scanned = qualify::scan_bytes_of(config);
     assert!(scanned > 0);
     assert_eq!(
-        unfiltered_scan_bytes(&plan, &placed, &estimates).unwrap(),
+        unfiltered_scan_bytes(&plan, &placed, &estimates, &BUILTINS).unwrap(),
         scanned
     );
     // A scan without a dynamic filter loses none.
@@ -332,7 +342,7 @@ async fn a_placement_that_strips_a_scan_s_dynamic_filter_counts_the_scan() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        unfiltered_scan_bytes(&unfiltered, &placed, &estimates).unwrap(),
+        unfiltered_scan_bytes(&unfiltered, &placed, &estimates, &BUILTINS).unwrap(),
         0
     );
 }

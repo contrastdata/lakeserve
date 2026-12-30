@@ -8,10 +8,13 @@ use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::plan_datafusion_err;
+use datafusion::datasource::physical_plan::FileGroup;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::{LogicalPlan, TableScan};
 use datafusion::physical_expr::{
     LexOrdering, LexRequirement, PhysicalSortRequirement, create_physical_sort_exprs,
 };
+use datafusion::prelude::SessionConfig;
 use datafusion_common::{
     Constraints, DFSchema, DFSchemaRef, Result, not_impl_datafusion_err, plan_err,
 };
@@ -469,6 +472,18 @@ pub trait DataSource: Send + Sync {
         Ok(None)
     }
 
+    /// Makes a session with `runtime` and `config` the reader of whatever the files of `groups`
+    /// hold that is read when a scan opens them. A copy of a physical plan that another session
+    /// made scans them; they may be of another data source's tables.
+    fn read_files_by(
+        &self,
+        _runtime: &RuntimeEnv,
+        _config: &SessionConfig,
+        _groups: &mut [FileGroup],
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Infers the logical schema for planning without requiring callers to construct a read source.
     async fn infer_schema(&self, ctx: &dyn Session, info: SourceInfo) -> Result<SchemaRef> {
         Ok(self.create_source(ctx, info).await?.schema())
@@ -550,6 +565,22 @@ impl DataSourceRegistry {
             .get(canonical)
             .cloned()
             .ok_or_else(|| missing_data_source_error(name))
+    }
+
+    /// [`DataSource::read_files_by`] of every data source.
+    pub fn read_files_by(
+        &self,
+        runtime: &RuntimeEnv,
+        config: &SessionConfig,
+        groups: &mut [FileGroup],
+    ) -> Result<()> {
+        let sources = self
+            .sources
+            .read()
+            .map_err(|_| plan_datafusion_err!("data source registry poisoned"))?;
+        sources
+            .values()
+            .try_for_each(|source| source.read_files_by(runtime, config, groups))
     }
 
     pub fn get_lake_source(&self, name: &str) -> Result<Arc<dyn LakeSource>> {

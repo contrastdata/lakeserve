@@ -48,7 +48,9 @@ impl PhysicalExtensionCodec for ExecutionCodecs {
         let node = StageNode::decode(buf)
             .map_err(|e| plan_datafusion_err!("failed to decode a stage node: {e}"))?;
         match node.kind {
-            Some(Kind::Extension(node)) => self.decode_extension(node, inputs, ctx),
+            Some(Kind::Extension(node)) => {
+                self.decode_extension(node, inputs, ctx, proto_converter)
+            }
             Some(Kind::Remote(node)) => {
                 RemoteExecutionCodec.try_decode(&node, inputs, ctx, proto_converter)
             }
@@ -148,7 +150,7 @@ impl PhysicalExtensionCodec for ExecutionCodecs {
             Kind::WindowGroupLimit(self.encode_window_group_limit(limit, proto_converter)?)
         } else if let Some(limit) = node.downcast_ref::<GroupLimitExec>() {
             Kind::GroupLimit(self.encode_group_limit(limit, proto_converter)?)
-        } else if let Some(extension) = self.encode_extension(node.as_ref())? {
+        } else if let Some(extension) = self.encode_extension(node.as_ref(), proto_converter)? {
             Kind::Extension(extension)
         } else {
             let mut remote = vec![];
