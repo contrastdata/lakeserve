@@ -30,6 +30,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   worker's measured scan rate to estimate a peer's progress before its first report.
   This helps repeated selective scans keep ranges on workers that cached their filters.
 
+- A DATE plus or minus an interval with a time of day is a TIMESTAMP, as in Spark. It was a DATE, and
+  lost the time: `DATE '2024-03-09' + INTERVAL '26' HOUR` returned `2024-03-10`. This follows the type
+  of the interval and not its value, so that `INTERVAL '48' HOUR` makes a TIMESTAMP too. `INTERVAL '1'
+  DAY` and `INTERVAL 1 MONTH` still make a DATE.
+
 - On a single server, the split `count(DISTINCT)` of large local Parquet scans also
   applies to filtered scans, and to grouping keys of several columns or of strings
   whose encoded keys take at most 8 bytes a row. A filtered scan relies on the row and

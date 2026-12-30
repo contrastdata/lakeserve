@@ -1,5 +1,7 @@
 //! Days, months and years added to dates from integer columns.
 
+use lakeserve_plan::config::PlanConfig;
+
 use super::tables::{Result, Tables, rows_of};
 
 const ROWS: &str = "FROM VALUES \
@@ -126,5 +128,53 @@ async fn a_constant_count_adds_an_interval() -> Result<()> {
     );
     assert!(plan.contains("IntervalDayTime"), "{plan}");
     assert!(plan.contains("IntervalYearMonth"), "{plan}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_time_of_day_in_the_type_of_an_interval_makes_a_date_a_timestamp() -> Result<()> {
+    let tables = Tables::new()?;
+    // The clocks go forward an hour on the morning of 10 March 2024.
+    let config = PlanConfig {
+        session_timezone: "America/New_York".into(),
+        ..Default::default()
+    };
+    for (expression, expected) in [
+        ("d + INTERVAL '1' DAY", "date|2024-03-10"),
+        ("d - INTERVAL 1 DAY", "date|2024-03-08"),
+        ("d + CAST(2 AS INTERVAL DAY)", "date|2024-03-11"),
+        ("d + -INTERVAL '1' DAY", "date|2024-03-08"),
+        ("INTERVAL '1' DAY + INTERVAL '1' DAY + d", "date|2024-03-11"),
+        (
+            "d + CASE WHEN d IS NULL THEN INTERVAL '1' DAY ELSE INTERVAL '2' DAY END",
+            "date|2024-03-11",
+        ),
+        (
+            "d + coalesce(INTERVAL '1' DAY, INTERVAL '1' HOUR)",
+            "timestamp|2024-03-10 00:00:00",
+        ),
+        ("d + INTERVAL 1 MONTH", "date|2024-04-09"),
+        ("d + INTERVAL '26' HOUR", "timestamp|2024-03-10 03:00:00"),
+        ("INTERVAL '26' HOUR + d", "timestamp|2024-03-10 03:00:00"),
+        ("d + INTERVAL '48' HOUR", "timestamp|2024-03-11 00:00:00"),
+        ("d - INTERVAL '5' SECOND", "timestamp|2024-03-08 23:59:55"),
+        (
+            "d + INTERVAL 1 DAY 3 HOURS",
+            "timestamp|2024-03-10 04:00:00",
+        ),
+        ("d + INTERVAL '1' DAY * 2", "timestamp|2024-03-11 00:00:00"),
+        (
+            "d + make_dt_interval(1, 2)",
+            "timestamp|2024-03-10 03:00:00",
+        ),
+        ("CAST(NULL AS DATE) + INTERVAL '1' HOUR", "timestamp|"),
+    ] {
+        let sql = format!(
+            "SELECT typeof({expression}), CAST({expression} AS STRING) \
+             FROM VALUES (DATE '2024-03-09') AS t(d)"
+        );
+        let rows = rows_of(&tables.sql_with_config(&sql, config.clone()).await?)?;
+        assert_eq!(rows, [expected], "{expression}");
+    }
     Ok(())
 }

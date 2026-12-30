@@ -10,20 +10,18 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, ExprSchemable, ScalarUDF, cast, lit, try_cast};
-use lakeserve_common::spec;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::datetime::spark_date::SparkDate;
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
-use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use lakeserve_function::scalar::math::spark_try_arithmetic::{SparkTryArithmetic, TryOperation};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 
 use crate::error::PlanResult;
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
-use crate::function::datetime_utils::{add_interval_in_session_timezone, is_interval};
+use crate::function::datetime_utils::{
+    add_interval_in_session_timezone, add_interval_to_midnight, is_day_interval, is_interval,
+};
 use crate::function::scalar::math::{narrow_integral_operands, spark_minus};
-
-const TIMESTAMP_NTZ: DataType = DataType::Timestamp(TimeUnit::Microsecond, None);
 
 pub(super) fn list_built_in_try_arithmetic_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
@@ -241,9 +239,7 @@ impl TryArithmetic<'_> {
                     let days = cast(interval, DataType::Int64) / lit(86_400_000_000_i64);
                     self.call(date, cast(days, DataType::Int32))
                 } else {
-                    let midnight =
-                        cast_timestamp_ntz_to_ltz(cast(date, TIMESTAMP_NTZ), &timezone, false);
-                    add(midnight, interval, &timezone)
+                    add_interval_to_midnight(date, interval, subtract, &timezone, true)
                 }
             }
             (DataType::Timestamp(_, None), interval_type) if is_interval(interval_type) => {
@@ -272,23 +268,4 @@ fn is_string(data_type: &DataType) -> bool {
         data_type,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     )
-}
-
-/// Whether the type of a day-time interval is `INTERVAL DAY`, by the qualifier that a literal, a
-/// cast or a column carries.
-fn is_day_interval(
-    interval: &Expr,
-    schema: &dyn datafusion_common::ExprSchema,
-) -> PlanResult<bool> {
-    let field = interval.to_field(schema)?.1;
-    let Some(metadata) = field.metadata().get(spec::SPARK_INTERVAL_METADATA_KEY) else {
-        return Ok(false);
-    };
-    Ok(matches!(
-        spec::SparkIntervalMetadata::from_json(metadata)?,
-        spec::SparkIntervalMetadata::DayTime {
-            end_field: spec::DayTimeIntervalField::Day,
-            ..
-        }
-    ))
 }

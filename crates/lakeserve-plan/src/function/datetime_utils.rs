@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, IntervalUnit, TimeUnit};
-use datafusion_common::{DFSchema, ScalarValue};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::{DFSchema, ExprSchema, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit};
+use lakeserve_common::spec;
 use lakeserve_common::utils::datetime::is_fixed_zero_offset_timezone;
 use lakeserve_function::scalar::datetime::spark_timestamp_add_interval::SparkTimestampAddInterval;
 use lakeserve_function::scalar::datetime::timestamp_cast::{
@@ -72,6 +74,42 @@ pub(crate) fn session_timestamp_interval_arithmetic(
     ))
 }
 
+/// A DATE +/- a day-time interval. With an `INTERVAL DAY` it is a DATE. With a time of day in the
+/// type of the interval, whatever its value, it is a TIMESTAMP that counts from midnight in the
+/// session time zone.
+pub(crate) fn date_interval_arithmetic(
+    date: expr::Expr,
+    interval: expr::Expr,
+    negated: bool,
+    session_timezone: &Arc<str>,
+    schema: &dyn ExprSchema,
+) -> PlanResult<expr::Expr> {
+    if !is_day_interval(&interval, schema)? {
+        return Ok(add_interval_to_midnight(
+            date,
+            interval,
+            negated,
+            session_timezone,
+            false,
+        ));
+    }
+    let days = cast(interval, DataType::Interval(IntervalUnit::MonthDayNano));
+    Ok(if negated { date - days } else { date + days })
+}
+
+/// Adds an interval to the start of a DATE in the session time zone.
+pub(crate) fn add_interval_to_midnight(
+    date: expr::Expr,
+    interval: expr::Expr,
+    negated: bool,
+    session_timezone: &Arc<str>,
+    is_try: bool,
+) -> expr::Expr {
+    let midnight = cast(date, DataType::Timestamp(TimeUnit::Microsecond, None));
+    let midnight = cast_timestamp_ntz_to_ltz(midnight, session_timezone, false);
+    add_interval_in_session_timezone(midnight, interval, negated, session_timezone, is_try)
+}
+
 /// Adds an interval to a TIMESTAMP like Spark: the months and then the days on the wall-clock time
 /// in the session time zone, and the rest on the instant. A day-time interval adds its whole days
 /// as days. The result keeps the zone label of the TIMESTAMP. With `is_try`, a result out of range is
@@ -123,6 +161,48 @@ pub(crate) fn has_constant_offset(timezone: &str) -> bool {
     is_fixed_zero_offset_timezone(timezone)
         || timezone.starts_with(['+', '-'])
         || matches!(timezone, "EST" | "MST" | "HST")
+}
+
+/// Whether the type of a day-time interval is `INTERVAL DAY`. A sum, a `CASE` or a function such as
+/// `coalesce` has the widest type of the intervals that it is made of. One that a number scales has
+/// every field. A literal, a cast or a column carries its qualifier.
+pub(crate) fn is_day_interval(interval: &expr::Expr, schema: &dyn ExprSchema) -> PlanResult<bool> {
+    match interval {
+        expr::Expr::BinaryExpr(binary)
+            if !matches!(binary.op, Operator::Plus | Operator::Minus) =>
+        {
+            return Ok(false);
+        }
+        expr::Expr::Cast(_) | expr::Expr::TryCast(_) => {}
+        _ => {
+            let mut operands = vec![];
+            interval.apply_children(|child| {
+                operands.push(child.clone());
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            let mut all_days = None;
+            for operand in &operands {
+                if matches!(operand.get_type(schema)?, DataType::Duration(_)) {
+                    let days = is_day_interval(operand, schema)?;
+                    all_days = Some(all_days.unwrap_or(true) && days);
+                }
+            }
+            if let Some(all_days) = all_days {
+                return Ok(all_days);
+            }
+        }
+    }
+    let field = interval.to_field(schema)?.1;
+    let Some(metadata) = field.metadata().get(spec::SPARK_INTERVAL_METADATA_KEY) else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        spec::SparkIntervalMetadata::from_json(metadata)?,
+        spec::SparkIntervalMetadata::DayTime {
+            end_field: spec::DayTimeIntervalField::Day,
+            ..
+        }
+    ))
 }
 
 pub(crate) fn is_interval(data_type: &DataType) -> bool {

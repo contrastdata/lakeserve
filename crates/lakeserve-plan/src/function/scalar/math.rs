@@ -44,7 +44,7 @@ use lakeserve_function::scalar::spark_to_string::{SparkToLargeUtf8, SparkToUtf8,
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
-    coerce_timestamp_ntz_values, session_timestamp_interval_arithmetic,
+    coerce_timestamp_ntz_values, date_interval_arithmetic, session_timestamp_interval_arithmetic,
     session_timestamp_subtraction,
 };
 
@@ -261,10 +261,22 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
                 function_context.plan_config.ansi_mode,
             )?,
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
-                left + cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
+                date_interval_arithmetic(
+                    left,
+                    right,
+                    false,
+                    &function_context.plan_config.session_timezone_label(),
+                    function_context.schema,
+                )?
             }
             (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(DataType::Date32)) => {
-                cast(left, DataType::Interval(IntervalUnit::MonthDayNano)) + right
+                date_interval_arithmetic(
+                    right,
+                    left,
+                    false,
+                    &function_context.plan_config.session_timezone_label(),
+                    function_context.schema,
+                )?
             }
             (Ok(left_type), Ok(DataType::Date32)) if left_type.is_numeric() => {
                 cast(left + cast(right, DataType::Int32), DataType::Date32)
@@ -359,7 +371,13 @@ pub(super) fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
         }
         Ok(match (left_type, right_type) {
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
-                left - cast(right, DataType::Interval(IntervalUnit::MonthDayNano))
+                date_interval_arithmetic(
+                    left,
+                    right,
+                    true,
+                    &function_context.plan_config.session_timezone_label(),
+                    function_context.schema,
+                )?
             }
             (Ok(DataType::Date32), Ok(right_type)) if right_type.is_numeric() => {
                 cast(cast(left, DataType::Int32) - right, DataType::Date32)
