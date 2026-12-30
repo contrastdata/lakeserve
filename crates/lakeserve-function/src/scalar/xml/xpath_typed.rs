@@ -1,20 +1,20 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    ArrayRef, ArrowPrimitiveType, BooleanArray, PrimitiveArray, StringArray,
+    Array, ArrayRef, ArrowPrimitiveType, BooleanBuilder, PrimitiveBuilder, StringArray,
+    StringBuilder,
 };
 use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type,
 };
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{DataFusionError, Result, exec_datafusion_err, internal_err, plan_err};
+use datafusion_common::{DataFusionError, Result, internal_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use xee_xpath::{Atomic, Queries, Query};
 
 use crate::functions_utils::{StrMemo, make_scalar_function};
-use crate::scalar::xml::xpath::{non_empty, parse};
+use crate::scalar::xml::xpath::evaluate;
 
 pub fn xpath_typed_name_to_kind(name: &str) -> Result<XpathTypedKind> {
     match name {
@@ -139,7 +139,7 @@ impl ScalarUDFImpl for XpathTyped {
     }
 }
 
-fn xpath_typed_inner(kind: XpathTypedKind, args: &[ArrayRef]) -> Result<ArrayRef> {
+pub(super) fn xpath_typed_inner(kind: XpathTypedKind, args: &[ArrayRef]) -> Result<ArrayRef> {
     let name = kind.name();
     let [xmls, paths] = take_function_args(name, args)?;
     let xmls = xmls.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
@@ -153,7 +153,13 @@ fn xpath_typed_inner(kind: XpathTypedKind, args: &[ArrayRef]) -> Result<ArrayRef
         })?;
     Ok(match kind {
         XpathTypedKind::Boolean => {
-            Arc::new(evaluate::<bool>(xmls, paths, "boolean").collect::<Result<BooleanArray>>()?)
+            let mut queries = StrMemo::new();
+            let mut values = BooleanBuilder::with_capacity(xmls.len());
+            for (xml, path) in xmls.iter().zip(paths) {
+                let value = evaluate(&mut queries, xml, path, |value, _| Ok(value.into_boolean()));
+                values.append_option(value?);
+            }
+            Arc::new(values.finish())
         }
         XpathTypedKind::Double | XpathTypedKind::Number => {
             numbers::<Float64Type>(xmls, paths, |value| value)?
@@ -161,9 +167,21 @@ fn xpath_typed_inner(kind: XpathTypedKind, args: &[ArrayRef]) -> Result<ArrayRef
         XpathTypedKind::Float => numbers::<Float32Type>(xmls, paths, |value| value as f32)?,
         XpathTypedKind::Int => numbers::<Int32Type>(xmls, paths, |value| value as i32)?,
         XpathTypedKind::Long => numbers::<Int64Type>(xmls, paths, |value| value as i64)?,
-        XpathTypedKind::Short => numbers::<Int16Type>(xmls, paths, |value| value as i16)?,
+        // Java converts a double to a short through an int.
+        XpathTypedKind::Short => numbers::<Int16Type>(xmls, paths, |value| value as i32 as i16)?,
         XpathTypedKind::String => {
-            Arc::new(evaluate::<String>(xmls, paths, "string").collect::<Result<StringArray>>()?)
+            let mut queries = StrMemo::new();
+            let mut values = StringBuilder::with_capacity(xmls.len(), 0);
+            for (xml, path) in xmls.iter().zip(paths) {
+                let found = evaluate(&mut queries, xml, path, |value, document| {
+                    values.append_value(value.into_string(document));
+                    Ok(())
+                })?;
+                if found.is_none() {
+                    values.append_null();
+                }
+            }
+            Arc::new(values.finish())
         }
     })
 }
@@ -173,38 +191,12 @@ fn numbers<T: ArrowPrimitiveType>(
     paths: &StringArray,
     convert: impl Fn(f64) -> T::Native,
 ) -> Result<ArrayRef> {
-    let values = evaluate::<f64>(xmls, paths, "number")
-        .map(|value| Ok(value?.map(&convert)))
-        .collect::<Result<PrimitiveArray<T>>>()?;
-    Ok(Arc::new(values))
-}
-
-/// The value that `function` of XPath returns for the nodes at the path of each row.
-fn evaluate<'a, T>(
-    xmls: &'a StringArray,
-    paths: &'a StringArray,
-    function: &'static str,
-) -> impl Iterator<Item = Result<Option<T>>> + 'a
-where
-    T: TryFrom<Atomic, Error = xee_xpath::error::ErrorValue> + 'a,
-{
     let mut queries = StrMemo::new();
-    xmls.iter().zip(paths).map(move |(xml, path)| {
-        let (Some(xml), Some(path)) = (non_empty(xml), non_empty(path)) else {
-            return Ok(None);
-        };
-        // Compiling a path takes far longer than evaluating it.
-        let query = queries.get_or_try_insert_ref(path, |path| {
-            Queries::default()
-                .one(&format!("{function}({path})"), |_, item| {
-                    Ok(item.try_into_value::<T>()?)
-                })
-                .map_err(|e| exec_datafusion_err!("Invalid XPath '{path}': {e}"))
-        })?;
-        let (mut documents, document) = parse(xml)?;
-        query
-            .execute(&mut documents, document)
-            .map(Some)
-            .map_err(|e| exec_datafusion_err!("Error evaluating XPath '{path}': {e}"))
-    })
+    let mut values = PrimitiveBuilder::<T>::with_capacity(xmls.len());
+    for (xml, path) in xmls.iter().zip(paths) {
+        values.append_option(evaluate(&mut queries, xml, path, |value, document| {
+            Ok(convert(value.into_number(document)))
+        })?);
+    }
+    Ok(Arc::new(values.finish()))
 }

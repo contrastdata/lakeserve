@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::catalog::MemTable;
+use datafusion_common::float_semantics::canonicalize_batch_nans;
 use datafusion_common::{DFSchema, DFSchemaRef, ParamValues, ScalarValue};
 use datafusion_expr::{EmptyRelation, Expr, Extension, LogicalPlan, UNNAMED_TABLE};
 use lakeserve_common::spec;
@@ -114,7 +115,11 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let batches = if let Some(data) = data {
+            // NumPy returns a NaN with the sign bit set for `0.0 / 0.0` on x86.
             read_record_batches(&data)?
+                .into_iter()
+                .map(canonicalize_batch_nans)
+                .collect::<datafusion_common::Result<_>>()?
         } else {
             vec![]
         };

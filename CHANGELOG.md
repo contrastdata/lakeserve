@@ -182,6 +182,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `array_remove` failed for an array of structs.
 
+- `xpath` and the functions like it evaluate XPath 1.0 on documents without namespaces, as Spark
+  does, where they evaluated XPath 3.1. `xpath_string(xml, 'a/b')` failed for a document with
+  several `b`, and returns the first. Names now match elements of a document with an `xmlns` or
+  with prefixes, entities that a `DOCTYPE` declares are read, and expressions that only later
+  versions of XPath have are refused.
+
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
@@ -455,9 +461,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Decoded Iceberg table metadata files take at most `iceberg.metadata_cache.size_limit` bytes,
   a sixty-fourth of the server's memory unless set, rather than up to 4,096 files of any size: a
   table that commits every second kept thousands of versions of its snapshot list.
-- The NaN that `sqrt`, `pow` and trigonometric functions return outside their domain is greater
-  than any number, as in Spark. `WHERE sqrt(x) > 2` left out rows with a negative `x`, `max` and
-  `greatest` passed over their NaN, and `ORDER BY` and `sort_array` put it first.
+- A NaN is greater than any number wherever it comes from, as in Spark. On x86, the NaN of
+  `inf - inf`, `0 * inf`, a sum over both infinities or `sqrt(-1)` has its sign bit set, as has
+  `-double('NaN')` and the NaN in many Parquet files that pandas and DuckDB wrote. `ORDER BY` and
+  `sort_array` put such a NaN first, `max` and `greatest` passed over it, and `WHERE x > 2` left
+  out its rows. Results can change for tables that hold such values.
+- `max` of a floating-point column of Parquet files reads the column unless their footers count
+  no NaN. It returned the greatest number of the footers, which leave NaNs out.
 
 - `CREATE TABLE` with a `VARIANT` column in an Iceberg REST or local catalog stores Iceberg's
   `variant` type, as `ALTER TABLE ... ADD COLUMN` does. It stored a
@@ -613,6 +623,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- `last(x) IGNORE NULLS` over a window whose frames grow with each row takes 40% of the CPU time
+  that it took, for partitions of 5,000 rows. It looks for the value from the end of the frame.
+
+- `xpath` and the functions like it take an eighth of the CPU time for small documents, and a tenth
+  to a fifth for one of 4 MB, with about half of the memory. They read a document in one pass.
+
 - Phrase searches on a [text index](docs/iceberg.md#text-indexes) whose words are about equally
   common read the positions of the words faster. The position reader added up the counts of up
   to 127 other rows for every row it checked.
@@ -681,6 +697,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   time and 19% less memory on a worker, q57 12% less time and q47 18% less. A join that uses
   codes does not take its table from an earlier query, which made repeats of four TPC-DS queries
   2% to 3% slower. Set `lakeserve.optimizer.dictionary_encoding = false` to turn codes off.
+
+- On a cluster, a join exchanges both its sides also where that spares the grouping above it more
+  than it costs. Rows exchanged by a product's key bring the rows of its name together, so that
+  one worker returns each group in place of all of them. Such a join copied its small side to
+  every worker before. At SF 10 on two workers, TPC-DS q39 takes 43% to 50% less time, q22 43%
+  and q67 33%. It needs the numbers of distinct values of the columns. Set
+  `lakeserve.distributed.costed_join_grouping_locality = false` to price joins as before.
 
 - On a cluster whose workers do not read one another's caches, such as one over local files, a
   stage that reads a few file ranges is divided more evenly. One worker could take up to half a

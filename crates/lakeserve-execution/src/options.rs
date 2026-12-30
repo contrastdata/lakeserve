@@ -149,6 +149,13 @@ config_namespace! {
         /// mark joins: every worker of a stage runs whole each collected build it can read
         /// within `replicated_scan_max_size`, whatever computes it.
         pub costed_join_every_replicated_build: bool, default = true
+        /// Whether pricing credits an exchanged join with what the grouping above it saves: rows
+        /// hashed by the join's key bring those of a group together, so that the partitions send
+        /// each group fewer times, or not at all if the group has the key.
+        pub costed_join_grouping_locality: bool, default = true
+        /// How many times the price of exchanging a join the groups that it spares the grouping
+        /// above it must be worth before pricing exchanges it; 0 takes the built-in 0.5.
+        pub costed_join_grouping_margin: f64, default = 0.0
         /// How many times more repeating a collected build must be estimated to cost than
         /// exchanging both sides before pricing exchanges it; 0 takes the built-in 2.
         pub costed_join_demotion_margin: f64, default = 0.0

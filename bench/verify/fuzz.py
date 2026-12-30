@@ -20,7 +20,12 @@ Datasets (DATASET):
          maps; its queries add overflow under ANSI, invalid casts, NaN ordering and grouping, time
          zone conversions and functions of nested values.
 
-If Spark times out, retry with repartitioned inputs. Ordered-limit retries disable whole-stage codegen.
+A join that would multiply the rows past MAX_JOIN_ROWS, as two fact tables joined through a dimension
+of a few rows do, is a semi join instead: Spark does not finish such a join in the time it has.
+
+If Spark times out, retry with repartitioned inputs, and with `x NOT IN (SELECT ...)` as an equivalent
+NOT EXISTS: Spark compares every pair of rows for a NOT IN that is part of a larger condition.
+Ordered-limit retries disable whole-stage codegen.
 The retry reads every row. A retry without an answer makes the run incomplete and exits nonzero.
 Spark internal errors on the original query are skipped. A Lakeserve-only timeout fails. If
 both engines exceeded their first deadlines, retry the original Lakeserve query once too. The CSV
@@ -189,6 +194,8 @@ DATASETS = {
     "edge": ([], {EDGE_TABLE: ["id"]}, {EDGE_TABLE: 1}),
 }
 JOINS, KEYS, WEIGHTS = DATASETS[DATASET]
+# By this estimate, Spark finished every join of up to 5e8 rows, and not two of the three of 5e10 or more.
+MAX_JOIN_ROWS = 1e9
 
 
 def edge_literal(value, sql_type):
@@ -357,8 +364,10 @@ class Schema:
         self.types = {}  # (table, column) -> Spark type name
         self.samples = {}  # (table, column) -> [values]
         self.literals = {}  # (table, column) -> [values as SQL]
+        self.rows = {}  # table -> number of rows
         if DATASET == "edge":
             ensure_edge_table(spark)
+            self.rows[EDGE_TABLE] = EDGE_ROWS
             self.columns[EDGE_TABLE] = [("id", "int")] + [(c, kind(t.lower())) for c, t, _ in EDGE_COLUMNS]
             self.types[(EDGE_TABLE, "id")] = "bigint"
             self.samples[(EDGE_TABLE, "id")] = list(range(EDGE_ROWS))
@@ -370,6 +379,7 @@ class Schema:
                 self.literals[(EDGE_TABLE, c)] = [edge_literal(v, t) for v in present]
             return
         for table in WEIGHTS:
+            self.rows[table] = spark.table(f"{DATABASE}.{table}").count()
             fields = spark.table(f"{DATABASE}.{table}").schema.fields
             self.columns[table] = [(f.name, kind(f.dataType.simpleString())) for f in fields]
             for f in fields:
@@ -405,6 +415,15 @@ def literal(value, k):
     if k == "date":
         return f"DATE '{value.isoformat()}'"
     return str(value)
+
+
+def not_in(value, column, source):
+    """`value NOT IN (SELECT column FROM source)`, NULL where that is NULL, which Spark can run as a
+    hash join wherever it stands."""
+    return (f"(NOT EXISTS (SELECT 1 FROM {source} AND {column} = {value}) "
+            f"AND CASE WHEN (SELECT COUNT(*) FROM {source}) = 0 THEN true "
+            f"WHEN {value} IS NULL OR (SELECT COUNT(*) FROM {source} AND {column} IS NULL) > 0 "
+            f"THEN CAST(NULL AS BOOLEAN) ELSE true END)")
 
 
 class Generator:
@@ -556,6 +575,8 @@ class Generator:
         form = self.rng.random()
         if form < 0.4:
             negated = self.pick(["", "NOT "])
+            if negated and self.partitions is not None:
+                return not_in(outer, f"s.{other_col}", f"{self.relation(other)} s WHERE ({where})")
             return f"{outer} {negated}IN (SELECT s.{other_col} FROM {self.relation(other)} s WHERE {where})"
         if form < 0.8:
             negated = self.pick(["", "NOT "])
@@ -575,6 +596,7 @@ class Generator:
         first = self.rng.choices(tables, weights=[WEIGHTS[t] for t in tables])[0]
         scope = [("t0", first)]
         sql = f"{self.relation(first)} t0"
+        rows = self.schema.rows[first]
         for i in range(1, self.rng.choice([1, 1, 2, 2, 3])):
             # Foreign keys from a table in scope to one that is not, either way round. Semi and
             # anti joins bring no columns into scope.
@@ -587,6 +609,13 @@ class Generator:
             have_alias = next(al for al, t in scope if t == have_table)
             alias = f"t{i}"
             join = self.pick(["JOIN", "JOIN", "LEFT JOIN", "LEFT SEMI JOIN", "LEFT ANTI JOIN"])
+            if "SEMI" not in join and "ANTI" not in join and ((new_table, new_col), (have_table, have_col)) in JOINS:
+                # Each row of the referenced table meets the rows that refer to it.
+                fan_out = max(1, self.schema.rows[new_table] / max(1, self.schema.rows[have_table]))
+                if rows * fan_out > MAX_JOIN_ROWS:
+                    join = "LEFT SEMI JOIN"
+                else:
+                    rows *= fan_out
             on = f"{have_alias}.{have_col} = {alias}.{new_col}"
             if self.rng.random() < 0.3:
                 on += f" AND {self.predicate([(alias, new_table)])}"
