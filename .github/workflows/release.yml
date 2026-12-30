@@ -1,36 +1,87 @@
-# Experiment on this branch only: what a repartition costs besides its rows, before and after a change of the fork.
+# Experiment on this branch only: two commits built and timed side by side on ARM and x86 runners.
 name: Release
 on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
-  bench:
+  build:
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        arm: [NEW, BASE]
+        include:
+          - { arm: NEW, commit: 3fb5cefa6ce9f09914ee7cba3bcc5226325fa642 }
+          - { arm: BASE, commit: 71a2872a5125f00522d20b405186d7651f2205f0 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    container: 'amazonlinux:2023'
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
     steps:
-      - run: sudo apt-get update -q; sudo apt-get install -yq protobuf-compiler clang cmake
+      - run: dnf install -y clang cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.commit }}
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
         with:
-          toolchain: '1.99.1'
-      - run: |
-          git clone -q https://github.com/contrastdata/contrast-datafusion fork; cd fork; git checkout -q 000aa187bc749a97b4522c65034e808df6ab4895; ls .github/actions
-          grep -n "arrow" Cargo.toml | head -30; sed -n 1,60p .github/actions/fetch-arrow-rs/action.yaml
-      - name: Fetch Arrow where the fork expects it
+          toolchain: '1.99.0'
+      - run: cargo build --locked --profile fast-release -p lakeserve
+      - run: mkdir dist && cp target/fast-release/lakeserve dist/ && ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.runner }}-${{ matrix.arm }}
+          path: dist
+  bench:
+    needs: build
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        part: [S192, S0]
+        include:
+          - { part: S192, files: 20, queries: '1 7 8 10 11 12 14 15 17 21 22 30 31 35 36 37 38 39 40 41 42', slots: 192 }
+          - { part: S0, files: 20, queries: '1 7 8 10 11 12 14 15 17 21 22 30 31 35 36 37 38 39 40 41 42', slots: 0 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.runner }}-*
+          path: bin
+      - name: Fetch the files of hits
         run: |
-          ref=$(grep -oE 'ARROW_RS_REF: .*' fork/.github/actions/fetch-arrow-rs/action.yaml | cut -d' ' -f2); echo "$ref"
-          git clone --quiet --depth 1 --branch "$ref" https://github.com/contrastdata/contrast-arrow-rs.git arrow-rs
-      - name: Build both
+          mkdir data bin/NEW bin/BASE bin/BASE2; for v in NEW BASE; do mv bin/${{ matrix.runner }}-$v/lakeserve bin/$v/; done
+          cp bin/BASE/lakeserve bin/BASE2/; chmod +x bin/*/lakeserve; ls -l bin/*/lakeserve
+          lscpu; free -m
+          for i in $(seq 0 $((${{ matrix.files }} - 1))); do
+            curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
+          done
+          wait; [ "$(ls data | wc -l)" = ${{ matrix.files }} ]
+      - name: Give the regions one size
+        if: matrix.column
         run: |
-          cd fork
-          cargo bench -p datafusion-physical-plan --bench repartition_fixed_cost --no-run
-          mkdir ../bin; cp $(ls -t target/release/deps/repartition_fixed_cost-* | grep -v '\.d$' | head -1) ../bin/new
-          git show 64041d26ad024747a6b75274f2aa255e050046f4:datafusion/physical-plan/src/repartition/mod.rs > datafusion/physical-plan/src/repartition/mod.rs
-          git show 64041d26ad024747a6b75274f2aa255e050046f4:datafusion/physical-plan/src/aggregates/fused.rs > datafusion/physical-plan/src/aggregates/fused.rs
-          cargo bench -p datafusion-physical-plan --bench repartition_fixed_cost --no-run
-          cp $(ls -t target/release/deps/repartition_fixed_cost-* | grep -v '\.d$' | head -1) ../bin/base; ls -l ../bin
-      - run: for i in 1 2 3; do for v in base new; do echo "== $v $i"; bin/$v --bench --measurement-time 4 --warm-up-time 1 2>&1 | grep -A1 "time:\|^repartition" | grep "time:"; done; done
+          python3 -m venv venv; venv/bin/pip install -q duckdb==1.4.3
+          venv/bin/python bench/arm/balanced.py ${{ matrix.column }} data balanced; rm -r data; mv balanced data; ls -l data | head -3
+      - name: Measure
+        shell: bash
+        env:
+          QUERIES: ${{ matrix.queries }}
+          LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: ${{ matrix.slots }}
+        run: >-
+          python3 bench/arm/paired.py 12x15 times.json data
+          BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve NEW=bin/NEW/lakeserve | tee report.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: times-${{ matrix.part }}-${{ matrix.runner }}
+          path: |
+            report.md
+            times.json
