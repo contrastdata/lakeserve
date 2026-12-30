@@ -74,8 +74,11 @@ const MAX_GROUP_REDUCTIONS: usize = 4;
 /// a grouping, by its groups ([`filter_groups`]), which the comparison of bytes does not credit.
 const DEMOTION_MARGIN: f64 = 2.0;
 
-/// How many times the price of exchanging a join the groups that it spares must be worth.
-const GROUPING_MARGIN: f64 = 1.0;
+/// How many times the price of exchanging a join the groups that it spares must be worth. A group
+/// costs more than its bytes, being hashed and merged again where it arrives: of TPC-DS at SF 10
+/// on two workers, joins worth 0.7 of their price or more took a third to a half of their query's
+/// time away, and those worth a tenth of it none.
+const GROUPING_MARGIN: f64 = 0.5;
 
 /// The fewest keys for each partition of a join that is exchanged to spare a grouping. Few keys
 /// leave some partitions without rows and others with those of several: of 32 each, the fullest
@@ -1156,8 +1159,8 @@ mod tests {
         // By the sales' own column, no join brings anything together.
         assert_eq!(modes(100_000_000, &[5])?, [KEPT, KEPT]);
         // By the join's key, fewer rows are worth it: the grouping exchanges nothing.
-        assert_eq!(modes(6_000_000, &[2, 5])?, [KEPT, MOVED]);
-        assert_eq!(modes(6_000_000, &[3, 5])?, [KEPT, KEPT]);
+        assert_eq!(modes(4_000_000, &[2, 5])?, [KEPT, MOVED]);
+        assert_eq!(modes(4_000_000, &[3, 5])?, [KEPT, KEPT]);
         Ok(())
     }
 
