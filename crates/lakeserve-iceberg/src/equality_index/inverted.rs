@@ -536,6 +536,16 @@ impl Lookup {
         matches!(self.mode, MatchKind::Pattern(_))
     }
 
+    /// One entry whose document frequency is the exact number of rows. A
+    /// value split into words needs the rows as well, to check them in SQL.
+    pub(crate) fn counts_from_dictionary(&self) -> bool {
+        match self.mode {
+            MatchKind::Token => true,
+            MatchKind::Value => self.kind != Analyzer::Text,
+            _ => false,
+        }
+    }
+
     pub(crate) fn implies(&self, other: &Self) -> bool {
         matches!((&self.mode, &other.mode),
             (MatchKind::Pattern(a), MatchKind::Pattern(b)) if a.implies(b))

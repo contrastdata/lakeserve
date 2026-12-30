@@ -163,6 +163,8 @@ pub(crate) struct Node {
     _spill: SpillPlacement,
     _governor: GovernorHandle,
     _page_tuner: Option<PageTuner>,
+    /// The executable, which the node reads as it starts, until someone waits for it.
+    pub preload: Option<os::Preload>,
 }
 
 impl Node {
@@ -225,7 +227,7 @@ impl Node {
         let local_pages =
             deployment == Deployment::SingleProcess && config.parquet.decompressed_pages.local;
         spill.log();
-        os::preload_executable();
+        let preload = os::preload_executable();
         if let Err(e) = os::raise_open_file_limit() {
             warn!("{e}");
         }
@@ -439,6 +441,7 @@ impl Node {
             _spill: spill,
             _governor: governor,
             _page_tuner: page_tuner,
+            preload: Some(preload),
         })
     }
 }

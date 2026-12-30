@@ -770,7 +770,7 @@ mod tests {
             })
             .collect();
         PartitionedFile::new(name, 300).with_extension(ParquetScanMetadata {
-            dictionaries: None,
+            pages: None,
             row_groups,
             columns: vec!["a".to_string(), "b".to_string()].into(),
         })
@@ -785,7 +785,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let pack = |bounds, bytes, groups: i64| {
             let metadata = ParquetScanMetadata {
-                dictionaries: None,
+                pages: None,
                 row_groups: (0..groups)
                     .map(|i| ParquetRowGroup {
                         offset: 4 + i * 100,

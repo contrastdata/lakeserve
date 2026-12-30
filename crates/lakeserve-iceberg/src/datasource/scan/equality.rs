@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use datafusion::catalog::Session;
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::{
     DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection,
@@ -421,7 +422,7 @@ impl IcebergScan {
         filters: &[Expr],
         url: &ObjectStoreUrl,
         source: &ParquetSource,
-    ) -> Option<EqualityLookup> {
+    ) -> Option<Arc<EqualityLookup>> {
         let config = self.index_config.as_ref()?;
         if filters.is_empty() || self.copy_on_write_predicate.is_some() || self.is_scoped() {
             return None;
@@ -505,7 +506,7 @@ impl IcebergScan {
             .config()
             .get_extension::<JobService>()
             .is_some_and(|s| s.runner().topology().has_mesh);
-        Some(EqualityLookup {
+        Some(Arc::new(EqualityLookup {
             needs_recheck: AtomicBool::new(false),
             has_mesh,
             clauses,
@@ -524,7 +525,7 @@ impl IcebergScan {
                 .global_counter("equality_index_files_direct"),
             candidate_rows: MetricBuilder::new(source.metrics())
                 .global_counter("equality_index_candidate_rows"),
-        })
+        }))
     }
 }
 
@@ -565,7 +566,7 @@ impl EqualityLookup {
     /// invalidate other files' counts nor contribute to both branches.
     /// Probes needing SQL verification keep their mask for the scan.
     pub(super) async fn count(
-        &self,
+        self: &Arc<Self>,
         store: &Arc<dyn ObjectStore>,
         files: &mut Vec<PartitionedFile>,
         filters: &[Expr],
@@ -574,7 +575,8 @@ impl EqualityLookup {
         limit: Option<usize>,
     ) -> Option<usize> {
         let required = ManifestMatches::required(filters, self.residual.as_ref()?)?;
-        let budget = &ProbeBudget::new(deadline);
+        let budget = &Arc::new(ProbeBudget::new(deadline));
+        let own_tasks = files.len() > 1 && self.reads_lists(required == 0);
         let mut counts = vec![None; files.len()];
         // For a small projection of constants, a proven count already
         // satisfies LIMIT. Probe in the same growing waves as row
@@ -601,7 +603,11 @@ impl EqualityLookup {
                             .is_some_and(|bits| bits.0 & required == required);
                     let physical =
                         proven && !file.extensions.contains::<DeferredParquetRowSelection>();
-                    *count = self.probe_file(store, file, budget, physical).await;
+                    *count = if own_tasks {
+                        self.probe_on_task(store, file, budget, physical).await
+                    } else {
+                        self.probe_file(store, file, budget, physical).await
+                    };
                 })
                 .await;
             total = counts[start..end]
@@ -645,6 +651,41 @@ impl EqualityLookup {
         budget: &ProbeBudget,
     ) -> bool {
         self.probe_file(store, file, budget, false).await.is_none()
+    }
+
+    /// The dictionary alone counts one word or value. Any other probe
+    /// decodes lists, and may also have to combine them.
+    fn reads_lists(&self, count_only: bool) -> bool {
+        !count_only
+            || !matches!(self.clauses.as_slice(), [Clause { terms, .. }]
+                if matches!(terms.as_slice(), [term] if term.lookup.counts_from_dictionary()))
+    }
+
+    /// Once its pages are cached a probe never waits, so files polled from
+    /// one task would be decoded one after another on a single core. The
+    /// decode budget still bounds how many hold their lists at once.
+    async fn probe_on_task(
+        self: &Arc<Self>,
+        store: &Arc<dyn ObjectStore>,
+        file: &mut PartitionedFile,
+        budget: &Arc<ProbeBudget>,
+        count_only: bool,
+    ) -> Option<usize> {
+        let (lookup, store, budget) = (Arc::clone(self), Arc::clone(store), Arc::clone(budget));
+        let mut probed = file.clone();
+        let task = SpawnedTask::spawn(async move {
+            let count = lookup
+                .probe_file(&store, &mut probed, &budget, count_only)
+                .await;
+            (probed, count)
+        });
+        // A cancelled task leaves the file as it was, for the normal scan.
+        let Ok((probed, count)) = task.join_unwind().await else {
+            self.fallback.add(1);
+            return None;
+        };
+        *file = probed;
+        count
     }
 
     /// Some(n) resolves this file, including a proven miss. None leaves it

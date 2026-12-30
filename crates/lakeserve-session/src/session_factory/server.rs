@@ -11,6 +11,7 @@ use datafusion::optimizer::OptimizerRule;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use datafusion::prelude::{SessionConfig, SessionContext};
+use datafusion_expr::AggregateUDF;
 use datafusion_expr::registry::FunctionRegistry;
 use lakeserve_catalog::manager::pins::TablePins;
 use lakeserve_catalog::provider::CatalogCacheManager;
@@ -56,7 +57,9 @@ use crate::optimizer::{
     server_physical_optimizer_rules,
 };
 use crate::planner::query_planner_with;
-use crate::runtime::{RuntimeEnvFactory, ServerResources};
+use crate::runtime::{
+    RuntimeEnvFactory, ServerResources, SessionInitializer, check_aggregate_functions,
+};
 use crate::session_factory::SessionFactory;
 use crate::session_manager::SessionManagerActor;
 
@@ -97,6 +100,8 @@ pub struct ServerSessionFactory {
     catalog_cache_manager: Arc<CatalogCacheManager>,
     catalog_providers: SharedCatalogProviders,
     sources: Vec<Arc<dyn DataSource>>,
+    initializers: Vec<SessionInitializer>,
+    aggregate_functions: Vec<Arc<AggregateUDF>>,
     query_planner: Arc<dyn QueryPlanner + Send + Sync>,
     global_temporary_views: Arc<TemporaryViewManager>,
     /// The states of tables that the queries of sessions with a maximum staleness read.
@@ -151,6 +156,7 @@ impl ServerSessionFactory {
         if !extensions.sources.is_empty() {
             registry_with_sources(&extensions.sources)?;
         }
+        check_aggregate_functions(&extensions.aggregate_functions)?;
         let mut optimizer_rules = server_optimizer_rules();
         optimizer_rules.append(&mut extensions.optimizer_rules);
         let mut physical_optimizer_rules = server_physical_optimizer_rules();
@@ -180,6 +186,8 @@ impl ServerSessionFactory {
             catalog_cache_manager,
             catalog_providers,
             sources: extensions.sources,
+            initializers: extensions.initializers,
+            aggregate_functions: extensions.aggregate_functions,
             query_planner: query_planner_with(extensions.rewriters, extensions.planners),
             global_temporary_views: Arc::default(),
             table_pins: Arc::default(),
@@ -211,7 +219,16 @@ impl SessionFactory<ServerSessionInfo> for ServerSessionFactory {
             .state_ref()
             .write()
             .register_udaf(first_value_udaf())?;
+        for function in &self.aggregate_functions {
+            context
+                .state_ref()
+                .write()
+                .register_udaf(Arc::clone(function))?;
+        }
 
+        for initialize in &self.initializers {
+            initialize(&context)?;
+        }
         Ok(context)
     }
 }

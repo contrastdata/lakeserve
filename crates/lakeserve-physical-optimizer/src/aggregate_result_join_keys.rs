@@ -36,6 +36,8 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 
+use crate::key_casts::key_column;
+
 /// Moves the join keys that a probe-side aggregate computes into the join filter, when the probe
 /// side is unique on its other keys. Runs once joins have their build sides and before the
 /// distribution enforcement that partitions their inputs by their keys, and before the filter
@@ -132,7 +134,8 @@ struct ProbeGrouping {
 }
 
 /// Follows the keys' column lineage, through nodes that keep the rows of their input, to a
-/// completed aggregate of a single grouping set. A key that a node computes is no grouping column.
+/// completed aggregate of a single grouping set. A key that a node computes is no grouping column,
+/// but for a cast that keeps the column's values apart.
 fn probe_grouping(plan: &Arc<dyn ExecutionPlan>, keys: &[usize]) -> Option<ProbeGrouping> {
     probe_lineage(plan, &keys.iter().map(|&key| Some(key)).collect::<Vec<_>>())
 }
@@ -164,12 +167,7 @@ fn probe_lineage(plan: &Arc<dyn ExecutionPlan>, keys: &[Option<usize>]) -> Optio
             .iter()
             .map(|key| {
                 key.and_then(|key| {
-                    projection
-                        .expr()
-                        .get(key)?
-                        .expr
-                        .downcast_ref::<Column>()
-                        .map(Column::index)
+                    key_column(&projection.expr().get(key)?.expr, projection.input())
                 })
             })
             .collect::<Vec<_>>();
@@ -256,6 +254,7 @@ mod tests {
     use datafusion::arrow::datatypes::DataType;
     use datafusion::common::JoinType;
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion::physical_expr::expressions::CastExpr;
     use datafusion::physical_plan::aggregates::PhysicalGroupBy;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::joins::PartitionMode;
@@ -386,6 +385,29 @@ mod tests {
         let join = hash_join(&plan)?;
         assert_eq!(join.on().len(), 1);
         assert_eq!(column(&join.on()[0].1).map(|c| c.index()), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_grouping_column_cast_to_a_wider_type_is_followed() -> Result<()> {
+        let outer = table(&["p_partkey", "ps_supplycost"]);
+        let fields = ["ps_partkey", "ps_supplycost"]
+            .map(|name| Field::new(name, DataType::Int32, true))
+            .to_vec();
+        let input = Arc::new(EmptyExec::new(Arc::new(Schema::new(fields))));
+        let aggregate = grouped(input, &[0], 1)?;
+        let cast = |index| -> PhysicalExprRef {
+            Arc::new(CastExpr::new(col(&aggregate, index), DataType::Int64, None))
+        };
+        let inner = Arc::new(ProjectionExec::try_new(
+            vec![(cast(0), "k".to_string()), (cast(1), "min".to_string())],
+            Arc::clone(&aggregate),
+        )?);
+        let keys = [(0, 0), (1, 1)];
+        let plan = optimized(join(outer, inner, &keys, JoinType::Inner, false)?)?;
+        let join = hash_join(&plan)?;
+        assert_eq!(join.on().len(), 1);
+        assert_eq!(column(&join.on()[0].1).map(|c| c.index()), Some(0));
         Ok(())
     }
 

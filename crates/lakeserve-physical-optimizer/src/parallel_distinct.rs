@@ -648,7 +648,7 @@ mod tests {
                     num_rows: rows.get_value().copied().unwrap_or(0) as u64,
                     column_sizes: vec![bytes, key_bytes, 10000],
                 }],
-                dictionaries: None,
+                pages: None,
                 columns: vec!["id".to_owned(), "group".to_owned(), "x".to_owned()].into(),
             },
         );
@@ -811,7 +811,7 @@ mod tests {
                     num_rows: rows as u64,
                     column_sizes: sizes,
                 }],
-                dictionaries: None,
+                pages: None,
                 columns: schema.fields().iter().map(|f| f.name().clone()).collect(),
             });
         let mut source = ParquetSource::new(Arc::clone(&schema));

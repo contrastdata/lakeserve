@@ -1465,6 +1465,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_part_whose_semi_join_reads_groups_that_may_repeat_is_shared() {
+        use datafusion::common::{JoinType, NullEquality};
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+        let options = options(&[]);
+        // As `IN` and `INTERSECT` plan them: the rows that a semi join looks up are grouped
+        // once in each partition, and never finished, as the join ignores those that repeat.
+        let part = |kept: &Arc<Source>, looked_up: &Arc<Source>| -> Arc<dyn ExecutionPlan> {
+            let v = || col("v", &schema()).unwrap();
+            let by = PhysicalGroupBy::new_single(vec![(v(), "v".into())]);
+            let input = Arc::clone(looked_up) as Arc<dyn ExecutionPlan>;
+            let mode = AggregateMode::Partial;
+            let groups = AggregateExec::try_new(mode, by, vec![], vec![], input, schema()).unwrap();
+            let join = HashJoinExec::try_new(
+                Arc::new(CoalescePartitionsExec::new(Arc::new(groups))),
+                Arc::clone(kept) as _,
+                vec![(v(), v())],
+                None,
+                &JoinType::RightSemi,
+                None,
+                PartitionMode::CollectLeft,
+                NullEquality::NullEqualsNothing,
+                false,
+            );
+            grouped(Arc::new(join.unwrap()))
+        };
+        // The 2 is in both partitions of what the join looks up.
+        let sources = || {
+            let kept = || Arc::new(Source::new(Some(1), ROWS));
+            let looked_up = || Arc::new(Source::new(Some(2), &[&[&[2, 2]], &[&[2, 4]]]));
+            [(kept(), looked_up()), (kept(), looked_up())]
+        };
+        let plan = |sources: &[(Arc<Source>, Arc<Source>); 2]| {
+            UnionExec::try_new(sources.iter().map(|(k, l)| part(k, l)).collect()).unwrap()
+        };
+        let expected = values(&plan(&sources()), &context(options.clone())).await;
+        assert_eq!(expected, [2, 2, 4, 4]);
+        let sources = sources();
+        let shared = share_subplans(plan(&sources), &options, &none_remote).unwrap();
+        assert_eq!(shared_nodes(&shared), 2);
+        assert_eq!(values(&shared, &context(options)).await, expected);
+        let ran = |source: &Source| source.ran.load(Ordering::Relaxed);
+        let ran = sources.each_ref().map(|(k, l)| ran(k) + ran(l));
+        // One copy computed both partitions of its two sources, the other nothing.
+        assert!(ran == [4, 0] || ran == [0, 4], "{ran:?}");
+    }
+
+    #[tokio::test]
     async fn a_copy_that_cannot_be_told_returns_the_rows() {
         let options = options(&[]);
         let (plan, _) = twice(Some(1));

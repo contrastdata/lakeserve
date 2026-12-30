@@ -875,3 +875,72 @@ fn test_plan_shape_two_relation_join_is_not_reordered() -> Result<()> {
     );
     Ok(())
 }
+
+/// Keys of another width than their dimensions' are cast above the joins below them, which must not
+/// hide those joins: the order is the one of keys of the same width.
+#[test]
+fn test_casts_of_keys_do_not_change_the_join_order() -> Result<()> {
+    use datafusion::physical_expr::expressions::CastExpr;
+    use datafusion::physical_plan::projection::ProjectionExpr;
+
+    let leaf = |tag: &str, columns: &[usize], rows: usize, data_type: &DataType| {
+        let fields = (0..columns.len()).map(|i| {
+            let name = format!("{tag}_{i}");
+            Field::new(name, data_type.clone(), false)
+        });
+        let schema = Schema::new(fields.collect::<Vec<_>>());
+        let mut stats = Statistics::new_unknown(&schema);
+        stats.num_rows = Precision::Exact(rows);
+        for (column, &distinct) in stats.column_statistics.iter_mut().zip(columns) {
+            column.distinct_count = Precision::Exact(distinct);
+        }
+        Arc::new(StatisticsExec::new(stats, schema)) as Arc<dyn ExecutionPlan>
+    };
+    let order = |keys: DataType| -> Result<String> {
+        // The query is written with the dimension that keeps the fewest rows last.
+        let columns = [50, 1_000_000, 100_000, 1000];
+        let mut plan = leaf("fact", &columns, 10_000_000, &keys);
+        for (tag, key, rows, distinct) in [
+            ("large", "fact_1", 1_000_000, 1_000_000),
+            ("medium", "fact_2", 50_000, 50_000),
+            ("small", "fact_3", 2, 2),
+        ] {
+            let dimension = leaf(tag, &[distinct, 10], rows, &DataType::Int64);
+            let mut key = key.to_string();
+            if keys != DataType::Int64 {
+                let schema = plan.schema();
+                let fields = schema.fields().iter().enumerate();
+                let mut exprs = fields
+                    .map(|(i, field)| {
+                        ProjectionExpr::new(Arc::new(Column::new(field.name(), i)), field.name())
+                    })
+                    .collect::<Vec<_>>();
+                let source = Arc::new(Column::new(&key, schema.index_of(&key)?));
+                key = format!("cast_{key}");
+                let cast = CastExpr::new(source, DataType::Int64, None);
+                exprs.push(ProjectionExpr::new(Arc::new(cast), &key));
+                plan = Arc::new(ProjectionExec::try_new(exprs, plan)?);
+            }
+            plan = hash_inner_join(dimension, plan, &format!("{tag}_0"), &key)?;
+        }
+        let schema = plan.schema();
+        let config = ConfigOptions::default();
+        let plan = crate::key_casts::LowerKeyCasts.optimize(plan, &config)?;
+        let plan = JoinReorder::default().optimize(plan, &config)?;
+        assert_eq!(plan.schema(), schema);
+        // Without the projections, which the casts need.
+        let mut joins = vec![];
+        plan.apply(|node| {
+            if node.is::<HashJoinExec>() {
+                joins.push(shape(node).replace("ProjectionExec", ""));
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        // Parentheses around a projection's input too: the relations' order tells the shape.
+        Ok(joins.join(" ").replace(['(', ')'], ""))
+    };
+    let same = order(DataType::Int64)?;
+    assert!(same.contains("R[small]"), "{same}");
+    assert_eq!(order(DataType::Int32)?, same);
+    Ok(())
+}
