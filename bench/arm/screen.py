@@ -9,20 +9,19 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from paired import Server  # noqa: E402
 
-PAIRS = """SELECT RegionID, SUM(s) AS s, SUM(c) AS c, SUM(r) / SUM(c) AS w, COUNT(UserID) AS u FROM (
-  SELECT RegionID, UserID, SUM(AdvEngineID) AS s, COUNT(*) AS c, SUM(ResolutionWidth) AS r FROM hits GROUP BY RegionID, UserID)
-GROUP BY RegionID ORDER BY c DESC LIMIT 10"""
-APART = """SELECT RegionID, SUM(s) AS s, SUM(c) AS c, SUM(r) / SUM(c) AS w, SUM(u) AS u FROM (
-  SELECT RegionID, SUM(AdvEngineID) AS s, COUNT(*) AS c, SUM(ResolutionWidth) AS r, CAST(0 AS BIGINT) AS u FROM hits GROUP BY RegionID
-  UNION ALL
-  SELECT RegionID, CAST(0 AS BIGINT), CAST(0 AS BIGINT), CAST(0 AS BIGINT), COUNT(UserID) FROM (SELECT RegionID, UserID FROM hits GROUP BY RegionID, UserID) GROUP BY RegionID)
-GROUP BY RegionID ORDER BY c DESC LIMIT 10"""
-KEYS = """SELECT RegionID, COUNT(UserID) AS u FROM (SELECT RegionID, UserID FROM hits GROUP BY RegionID, UserID)
-GROUP BY RegionID ORDER BY u DESC LIMIT 10"""
-SUMS = """SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth) FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10"""
-Q9 = """SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10"""
-QUERIES = {"Q9 as planned here": Q9, "pairs carry the sums (official plan)": PAIRS, "sums apart, united": APART,
-           "pairs alone (Q8)": KEYS, "sums alone": SUMS}
+def forms(key):
+    order = "ORDER BY c DESC, u DESC LIMIT 10"
+    sums = "SUM(AdvEngineID) AS s, COUNT(*) AS c, SUM(ResolutionWidth) AS r"
+    pairs = f"(SELECT {key}, COUNT(UserID) AS u FROM (SELECT {key}, UserID FROM hits GROUP BY {key}, UserID) GROUP BY {key})"
+    return {
+        "planned": f"SELECT {key}, SUM(AdvEngineID) AS s, COUNT(*) AS c, AVG(ResolutionWidth) AS w, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY {key} {order}",
+        "pairs carry": f"SELECT {key}, SUM(s) AS s, SUM(c) AS c, SUM(r) / SUM(c) AS w, COUNT(UserID) AS u FROM (SELECT {key}, UserID, {sums} FROM hits GROUP BY {key}, UserID) GROUP BY {key} {order}",
+        "union": f"SELECT {key}, SUM(s) AS s, SUM(c) AS c, SUM(r) / SUM(c) AS w, SUM(u) AS u FROM (SELECT {key}, {sums}, CAST(0 AS BIGINT) AS u FROM hits GROUP BY {key} UNION ALL SELECT {key}, CAST(0 AS BIGINT), CAST(0 AS BIGINT), CAST(0 AS BIGINT), u FROM {pairs}) GROUP BY {key} {order}",
+        "join": f"SELECT a.{key}, s, c, r / c AS w, u FROM (SELECT {key}, {sums} FROM hits GROUP BY {key}) a JOIN {pairs} b ON a.{key} <=> b.{key} {order}",
+    }
+
+
+QUERIES = {f"{key}: {form}": sql for key in ("RegionID", "CounterID", "SearchPhrase", "ClientIP") for form, sql in forms(key).items()}
 
 
 def cpu(pid):
@@ -38,7 +37,9 @@ with tempfile.TemporaryDirectory() as home:
     for name, sql in QUERIES.items():
         for _ in range(5):
             rows = s.ask(sql)[1]["rows"]
-        print(name, rows[:3])
+        print(name, rows[:2])
+        if name.startswith("RegionID"):
+            print("\n".join(r[-1] for r in s.ask("EXPLAIN " + sql)[1]["rows"]))
     wall, used = {n: [] for n in QUERIES}, {n: 0.0 for n in QUERIES}
     for _ in range(rounds):
         for name in random.sample(list(QUERIES), len(QUERIES)):
