@@ -21,7 +21,7 @@ use tantivy::{HasLen, Index, SegmentReader};
 
 use super::{
     Dictionary, FieldInfo, FieldReader, Frequent, Layout, MAX_DIRECTORY, MAX_PAYLOAD,
-    MAX_POSITION_BYTES, MAX_POSTING_BYTES, MAX_READ, PAGE, Remote, frequent, initial_read,
+    MAX_POSITION_BYTES, MAX_POSTING_BYTES, MAX_READ, PAGE, Remote, frequent, initial_read, pairs,
     put_size, take, take_size,
 };
 
@@ -202,6 +202,7 @@ pub(super) fn pack(
     // Keep borrowed slices until we know the exact room for
     // postings, positions, terms and the directory. Growing
     // the buffer for the final footer would otherwise double its size.
+    let records;
     let mut payload = Vec::with_capacity(3);
     let mut body_len = body.len();
     for (path, file) in &files {
@@ -280,6 +281,29 @@ pub(super) fn pack(
             return None;
         }
     }
+    // A large dictionary gets a record of its letter pairs. Dictionaries that one small read
+    // returns, or that are resident below, are scanned as fast without.
+    records = readers
+        .iter()
+        .enumerate()
+        .filter(|(_, reader)| reader.terms().file_slice_for_range(.., None).len() > MAX_EXPANDED)
+        .filter_map(|(id, reader)| Some((id, pairs::encode(reader)?)))
+        .collect::<Vec<_>>();
+    for (id, record) in &records {
+        if body_len + record.len() > MAX_PAYLOAD {
+            break;
+        }
+        let name = format!("lakeserve.{id}.{}", pairs::EXTENSION);
+        put_slice(header, name.as_bytes())?;
+        put_size(header, record.len())?;
+        put_slice(header, &[])?;
+        put_slice(header, &[])?;
+        for page in record.chunks(PAGE) {
+            header.extend_from_slice(&crc32fast::hash(page).to_le_bytes());
+        }
+        body_len += record.len();
+        payload.push(record.as_slice());
+    }
     // An entirely resident file has no cold pages. Pre-existing readers
     // skip this extra directory entry and consult the regular dictionary.
     // Capture term offsets only after recording the segment-opening reads.
@@ -323,6 +347,7 @@ pub(super) fn open(
 ) -> Option<Vec<Arc<FieldReader>>> {
     let count = fields.len();
     let mut dictionaries: Vec<_> = (0..count).map(|_| Dictionary::default()).collect();
+    let mut records: Vec<Option<FileSlice>> = vec![None; count];
     let mut bundle = Bundle::default();
     let meta = take_slice(&mut header)?;
     bundle.local.atomic_write(Path::new(META), &meta).ok()?;
@@ -378,7 +403,13 @@ pub(super) fn open(
         if compressed.is_some() && (path.extension()? != "term" || len > MAX_EXPANDED) {
             return None;
         }
-        let file = PackedFile {
+        let record = if path.extension()? == pairs::EXTENSION {
+            let id = Path::new(path.file_stem()?).extension()?.to_str()?;
+            Some(id.parse::<usize>().ok().filter(|id| *id < count)?)
+        } else {
+            None
+        };
+        let file = Arc::new(PackedFile {
             size,
             // Position streams can include multiple occurrences per
             // document. Only exact phrase probes request them.
@@ -395,8 +426,11 @@ pub(super) fn open(
             checksums,
             compressed: compressed.take(),
             remote: remote.clone(),
-        };
-        if bundle.files.insert(path, Arc::new(file)).is_some() {
+        });
+        if let Some(id) = record {
+            records[id] = Some(FileSlice::new(file.clone()));
+        }
+        if bundle.files.insert(path, file).is_some() {
             return None;
         }
         offset += len;
@@ -414,8 +448,9 @@ pub(super) fn open(
     fields
         .into_iter()
         .zip(dictionaries)
+        .zip(records)
         .enumerate()
-        .map(|(id, (info, frequent))| {
+        .map(|(id, ((info, frequent), pairs))| {
             let field = Field::from_field_id(id as u32);
             // Tantivy stores the field token count before the postings body.
             // It can omit a field with no terms, e.g. an all-null column.
@@ -430,6 +465,7 @@ pub(super) fn open(
                 postings,
                 positions: positions.open_read(field).unwrap_or_else(FileSlice::empty),
                 frequent,
+                pairs,
             }))
         })
         .collect()

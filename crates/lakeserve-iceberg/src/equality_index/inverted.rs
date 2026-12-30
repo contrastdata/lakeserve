@@ -7,6 +7,7 @@
 
 mod directory;
 mod frequent;
+mod pairs;
 mod pattern;
 mod phrase;
 

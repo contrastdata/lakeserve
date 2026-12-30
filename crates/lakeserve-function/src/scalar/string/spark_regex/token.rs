@@ -41,6 +41,11 @@ impl TokenPattern {
         }
     }
 
+    /// A literal that every matching token contains.
+    pub fn required(&self) -> &[u8] {
+        self.required.needle()
+    }
+
     pub fn matches(&self, term: &[u8]) -> Option<bool> {
         if self.required.find(term).is_none() {
             return Some(false);

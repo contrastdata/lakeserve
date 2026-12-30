@@ -1294,6 +1294,68 @@ async fn prefix_and_phrase_cache_keys_do_not_alias() {
 }
 
 #[tokio::test]
+async fn substrings_read_only_the_word_groups_that_hold_their_letter_pairs() {
+    use lakeserve_function::scalar::string::spark_regex::TokenPattern;
+
+    use super::reader::Page;
+
+    let mut meta = inverted_object();
+    meta.size = 48 << 20;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let url = ObjectStoreUrl::local_filesystem();
+    let values: Vec<_> = (0..65536_u64)
+        .map(|i| {
+            let word = ["checkout", "Cache", "payment", "naïvely", "z9x"][i as usize % 5];
+            format!("{word} {:016x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        })
+        .collect();
+    let refs: Vec<_> = values.iter().map(|v| Some(v.as_str())).collect();
+    let bytes = inverted_index(&meta, 2, Analyzer::Text, &refs);
+    let path = sidecar_path(&meta.location).unwrap();
+    store.put(&path, bytes.into()).await.unwrap();
+    // The last two are in the identifiers, whose groups hold all pairs of digits.
+    for (literal, read_all) in [
+        ("che", false),
+        ("Cach", false),
+        ("CHE", false),
+        ("aymen", false),
+        ("ïve", false),
+        ("z9x", false),
+        ("absent", false),
+        ("beef", true),
+        ("12345", true),
+    ] {
+        let shared = cache();
+        let needle =
+            inverted::Lookup::pattern(literal, TokenPattern::substring(literal).unwrap()).unwrap();
+        let rows = values.len();
+        let hits = probe(&store, &url, &meta, rows as u64, 2, &needle, &shared)
+            .await
+            .unwrap();
+        // The pages read to find the words. Reading the postings adds others.
+        shared.run_pending_tasks().await;
+        let read: usize = shared
+            .iter()
+            .filter_map(|(_, page)| match page {
+                Page::Range(bytes) => Some(bytes.len()),
+                _ => None,
+            })
+            .sum();
+        let expected: Vec<_> = values.iter().map(|v| v.contains(literal)).collect();
+        if hits.count() == Some(0) {
+            assert!(!expected.contains(&true), "{literal}");
+        } else {
+            let mask = hits.selection().await.unwrap().force_mask();
+            assert!(
+                mask.as_mask().unwrap().iter().eq(expected.iter().copied()),
+                "{literal}"
+            );
+        }
+        assert_eq!(read > 512 << 10, read_all, "{literal} read {read} bytes");
+    }
+}
+
+#[tokio::test]
 async fn substring_expansions_keep_guards_and_survive_eviction() {
     use lakeserve_function::scalar::string::spark_regex::{
         SparkRegex, SparkRegexKind, TokenPattern,

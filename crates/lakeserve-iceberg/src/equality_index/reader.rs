@@ -110,6 +110,8 @@ pub(crate) struct FieldReader {
     pub(super) postings: FileSlice,
     pub(super) positions: FileSlice,
     pub(super) frequent: super::inverted::Dictionary,
+    /// The letter pairs of a large dictionary, in the cold part of the file.
+    pub(super) pairs: Option<FileSlice>,
 }
 
 #[derive(Clone)]
