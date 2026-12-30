@@ -3266,7 +3266,7 @@ fn block_files(capacity: u64) -> (Arc<files::BlockFiles>, TempDir) {
     let files = files::BlockFiles::open(
         vec![(dir.path().to_path_buf(), disk(capacity).size)],
         &disk(capacity),
-        256 << 20,
+        files::QueueSize::fixed(256 << 20),
         None,
         Handle::current(),
     )
@@ -3375,7 +3375,7 @@ fn generations_continue_after_those_recovered() {
             files::BlockFiles::open(
                 vec![(dir.path().to_path_buf(), disk(64 << 20).size)],
                 &disk(64 << 20),
-                256 << 20,
+                files::QueueSize::fixed(256 << 20),
                 None,
                 Handle::current(),
             )
@@ -3398,7 +3398,7 @@ fn blocks_of_another_layout_are_deleted_rather_than_read() {
             files::BlockFiles::open(
                 vec![(dir.path().to_path_buf(), disk(64 << 20).size)],
                 &disk(64 << 20),
-                256 << 20,
+                files::QueueSize::fixed(256 << 20),
                 None,
                 Handle::current(),
             )
@@ -3444,7 +3444,7 @@ fn a_directory_without_a_layout_loses_only_what_is_named_as_the_caches() {
             files::BlockFiles::open(
                 vec![(dir.path().to_path_buf(), disk(64 << 20).size)],
                 &disk(64 << 20),
-                256 << 20,
+                files::QueueSize::fixed(256 << 20),
                 None,
                 Handle::current(),
             )
@@ -3501,7 +3501,14 @@ fn blocks_spread_over_directories_by_their_shares_and_stay_there_across_restarts
         let config = disk(400 << 20);
         let open = |dirs: Vec<(PathBuf, u64)>| {
             Arc::new(
-                files::BlockFiles::open(dirs, &config, 256 << 20, None, Handle::current()).unwrap(),
+                files::BlockFiles::open(
+                    dirs,
+                    &config,
+                    files::QueueSize::fixed(256 << 20),
+                    None,
+                    Handle::current(),
+                )
+                .unwrap(),
             )
         };
         // Three quarters of the space in a, a quarter in b.
@@ -4039,16 +4046,85 @@ fn fetch_window_scales_with_node_read_room_and_honors_explicit_limits() {
 
 #[test]
 fn write_queues_hold_twice_the_fetch_window_unless_configured() {
+    const MIB: u64 = 1 << 20;
     let disk = BlockCacheDiskConfig::default();
-    assert_eq!(disk.write_queue_size(128), 512 << 20);
-    assert_eq!(disk.write_queue_size(256), 1 << 30);
+    let fixed = |mib: u64| files::QueueSize::fixed(mib * MIB);
+    assert_eq!(disk.write_queue_size(128, None), fixed(512));
+    assert_eq!(disk.write_queue_size(256, None), fixed(1024));
     // A small configured window keeps the queue that every window had.
-    assert_eq!(disk.write_queue_size(4), 256 << 20);
-    let configured = BlockCacheDiskConfig {
-        write_queue_size: Some(0),
-        ..disk
+    assert_eq!(disk.write_queue_size(4, None), fixed(256));
+    // Nodes with memory to spare always keep it; the others give what is beyond a third of
+    // what their reads may hold back to queries.
+    assert_eq!(disk.write_queue_size(256, Some(4096 * MIB)), fixed(1024));
+    assert_eq!(disk.write_queue_size(128, Some(1536 * MIB)), fixed(512));
+    let small = files::QueueSize {
+        kept: 128 * MIB,
+        most: 512 * MIB,
     };
-    assert_eq!(configured.write_queue_size(256), 0);
+    assert_eq!(disk.write_queue_size(128, Some(384 * MIB)), small);
+    for size in [0, 1024 * MIB] {
+        let configured = BlockCacheDiskConfig {
+            write_queue_size: Some(size),
+            ..disk.clone()
+        };
+        let queue = configured.write_queue_size(128, Some(384 * MIB));
+        assert_eq!(queue, files::QueueSize::fixed(size));
+    }
+}
+
+#[test]
+fn a_queue_of_writes_gives_up_its_newest_blocks_beyond_those_it_keeps() {
+    let (runtime, release) = runtime_with_held_writes();
+    let dir = tempfile::tempdir().unwrap();
+    let config = BlockCacheDiskConfig {
+        writer_threads: 0,
+        ..disk(1 << 30)
+    };
+    let queue = files::QueueSize {
+        kept: 2 * BLOCK_DISK,
+        most: 6 * BLOCK_DISK,
+    };
+    let files = files::BlockFiles::open(
+        vec![(dir.path().to_path_buf(), config.size)],
+        &config,
+        queue,
+        None,
+        runtime.handle().clone(),
+    );
+    let files = Arc::new(files.unwrap());
+    let block = Bytes::from(other_bytes(BLOCK_SIZE as usize));
+    let footer = super::METADATA_BIT | 9;
+    for id in 0..5 {
+        assert!(files.write(id, block.clone()));
+    }
+    assert!(files.write_meta(footer, Bytes::from(other_bytes(100))));
+    let held =
+        |files: &files::BlockFiles| (0..8).filter(|&id| files.contains(id)).collect::<Vec<_>>();
+    assert_eq!(files.waiting_bytes(), 5 * BLOCK_DISK);
+    // Room for what waits already gives nothing up.
+    assert_eq!(files.resize_queue(5 * BLOCK_DISK), 0);
+    assert_eq!(files.resize_queue(4 * BLOCK_DISK), BLOCK_DISK);
+    assert_eq!(held(&files), [0, 1, 2, 3]);
+    // Until it may hold more again, the queue takes no more.
+    assert!(!files.write(5, block.clone()));
+    // Whatever queries need, it keeps its part, and metadata.
+    assert_eq!(files.resize_queue(0), 2 * BLOCK_DISK);
+    assert_eq!(files.queue_bound(), queue.kept);
+    assert_eq!(held(&files), [0, 1]);
+    assert!(files.contains(footer));
+    assert_eq!(files.dropped_bytes(), 4 * BLOCK_SIZE);
+    // It grows back to its size at most, and the writes that stayed reach the disk.
+    assert_eq!(files.resize_queue(u64::MAX), 0);
+    assert_eq!(files.queue_bound(), queue.most);
+    assert!(files.write(6, block.clone()));
+    release.send(()).unwrap();
+    runtime.block_on(async {
+        while files.queued_bytes() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    });
+    assert_eq!(held(&files), [0, 1, 6]);
+    assert_eq!(files.write_bytes(), 3 * BLOCK_SIZE + 100);
 }
 
 #[test]
@@ -4061,7 +4137,7 @@ fn caches_size_their_queue_of_writes_from_their_fetch_window() {
             BlockCache::try_new_with_read_budget(&config, None, Handle::current(), Some(16 << 30))
                 .unwrap();
         assert_eq!(cache.fetch_concurrency, 256);
-        assert_eq!(cache.files.as_ref().unwrap().queue_size(), 1 << 30);
+        assert_eq!(cache.files.as_ref().unwrap().queue_bound(), 1 << 30);
     })
 }
 

@@ -151,7 +151,7 @@ impl Metrics {
             ),
             (
                 "lakeserve_block_cache_disk_dropped_bytes_total",
-                "Bytes of fetched blocks the block cache did not write: its queue of writes was full.",
+                "Bytes of fetched blocks the block cache did not write: its queue of writes was full, or queries needed the memory.",
                 cache.disk_dropped_bytes(),
             ),
             (

@@ -15,9 +15,10 @@
 //! The governor's thread wakes as the allocator's count crosses the gate's level or the hard
 //! limit, either way, and every tick otherwise.
 //!
-//! Decompressed Parquet pages and the artifacts kept for later queries fill what queries leave:
-//! before a query is refused they give back what it lacks, the pages first, and they grow again
-//! toward their limits once the process is a margin below its budget.
+//! Decompressed Parquet pages, blocks of the block cache waiting to be written and the artifacts
+//! kept for later queries fill what queries leave: before a query is refused they give back what
+//! it lacks, the pages first, and they grow again toward their limits once the process is a margin
+//! below its budget.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 use lakeserve_execution::memory_pool::{Held, MemoryArbiter, ServerMemoryPool};
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_memory::{ScanGate, ServerMemory};
+use lakeserve_storage::BlockCache;
 use log::{info, warn};
 
 use crate::metadata::DecodedMetadata;
@@ -107,7 +109,8 @@ type ReusedMemory = Box<dyn Fn() -> usize + Send + Sync>;
 type Release = fn(bool) -> bool;
 
 /// Memory the server holds for itself that it gives back to queries that need it: the
-/// decompressed Parquet pages, and the artifacts kept for later queries.
+/// decompressed Parquet pages, the blocks waiting to be written to the block cache's disk, and the
+/// artifacts kept for later queries.
 pub(crate) trait ElasticMemory: Send + Sync {
     /// What it holds.
     fn held(&self) -> usize;
@@ -134,6 +137,28 @@ impl ElasticMemory for ArtifactCache {
 
     fn resize(&self, capacity: usize) -> usize {
         self.resize(capacity)
+    }
+}
+
+/// The blocks waiting to be written, beyond those that always may wait: on a server with little
+/// memory they could otherwise hold back its scans until the disk has taken them.
+struct WaitingBlocks(Arc<BlockCache>);
+
+impl ElasticMemory for WaitingBlocks {
+    fn held(&self) -> usize {
+        self.0.write_queue_spare() as usize
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.write_queue_room().0 as usize
+    }
+
+    fn limit(&self) -> usize {
+        self.0.write_queue_room().1 as usize
+    }
+
+    fn resize(&self, capacity: usize) -> usize {
+        self.0.resize_write_queue(capacity as u64) as usize
     }
 }
 
@@ -564,12 +589,14 @@ impl MemoryArbiter for Arbiter {
 pub(crate) struct MemoryGovernor(Arc<Shared>);
 
 impl MemoryGovernor {
-    /// The governor of a process of `options` whose allocator reports to `server`, and that
-    /// keeps `metadata`.
+    /// The governor of a process of `options` whose allocator reports to `server`, that keeps
+    /// `metadata`, `blocks` and `artifacts`, and whose scans' reads wait at `gate`.
     pub(crate) fn new(
         options: GovernorOptions,
         server: &'static ServerMemory,
+        gate: Arc<ScanGate>,
         metadata: DecodedMetadata,
+        blocks: Arc<BlockCache>,
         artifacts: Option<Arc<ArtifactCache>>,
     ) -> Self {
         info!(
@@ -581,6 +608,7 @@ impl MemoryGovernor {
         let elastic = metadata
             .elastic()
             .into_iter()
+            .chain([Arc::new(WaitingBlocks(blocks)) as Arc<dyn ElasticMemory>])
             .chain(artifacts.map(|artifacts| artifacts as Arc<dyn ElasticMemory>))
             .collect();
         let metadata = Box::new(move || metadata.room());
@@ -592,7 +620,7 @@ impl MemoryGovernor {
             metadata,
             elastic,
         );
-        Self(Arc::new(shared))
+        Self(Arc::new(Shared { gate, ..shared }))
     }
 
     /// The arbiter of the growth of the queries in the server's pool.
@@ -601,11 +629,6 @@ impl MemoryGovernor {
             shared: Arc::clone(&self.0),
             release: release_freed_memory,
         })
-    }
-
-    /// The gate that scans' reads wait at while the process is past its budget.
-    pub(crate) fn scan_gate(&self) -> Arc<ScanGate> {
-        Arc::clone(&self.0.gate)
     }
 
     /// What the process holds beyond what its allocator counts, as last measured.

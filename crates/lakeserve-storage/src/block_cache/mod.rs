@@ -174,6 +174,9 @@ pub const MAX_OPEN_FILES: u64 = 65_536;
 
 /// The least queue of writes by default.
 const MIN_WRITE_QUEUE_SIZE: u64 = 256 << 20;
+/// Blocks waiting to be written always may take one part in this many of what a node's reads may
+/// hold, itself a quarter of the server's memory, and more only while queries leave the memory.
+const WRITE_QUEUE_READ_SHARE: u64 = 3;
 
 /// The `block_cache` section of the server's configuration.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -286,7 +289,11 @@ pub struct BlockCacheDiskConfig {
     /// memory for their first reads, which no memory pool reserves. By default twice the bytes
     /// of the fetch window, and at least 256 MiB: a window's fetches that end together are all
     /// written, and prefetches, which take at most half the window, have room for theirs and the
-    /// bytes kept of the blocks they fetched.
+    /// bytes kept of the blocks they fetched. Past one part in [`WRITE_QUEUE_READ_SHARE`]
+    /// of what reads may hold, the default gives the memory back to queries that need it
+    /// ([`BlockCache::resize_write_queue`]): a node of little memory would otherwise fill with
+    /// waiting blocks faster than its disk writes them, and hold back its scans. A size set here
+    /// holds whatever queries need.
     pub write_queue_size: Option<u64>,
     /// The threads that write fetched blocks to their files; with 0, the I/O runtime's blocking
     /// threads write them.
@@ -332,10 +339,14 @@ impl Default for BlockCacheDiskConfig {
 
 impl BlockCacheDiskConfig {
     /// The bytes of fetched blocks that may wait to be written, with a fetch window of `window`
-    /// blocks.
-    fn write_queue_size(&self, window: usize) -> u64 {
-        self.write_queue_size
-            .unwrap_or((2 * window as u64 * BLOCK_SIZE).max(MIN_WRITE_QUEUE_SIZE))
+    /// blocks, on a node whose reads may hold `read_budget` bytes.
+    fn write_queue_size(&self, window: usize, read_budget: Option<u64>) -> files::QueueSize {
+        if let Some(size) = self.write_queue_size {
+            return files::QueueSize::fixed(size);
+        }
+        let most = (2 * window as u64 * BLOCK_SIZE).max(MIN_WRITE_QUEUE_SIZE);
+        let kept = read_budget.map_or(most, |budget| most.min(budget / WRITE_QUEUE_READ_SHARE));
+        files::QueueSize { kept, most }
     }
 
     /// The bytes beyond which a scan reads without filling the cache: by default the size, which
@@ -489,8 +500,6 @@ pub struct BlockCache {
     completions: completion::Completions,
     /// The latency and rate of the cache's fetches, which size what scans keep in flight.
     io: io_rate::IoRate,
-    /// The most bytes that prefetches may hold: half the queue of writes, which they share.
-    prefetch_room: u64,
     /// Where blocks that other servers own are read, if this server is one of a cluster's.
     peers: OnceLock<Arc<dyn PeerReads>>,
     /// Where peers' reads of this cache's blocks are served, if not on `runtime`.
@@ -548,7 +557,7 @@ impl BlockCache {
         read_budget: Option<u64>,
     ) -> io::Result<Self> {
         let fetch_concurrency = config.fetch_window(read_budget);
-        let write_queue_size = config.disk.write_queue_size(fetch_concurrency);
+        let write_queue_size = config.disk.write_queue_size(fetch_concurrency, read_budget);
         if let (Some(open_files), Some(limit)) = (config.disk.open_files, open_file_limit)
             && open_files >= limit
         {
@@ -618,7 +627,6 @@ impl BlockCache {
             large_scan_bytes,
             completions: completion::Completions::default(),
             io: io_rate::IoRate::default(),
-            prefetch_room: write_queue_size / 2,
             peers: OnceLock::new(),
             serving: OnceLock::new(),
             peer_fetches: Semaphore::new(fetch_concurrency * PERMITS_PER_BLOCK),
@@ -766,7 +774,34 @@ impl BlockCache {
         self.files.as_ref().map_or(0, |files| files.write_bytes())
     }
 
-    /// Bytes of fetched blocks not written because the queue of writes was full.
+    /// The bytes of fetched blocks waiting to be written that [`Self::resize_write_queue`] can give
+    /// back to queries: those beyond what always may wait.
+    pub fn write_queue_spare(&self) -> u64 {
+        (self.files.as_ref()).map_or(0, |files| {
+            (files.waiting_bytes()).saturating_sub(files.queue_size().kept)
+        })
+    }
+
+    /// The bytes beyond what always may wait that fetched blocks may take now while they wait to
+    /// be written, and the most they ever may.
+    pub fn write_queue_room(&self) -> (u64, u64) {
+        self.files.as_ref().map_or((0, 0), |files| {
+            let size = files.queue_size();
+            let room = files.queue_bound().saturating_sub(size.kept);
+            (room, size.most - size.kept)
+        })
+    }
+
+    /// Lets blocks waiting to be written take `room` bytes beyond what they always may, and gives
+    /// up writing the newest that hold more; returns the bytes given up.
+    pub fn resize_write_queue(&self, room: u64) -> u64 {
+        (self.files.as_ref()).map_or(0, |files| {
+            files.resize_queue(files.queue_size().kept.saturating_add(room))
+        })
+    }
+
+    /// Bytes of fetched blocks not written because the queue of writes was full, or because
+    /// queries needed the memory they waited in.
     pub fn disk_dropped_bytes(&self) -> u64 {
         self.files.as_ref().map_or(0, |files| files.dropped_bytes())
     }
@@ -776,9 +811,9 @@ impl BlockCache {
     /// rate at which its fetches deliver times the latency to their first byte, as measured, at
     /// least [`MIN_BYTES_IN_FLIGHT`] and at most what its prefetches may hold.
     pub fn bytes_in_flight(&self) -> u64 {
-        let cap = self
-            .prefetch_room
-            .min(self.max_prefetching.saturating_mul(BLOCK_SIZE));
+        // Prefetches may hold half the queue of writes, which they share.
+        let room = (self.files.as_ref()).map_or(u64::MAX, |files| files.queue_bound() / 2);
+        let cap = room.min(self.max_prefetching.saturating_mul(BLOCK_SIZE));
         self.io.bytes_in_flight(MIN_BYTES_IN_FLIGHT, cap)
     }
 

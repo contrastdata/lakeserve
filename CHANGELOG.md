@@ -194,6 +194,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A server with little memory no longer pauses its scans for seconds while the block cache writes to
+  disk. Up to 512 MiB of fetched blocks can wait to be written, whatever the server's memory, and
+  queries had to wait until the disk took them. Beyond a twelfth of the memory the server uses,
+  they now give it back when queries need it, and a later read fetches those blocks again. Servers
+  that use 6 GiB or more do not change.
+
 - A sort of string columns that spills could take minutes on a server short of memory. It counted
   the rows it read back from disk many times over, so that it merged few files at a time, or took
   the rows as too wide to merge and wrote them again one at a time.
