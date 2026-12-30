@@ -94,9 +94,7 @@ impl EqualityLookup {
     /// Whether lookups may wait for the scan: it runs in this process, keeps a filter of its own,
     /// and every file says that its index has all the fields the lookup reads.
     pub(in crate::datasource::scan) fn can_wait(&self, files: &[PartitionedFile]) -> bool {
-        // PROTOTYPE: compare one binary with itself.
-        std::env::var_os("SB_NO_LATE").is_none()
-            && !self.has_mesh
+        !self.has_mesh
             && files.len() > 1
             && self.row_residual().is_some_and(|left| !left.is_empty())
             && files.iter().all(|file| {

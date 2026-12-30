@@ -722,6 +722,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   The index of each data file is now searched on its own task, where one task searched all
   of them in turn once they were cached.
 
+- A small `LIMIT` without an `ORDER BY` on a [text index](docs/iceberg.md#text-indexes) searches
+  fewer indexes where the query also filters by a column that has none. If the first data file
+  has far more matches than the query asks for, the index of another file is searched only when
+  the query gets to that file, which it seldom does. On 17 files, such searches took a third to
+  three quarters of the CPU time. This applies to a single server.
+
 - A repeated filter that few rows pass reads fewer rows. The query condition cache recorded
   which granules of 8192 rows of a Parquet file hold no match, and now also which parts of 256
   rows. Scans skip the parts where that leaves at most an eighth of the rows that skipping

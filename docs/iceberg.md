@@ -590,7 +590,12 @@ An unordered `LIMIT` of up to 1,024 rows can stop after enough exact
 matches and read just those positions. These decisions happen before
 files go to workers. When a remaining SQL filter can
 reject matches, the reader keeps all candidates and can open fewer files
-at once. An ordered query keeps the full selections. For a small top-N
+at once. On a single server it then searches the index of the first file
+alone. If that file has at least `LIMIT` candidates for every file of the
+scan, the index of each other file waits until the scan opens the file,
+and a scan that finds enough rows first never searches it. An index that
+cannot be read by then costs a scan of its file with the whole filter.
+An ordered query keeps the full selections. For a small top-N
 on an integer, date or timestamp, bounds can prove that a file sorts
 strictly after enough verified hits in another file. Ties, overlapping
 ranges and missing bounds remain eligible. Deletes disable these shortcuts.
@@ -604,7 +609,8 @@ sort's filter on rows already found can rule out later ranges.
 `EXPLAIN ANALYZE` retains the existing counter names. Look for
 `equality_index_files_pruned`, `equality_index_files_matched`,
 `equality_index_files_fallback`, `equality_index_files_direct` and
-`equality_index_candidate_rows`. On a mixed scan,
+`equality_index_candidate_rows`. `equality_index_files_late` counts files
+whose index was searched only when the scan opened them. On a mixed scan,
 `equality_index_files_counted` reports files that contributed matches
 without opening Parquet. An index-only count or a verified miss
 can remove the scan altogether. The writer reports `equality_indexes_written`,
