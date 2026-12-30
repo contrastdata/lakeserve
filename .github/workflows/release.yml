@@ -11,10 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        arm: [BASE, NEW]
+        arm: [NEW]
         include:
-          - { arm: BASE, commit: 2d4b829413733039c158173717d782264def61be }
-          - { arm: NEW, commit: 77a4b024a198e48ec36f525b4a89cd0ecfe38a83 }
+          - { arm: NEW, commit: 1d0b071603df7c250a42a1442c8b26fe74928b10 }
     runs-on: ${{ matrix.runner }}
     container: 'amazonlinux:2023'
     timeout-minutes: 120
@@ -41,8 +40,10 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [S0, S192]
+        part: [S0, S192, H, DS]
         include:
+          - { part: H, kind: h, shape: 6x3 }
+          - { part: DS, kind: ds, shape: 5x3 }
           - { part: S192, slots: 192 }
           - { part: S0, slots: 0 }
     runs-on: ${{ matrix.runner }}
@@ -53,8 +54,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ${{ matrix.runner }}-*
-          path: got
+          name: ${{ matrix.runner }}-NEW
+          path: got/${{ matrix.runner }}-NEW
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.runner }}-BASE
+          path: got/${{ matrix.runner }}-BASE
+          run-id: 52815973595
+          github-token: ${{ github.token }}
       - name: Set up the arms
         run: |
           mkdir -p data bin/BASE bin/BASE2 bin/NEW bin/F8 bin/B16
