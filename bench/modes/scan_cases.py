@@ -1,4 +1,4 @@
-"""Write the same generated columns as plain and dictionary Parquet for bench/modes."""
+"""Write the same generated columns in three Parquet layouts for bench/modes."""
 
 import argparse
 import collections
@@ -79,10 +79,19 @@ def generate(out, rows, seed):
     tests = list(cases(data))
     row_group = rng.randint(16_384, 131_072)
     queries, checks = [], []
-    for layout, dictionary in [("plain", False), ("dictionary", True)]:
+    # PLAIN stores each length just before its bytes. DELTA_LENGTH_BYTE_ARRAY
+    # groups the lengths together, leaving the strings adjacent in the page.
+    layouts = {
+        "plain": dict(use_dictionary=False),
+        "dictionary": dict(use_dictionary=True),
+        "delta": dict(use_dictionary=False, column_encoding={
+            field.name: "DELTA_LENGTH_BYTE_ARRAY"
+            for field in table.schema if pa.types.is_string(field.type)
+        }),
+    }
+    for layout, encoding in layouts.items():
         path = out / f"{layout}.parquet"
-        pq.write_table(table, path, use_dictionary=dictionary, row_group_size=row_group,
-                       compression="snappy")
+        pq.write_table(table, path, row_group_size=row_group, compression="snappy", **encoding)
         source = "parquet.`" + str(path.resolve()).replace("`", "``") + "`"
         for name, sql, expected in tests:
             name = layout + "_" + name

@@ -86,8 +86,9 @@ For a change to Parquet scans, text filters or grouping, try a seed while develo
 both binaries before choosing another seed for confirmation. Keep all the results, including
 controls and any slower cases. If you tune on the second set, confirm again on fresh data.
 
-`scan_cases.py` needs Python 3.9+ and PyArrow. It writes the same data twice, once with dictionary
-encoding disabled and once with it enabled (the writer can fall back to plain pages). Seeds vary
+`scan_cases.py` needs Python 3.9+ and PyArrow. It writes the same data with plain strings,
+dictionary encoding enabled (the writer can fall back to plain pages), and delta-length strings.
+Plain pages interleave lengths and text. Delta-length pages keep the text contiguous. Seeds vary
 the length of runs, the shift from popular to less common keys, nulls, text lengths and row groups.
 The queries cover short and long strings, Unicode, a match that would cross a value boundary,
 grouping, a semi join with duplicate build keys and a numeric control.
@@ -106,5 +107,5 @@ python3 compare.py scans --p90
 
 The checks assert answers computed in Python from the generated rows. Use the separate queries
 for timing. Repeat at defaults and with a different row count. Inspect individual queries and
-both encodings. For a change to cache admission, also time the first scan on a fresh server.
+all three layouts. For a change to cache admission, also time the first scan on a fresh server.
 The timed passes here follow a warm-up, and queries in a suite can share cached columns.
