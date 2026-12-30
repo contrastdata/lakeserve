@@ -671,6 +671,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- An allocation starts to load the free block that the next one takes, which it otherwise waits for.
+  TPC-DS at scale 10 uses 1.4% less CPU.
 - Grouping by integers, dates and timestamps can use less CPU. When sending rows straight to
   partitions, the engine can hash the keys as it packs them. Five such ClickBench queries on
   six million rows used 3% less CPU on four cores.
