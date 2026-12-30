@@ -164,6 +164,7 @@ impl ServerSessionFactory {
         let mut partitioning_rules = server_partitioning_rules();
         partitioning_rules.append(&mut extensions.partitioning_rules);
         let catalog_factories = std::mem::take(&mut resources.catalog_factories);
+        let memory_limit = resources.memory_pool.memory_limit();
         let runtime_env = RuntimeEnvFactory::new(config.clone(), runtime.clone(), resources);
         let catalog_cache_manager = Arc::new(CatalogCacheManager::new());
         let catalog_providers = SharedCatalogProviders::new(metadata_files, catalog_factories)
@@ -197,7 +198,7 @@ impl ServerSessionFactory {
             parquet_reader_factory,
             local_parquet_reader_factory,
             plan_artifacts,
-            kept_plans: Arc::default(),
+            kept_plans: Arc::new(KeptPlans::within(memory_limit)),
             optimizer_rules,
             physical_optimizer_rules,
             partitioning_rules,

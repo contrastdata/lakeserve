@@ -46,8 +46,6 @@ use moka::sync::Cache;
 use crate::kept::{IDLE, KeptPlan, KeptPlans};
 use crate::plan_fingerprint;
 
-/// The most bytes of physical plans that a server keeps, as [`size`] estimates them.
-const MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// The largest physical plan that is kept.
 const MAX_PLAN_BYTES: u32 = 4 * 1024 * 1024;
 
@@ -63,9 +61,9 @@ pub(super) struct PhysicalKey {
     full: bool,
 }
 
-pub(super) fn cache() -> Cache<PhysicalKey, Arc<KeptPhysical>> {
+pub(super) fn cache(max_bytes: u64) -> Cache<PhysicalKey, Arc<KeptPhysical>> {
     Cache::builder()
-        .max_capacity(MAX_BYTES)
+        .max_capacity(max_bytes)
         .weigher(|_, plan: &Arc<KeptPhysical>| plan.bytes)
         .time_to_idle(IDLE)
         .build()

@@ -108,7 +108,7 @@ pub(crate) use frequencies::FrequentItems;
 use frequencies::{FrequencyStatistics, FrequentColumns};
 use lakeserve_common_datafusion::statistics::decoded_size_estimate;
 pub use planned_files::PlannedFiles;
-use planned_files::{FileDeletes, FilesReuse, ScannedFiles};
+use planned_files::{Answer, FileDeletes, FilesReuse, ScannedFiles};
 pub use planning::IcebergFileScanTask;
 pub(crate) use planning::{IcebergScanPlan, TopNFiles};
 use statistics::{StatisticsColumns, snapshot_column_ndv};
@@ -618,10 +618,10 @@ impl IcebergScan {
         Ok(FilesReuse::of(self, session, projection, filters, limit)
             .and_then(|reuse| reuse.take(filters))
             .filter(|planned| {
-                planned.filter_sample.get().is_some()
-                    && planned
-                        .layout()
-                        .is_some_and(|layout| layout.partitions == partitions)
+                let layout = planned.layout();
+                planned.answer.is_some()
+                    || planned.filter_sample.get().is_some()
+                        && layout.is_some_and(|layout| layout.partitions == partitions)
             }))
     }
 
@@ -1659,7 +1659,13 @@ impl IcebergScan {
         // A query whose scan asks what another's asked of the snapshot takes the files it
         // planned.
         let reuse = FilesReuse::of(self, session, projection, filters, limit);
-        if let Some(planned) = reuse.as_ref().and_then(|reuse| reuse.take(filters)) {
+        let taken = reuse.as_ref().and_then(|reuse| reuse.take(filters));
+        if taken.as_ref().and_then(|planned| planned.answer) == Some(Answer::Nothing) {
+            return Ok(Arc::new(EmptyExec::new(
+                self.projected_arrow_schema(projection)?,
+            )));
+        }
+        if let Some(planned) = taken.filter(|planned| planned.answer.is_none()) {
             return self
                 .scan_planned_files(
                     session,
@@ -1683,7 +1689,15 @@ impl IcebergScan {
                 std::time::Duration::ZERO,
             ),
         };
+        let keep_answer = |answer| match &reuse {
+            Some(reuse) => {
+                let planned = Arc::new(PlannedFiles::answered(filters, answer));
+                reuse.keep(&planned, selected_earlier + start.elapsed())
+            }
+            None => Ok(()),
+        };
         if planned.tasks.is_empty() {
+            keep_answer(Answer::Nothing)?;
             return Ok(Arc::new(EmptyExec::new(
                 self.projected_arrow_schema(projection)?,
             )));
@@ -1725,6 +1739,7 @@ impl IcebergScan {
                             session.config().batch_size(),
                         )?
                     {
+                        keep_answer(Answer::Constants)?;
                         return Ok(scan);
                     }
                     Arc::clone(derived)
@@ -1739,7 +1754,10 @@ impl IcebergScan {
                     &pushdown_filters,
                     limit,
                 )? {
-                    ScannedFiles::Constant(scan) => return Ok(scan),
+                    ScannedFiles::Constant(scan) => {
+                        keep_answer(Answer::Constants)?;
+                        return Ok(scan);
+                    }
                     ScannedFiles::Planned(planned) => planned,
                 },
             };
@@ -1856,6 +1874,7 @@ impl IcebergScan {
             .map(ColumnStatistics::to_inexact)
             .collect();
         let planned = PlannedFiles {
+            answer: None,
             filters: filters.to_vec(),
             residual_filters: vec![],
             pushdown_filters: vec![],
@@ -2003,6 +2022,7 @@ impl IcebergScan {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(ScannedFiles::Planned(Arc::new(PlannedFiles {
+            answer: None,
             filters: filters.to_vec(),
             residual_filters: residual_filters.to_vec(),
             pushdown_filters: pushdown_filters.to_vec(),

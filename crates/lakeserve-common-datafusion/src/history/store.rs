@@ -152,6 +152,12 @@ impl Entry {
 const ENTRY_BYTES: usize =
     2 * (size_of::<JoinKey>() + size_of::<Entry>()) + size_of::<(u64, JoinKey)>() * 3;
 
+/// How many times as many rows a lower bound tells of than the last, to take its place. What a
+/// scan reads before its query needs no more of it differs a little from run to run: a bound that
+/// crept up with it would tell planning nothing new, but plans that were made with the last bound
+/// would be made again.
+const LOWER_BOUND_STEP: f64 = 1.05;
+
 #[derive(Debug, Default)]
 struct Entries {
     map: HashMap<JoinKey, Entry>,
@@ -334,7 +340,8 @@ impl CardinalityHistory {
     }
 
     /// Keeps what a query observed: an exact observation replaces the key's last; a lower bound
-    /// replaces its last lower bound if higher or of other snapshots, and is dropped once an
+    /// replaces its last lower bound if higher by [`LOWER_BOUND_STEP`] or of other snapshots, and
+    /// is dropped once an
     /// exact observation of the same snapshots is known, which it cannot improve on.
     pub fn record(&self, observations: impl IntoIterator<Item = Observation>) {
         let Ok(mut entries) = self.entries.lock() else {
@@ -380,7 +387,8 @@ impl CardinalityHistory {
                     .as_ref()
                     .is_some_and(|exact| exact.tables == observed.tables);
                 let higher = entry.lower_bound.as_ref().is_none_or(|lower| {
-                    lower.tables != observed.tables || lower.rows < observed.rows
+                    let least = lower.rows as f64 * LOWER_BOUND_STEP;
+                    lower.tables != observed.tables || least < observed.rows as f64
                 });
                 if !keep_exact && higher {
                     entry.lower_bound = Some(observed);
@@ -464,6 +472,22 @@ mod tests {
             Some(Feedback::Exact(500.0))
         );
         assert_eq!(history.lookup(JoinKey(2), &tables), None);
+    }
+
+    #[test]
+    fn a_lower_bound_that_creeps_up_stays() {
+        let history = history(1 << 20);
+        let tables = [table("a", 1, 100_000)];
+        let bound = |rows| {
+            history.record([observation(1, rows, false, &tables)]);
+            history.lookup(JoinKey(1), &tables)
+        };
+        assert_eq!(bound(1000), Some(Feedback::AtLeast(1000.0)));
+        // Also in many steps, a bound tells of at most a twentieth more rows before it is taken.
+        assert_eq!(bound(1001), Some(Feedback::AtLeast(1000.0)));
+        assert_eq!(bound(1050), Some(Feedback::AtLeast(1000.0)));
+        assert_eq!(bound(1051), Some(Feedback::AtLeast(1051.0)));
+        assert_eq!(bound(900), Some(Feedback::AtLeast(1051.0)));
     }
 
     #[test]
