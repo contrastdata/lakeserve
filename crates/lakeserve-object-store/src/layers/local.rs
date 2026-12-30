@@ -634,7 +634,7 @@ mod tests {
         // Errors and conditions are the local file system's.
         let past = GetOptions::new().with_range(Some(GetRange::Bounded(size..size + 1)));
         assert!(files.get_opts(&location, past).await.is_err());
-        let missing = Path::from_filesystem_path(dir.path().join("missing")).unwrap();
+        let missing = Path::parse(format!("{location}-missing")).unwrap();
         let range = GetOptions::new().with_range(Some(GetRange::Bounded(0..1)));
         for (location, options) in [
             (&missing, range.clone()),
