@@ -40,6 +40,8 @@ for size in sys.argv[5:]:
                     times.append(ask(s, sql, session)[0])
                 perf.send_signal(2)
                 perf.wait()
+                # The server closes a connection that idles for 30 seconds; the next request opens another.
+                s.connection.close()
                 script = subprocess.run(["perf", "script", "-i", record, "--no-inline", "-F", "ip,sym"], stdout=subprocess.PIPE, text=True).stdout
                 stacks, leaves, total = collections.Counter(), collections.Counter(), 0
                 for block in script.split("\n\n"):
