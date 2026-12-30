@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
-use datafusion::functions::core::expr_fn::{get_field, named_struct};
 use datafusion::functions_aggregate::{
     approx_distinct, array_agg, bit_and_or_xor, bool_and_or, correlation, count, covariance,
     min_max, stddev, variance,
@@ -892,9 +891,9 @@ pub(crate) fn get_built_in_window_function(name: &str) -> PlanResult<WinFunction
 
 /// `window`, an aggregate function over a window, over the rows of each frame that match `filter`.
 ///
-/// Neither the window functions of DataFusion, such as `first_value`, nor the plan sent to workers
-/// have a filter, so that the arguments become NULL in the rows that do not match. Aggregate
-/// functions skip those, and evaluate nothing in them that could fail.
+/// Neither the window functions of DataFusion nor the plan sent to workers have a filter, so that
+/// the arguments become NULL in the rows that do not match. Aggregate functions skip those, and
+/// evaluate nothing in them that could fail.
 pub(crate) fn filter_window_aggregate(
     window: expr::Expr,
     filter: &expr::Expr,
@@ -924,23 +923,15 @@ pub(crate) fn filter_window_aggregate(
             }
             return Ok(Transformed::yes(expr::Expr::WindowFunction(function)));
         }
-        // `first_value` and `last_value` return the NULLs of matching rows, so that those of the
-        // others need to differ.
-        let args = std::mem::take(&mut function.params.args);
-        function.params.args = args
-            .into_iter()
-            .map(|arg| matching(named_struct(vec![lit("value"), arg])))
-            .collect::<Result<_, _>>()?;
-        function.params.null_treatment = Some(NullTreatment::IgnoreNulls);
+        // `first_value` and `last_value` return the NULLs of matching rows, and so need to know
+        // which those are.
         function.fun = WindowFunctionDefinition::WindowUDF(match function.fun.name() {
-            "first_value" => spark_first_value_udwf(true),
-            "last_value" => spark_last_value_udwf(true),
+            "first_value" => spark_first_value_udwf(false),
+            "last_value" => spark_last_value_udwf(false),
             name => return plan_err!("{name} does not support FILTER"),
         });
-        Ok(Transformed::yes(get_field(
-            expr::Expr::WindowFunction(function),
-            "value",
-        )))
+        function.params.args.push(filter.clone().is_true());
+        Ok(Transformed::yes(expr::Expr::WindowFunction(function)))
     })?;
     Ok(filtered.data)
 }
