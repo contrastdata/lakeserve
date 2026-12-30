@@ -706,6 +706,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Tables with merge-on-read deletes are read faster. With 1% of the rows deleted, TPC-H takes 40%
+  less time at scale 1 and 33% less at scale 10 with position delete files, and 31% and 25% less
+  with deletion vectors. The rows that deletes leave of a file are a mask that its columns are
+  decoded with, rather than runs of rows that each start the decoders again, filters are evaluated
+  on the rows as decoded where few are deleted, and top-N queries and joins skip the row groups of
+  such files as they do those of others.
 - A query that grows after another one freed memory gets that memory at once. On a server at its memory
   budget, its first operator to grow could return all of it to the operating system first, while
   the query waited: about 0.4 seconds on a server with 20 GiB, for queries that take 0.15.
