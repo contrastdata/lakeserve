@@ -16,7 +16,10 @@ local disk when memory is short (see [spill files](block-cache.md#spill-files)).
 
 The memory governor counts every byte each query allocates and holds back scan reads past the
 budget. Above the hard limit it cancels the query that holds the most beyond what it was granted
-(see [waiting for memory](#waiting-for-memory)), which then runs again alone.
+(see [waiting for memory](#waiting-for-memory)), which then runs again alone. The hard limit is
+an eighth of the node's memory, at least 1 GiB, short of all of it. On nodes under about 7 GiB it
+is instead a quarter of the way from the budget to all of the node's memory, so that a query has
+room to start spilling.
 
 ### Huge pages
 

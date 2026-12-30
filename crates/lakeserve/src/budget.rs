@@ -283,11 +283,20 @@ impl MemoryBudget {
     /// node's memory, at least 1 GiB, for what the allocator's count lags, what grows before the
     /// governor cancels a query and the kernel's own; light queries may still hold a quarter of
     /// that margin together.
+    ///
+    /// On a small node that is less than the budget, or barely more. Operators that can spill fill
+    /// the budget, and what they allocate as they start to spill comes on top: the hard limit
+    /// leaves them a quarter of what the node has beyond the budget, or the governor would cancel
+    /// a query for spilling.
     pub(crate) fn governor(&self) -> GovernorOptions {
         let margin = (self.memory / 8).max(1 << 30);
+        let room_to_spill = self.memory.saturating_sub(self.server) / 4;
         GovernorOptions {
             budget: self.server,
-            hard_limit: self.memory.saturating_sub(margin).max(self.server),
+            hard_limit: self
+                .memory
+                .saturating_sub(margin)
+                .max(self.server + room_to_spill),
             metadata_room: self.metadata_room,
             light_allowance: margin / 4,
             huge_page_slack: None,
@@ -347,13 +356,31 @@ mod tests {
         config.memory.limit = Some(4 << 30);
         let budget = MemoryBudget::new(&config, 10 << 30, NodeRole::Worker).unwrap();
         assert_eq!(budget.server, ((4u64 << 30) as f64 * 0.8) as usize);
-        // An eighth short of 4 GiB, at least 1 GiB, is below the budget: the hard limit is the
-        // budget.
-        assert_eq!(budget.governor().hard_limit, budget.server);
         // A limit above the node's memory changes nothing.
         config.memory.limit = Some(64 << 30);
         let budget = MemoryBudget::new(&config, 10 << 30, NodeRole::Worker).unwrap();
         assert_eq!(budget.server, ((10u64 << 30) as f64 * 0.8) as usize);
+    }
+
+    #[test]
+    fn the_hard_limit_leaves_room_to_spill_on_a_small_node() {
+        const MIB: usize = 1 << 20;
+        let mut config = crate::config::tests::load();
+        config.memory.fraction = 0.75;
+        let limits = |config: &Config, mib: usize| {
+            let budget = MemoryBudget::new(config, mib * MIB, NodeRole::Worker).unwrap();
+            let governor = budget.governor();
+            (governor.budget / MIB, governor.hard_limit / MIB)
+        };
+        // An eighth short of the node's memory, at least 1 GiB, would be below the budget.
+        assert_eq!(limits(&config, 2048), (1536, 1536 + 128));
+        assert_eq!(limits(&config, 4096), (3072, 3072 + 256));
+        // Here it leaves more room itself.
+        assert_eq!(limits(&config, 8192), (6144, 7168));
+        assert_eq!(limits(&config, 65536), (49152, 57344));
+        // A server given all of the node's memory has nothing beyond its budget.
+        config.memory.fraction = 1.0;
+        assert_eq!(limits(&config, 2048), (2048, 2048));
     }
 
     #[test]

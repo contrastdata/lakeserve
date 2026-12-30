@@ -575,7 +575,7 @@ fn pages_make_room_above_the_hard_limit_too() {
         process: process.clone(),
         freed: true,
     };
-    // As on a small server, whose hard limit is its budget.
+    // As on a server given all of its node's memory, whose hard limit is its budget.
     let options = GovernorOptions {
         hard_limit: 4096 * MIB,
         metadata_room: 0,
