@@ -101,6 +101,22 @@ fn verifying_finds_another_plan_and_other_names() -> PlanResult<()> {
 }
 
 #[test]
+fn a_server_keeps_plans_within_a_part_of_its_memory() {
+    const MIB: usize = 1 << 20;
+    for (memory, kept) in [
+        (MemoryLimit::Infinite, 32),
+        (MemoryLimit::Finite(1024 * MIB), 32),
+        (MemoryLimit::Finite(8192 * MIB), 128),
+        (MemoryLimit::Finite(65536 * MIB), 256),
+    ] {
+        let plans = KeptPlans::within(memory);
+        let kept = Some((kept * MIB) as u64);
+        assert_eq!(plans.plans.policy().max_capacity(), kept);
+        assert_eq!(plans.physical.policy().max_capacity(), kept);
+    }
+}
+
+#[test]
 fn a_plan_too_large_is_not_kept() -> PlanResult<()> {
     let plans = KeptPlans::default();
     let key = |user: &str| Key {

@@ -17,6 +17,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::FilterRenewal;
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, ReplaceChildrenOptions};
 use datafusion::physical_plan::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use datafusion::physical_plan::materialized_cte::{MaterializedCteExec, MaterializedCteScanExec};
@@ -147,6 +148,18 @@ impl ExecutionPlan for CteScanExec {
         _children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(self)
+    }
+
+    /// The copy has the body as it is in this plan. It never runs there, and only tells what rows
+    /// the scan returns, which are those of the copy's own body.
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let scan = self.scan.renewed(children, renewal)?;
+        let body = Arc::clone(&self.body);
+        Ok(scan.map(|scan| Arc::new(Self::new(scan, body)) as Arc<dyn ExecutionPlan>))
     }
 
     /// The fingerprint of the body: the scan returns every row of it.

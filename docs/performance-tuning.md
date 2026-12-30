@@ -217,15 +217,15 @@ The rows are always those of the tables and files as they are. Each run asks the
 tables as its own session, which must have access to them, and plans anew if a commit changed one;
 `lakeserve.max_staleness_secs` applies as it does without a kept plan. It reads the schema of the
 files again, plans anew if it is another, and lists the files itself. Plans that no query takes for
-ten minutes are dropped, and so are the least used past 32 MiB. A very large query, such as one with
-thousands of literals, is planned each time.
+ten minutes are dropped, and so are the least used past 1/64 of the server's memory, at least 32 MiB
+and at most 256 MiB. Physical plans, below, may take as much again. A very large query, such as one
+with thousands of literals, is planned each time.
 
 A single-process server also keeps the physical plan of such a query, from which each further run
 takes a copy of its own (`lakeserve.optimizer.keep_plans.physical`, on by default). It holds as long
 as the files, their statistics and the [query history](configuration.md) say the same: when a file is
 added, replaced or removed, or a run taught the server more about the data, the query is planned
-once more. A plan with an operator that cannot be copied, such as a scalar subquery, is planned
-each time.
+once more. A plan with an operator that cannot be copied is planned each time.
 
 Such a query also finds out by itself how many partitions suit it, where the planner gives a
 [reduction](#parallelism) fewer than there are cores. While no other query runs, its runs take turns

@@ -562,9 +562,8 @@ const SHARING: [(&str, &str); 6] = [
     ),
 ];
 
-/// Queries with subqueries, or with subplans that several operators read: whether their plans are
-/// copied or not, each run gives these rows.
-const NESTED: [(&str, &str); 5] = [
+/// Queries with subqueries, or with subplans that several operators read, with their rows.
+const NESTED: [(&str, &str); 7] = [
     (
         "SELECT count(*) FROM $t WHERE a > (SELECT avg(a) FROM $t)",
         "500",
@@ -587,6 +586,18 @@ const NESTED: [(&str, &str); 5] = [
         "SELECT a FROM (SELECT a, row_number() OVER (PARTITION BY s ORDER BY a DESC) AS r \
          FROM $t) WHERE r = 1 ORDER BY a DESC LIMIT 2",
         "999|998",
+    ),
+    // The subquery is read above an aggregation, beside the rows and in a join's condition.
+    (
+        "WITH c AS (SELECT s, max(a) AS m, min(a) AS l FROM $t GROUP BY s) \
+         SELECT x.m, x.m - (SELECT max(l) FROM c) FROM c x JOIN c y \
+         ON x.s = y.s AND x.m + y.l > 997 + (SELECT max(l) FROM c) ORDER BY 1",
+        "999,500",
+    ),
+    (
+        "SELECT s, sum(a) FROM $t GROUP BY s HAVING sum(a) > 1.99 * (SELECT avg(a) FROM $t) + 501 \
+         ORDER BY s DESC LIMIT 2",
+        "s499,1498|s498,1496",
     ),
 ];
 
@@ -666,8 +677,7 @@ async fn repeated_queries_with_subqueries_keep_their_rows() -> Result<()> {
 async fn copies_of_one_physical_plan_run_at_once() -> Result<()> {
     const TASKS: usize = 8;
     let fixture = Arc::new(fixture_of_shared_state()?);
-    let queries = SHARING.map(|query| (query, true)).into_iter();
-    for ((sql, rows), copies) in queries.chain(NESTED.map(|query| (query, false))) {
+    for (sql, rows) in SHARING.into_iter().chain(NESTED) {
         // One session, as each has a store and statistics of its own, which its plans are for. Its
         // second run keeps the plan that the tasks copy.
         let session = server_session(&fixture.tables.session)?;
@@ -697,7 +707,7 @@ async fn copies_of_one_physical_plan_run_at_once() -> Result<()> {
             task??;
         }
         let copied = fixture.plans.physical_plans_copied() - copied;
-        assert!(!copies || copied > 0, "{sql}");
+        assert!(copied > 0, "{sql}");
     }
     Ok(())
 }
@@ -781,12 +791,17 @@ async fn a_repeated_grouping_runs_in_the_partitions_that_took_less_time() -> Res
     Ok(())
 }
 
-/// A server with the Iceberg tables `t`, of the columns `a` and `s`, and `u`, of `a` and `b`.
+/// A server with the Iceberg tables `t`, of the columns `a` and `s`, `u`, of `a` and `b`, and `k`,
+/// of `k`, which is 7 in each row, and `a`.
 async fn fixture_of_tables() -> Result<Fixture> {
     let fixture = Fixture::new()?;
     let tables = &fixture.tables;
     tables.create("t", "a BIGINT, s STRING", "iceberg").await?;
     tables.create("u", "a BIGINT, b BIGINT", "iceberg").await?;
+    tables.create("k", "k INT, a BIGINT", "iceberg").await?;
+    tables
+        .sql("INSERT INTO k SELECT 7, id FROM range(50)")
+        .await?;
     tables
         .sql("INSERT INTO t SELECT id, concat('s', id % 10) FROM range(1000)")
         .await?;
@@ -797,9 +812,17 @@ async fn fixture_of_tables() -> Result<Fixture> {
 }
 
 /// Queries of the tables, their rows, and whether their physical plans can be copied.
-const OF_TABLES: [(&str, &str, bool); 9] = [
+const OF_TABLES: [(&str, &str, bool); 12] = [
     // Answered by the table's metadata.
     ("SELECT count(*), min(a), max(a) FROM t", "1000,0,999", true),
+    // Its filter rules every file out.
+    (
+        "SELECT count(*), max(u.b) FROM t JOIN u ON t.a = u.a WHERE t.a > 5000",
+        "0,",
+        true,
+    ),
+    // Its scan returns constants.
+    ("SELECT k, count(*) FROM k GROUP BY k", "7,50", true),
     // Its join passes the range of `u` on to `t`.
     (
         "SELECT count(*) FROM t JOIN u ON t.a = u.a WHERE u.b BETWEEN 100 AND 120",
@@ -835,7 +858,14 @@ const OF_TABLES: [(&str, &str, bool); 9] = [
     (
         "SELECT count(*) FROM t WHERE a > (SELECT avg(b) FROM u)",
         "4",
-        false,
+        true,
+    ),
+    (
+        "WITH c AS (SELECT s, count(*) AS n, max(a) AS m FROM t GROUP BY s) \
+         SELECT x.s, y.s FROM c x JOIN c y ON x.m = y.m + 1 \
+         WHERE x.m = (SELECT max(m) FROM c)",
+        "s9,s8",
+        true,
     ),
 ];
 
@@ -918,6 +948,52 @@ async fn a_table_that_changed_is_planned_anew() -> Result<()> {
     tables.sql("INSERT INTO t2 VALUES (7)").await?;
     tables.sql("ALTER TABLE t2 RENAME TO t").await?;
     assert_eq!(run(COUNT).await?, (false, strings(&["1|7"])));
+    Ok(())
+}
+
+/// Plans that rule out every file, read a constant column from metadata or hold a subquery.
+#[tokio::test]
+async fn plans_of_files_ruled_out_constants_and_subqueries_follow_their_tables() -> Result<()> {
+    const NOTHING: &str = "SELECT count(*), max(u.b) FROM t JOIN u ON t.a = u.a WHERE t.a > 5000";
+    const CONSTANTS: &str = "SELECT k, count(*) FROM k GROUP BY k ORDER BY k";
+    const SUBQUERY: &str = "SELECT count(*) FROM u WHERE a = (SELECT max(a) FROM t)";
+    let fixture = fixture_of_tables().await?;
+    let tables = &fixture.tables;
+    let run = |sql| fixture.run_once(&tables.session, PlanConfig::default(), sql);
+    for (sql, changes, before, after) in [
+        (
+            NOTHING,
+            vec![
+                "INSERT INTO t VALUES (6000, 'new')",
+                "INSERT INTO u VALUES (6000, 3)",
+            ],
+            "0|",
+            "1|3",
+        ),
+        (
+            CONSTANTS,
+            vec!["INSERT INTO k VALUES (8, 1), (9, 1)"],
+            "7|50",
+            "7|50 8|1 9|1",
+        ),
+        (
+            SUBQUERY,
+            vec!["INSERT INTO t VALUES (7000, 'newer')"],
+            "1",
+            "0",
+        ),
+    ] {
+        for (rows, changes) in [(before, changes), (after, vec![])] {
+            let rows = strings(&rows.split(' ').collect::<Vec<_>>());
+            for turn in 0..5 {
+                assert_eq!(run(sql).await?.1, rows, "{sql}, run {turn}");
+            }
+            assert!(run(sql).await?.0, "{sql}");
+            for change in changes {
+                tables.sql(change).await?;
+            }
+        }
+    }
     Ok(())
 }
 

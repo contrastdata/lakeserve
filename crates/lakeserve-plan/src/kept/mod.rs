@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datafusion::execution::SessionState;
+use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::prelude::SessionContext;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -56,9 +57,14 @@ mod physical;
 #[cfg(test)]
 mod tests;
 
-/// The most bytes of plans that a server keeps, as [`size`] estimates them.
-const MAX_BYTES: u64 = 32 * 1024 * 1024;
-/// The bytes a plan counts at least, so that a server keeps at most 512 plans.
+/// A server keeps logical plans of up to this part of the memory that its queries run within, and
+/// physical plans of as much, as `size` estimates them: a few hundred queries that come in turn,
+/// each planned in up to three ways while the history is validated, find their plans again.
+const MEMORY_SHARE: u64 = 64;
+/// The bounds of that size.
+const MIN_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// The bytes a plan counts at least, so that a server keeps at most 512 plans in 32 MiB.
 const MIN_PLAN_BYTES: u32 = 64 * 1024;
 /// The largest plan that is kept: a larger one would take the place of too many others.
 const MAX_PLAN_BYTES: u32 = 4 * 1024 * 1024;
@@ -87,9 +93,20 @@ pub struct KeptPlans {
 
 impl Default for KeptPlans {
     fn default() -> Self {
+        Self::within(MemoryLimit::Unknown)
+    }
+}
+
+impl KeptPlans {
+    /// The kept plans of a server whose queries run within `memory`.
+    pub fn within(memory: MemoryLimit) -> Self {
+        let max_bytes = match memory {
+            MemoryLimit::Finite(bytes) => (bytes as u64 / MEMORY_SHARE).clamp(MIN_BYTES, MAX_BYTES),
+            MemoryLimit::Infinite | MemoryLimit::Unknown => MIN_BYTES,
+        };
         Self {
             plans: Cache::builder()
-                .max_capacity(MAX_BYTES)
+                .max_capacity(max_bytes)
                 .weigher(|_, plan: &Arc<KeptPlan>| plan.bytes)
                 .time_to_idle(IDLE)
                 .build(),
@@ -97,7 +114,7 @@ impl Default for KeptPlans {
                 .max_capacity(MAX_SEEN)
                 .time_to_idle(IDLE)
                 .build(),
-            physical: physical::cache(),
+            physical: physical::cache(max_bytes),
             copied: AtomicU64::new(0),
         }
     }

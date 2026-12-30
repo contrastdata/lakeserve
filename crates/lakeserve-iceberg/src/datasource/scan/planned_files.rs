@@ -61,9 +61,21 @@ pub(super) enum ScannedFiles {
     Planned(Arc<PlannedFiles>),
 }
 
+/// What a scan returns that metadata answers, so that it reads no file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Answer {
+    /// Nothing: its filters rule every file out.
+    Nothing,
+    /// The rows of files that hold one value in each column that the scan returns.
+    Constants,
+}
+
 /// The files of a scan without equality deletes, planned from their manifest entries.
 #[derive(Debug)]
 pub struct PlannedFiles {
+    /// What the scan returns if it reads none of the files, which are then none: planning it
+    /// again, from the same metadata, gives the same.
+    pub(super) answer: Option<Answer>,
     /// The scan's filters, which the files were planned for.
     pub(super) filters: Vec<Expr>,
     /// The filters that some file does not show every row to pass, which the scan applies.
@@ -182,6 +194,23 @@ pub(super) struct FileDeletes {
 }
 
 impl PlannedFiles {
+    /// The planned files of a scan with `filters` that metadata answers.
+    pub(super) fn answered(filters: &[Expr], answer: Answer) -> Self {
+        Self {
+            answer: Some(answer),
+            filters: filters.to_vec(),
+            residual_filters: vec![],
+            pushdown_filters: vec![],
+            files: vec![],
+            deletes: vec![],
+            statistics: Statistics::default(),
+            nan_free: false,
+            layout: OnceLock::new(),
+            by_path: OnceLock::new(),
+            filter_sample: OnceLock::new(),
+        }
+    }
+
     /// The files as one Parquet scan reads them, as planning left them that plans them alike every
     /// time (see [`PlannedGroups::repeatable`]). None for a scan with deletes, whose deletes each
     /// query reads, or before such planning.
@@ -336,6 +365,7 @@ impl PlannedFiles {
     /// of other partitions groups them otherwise.
     pub(super) fn plans_as(&self, other: &Self) -> bool {
         self.filters == other.filters
+            && self.answer == other.answer
             && self.residual_filters == other.residual_filters
             && self.pushdown_filters == other.pushdown_filters
             && self.nan_free == other.nan_free

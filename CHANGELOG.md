@@ -194,6 +194,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A sort of string columns that spills could take minutes on a server short of memory. It counted
+  the rows it read back from disk many times over, so that it merged few files at a time, or took
+  the rows as too wide to merge and wrote them again one at a time.
+
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
 
@@ -961,6 +965,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   each run, the more the more cores and files there are. Repeated TPC-DS queries over Iceberg tables
   take 26% less time at scale 1 and 8% less at scale 10, and repeated ClickBench queries 14% less. Set
   `lakeserve.optimizer.keep_plans.physical = false` to plan every run anew.
+
+- More repeated queries run a copy of their physical plan: also those with a scalar subquery or a
+  common table expression that is computed once, and those that need no file of a table, as filters
+  rule all of them out or each column holds one value. A server keeps plans in up to 1/64 of its
+  memory, at least 32 MiB and at most 256 MiB, rather than in 32 MiB, so that a few hundred queries
+  that come in turn find theirs again. A row count that a query learned to be a little higher no
+  longer makes others be planned anew. TPC-DS over Iceberg tables, its queries run in turn, takes 15%
+  less time at scale 1 and 5% less at scale 10.
 
 - The files that a scan of an Iceberg table was planned to are kept for later queries also where
   planning tested the files' Bloom filters, as it does for a filter such as `year = 2001`, or read
