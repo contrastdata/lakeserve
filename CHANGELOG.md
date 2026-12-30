@@ -619,6 +619,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `COUNT(*)` grouped by one string column takes less time where a batch of rows holds at most four
   distinct values, such as the severity of a log.
 
+- A part of a query that filters by `IN`, `EXISTS` or `INTERSECT` and that the query reads in
+  several places is computed once, as other repeated parts are. On one server, TPC-DS q14 at
+  SF 10 takes 0.7 s in place of 1.2 s, and its second form 0.7 s in place of 0.9 s.
+
 - Joins with a large table take less CPU time on x86-64 servers that have AVX2, as nearly all do.
   Scans check each row's join key against a small filter of the other side's keys, which took
   about a sixth of the CPU time of a TPC-H run and now takes a third of that. On one server,
