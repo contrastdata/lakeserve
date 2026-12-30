@@ -94,13 +94,14 @@ pub(super) struct ColdProbes {
     active: AtomicBool,
 }
 
-struct Learning<'a> {
-    probes: &'a ColdProbes,
+/// A first read of a probe, which others may wait for until it is dropped.
+struct Learning {
+    probes: Arc<ColdProbes>,
     key: ProbeKey,
 }
 
 impl ColdProbes {
-    async fn join(&self, key: ProbeKey, start: bool) -> Option<Learning<'_>> {
+    async fn join(self: &Arc<Self>, key: ProbeKey, start: bool) -> Option<Learning> {
         let wait = {
             let mut probes = lock(&self.pending);
             if let Some(waiters) = probes.get_mut(&key) {
@@ -108,7 +109,10 @@ impl ColdProbes {
             } else if start {
                 self.active.store(true, Ordering::Relaxed);
                 probes.insert(key.clone(), None);
-                return Some(Learning { probes: self, key });
+                return Some(Learning {
+                    probes: Arc::clone(self),
+                    key,
+                });
             } else {
                 return None;
             }
@@ -118,7 +122,7 @@ impl ColdProbes {
     }
 }
 
-impl Drop for Learning<'_> {
+impl Drop for Learning {
     fn drop(&mut self) {
         let waiters = {
             let mut probes = lock(&self.probes.pending);
@@ -570,18 +574,41 @@ impl BlockCacheObjectStore {
         let known = self.known(location, files).await;
         // Planning and the filter sample can open the same footer together.
         // Even after the headers supply a version, the body may still be in flight.
-        // Wait for the same slices, then check the version again. A failed or
-        // cancelled read leaves the next reader free to fetch.
-        let _learning;
+        // Wait for the same slices, then check the version again. A failed read
+        // leaves the next reader free to fetch.
         if probe && self.fill && (known.is_none() || self.learning.active.load(Ordering::Relaxed)) {
             let key = (location.clone(), Unit::Slice.of(range));
-            _learning = self.learning.join(key, known.is_none()).await;
+            let learning = self.learning.join(key, known.is_none()).await;
             if let Some(object) = self.cache.known(&self.location_key(location)) {
                 return Ok((object, None));
+            }
+            if let Some(learning) = learning {
+                let (store, files) = (self.clone(), Arc::clone(files));
+                let (location, range) = (location.clone(), range.clone());
+                // A task of its own, as others wait for it. The reader may not be polled for as
+                // long as its rows find no room, which may be until those others have finished:
+                // the two inputs of a join can read the same file.
+                let read = self.cache.runtime.spawn(async move {
+                    let _learning = learning;
+                    store.learn(&files, &location, &range, probe).await
+                });
+                return read.await.map_err(cache_error)?;
             }
         } else if let Some(object) = known {
             return Ok((object, None));
         }
+        self.learn(files, location, range, probe).await
+    }
+
+    /// Learns the object under `location` from a request for units of `range`: see
+    /// [`Self::object`].
+    async fn learn(
+        &self,
+        files: &Arc<BlockFiles>,
+        location: &Path,
+        range: &Range<u64>,
+        probe: bool,
+    ) -> Result<(Arc<Object>, Option<Learned>)> {
         let block = range.start / BLOCK_SIZE;
         let in_block = slice_bits(&Unit::Block.within(block, range));
         let unit = match probe || range.end - range.start <= TINY_READ_BYTES {

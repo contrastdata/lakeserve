@@ -618,9 +618,20 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   common read the positions of the words faster. The position reader added up the counts of up
   to 127 other rows for every row it checked.
 
+- Substring and simple regular expression searches on a
+  [text index](docs/iceberg.md#text-indexes) with many different words read fewer of them. The
+  index now records which pairs of letters occur in each group of 256 words. Most distinct words
+  of a log are identifiers, which cannot hold a text such as `tion`. This applies to files written
+  or compacted from now on. Older files are searched as before, and older servers can read the
+  new indexes.
+
 - Planning takes about a millisecond less for queries whose filters are sampled. Each sample wrote
   the session's 300 or so options as text to tell its results from those under other options. It now
   uses the fingerprint of them that the server keeps.
+
+- Integer and floating-point columns of Parquet files are decoded up to a fifth faster: the
+  reader no longer fills their memory with zeros before it writes the values. TPC-H queries take
+  1 to 3% less CPU time.
 
 - `ORDER BY ... LIMIT` takes less time where rows arrive in about the opposite of the wanted order,
   such as the latest rows of a log that was written in time order.
