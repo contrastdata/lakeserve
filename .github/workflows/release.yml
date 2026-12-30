@@ -6,11 +6,39 @@ permissions:
   contents: read
   actions: read
 jobs:
-  bench:
+  build:
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: -Cforce-frame-pointers=yes -Clink-arg=-fuse-ld=lld
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: f870c3f1626cc5f80399afc26aa0e0ffa639d60e
+      - run: sudo apt-get update -q && sudo apt-get install -yq protobuf-compiler libprotobuf-dev lld clang cmake
+      - run: df -h . ; sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc; df -h .
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+        with:
+          toolchain: '1.99.0'
+      - run: cargo build --locked --profile fast-profiling -p lakeserve
+      - run: mkdir dist && gzip -1 < target/fast-profiling/lakeserve > dist/lakeserve.gz && ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols-${{ matrix.runner }}
+          path: dist
+  bench:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        queries: ['20 22 28', '4 13 35']
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 340
     steps:
@@ -21,8 +49,6 @@ jobs:
         with:
           name: symbols-${{ matrix.runner }}
           path: bin
-          run-id: 52732163460
-          github-token: ${{ github.token }}
       - run: |
           gunzip bin/lakeserve.gz && chmod +x bin/lakeserve; lscpu
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
@@ -37,11 +63,11 @@ jobs:
           wait; [ "$(ls data | wc -l)" = 20 ]
       - name: Measure
         shell: bash
-        run: python3 bench/arm/hitsprof.py out data bin/lakeserve "17 20 22 23 27 28" 8192 16384 | tee report.md
+        run: python3 bench/arm/hitsprof.py out data bin/lakeserve "${{ matrix.queries }}" 8192 16384 | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: hitsprof-${{ matrix.runner }}
+          name: hitsprof-${{ matrix.runner }}-${{ strategy.job-index }}
           path: |
             report.md
             out
