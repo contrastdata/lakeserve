@@ -592,8 +592,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- `xpath` and the functions like it no longer build an index of names for each document and read
-  it in one pass.
+- `xpath` and the functions like it take an eighth of the CPU time for small documents, and a tenth
+  to a fifth for one of 4 MB, with about half of the memory. They read a document in one pass.
 
 - Joins with a large table take less CPU time on x86-64 servers that have AVX2, as nearly all do.
   Scans check each row's join key against a small filter of the other side's keys, which took
