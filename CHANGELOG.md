@@ -189,6 +189,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A sort of string columns that spills could take minutes on a server short of memory. It counted
+  the rows it read back from disk many times over, so that it merged few files at a time, or took
+  the rows as too wide to merge and wrote them again one at a time.
+
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
 
