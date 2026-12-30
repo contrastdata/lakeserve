@@ -203,8 +203,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
 
-- A DECIMAL can be cast to BOOLEAN, and a BOOLEAN to DECIMAL.
-
 - `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
   or another expression as their default.
 
@@ -410,6 +408,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `weekday` returned -1 on Sundays, which are 6. `extract` and `date_part` of `dow` and `dayofweek`
   counted from Sunday as 0 and now count from 1, as `dayofweek()` and Spark do. They also take
   `dow_iso`, `dayofweek_iso` and `yearofweek`. PostgreSQL clients still get their `dow` from 0.
+
+- A DECIMAL can be cast to BOOLEAN, and a BOOLEAN to DECIMAL.
 
 - `rint` rounds a tie to the even neighbour: `rint(2.5)` is 2. It returned 3.
 
