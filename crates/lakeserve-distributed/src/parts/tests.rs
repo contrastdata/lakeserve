@@ -935,7 +935,7 @@ async fn a_scan_under_a_limit_is_read_as_planned() {
 /// which hold the rows that the predicate keeps, and on other cores in parts for these.
 #[tokio::test]
 async fn copies_of_a_kept_scan_are_read_in_the_same_parts() {
-    let a: ArrayRef = Arc::new(Int32Array::from_iter_values(0..4_000_000));
+    let a: ArrayRef = Arc::new(Int32Array::from_iter_values(0..5_000_000));
     let batch = RecordBatch::try_from_iter([("a", a)]).unwrap();
     let store = Arc::new(InMemory::new());
     write_parquet(&store, "f.parquet", &batch, true).await;
@@ -948,7 +948,7 @@ async fn copies_of_a_kept_scan_are_read_in_the_same_parts() {
         .with_predicate(Arc::new(BinaryExpr::new(
             Arc::new(Column::new("a", 0)),
             Operator::Lt,
-            Arc::new(Literal::new(ScalarValue::Int32(Some(1_500_000)))),
+            Arc::new(Literal::new(ScalarValue::Int32(Some(4_500_000)))),
         )))
         .with_pushdown_filters(true);
     let groups = [FileGroup::new(vec![PartitionedFile::from(meta)])];
@@ -990,11 +990,11 @@ async fn copies_of_a_kept_scan_are_read_in_the_same_parts() {
         assert!(fingerprint.fingerprint.is_ok(), "{fingerprint:?}");
         let rows = collect_partitioned(scan, Arc::clone(&ctx)).await.unwrap();
         let rows = rows.iter().flatten().map(RecordBatch::num_rows);
-        assert_eq!(rows.sum::<usize>(), 1_500_000);
+        assert_eq!(rows.sum::<usize>(), 4_500_000);
     }
 
-    let more = in_parts(4).await.unwrap();
-    assert!(files(&more).len() > files(&in_parts(2).await.unwrap()).len());
+    let fewer = in_parts(1).await.unwrap();
+    assert!(files(&fewer).len() < files(&in_parts(2).await.unwrap()).len());
 }
 
 #[tokio::test]
