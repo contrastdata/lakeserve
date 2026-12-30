@@ -1547,11 +1547,19 @@ async fn repeats(
         ParquetPlanning {
             bloom_pruning: Some(&pruning),
             limited,
+            one_process: true,
             ..Default::default()
         },
     )
     .await?;
-    Ok((planned.repeatable, planned.groups[0].len()))
+    // The process that reads the files finds what planning read in its caches.
+    let files = &planned.groups[0];
+    assert!(
+        files
+            .iter()
+            .all(|file| !file.extensions.contains::<PlannedReads>())
+    );
+    Ok((planned.repeatable, files.len()))
 }
 
 #[tokio::test]

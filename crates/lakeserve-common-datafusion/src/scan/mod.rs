@@ -419,6 +419,9 @@ pub struct ParquetPlanning<'a> {
     /// planning reads the footers of a first wave of files only, and of the rest only if
     /// the wave has Bloom filters the scan can use.
     pub limited: bool,
+    /// Whether the process that plans the files reads them too: it finds what planning read in its
+    /// caches, and the files carry no [`PlannedReads`] for workers.
+    pub one_process: bool,
 }
 
 /// What per-file size hints cover, and when planning reads the page indexes they cover.
@@ -493,6 +496,7 @@ pub async fn plan_parquet_groups(
         field_id_schema,
         index_hints,
         limited,
+        one_process,
     } = options;
     let (files, statistics): (Vec<_>, Vec<_>) = file_groups
         .into_iter()
@@ -530,6 +534,7 @@ pub async fn plan_parquet_groups(
         field_id_schema,
         index_hints,
         page_index: false,
+        one_process,
     });
     let mut plans = match limited {
         true => planner.plan_limited(&files, concurrency).await?,
@@ -589,6 +594,7 @@ impl ArrivingFilePlanner {
                 field_id_schema,
                 index_hints: IndexHints::Absent,
                 page_index,
+                one_process: false,
             },
         }
     }
@@ -843,6 +849,8 @@ struct FilePlanner {
     /// pages by it: the scan then finds both cached, rather than read the index as it opens
     /// the file.
     page_index: bool,
+    /// See [`ParquetPlanning::one_process`].
+    one_process: bool,
 }
 
 impl FilePlanner {
@@ -1010,7 +1018,7 @@ impl FilePlanner {
     /// What planning read of each file, for a lookup that probing narrowed to at most
     /// [`MAX_PLANNED_FILES`] files: every file probed, few kept. Their footers are read again
     /// with the page index, which their scans read next; a file whose page index cannot be read
-    /// is left to its scan.
+    /// is left to its scan. Where this process scans them, reading them leaves them in its caches.
     async fn planned_reads(
         &self,
         files: &[PartitionedFile],
@@ -1040,8 +1048,10 @@ impl FilePlanner {
             .buffer_unordered(concurrency)
             .collect::<Vec<_>>()
             .await;
-        for (index, reads) in read.into_iter().flatten() {
-            planned[index] = Some(reads);
+        if !self.one_process {
+            for (index, reads) in read.into_iter().flatten() {
+                planned[index] = Some(reads);
+            }
         }
         planned
     }

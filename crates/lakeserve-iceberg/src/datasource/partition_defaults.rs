@@ -33,6 +33,8 @@ use lakeserve_common_datafusion::schema_evolution::{
     FIELD_DEFAULT_METADATA_KEY, SchemaEvolutionCastColumnExpr, StructFieldMatching,
     encode_field_default,
 };
+use lakeserve_common_datafusion::session::parallelism::session_topology;
+use lakeserve_common_datafusion::session::topology::Deployment;
 use serde::{Deserialize, Serialize};
 
 use crate::datasource::type_converter::{iceberg_field_id, iceberg_type_to_arrow};
@@ -202,6 +204,8 @@ pub(super) async fn create_data_scan(
                 field_id_schema,
                 index_hints,
                 limited,
+                one_process: session_topology(session.config())
+                    .is_some_and(|topology| topology.deployment() == Deployment::SingleProcess),
             },
         )
         .await?;
