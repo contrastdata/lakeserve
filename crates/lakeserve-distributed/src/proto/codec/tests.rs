@@ -10,6 +10,7 @@ use datafusion::physical_expr_common::physical_expr::proto_decode::PhysicalExprD
 use datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprEncode;
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion_proto::protobuf::PhysicalExprNode;
+use lakeserve_function::scalar::math::spark_try_arithmetic::TryOperation;
 
 use super::*;
 
@@ -1843,6 +1844,31 @@ fn test_round_trip_checked_arithmetic_udfs() -> Result<()> {
         assert_eq!(decoded.name(), name);
         let decoded = downcast_udf::<SparkCheckedArithmetic>(&decoded, "SparkCheckedArithmetic")?;
         assert_eq!(decoded.operator(), operator);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_round_trip_try_arithmetic_udfs() -> Result<()> {
+    for (operation, name) in [
+        (TryOperation::Add, "try_add"),
+        (TryOperation::Subtract, "try_subtract"),
+        (TryOperation::Multiply, "try_multiply"),
+        (TryOperation::Divide, "try_divide"),
+        (TryOperation::Modulo, "try_mod"),
+    ] {
+        let function = SparkTryArithmetic::new(operation);
+        let decoded = round_trip_udf(ScalarUDF::from(SparkTryArithmetic::new(operation)))?;
+        assert_eq!(decoded.name(), name);
+        let decoded = downcast_udf::<SparkTryArithmetic>(&decoded, "SparkTryArithmetic")?;
+        assert_eq!(decoded, &function);
+    }
+    for is_try in [false, true] {
+        let function = SparkTimestampAddInterval::new(is_try);
+        let decoded = round_trip_udf(ScalarUDF::from(SparkTimestampAddInterval::new(is_try)))?;
+        let decoded =
+            downcast_udf::<SparkTimestampAddInterval>(&decoded, "SparkTimestampAddInterval")?;
+        assert_eq!(decoded, &function);
     }
     Ok(())
 }

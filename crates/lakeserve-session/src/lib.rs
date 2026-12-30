@@ -79,6 +79,7 @@ mod tests {
     mod tables;
     mod text_readers;
     mod time_travel;
+    mod try_arithmetic;
     mod variant_writes;
     mod view_subquery;
     mod window_filters;

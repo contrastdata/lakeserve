@@ -32,25 +32,26 @@ use crate::scalar::datetime::convert_tz::{CastZone, parse_cast_zone};
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkTimestampAddInterval {
     signature: Signature,
-}
-
-impl Default for SparkTimestampAddInterval {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Whether a TIMESTAMP out of range is NULL, as in `try_add`, instead of an error.
+    is_try: bool,
 }
 
 impl SparkTimestampAddInterval {
-    pub fn new() -> Self {
+    pub fn new(is_try: bool) -> Self {
         Self {
             signature: Signature::any(4, Volatility::Immutable),
+            is_try,
         }
     }
 }
 
 impl ScalarUDFImpl for SparkTimestampAddInterval {
     fn name(&self) -> &str {
-        "spark_timestamp_add_interval"
+        if self.is_try {
+            "spark_try_timestamp_add_interval"
+        } else {
+            "spark_timestamp_add_interval"
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -71,7 +72,7 @@ impl ScalarUDFImpl for SparkTimestampAddInterval {
             .map(|field| field.data_type().clone())
             .collect::<Vec<_>>();
         let data_type = self.return_type(&arg_types)?;
-        let nullable = args.arg_fields.iter().any(|field| field.is_nullable());
+        let nullable = self.is_try || args.arg_fields.iter().any(|field| field.is_nullable());
         Ok(Arc::new(Field::new(self.name(), data_type, nullable)))
     }
 
@@ -121,16 +122,21 @@ impl ScalarUDFImpl for SparkTimestampAddInterval {
             .zip(parts)
             .map(|(value, parts)| match (value, parts) {
                 (Some(value), Some((months, days, micros))) => {
-                    let (months, days, micros) = if negate {
-                        (
-                            months.checked_neg().ok_or_else(overflow)?,
-                            days.checked_neg().ok_or_else(overflow)?,
-                            micros.checked_neg().ok_or_else(overflow)?,
-                        )
+                    let negated = if negate {
+                        negate_interval(months, days, micros)
                     } else {
-                        (months, days, micros)
+                        Some((months, days, micros))
                     };
-                    add_interval(value, months, days, micros, &zone).map(Some)
+                    let result = negated
+                        .ok_or_else(overflow)
+                        .and_then(|(months, days, micros)| {
+                            add_interval(value, months, days, micros, &zone)
+                        });
+                    match result {
+                        // The only errors are for values out of range.
+                        Err(_) if self.is_try => Ok(None),
+                        result => result.map(Some),
+                    }
                 }
                 _ => Ok(None),
             })
@@ -145,6 +151,14 @@ impl ScalarUDFImpl for SparkTimestampAddInterval {
             Ok(ColumnarValue::Array(result))
         }
     }
+}
+
+fn negate_interval(months: i32, days: i32, micros: i64) -> Option<(i32, i32, i64)> {
+    Some((
+        months.checked_neg()?,
+        days.checked_neg()?,
+        micros.checked_neg()?,
+    ))
 }
 
 fn overflow() -> datafusion_common::DataFusionError {

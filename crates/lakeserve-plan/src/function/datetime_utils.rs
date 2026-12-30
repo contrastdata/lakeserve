@@ -68,19 +68,22 @@ pub(crate) fn session_timestamp_interval_arithmetic(
         interval.clone(),
         op == Operator::Minus,
         session_timezone,
+        false,
     ))
 }
 
 /// Adds an interval to a TIMESTAMP like Spark: the months and then the days on the wall-clock time
 /// in the session time zone, and the rest on the instant. A day-time interval adds its whole days
-/// as days. The result keeps the zone label of the TIMESTAMP.
+/// as days. The result keeps the zone label of the TIMESTAMP. With `is_try`, a result out of range is
+/// NULL.
 pub(crate) fn add_interval_in_session_timezone(
     timestamp: expr::Expr,
     interval: expr::Expr,
     negated: bool,
     session_timezone: &Arc<str>,
+    is_try: bool,
 ) -> expr::Expr {
-    ScalarUDF::from(SparkTimestampAddInterval::new()).call(vec![
+    ScalarUDF::from(SparkTimestampAddInterval::new(is_try)).call(vec![
         timestamp,
         interval,
         lit(session_timezone.as_ref()),
@@ -122,7 +125,7 @@ pub(crate) fn has_constant_offset(timezone: &str) -> bool {
         || matches!(timezone, "EST" | "MST" | "HST")
 }
 
-fn is_interval(data_type: &DataType) -> bool {
+pub(crate) fn is_interval(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Duration(TimeUnit::Microsecond)

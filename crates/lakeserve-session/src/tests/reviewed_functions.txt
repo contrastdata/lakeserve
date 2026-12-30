@@ -364,6 +364,7 @@ scalar spark_to_char
 scalar spark_trunc
 scalar spark_try_aes_decrypt
 scalar spark_try_parse_url
+scalar spark_try_timestamp_add_interval
 scalar spark_try_to_binary
 scalar spark_unbase64
 scalar spark_unhex

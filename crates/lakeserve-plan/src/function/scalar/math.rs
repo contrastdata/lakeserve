@@ -36,11 +36,6 @@ use lakeserve_function::scalar::math::spark_rint::SparkRint;
 use lakeserve_function::scalar::math::spark_round::SparkRound;
 use lakeserve_function::scalar::math::spark_signum::SparkSignum;
 use lakeserve_function::scalar::math::spark_sqrt::SparkSqrt;
-use lakeserve_function::scalar::math::spark_try_add::SparkTryAdd;
-use lakeserve_function::scalar::math::spark_try_div::SparkTryDiv;
-use lakeserve_function::scalar::math::spark_try_mod::SparkTryMod;
-use lakeserve_function::scalar::math::spark_try_mult::SparkTryMult;
-use lakeserve_function::scalar::math::spark_try_subtract::SparkTrySubtract;
 use lakeserve_function::scalar::math::spark_unhex::SparkUnHex;
 use lakeserve_function::scalar::math::spark_uniform::SparkUniform;
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
@@ -109,7 +104,7 @@ fn narrow_integral_literal(expr: Expr, other: &Result<DataType, impl std::fmt::D
 
 /// The operands of an arithmetic expression, each narrowed by [`narrow_integral_literal`] against
 /// the other's type.
-fn narrow_integral_operands(
+pub(super) fn narrow_integral_operands(
     left: Expr,
     right: Expr,
     left_type: &Result<DataType, impl std::fmt::Debug>,
@@ -311,7 +306,7 @@ fn spark_plus(input: ScalarFunctionInput) -> PlanResult<Expr> {
 /// All of the above conditions should be handled by DataFusion.
 /// If there is a discrepancy in parity, check the link below and adjust Lakeserve's logic:
 ///   https://github.com/apache/datafusion/blob/a28f2834c6969a0c0eb26165031f8baa1e1156a5/datafusion/expr-common/src/type_coercion/binary.rs#L194
-fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
+pub(super) fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
     let ScalarFunctionInput {
         arguments,
         function_context,
@@ -1092,11 +1087,6 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("sqrt", F::unary(spark_sqrt)),
         ("tan", F::unary(double(expr_fn::tan))),
         ("tanh", F::unary(double(expr_fn::tanh))),
-        ("try_add", F::udf(SparkTryAdd::new())),
-        ("try_divide", F::udf(SparkTryDiv::new())),
-        ("try_multiply", F::udf(SparkTryMult::new())),
-        ("try_mod", F::udf(SparkTryMod::new())),
-        ("try_subtract", F::udf(SparkTrySubtract::new())),
         ("unhex", F::udf(SparkUnHex::new())),
         ("uniform", F::udf(SparkUniform::new())),
         ("width_bucket", F::quaternary(math_fn::width_bucket)),

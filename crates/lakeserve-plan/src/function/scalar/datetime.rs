@@ -368,7 +368,7 @@ fn timestampadd_with_name(input: ScalarFunctionInput, function_name: &str) -> Pl
     );
     if calendar_unit && !has_constant_offset(&timezone) {
         return Ok(add_interval_in_session_timezone(
-            timestamp, interval, false, &timezone,
+            timestamp, interval, false, &timezone, false,
         ));
     }
     Ok(timestamp + interval)

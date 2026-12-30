@@ -32,8 +32,7 @@ use lakeserve_common_datafusion::logical_expr::ExprWithSource;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 use lakeserve_common_datafusion::rename::schema::rename_schema;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_function::scalar::math::spark_try_add::SparkTryAdd;
-use lakeserve_function::scalar::math::spark_try_mult::SparkTryMult;
+use lakeserve_function::scalar::math::spark_try_arithmetic::{SparkTryArithmetic, TryOperation};
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
 use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_source::datasource::{
@@ -1750,9 +1749,10 @@ impl PlanResolver<'_> {
             Operator::Minus,
             Box::new(lit(1_i64)),
         ));
-        let product =
-            ScalarUDF::from(SparkTryMult::new()).call(vec![row_offset, lit(identity.step)]);
-        let value = ScalarUDF::from(SparkTryAdd::new()).call(vec![lit(base), product.clone()]);
+        let product = ScalarUDF::from(SparkTryArithmetic::new(TryOperation::Multiply))
+            .call(vec![row_offset, lit(identity.step)]);
+        let value = ScalarUDF::from(SparkTryArithmetic::new(TryOperation::Add))
+            .call(vec![lit(base), product.clone()]);
         let err_msg = format!(
             "[IDENTITY_COLUMN_VALUE_OVERFLOW] identity column `{column_name}` overflowed BIGINT while generating values"
         );

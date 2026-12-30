@@ -204,12 +204,12 @@ impl Narrow {
     }
 }
 
-fn pow10(exponent: u32) -> Option<i256> {
+pub(crate) fn pow10(exponent: u32) -> Option<i256> {
     i256::from_i128(10).checked_pow(exponent)
 }
 
 /// `value` with its last `digits` digits rounded off, half away from zero.
-fn round_half_up(value: i256, digits: i32) -> Option<i256> {
+pub(crate) fn round_half_up(value: i256, digits: i32) -> Option<i256> {
     if digits <= 0 {
         return value.checked_mul(pow10((-digits) as u32)?);
     }

@@ -19,6 +19,7 @@ mod misc;
 mod predicate;
 mod string;
 mod r#struct;
+mod try_arithmetic;
 mod url;
 mod variant;
 mod vector;
@@ -39,6 +40,7 @@ pub(super) fn list_built_in_scalar_functions() -> Vec<(&'static str, ScalarFunct
     output.extend(lambda::list_built_in_lambda_functions());
     output.extend(map::list_built_in_map_functions());
     output.extend(math::list_built_in_math_functions());
+    output.extend(try_arithmetic::list_built_in_try_arithmetic_functions());
     output.extend(misc::list_built_in_misc_functions());
     output.extend(crate::function::tuple_sketch::list_tuple_scalar_functions());
     output.extend(predicate::list_built_in_predicate_functions());

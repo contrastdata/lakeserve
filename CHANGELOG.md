@@ -194,6 +194,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
 
+- `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_mod` accept every pair of operands
+  that Spark does and return its types. Except for DOUBLE in `try_divide` and DECIMAL in `try_mod`,
+  they failed for both types, for most pairs of different types and for strings. They return NULL
+  where `+`, `-`, `*`, `/` or `%` would fail in ANSI mode, also for a string that is not a number,
+  as in `try_add('x', 1)`. An error inside an operand, as in `try_add(CAST('x' AS INT), 1)`, is
+  still an error. `try_mod` of the least integer and -1 is 0, not NULL.
+
 - `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
   or another expression as their default.
 

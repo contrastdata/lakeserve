@@ -339,6 +339,14 @@ impl RemoteExecutionCodec {
                 })?;
                 Ok(Arc::new(function.into_udf()))
             }
+            "try_add" | "try_subtract" | "try_multiply" | "try_divide" | "try_mod" => {
+                let function = SparkTryArithmetic::from_name(name).ok_or_else(|| {
+                    datafusion::common::internal_datafusion_err!(
+                        "invalid try arithmetic function {name}"
+                    )
+                })?;
+                Ok(Arc::new(ScalarUDF::from(function)))
+            }
             "correlation_cast" => Ok(Arc::new(ScalarUDF::from(CorrelationCast::new()))),
             "normalize_float_keys" => Ok(Arc::new(ScalarUDF::from(NormalizeFloatKeys::new()))),
             "raise_error" => Ok(Arc::new(RaiseError::udf())),
@@ -535,9 +543,12 @@ impl RemoteExecutionCodec {
                 Ok(Arc::new(ScalarUDF::from(SparkLuhnCheck::new())))
             }
             "negate_duration" => Ok(Arc::new(ScalarUDF::from(NegateDuration::new()))),
-            "spark_timestamp_add_interval" => {
-                Ok(Arc::new(ScalarUDF::from(SparkTimestampAddInterval::new())))
-            }
+            "spark_timestamp_add_interval" => Ok(Arc::new(ScalarUDF::from(
+                SparkTimestampAddInterval::new(false),
+            ))),
+            "spark_try_timestamp_add_interval" => Ok(Arc::new(ScalarUDF::from(
+                SparkTimestampAddInterval::new(true),
+            ))),
             "spark_make_dt_interval" | "make_dt_interval" => {
                 Ok(Arc::new(ScalarUDF::from(SparkMakeDtInterval::new())))
             }
@@ -585,17 +596,8 @@ impl RemoteExecutionCodec {
             "spark_to_utf8" => Ok(Arc::new(SparkToUtf8::udf(None))),
             "spark_to_large_utf8" => Ok(Arc::new(SparkToLargeUtf8::udf(None))),
             "spark_to_utf8_view" => Ok(Arc::new(SparkToUtf8View::udf(None))),
-            "spark_try_add" | "try_add" => Ok(Arc::new(ScalarUDF::from(SparkTryAdd::new()))),
-            "spark_try_divide" | "try_divide" => Ok(Arc::new(ScalarUDF::from(SparkTryDiv::new()))),
-            "spark_try_mod" | "try_mod" => Ok(Arc::new(ScalarUDF::from(SparkTryMod::new()))),
-            "spark_try_multiply" | "try_multiply" => {
-                Ok(Arc::new(ScalarUDF::from(SparkTryMult::new())))
-            }
             "spark_version" | "version" => Ok(Arc::new(ScalarUDF::from(SparkVersion::new()))),
             "spark_to_json" | "to_json" => Ok(Arc::new(ScalarUDF::from(SparkToJson::new()))),
-            "spark_try_subtract" | "try_subtract" => {
-                Ok(Arc::new(ScalarUDF::from(SparkTrySubtract::new())))
-            }
             "spark_uniform" | "uniform" => Ok(Arc::new(ScalarUDF::from(SparkUniform::new()))),
             "spark_width_bucket" | "width_bucket" => {
                 Ok(Arc::new(ScalarUDF::from(SparkWidthBucket::new())))
@@ -737,14 +739,10 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkSplit>()
             || node_inner.is::<SparkToBinary>()
             || node_inner.is::<WithMetadataFunc>()
-            || node_inner.is::<SparkTryAdd>()
+            || node_inner.is::<SparkTryArithmetic>()
             || node_inner.is::<SparkTryAESDecrypt>()
             || node_inner.is::<SparkTryAESEncrypt>()
-            || node_inner.is::<SparkTryDiv>()
-            || node_inner.is::<SparkTryMod>()
-            || node_inner.is::<SparkTryMult>()
             || node_inner.is::<SparkTryParseUrl>()
-            || node_inner.is::<SparkTrySubtract>()
             || node_inner.is::<SparkTryToBinary>()
             || node_inner.is::<HllSketchEstimateFunction>()
             || node_inner.is::<HllUnionFunction>()
