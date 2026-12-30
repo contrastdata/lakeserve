@@ -951,6 +951,52 @@ async fn a_table_that_changed_is_planned_anew() -> Result<()> {
     Ok(())
 }
 
+/// Plans that rule out every file, read a constant column from metadata or hold a subquery.
+#[tokio::test]
+async fn plans_of_files_ruled_out_constants_and_subqueries_follow_their_tables() -> Result<()> {
+    const NOTHING: &str = "SELECT count(*), max(u.b) FROM t JOIN u ON t.a = u.a WHERE t.a > 5000";
+    const CONSTANTS: &str = "SELECT k, count(*) FROM k GROUP BY k ORDER BY k";
+    const SUBQUERY: &str = "SELECT count(*) FROM u WHERE a = (SELECT max(a) FROM t)";
+    let fixture = fixture_of_tables().await?;
+    let tables = &fixture.tables;
+    let run = |sql| fixture.run_once(&tables.session, PlanConfig::default(), sql);
+    for (sql, changes, before, after) in [
+        (
+            NOTHING,
+            vec![
+                "INSERT INTO t VALUES (6000, 'new')",
+                "INSERT INTO u VALUES (6000, 3)",
+            ],
+            "0|",
+            "1|3",
+        ),
+        (
+            CONSTANTS,
+            vec!["INSERT INTO k VALUES (8, 1), (9, 1)"],
+            "7|50",
+            "7|50 8|1 9|1",
+        ),
+        (
+            SUBQUERY,
+            vec!["INSERT INTO t VALUES (7000, 'newer')"],
+            "1",
+            "0",
+        ),
+    ] {
+        for (rows, changes) in [(before, changes), (after, vec![])] {
+            let rows = strings(&rows.split(' ').collect::<Vec<_>>());
+            for turn in 0..5 {
+                assert_eq!(run(sql).await?.1, rows, "{sql}, run {turn}");
+            }
+            assert!(run(sql).await?.0, "{sql}");
+            for change in changes {
+                tables.sql(change).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn sessions_share_the_plans_of_tables_that_each_of_them_reads() -> Result<()> {
     let fixture = fixture_of_tables().await?;

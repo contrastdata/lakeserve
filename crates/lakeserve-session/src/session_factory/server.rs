@@ -164,6 +164,10 @@ impl ServerSessionFactory {
         let mut partitioning_rules = server_partitioning_rules();
         partitioning_rules.append(&mut extensions.partitioning_rules);
         let catalog_factories = std::mem::take(&mut resources.catalog_factories);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounds the text of the plans that this process keeps, and plans nothing"
+        )]
         let memory_limit = resources.memory_pool.memory_limit();
         let runtime_env = RuntimeEnvFactory::new(config.clone(), runtime.clone(), resources);
         let catalog_cache_manager = Arc::new(CatalogCacheManager::new());
