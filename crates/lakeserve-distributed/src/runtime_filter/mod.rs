@@ -5,6 +5,7 @@
 
 mod bloom;
 mod build;
+mod key_list;
 mod registry;
 mod scan;
 

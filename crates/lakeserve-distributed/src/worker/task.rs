@@ -1,5 +1,6 @@
 //! Running a task: its query's context, the writers of the exchanges it feeds, and its output.
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,7 @@ use super::stage::{SharedBinding, install_planned_files, prepare_stage};
 use super::{RunningQuery, Worker};
 use crate::analyze::report_metrics;
 use crate::error::{fail_stream, worker_lost};
+use crate::extension::{BUILTINS, ExecutionCodecs};
 use crate::ipc::BatchEncoder;
 use crate::prepare::StageBinding;
 use crate::proto::subquery_values::SubqueryValues;
@@ -478,7 +480,10 @@ async fn start_writer(
             writer_filter(worker, used, &key, partitions, &hash_exprs, &schema, ctx)
         })
         .collect::<Result<Vec<_>>>()?;
-    let scan_filters = scan_filters(worker, request, &key, &plan, stage.partition_count as usize)?;
+    let codecs = ctx.session_config().get_extension::<ExecutionCodecs>();
+    let unfilled = unfilled_scan_filters(&plan, codecs.as_deref().unwrap_or(&BUILTINS))?;
+    let partitions = stage.partition_count as usize;
+    let scan_filters = scan_filters(worker, request, &key, unfilled, partitions)?;
     let writer = ShuffleWriter {
         key,
         plan,
@@ -615,7 +620,7 @@ fn writer_filter(
     Ok((filter, keys))
 }
 
-/// The dynamic filters of joins in the scans of a writer's stage that the request's runtime
+/// The dynamic filters of joins in the scans of a writer's stage, those `unfilled` by its nodes, that the request's runtime
 /// filters fill before the scans read: those of the stage's exchange, and those forwarded to its
 /// scans from an exchange above it (`RuntimeFilterUse.scan_exchange`), whose parts this worker
 /// holds as that exchange's. Any other that no node of the stage fills is completed now, so that
@@ -624,10 +629,9 @@ fn scan_filters(
     worker: &Worker,
     request: &StartTask,
     key: &ExchangeKey,
-    plan: &Arc<dyn ExecutionPlan>,
+    mut unfilled: HashMap<u64, PhysicalExprRef>,
     partitions: usize,
 ) -> Result<Vec<ScanFilter>> {
-    let mut unfilled = unfilled_scan_filters(plan)?;
     let mut scan_filters = vec![];
     for used in &request.filter_uses {
         let scanned_by = used.scan_exchange.unwrap_or(used.exchange);

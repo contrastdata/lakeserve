@@ -33,11 +33,14 @@ use lakeserve_common_datafusion::statistics::Estimates;
 use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_mesh::proto::{RuntimeFilterBuild, RuntimeFilterUse};
 
+use super::portability::is_builtin;
 use super::stages::PlannedExchange;
+use crate::extension::ExecutionCodecs;
 use crate::partitioned_union::PartitionedUnionExec;
 use crate::runtime_filter::{
     BITS_PER_KEY, SUMMARY_ROWS, drops_unmatched_probe_rows, filter_id, max_filter_keys,
 };
+use crate::scan_predicates::FilteredScan;
 
 /// A runtime filter: rows of exchange `probe` reach a hash join's probe side only with its keys.
 pub(super) struct PlannedFilter {
@@ -68,8 +71,8 @@ pub(super) struct PlannedFilter {
     scan_wait_ms: u64,
     /// Whether the build summarizes its keys for the scans.
     summarize: bool,
-    /// Whether the scans apply the filter if it comes after their wait: only when its summaries
-    /// likely rule out most of the probe side's pages.
+    /// Whether the scans apply the filter if it comes after their wait: when its summaries
+    /// likely rule out most of the probe side's pages, or the scans are an embedding server's.
     apply_late: bool,
     /// The narrowest gap between keys that the summaries leave out, by key column, as the
     /// join's `key_summary_min_gaps` (none for none).
@@ -153,6 +156,11 @@ impl PlannedFilter {
         self.scan_wait_ms = 0;
     }
 
+    /// Has the producers' scans take the filter however late it comes.
+    pub(super) fn applied_late(&mut self) {
+        self.apply_late = true;
+    }
+
     /// Whether the producers wait for the filter before their scans read.
     pub(super) fn waited_for(&self) -> bool {
         self.scan_filter.is_some() && self.scan_wait_ms > 0
@@ -234,6 +242,7 @@ impl PlannedFilter {
             filter: self.filter,
             local: self.local,
             summarize: self.summarize,
+            in_scans: self.scan_filter.is_some(),
             summary_min_gaps: if self.summarize {
                 self.summary_min_gaps.clone()
             } else {
@@ -632,7 +641,8 @@ pub(super) fn rows_read(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
     read_by_leaves(plan).map(|(rows, _)| rows)
 }
 
-/// [`rows_read`], and of them those of files.
+/// [`rows_read`], and of them those of files and of an embedding server's scans, but not of rows
+/// in memory.
 fn read_by_leaves(plan: &Arc<dyn ExecutionPlan>) -> Option<(usize, usize)> {
     let mut read = Some((0usize, 0usize));
     let _ = plan.apply(|node| {
@@ -649,7 +659,11 @@ fn read_by_leaves(plan: &Arc<dyn ExecutionPlan>) -> Option<(usize, usize)> {
                 None => StatisticsContext::new()
                     .compute(node.as_ref(), &StatisticsArgs::new())
                     .ok()
-                    .and_then(|statistics| statistics.num_rows.get_value().map(|&rows| (rows, 0))),
+                    .and_then(|statistics| {
+                        let &rows = statistics.num_rows.get_value()?;
+                        let stored = if is_builtin(node.name()) { 0 } else { rows };
+                        Some((rows, stored))
+                    }),
             };
             read = read.zip(leaf).map(|((rows, files), (leaf, of_files))| {
                 (rows.saturating_add(leaf), files.saturating_add(of_files))
@@ -662,7 +676,7 @@ fn read_by_leaves(plan: &Arc<dyn ExecutionPlan>) -> Option<(usize, usize)> {
 
 /// Whether a build side of about `rows` rows that reads `read` by [`read_by_leaves`] rules out
 /// enough rows of the scans under its join to be worth waiting for: it keeps at most half of the
-/// rows it reads from files, or reads no file (`VALUES` and other rows in memory). The keys of a
+/// rows it reads from storage, or reads none (`VALUES` and other rows in memory). The keys of a
 /// whole table rule out no row of a table that refers to it.
 fn selective(rows: &Precision<usize>, (_, from_files): (usize, usize)) -> bool {
     from_files == 0
@@ -731,14 +745,15 @@ fn keyed_exchanges<'a, 'p>(
     }
 }
 
-/// Collects the Parquet scans under `plan` whose rows reach its output only with some of their
-/// columns equal to `keys`, columns of that output, by node, with those columns: the scans in
-/// which a filter of a join on the keys above may drop rows before they are decoded, as
-/// [`keyed_exchanges`] finds exchanges. `stops` are the nodes of other stages.
+/// Collects the scans that take predicates under `plan` whose rows reach its output only with
+/// some of their columns equal to `keys`, columns of that output, by node, with those columns:
+/// the scans in which a filter of a join on the keys above may drop rows before they are decoded,
+/// as [`keyed_exchanges`] finds exchanges. `stops` are the nodes of other stages.
 pub(super) fn keyed_scans(
     plan: &Arc<dyn ExecutionPlan>,
     keys: &[PhysicalExprRef],
     stops: &HashSet<usize>,
+    codecs: &ExecutionCodecs,
     found: &mut Vec<(usize, Vec<usize>)>,
 ) {
     let Some(columns) = keys
@@ -751,12 +766,12 @@ pub(super) fn keyed_scans(
     if plan.fetch().is_some() || stops.contains(&node_id(plan)) {
         return;
     }
-    if parquet_scan(plan).is_some() {
+    if FilteredScan::of(plan, codecs).is_some() {
         found.push((node_id(plan), columns));
         return;
     }
     for (child, keys) in traced_keys(plan, keys, &columns) {
-        keyed_scans(child, &keys, stops, found);
+        keyed_scans(child, &keys, stops, codecs, found);
     }
 }
 

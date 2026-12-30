@@ -2588,7 +2588,7 @@ impl DistributedJobRunner {
             // left out builds that read the filters of other joins, which the copy would not see
             // updated.
             let copy = with_substitutes(fresh_copy(build)?, substitutes)?;
-            let copy = strip_orphaned_dynamic_filters(copy)?;
+            let copy = strip_orphaned_dynamic_filters(copy, self.codecs())?;
             let mut keys = KeyCollector::try_new(build_keys, &build.schema())?;
             let (mut stream, _) = self.execute_at_priority(ctx, copy, None, false).await?;
             let (mut rows, mut bytes) = (0usize, 0usize);

@@ -328,6 +328,9 @@ message ExtensionNode {
   string name = 1;
   uint32 version = 2;
   bytes payload = 3;
+  // A scan's predicate over its output columns, a conjunct each, encoded as the plan's other
+  // expressions are, so that a join's dynamic filter is one with the scan's on the worker too.
+  repeated bytes predicates = 4;
 }
 
 // Passes on the rows of the first groups of an aggregation under a limit without an ordering:
@@ -436,6 +439,9 @@ message RuntimeFilterBuild {
   // its part's keys as it does `max_keys`: workers own partitions by their cores and load. 0 for
   // an equal share.
   double share = 12;
+  // The producers apply the filter in their scans: the build also lists its keys
+  // (`RuntimeFilterPart.key_list`) if they are few.
+  bool in_scans = 13;
 }
 
 // A runtime filter the producers of `exchange` apply once the parts of all its `owners` have
@@ -490,6 +496,10 @@ message RuntimeFilterPart {
   // summarize), as `KeySummary::to_bytes` writes them: in chunk 0 of a filter whose build
   // summarizes its keys (`RuntimeFilterBuild.summarize`), none otherwise.
   repeated bytes summaries = 12;
+  // The owner's distinct keys without nulls, a column each, as an Arrow IPC stream: in chunk 0
+  // of a filter that producers apply in their scans, if they are few enough that a join in one
+  // process would list them to its scans.
+  bytes key_list = 13;
 }
 
 message ShuffleStage {

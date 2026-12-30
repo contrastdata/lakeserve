@@ -81,6 +81,7 @@ use self::rerun::{
 };
 use crate::analyze::{placed_queries, placed_stages};
 use crate::cluster::{Cluster, RunningQuery};
+use crate::extension::{BUILTINS, ExecutionCodecs};
 use crate::gather::GatherExec;
 use crate::history::observed;
 use crate::options::reduce_before_shuffles;
@@ -152,6 +153,13 @@ impl Drop for Unshown<'_> {
 }
 
 impl DistributedJobRunner {
+    /// The codecs of the operators its workers run beyond the built-in ones.
+    fn codecs(&self) -> &ExecutionCodecs {
+        self.cluster
+            .as_ref()
+            .map_or(&BUILTINS, |cluster| cluster.codecs())
+    }
+
     /// Runs `plan` at `priority`, on the workers if it can.
     async fn execute_placed(
         &self,

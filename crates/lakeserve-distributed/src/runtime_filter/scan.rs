@@ -6,7 +6,7 @@
 //! the join (`RuntimeFilterUse.scan_filter`). Before the scans read, the producer waits a little
 //! for the join's keys, then fills the dynamic filter with them: the summaries of the keys, which
 //! the scans test the bounds of their row groups and pages against, and a test of each row's keys
-//! that the scans apply while they decode. A filter whose summaries the scans can prune by is
+//! that the scans apply while they decode: a list of the keys themselves if they are few. A filter whose summaries the scans can prune by is
 //! waited for longest (`runtime_filter_scan_summary_wait_ms`), as Impala, Doris and Trino's
 //! Iceberg connector wait about a second for theirs.
 //!
@@ -34,16 +34,17 @@ use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
-use datafusion::datasource::physical_plan::FileSource;
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, KeySetExpr, lit};
+use datafusion::physical_expr::utils::conjunction;
 use datafusion::physical_expr::{PhysicalExpr, PhysicalExprRef};
 use datafusion::physical_plan::ExecutionPlan;
-use lakeserve_common_datafusion::scan::parquet_scan;
 
 use super::bloom::contains_by_owner;
 use super::registry::{MAX_KEPT, SAMPLE_ROWS};
 use super::{RuntimeFilter, key_hashes};
+use crate::extension::ExecutionCodecs;
+use crate::scan_predicates::FilteredScan;
 use crate::shuffle::hash_partition_ids;
 
 /// A dynamic filter in a producer's scans that a runtime filter fills.
@@ -184,12 +185,16 @@ impl ScanFilter {
         let exact = summaries
             .iter()
             .all(|summary| summary.as_ref().is_some_and(|summary| summary.is_exact()));
-        // Exact summaries of one key test each row themselves; else each row's keys are looked
-        // up in the part of the owner of their partition (summaries of several keys test each
-        // key alone).
-        let inner = match exact && keys.len() == 1 {
-            true => None,
-            false => Some(self.probe(keys.clone())),
+        // Few keys are listed, for scans that find rows by key, as a join in one process lists
+        // them. Else exact summaries of one key test each row themselves, and otherwise each
+        // row's keys are looked up in the part of the owner of their partition (summaries of
+        // several keys test each key alone). Rows of several keys cost more to find in a list than
+        // in the parts, which spare it most of them.
+        let inner = match self.filter.listed() {
+            Some(list) if keys.len() == 1 => Some(list.test(&keys)?),
+            Some(list) => Some(conjunction([self.probe(keys.clone()), list.test(&keys)?])),
+            None if exact && keys.len() == 1 => None,
+            None => Some(self.probe(keys.clone())),
         };
         Ok(Some(Arc::new(KeySetExpr::try_new(keys, summaries, inner)?)))
     }
@@ -208,6 +213,7 @@ impl ScanFilter {
 /// The dynamic filters that the scans of `plan` read and that no node of `plan` fills, by id.
 pub(crate) fn unfilled_scan_filters(
     plan: &Arc<dyn ExecutionPlan>,
+    codecs: &ExecutionCodecs,
 ) -> Result<HashMap<u64, PhysicalExprRef>> {
     let mut produced = std::collections::HashSet::new();
     let mut read = HashMap::new();
@@ -217,10 +223,9 @@ pub(crate) fn unfilled_scan_filters(
                 .iter()
                 .filter_map(|expr| expr.expression_id()),
         );
-        if let Some((_, source)) = parquet_scan(node)
-            && let Some(predicate) = source.filter()
-        {
-            predicate.apply(|expr| {
+        let scan = FilteredScan::of(node, codecs);
+        for conjunct in scan.iter().flat_map(FilteredScan::conjuncts) {
+            conjunct.apply(|expr| {
                 if expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()
                     && let Some(id) = expr.expression_id()
                 {
@@ -388,6 +393,7 @@ mod tests {
     use datafusion::physical_plan::ExecutionPlan;
 
     use super::*;
+    use crate::extension::BUILTINS;
     use crate::runtime_filter::registry::SUMMARY_INTERVALS;
     use crate::runtime_filter::{FilterKey, RuntimeFilterRegistry};
     use crate::shuffle::ExchangeKey;
@@ -436,7 +442,7 @@ mod tests {
     #[tokio::test]
     async fn a_scan_filter_is_filled_with_the_build_keys_or_completed_without_them() {
         let (scan, dynamic) = scan_with_filter();
-        let unfilled = unfilled_scan_filters(&scan).unwrap();
+        let unfilled = unfilled_scan_filters(&scan, &BUILTINS).unwrap();
         let id = dynamic.expression_id().unwrap();
         assert!(Arc::ptr_eq(&unfilled[&id], &dynamic));
 

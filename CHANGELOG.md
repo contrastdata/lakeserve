@@ -536,6 +536,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- On a cluster, a scan that an embedding server registers can take part in
+  [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
+  others to the keys of its build side. A filter of a small build now carries the keys
+  themselves, as in one process, so that such a scan can look them up in an index.
+
 - Recursive common table expressions: `WITH RECURSIVE r AS (anchor UNION ALL recursive term)`, on
   one node and on a cluster. `MAX RECURSION LEVEL n`, `spark.sql.cteRecursionLevelLimit` (100) and
   `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects

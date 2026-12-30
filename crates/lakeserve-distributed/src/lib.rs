@@ -34,6 +34,7 @@ mod reports;
 mod resize;
 mod runner;
 mod runtime_filter;
+mod scan_predicates;
 mod shared_build;
 mod shedding;
 mod shuffle;
