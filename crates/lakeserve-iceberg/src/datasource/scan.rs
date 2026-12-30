@@ -2035,7 +2035,7 @@ impl IcebergScan {
         let reader_factory = self.reader_factory(session, &object_store_url)?;
         let partitions = session.config().target_partitions();
         // The files as one scan read them for an earlier query of this session's partitions,
-        // planned from their footers alone: planned again, they would be planned alike.
+        // where planning them again would plan them alike.
         let layout = planned.layout();
         let sample_readers = Arc::clone(&reader_factory);
         let mut parquet_source =
@@ -2352,20 +2352,18 @@ impl IcebergScan {
             .map(|id| (id, &self.schema));
         let plan = async {
             if layout.is_some() {
-                // Kept only of planning that probed no Bloom filter, which the same filters and
-                // options never do: the lookup is noted, as planning would note it.
-                let probes = file_scan_config
-                    .file_source
-                    .downcast_ref::<ParquetSource>()
-                    .is_some_and(|parquet| {
-                        observe_lookup(
-                            planning_predicate.clone(),
-                            parquet,
-                            file_scan_config.file_schema(),
-                            workload,
-                        )
-                    });
-                debug_assert!(!probes, "a kept layout of a scan that probes Bloom filters");
+                // The lookup is noted, as planning the files would note it.
+                if let Some(workload) = workload
+                    && let Some(parquet) =
+                        file_scan_config.file_source.downcast_ref::<ParquetSource>()
+                {
+                    observe_lookup(
+                        planning_predicate.clone(),
+                        parquet,
+                        file_scan_config.file_schema(),
+                        workload,
+                    );
+                }
                 let scan: Arc<dyn ExecutionPlan> =
                     datafusion::datasource::source::DataSourceExec::from_data_source(
                         file_scan_config,
@@ -2383,7 +2381,7 @@ impl IcebergScan {
                 filtered_limit && !self.has_identity_partitions(),
             )
             .await?;
-            // One scan of files planned from their footers alone reads them alike every time.
+            // One scan of files that planning again would plan alike reads them alike every time.
             if repeatable
                 && lookup.is_none()
                 && layout.is_none()

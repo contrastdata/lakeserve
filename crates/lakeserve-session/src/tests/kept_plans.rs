@@ -797,7 +797,20 @@ async fn fixture_of_tables() -> Result<Fixture> {
 }
 
 /// Queries of the tables, their rows, and whether their physical plans can be copied.
-const OF_TABLES: [(&str, &str, bool); 6] = [
+const OF_TABLES: [(&str, &str, bool); 9] = [
+    // Answered by the table's metadata.
+    ("SELECT count(*), min(a), max(a) FROM t", "1000,0,999", true),
+    // Its join passes the range of `u` on to `t`.
+    (
+        "SELECT count(*) FROM t JOIN u ON t.a = u.a WHERE u.b BETWEEN 100 AND 120",
+        "3",
+        true,
+    ),
+    (
+        "SELECT a, s FROM t WHERE a < 500 ORDER BY a DESC LIMIT 2",
+        "499,s9|498,s8",
+        true,
+    ),
     (
         "SELECT count(*), sum(a) FROM t WHERE a < 100",
         "100,4950",

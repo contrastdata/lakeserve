@@ -3,8 +3,9 @@
 //! What a query plans to depends on more than its logical plan: on the files that its scans list,
 //! and their statistics; on what the history answers; and on how many queries run, by which a
 //! reduction is sized. A plan is kept with all of these, and a run takes it only if they are the
-//! same again. What planning decides by the free memory it decides for each run, on the plan it
-//! gets from here (see `sized_plan`).
+//! same again. The files of a table are, for as long as its catalog has the same metadata for it,
+//! which each run asks before it takes the logical plan. What planning decides by the free memory
+//! it decides for each run, on the plan it gets from here (see `sized_plan`).
 //!
 //! A query that runs alone may be kept with two plans, of a reduction in the partitions that the
 //! planner's rule gives it and in one per core, to run in what takes less time (see
@@ -31,6 +32,7 @@ use datafusion_common::{Result, plan_err};
 use datafusion_expr::{LogicalPlan, TableScan};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::history::{CardinalityHistory, Consulted, PlanMode, consulting};
+use lakeserve_common_datafusion::logical_rewriter::rewriting;
 use lakeserve_common_datafusion::scan::{KeptParts, parquet_reader_factory};
 use lakeserve_common_datafusion::session::parallelism::{next_local_share, session_topology};
 use lakeserve_common_datafusion::session::topology::Deployment;
@@ -83,9 +85,9 @@ pub(super) struct KeptPhysical {
     bytes: u32,
 }
 
-/// The files that each scan of a query was planned with, as its data source tells them apart.
-/// They are held weakly, so that a kept plan does not keep them for others; no others can have
-/// their addresses meanwhile.
+/// The files that each scan of a query was planned with, as its data source tells them apart:
+/// none for a query of tables alone, whose files are those of their metadata. They are held weakly,
+/// so that a kept plan does not keep them for others; no others can have their addresses meanwhile.
 struct PlannedFiles(Vec<Weak<dyn Any + Send + Sync>>);
 
 impl fmt::Debug for PlannedFiles {
@@ -221,7 +223,7 @@ impl KeptQuery {
         if of_plan.cannot_be_copied.load(Ordering::Relaxed) {
             return anew().await;
         }
-        let Some(files) = self.files(state).await else {
+        let Some(files) = self.listed_files(state).await else {
             return anew().await;
         };
         // Beside other queries a reduction has its share of the cores.
@@ -253,10 +255,13 @@ impl KeptQuery {
         }
 
         // What is kept outlives the query, so it is allocated for none.
-        let ((plan, lowered), consulted) = Tracked::detached(consulting(anew())).await;
+        let planning = rewriting(consulting(anew()));
+        let (((plan, lowered), consulted), planned_from) = Tracked::detached(planning).await;
         let plan = plan?;
         // The scans listed the files themselves, between the two listings here.
-        if self.files(state).await.as_ref() != Some(&files) {
+        if self.listed_files(state).await.as_ref() != Some(&files)
+            || !self.plans_tables_alike(state, &planned_from).await
+        {
             return Ok(plan);
         }
         // The copy leaves how its scans were read in parts to the later ones.
@@ -295,13 +300,42 @@ impl KeptQuery {
         self.take(state, copy, &fingerprint, sized.then_some(full))
     }
 
-    /// The files that the scans of the query would read now; none if a data source cannot tell.
-    async fn files(&self, state: &SessionState) -> Option<PlannedFiles> {
+    /// The files that the scans of a query that reads files by their paths would read now; none if a
+    /// data source cannot tell.
+    async fn listed_files(&self, state: &SessionState) -> Option<PlannedFiles> {
+        if self.plan.inputs.files.is_empty() {
+            return Some(PlannedFiles(vec![]));
+        }
+        self.files(state, &self.plan.plan).await
+    }
+
+    /// Whether planning a query of tables alone again would read their files as it did when it
+    /// made the logical plans `planned_from`: what it adds to the scans there, as the order of the
+    /// first rows that a query takes, says which files they read.
+    async fn plans_tables_alike(&self, state: &SessionState, planned_from: &[LogicalPlan]) -> bool {
+        if !self.plan.inputs.files.is_empty() {
+            return true;
+        }
+        let [plan] = planned_from else {
+            return false;
+        };
+        self.files(state, plan).await.is_some()
+    }
+
+    /// The files that the scans of `plan` would read now; none if a data source cannot tell.
+    async fn files(&self, state: &SessionState, plan: &LogicalPlan) -> Option<PlannedFiles> {
         let registry = state.extension::<DataSourceRegistry>().ok()?;
         let mut files = vec![];
-        for scan in scans(&self.plan.plan) {
+        for scan in scans(plan) {
             let inputs = &self.plan.inputs;
-            let planned = inputs.planned_files(&registry, &scan, state).await?;
+            let Some(planned) = inputs.planned_files(&registry, &scan, state).await else {
+                log::debug!(
+                    "no physical plan of a repeated query is kept, whose scan of {} may be planned \
+                     otherwise the next time",
+                    scan.table_name
+                );
+                return None;
+            };
             files.push(Arc::downgrade(&planned));
         }
         Some(PlannedFiles(files))

@@ -455,6 +455,36 @@ pub async fn plan_parquet_files(
     concurrency: ConfigNonZeroUsize,
     options: ParquetPlanning<'_>,
 ) -> Result<Vec<FileGroup>> {
+    let planned = plan_parquet_groups(
+        file_groups,
+        store,
+        metadata_cache,
+        metadata_size_hint,
+        concurrency,
+        options,
+    );
+    Ok(planned.await?.groups)
+}
+
+/// The files of a Parquet scan as [`plan_parquet_groups`] planned them.
+pub struct PlannedGroups {
+    pub groups: Vec<FileGroup>,
+    /// Whether planning the same files again would plan them alike: files are immutable, planning
+    /// read the footer of every one and each sample it took, and probing their Bloom filters
+    /// would leave the same files again.
+    pub repeatable: bool,
+}
+
+/// Plans the files of a Parquet scan as [`plan_parquet_files`] does, and tells whether planning
+/// them again would give the same.
+pub async fn plan_parquet_groups(
+    file_groups: Vec<FileGroup>,
+    store: &Arc<dyn ObjectStore>,
+    metadata_cache: &Arc<FileMetadataCache>,
+    metadata_size_hint: Option<usize>,
+    concurrency: ConfigNonZeroUsize,
+    options: ParquetPlanning<'_>,
+) -> Result<PlannedGroups> {
     let ParquetPlanning {
         bloom_pruning,
         local_files,
@@ -514,8 +544,13 @@ pub async fn plan_parquet_files(
     }
     let files = Arc::unwrap_or_clone(files);
     let planned = planner.planned_reads(&files, &mut plans, concurrency).await;
-    let samples = planner.samples(&files, &plans).await;
-    Ok(regroup(files, &sizes, statistics, plans, planned, samples))
+    let (samples, sampled) = planner.samples(&files, &plans).await;
+    let count = files.len();
+    let unplanned = plans.iter().any(|plan| matches!(plan, FilePlan::Unplanned));
+    Ok(PlannedGroups {
+        repeatable: sampled && !unplanned && planner.probing.repeatable(count),
+        groups: regroup(files, &sizes, statistics, plans, planned, samples),
+    })
 }
 
 /// Plans the files of a Parquet scan one at a time, as they become known, as
@@ -1013,15 +1048,15 @@ impl FilePlanner {
 
     /// Samples of the sampled columns of a few kept files: their dictionaries, or else runs of
     /// their rows. A file whose sample cannot be read has none: estimates fall back to their
-    /// defaults.
+    /// defaults. With the samples comes whether every one was read.
     async fn samples(
         &self,
         files: &[PartitionedFile],
         plans: &[FilePlan],
-    ) -> Vec<Option<ColumnSamples>> {
+    ) -> (Vec<Option<ColumnSamples>>, bool) {
         let mut samples = (0..files.len()).map(|_| None).collect::<Vec<_>>();
         let Some(sampling) = &self.sampling else {
-            return samples;
+            return (samples, true);
         };
         let kept = plans
             .iter()
@@ -1078,10 +1113,12 @@ impl FilePlanner {
                 Some((index, sample))
             }
         });
-        for (index, sample) in futures::future::join_all(read).await.into_iter().flatten() {
+        let read = futures::future::join_all(read).await;
+        let sampled = read.iter().all(Option::is_some);
+        for (index, sample) in read.into_iter().flatten() {
             samples[index] = Some(sample);
         }
-        samples
+        (samples, sampled)
     }
 
     async fn metadata(

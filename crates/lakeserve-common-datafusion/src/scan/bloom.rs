@@ -1,6 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use datafusion::arrow::datatypes::{DataType, Field, SchemaRef};
@@ -264,6 +264,7 @@ impl BloomPruning {
         let schema = metadata.file_metadata().schema_descr();
         let absent = small.iter().all(|f| {
             let Some(bytes) = cache.cached_probe(&file.object_meta, &f.range) else {
+                probing.failed();
                 return false;
             };
             if bytes.len() as u64 != f.range.end - f.range.start {
@@ -512,7 +513,8 @@ impl AsyncFileReader for RecordingReader<'_> {
     fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
         async move {
             self.requested += 1;
-            let bytes = self.fetch(range.clone()).await?;
+            let read = self.fetch(range.clone()).await;
+            let bytes = read.inspect_err(|_| self.probing.failed())?;
             // A copy: the range may be a slice of a cached block, which would stay with it.
             self.read.push((range, Bytes::copy_from_slice(&bytes)));
             Ok(bytes)
@@ -530,10 +532,11 @@ impl AsyncFileReader for RecordingReader<'_> {
             // an IN list over many row groups. Remote reads need each range's ProbeRead
             // so the cache can fetch the containing filter on a miss.
             let read = if self.probing.local_files {
-                self.read_local(&ranges).await?
+                self.read_local(&ranges).await
             } else {
-                self.read_remote(&ranges).await?
+                self.read_remote(&ranges).await
             };
+            let read = read.inspect_err(|_| self.probing.failed())?;
             self.read.extend(
                 ranges
                     .into_iter()
@@ -577,6 +580,10 @@ pub(super) struct Probing {
     useful_ranges: AtomicIsize,
     /// Sampled files with a Bloom filter that their scans test, even a small one.
     filtered: AtomicUsize,
+    /// Whether a filter could not be read, or was not in the cache that it is only read from.
+    uncertain: AtomicBool,
+    /// Whether a small filter was left to the scan as testing them did not pay.
+    skipped: AtomicBool,
 }
 
 impl Probing {
@@ -611,9 +618,25 @@ impl Probing {
     }
 
     fn small_probe(&self) -> Option<&dyn ProbeCache> {
-        self.probe_cache
-            .as_deref()
-            .filter(|_| self.small_kept.load(Ordering::Relaxed) < SMALL_FILTER_TRIAL)
+        let cache = self.probe_cache.as_deref()?;
+        if self.small_kept.load(Ordering::Relaxed) >= SMALL_FILTER_TRIAL {
+            self.skipped.store(true, Ordering::Relaxed);
+            return None;
+        }
+        Some(cache)
+    }
+
+    /// Notes a filter that could not be read, or not from the cache.
+    fn failed(&self) {
+        self.uncertain.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether probing `files` files again would leave the same ones: it found every filter that
+    /// it asked for, and tested them all or, where that did not pay, ruled out none. Which files
+    /// it tests before it stops depends on which are read first.
+    pub(super) fn repeatable(&self, files: usize) -> bool {
+        let tested_all = self.probed() >= files && !self.skipped.load(Ordering::Relaxed);
+        !self.uncertain.load(Ordering::Relaxed) && (tested_all || self.ruled_out() == 0)
     }
 
     /// Whether to probe one more file, counting it if so.

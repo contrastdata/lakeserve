@@ -5,10 +5,10 @@
 //! asks the same of the same snapshot takes it instead of planning the files again: the cached
 //! subresult of a files query, as a planner that plans scans as queries over files keeps it.
 //!
-//! Planned from their footers alone, the files are kept as one scan reads them (see
-//! [`PlannedFiles::layout`]): footers are immutable, so a later scan reads them as they are,
-//! grouped again only for a session of other partitions. Otherwise, what probing Bloom filters,
-//! sampling columns and reading footers find is planned for each use.
+//! Where planning them again would find the same, the files are kept as one scan reads them (see
+//! [`PlannedFiles::layout`]): files are immutable, so a later scan reads them as they are, grouped
+//! again only for a session of other partitions. Otherwise, as where Bloom filters are probed, what
+//! planning finds is planned for each use.
 //!
 //! What a query attaches of its own is attached to each use: the reader of the files' position
 //! deletes, and the frequent values and column groups that its estimates read. The rows that the
@@ -23,6 +23,7 @@ use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use datafusion::arrow::array::Array;
 use datafusion::catalog::Session;
 use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, Result, ScalarValue, Statistics, plan_err};
@@ -36,7 +37,7 @@ use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use lakeserve_common_datafusion::fingerprint::salt_in;
 use lakeserve_common_datafusion::options::lakeserve_option_or;
 use lakeserve_common_datafusion::scan::{
-    FileBucket, FileBuckets, FilterSample, ParquetScanMetadata,
+    ColumnSamples, FileBucket, FileBuckets, FilterSample, ParquetScanMetadata, PlannedReads,
 };
 
 use super::IcebergScan;
@@ -45,7 +46,7 @@ use crate::spec::delete_index::PositionDeleteFile;
 
 /// The version of what planned files hold: a change to what planning attaches to them, or to
 /// how it plans them, changes it, so that no query takes files planned another way.
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
 
 /// A count of the bytes of the map of a planned file's extensions and of their entries.
 const EXTENSIONS_BYTES: usize = 512;
@@ -77,9 +78,8 @@ pub struct PlannedFiles {
     pub(super) statistics: Statistics,
     /// Whether no file counts a NaN in a floating-point column.
     pub(super) nan_free: bool,
-    /// The files as one scan reads them, planned from their footers and in groups for the
-    /// partitions of the session that planned them first, if planning them read nothing else
-    /// (see [`Self::layout`]).
+    /// The files as one scan reads them, in groups for the partitions of the session that planned
+    /// them first, if planning them again would plan them alike (see [`Self::layout`]).
     pub(super) layout: OnceLock<Layout>,
     /// Where the layout's files are, by the hash of their file names, once a scan that selects
     /// some of them takes them (see [`Self::file_named`]).
@@ -144,6 +144,17 @@ fn file_bytes(file: &PartitionedFile) -> usize {
                     .map(|group| 48 + 8 * group.column_sizes.len())
                     .sum::<usize>()
         });
+    // What a lookup read of the file, for its scans to start from, and the samples of its columns.
+    let reads = file.extensions.get::<PlannedReads>().map_or(0, |planned| {
+        let blocks = planned.reads.iter().map(|(_, block)| block.len());
+        planned.metadata.memory_size() + blocks.sum::<usize>()
+    });
+    let samples = file.extensions.get::<ColumnSamples>().map_or(0, |samples| {
+        let values = samples.0.iter();
+        values
+            .map(|(column, values)| column.len() + values.get_array_memory_size())
+            .sum()
+    });
     // The statistics are shared with the bounds; the extensions are boxed in a map.
     size_of::<PartitionedFile>()
         + file.object_meta.location.as_ref().len()
@@ -156,6 +167,8 @@ fn file_bytes(file: &PartitionedFile) -> usize {
         + buckets
         + defaults
         + layout
+        + reads
+        + samples
         + EXTENSIONS_BYTES
 }
 
@@ -169,16 +182,17 @@ pub(super) struct FileDeletes {
 }
 
 impl PlannedFiles {
-    /// The files as one Parquet scan reads them, as planning them from their footers left them:
-    /// footers are immutable, so planning that read nothing else plans the files alike every
-    /// time. None for a scan with deletes, whose deletes each query reads, or before such
-    /// planning.
+    /// The files as one Parquet scan reads them, as planning left them that plans them alike every
+    /// time (see [`PlannedGroups::repeatable`]). None for a scan with deletes, whose deletes each
+    /// query reads, or before such planning.
+    ///
+    /// [`PlannedGroups::repeatable`]: lakeserve_common_datafusion::scan::PlannedGroups::repeatable
     pub(super) fn layout(&self) -> Option<&Layout> {
         self.layout.get().filter(|_| self.deletes.is_empty())
     }
 
-    /// Keeps `groups`, the files as one scan planned from their footers alone reads them in a
-    /// session of `partitions` partitions, unless groups are kept already.
+    /// Keeps `groups`, the files as one scan reads them in a session of `partitions` partitions,
+    /// which planning them again would give too, unless groups are kept already.
     pub(super) fn keep_layout(&self, partitions: usize, groups: Vec<FileGroup>) {
         if !self.deletes.is_empty() {
             return;
@@ -321,7 +335,6 @@ impl PlannedFiles {
     /// planned so, under the same filters. The order of the files is not compared: a session
     /// of other partitions groups them otherwise.
     pub(super) fn plans_as(&self, other: &Self) -> bool {
-        let rows = |file: &PartitionedFile| file.statistics.as_ref().map(|s| s.num_rows);
         self.filters == other.filters
             && self.residual_filters == other.residual_filters
             && self.pushdown_filters == other.pushdown_filters
@@ -333,18 +346,25 @@ impl PlannedFiles {
                     && a.data_file_path == b.data_file_path
                     && a.delete_files == b.delete_files
             })
-            && self.layout.get().is_some() == other.layout.get().is_some()
-            && self.compared_files().len() == other.compared_files().len()
-            && self
-                .compared_files()
-                .iter()
-                .zip(other.compared_files())
-                .all(|(a, b)| {
-                    a.object_meta.location == b.object_meta.location
-                        && a.range == b.range
-                        && a.partition_values == b.partition_values
-                        && rows(a) == rows(b)
-                })
+            && self.files_alike(other)
+    }
+
+    /// Whether `self` and `other` read the same files. One of them alone may hold them as one scan
+    /// reads them, as when a Bloom filter was not at hand to probe the first time: they are then
+    /// not compared, as probing may rule files out.
+    fn files_alike(&self, other: &Self) -> bool {
+        if self.layout.get().is_some() != other.layout.get().is_some() {
+            return true;
+        }
+        let rows = |file: &PartitionedFile| file.statistics.as_ref().map(|s| s.num_rows);
+        let (files, others) = (self.compared_files(), other.compared_files());
+        files.len() == others.len()
+            && files.iter().zip(others).all(|(a, b)| {
+                a.object_meta.location == b.object_meta.location
+                    && a.range == b.range
+                    && a.partition_values == b.partition_values
+                    && rows(a) == rows(b)
+            })
     }
 }
 

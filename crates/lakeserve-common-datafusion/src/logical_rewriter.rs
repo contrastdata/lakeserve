@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -52,6 +54,21 @@ impl LogicalRewriteTrace {
     }
 }
 
+tokio::task_local! {
+    static REWRITTEN: RefCell<Vec<LogicalPlan>>;
+}
+
+/// `planning` run, with the logical plans that [`rewrite_plan`] gave it, from which the physical
+/// plans were made.
+pub async fn rewriting<F: Future>(planning: F) -> (F::Output, Vec<LogicalPlan>) {
+    REWRITTEN
+        .scope(RefCell::default(), async {
+            let planned = planning.await;
+            (planned, REWRITTEN.with(RefCell::take))
+        })
+        .await
+}
+
 /// `plan` rewritten by each of `rewriters` in turn, each step that changed it recorded in the
 /// session's [`LogicalRewriteTrace`] if it has one.
 pub async fn rewrite_plan(
@@ -70,5 +87,7 @@ pub async fn rewrite_plan(
         }
         plan = rewritten.data;
     }
+    // Nothing asks for it, unless the physical plan is to be kept.
+    let _ = REWRITTEN.try_with(|rewritten| rewritten.borrow_mut().push(plan.clone()));
     Ok(plan)
 }
