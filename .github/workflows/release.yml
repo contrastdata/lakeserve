@@ -11,12 +11,6 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [H, DS, HL, DSL]
-        include:
-          - { part: H, kind: h, shape: 6x4 }
-          - { part: DS, kind: ds, shape: 4x3 }
-          - { part: HL, kind: h, shape: 3x3, limit: '3221225472' }
-          - { part: DSL, kind: ds, shape: 3x2, limit: '3221225472' }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 340
     steps:
@@ -25,41 +19,31 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ${{ matrix.runner }}-*
-          path: got
-          run-id: 52717655460
+          name: symbols-${{ matrix.runner }}
+          path: bin
+          run-id: 52732163460
           github-token: ${{ github.token }}
-      - name: Fetch the files of hits
-        run: |
-          mkdir -p data bin/BASE bin/BASE2 bin/B16 bin/B32
-          cp got/${{ matrix.runner }}-NEW/lakeserve bin/BASE/; cp bin/BASE/lakeserve bin/BASE2/; rm -r got
-          for n in 16 32; do
-            printf '#!/bin/sh\nLAKESERVE_EXECUTION__BATCH_SIZE=%s exec %s "$@"\n' $((n * 1024)) "$PWD/bin/BASE/lakeserve" > bin/B$n/lakeserve
-          done
-          chmod +x bin/*/lakeserve; cat bin/B16/lakeserve bin/B32/lakeserve
-          lscpu; free -m; sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc; df -h .
+      - run: |
+          gunzip bin/lakeserve.gz && chmod +x bin/lakeserve; lscpu
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update -q; sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)"
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
       - name: Generate the tables and fetch the queries
         run: |
           python3 -m venv venv && venv/bin/pip -q install duckdb==1.4.5
-          for sf in 1 10; do venv/bin/python bench/arm/generate.py ${{ matrix.kind }} $sf data$sf; done
-          du -sh data1 data10; df -h .
+          for sf in 10; do venv/bin/python bench/arm/generate.py ds $sf data$sf; done
+          du -sh data10; df -h .
           git clone -q --depth 1 --branch 50.0.0 --filter=blob:none --sparse https://github.com/apache/datafusion.git df
           git -C df sparse-checkout set datafusion/core/tests/tpc-ds; ls df/datafusion/core/tests/tpc-ds | wc -l
       - name: Measure
         shell: bash
         env:
           TPCDS: df/datafusion/core/tests/tpc-ds
-          LIMIT: ${{ matrix.limit }}
-        run: |
-          set -o pipefail
-          ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve B16=bin/B16/lakeserve B32=bin/B32/lakeserve"
-          SCALE=1 python3 bench/arm/tpc.py ${{ matrix.kind }} 1x1 smoke.json data1 $ARMS | tail -130 | cut -c1-400
-          if [ -n "$LIMIT" ]; then export LAKESERVE_MEMORY__LIMIT=$LIMIT; fi
-          python3 bench/arm/tpc.py ${{ matrix.kind }} ${{ matrix.shape }} times.json data10 $ARMS | tee report.md
+        run: python3 bench/arm/dsprof.py out data10 bin/lakeserve "3 68 90 57 4 11 74" 8192 16384 32768 | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: times-${{ matrix.part }}-${{ matrix.runner }}
+          name: dsprof-${{ matrix.runner }}
           path: |
             report.md
-            times.json
+            out
