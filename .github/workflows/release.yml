@@ -1,4 +1,4 @@
-# Experiment on this branch only: profiles of the hot ClickBench queries on ARM and x86 runners.
+# Experiment on this branch only: the shared atomic operations of the hot ClickBench queries, on ARM.
 name: Release
 on:
   workflow_dispatch:
@@ -10,7 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        runner: [ubuntu-24.04-arm]
+        slots: [192, 64]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -26,15 +27,15 @@ jobs:
       - name: Install perf and fetch 20 files of hits
         run: |
           gunzip bin/lakeserve.gz && chmod +x bin/lakeserve; lscpu
-          sudo apt-get update -q; sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)"
-          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          perf record -q -e cpu-clock -F 999 -g -o /tmp/p.data -- sleep 0.1; perf stat -e cycles,instructions sleep 0.1 || true
+          sudo apt-get update -q; sudo apt-get install -yq bpftrace binutils; bpftrace --version
           mkdir data
           seq 0 19 | xargs -P 5 -I{} curl -fsS --retry 5 -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
           [ "$(ls data | wc -l)" = 20 ]; df -h .; free -m
-      - run: python3 bench/arm/profile.py 5 out data bin/lakeserve
+      - run: python3 bench/arm/atomics.py out data bin/lakeserve
+        env:
+          LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: ${{ matrix.slots }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: profile-${{ matrix.runner }}
+          name: atomics-${{ matrix.slots }}
           path: out
