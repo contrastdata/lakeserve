@@ -12,14 +12,15 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::{
     ArrowNativeType, DataType, Date32Type, Date64Type, Decimal128Type, DurationMicrosecondType,
     Field, FieldRef, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
-    Time64NanosecondType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    Int64Type, IntervalUnit, IntervalYearMonthType, Time32MillisecondType, Time32SecondType,
+    Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use datafusion::common::cast::{
-    as_boolean_array, as_list_array, as_primitive_array, as_string_array,
+    as_binary_array, as_boolean_array, as_list_array, as_primitive_array, as_string_array,
 };
-use datafusion::common::{exec_err, not_impl_err};
+use datafusion::common::{exec_err, not_impl_err, plan_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
@@ -91,107 +92,122 @@ impl AggregateUDFImpl for ModeFunction {
         Ok(arg_types[0].clone())
     }
 
+    fn return_field(&self, arg_fields: &[FieldRef]) -> Result<FieldRef> {
+        let Some(value) = arg_fields.first() else {
+            return plan_err!("mode takes the values to count");
+        };
+        // The value's metadata carries Spark's interval qualifiers, which the result keeps.
+        Ok(Arc::new(
+            Field::new(self.name(), value.data_type().clone(), true)
+                .with_metadata(value.metadata().clone()),
+        ))
+    }
+
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
         let data_type = &acc_args.exprs[0].data_type(acc_args.schema)?;
         let tie_break = resolve_tie_break(&acc_args)?;
 
-        let accumulator: Box<dyn Accumulator> = match data_type {
-            DataType::Int8 => Box::new(PrimitiveModeAccumulator::<Int8Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::Int16 => Box::new(PrimitiveModeAccumulator::<Int16Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::Int32 => Box::new(PrimitiveModeAccumulator::<Int32Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::Int64 => Box::new(PrimitiveModeAccumulator::<Int64Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::UInt8 => Box::new(PrimitiveModeAccumulator::<UInt8Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::UInt16 => Box::new(PrimitiveModeAccumulator::<UInt16Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::UInt32 => Box::new(PrimitiveModeAccumulator::<UInt32Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::UInt64 => Box::new(PrimitiveModeAccumulator::<UInt64Type>::new(
-                data_type, tie_break,
-            )),
+        let accumulator: Box<dyn Accumulator> =
+            match data_type {
+                DataType::Int8 => Box::new(PrimitiveModeAccumulator::<Int8Type>::new(
+                    data_type, tie_break,
+                )),
+                DataType::Int16 => Box::new(PrimitiveModeAccumulator::<Int16Type>::new(
+                    data_type, tie_break,
+                )),
+                DataType::Int32 => Box::new(PrimitiveModeAccumulator::<Int32Type>::new(
+                    data_type, tie_break,
+                )),
+                DataType::Int64 => Box::new(PrimitiveModeAccumulator::<Int64Type>::new(
+                    data_type, tie_break,
+                )),
+                DataType::UInt8 => Box::new(PrimitiveModeAccumulator::<UInt8Type>::new(
+                    data_type, tie_break,
+                )),
+                DataType::UInt16 => Box::new(PrimitiveModeAccumulator::<UInt16Type>::new(
+                    data_type, tie_break,
+                )),
+                DataType::UInt32 => Box::new(PrimitiveModeAccumulator::<UInt32Type>::new(
+                    data_type, tie_break,
+                )),
+                DataType::UInt64 => Box::new(PrimitiveModeAccumulator::<UInt64Type>::new(
+                    data_type, tie_break,
+                )),
 
-            DataType::Decimal128(..) => Box::new(PrimitiveModeAccumulator::<Decimal128Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::Duration(TimeUnit::Microsecond) => {
-                Box::new(PrimitiveModeAccumulator::<DurationMicrosecondType>::new(
+                DataType::Decimal128(..) => Box::new(
+                    PrimitiveModeAccumulator::<Decimal128Type>::new(data_type, tie_break),
+                ),
+                DataType::Duration(TimeUnit::Microsecond) => {
+                    Box::new(PrimitiveModeAccumulator::<DurationMicrosecondType>::new(
+                        data_type, tie_break,
+                    ))
+                }
+                DataType::Date32 => Box::new(PrimitiveModeAccumulator::<Date32Type>::new(
                     data_type, tie_break,
-                ))
-            }
-            DataType::Date32 => Box::new(PrimitiveModeAccumulator::<Date32Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::Date64 => Box::new(PrimitiveModeAccumulator::<Date64Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::Time32(TimeUnit::Millisecond) => {
-                Box::new(PrimitiveModeAccumulator::<Time32MillisecondType>::new(
+                )),
+                DataType::Date64 => Box::new(PrimitiveModeAccumulator::<Date64Type>::new(
                     data_type, tie_break,
-                ))
-            }
-            DataType::Time32(TimeUnit::Second) => Box::new(PrimitiveModeAccumulator::<
-                Time32SecondType,
-            >::new(data_type, tie_break)),
-            DataType::Time64(TimeUnit::Microsecond) => {
-                Box::new(PrimitiveModeAccumulator::<Time64MicrosecondType>::new(
-                    data_type, tie_break,
-                ))
-            }
-            DataType::Time64(TimeUnit::Nanosecond) => {
-                Box::new(PrimitiveModeAccumulator::<Time64NanosecondType>::new(
-                    data_type, tie_break,
-                ))
-            }
-            DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                Box::new(PrimitiveModeAccumulator::<TimestampMicrosecondType>::new(
-                    data_type, tie_break,
-                ))
-            }
-            DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                Box::new(PrimitiveModeAccumulator::<TimestampMillisecondType>::new(
-                    data_type, tie_break,
-                ))
-            }
-            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                Box::new(PrimitiveModeAccumulator::<TimestampNanosecondType>::new(
-                    data_type, tie_break,
-                ))
-            }
-            DataType::Timestamp(TimeUnit::Second, _) => {
-                Box::new(PrimitiveModeAccumulator::<TimestampSecondType>::new(
-                    data_type, tie_break,
-                ))
-            }
+                )),
+                DataType::Time32(TimeUnit::Millisecond) => {
+                    Box::new(PrimitiveModeAccumulator::<Time32MillisecondType>::new(
+                        data_type, tie_break,
+                    ))
+                }
+                DataType::Time32(TimeUnit::Second) => {
+                    Box::new(PrimitiveModeAccumulator::<Time32SecondType>::new(
+                        data_type, tie_break,
+                    ))
+                }
+                DataType::Time64(TimeUnit::Microsecond) => {
+                    Box::new(PrimitiveModeAccumulator::<Time64MicrosecondType>::new(
+                        data_type, tie_break,
+                    ))
+                }
+                DataType::Time64(TimeUnit::Nanosecond) => {
+                    Box::new(PrimitiveModeAccumulator::<Time64NanosecondType>::new(
+                        data_type, tie_break,
+                    ))
+                }
+                DataType::Timestamp(TimeUnit::Microsecond, _) => Box::new(
+                    PrimitiveModeAccumulator::<TimestampMicrosecondType>::new(data_type, tie_break),
+                ),
+                DataType::Timestamp(TimeUnit::Millisecond, _) => Box::new(
+                    PrimitiveModeAccumulator::<TimestampMillisecondType>::new(data_type, tie_break),
+                ),
+                DataType::Timestamp(TimeUnit::Nanosecond, _) => Box::new(
+                    PrimitiveModeAccumulator::<TimestampNanosecondType>::new(data_type, tie_break),
+                ),
+                DataType::Timestamp(TimeUnit::Second, _) => {
+                    Box::new(PrimitiveModeAccumulator::<TimestampSecondType>::new(
+                        data_type, tie_break,
+                    ))
+                }
 
-            DataType::Float16 => Box::new(FloatModeAccumulator::<Float16Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::Float32 => Box::new(FloatModeAccumulator::<Float32Type>::new(
-                data_type, tie_break,
-            )),
-            DataType::Float64 => Box::new(FloatModeAccumulator::<Float64Type>::new(
-                data_type, tie_break,
-            )),
+                DataType::Float16 => Box::new(FloatModeAccumulator::<Float16Type>::new(
+                    data_type, tie_break,
+                )),
+                DataType::Float32 => Box::new(FloatModeAccumulator::<Float32Type>::new(
+                    data_type, tie_break,
+                )),
+                DataType::Float64 => Box::new(FloatModeAccumulator::<Float64Type>::new(
+                    data_type, tie_break,
+                )),
 
-            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {
-                Box::new(BytesModeAccumulator::new(data_type, tie_break))
-            }
-            DataType::Boolean => Box::new(BooleanModeAccumulator::new(tie_break)),
-            _ => {
-                return not_impl_err!("Unsupported data type: {:?} for mode function", data_type);
-            }
-        };
+                DataType::Interval(IntervalUnit::YearMonth) => Box::new(
+                    PrimitiveModeAccumulator::<IntervalYearMonthType>::new(data_type, tie_break),
+                ),
+
+                data_type if data_type.is_string() || data_type.is_binary() => {
+                    Box::new(BytesModeAccumulator::new(data_type, tie_break))
+                }
+                DataType::Boolean => Box::new(BooleanModeAccumulator::new(tie_break)),
+                _ => {
+                    return not_impl_err!(
+                        "Unsupported data type: {:?} for mode function",
+                        data_type
+                    );
+                }
+            };
 
         Ok(accumulator)
     }
@@ -199,10 +215,11 @@ impl AggregateUDFImpl for ModeFunction {
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         // The accumulators emit their state as lists in `state()`, so the state fields
         // must be declared as list types for the partial aggregation output schema to
-        // match. `BytesModeAccumulator` stores its state values as `Utf8` regardless of
-        // the input string type, and all accumulators emit `Int64` frequencies.
+        // match. All accumulators emit `Int64` frequencies.
         let value_type = match args.input_fields[0].data_type() {
-            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+            data_type if data_type.is_string() || data_type.is_binary() => {
+                BytesModeAccumulator::state_type(data_type)
+            }
             other => other.clone(),
         };
 
@@ -676,7 +693,8 @@ impl Accumulator for BooleanModeAccumulator {
 /// [Credit]: <https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/common/mode/bytes.rs>
 #[derive(Debug)]
 pub struct BytesModeAccumulator {
-    value_counts: IndexMap<String, i64>,
+    /// The number of times each value occurs, by its bytes.
+    value_counts: IndexMap<Vec<u8>, i64>,
     data_type: DataType,
     tie_break: TieBreak,
 }
@@ -690,53 +708,73 @@ impl BytesModeAccumulator {
         }
     }
 
-    fn update_counts<'a, V>(&mut self, array: V)
+    /// The type of the values in the state, one for all string types and one for all binary types.
+    fn state_type(data_type: &DataType) -> DataType {
+        if data_type.is_binary() {
+            DataType::Binary
+        } else {
+            DataType::Utf8
+        }
+    }
+
+    fn update_counts<V>(&mut self, array: V)
     where
-        V: ArrayAccessor<Item = &'a str>,
+        V: ArrayAccessor<Item: AsRef<[u8]>>,
     {
         for value in ArrayIter::new(array).flatten() {
-            let key = value;
-            if let Some(count) = self.value_counts.get_mut(key) {
-                *count += 1;
-            } else {
-                self.value_counts.insert(key.to_string(), 1);
-            }
+            self.add(value.as_ref(), 1);
         }
+    }
+
+    fn add(&mut self, value: &[u8], count: i64) {
+        if let Some(total) = self.value_counts.get_mut(value) {
+            *total += count;
+        } else {
+            self.value_counts.insert(value.to_vec(), count);
+        }
+    }
+
+    fn scalar(data_type: &DataType, value: Option<Vec<u8>>) -> Result<ScalarValue> {
+        let string = |value: Option<Vec<u8>>| {
+            value
+                .map(String::from_utf8)
+                .transpose()
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        };
+        Ok(match data_type {
+            DataType::Binary => ScalarValue::Binary(value),
+            DataType::LargeBinary => ScalarValue::LargeBinary(value),
+            DataType::BinaryView => ScalarValue::BinaryView(value),
+            DataType::LargeUtf8 => ScalarValue::LargeUtf8(string(value)?),
+            DataType::Utf8View => ScalarValue::Utf8View(string(value)?),
+            _ => ScalarValue::Utf8(string(value)?),
+        })
     }
 }
 
 impl Accumulator for BytesModeAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        if values.is_empty() {
+        let Some(array) = values.first() else {
             return Ok(());
-        }
-
-        match &self.data_type {
-            DataType::Utf8View => {
-                let array = values[0].as_string_view();
-                self.update_counts(array);
-            }
-            _ => {
-                let array = values[0].as_string::<i32>();
-                self.update_counts(array);
-            }
         };
-
+        match array.data_type() {
+            DataType::Utf8 => self.update_counts(array.as_string::<i32>()),
+            DataType::LargeUtf8 => self.update_counts(array.as_string::<i64>()),
+            DataType::Utf8View => self.update_counts(array.as_string_view()),
+            DataType::Binary => self.update_counts(array.as_binary::<i32>()),
+            DataType::LargeBinary => self.update_counts(array.as_binary::<i64>()),
+            DataType::BinaryView => self.update_counts(array.as_binary_view()),
+            other => return exec_err!("mode of strings or binary values, not of {other}"),
+        }
         Ok(())
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        if self.value_counts.is_empty() {
-            return match &self.data_type {
-                DataType::Utf8View => Ok(ScalarValue::Utf8View(None)),
-                _ => Ok(ScalarValue::Utf8(None)),
-            };
-        }
-
         let mode = match self.tie_break {
-            TieBreak::Any => spark_mode(&self.value_counts, |value| {
-                spark_order::string_hash_code(value)
-            }),
+            TieBreak::Any if self.data_type.is_binary() => {
+                spark_mode(&self.value_counts, |x| spark_order::binary_hash_code(x))
+            }
+            TieBreak::Any => spark_mode(&self.value_counts, |x| spark_order::string_hash_code(x)),
             TieBreak::Lowest | TieBreak::Highest => self
                 .value_counts
                 .iter()
@@ -749,29 +787,20 @@ impl Accumulator for BytesModeAccumulator {
                 })
                 .map(|(value, _)| value.clone()),
         };
-
-        match mode {
-            Some(result) => match &self.data_type {
-                DataType::Utf8View => Ok(ScalarValue::Utf8View(Some(result))),
-                _ => Ok(ScalarValue::Utf8(Some(result))),
-            },
-            None => match &self.data_type {
-                DataType::Utf8View => Ok(ScalarValue::Utf8View(None)),
-                _ => Ok(ScalarValue::Utf8(None)),
-            },
-        }
+        Self::scalar(&self.data_type, mode)
     }
 
     fn size(&self) -> usize {
-        self.value_counts.capacity() * size_of::<(String, i64)>() + size_of_val(&self.data_type)
+        self.value_counts.capacity() * size_of::<(Vec<u8>, i64)>() + size_of_val(&self.data_type)
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        let values: Vec<ScalarValue> = self
+        let state_type = Self::state_type(&self.data_type);
+        let values = self
             .value_counts
             .keys()
-            .map(|key| ScalarValue::Utf8(Some(key.to_string())))
-            .collect();
+            .map(|key| Self::scalar(&state_type, Some(key.clone())))
+            .collect::<Result<Vec<_>>>()?;
 
         let frequencies: Vec<ScalarValue> = self
             .value_counts
@@ -779,7 +808,7 @@ impl Accumulator for BytesModeAccumulator {
             .map(|&count| ScalarValue::Int64(Some(count)))
             .collect();
 
-        let values_scalar = ScalarValue::new_list_nullable(&values, &DataType::Utf8);
+        let values_scalar = ScalarValue::new_list_nullable(&values, &state_type);
         let frequencies_scalar = ScalarValue::new_list_nullable(&frequencies, &DataType::Int64);
 
         Ok(vec![
@@ -802,14 +831,14 @@ impl Accumulator for BytesModeAccumulator {
             }
             let values = values_list.value(i);
             let counts = counts_list.value(i);
-            let values_array = as_string_array(&values)?;
-            let counts_array = as_primitive_array::<Int64Type>(&counts)?;
-
-            for (j, value_option) in values_array.iter().enumerate() {
-                if let Some(value) = value_option {
-                    let count = counts_array.value(j);
-                    let entry = self.value_counts.entry(value.to_string()).or_insert(0);
-                    *entry += count;
+            let counts = as_primitive_array::<Int64Type>(&counts)?;
+            if self.data_type.is_binary() {
+                for (value, count) in as_binary_array(&values)?.iter().zip(counts.values()) {
+                    self.add(value.unwrap_or_default(), *count);
+                }
+            } else {
+                for (value, count) in as_string_array(&values)?.iter().zip(counts.values()) {
+                    self.add(value.unwrap_or_default().as_bytes(), *count);
                 }
             }
         }
@@ -842,6 +871,52 @@ mod tests {
         let result = acc.evaluate()?;
 
         assert_eq!(result, ScalarValue::Utf8(Some("apple".to_string())));
+        Ok(())
+    }
+
+    /// Of equally frequent values, the mode is the one that Spark 4.3 returns, whether the rows
+    /// are counted at once or in parts.
+    #[test]
+    fn mode_of_binary_values() -> Result<()> {
+        use datafusion::arrow::array::BinaryArray;
+
+        let ten = (0..10).map(|i| format!("v{i}").into_bytes());
+        let cases = [
+            (vec![vec![9], vec![2], vec![3], vec![2]], [2, 2, 2]),
+            (vec![vec![9], vec![2], vec![3]], [3, 2, 9]),
+            (
+                vec![vec![9], vec![2], vec![2], vec![255], vec![255]],
+                [255, 2, 255],
+            ),
+            (vec![vec![127], vec![255], vec![128]], [127, 127, 255]),
+        ]
+        .map(|(rows, modes)| (rows, modes.map(|mode| vec![mode])))
+        .into_iter()
+        .chain([(ten.collect(), [b"v5", b"v0", b"v9"].map(|x| x.to_vec()))]);
+        for (rows, modes) in cases {
+            let tie_breaks = [TieBreak::Any, TieBreak::Lowest, TieBreak::Highest];
+            for (tie_break, mode) in tie_breaks.into_iter().zip(modes) {
+                for split in 0..=rows.len() {
+                    let new = || BytesModeAccumulator::new(&DataType::Binary, tie_break);
+                    let mut merged = new();
+                    for part in [&rows[..split], &rows[split..]] {
+                        let mut accumulator = new();
+                        let part = part.iter().map(|x| Some(x.as_slice())).chain([None]);
+                        let part: ArrayRef = Arc::new(part.collect::<BinaryArray>());
+                        accumulator.update_batch(&[part])?;
+                        let state = accumulator
+                            .state()?
+                            .iter()
+                            .map(|value| value.to_array())
+                            .collect::<Result<Vec<_>>>()?;
+                        merged.merge_batch(&state)?;
+                    }
+                    assert_eq!(merged.evaluate()?, ScalarValue::Binary(Some(mode.clone())));
+                }
+            }
+        }
+        let mut empty = BytesModeAccumulator::new(&DataType::Binary, TieBreak::Any);
+        assert_eq!(empty.evaluate()?, ScalarValue::Binary(None));
         Ok(())
     }
 

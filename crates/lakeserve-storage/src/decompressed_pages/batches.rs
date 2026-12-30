@@ -4,8 +4,8 @@
 //! While the cache is less than half full, a batch is kept at its first read, so that a new
 //! server's second run of a query need not decode it once more. From then on it is kept at its
 //! second recent read, so data read once takes no more memory. A read of part of a batch that is
-//! to be kept decodes all of it, unless it needs only few rows: that costs the query far more than
-//! it reads, so it waits for more reads. Once the cache is full, a batch is kept only in place of
+//! to be kept decodes all of it, unless it needs only few rows, and reads only their pages: that
+//! costs the query far more than it reads, so it waits for more reads. Once the cache is full, a batch is kept only in place of
 //! one that is worth less (see [`super::store`] and [`super::duel`]); if there is none, the query
 //! decodes just what it reads, as without the cache.
 //!
@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use datafusion::arrow::array::{
-    Array, ArrayData, ArrayRef, AsArray, ByteView, DictionaryArray, MAX_INLINE_VIEW_LEN,
-    UInt8Array, make_array,
+    Array, ArrayData, ArrayRef, AsArray, BinaryViewArray, ByteView, DictionaryArray,
+    MAX_INLINE_VIEW_LEN, UInt8Array, make_array,
 };
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, ToByteSlice, UInt8Type};
@@ -55,8 +55,10 @@ const FIRST_READ_ROWS: usize = 2;
 /// A batch read this often recently is kept, however much the others take.
 const KEEP_AT: u64 = 2;
 /// Likewise a batch of which each read needs less than a [`SPARSE`]th of the rows, as when a
-/// top-k picks single rows of every column. A scan that skips the parts of a file in which its
-/// filter matched no row reads at least 256 rows of a batch: it reads the same again next time.
+/// top-k picks single rows of every column, unless each such read has to fetch the column's whole
+/// chunk, next to which decoding the batch costs little. A scan that skips the parts of a file in
+/// which its filter matched no row reads at least 256 rows of a batch: it reads the same again
+/// next time.
 const KEEP_SPARSE_AT: u64 = 4;
 const SPARSE: usize = 64;
 /// The strings after which a batch is given up if less than one in [`SAMPLE_REPEATS`] of them
@@ -311,9 +313,9 @@ impl ArrayCache for FileBatches {
         keys.iter().map(|key| self.get(key)).collect()
     }
 
-    fn wants(&self, key: &BatchKey, rows: usize) -> bool {
+    fn wants(&self, key: &BatchKey, rows: usize, whole_chunk: bool) -> bool {
         let Self { batches, .. } = self;
-        let keep_at = if rows < key.batch_size / SPARSE {
+        let keep_at = if rows < key.batch_size / SPARSE && !whole_chunk {
             KEEP_SPARSE_AT
         } else {
             KEEP_AT
@@ -429,11 +431,48 @@ fn packed(batch: &dyn Array) -> Option<ArrayRef> {
         .map(|batch| Arc::new(batch) as _)
 }
 
+/// Whether each value is UTF-8, or `None` to leave the check to Arrow when there
+/// is more than one buffer or none. The cache usually copies all long values into
+/// one buffer, which we can validate in one pass.
+fn valid_text(bytes: &BinaryViewArray) -> Option<bool> {
+    let [buffer] = bytes.data_buffers().as_ref() else {
+        return None;
+    };
+    let valid = match simdutf8::compat::from_utf8(buffer) {
+        Ok(text) => text.len(),
+        Err(error) => error.valid_up_to(),
+    };
+    // Within the valid prefix a boundary is any position other than a continuation byte.
+    let boundary = |i: usize| i == valid || buffer[i] & 0xc0 != 0x80;
+    Some(bytes.views().iter().all(|&raw| {
+        let length = raw as u32;
+        if length <= MAX_INLINE_VIEW_LEN {
+            return std::str::from_utf8(&raw.to_le_bytes()[4..4 + length as usize]).is_ok();
+        }
+        let start = ByteView::from(raw).offset as usize;
+        let end = start + length as usize;
+        // A gap between views can contain invalid bytes. Check values that reach
+        // past the valid prefix individually, ignoring bytes no view reads.
+        if end > valid {
+            return std::str::from_utf8(&buffer[start..end]).is_ok();
+        }
+        boundary(start) && boundary(end)
+    }))
+}
+
 /// `batch` as strings, if it has bytes that are. A query that only filters on a column of strings
 /// can read it as bytes, unchecked. Strings also serve such a query (see [`ArrayCache`]), and bytes
 /// would not serve the others.
 fn as_strings(batch: ArrayRef) -> ArrayRef {
     if let Some(bytes) = batch.as_binary_view_opt() {
+        if let Some(valid) = valid_text(bytes) {
+            if !valid {
+                return batch;
+            }
+            // SAFETY: the binary views are valid, and `valid_text` checked the UTF-8
+            // of each value, including every inline value.
+            return Arc::new(unsafe { bytes.clone().to_string_view_unchecked() });
+        }
         return match bytes.clone().to_string_view() {
             Ok(strings) => Arc::new(strings),
             Err(_) => batch,
@@ -723,9 +762,7 @@ fn copy(buffer: &Buffer) -> Buffer {
 mod tests {
     use std::collections::HashSet;
 
-    use datafusion::arrow::array::{
-        AsArray, BinaryViewArray, BooleanArray, Int64Array, StringViewArray, make_view,
-    };
+    use datafusion::arrow::array::{AsArray, BooleanArray, Int64Array, StringViewArray, make_view};
     use datafusion::arrow::compute::take;
     use datafusion::execution::cache::condition_cache::PART_ROWS;
     use lakeserve_memory::{QueryMemory, in_scope};
@@ -812,7 +849,7 @@ mod tests {
         let batches = DecodedBatches::new(4 << 20).unwrap();
         let file = batches.file(1);
         let batch: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
-        assert!(file.wants(&key(0), 8192));
+        assert!(file.wants(&key(0), 8192, false));
         for index in 0..100 {
             file.offer(&key(index), &batch);
         }
@@ -822,7 +859,7 @@ mod tests {
         assert!(kept.iter().copied().eq(0..kept.len()), "{kept:?}");
         assert!(batches.memory_used() <= 2 << 20);
         // Others are kept at their second read, and not decoded whole before.
-        assert!(!file.wants(&key(200), 8192));
+        assert!(!file.wants(&key(200), 8192, false));
         file.offer(&key(99), &batch);
         assert!(file.get(&key(99)).is_some());
     }
@@ -956,6 +993,46 @@ mod tests {
     }
 
     #[test]
+    fn a_character_may_not_straddle_two_views() {
+        let convert = |array: BinaryViewArray, valid: bool| {
+            let expected = array.clone().to_string_view().ok();
+            assert_eq!(expected.is_some(), valid);
+            let kept = as_strings(Arc::new(array.clone()));
+            kept.to_data().validate_full().unwrap();
+            match expected {
+                Some(text) => assert_eq!(kept.as_string_view(), &text),
+                None => assert_eq!(kept.as_binary_view(), &array),
+            }
+        };
+        let text = "the first value💡the second value";
+        let start = text.find('💡').unwrap();
+        for split in start..=start + '💡'.len_utf8() {
+            let (first, second) = text.as_bytes().split_at(split);
+            let bytes = BinaryViewArray::from_iter_values([first, second]);
+            assert_eq!(bytes.data_buffers().len(), 1);
+            convert(bytes, text.is_char_boundary(split));
+        }
+        // A valid buffer does not vouch for inline bytes.
+        let long = text.as_bytes();
+        convert(BinaryViewArray::from_iter_values([long, &[0xff]]), false);
+        convert(
+            BinaryViewArray::from_iter_values([long, "é".as_bytes()]),
+            true,
+        );
+
+        // A gap can contain bytes that nobody reads.
+        let mut data = long.to_vec();
+        data.push(0xff);
+        let offset = data.len() as u32;
+        data.extend_from_slice(long);
+        let views = vec![make_view(long, 0, 0), make_view(long, 0, offset)];
+        convert(
+            BinaryViewArray::new(views.into(), vec![Buffer::from(data)], None),
+            true,
+        );
+    }
+
+    #[test]
     fn bytes_that_are_strings_are_kept_as_strings() {
         let file = DecodedBatches::new(64 << 20).unwrap().file(1);
         let strings = |distinct: usize| {
@@ -1048,10 +1125,10 @@ mod tests {
     #[test]
     fn a_batch_of_which_less_than_half_is_read_is_wanted_whole_at_its_second_read() {
         let file = DecodedBatches::new(64 << 20).unwrap().file(1);
-        assert!(file.wants(&key(2), 4096));
-        assert!(!file.wants(&key(0), 4095));
-        assert!(!file.wants(&key(1), 4095));
-        assert!(file.wants(&key(0), 4095));
+        assert!(file.wants(&key(2), 4096, false));
+        assert!(!file.wants(&key(0), 4095, false));
+        assert!(!file.wants(&key(1), 4095, false));
+        assert!(file.wants(&key(0), 4095, false));
         // The read that wanted it offers it, and it is kept.
         let batch: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
         file.offer(&key(0), &batch);
@@ -1084,7 +1161,7 @@ mod tests {
         assert_eq!(batches.memory_used(), 0);
         batches.retune(second, 0);
         assert_eq!(batches.stats().capacity_bytes, 0);
-        assert!(!file.wants(&key(0), 8192));
+        assert!(!file.wants(&key(0), 8192, false));
         file.offer(&key(0), &array);
         assert!(file.get(&key(0)).is_none());
         batches.resize(u64::MAX);
@@ -1122,10 +1199,9 @@ mod tests {
         }
         assert_eq!(batches.stats().admitted, admitted);
         // Nor is a batch decoded whole for it.
-        assert!(
-            (0..300)
-                .all(|index| { file.get(&key(index)).is_some() || !file.wants(&key(index), 8000) })
-        );
+        assert!((0..300).all(|index| {
+            file.get(&key(index)).is_some() || !file.wants(&key(index), 8000, false)
+        }));
     }
 
     #[test]
@@ -1186,10 +1262,13 @@ mod tests {
     #[test]
     fn a_batch_read_for_few_rows_waits_for_more_reads() {
         let file = DecodedBatches::new(64 << 20).unwrap().file(1);
-        let wanted = (0..KEEP_SPARSE_AT).map(|_| file.wants(&key(0), 1));
+        let wanted = (0..KEEP_SPARSE_AT).map(|_| file.wants(&key(0), 1, false));
         assert_eq!(wanted.collect::<Vec<_>>(), [false, false, false, true]);
+        // Each of its reads fetched the whole chunk.
+        let wanted = (0..KEEP_AT).map(|_| file.wants(&key(2), 1, true));
+        assert_eq!(wanted.collect::<Vec<_>>(), [false, true]);
         // The least that a scan reads of a batch by a filter whose matches it knows.
-        let wanted = (0..KEEP_AT).map(|_| file.wants(&key(1), PART_ROWS));
+        let wanted = (0..KEEP_AT).map(|_| file.wants(&key(1), PART_ROWS, false));
         assert_eq!(wanted.collect::<Vec<_>>(), [false, true]);
     }
 
@@ -1206,7 +1285,7 @@ mod tests {
                     ..key(batch)
                 };
                 // Too few rows for a first read to decode the batch whole.
-                wanted += u64::from(file.wants(&key, 4000));
+                wanted += u64::from(file.wants(&key, 4000, false));
             }
         }
         assert!(

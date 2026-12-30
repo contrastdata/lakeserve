@@ -170,6 +170,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Aggregate functions accept `FILTER (WHERE ...)` with `OVER`. A `FILTER` whose condition is not
+  BOOLEAN, or has an aggregate or window function in it, is refused as in Spark.
+
+- `mode` accepts BINARY and year-month interval values.
+
+- `coalesce`, `nvl`, `nvl2`, `VALUES`, the default of `lag` and `lead`, `concat`, `map_concat`,
+  `array_append`, `array_prepend`, `array_insert`, `array_remove`, `array_union`,
+  `array_except`, `array_intersect` and `arrays_overlap` accept structs whose field names differ
+  in case only. The result has the names of the first.
+
+- `array_remove` failed for an array of structs.
+
 - `xpath` and the functions like it evaluate XPath 1.0 on documents without namespaces, as Spark
   does, where they evaluated XPath 3.1. `xpath_string(xml, 'a/b')` failed for a document with
   several `b`, and returns the first. Names now match elements of a document with an `xmlns` or
@@ -256,6 +268,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - A query that the server cancels for want of memory stops at once, and frees what it holds. One
   that could spill might go on writing spill files instead, for minutes.
+- A server or worker on a node with little memory (under about 7 GiB) no longer cancels a query as
+  it starts to spill, to run it again alone. Queries that spill fill the memory budget first,
+  which was also the hard limit there. See [memory](docs/capacity.md#memory).
 - An aggregation near the server's memory limit no longer spills while the caches still hold
   memory that they can give back. Several of its threads run out of room at the same time, and
   one was refused when another had just made the room that they all needed.
@@ -613,6 +628,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- `last(x) IGNORE NULLS` over a window whose frames grow with each row takes 40% of the CPU time
+  that it took, for partitions of 5,000 rows. It looks for the value from the end of the frame.
+
 - `xpath` and the functions like it take an eighth of the CPU time for small documents, and a tenth
   to a fifth for one of 4 MB, with about half of the memory. They read a document in one pass.
 
@@ -620,9 +638,20 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   common read the positions of the words faster. The position reader added up the counts of up
   to 127 other rows for every row it checked.
 
+- Substring and simple regular expression searches on a
+  [text index](docs/iceberg.md#text-indexes) with many different words read fewer of them. The
+  index now records which pairs of letters occur in each group of 256 words. Most distinct words
+  of a log are identifiers, which cannot hold a text such as `tion`. This applies to files written
+  or compacted from now on. Older files are searched as before, and older servers can read the
+  new indexes.
+
 - Planning takes about a millisecond less for queries whose filters are sampled. Each sample wrote
   the session's 300 or so options as text to tell its results from those under other options. It now
   uses the fingerprint of them that the server keeps.
+
+- Integer and floating-point columns of Parquet files are decoded up to a fifth faster: the
+  reader no longer fills their memory with zeros before it writes the values. TPC-H queries take
+  1 to 3% less CPU time.
 
 - `ORDER BY ... LIMIT` takes less time where rows arrive in about the opposite of the wanted order,
   such as the latest rows of a log that was written in time order.
@@ -827,6 +856,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   with the same user and settings, and reads the schema of the files again for each run. Set
   `lakeserve.optimizer.keep_plans.enabled = false` to plan every query anew. See
   [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
+
+- A single-process server also keeps the physical plan of such a query, and runs a copy of it while
+  the files, their statistics and the query history say the same. This saves milliseconds of
+  each run, the more the more cores and files there are. Set
+  `lakeserve.optimizer.keep_plans.physical = false` to plan every run anew.
+
+- The cache of decoded columns (`parquet.decoded_batches.enabled`) keeps the few rows that a scan
+  reads of a column chunk from their second recent read, where the file has no page index: each such
+  read fetched and decompressed the whole chunk. They were kept from the fourth read. A repeated
+  `SELECT *` with a `LIMIT` over filtered rows is fast from its third run rather than its fifth.
 
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`

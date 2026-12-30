@@ -124,6 +124,8 @@ config_namespace! {
         /// Whether a query or stage small enough for one worker is spread over the owners of its
         /// ranges when that is estimated to cost less, by where its ranges were last read and how
         /// busy the workers are. Without it, it runs whole on the worker owning the most of it.
+        /// Also price row-independent extensions across gathers and balance provider units by
+        /// their estimated work. Worker compatibility requirements apply in either mode.
         pub spread_by_cost: bool, default = true
         /// Whether workers read the blocks of file ranges that other workers own from those
         /// workers' block caches rather than from object storage, so that each range is fetched
@@ -574,11 +576,15 @@ config_namespace! {
         /// Whether a query that reads only files by their paths takes the optimized logical plan
         /// that the server kept when it last ran, in any session with the same user, settings
         /// and current database, instead of resolving and optimizing its text again. The schema
-        /// of the files is read again for each run, and a plan over another is planned anew. The
-        /// files, the history and the load enter with the physical plan, which every run makes.
+        /// of the files is read again for each run, and a plan over another is planned anew.
         pub enabled: bool, default = true
 
-        /// Whether a query whose plan is kept is resolved and optimized all the same, and fails
+        /// Whether such a query also takes a copy of the physical plan that the server kept
+        /// with the optimized one, on a server without workers. Each run lists the files and
+        /// asks the history and the load, and makes the plan anew if any of them changed.
+        pub physical: bool, default = true
+
+        /// Whether a query whose plan is kept is planned all the same, and fails
         /// if that gives another plan: for tests of the kept plans, as it saves no time.
         pub verify: bool, default = false
     }

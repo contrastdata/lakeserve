@@ -88,6 +88,7 @@ fn verifying_finds_another_plan_and_other_names() -> PlanResult<()> {
         files: vec![],
         last_alias: 0,
         bytes: 0,
+        physical: Default::default(),
     };
     kept.verify(&plan(1)?, Some(&["value".to_string()]))?;
     for (plan, field) in [(plan(2)?, "value"), (plan(1)?, "other")] {
@@ -128,11 +129,12 @@ fn a_plan_too_large_is_not_kept() -> PlanResult<()> {
             files: vec![],
             last_alias: 0,
             bytes,
+            physical: Default::default(),
         })
     };
-    plans.insert(key("a"), kept(MAX_PLAN_BYTES + 1)?);
+    plans.insert(key("a"), Arc::new(kept(MAX_PLAN_BYTES + 1)?));
     assert_eq!(plans.len(), 0);
-    plans.insert(key("a"), kept(MIN_PLAN_BYTES)?);
+    plans.insert(key("a"), Arc::new(kept(MIN_PLAN_BYTES)?));
     assert_eq!(plans.len(), 1);
     // Keys that hash alike are told apart by what they hold.
     assert!(plans.get(&key("a")).is_some());

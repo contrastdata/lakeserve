@@ -379,7 +379,7 @@ async fn collect_plan_with(
 
     // As the query's next run plans.
     let mode = crate::plan_mode(&session_state, &optimized_logical);
-    let result = crate::sized_plan(&explain_state, &optimized_logical, mode, || {
+    let result = crate::sized_plan(&explain_state, &optimized_logical, mode, None, || {
         records
             .lock()
             .map_err(|_| {

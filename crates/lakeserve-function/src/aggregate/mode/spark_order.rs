@@ -79,7 +79,11 @@ fn place(slots: &mut [Option<usize>], key: usize, hash_codes: &[i32]) {
 /// timestamps (microseconds) and times (nanoseconds of the day).
 pub(super) fn integer_hash_code(data_type: &DataType, value: i64) -> i32 {
     match data_type {
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Date32 => value as i32,
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Date32
+        | DataType::Interval(_) => value as i32,
         DataType::Date64 => value.div_euclid(86_400_000) as i32,
         DataType::Timestamp(unit, _) => long_hash_code(match unit {
             TimeUnit::Second => value.saturating_mul(1_000_000),
@@ -120,8 +124,7 @@ pub(super) fn double_hash_code(value: f64) -> i32 {
 
 /// `UTF8String.hashCode`: Spark's `Murmur3_x86_32.hashUnsafeBytes` of the UTF-8 bytes with seed
 /// 42, which hashes the bytes after the last whole four one by one.
-pub(super) fn string_hash_code(value: &str) -> i32 {
-    let bytes = value.as_bytes();
+pub(super) fn string_hash_code(bytes: &[u8]) -> i32 {
     let (words, rest) = bytes.as_chunks::<4>();
     let mut h1 = 42;
     for word in words {
@@ -131,6 +134,13 @@ pub(super) fn string_hash_code(value: &str) -> i32 {
         h1 = mix_h1(h1, mix_k1(byte as i8 as i32));
     }
     fmix(h1, bytes.len() as i32)
+}
+
+/// `Arrays.hashCode` of a `byte[]`.
+pub(super) fn binary_hash_code(bytes: &[u8]) -> i32 {
+    bytes.iter().fold(1_i32, |hash, &byte| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(byte as i8))
+    })
 }
 
 /// Murmur3 (x86, 32 bits, seed 0) of a 4-byte integer, as `OpenHashSet` hashes a hash code.

@@ -9,6 +9,7 @@ use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, Tr
 use datafusion::common::{Result, Statistics, internal_err, plan_err};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::expressions::FilterRenewal;
 use datafusion::physical_expr::{
     Distribution, OrderingRequirements, PhysicalExpr, PhysicalSortExpr,
 };
@@ -137,6 +138,15 @@ impl ExecutionPlan for TracingExec {
 
     fn check_invariants(&self, check: InvariantLevel) -> Result<()> {
         check_default_invariants(self, check)
+    }
+
+    fn renewed(
+        &self,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        // It is put around the nodes of a plan that is about to run, not of one that is kept.
+        Ok(None)
     }
 
     fn dynamic_expressions_produced(&self) -> Vec<Arc<dyn PhysicalExpr>> {

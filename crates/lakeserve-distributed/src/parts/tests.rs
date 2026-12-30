@@ -320,51 +320,51 @@ fn ranges_are_read_in_parts_as_large_as_their_cost() {
     let groups = costing(&[60 << 20, 20 << 20]);
     assert_eq!(part_count(&groups, 2), Some(2));
     assert_eq!(
-        parts_of(&groups, 2, None),
-        Some(Parts::Packed(vec![6, 2], 2))
+        split_of(&groups, 2, None),
+        Some(Split::Packed(vec![6, 2], 2))
     );
     // Without costs, each range in like parts, a partition each.
     let groups = vec![FileGroup::new(vec![file("a"), file("b")])];
-    assert_eq!(parts_of(&groups, 2, None), Some(Parts::Spread(2)));
+    assert_eq!(split_of(&groups, 2, None), Some(Split::Spread(2)));
     // Many ranges: 160 MiB over 2 cores, parts of 20 MiB in the scan's partitions.
     let groups = costing(&[80 << 20, 20 << 20, 20 << 20, 20 << 20, 20 << 20]);
     assert_eq!(part_count(&groups, 2), None);
     assert_eq!(
-        parts_of(&groups, 2, None),
-        Some(Parts::Packed(vec![4, 1, 1, 1, 1], 5))
+        split_of(&groups, 2, None),
+        Some(Split::Packed(vec![4, 1, 1, 1, 1], 5))
     );
     // Five like ranges on two cores are read in halves, which the partitions share evenly;
     // those under twice the smallest part are read whole.
     assert_eq!(
-        parts_of(&costing(&[20 << 20; 5]), 2, None),
-        Some(Parts::Packed(vec![2; 5], 5))
+        split_of(&costing(&[20 << 20; 5]), 2, None),
+        Some(Split::Packed(vec![2; 5], 5))
     );
-    assert_eq!(parts_of(&costing(&[16 << 20; 32]), 2, None), None);
+    assert_eq!(split_of(&costing(&[16 << 20; 32]), 2, None), None);
     assert_eq!(
-        parts_of(&costing(&[12 << 20, 1 << 20, 1 << 20, 1 << 20]), 2, None),
+        split_of(&costing(&[12 << 20, 1 << 20, 1 << 20, 1 << 20]), 2, None),
         None
     );
     // Four ranges a core or more are read as planned, however large one of them.
     let mut costs = vec![20 << 20; 8];
     costs.push(80 << 20);
-    assert_eq!(parts_of(&costing(&costs), 2, None), None);
+    assert_eq!(split_of(&costing(&costs), 2, None), None);
     // At most 8 parts of a range, or one per core.
     let groups = costing(&[1 << 30, 1 << 20, 1 << 20, 1 << 20, 1 << 20]);
     assert_eq!(
-        parts_of(&groups, 2, None),
-        Some(Parts::Packed(vec![8, 1, 1, 1, 1], 5))
+        split_of(&groups, 2, None),
+        Some(Split::Packed(vec![8, 1, 1, 1, 1], 5))
     );
     // A range without a cost, or one whose rows are chosen already, leaves the scan as planned.
     let mut groups = costing(&[80 << 20, 20 << 20, 20 << 20, 20 << 20]);
     groups.push(FileGroup::new(vec![file("b")]));
-    assert_eq!(parts_of(&groups, 2, None), None);
+    assert_eq!(split_of(&groups, 2, None), None);
     let mut groups = costing(&[80 << 20, 20 << 20, 20 << 20, 20 << 20]);
     groups.push(FileGroup::new(vec![
         file("b")
             .with_extension(ScanCost(20 << 20))
             .with_extension(ParquetAccessPlan::new_all(1)),
     ]));
-    assert_eq!(parts_of(&groups, 2, None), None);
+    assert_eq!(split_of(&groups, 2, None), None);
 }
 
 #[test]
@@ -378,22 +378,22 @@ fn ranges_larger_than_a_streams_share_of_the_read_room_are_read_in_parts() {
     // Eight ranges of 128 MiB on two cores, four a core, are read as planned unless a stream
     // may hold less of them.
     let groups = costing(&[128 << 20; 8]);
-    assert_eq!(parts_of(&groups, 2, None), None);
-    assert_eq!(parts_of(&groups, 2, Some(128 << 20)), None);
+    assert_eq!(split_of(&groups, 2, None), None);
+    assert_eq!(split_of(&groups, 2, Some(128 << 20)), None);
     assert_eq!(
-        parts_of(&groups, 2, Some(40 << 20)),
-        Some(Parts::Packed(vec![4; 8], 8))
+        split_of(&groups, 2, Some(40 << 20)),
+        Some(Split::Packed(vec![4; 8], 8))
     );
     // Few ranges: the counts their cost gives, raised where a part would hold too much.
     let groups = costing(&[60 << 20, 20 << 20]);
     assert_eq!(
-        parts_of(&groups, 2, Some(5 << 20)),
-        Some(Parts::Packed(vec![8, 4], 2))
+        split_of(&groups, 2, Some(5 << 20)),
+        Some(Split::Packed(vec![8, 4], 2))
     );
     // At most 8 parts of a range, or one per core.
     assert_eq!(
-        parts_of(&costing(&[1 << 30; 8]), 2, Some(8 << 20)),
-        Some(Parts::Packed(vec![8; 8], 8))
+        split_of(&costing(&[1 << 30; 8]), 2, Some(8 << 20)),
+        Some(Split::Packed(vec![8; 8], 8))
     );
 }
 
@@ -929,6 +929,72 @@ async fn a_scan_under_a_limit_is_read_as_planned() {
         .map(RecordBatch::num_rows)
         .sum();
     assert_eq!(rows, 3);
+}
+
+/// The copies of a kept plan read a scan in the parts that the first one with known footers made,
+/// which hold the rows that the predicate keeps, and on other cores in parts for these.
+#[tokio::test]
+async fn copies_of_a_kept_scan_are_read_in_the_same_parts() {
+    let a: ArrayRef = Arc::new(Int32Array::from_iter_values(0..5_000_000));
+    let batch = RecordBatch::try_from_iter([("a", a)]).unwrap();
+    let store = Arc::new(InMemory::new());
+    write_parquet(&store, "f.parquet", &batch, true).await;
+    let ctx = Arc::new(TaskContext::default());
+    let runtime = ctx.runtime_env();
+    let url = ObjectStoreUrl::parse("memory://").unwrap();
+    runtime.register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+    let meta = store.head(&Path::from("f.parquet")).await.unwrap();
+    let source = ParquetSource::new(batch.schema())
+        .with_predicate(Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(4_500_000)))),
+        )))
+        .with_pushdown_filters(true);
+    let groups = [FileGroup::new(vec![PartitionedFile::from(meta)])];
+    let config = FileScanConfigBuilder::new(url, Arc::new(source))
+        .with_file_groups(KeptParts::attach(&groups))
+        .build();
+    let place = KeptParts::of(&config).unwrap().clone();
+    let kept = |cores| {
+        let made_for = PartsFor {
+            cores,
+            largest_part: None,
+        };
+        place.get(&config.file_groups, made_for)
+    };
+    let in_parts = |cores| {
+        let scan = DataSourceExec::from_data_source(config.clone());
+        scans_in_parts(&runtime, scan, cores, 16, None)
+    };
+    let files = |scan: &Arc<dyn ExecutionPlan>| -> Vec<Vec<Option<ParquetAccessPlan>>> {
+        let (config, _) = parquet_scan(scan).unwrap();
+        let plan = |file: &PartitionedFile| file.extensions.get::<ParquetAccessPlan>().cloned();
+        let groups = config.file_groups.iter();
+        groups
+            .map(|group| group.iter().map(plan).collect())
+            .collect()
+    };
+
+    // The first run reads the footer, which it does not know before.
+    let first = in_parts(2).await.unwrap();
+    assert!(kept(2).is_none());
+    let second = in_parts(2).await.unwrap();
+    assert!(kept(2).is_some());
+    let third = in_parts(2).await.unwrap();
+    assert!(files(&first).len() > 1);
+    assert_eq!(files(&first), files(&second));
+    assert_eq!(files(&first), files(&third));
+    for scan in [first, second, third] {
+        let fingerprint = plan_fingerprints(scan.as_ref(), &ConfigOptions::new());
+        assert!(fingerprint.fingerprint.is_ok(), "{fingerprint:?}");
+        let rows = collect_partitioned(scan, Arc::clone(&ctx)).await.unwrap();
+        let rows = rows.iter().flatten().map(RecordBatch::num_rows);
+        assert_eq!(rows.sum::<usize>(), 4_500_000);
+    }
+
+    let fewer = in_parts(1).await.unwrap();
+    assert!(files(&fewer).len() < files(&in_parts(2).await.unwrap()).len());
 }
 
 #[tokio::test]

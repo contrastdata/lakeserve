@@ -1,8 +1,10 @@
 use std::fmt::Debug;
 
 use async_recursion::async_recursion;
+use datafusion::arrow::datatypes::DataType;
 use datafusion_common::DFSchemaRef;
-use datafusion_expr::expr;
+use datafusion_common::tree_node::TreeNode;
+use datafusion_expr::{ExprSchemable, WindowFunctionDefinition, expr};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 
@@ -372,6 +374,44 @@ impl PlanResolver<'_> {
         let NamedExpr { expr, .. } = self
             .resolve_named_expression(expressions, schema, state)
             .await?;
+        Ok(expr)
+    }
+
+    /// The condition of an aggregate function's `FILTER` clause, with the checks of Spark.
+    pub(super) async fn resolve_aggregate_filter(
+        &self,
+        filter: spec::Expr,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<expr::Expr> {
+        let NamedExpr { name, expr, .. } =
+            self.resolve_named_expression(filter, schema, state).await?;
+        let invalid = |class: &str, expected: &str| {
+            PlanError::analysis(format!(
+                "[INVALID_AGGREGATE_FILTER.{class}] The FILTER expression \"{}\" in an aggregate \
+                 function is invalid. Expected a FILTER expression {expected}.",
+                name.join(", ")
+            ))
+        };
+        let is_aggregate = |x: &expr::Expr| match x {
+            expr::Expr::AggregateFunction(_) => true,
+            expr::Expr::WindowFunction(window) => {
+                matches!(window.fun, WindowFunctionDefinition::AggregateUDF(_))
+            }
+            _ => false,
+        };
+        if expr.exists(|x| Ok(is_aggregate(x)))? {
+            return Err(invalid("CONTAINS_AGGREGATE", "without an aggregation"));
+        }
+        if expr.exists(|x| Ok(matches!(x, expr::Expr::WindowFunction(_))))? {
+            return Err(invalid(
+                "CONTAINS_WINDOW_FUNCTION",
+                "without a window function",
+            ));
+        }
+        if expr.get_type(schema)? != DataType::Boolean {
+            return Err(invalid("NOT_BOOLEAN", "of the BOOLEAN type"));
+        }
         Ok(expr)
     }
 

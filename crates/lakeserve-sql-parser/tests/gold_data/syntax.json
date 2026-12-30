@@ -3838,6 +3838,9 @@
                     "nonTerminal": "Option(FilterClause)"
                   },
                   {
+                    "nonTerminal": "Option(NullTreatment)"
+                  },
+                  {
                     "nonTerminal": "Option(OverClause)"
                   }
                 ]

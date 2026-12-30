@@ -60,6 +60,10 @@ impl SessionExtension for SparkSession {
 }
 
 impl SessionConfigProvider for SparkSession {
+    fn session_user(&self) -> Option<&str> {
+        Some(self.user_id())
+    }
+
     fn get_options(&self, keys: &[&str]) -> Result<Vec<Option<String>>> {
         let state = self
             .state
@@ -487,6 +491,7 @@ mod tests {
         session.unset_config(vec![SparkConfigKey::SPARK_SQL_ANSI_ENABLED.to_string()])?;
         assert!(session.plan_config()?.ansi_mode);
         assert_eq!(session.plan_config()?.session_user_id, "user");
+        assert_eq!(session.session_user(), Some("user"));
         Ok(())
     }
 

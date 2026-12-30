@@ -16,7 +16,9 @@ use lakeserve_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, WinFunctionInput};
-use crate::function::{get_built_in_aggregate_function, get_built_in_window_function};
+use crate::function::{
+    filter_window_aggregate, get_built_in_aggregate_function, get_built_in_window_function,
+};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::function::unsupported_udf;
@@ -91,7 +93,7 @@ impl PlanResolver<'_> {
                 is_internal: _,
                 is_distinct,
                 ignore_nulls,
-                filter: None,
+                filter,
                 order_by: None,
             }) => {
                 let Ok(function_name) = <Vec<String>>::from(function_name).one() else {
@@ -105,12 +107,19 @@ impl PlanResolver<'_> {
                     .resolve_expressions_and_names(arguments, schema, state)
                     .await?;
                 let function = get_built_in_window_function(&canonical_function_name)?;
-                // As in Spark, a ranking or offset function rejects `DISTINCT` as syntax and an
-                // aggregate function rejects it as a distinct window function.
-                if is_distinct && get_built_in_aggregate_function(&canonical_function_name).is_err()
+                // As in Spark, a ranking or offset function rejects `DISTINCT` and `FILTER` as
+                // syntax and an aggregate function rejects `DISTINCT` as a distinct window
+                // function.
+                let unsupported_syntax = if is_distinct {
+                    Some("DISTINCT")
+                } else {
+                    filter.as_ref().map(|_| "FILTER clause")
+                };
+                if let Some(syntax) = unsupported_syntax
+                    && get_built_in_aggregate_function(&canonical_function_name).is_err()
                 {
                     return Err(PlanError::analysis(format!(
-                        "[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX] Invalid SQL syntax: The function `{canonical_function_name}` does not support DISTINCT."
+                        "[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX] Invalid SQL syntax: The function `{canonical_function_name}` does not support {syntax}."
                     )));
                 }
                 if is_distinct {
@@ -137,19 +146,21 @@ impl PlanResolver<'_> {
                         schema,
                     },
                 };
-                (function(input)?, function_name, argument_display_names)
+                let window = match filter {
+                    Some(filter) => {
+                        let filter = self
+                            .resolve_aggregate_filter(*filter, schema, state)
+                            .await?;
+                        filter_window_aggregate(function(input)?, &filter)?
+                    }
+                    None => function(input)?,
+                };
+                (window, function_name, argument_display_names)
             }
             spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
                 order_by: Some(_), ..
             }) => {
                 return Err(PlanError::todo("WITHIN GROUP clause in window expression"));
-            }
-            spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                filter: Some(_), ..
-            }) => {
-                return Err(PlanError::analysis(
-                    "[_LEGACY_ERROR_TEMP_1030] Window aggregate function with filter predicate is not supported yet.",
-                ));
             }
             spec::Expr::CommonInlineUserDefinedFunction(function) => {
                 return Err(unsupported_udf(&function.function));

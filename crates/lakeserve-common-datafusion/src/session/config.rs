@@ -6,6 +6,11 @@ use crate::extension::SessionExtension;
 
 /// Provides effective session configuration without exposing the owning session.
 pub trait SessionConfigProvider: Send + Sync + 'static {
+    /// The immutable session user, if known. Never read it from a mutable SQL option.
+    fn session_user(&self) -> Option<&str> {
+        None
+    }
+
     /// Reads the selected keys from one coherent configuration state.
     ///
     /// Returns owned values in input order, with exactly one entry per key.
@@ -25,6 +30,10 @@ pub struct SessionConfigService {
 impl SessionConfigService {
     pub fn new(provider: Arc<dyn SessionConfigProvider>) -> Self {
         Self { provider }
+    }
+
+    pub fn session_user(&self) -> Option<&str> {
+        self.provider.session_user().filter(|id| !id.is_empty())
     }
 
     pub fn get_options(&self, keys: &[&str]) -> Result<Vec<Option<String>>> {
@@ -90,6 +99,7 @@ mod tests {
     fn accepts_empty_requests_and_missing_values() -> Result<()> {
         let service = SessionConfigService::new(Arc::new(FixedProvider(vec![])));
         assert!(service.get_options(&[])?.is_empty());
+        assert!(service.session_user().is_none());
         let service = SessionConfigService::new(Arc::new(FixedProvider(vec![None])));
         assert_eq!(service.get_option("missing")?, None);
         Ok(())

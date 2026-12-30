@@ -16,7 +16,10 @@ local disk when memory is short (see [spill files](block-cache.md#spill-files)).
 
 The memory governor counts every byte each query allocates and holds back scan reads past the
 budget. Above the hard limit it cancels the query that holds the most beyond what it was granted
-(see [waiting for memory](#waiting-for-memory)), which then runs again alone.
+(see [waiting for memory](#waiting-for-memory)), which then runs again alone. The hard limit is
+an eighth of the node's memory, at least 1 GiB, short of all of it. On nodes under about 7 GiB it
+is instead a quarter of the way from the budget to all of the node's memory, so that a query has
+room to start spilling.
 
 ### Huge pages
 
@@ -85,6 +88,72 @@ limit beyond `max_running` and memory). Up to `admission.background_max_queued` 
 may wait for a place. A query that runs again alone after running out of memory takes the
 background gate exclusively: it waits for the background queries that run, not for those that wait
 for memory, which hold no place.
+
+### Live aggregate sharing
+
+A coordinator without workers shares identical blocking aggregates across
+overlapping reads by default. Set `admission.inflight.mode` at startup.
+
+* `auto` (default) requires an exact match and a plan eligible for completed
+  result reuse. Both the server defaults and the session must enable
+  `lakeserve.reuse.rows`. The smaller of their `rows_max_size` limits also
+  caps the aggregate. A completed result still takes precedence.
+* `off` disables live sharing without changing completed result reuse.
+* `observe` counts matching arrivals while running each query independently.
+  Compare `lakeserve_inflight_observed_total` and
+  `lakeserve_inflight_observed_compute_ns_total` to the workload. Compute time
+  sums operator timers and can differ from CPU time.
+* `exact` requires the same deterministic aggregate, versioned Iceberg scan,
+  user, execution priority, result schema and partition layout.
+* `compatible` also admits a subset or reordering of measures and certain
+  narrower comparisons on a grouping key. The producer always executes its
+  original input and aggregation.
+
+All modes require the same backing artifact cache and the same session
+fingerprint salt. As with completed results, scope the cache or salt to
+sessions that resolve object stores the same way and have the same access
+context. An embedder that supplies a salt must preserve the plan settings it
+covers when adding an access scope. Equal store URLs alone are insufficient.
+A matching session user is an additional check. It cannot authenticate a
+client. For example, all HTTP sessions use the name `http`. Scans with
+per-read storage credentials are ineligible.
+
+Setting `lakeserve.reuse.enabled = false` opts out in every mode. Verifying
+reuse or caching subplans also bypasses live sharing. The explicit `exact`,
+`compatible` and `observe` modes work even when result caching is off.
+
+The first query on an idle server takes the ordinary path. With two overlapping
+queries the second can offer an aggregate. A third query can join before output
+begins. Producers never wait for readers. A reader reserves space before it
+waits. It takes every partition from one completed aggregate or executes its own
+plan. The waiting deadline is 500 ms from the offer. A fallback can therefore
+add latency. No rows are kept for later requests by this feature.
+
+In `auto`, an unmatched offer skips estimating output size. A potential
+reader estimates its identical aggregate outside the directory lock, then
+checks again that an offer is still open before reserving memory. Other
+modes estimate before offering because a covering result can be larger.
+
+The check uses the query's existing plan fingerprints when available. Even
+when both retained rows and join builds are disabled, the server can reuse
+the fingerprint of matching session settings. Each query still checks its
+own plan, user, snapshot and output layout.
+
+Concurrent lookups can find the directory locked. The coordinator retries up
+to ten times with bounded spin hints. After a collision, a request can join an
+existing offer or run its own plan. Only a request that acquires the directory
+on its first attempt can open a new offer. Compare
+`lakeserve_inflight_contended_total` (initial collisions) with
+`lakeserve_inflight_busy_total` (lookups skipped after all retries).
+
+Check `lakeserve_inflight_joins_total` against `lakeserve_inflight_replays_total`,
+`lakeserve_inflight_fallbacks_total` and `lakeserve_inflight_timeouts_total`.
+Watch `lakeserve_inflight_active`, `lakeserve_inflight_waiting` and
+`lakeserve_inflight_reserved_bytes` as traffic subsides. Compare tail latency and
+CPU at the same load before expanding use. The directory admits at most 64
+offers and 32 readers per offer. The server bounds each reservation by
+`admission.inflight.max_size`, 16 MiB and 1/128 of the memory pool. Outstanding
+reservations together can use at most 1/32 of that pool.
 
 ### Waiting for memory
 

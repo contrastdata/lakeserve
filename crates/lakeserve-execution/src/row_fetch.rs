@@ -28,7 +28,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::parquet::file::metadata::PageIndexPolicy;
-use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+use datafusion::physical_expr::expressions::{BinaryExpr, FilterRenewal, lit};
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{Partitioning, PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
@@ -283,6 +283,26 @@ impl RowFetchExec {
         })
     }
 
+    /// This fetch with another scan of the same rows and columns, as one that reads through the
+    /// caches of another session.
+    pub fn with_equivalent_source(&self, source: Arc<dyn ExecutionPlan>) -> Self {
+        self.over(Arc::clone(&self.input), source)
+    }
+
+    /// This fetch, not run yet, over an input and a source with the properties of its own.
+    fn over(&self, input: Arc<dyn ExecutionPlan>, source: Arc<dyn ExecutionPlan>) -> Self {
+        Self {
+            input,
+            source,
+            row_id: self.row_id,
+            file_bits: self.file_bits,
+            fills: self.fills.clone(),
+            schema: Arc::clone(&self.schema),
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+        }
+    }
+
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
         &self.input
     }
@@ -362,6 +382,17 @@ impl ExecutionPlan for RowFetchExec {
 
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![true]
+    }
+
+    fn renewed(
+        &self,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let Some(source) = self.source.renewed(vec![], renewal)? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(self.over(children.swap_remove(0), source))))
     }
 
     fn with_new_children(

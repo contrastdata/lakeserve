@@ -42,7 +42,9 @@ use datafusion::physical_planner::ExtensionPlanner;
 use datafusion::prelude::SessionContext;
 use lakeserve_catalog::provider::CatalogProvider;
 use lakeserve_common_datafusion::logical_rewriter::LogicalRewriter;
-pub use lakeserve_distributed::{DistributedScan, ExecutionCodec, ExecutionPlacement, ScanUnit};
+pub use lakeserve_distributed::{
+    DistributedScan, ExecutionCodec, ExecutionPlacement, RowCost, ScanUnit,
+};
 use lakeserve_session::runtime::SessionExtensions;
 use lakeserve_source::datasource::DataSource;
 pub use lakeserve_spark_connect::entrypoint::{Endpoint, EndpointShutdown};

@@ -12,6 +12,7 @@ use lakeserve_function::scalar::map::map_from::{SparkMapFromArrays, SparkMapFrom
 use lakeserve_function::scalar::map::str_to_map::StrToMap;
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 
+use super::array::coerce_arrays_of_nested;
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
@@ -342,8 +343,9 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         })
         .unzip();
 
-    let keys = expr_fn::array_concat(keys);
-    let values = expr_fn::array_concat(values);
+    let schema = input.function_context.schema;
+    let keys = expr_fn::array_concat(coerce_arrays_of_nested(keys, schema)?);
+    let values = expr_fn::array_concat(coerce_arrays_of_nested(values, schema)?);
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     let result = F::udf(SparkMapFromArrays::new(last_value_wins))(ScalarFunctionInput {

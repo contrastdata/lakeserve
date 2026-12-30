@@ -24,8 +24,8 @@ use datafusion_datasource::file_scan_config::FileRead;
 use crate::options::{MAX_STALENESS_OPTION, PlanResources, option_entries};
 use crate::scan::{
     ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds, FilterSample,
-    GroupsMemo, JoinPruned, ParquetScanMetadata, PlannedReads, RowGroupBounds, RowGroupStatistics,
-    ScanPart, ScanTable, StatisticsForBounds, ValueFrequencies,
+    GroupsMemo, JoinPruned, KeptParts, ParquetScanMetadata, PlannedReads, RowGroupBounds,
+    RowGroupStatistics, ScanPart, ScanTable, StatisticsForBounds, ValueFrequencies,
 };
 
 /// The version of the rules that fingerprints are made by.
@@ -235,6 +235,7 @@ fn file_extensions(
         extensions.contains::<FilterSample>(),
         // What placement weighs a scan that join pruning cut by: the files left are read whole.
         extensions.contains::<JoinPruned>(),
+        extensions.contains::<KeptParts>(),
         table.is_some(),
     ];
     let known = planning.into_iter().filter(|present| *present).count();

@@ -30,7 +30,7 @@ use datafusion::physical_plan::joins::JoinBuildHistory;
 use datafusion::physical_plan::reuse::{PlanArtifacts, artifact_kind};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use lakeserve_common_datafusion::fingerprint::{
-    fingerprint_in, fingerprint_salt, salted_fingerprints,
+    OptionsSalt, fingerprint_in, fingerprint_salt, salted_fingerprints,
 };
 use rand::{RngExt, rng};
 
@@ -682,14 +682,29 @@ pub fn query_fingerprints(options: &ConfigOptions) -> PlanFingerprints {
     salted_fingerprints(kept_salt(options))
 }
 
+/// Honor the session's choice of salt on both the result and live reuse paths.
+/// A server installs kept_salt. Embedders may scope reuse more narrowly.
+pub(crate) fn session_fingerprints(config: &SessionConfig) -> PlanFingerprints {
+    let options = config.options();
+    match config.get_extension::<OptionsSalt>() {
+        Some(salt) => salted_fingerprints(salt.0(options)),
+        None => query_fingerprints(options),
+    }
+}
+
+fn needs_fingerprints(options: &ConfigOptions) -> bool {
+    LakeserveOptions::of(options).is_ok_and(|options| {
+        let reuse = &options.reuse;
+        reuse.enabled && (reuse.rows || reuse.subplans || reuse.join_builds != JoinBuildReuse::Off)
+    })
+}
+
 /// The fingerprints that the parts of one query of a session with `options` share, if the
 /// session reuses what its plans compute: the query carries them in the configuration of its
 /// session, where each part that asks for the fingerprint of a node finds it, computed once for
 /// the query.
 pub fn fingerprints_for_query(options: &ConfigOptions) -> Option<Arc<PlanFingerprints>> {
-    let reuse = &LakeserveOptions::of(options).ok()?.reuse;
-    let fingerprinted = reuse.rows || reuse.subplans || reuse.join_builds != JoinBuildReuse::Off;
-    (reuse.enabled && fingerprinted).then(|| Arc::new(query_fingerprints(options)))
+    needs_fingerprints(options).then(|| Arc::new(query_fingerprints(options)))
 }
 
 /// A context of one query of the session of `ctx`, whose configuration carries the fingerprints
@@ -697,7 +712,12 @@ pub fn fingerprints_for_query(options: &ConfigOptions) -> Option<Arc<PlanFingerp
 /// [`fingerprints_for_query`]): a copy of the state of the session, with its runtime and its
 /// extensions.
 pub fn query_context(ctx: &SessionContext) -> Option<SessionContext> {
-    let fingerprints = fingerprints_for_query(ctx.state_ref().read().config().options())?;
+    let fingerprints = {
+        let state = ctx.state_ref();
+        let state = state.read();
+        let config = state.config();
+        needs_fingerprints(config.options()).then(|| Arc::new(session_fingerprints(config)))?
+    };
     let mut state = ctx.state();
     state.config_mut().set_extension(fingerprints);
     Some(SessionContext::new_with_state(state))

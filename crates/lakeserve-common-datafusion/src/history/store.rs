@@ -12,6 +12,7 @@ use std::mem::size_of;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::history::consulted::{asked_joins, asked_rows};
 use crate::history::key::JoinKey;
 use crate::history::observe::Observation;
 use crate::history::validate::Verdicts;
@@ -256,6 +257,12 @@ impl CardinalityHistory {
 
     /// What the history knows of the rows of `key`, read from the tables at `current`.
     pub fn lookup(&self, key: JoinKey, current: &[ScanTable]) -> Option<Feedback> {
+        let answer = self.look_up(key, current);
+        asked_rows(key, current, answer);
+        answer
+    }
+
+    fn look_up(&self, key: JoinKey, current: &[ScanTable]) -> Option<Feedback> {
         HistoryCounters::add(&self.counters.lookups, 1);
         let mut entries = self.entries.lock().ok()?;
         let entry = entries.map.get(&key)?;
@@ -308,7 +315,7 @@ impl CardinalityHistory {
         let Ok(entries) = self.entries.lock() else {
             return vec![];
         };
-        let mut found = vec![];
+        let mut found: Vec<(JoinKey, Box<[JoinKey]>)> = vec![];
         for leaf in leaves {
             for key in entries.joins.get(leaf).into_iter().flatten() {
                 if found.iter().any(|(found, _)| found == key) {
@@ -321,6 +328,8 @@ impl CardinalityHistory {
                 }
             }
         }
+        drop(entries);
+        asked_joins(leaves, &found);
         found
     }
 

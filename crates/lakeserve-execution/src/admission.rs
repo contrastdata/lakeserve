@@ -96,6 +96,8 @@ pub struct AdmissionConfig {
     /// Whether queries start once the memory has room for what their plans need (`on`), or at
     /// once (`off`).
     pub memory: MemoryAdmissionMode,
+    /// Sharing of a blocking aggregate among overlapping local queries.
+    pub inflight: crate::inflight::InflightConfig,
     /// How queries share the node's cores: each poll of a query's spawned work holds one of a slot
     /// per core, divided between queries by their demand and by a weight that falls as their work
     /// runs, so that short queries beside long ones keep their latency. See
@@ -119,6 +121,7 @@ impl Default for AdmissionConfig {
             background_max_running: 0,
             background_max_queued: 4,
             memory: MemoryAdmissionMode::On,
+            inflight: crate::inflight::InflightConfig::default(),
             cpu_slots: CpuSlotsConfig::default(),
         }
     }

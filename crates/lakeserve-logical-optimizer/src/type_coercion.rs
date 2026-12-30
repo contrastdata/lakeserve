@@ -78,13 +78,12 @@ use lakeserve_function::scalar::datetime::timestamp_cast::session_wall_clock;
 
 use crate::session_timestamp::convert_session_timestamp_casts;
 use crate::type_coercion::struct_names::{
-    cast_by_name, compare_all_by_position, compare_by_position, compare_with_subquery_by_position,
-    with_case_of,
+    compare_all_by_position, compare_by_position, compare_with_subquery_by_position, with_case_of,
 };
 
 mod struct_names;
 
-pub use struct_names::union_by_position;
+pub use struct_names::{cast_by_name, cast_by_position, union_by_position, with_names_of_first};
 
 /// Performs type coercion by determining the schema
 /// and performing the expression rewrites.

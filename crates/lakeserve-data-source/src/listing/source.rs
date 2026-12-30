@@ -8,7 +8,9 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::datasource::physical_plan::FileSinkConfig;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, TableSource};
+use datafusion::logical_expr::{
+    Extension, LogicalPlan, LogicalPlanBuilder, TableScan, TableSource,
+};
 use datafusion::physical_expr::{LexRequirement, Partitioning};
 use datafusion::physical_expr_common::sort_expr::LexOrdering;
 use datafusion::physical_plan::ExecutionPlan;
@@ -25,6 +27,7 @@ use lakeserve_source::datasource::{
 use object_store::{ObjectMeta, ObjectStore};
 use url::Url;
 
+use crate::listing::planner::kept_files_for_scan;
 use crate::listing::table::{ListingTableSource, ListingTableSourceConfig};
 use crate::listing::utils::{
     infer_partitions, inferred_partition_fields, remove_partition_collisions,
@@ -194,6 +197,18 @@ impl<T: FormatFactory> DataSource for ListingDataSource<T> {
             (Some(a), Some(b)) => a.plans_as(b),
             _ => false,
         }
+    }
+
+    async fn planned_files(
+        &self,
+        scan: &TableScan,
+        ctx: &dyn Session,
+    ) -> Result<Option<Arc<dyn Any + Send + Sync>>> {
+        let Some(source) = scan.source.downcast_ref::<ListingTableSource>() else {
+            return Ok(None);
+        };
+        let kept = kept_files_for_scan(source, scan, ctx).await?;
+        Ok(kept.map(|kept| kept as Arc<dyn Any + Send + Sync>))
     }
 
     async fn create_source(

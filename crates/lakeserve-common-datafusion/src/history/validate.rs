@@ -105,7 +105,7 @@ pub fn observed_joins_hidden() -> bool {
 }
 
 /// How a query plans, from the most of the history to none of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlanMode {
     WithHistory,
     WithoutObservedJoins,

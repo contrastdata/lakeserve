@@ -431,13 +431,14 @@ pub struct FunctionExpr {
     pub name: ObjectName,
     #[parser(function = |e, o| compose(e, o))]
     pub arguments: FunctionArgumentList,
-    // The null treatment can be inside or outside the function argument list.
-    // The SQL analyzer should handle conflicts between the two.
+    // The null treatment can be inside the function argument list, behind it or behind the filter.
+    // The SQL analyzer should handle conflicts between them.
     pub null_treatment: Option<NullTreatment>,
     #[parser(function = |e, o| compose(e, o))]
     pub within_group: Option<WithinGroupClause>,
     #[parser(function = |e, o| compose(e, o))]
     pub filter: Option<FilterClause>,
+    pub filter_null_treatment: Option<NullTreatment>,
     #[parser(function = |e, o| compose(e, o))]
     pub over_clause: Option<OverClause>,
 }

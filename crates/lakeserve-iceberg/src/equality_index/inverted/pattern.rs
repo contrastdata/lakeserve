@@ -5,13 +5,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use futures::{StreamExt, stream};
 use lakeserve_function::scalar::string::spark_regex::TokenPattern;
+use tantivy::HasLen;
 use tantivy::postings::TermInfo;
-use tantivy::{HasLen, InvertedIndexReader};
+use tantivy::termdict::{TermDictionary, TermStreamer};
 
+use super::pairs::{self, Span};
 use super::{Block, FieldReader, Layout, Lists, MAX_PREFIX_POSTINGS, MAX_READ, PAGE, Page, Reader};
 
-const MAX_KEYS: usize = 1 << 18;
+pub(super) const MAX_KEYS: usize = 1 << 18;
 const MAX_MATCHES: usize = 64;
 const MAX_RANGES: usize = 16;
 const MAX_GAP: usize = 16 * PAGE;
@@ -73,7 +76,7 @@ pub(super) fn spans(terms: &[TermInfo], max_gap: usize) -> impl Iterator<Item = 
 impl Reader<'_> {
     pub(super) async fn expand_pattern(
         &self,
-        column: &FieldReader,
+        column: &Arc<FieldReader>,
         matcher: &Arc<TokenPattern>,
         broad_patterns: &AtomicUsize,
     ) -> Option<Lists> {
@@ -96,11 +99,11 @@ impl Reader<'_> {
                 if broad_patterns.load(Ordering::Relaxed) >= 2 {
                     return Err(());
                 }
-                let reader = Arc::clone(&column.reader);
+                let column = Arc::clone(column);
                 let matcher = Arc::clone(matcher);
                 let layout = self.layout;
-                super::decode_work(reader.terms().num_terms(), async move {
-                    expand(&reader, layout, &matcher).await
+                super::decode_work(column.reader.terms().num_terms(), async move {
+                    expand(&column, layout, &matcher).await
                 })
                 .await
                 .ok_or(())
@@ -121,8 +124,19 @@ impl Reader<'_> {
     }
 }
 
-async fn expand(inv: &InvertedIndexReader, layout: Layout, matcher: &TokenPattern) -> Option<Page> {
-    let dictionary = inv.terms();
+async fn words<'a>(dictionary: &'a TermDictionary, span: &Span<'_>) -> Option<TermStreamer<'a>> {
+    let mut range = dictionary.range();
+    if let Some(start) = span.start {
+        range = range.ge(start);
+    }
+    if let Some(end) = span.end {
+        range = range.lt(end);
+    }
+    range.into_stream_async().await.ok()
+}
+
+async fn expand(column: &FieldReader, layout: Layout, matcher: &TokenPattern) -> Option<Page> {
+    let dictionary = column.reader.terms();
     let expected = dictionary.num_terms();
     // An infix can require every block. Cap the transfer at a tenth of
     // the data file, with the same one-read floor as a prefix lookup.
@@ -130,38 +144,60 @@ async fn expand(inv: &InvertedIndexReader, layout: Layout, matcher: &TokenPatter
     if expected > MAX_KEYS || dictionary.file_slice_for_range(.., None).len() as u64 > limit {
         return None;
     }
-    let mut stream = READING_DICTIONARY
-        .scope((), dictionary.range().into_stream_async())
-        .await
-        .ok()?;
+    // Without its letter pairs, or if they rule out little, read the whole dictionary.
+    let record = match &column.pairs {
+        Some(file) => file.read_bytes_async().await.ok(),
+        None => None,
+    };
+    let spans = record
+        .as_ref()
+        .and_then(|bytes| pairs::spans(bytes, expected, matcher.required()))
+        .unwrap_or_else(|| {
+            vec![Span {
+                start: None,
+                end: None,
+                words: expected,
+            }]
+        });
+    let mut reads = Vec::with_capacity(spans.len());
+    for span in &spans {
+        reads.push(words(dictionary, span));
+    }
+    let streams = READING_DICTIONARY
+        .scope((), stream::iter(reads).buffered(4).collect::<Vec<_>>())
+        .await;
     let mut entries: Vec<TermInfo> = vec![];
     let mut documents = 0usize;
-    for i in 0..expected {
-        if i > 0 && i.is_multiple_of(8192) {
-            tokio::task::yield_now().await;
+    for (span, stream) in spans.iter().zip(streams) {
+        let mut stream = stream?;
+        for i in 0..span.words {
+            if i > 0 && i.is_multiple_of(8192) {
+                tokio::task::yield_now().await;
+            }
+            let (term, hit) = stream.next()?;
+            if !matcher.matches(term)? {
+                continue;
+            }
+            documents = documents.checked_add(hit.doc_freq as usize)?;
+            if hit.doc_freq == 0
+                || hit.doc_freq as usize > layout.rows
+                || hit.postings_range.is_empty()
+                || entries
+                    .last()
+                    .is_some_and(|last| last.postings_range.end > hit.postings_range.start)
+            {
+                return None;
+            }
+            if entries.len() == MAX_MATCHES
+                || (!entries.is_empty() && documents > MAX_PREFIX_POSTINGS)
+            {
+                return Some(Page::PatternBypass);
+            }
+            entries.push(hit.clone());
         }
-        let (term, hit) = stream.next()?;
-        if !matcher.matches(term)? {
-            continue;
-        }
-        documents = documents.checked_add(hit.doc_freq as usize)?;
-        if hit.doc_freq == 0
-            || hit.doc_freq as usize > layout.rows
-            || hit.postings_range.is_empty()
-            || entries
-                .last()
-                .is_some_and(|last| last.postings_range.end > hit.postings_range.start)
-        {
+        if stream.next().is_some() {
             return None;
         }
-        if entries.len() == MAX_MATCHES || (!entries.is_empty() && documents > MAX_PREFIX_POSTINGS)
-        {
-            return Some(Page::PatternBypass);
-        }
-        entries.push(hit.clone());
-    }
-    if stream.next().is_some() {
-        return None;
     }
     let budget = (layout.data_size / 32).clamp(MAX_READ as u64, 1 << 20) as usize;
     let gap = posting_gap(&entries, budget)?;

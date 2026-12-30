@@ -9,6 +9,7 @@ mod exchange_unions;
 pub(crate) mod join_distribution;
 #[cfg(test)]
 mod join_pruning_worker_tests;
+mod operator_cost;
 mod partition_collected_joins;
 mod placement;
 pub(crate) use spread::{History, Memory};
@@ -490,7 +491,7 @@ pub(crate) fn distribute_summarizing(
     summaries: bool,
 ) -> Result<Distributed> {
     let config = session.options().as_ref();
-    let workers = compatible_workers(cluster);
+    let workers = operator_cost::workers_for(cluster, &plan)?;
     if workers.is_empty() {
         return Ok(Distributed::Unplaced(Unplaced::NoWorkers, None));
     }
@@ -545,7 +546,9 @@ pub(crate) fn distribute_summarizing(
         workers: workers.len(),
     };
     // The client reads one stream: gathering it explicitly lets a plan that ends in a scan be cut.
-    let root = if plan.properties().partitioning.partition_count() > 1 {
+    let root = if plan.properties().partitioning.partition_count() > 1
+        || planner.row_work(&plan).is_some_and(|work| work.local > 0)
+    {
         Arc::new(CoalescePartitionsExec::new(plan)) as Arc<dyn ExecutionPlan>
     } else {
         plan
@@ -741,7 +744,7 @@ pub(crate) fn classify(
     plan: &Arc<dyn ExecutionPlan>,
     options: &DistributedOptions,
 ) -> Result<Classification> {
-    let workers = compatible_workers(cluster);
+    let workers = operator_cost::workers_for(cluster, plan)?;
     if !workers.is_empty() && Buffered::of(plan, options).is_some() {
         return Ok(Classification {
             class: PlacementClass::SingleWorker,
@@ -750,7 +753,7 @@ pub(crate) fn classify(
     if kept_here(&workers, plan, options, cluster.codecs())?.is_some() {
         return Ok(Classification::local());
     }
-    let workers = expected_workers(cluster, plan, options)?;
+    let workers = expected_workers(cluster, plan, options, &workers)?;
     Ok(Classification {
         class: match workers {
             0 => PlacementClass::Local,
@@ -767,8 +770,8 @@ fn expected_workers(
     cluster: &Cluster,
     plan: &Arc<dyn ExecutionPlan>,
     options: &DistributedOptions,
+    workers: &[WorkerInfo],
 ) -> Result<usize> {
-    let workers = compatible_workers(cluster);
     if workers.len() <= 1 || effects(plan)? != Effects::None {
         return Ok(workers.len());
     }
@@ -788,7 +791,7 @@ fn expected_workers(
     let single = runs_on_single_worker(
         scans.placement_bytes(options),
         ranges,
-        &workers,
+        workers,
         options.single_worker_threshold,
     );
     let whole = single_worker_ranking(
@@ -796,7 +799,7 @@ fn expected_workers(
         plan,
         &scans,
         single,
-        &workers,
+        workers,
         options,
         Weighing::Predict,
     );
@@ -822,6 +825,18 @@ fn single_worker_ranking(
     options: &DistributedOptions,
     weighing: Weighing,
 ) -> Weighed {
+    if options.spread_by_cost && !cluster.codecs().is_empty() && (small || scans.ranges() == 1) {
+        let shares = options
+            .fanout_load_aware
+            .then(|| cluster.shares().of(workers))
+            .flatten();
+        let sites = shares.map_or(workers.len() as f64, |s| s.iter().sum());
+        if operator_cost::estimate(qualify::without_coalesce(plan), cluster.codecs(), sites)
+            .is_some_and(|work| work.split)
+        {
+            return Weighed::default();
+        }
+    }
     // A provider's only unit cannot be divided even for a large scan. For small
     // whole plans, prefer the largest unit's owner without inventing Parquet reads.
     if let Some(unit) = scans.largest_unit {
@@ -1493,6 +1508,21 @@ impl<'a> StagePlanner<'a> {
         plan: &Arc<dyn ExecutionPlan>,
         gather: GatherMode,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if matches!(gather, GatherMode::Union { fetch: None })
+            && let Some(work) = self.row_work(plan)
+            && work.local > 0
+            && let Some(stage) = self.gather_below(plan, work.local)?
+        {
+            return Ok(Some(stage));
+        }
+        self.gather_at(plan, gather)
+    }
+
+    fn gather_at(
+        &mut self,
+        plan: &Arc<dyn ExecutionPlan>,
+        gather: GatherMode,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let top = match &gather {
             GatherMode::Merge {
                 ordering,
@@ -1508,7 +1538,9 @@ impl<'a> StagePlanner<'a> {
             Some(StagePlan::Leaf { plan, partitioned }) => {
                 self.leaf_gather(plan, &partitioned, gather)
             }
-            Some(StagePlan::Extension { plan, scan }) => self.extension_gather(plan, scan, gather),
+            Some(StagePlan::Extension { plan, scans }) => {
+                self.extension_gather(plan, &scans, gather)
+            }
             Some(StagePlan::Intermediate {
                 plan,
                 inputs,
@@ -1656,13 +1688,20 @@ impl<'a> StagePlanner<'a> {
                 .unwrap_or_else(|| WhyNot::of(Reason::Operator))
         } else if leaf.replicated_bytes > self.options.replicated_scan_max_size {
             WhyNot::of(Reason::ReplicatedBytes)
-        } else if let Some(scan) = leaf.extension {
-            // Different providers' units have no common key-group contract. Writers size
-            // their output partitions from file assignments, which these scans do not have.
-            if leaf.partitioned.is_empty() && !qualify::is_writer(plan) {
-                return Some(StagePlan::Extension { plan, scan });
+        } else if !leaf.extensions.is_empty() {
+            // The files of a table and the units of a provider have no key groups in common.
+            // Writers size their output partitions from file assignments, which these scans
+            // do not have.
+            if !leaf.partitioned.is_empty() || qualify::is_writer(plan) {
+                WhyNot::of(Reason::Operator)
+            } else if !qualify::same_units(&leaf.extensions) {
+                WhyNot::of(Reason::KeyGroups)
+            } else {
+                return Some(StagePlan::Extension {
+                    plan,
+                    scans: leaf.extensions,
+                });
             }
-            WhyNot::of(Reason::Operator)
         } else if !leaf.has_files() {
             WhyNot::of(Reason::NoFiles)
         } else if !leaf.disjoint() {

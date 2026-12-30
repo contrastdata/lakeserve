@@ -1019,6 +1019,7 @@ fn from_ast_atom_expression(atom: AtomExpr) -> SqlResult<spec::Expr> {
                 null_treatment,
                 within_group,
                 filter,
+                filter_null_treatment,
                 over_clause,
             } = *function;
             let FunctionArgumentList {
@@ -1037,21 +1038,19 @@ fn from_ast_atom_expression(atom: AtomExpr) -> SqlResult<spec::Expr> {
                 Some(DuplicateTreatment::All(_)) | None => false,
                 Some(DuplicateTreatment::Distinct(_)) => true,
             };
-            let null_treatment = match (inner_null_treatment, null_treatment) {
-                (Some(x), None) => Some(x),
-                (None, Some(x)) => Some(x),
-                (Some(_), Some(_)) => {
-                    return Err(SqlError::invalid(
-                        "conflicting null treatment clause inside and outside function argument list",
-                    ));
-                }
-                (None, None) => None,
-            };
-            let ignore_nulls = match null_treatment {
+            let mut null_treatments = [inner_null_treatment, null_treatment, filter_null_treatment]
+                .into_iter()
+                .flatten();
+            let ignore_nulls = match null_treatments.next() {
                 Some(NullTreatment::IgnoreNulls(_, _)) => Some(true),
                 Some(NullTreatment::RespectNulls(_, _)) => Some(false),
                 None => None,
             };
+            if null_treatments.next().is_some() {
+                return Err(SqlError::invalid(
+                    "more than one IGNORE NULLS or RESPECT NULLS clause for a function",
+                ));
+            }
             let filter = filter
                 .map(|x| {
                     let FilterClause {

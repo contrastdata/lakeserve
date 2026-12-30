@@ -111,14 +111,29 @@ pub(super) struct ExtensionTask {
 
 impl StagePlanner<'_> {
     /// Balance indivisible units by cost, preferring a stable worker for each locality key.
-    /// Preserve partition order when rebuilding the scan, irrespective of placement order.
+    /// Unit `i` of every scan goes to the same worker, near where the first scan's prefers.
+    /// Preserve partition order when rebuilding the scans, irrespective of placement order.
     pub(super) fn place_extension(
         &self,
         stage: &Arc<dyn ExecutionPlan>,
-        scan: ExtensionScan<'_>,
+        scans: &[ExtensionScan<'_>],
     ) -> Result<Vec<ExtensionTask>> {
-        let units = scan.scan.units();
-        let cost = |i: usize| units[i].bytes.max(1);
+        let [first, rest @ ..] = scans else {
+            return plan_err!("expected a provider's scan");
+        };
+        // What a worker reads of all the scans with each unit.
+        let mut units = first.scan.units().to_vec();
+        for scan in rest {
+            if scan.scan.units().len() != units.len() {
+                return plan_err!("scans of one stage have different units");
+            }
+            for (unit, other) in units.iter_mut().zip(scan.scan.units()) {
+                unit.bytes = unit.bytes.saturating_add(other.bytes);
+                unit.rows = unit.rows.zip(other.rows).map(|(a, b)| a.saturating_add(b));
+            }
+        }
+        let work = self.row_work(stage).unwrap_or_default();
+        let cost = |i: usize| work.weight(&units[i]);
         let mut order: Vec<_> = (0..units.len()).collect();
         order.sort_unstable_by_key(|&i| (std::cmp::Reverse((cost(i), units[i].rows)), i));
         let total = order
@@ -165,31 +180,16 @@ impl StagePlanner<'_> {
             let mut fallbacks = ranked_workers(self.workers, &units[largest].locality, 0);
             fallbacks.retain(|&w| w != worker);
             indices.sort_unstable();
-            let subset = scan.scan.with_units(&indices)?;
-            let Some(crate::ExecutionPlacement::Scan(selected)) =
-                self.query.cluster.codecs().placement(subset.as_ref())
-            else {
-                return plan_err!("provider returned a nonportable scan for assigned units");
-            };
-            if subset.name() != scan.node.name()
-                || subset.schema() != scan.node.schema()
-                || subset.properties().output_ordering() != scan.node.properties().output_ordering()
-                || !selected
-                    .units()
-                    .iter()
-                    .eq(indices.iter().map(|&i| &units[i]))
-            {
-                return plan_err!(
-                    "{} changed its schema, order or assigned units",
-                    scan.node.name()
-                );
-            }
+            let subsets = scans
+                .iter()
+                .map(|scan| self.with_units(*scan, &indices))
+                .collect::<Result<Vec<_>>>()?;
             let plan = Arc::clone(stage)
                 .transform_up(|node| {
-                    Ok(if Arc::ptr_eq(&node, scan.node) {
-                        Transformed::yes(Arc::clone(&subset))
-                    } else {
-                        Transformed::no(node)
+                    let scan = scans.iter().position(|scan| Arc::ptr_eq(&node, scan.node));
+                    Ok(match scan {
+                        Some(scan) => Transformed::yes(Arc::clone(&subsets[scan])),
+                        None => Transformed::no(node),
                     })
                 })?
                 .data;
@@ -204,6 +204,35 @@ impl StagePlanner<'_> {
             });
         }
         Ok(tasks)
+    }
+
+    /// The scan reading only these units, checked to be otherwise the same.
+    fn with_units(
+        &self,
+        scan: ExtensionScan<'_>,
+        indices: &[usize],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let subset = scan.scan.with_units(indices)?;
+        let Some(crate::ExecutionPlacement::Scan(selected)) =
+            self.query.cluster.codecs().placement(subset.as_ref())
+        else {
+            return plan_err!("provider returned a nonportable scan for assigned units");
+        };
+        let units = scan.scan.units();
+        if subset.name() != scan.node.name()
+            || subset.schema() != scan.node.schema()
+            || subset.properties().output_ordering() != scan.node.properties().output_ordering()
+            || !selected
+                .units()
+                .iter()
+                .eq(indices.iter().map(|&i| &units[i]))
+        {
+            return plan_err!(
+                "{} changed its schema, order or assigned units",
+                scan.node.name()
+            );
+        }
+        Ok(subset)
     }
 
     /// Assigns the splits of a leaf stage's partitioned scans to workers: each on its own, or

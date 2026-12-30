@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, RwLock};
@@ -7,7 +8,7 @@ use chrono::{DateTime, Utc};
 use datafusion::arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::plan_datafusion_err;
-use datafusion::logical_expr::LogicalPlan;
+use datafusion::logical_expr::{LogicalPlan, TableScan};
 use datafusion::physical_expr::{
     LexOrdering, LexRequirement, PhysicalSortRequirement, create_physical_sort_exprs,
 };
@@ -454,6 +455,18 @@ pub trait DataSource: Send + Sync {
     /// cannot tell says no, and no plan of its reads is kept for later queries.
     fn plans_alike(&self, _a: &Arc<dyn TableSource>, _b: &Arc<dyn TableSource>) -> bool {
         false
+    }
+
+    /// What tells whether `scan`, of a source that this data source created, would be planned as
+    /// before: the same `Arc` in every session for as long as the scan finds the same files with
+    /// the same statistics, and is read from the same store. `None` if the data source cannot
+    /// tell, and then no physical plan of its scans is kept for later queries.
+    async fn planned_files(
+        &self,
+        _scan: &TableScan,
+        _ctx: &dyn Session,
+    ) -> Result<Option<Arc<dyn Any + Send + Sync>>> {
+        Ok(None)
     }
 
     /// Infers the logical schema for planning without requiring callers to construct a read source.

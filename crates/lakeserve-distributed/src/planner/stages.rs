@@ -54,7 +54,7 @@ pub(super) enum StagePlan<'a> {
     /// On workers assigned complete partitions from a single provider.
     Extension {
         plan: &'a Arc<dyn ExecutionPlan>,
-        scan: ExtensionScan<'a>,
+        scans: Vec<ExtensionScan<'a>>,
     },
     /// On every worker, over the partitions of its exchanges that the worker owns.
     Intermediate {
@@ -142,11 +142,11 @@ impl StagePlanner<'_> {
     pub(super) fn extension_gather(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
-        scan: ExtensionScan<'_>,
+        scans: &[ExtensionScan<'_>],
         gather: GatherMode,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let mut tasks = Vec::new();
-        for assignment in self.place_extension(plan, scan)? {
+        for assignment in self.place_extension(plan, scans)? {
             let stage = gather.on_worker(assignment.plan);
             let file_tables = self.file_tables(&stage);
             let Some(encoded) = self.encode_stage(stage, &HashSet::new())? else {
@@ -736,8 +736,8 @@ impl StagePlanner<'_> {
     /// its steered scans.
     fn producer_plans(&self, stage: &StagePlan<'_>) -> Result<Vec<ProducerPlan>> {
         match stage {
-            StagePlan::Extension { plan, scan } => Ok(self
-                .place_extension(plan, *scan)?
+            StagePlan::Extension { plan, scans } => Ok(self
+                .place_extension(plan, scans)?
                 .into_iter()
                 .map(|task| ProducerPlan {
                     worker: task.worker,

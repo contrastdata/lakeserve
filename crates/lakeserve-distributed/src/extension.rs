@@ -3,10 +3,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::common::{Result, plan_datafusion_err, plan_err};
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::ExtensionNode;
 use twox_hash::XxHash3_64;
 
@@ -45,6 +47,21 @@ pub enum ExecutionPlacement<'a> {
     PerPartition,
 }
 
+/// Estimated work of a row-independent operator. Times are amortized wall
+/// times per input row at one site, including any local batching and concurrency.
+/// Estimates affect placement only. They never change the rows evaluated.
+#[derive(Clone, Copy, Debug)]
+pub struct RowCost {
+    pub coordinator: Duration,
+    pub worker: Duration,
+    /// Output rows per input before any separate filter. Must be finite and nonnegative.
+    pub rows_per_input: f64,
+    /// Full output row width, or use the planner's schema estimate.
+    pub bytes_per_output: Option<u64>,
+    /// Fraction kept by the supplied immediate filter, if known (0 to 1).
+    pub filter_selectivity: Option<f64>,
+}
+
 /// One operator's wire format and explicit consent to worker placement. Implementations must
 /// be safe to retry. Encode only portable state such as snapshot IDs and ranges. Never send
 /// credentials or rely on a coordinator-local store, session, or process.
@@ -55,6 +72,22 @@ pub trait ExecutionCodec: Debug + Send + Sync {
     fn version(&self) -> u32;
     /// Downcast to the supported type. Return None for any instance that must stay local.
     fn placement<'a>(&self, plan: &'a dyn ExecutionPlan) -> Option<ExecutionPlacement<'a>>;
+    /// Further restrict the compatible pool for the query, including retries.
+    /// Use stable worker IDs. The worker must still validate its own deployment.
+    fn supports_worker(&self, _plan: &dyn ExecutionPlan, _worker: &WorkerInfo) -> bool {
+        true
+    }
+    /// Opt a portable PerPartition node into placement on either side of a
+    /// gather. Only for operators independent of batch and partition boundaries.
+    /// The predicate, when present, belongs to the filter directly above the node.
+    /// No I/O. Missing estimates preserve normal stage placement.
+    fn row_cost(
+        &self,
+        _plan: &dyn ExecutionPlan,
+        _predicate: Option<&Arc<dyn PhysicalExpr>>,
+    ) -> Option<RowCost> {
+        None
+    }
     /// Encode this node only. Lakeserve transports its children separately.
     fn encode(&self, plan: &dyn ExecutionPlan) -> Result<Vec<u8>>;
     /// Rebuild the operator from its state and the already decoded children.
@@ -140,6 +173,14 @@ impl ExecutionCodecs {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn codec(&self, plan: &dyn ExecutionPlan) -> Option<&dyn ExecutionCodec> {
+        self.entries.get(plan.name()).map(AsRef::as_ref)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub(crate) fn encode_extension(

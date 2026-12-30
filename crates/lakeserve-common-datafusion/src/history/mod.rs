@@ -10,11 +10,13 @@
 //! The history lives in memory and within a size; the server counts it with its decoded
 //! metadata.
 
+mod consulted;
 mod key;
 mod observe;
 mod store;
 mod validate;
 
+pub use consulted::{Consulted, consulting};
 pub use key::{ColumnRef, Conditions, JoinKey, ScanDescription, describe_scan, join_key, render};
 pub use observe::{
     Description, KeyContext, Leaf, Observation, ReadRows, SemiFraction, describe,

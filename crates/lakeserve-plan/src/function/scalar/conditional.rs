@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::functions::expr_fn;
-use datafusion_common::ScalarValue;
+use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::datetime::spark_date::SparkDate;
@@ -10,9 +10,12 @@ use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use lakeserve_function::scalar::spark_cast_string_to_int32::SparkCastStringToInt32;
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
+use lakeserve_logical_optimizer::type_coercion::with_names_of_first;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
+use crate::function::common::{
+    FunctionContextInput, ScalarFunction, ScalarFunctionInput, merge_nullability,
+};
 use crate::function::datetime_utils::{
     cast_to_session_timestamp, coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
 };
@@ -72,7 +75,39 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let arguments = coerce_string_temporal_values(arguments, &function_context)?;
+    let arguments = with_structs_of_first(arguments, function_context.schema)?;
     Ok(expr_fn::coalesce(arguments))
+}
+
+/// The arguments of a function that returns any of them, with the names of the first in all
+/// structs. Fields that can be NULL in one of them can be NULL in all, as the branches of a `CASE`
+/// have one type.
+fn with_structs_of_first(
+    arguments: Vec<expr::Expr>,
+    schema: &DFSchemaRef,
+) -> PlanResult<Vec<expr::Expr>> {
+    let arguments = with_names_of_first(arguments, schema)?;
+    let types = arguments
+        .iter()
+        .map(|argument| argument.get_type(schema))
+        .collect::<Result<Vec<_>, _>>()?;
+    let common = types
+        .iter()
+        .cloned()
+        .reduce(|left, right| merge_nullability(&left, &right))
+        .unwrap_or(DataType::Null);
+    Ok(arguments
+        .into_iter()
+        .zip(types)
+        .map(|(argument, data_type)| {
+            let nullable = merge_nullability(&data_type, &common);
+            if data_type.is_null() || nullable == data_type {
+                argument
+            } else {
+                cast(argument, nullable)
+            }
+        })
+        .collect())
 }
 
 /// Spark defines `nvl2` as `if` on whether the first argument is not null.
@@ -90,6 +125,8 @@ fn nvl2(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         || (is_timestamp(&then_type) && is_date_type(&else_type));
     // TODO: Use `if` for all types once it returns the common type of its branches.
     if !date_timestamp_mix && !is_timestamp_ntz_mix(&[then_type.clone(), else_type.clone()]) {
+        let (then_value, else_value) =
+            with_structs_of_first(vec![then_value, else_value], schema)?.two()?;
         return Ok(expr_fn::nvl2(value, then_value, else_value));
     }
     // Spark casts a DATE to TIMESTAMP at the start of its day in the session time zone, whatever

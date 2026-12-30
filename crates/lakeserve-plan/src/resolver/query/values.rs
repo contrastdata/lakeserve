@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::arrow::datatypes::DataType;
 use datafusion_common::{DFSchema, DFSchemaRef};
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
 use lakeserve_common::spec;
+use lakeserve_logical_optimizer::type_coercion::cast_by_name;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::common::merge_nullability;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::{NamedExpr, spark_interval_metadata_for_expression};
 use crate::resolver::state::PlanResolverState;
@@ -34,6 +36,7 @@ impl PlanResolver<'_> {
                 .collect::<Vec<Vec<Expr>>>();
             let _nan_column_indices = Self::resolve_values_nan_types(&mut results, &schema)?;
             let _map_column_indices = Self::resolve_values_map_types(&mut results, &schema)?;
+            Self::resolve_values_struct_names(&mut results, &schema)?;
             Ok::<_, PlanError>(results)
         }
         .await?;
@@ -217,31 +220,28 @@ impl PlanResolver<'_> {
 
         Ok(map_positions)
     }
-}
 
-/// Returns `left` with each nested field nullable where it is nullable in `left` or `right`.
-fn merge_nullability(left: &DataType, right: &DataType) -> DataType {
-    let field = |left: &FieldRef, right: &FieldRef| {
-        Arc::new(
-            left.as_ref()
-                .clone()
-                .with_nullable(left.is_nullable() || right.is_nullable())
-                .with_data_type(merge_nullability(left.data_type(), right.data_type())),
-        )
-    };
-    match (left, right) {
-        (DataType::Null, _) => right.clone(),
-        (_, DataType::Null) => left.clone(),
-        (DataType::List(l), DataType::List(r)) => DataType::List(field(l, r)),
-        (DataType::LargeList(l), DataType::LargeList(r)) => DataType::LargeList(field(l, r)),
-        (DataType::FixedSizeList(l, size), DataType::FixedSizeList(r, other)) if size == other => {
-            DataType::FixedSizeList(field(l, r), *size)
+    /// Gives the structs of each column the names of the first, which Spark lets differ in case.
+    fn resolve_values_struct_names(
+        values: &mut [Vec<Expr>],
+        schema: &DFSchemaRef,
+    ) -> PlanResult<()> {
+        for idx in 0..values.first().map_or(0, Vec::len) {
+            let mut first = None;
+            for value in values.iter_mut().filter_map(|row| row.get_mut(idx)) {
+                let data_type = value.get_type(schema)?;
+                match &first {
+                    None if data_type.is_null() => {}
+                    None if data_type.is_nested() => first = Some(data_type),
+                    None => break,
+                    Some(first) if data_type != *first => {
+                        *value = cast_by_name(std::mem::take(value), first, schema)?;
+                    }
+                    Some(_) => {}
+                }
+            }
         }
-        (DataType::Map(l, sorted), DataType::Map(r, _)) => DataType::Map(field(l, r), *sorted),
-        (DataType::Struct(l), DataType::Struct(r)) if l.len() == r.len() => {
-            DataType::Struct(l.iter().zip(r.iter()).map(|(l, r)| field(l, r)).collect())
-        }
-        _ => left.clone(),
+        Ok(())
     }
 }
 
