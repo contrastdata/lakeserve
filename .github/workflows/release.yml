@@ -13,7 +13,7 @@ jobs:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
         arm: [NEW]
         include:
-          - { arm: NEW, commit: 0717d7c9b998c9c308ceb21af4ae342f10a879d6 }
+          - { arm: NEW, commit: 86543d271b69fb0140db4c2513f4a811f9792417 }
     runs-on: ${{ matrix.runner }}
     container: 'amazonlinux:2023'
     timeout-minutes: 120
