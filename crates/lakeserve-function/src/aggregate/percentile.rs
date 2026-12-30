@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::hash::Hash;
+use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::arrow;
@@ -22,9 +23,10 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility,
 };
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion_common::DataFusionError;
 use datafusion_common::utils::proxy::VecAllocExt;
+use datafusion_common::{DataFusionError, internal_err};
 use datafusion_expr_common::columnar_value::ColumnarValue;
+use datafusion_functions_aggregate_common::frames::walk_frames;
 use lakeserve_common_datafusion::literal::LiteralValue;
 
 use super::float_order;
@@ -314,9 +316,9 @@ trait PercentileValue: Clone + Default + Eq + Hash + Debug + Send + Sync + 'stat
     /// Makes equal values that differ in their bits the same, as `DISTINCT` sees them.
     fn normalize(&mut self) {}
 
-    /// The value at `percentile` of `values`, which is not empty and has at the ranks around
-    /// `percentile` the values that sorting puts there.
-    fn at(values: &[Self], percentile: f64) -> Self;
+    /// The value at `percentile` of `len` values, at least one. `sorted` returns the value that
+    /// sorting puts at a rank, and is only asked for those around `percentile`.
+    fn at<'a>(len: usize, sorted: impl Fn(usize) -> &'a Self, percentile: f64) -> Self;
 
     /// An array of type `data_type` of the results.
     fn to_result(values: Vec<Option<Self>>, data_type: &DataType) -> Result<ArrayRef>;
@@ -458,7 +460,7 @@ fn push_percentiles<V: PercentileValue>(
     results.extend(
         percentiles
             .iter()
-            .map(|&percentile| Some(V::at(values, percentile))),
+            .map(|&percentile| Some(V::at(values.len(), |rank| &values[rank], percentile))),
     );
 }
 
@@ -480,7 +482,7 @@ fn evaluate_one<V: PercentileValue>(
             let ranks = [rank.floor() as usize, rank.ceil() as usize];
             let count = if ranks[0] == ranks[1] { 1 } else { 2 };
             select_ranks(values, 0, &ranks[..count]);
-            V::at(values, *percentile)
+            V::at(values.len(), |rank| &values[rank], *percentile)
         });
         return V::to_scalar(value, data_type);
     }
@@ -520,21 +522,21 @@ enum Interpolated<T> {
     Between(f64),
 }
 
-/// Spark's linear interpolation at the rank of `percentile` in `sorted`, which is not empty and
-/// needs to be sorted only at the ranks around it.
-fn interpolate<T: Clone>(
-    sorted: &[T],
+/// Spark's linear interpolation at the rank of `percentile`, for [`PercentileValue::at`].
+fn interpolate<'a, T: Clone + 'a>(
+    len: usize,
+    sorted: impl Fn(usize) -> &'a T,
     percentile: f64,
     to_f64: impl Fn(&T) -> f64,
 ) -> Interpolated<T> {
-    let pos = rank(sorted.len(), percentile);
+    let pos = rank(len, percentile);
     let lower_idx = pos.floor() as usize;
     let upper_idx = pos.ceil() as usize;
     if lower_idx == upper_idx {
-        return Interpolated::At(sorted[lower_idx].clone());
+        return Interpolated::At(sorted(lower_idx).clone());
     }
-    let lower = to_f64(&sorted[lower_idx]);
-    let upper = to_f64(&sorted[upper_idx]);
+    let lower = to_f64(sorted(lower_idx));
+    let upper = to_f64(sorted(upper_idx));
     let fraction = pos - lower_idx as f64;
     Interpolated::Between(lower + fraction * (upper - lower))
 }
@@ -581,8 +583,8 @@ impl PercentileValue for FloatBits {
         }
     }
 
-    fn at(sorted: &[Self], percentile: f64) -> Self {
-        match interpolate(sorted, percentile, |v| v.value()) {
+    fn at<'a>(len: usize, sorted: impl Fn(usize) -> &'a Self, percentile: f64) -> Self {
+        match interpolate(len, sorted, percentile, |v| v.value()) {
             Interpolated::At(value) => value,
             Interpolated::Between(value) => Self(value.to_bits()),
         }
@@ -619,8 +621,8 @@ impl PercentileValue for String {
         self.cmp(other)
     }
 
-    fn at(sorted: &[Self], percentile: f64) -> Self {
-        sorted[rank(sorted.len(), percentile).round() as usize].clone()
+    fn at<'a>(len: usize, sorted: impl Fn(usize) -> &'a Self, percentile: f64) -> Self {
+        sorted(rank(len, percentile).round() as usize).clone()
     }
 
     fn to_result(values: Vec<Option<Self>>, data_type: &DataType) -> Result<ArrayRef> {
@@ -698,8 +700,8 @@ impl PercentileValue for i64 {
         self.cmp(other)
     }
 
-    fn at(sorted: &[Self], percentile: f64) -> Self {
-        match interpolate(sorted, percentile, |v| *v as f64) {
+    fn at<'a>(len: usize, sorted: impl Fn(usize) -> &'a Self, percentile: f64) -> Self {
+        match interpolate(len, sorted, percentile, |v| *v as f64) {
             Interpolated::At(value) => value,
             Interpolated::Between(value) => value.round() as i64,
         }
@@ -743,6 +745,137 @@ impl PercentileValue for i64 {
     }
 }
 
+/// The values in a window frame in order, in chunks, so that a value that enters or leaves the
+/// frame moves few others.
+#[derive(Debug)]
+struct SortedValues<V> {
+    /// None of them is empty.
+    chunks: Vec<Vec<V>>,
+    len: usize,
+}
+
+impl<V> Default for SortedValues<V> {
+    fn default() -> Self {
+        Self {
+            chunks: vec![],
+            len: 0,
+        }
+    }
+}
+
+impl<V: PercentileValue> SortedValues<V> {
+    const MAX_CHUNK: usize = 1024;
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.len = 0;
+    }
+
+    /// The first chunk that ends with `value` or a greater one.
+    fn chunk_of(&self, value: &V) -> usize {
+        self.chunks
+            .partition_point(|chunk| chunk.last().is_some_and(|last| last.compare(value).is_lt()))
+    }
+
+    fn insert(&mut self, value: V) {
+        self.len += 1;
+        // A value greater than all others goes to the end of the last chunk.
+        let index = self
+            .chunk_of(&value)
+            .min(self.chunks.len().saturating_sub(1));
+        let Some(chunk) = self.chunks.get_mut(index) else {
+            self.chunks.push(vec![value]);
+            return;
+        };
+        let position = chunk.partition_point(|other| other.compare(&value).is_lt());
+        chunk.insert(position, value);
+        if chunk.len() > Self::MAX_CHUNK {
+            let above = chunk.split_off(chunk.len() / 2);
+            self.chunks.insert(index + 1, above);
+        }
+    }
+
+    fn remove(&mut self, value: &V) -> Result<()> {
+        let index = self.chunk_of(value);
+        if let Some(chunk) = self.chunks.get_mut(index) {
+            let position = chunk.partition_point(|other| other.compare(value).is_lt());
+            if chunk
+                .get(position)
+                .is_some_and(|other| other.compare(value).is_eq())
+            {
+                chunk.remove(position);
+                if chunk.is_empty() {
+                    self.chunks.remove(index);
+                }
+                self.len -= 1;
+                return Ok(());
+            }
+        }
+        internal_err!("a value left a window frame that it was not in")
+    }
+
+    /// The value at `rank`, which is less than `len`.
+    fn at(&self, mut rank: usize) -> &V {
+        let mut index = 0;
+        while rank >= self.chunks[index].len() {
+            rank -= self.chunks[index].len();
+            index += 1;
+        }
+        &self.chunks[index][rank]
+    }
+
+    fn size(&self) -> usize {
+        let chunks = self.chunks.iter();
+        self.chunks.allocated_size()
+            + chunks
+                .map(|chunk| chunk.allocated_size() + V::heap_size_of(chunk.iter()))
+                .sum::<usize>()
+    }
+
+    /// [`Accumulator::evaluate_frames`]. The values of `last` are here already.
+    fn evaluate_frames(
+        &mut self,
+        percentiles: &Percentiles,
+        data_type: &DataType,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let values = V::from_input(&values[0], data_type)?;
+        let nulls = values.nulls().filter(|nulls| nulls.null_count() > 0);
+        let is_valid = |row| nulls.is_none_or(|nulls| nulls.is_valid(row));
+        let values = value_array::<V>(&values)?;
+        let mut results = Vec::with_capacity(frames.len() * percentiles.as_slice().len());
+        let mut has_values = Vec::with_capacity(frames.len());
+        walk_frames(
+            self,
+            last,
+            frames,
+            Self::clear,
+            |sorted, row| {
+                if is_valid(row) {
+                    sorted.insert(V::get(values, row));
+                }
+                Ok(())
+            },
+            |sorted, row| {
+                if is_valid(row) {
+                    sorted.remove(&V::get(values, row))?;
+                }
+                Ok(())
+            },
+            |sorted| {
+                has_values.push(sorted.len > 0);
+                results.extend(percentiles.as_slice().iter().map(|&percentile| {
+                    (sorted.len > 0).then(|| V::at(sorted.len, |rank| sorted.at(rank), percentile))
+                }));
+                Ok(())
+            },
+        )?;
+        percentiles.results(results, has_values.into_iter(), data_type)
+    }
+}
+
 /// How many times each value occurs, so that a retraction is a decrement.
 #[derive(Debug)]
 struct ValueCounts<V> {
@@ -779,6 +912,8 @@ struct PercentileAccumulator<V> {
     data_type: DataType,
     /// Whether equal values count once.
     distinct: bool,
+    /// The values in a window frame, which go here instead of to `values`.
+    frame: SortedValues<V>,
 }
 
 impl<V: PercentileValue> PercentileAccumulator<V> {
@@ -789,6 +924,7 @@ impl<V: PercentileValue> PercentileAccumulator<V> {
             percentiles,
             data_type,
             distinct: false,
+            frame: SortedValues::default(),
         }
     }
 
@@ -812,6 +948,20 @@ impl<V: PercentileValue> Accumulator for PercentileAccumulator<V> {
         for_each_input(array, &data_type, |value| self.push(value))
     }
 
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if self.distinct {
+            return Ok(None);
+        }
+        self.frame
+            .evaluate_frames(&self.percentiles, &self.data_type, values, last, frames)
+            .map(Some)
+    }
+
     fn evaluate(&mut self) -> Result<ScalarValue> {
         evaluate_one(
             &mut self.values,
@@ -826,6 +976,7 @@ impl<V: PercentileValue> Accumulator for PercentileAccumulator<V> {
             + self.values.allocated_size()
             + self.heap_size
             + self.percentiles.heap_size()
+            + self.frame.size()
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
@@ -848,6 +999,8 @@ struct SlidingPercentileAccumulator<V> {
     data_type: DataType,
     /// Whether equal values count once.
     distinct: bool,
+    /// The values in a frame, which go here instead of to `values` when it is given as rows.
+    frame: SortedValues<V>,
 }
 
 impl<V: PercentileValue> SlidingPercentileAccumulator<V> {
@@ -860,6 +1013,7 @@ impl<V: PercentileValue> SlidingPercentileAccumulator<V> {
             percentiles,
             data_type,
             distinct: false,
+            frame: SortedValues::default(),
         }
     }
 
@@ -885,6 +1039,20 @@ impl<V: PercentileValue> Accumulator for SlidingPercentileAccumulator<V> {
         for_each_input(array, &self.data_type, |value| self.values.add(value))
     }
 
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if self.distinct {
+            return Ok(None);
+        }
+        self.frame
+            .evaluate_frames(&self.percentiles, &self.data_type, values, last, frames)
+            .map(Some)
+    }
+
     fn evaluate(&mut self) -> Result<ScalarValue> {
         evaluate_one(
             &mut self.values(),
@@ -899,6 +1067,7 @@ impl<V: PercentileValue> Accumulator for SlidingPercentileAccumulator<V> {
             + self.values.counts.capacity() * std::mem::size_of::<(V, usize)>()
             + V::heap_size_of(self.values.counts.keys())
             + self.percentiles.heap_size()
+            + self.frame.size()
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
@@ -1247,6 +1416,80 @@ mod tests {
         ScalarValue::List(ScalarValue::new_list_nullable(values, data_type))
     }
 
+    /// Frames of many rows at once against a new accumulator for each
+    #[test]
+    fn evaluates_frames_like_each_on_its_own() -> Result<()> {
+        fn check<V: PercentileValue>(values: ArrayRef, percentiles: &[f64]) -> Result<()> {
+            let rows = values.len();
+            let data_type = result_type(values.data_type());
+            let percentiles = || match percentiles {
+                [percentile] => Percentiles::One(*percentile),
+                percentiles => Percentiles::Many(percentiles.to_vec()),
+            };
+            let frame_of: [&dyn Fn(usize) -> Range<usize>; 4] = [
+                &|row| 0..row + 1,
+                &|row| row.saturating_sub(6)..row + 1,
+                &|row| row.saturating_sub(1500)..rows.min(row + 900),
+                // Two partitions
+                &|row| if row < 700 { row..700 } else { 700..row + 1 },
+            ];
+            for (number, frame_of) in frame_of.into_iter().enumerate() {
+                let mut accumulator: Box<dyn Accumulator> = if number == 0 {
+                    Box::new(PercentileAccumulator::<V>::new(
+                        percentiles(),
+                        data_type.clone(),
+                    ))
+                } else {
+                    Box::new(SlidingPercentileAccumulator::<V>::new(
+                        percentiles(),
+                        data_type.clone(),
+                    ))
+                };
+                let mut last = 0..0;
+                for first in (0..rows).step_by(999) {
+                    let frames: Vec<_> = (first..rows.min(first + 999)).map(frame_of).collect();
+                    let arguments = [Arc::clone(&values)];
+                    let results = accumulator.evaluate_frames(&arguments, &last, &frames)?;
+                    let Some(results) = results else {
+                        return internal_err!("no results");
+                    };
+                    for (row, frame) in frames.iter().enumerate().step_by(41) {
+                        let mut expected =
+                            PercentileAccumulator::<V>::new(percentiles(), data_type.clone());
+                        expected.update_batch(&[values.slice(frame.start, frame.len())])?;
+                        assert_eq!(
+                            ScalarValue::try_from_array(&results, row)?,
+                            expected.evaluate()?,
+                            "frame {number} {frame:?}"
+                        );
+                    }
+                    last = frames.last().cloned().unwrap_or_default();
+                }
+            }
+            Ok(())
+        }
+
+        let value = |row: usize| (row * row * 7919 % 1009) as i32;
+        let ints: ArrayRef = Arc::new(Int32Array::from_iter(
+            (0..3500).map(|row| (row % 7 > 1).then(|| value(row))),
+        ));
+        let floats: ArrayRef = Arc::new(Float64Array::from_iter_values((0..2500).map(
+            |row| match row % 11 {
+                0 => f64::NAN,
+                1 => -0.0,
+                2 => 0.0,
+                _ => value(row) as f64 / 8.0,
+            },
+        )));
+        let strings: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..2500).map(|row| value(row).to_string()),
+        ));
+        check::<FloatBits>(ints, &[0.5])?;
+        check::<FloatBits>(Arc::clone(&floats), &[0.0])?;
+        check::<FloatBits>(floats, &[0.9, 0.1, 0.25])?;
+        check::<String>(strings, &[0.3])
+    }
+
     #[test]
     fn numeric_percentiles_interpolate_and_retract() -> Result<()> {
         let mut accumulator = SlidingPercentileAccumulator::<FloatBits>::new(
@@ -1505,7 +1748,9 @@ mod tests {
         let results = percentiles
             .as_slice()
             .iter()
-            .map(|&percentile| (!values.is_empty()).then(|| V::at(&values, percentile)))
+            .map(|&percentile| {
+                (!values.is_empty()).then(|| V::at(values.len(), |rank| &values[rank], percentile))
+            })
             .collect();
         let has_values = std::iter::once(!values.is_empty());
         ScalarValue::try_from_array(&percentiles.results(results, has_values, data_type)?, 0)

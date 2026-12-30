@@ -2,8 +2,9 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, ArrayRef, AsArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, UInt64Array};
 use datafusion::arrow::buffer::BooleanBuffer;
+use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::exec_err;
 use datafusion::error::Result;
@@ -137,34 +138,47 @@ struct SparkFirstLastValueEvaluator {
 impl PartitionEvaluator for SparkFirstLastValueEvaluator {
     fn evaluate(&mut self, values: &[ArrayRef], range: &Range<usize>) -> Result<ScalarValue> {
         let array = &values[0];
-        let nulls = array
-            .nulls()
-            .filter(|x| self.ignore_nulls && x.null_count() > 0);
-        let matching = match values.get(1).filter(|_| self.has_condition) {
-            Some(condition) => match condition.as_boolean_opt() {
-                Some(condition) if condition.null_count() == 0 => Some(condition.values()),
-                _ => return exec_err!("the condition of a FILTER is not a BOOLEAN without NULLs"),
-            },
-            None => None,
-        };
-        let index = match (nulls, matching) {
-            (Some(nulls), Some(matching)) => {
-                let slice = |x: &BooleanBuffer| x.slice(range.start, range.len());
-                let rows = &slice(nulls.inner()) & &slice(matching);
-                self.find(&rows, 0..range.len()).map(|x| x + range.start)
-            }
-            (Some(nulls), None) => self.find(nulls.inner(), range.clone()),
-            (None, Some(matching)) => self.find(matching, range.clone()),
-            (None, None) if range.is_empty() => None,
-            (None, None) => Some(match self.kind {
-                SparkFirstLastValueKind::First => range.start,
-                SparkFirstLastValueKind::Last => range.end - 1,
-            }),
-        };
-        match index {
+        let rows = self.rows(values)?;
+        match rows.index(self.kind, range) {
             Some(index) => ScalarValue::try_from_array(array, index),
             None => ScalarValue::try_from(array.data_type()),
         }
+    }
+
+    fn evaluate_ranges(
+        &mut self,
+        values: &[ArrayRef],
+        ranges: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let rows = self.rows(values)?;
+        // The row that a frame selects is often that of the frame before, or a new one.
+        let mut previous: Option<(&Range<usize>, Option<usize>)> = None;
+        let indices = ranges
+            .iter()
+            .map(|range| {
+                let index = match previous {
+                    Some((last, index)) if last.start <= range.start && last.end <= range.end => {
+                        let entered = last.end.max(range.start)..range.end;
+                        let kept = index.filter(|index| range.contains(index));
+                        match (self.kind, index) {
+                            (SparkFirstLastValueKind::First, Some(_)) => {
+                                kept.or_else(|| rows.index(self.kind, range))
+                            }
+                            (SparkFirstLastValueKind::First, None) => {
+                                rows.index(self.kind, &entered)
+                            }
+                            (SparkFirstLastValueKind::Last, _) => {
+                                rows.index(self.kind, &entered).or(kept)
+                            }
+                        }
+                    }
+                    _ => rows.index(self.kind, range),
+                };
+                previous = Some((range, index));
+                index.map(|index| index as u64)
+            })
+            .collect::<UInt64Array>();
+        Ok(take(&values[0], &indices, None)?)
     }
 
     fn supports_bounded_execution(&self) -> bool {
@@ -177,28 +191,61 @@ impl PartitionEvaluator for SparkFirstLastValueEvaluator {
 }
 
 impl SparkFirstLastValueEvaluator {
-    /// The first or last row of a range that is set. It is looked for from that end of the range,
-    /// as a frame that grows with each row would otherwise be read again for each.
-    fn find(&self, rows: &BooleanBuffer, range: Range<usize>) -> Option<usize> {
-        const STEP: usize = 1024;
-        let find = |start: usize, end: usize| {
-            let part = rows.slice(start, end - start);
-            let index = match self.kind {
-                SparkFirstLastValueKind::First => part.set_indices().next(),
-                SparkFirstLastValueKind::Last => part.set_indices().last(),
-            };
-            index.map(|index| start + index)
+    /// The rows that can be the first or last value.
+    fn rows(&self, values: &[ArrayRef]) -> Result<SelectedRows> {
+        let array = &values[0];
+        let nulls = array
+            .nulls()
+            .filter(|x| self.ignore_nulls && x.null_count() > 0)
+            .map(|nulls| nulls.inner().clone());
+        let matching = match values.get(1).filter(|_| self.has_condition) {
+            Some(condition) => match condition.as_boolean_opt() {
+                Some(condition) if condition.null_count() == 0 => Some(condition.values().clone()),
+                _ => return exec_err!("the condition of a FILTER is not a BOOLEAN without NULLs"),
+            },
+            None => None,
         };
-        match self.kind {
-            SparkFirstLastValueKind::First => find(range.start, range.end),
+        Ok(SelectedRows(match (nulls, matching) {
+            (Some(nulls), Some(matching)) => Some(&nulls & &matching),
+            (nulls, matching) => nulls.or(matching),
+        }))
+    }
+}
+
+/// The rows of a partition that are set, or all rows if `None`.
+struct SelectedRows(Option<BooleanBuffer>);
+
+impl SelectedRows {
+    /// The first or last selected row of a range. It is looked for from that end of the range, as
+    /// a frame that grows with each row would otherwise be read again for each.
+    fn index(&self, kind: SparkFirstLastValueKind, range: &Range<usize>) -> Option<usize> {
+        const STEP: usize = 1024;
+        if range.is_empty() {
+            return None;
+        }
+        let Some(rows) = &self.0 else {
+            return Some(match kind {
+                SparkFirstLastValueKind::First => range.start,
+                SparkFirstLastValueKind::Last => range.end - 1,
+            });
+        };
+        if range.len() == 1 {
+            return rows.value(range.start).then_some(range.start);
+        }
+        match kind {
+            SparkFirstLastValueKind::First => {
+                let part = rows.slice(range.start, range.len());
+                let index = part.set_indices().next();
+                index.map(|index| range.start + index)
+            }
             SparkFirstLastValueKind::Last => {
                 let mut end = range.end;
                 while end > range.start {
                     // Most often one of the last rows is set.
                     let step = if end == range.end { 64 } else { STEP };
                     let start = end.saturating_sub(step).max(range.start);
-                    if let Some(index) = find(start, end) {
-                        return Some(index);
+                    if let Some(index) = rows.slice(start, end - start).set_indices().last() {
+                        return Some(start + index);
                     }
                     end = start;
                 }
@@ -252,6 +299,54 @@ mod tests {
                             evaluator.evaluate(&arguments, &(start..end))?,
                             ScalarValue::Int32(expected),
                             "{kind:?} {start}..{end} {ignore_nulls} {filtered}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Frames of many rows at once against each on its own.
+    #[test]
+    fn evaluates_many_frames_like_each_of_them() -> Result<()> {
+        let length = 700;
+        for (nth_null, nth_match) in [(1, 1), (2, 3), (5, 97), (3, 300), (1500, 7)] {
+            let values: ArrayRef = Arc::new(Int32Array::from_iter(
+                (0..length as i32).map(|i| (i % nth_null != 0).then_some(i)),
+            ));
+            let condition = BooleanArray::from_iter((0..length).map(|i| Some(i % nth_match == 1)));
+            let arguments = [values, Arc::new(condition) as ArrayRef];
+            let frames: [&dyn Fn(usize) -> Range<usize>; 5] = [
+                &|row| 0..row + 1,
+                &|row| row..length,
+                &|row| row.saturating_sub(5)..row + 1,
+                &|row| (row + 2).min(length)..(row + 150).min(length),
+                // Two partitions, the second of which has frames of its own.
+                &|row| if row < 400 { 0..row + 1 } else { 400..length },
+            ];
+            for (ignore_nulls, has_condition) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                for kind in [
+                    SparkFirstLastValueKind::First,
+                    SparkFirstLastValueKind::Last,
+                ] {
+                    for (number, frame) in frames.iter().enumerate() {
+                        let mut evaluator = SparkFirstLastValueEvaluator {
+                            kind,
+                            ignore_nulls,
+                            has_condition,
+                        };
+                        let ranges: Vec<_> = (0..length).map(frame).collect();
+                        let expected = ranges
+                            .iter()
+                            .map(|range| evaluator.evaluate(&arguments, range))
+                            .collect::<Result<Vec<_>>>()?;
+                        assert_eq!(
+                            &evaluator.evaluate_ranges(&arguments, &ranges)?,
+                            &ScalarValue::iter_to_array(expected)?,
+                            "{kind:?} frame {number} {ignore_nulls} {has_condition}"
                         );
                     }
                 }

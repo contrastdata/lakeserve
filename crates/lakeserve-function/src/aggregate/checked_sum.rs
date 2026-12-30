@@ -1,7 +1,8 @@
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, NullBufferBuilder};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
 use datafusion_common::{Result, ScalarValue};
@@ -10,6 +11,7 @@ use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility,
 };
+use datafusion_functions_aggregate_common::frames::{FrameState, primitive_frames, walk_frames};
 use indexmap::IndexSet;
 
 use super::utils::filtered_null_mask;
@@ -133,6 +135,24 @@ struct Sum {
     total: Option<i64>,
     seen: Option<IndexSet<i64>>,
 }
+
+impl FrameState for Sum {
+    type Value = i64;
+    type Output = Int64Type;
+
+    fn clear(&mut self) {
+        self.total = None;
+    }
+
+    fn add(&mut self, value: i64) -> Result<()> {
+        add(&mut self.total, value)
+    }
+
+    fn result(&self) -> Result<Option<i64>> {
+        Ok(self.total)
+    }
+}
+
 impl Accumulator for Sum {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let input = values[0].as_primitive::<Int64Type>();
@@ -152,6 +172,18 @@ impl Accumulator for Sum {
             self.total = sum_values(input.values(), input.nulls(), self.total)?;
         }
         Ok(())
+    }
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if self.seen.is_some() {
+            return Ok(None);
+        }
+        let values = values[0].as_primitive::<Int64Type>();
+        primitive_frames(self, values, last, frames, &DataType::Int64).map(Some)
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
         Ok(ScalarValue::Int64(self.total))
@@ -289,18 +321,93 @@ impl GroupsAccumulator for Groups {
 #[derive(Debug, Default)]
 struct Window {
     values: std::collections::VecDeque<i64>,
-    positive: i128,
-    negative: i128,
+    bounds: Bounds,
     distinct: bool,
 }
+
+#[derive(Debug, Default)]
+struct Bounds {
+    count: usize,
+    positive: i128,
+    negative: i128,
+}
+
+impl Bounds {
+    fn add(&mut self, value: i64) {
+        self.count += 1;
+        self.positive += i128::from(value.max(0));
+        self.negative += i128::from(value.min(0));
+    }
+
+    fn remove(&mut self, value: i64) {
+        self.count -= 1;
+        self.positive -= i128::from(value.max(0));
+        self.negative -= i128::from(value.min(0));
+    }
+
+    /// The sum if no prefix can overflow.
+    fn safe_sum(&self) -> Option<i64> {
+        (self.positive <= i128::from(i64::MAX) && self.negative >= i128::from(i64::MIN))
+            .then_some((self.positive + self.negative) as i64)
+    }
+}
+
 impl Accumulator for Window {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         for v in values[0].as_primitive::<Int64Type>().iter().flatten() {
             self.values.push_back(v);
-            self.positive += i128::from(v.max(0));
-            self.negative += i128::from(v.min(0));
+            self.bounds.add(v);
         }
         Ok(())
+    }
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if self.distinct {
+            return Ok(None);
+        }
+        // The rows are at hand, so `self.values` does not have to keep them.
+        let input = values[0].as_primitive::<Int64Type>();
+        let nulls = input.nulls().filter(|nulls| nulls.null_count() > 0);
+        let is_valid = |row| nulls.is_none_or(|nulls| nulls.is_valid(row));
+        let input = input.values();
+        let mut sums = Vec::with_capacity(frames.len());
+        let mut sum_nulls = NullBufferBuilder::new(frames.len());
+        walk_frames(
+            &mut self.bounds,
+            last,
+            frames,
+            |bounds| *bounds = Bounds::default(),
+            |bounds, row| {
+                if is_valid(row) {
+                    bounds.add(input[row]);
+                }
+                Ok(())
+            },
+            |bounds, row| {
+                if is_valid(row) {
+                    bounds.remove(input[row]);
+                }
+                Ok(())
+            },
+            |bounds| {
+                let sum = match bounds.safe_sum() {
+                    Some(sum) => sum,
+                    None => {
+                        let mut rows = frames[sums.len()].clone().filter(|row| is_valid(*row));
+                        rows.try_fold(0, |sum, row| checked_add(sum, input[row]))?
+                    }
+                };
+                sums.push(sum);
+                sum_nulls.append(bounds.count > 0);
+                Ok(())
+            },
+        )?;
+        let sums = Int64Array::new(sums.into(), sum_nulls.finish());
+        Ok(Some(Arc::new(sums)))
     }
     fn supports_retract_batch(&self) -> bool {
         true
@@ -308,8 +415,7 @@ impl Accumulator for Window {
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         for v in values[0].as_primitive::<Int64Type>().iter().flatten() {
             self.values.pop_front();
-            self.positive -= i128::from(v.max(0));
-            self.negative -= i128::from(v.min(0));
+            self.bounds.remove(v);
         }
         Ok(())
     }
@@ -318,12 +424,9 @@ impl Accumulator for Window {
             return Ok(ScalarValue::Int64(None));
         }
         if !self.distinct
-            && self.positive <= i128::from(i64::MAX)
-            && self.negative >= i128::from(i64::MIN)
+            && let Some(sum) = self.bounds.safe_sum()
         {
-            return Ok(ScalarValue::Int64(Some(
-                (self.positive + self.negative) as i64,
-            )));
+            return Ok(ScalarValue::Int64(Some(sum)));
         }
         let mut seen = HashSet::new();
         let mut total = None;
@@ -472,6 +575,37 @@ mod tests {
                 input(&[Some(limit - step)]).as_ref()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn evaluates_frames_like_each_on_its_own() -> Result<()> {
+        let values = input(
+            &(0..300_i64)
+                .map(|x| (x % 7 > 1).then_some((x * x * 7919 % 1009 - 500) * (i64::MAX / 100_000)))
+                .collect::<Vec<_>>(),
+        );
+        let sum = || Sum {
+            total: None,
+            seen: None,
+        };
+        crate::aggregate::frame_tests::check_frames(
+            || Ok(Box::new(sum())),
+            || Ok(Box::new(Window::default())),
+            &[values],
+        )?;
+
+        // A frame fails only if its own rows overflow, not those of two frames together.
+        let values = [input(&[Some(i64::MAX), Some(-1), Some(1), Some(i64::MAX)])];
+        let sums = Window::default().evaluate_frames(&values, &(0..0), &[0..1, 0..2, 1..3])?;
+        assert_eq!(
+            sums.as_deref(),
+            Some(input(&[Some(i64::MAX), Some(i64::MAX - 1), Some(0)]).as_ref())
+        );
+        let overflow = Window::default().evaluate_frames(&values, &(0..0), &[0..1, 2..4]);
+        assert!(overflow.is_err());
+        let overflow = sum().evaluate_frames(&values, &(0..0), &[0..3, 0..4]);
+        assert!(overflow.is_err());
         Ok(())
     }
 }

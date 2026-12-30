@@ -149,3 +149,64 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod frame_tests {
+    use std::ops::Range;
+
+    use datafusion::arrow::array::{Array, ArrayRef};
+    use datafusion_common::{Result, ScalarValue, internal_err};
+    use datafusion_expr::Accumulator;
+
+    /// Checks `Accumulator::evaluate_frames` of an accumulator for frames that grow and of one for
+    /// frames that move against a new accumulator for each frame.
+    pub(super) fn check_frames(
+        growing: impl Fn() -> Result<Box<dyn Accumulator>>,
+        sliding: impl Fn() -> Result<Box<dyn Accumulator>>,
+        values: &[ArrayRef],
+    ) -> Result<()> {
+        let rows = values[0].len();
+        let half = rows / 2;
+        let frame_of: [&dyn Fn(usize) -> Range<usize>; 5] = [
+            &|row| 0..row + 1,
+            &|row| row.saturating_sub(2)..row + 1,
+            &|row| row.saturating_sub(40)..rows.min(row + 9),
+            // Two partitions
+            &|row| if row < half { row..half } else { half..row + 1 },
+            // Frames without rows
+            &|row| rows.min(row + 1)..rows.min(row + 1 + row % 2),
+        ];
+        for (number, frame_of) in frame_of.into_iter().enumerate() {
+            let mut accumulator = if number == 0 { growing()? } else { sliding()? };
+            let mut last = 0..0;
+            for first in (0..rows).step_by(37) {
+                let frames: Vec<_> = (first..rows.min(first + 37)).map(frame_of).collect();
+                let Some(results) = accumulator.evaluate_frames(values, &last, &frames)? else {
+                    return internal_err!("no results");
+                };
+                assert_eq!(results.len(), frames.len());
+                for (row, frame) in frames.iter().enumerate() {
+                    let mut expected = growing()?;
+                    let slices: Vec<_> = (values.iter())
+                        .map(|values| values.slice(frame.start, frame.len()))
+                        .collect();
+                    expected.update_batch(&slices)?;
+                    let expected = expected.evaluate()?;
+                    let result = ScalarValue::try_from_array(&results, row)?;
+                    let is_close = match (&result, &expected) {
+                        (ScalarValue::Float64(Some(x)), ScalarValue::Float64(Some(y))) => {
+                            (x - y).abs() <= 1e-9 * y.abs().max(1.0)
+                        }
+                        _ => false,
+                    };
+                    assert!(
+                        is_close || result == expected,
+                        "{result:?} for {expected:?} in frame {number} {frame:?}"
+                    );
+                }
+                last = frames.last().cloned().unwrap_or_default();
+            }
+        }
+        Ok(())
+    }
+}

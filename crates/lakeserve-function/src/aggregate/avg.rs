@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::mem::size_of_val;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::array::{
@@ -20,6 +21,7 @@ use datafusion_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, Documentation, EmitTo, GroupsAccumulator,
     ReversedUDAF, Signature,
 };
+use datafusion_functions_aggregate_common::frames::{FrameState, primitive_frames};
 
 pub fn spark_avg_udaf() -> Arc<AggregateUDF> {
     static AVG: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| {
@@ -336,7 +338,7 @@ fn rounded_accumulator<I, S, O>(
     return_type: DataType,
 ) -> Result<Box<dyn Accumulator>>
 where
-    I: DecimalType,
+    I: DecimalType + Debug,
     S: DecimalType + Debug,
     O: DecimalType + Debug,
     I::Native: Into<S::Native>,
@@ -348,12 +350,17 @@ where
     } else {
         sum_and_count::<S>
     };
-    Ok(Box::new(RoundedAvgAccumulator::<S, O> {
+    Ok(Box::new(RoundedAvgAccumulator::<I, S, O> {
         inner,
         read_state,
-        average: DecimalAverage::try_new(sum_type, &return_type)?,
+        distinct,
+        frame: RoundedAvgFrame {
+            sum: S::Native::ZERO,
+            count: 0,
+            average: DecimalAverage::try_new(sum_type, &return_type)?,
+            _types: PhantomData,
+        },
         return_type,
-        _output: PhantomData,
     }))
 }
 
@@ -378,16 +385,64 @@ where
 
 /// An upstream decimal `avg` accumulator whose result is rounded.
 #[derive(Debug)]
-struct RoundedAvgAccumulator<S: DecimalType, O: DecimalType> {
+struct RoundedAvgAccumulator<I: DecimalType, S: DecimalType, O: DecimalType> {
     inner: Box<dyn Accumulator>,
     read_state: ReadState<S>,
-    average: DecimalAverage<S>,
+    distinct: bool,
+    frame: RoundedAvgFrame<I, S, O>,
     return_type: DataType,
-    _output: PhantomData<O>,
 }
 
-impl<S, O> Accumulator for RoundedAvgAccumulator<S, O>
+/// The values in a window frame, which go here instead of to `inner`.
+#[derive(Debug)]
+struct RoundedAvgFrame<I: DecimalType, S: DecimalType, O: DecimalType> {
+    sum: S::Native,
+    count: u64,
+    average: DecimalAverage<S>,
+    _types: PhantomData<(I, O)>,
+}
+
+impl<I, S, O> FrameState for RoundedAvgFrame<I, S, O>
 where
+    I: DecimalType,
+    S: DecimalType,
+    O: DecimalType,
+    I::Native: Into<S::Native>,
+    S::Native: DecimalCast,
+    O::Native: DecimalCast,
+{
+    type Value = I::Native;
+    type Output = O;
+
+    fn clear(&mut self) {
+        self.sum = S::Native::ZERO;
+        self.count = 0;
+    }
+
+    fn add(&mut self, value: I::Native) -> Result<()> {
+        self.sum = self.sum.add_wrapping(value.into());
+        self.count += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, value: I::Native) -> Result<()> {
+        self.sum = self.sum.sub_wrapping(value.into());
+        self.count -= 1;
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<O::Native>> {
+        match self.count {
+            0 => Ok(None),
+            count => self.average.average::<O>(self.sum, count).map(Some),
+        }
+    }
+}
+
+impl<I, S, O> Accumulator for RoundedAvgAccumulator<I, S, O>
+where
+    I: DecimalType + Debug,
+    I::Native: Into<S::Native>,
     S: DecimalType + Debug,
     O: DecimalType + Debug,
     S::Native: DecimalCast,
@@ -400,7 +455,7 @@ where
     fn evaluate(&mut self) -> Result<ScalarValue> {
         let (sum, count) = (self.read_state)(&self.inner.state()?)?;
         let average = match sum {
-            Some(sum) if count > 0 => Some(self.average.average::<O>(sum, count)?),
+            Some(sum) if count > 0 => Some(self.frame.average.average::<O>(sum, count)?),
             _ => None,
         };
         ScalarValue::new_primitive::<O>(average, &self.return_type)
@@ -416,6 +471,19 @@ where
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         self.inner.merge_batch(states)
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if self.distinct {
+            return Ok(None);
+        }
+        let values = values[0].as_primitive::<I>();
+        primitive_frames(&mut self.frame, values, last, frames, &self.return_type).map(Some)
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
@@ -673,5 +741,20 @@ mod tests {
             .with_data_type(OUTPUT);
         assert_eq!(averages.as_primitive::<Decimal128Type>(), &expected);
         Ok(())
+    }
+
+    #[test]
+    fn evaluates_frames_like_each_on_its_own() -> Result<()> {
+        let values = (0..300_i128).map(|x| (x % 7 > 1).then_some(x * x * 7919 % 1009 - 500));
+        let values: ArrayRef = Arc::new(Decimal128Array::from_iter(values).with_data_type(INPUT));
+        crate::aggregate::frame_tests::check_frames(
+            || with_args(false, |args| SparkAvg::new().accumulator(args)),
+            || {
+                with_args(false, |args| {
+                    SparkAvg::new().create_sliding_accumulator(args)
+                })
+            },
+            &[values],
+        )
     }
 }

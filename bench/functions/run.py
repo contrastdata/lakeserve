@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares the CPU time per row of scalar functions between binaries, and their answers.
+"""Compares the CPU time per row of functions between binaries, and their answers.
 
 run.py --binary base=PATH --binary cand=PATH --dir DIR [--only REGEX] [--passes 5] [--workers 3]
 
@@ -29,7 +29,11 @@ def query(expression):
 
 
 def base_column(expression):
-    """The first column that an expression reads, whose own cost is taken off its time."""
+    """What an expression reads, whose own cost is taken off its time: its first column, or for a
+    window function the numbers of the rows in the same partitions and order."""
+    window = re.search(r"OVER \(((PARTITION BY \w+ ?)?(ORDER BY \w+)?)", expression)
+    if window:
+        return f"row_number() OVER ({window[1] if window[3] else window[1] + ' ORDER BY id'})"
     words = re.findall(r"[a-z_][a-z0-9_]*", re.sub(r"'(\\.|[^'\\])*'", "", expression))
     return next((word for word in words if word in COLUMNS), "id")
 

@@ -18,15 +18,17 @@
 //! update, merge, or evaluate expressions below.
 
 use std::mem::size_of_val;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
 use datafusion_common::cast::{as_float64_array, as_uint64_array};
-use datafusion_common::{Result, ScalarValue};
+use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
+use datafusion_functions_aggregate_common::frames::{FrameState, float_pair_frames};
 use datafusion_functions_aggregate_common::sliding::{MergeableAccumulator, MergingAccumulator};
 
 #[derive(PartialEq, Eq, Hash, Debug)]
@@ -114,14 +116,14 @@ impl AggregateUDFImpl for Regr {
     }
 
     fn accumulator(&self, _acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        Ok(Box::new(RegrAccumulator::try_new(&self.regr_type)?))
+        Ok(Box::new(RegrAccumulator::new(self.regr_type.clone())))
     }
 
     /// Spark aggregates each window frame anew. Merging what its rows add is as exact.
     fn create_sliding_accumulator(&self, _args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        Ok(Box::new(MergingAccumulator::new(RegrAccumulator::try_new(
-            &self.regr_type,
-        )?)))
+        Ok(Box::new(MergingAccumulator::new(RegrAccumulator::new(
+            self.regr_type.clone(),
+        ))))
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -230,8 +232,8 @@ pub struct RegrAccumulator {
 }
 
 impl RegrAccumulator {
-    pub fn try_new(regr_type: &RegrType) -> Result<Self> {
-        Ok(Self {
+    fn new(regr_type: RegrType) -> Self {
+        Self {
             count: 0_u64,
             mean_x: 0_f64,
             mean_y: 0_f64,
@@ -243,8 +245,8 @@ impl RegrAccumulator {
             corr_m2_y: 0_f64,
             sum_x: 0_f64,
             sum_y: 0_f64,
-            regr_type: regr_type.clone(),
-        })
+            regr_type,
+        }
     }
 
     fn merge_state(&mut self, other: &Self) {
@@ -281,65 +283,43 @@ impl RegrAccumulator {
     }
 }
 
-impl MergeableAccumulator for RegrAccumulator {
-    fn merge_from(&mut self, other: &Self) {
-        if self.count == 0 {
-            self.clone_from(other);
-        } else if other.count > 0 {
-            self.merge_state(other);
-        }
+impl FrameState for RegrAccumulator {
+    /// Y and X
+    type Value = (f64, f64);
+    type Output = Float64Type;
+
+    fn clear(&mut self) {
+        *self = Self::new(self.regr_type.clone());
     }
-}
 
-impl Accumulator for RegrAccumulator {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        // regr_slope(Y, X) calculates k in y = k*x + b
-        let values_y = as_float64_array(&values[0])?;
-        let values_x = as_float64_array(&values[1])?;
+    fn add(&mut self, (value_y, value_x): (f64, f64)) -> Result<()> {
+        // The update expressions of Spark's `Covariance`, `CentralMomentAgg`,
+        // and `PearsonCorrelation` buffers, which all share the same mean
+        // updates but accumulate the second moments differently.
+        let new_n = self.count as f64 + 1.0;
+        let delta_x = value_x - self.mean_x;
+        let delta_x_n = delta_x / new_n;
+        let delta_y = value_y - self.mean_y;
+        let delta_y_n = delta_y / new_n;
+        let new_mean_x = self.mean_x + delta_x_n;
+        let new_mean_y = self.mean_y + delta_y_n;
 
-        for (value_y, value_x) in values_y.iter().zip(values_x) {
-            // skip either x or y is NULL
-            let (value_y, value_x) = match (value_y, value_x) {
-                (Some(y), Some(x)) => (y, x),
-                // skip either x or y is NULL
-                _ => continue,
-            };
-
-            // The update expressions of Spark's `Covariance`, `CentralMomentAgg`,
-            // and `PearsonCorrelation` buffers, which all share the same mean
-            // updates but accumulate the second moments differently.
-            let new_n = self.count as f64 + 1.0;
-            let delta_x = value_x - self.mean_x;
-            let delta_x_n = delta_x / new_n;
-            let delta_y = value_y - self.mean_y;
-            let delta_y_n = delta_y / new_n;
-            let new_mean_x = self.mean_x + delta_x_n;
-            let new_mean_y = self.mean_y + delta_y_n;
-
-            self.count += 1;
-            self.ck += delta_x * (value_y - new_mean_y);
-            self.corr_ck += delta_y * (value_x - new_mean_x);
-            self.m2_x += delta_x * (delta_x - delta_x_n);
-            self.m2_y += delta_y * (delta_y - delta_y_n);
-            self.corr_m2_x += delta_x * (value_x - new_mean_x);
-            self.corr_m2_y += delta_y * (value_y - new_mean_y);
-            self.sum_x += value_x;
-            self.sum_y += value_y;
-            self.mean_x = new_mean_x;
-            self.mean_y = new_mean_y;
-        }
-
+        self.count += 1;
+        self.ck += delta_x * (value_y - new_mean_y);
+        self.corr_ck += delta_y * (value_x - new_mean_x);
+        self.m2_x += delta_x * (delta_x - delta_x_n);
+        self.m2_y += delta_y * (delta_y - delta_y_n);
+        self.corr_m2_x += delta_x * (value_x - new_mean_x);
+        self.corr_m2_y += delta_y * (value_y - new_mean_y);
+        self.sum_x += value_x;
+        self.sum_y += value_y;
+        self.mean_x = new_mean_x;
+        self.mean_y = new_mean_y;
         Ok(())
     }
 
-    fn evaluate(&mut self) -> Result<ScalarValue> {
-        let nullif_or_stat = |cond: bool, stat: f64| {
-            if cond {
-                Ok(ScalarValue::Float64(None))
-            } else {
-                Ok(ScalarValue::Float64(Some(stat)))
-            }
-        };
+    fn result(&self) -> Result<Option<f64>> {
+        let nullif_or_stat = |cond: bool, stat: f64| Ok((!cond).then_some(stat));
 
         match self.regr_type {
             RegrType::Slope => {
@@ -354,17 +334,17 @@ impl Accumulator for RegrAccumulator {
                     self.mean_y - self.ck / self.m2_x * self.mean_x,
                 )
             }
-            RegrType::Count => Ok(ScalarValue::Int64(Some(self.count as i64))),
+            RegrType::Count => internal_err!("regr_count is not a DOUBLE"),
             RegrType::R2 => {
                 // Spark `RegrR2` returns NULL when the second moment of y is
                 // zero, and 1.0 when only the second moment of x is zero.
                 if self.corr_m2_y == 0.0 {
-                    Ok(ScalarValue::Float64(None))
+                    Ok(None)
                 } else if self.corr_m2_x == 0.0 {
-                    Ok(ScalarValue::Float64(Some(1.0)))
+                    Ok(Some(1.0))
                 } else {
                     let corr = self.corr_ck / (self.corr_m2_y * self.corr_m2_x).sqrt();
-                    Ok(ScalarValue::Float64(Some(corr * corr)))
+                    Ok(Some(corr * corr))
                 }
             }
             RegrType::AvgX => nullif_or_stat(self.count < 1, self.sum_x / self.count as f64),
@@ -373,6 +353,68 @@ impl Accumulator for RegrAccumulator {
             RegrType::Syy => nullif_or_stat(self.count < 1, self.m2_y),
             RegrType::Sxy => nullif_or_stat(self.count < 1, self.corr_ck),
         }
+    }
+}
+
+impl MergeableAccumulator for RegrAccumulator {
+    fn evaluate_merging_frames(
+        merging: &mut MergingAccumulator<Self>,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if merging.empty().regr_type == RegrType::Count {
+            return Ok(None);
+        }
+        float_pair_frames(merging, values, last, frames).map(Some)
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        if self.count == 0 {
+            self.clone_from(other);
+        } else if other.count > 0 {
+            self.merge_state(other);
+        }
+    }
+}
+
+impl Accumulator for RegrAccumulator {
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if self.regr_type == RegrType::Count {
+            return Ok(None);
+        }
+        float_pair_frames(self, values, last, frames).map(Some)
+    }
+
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        // regr_slope(Y, X) calculates k in y = k*x + b
+        let values_y = as_float64_array(&values[0])?;
+        let values_x = as_float64_array(&values[1])?;
+
+        for (value_y, value_x) in values_y.iter().zip(values_x) {
+            // skip either x or y is NULL
+            let (value_y, value_x) = match (value_y, value_x) {
+                (Some(y), Some(x)) => (y, x),
+                // skip either x or y is NULL
+                _ => continue,
+            };
+
+            self.add((value_y, value_x))?;
+        }
+
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        if self.regr_type == RegrType::Count {
+            return Ok(ScalarValue::Int64(Some(self.count as i64)));
+        }
+        self.result().map(ScalarValue::Float64)
     }
 
     fn size(&self) -> usize {
@@ -427,6 +469,42 @@ impl Accumulator for RegrAccumulator {
                 sum_y: sum_y_arr.value(i),
                 regr_type: self.regr_type.clone(),
             });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::Float64Array;
+
+    use super::*;
+
+    #[test]
+    fn evaluates_frames_like_each_on_its_own() -> Result<()> {
+        let values = |seed: i64| -> ArrayRef {
+            let value = move |x: i64| (x * x * seed % 1009 - 500) as f64 / 4.0;
+            Arc::new(Float64Array::from_iter(
+                (0..300).map(|x| (x % seed > 1).then_some(value(x))),
+            ))
+        };
+        let values = [values(7), values(11)];
+        for regr_type in [
+            RegrType::Slope,
+            RegrType::Intercept,
+            RegrType::R2,
+            RegrType::AvgX,
+            RegrType::AvgY,
+            RegrType::Sxx,
+            RegrType::Syy,
+            RegrType::Sxy,
+        ] {
+            let regr = || RegrAccumulator::new(regr_type.clone());
+            crate::aggregate::frame_tests::check_frames(
+                || Ok(Box::new(regr())),
+                || Ok(Box::new(MergingAccumulator::new(regr()))),
+                &values,
+            )?;
         }
         Ok(())
     }
