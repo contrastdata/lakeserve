@@ -12,6 +12,8 @@ use datafusion::physical_plan::{collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::session::job::JobService;
+use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::options::default_session_options;
 use lakeserve_plan::config::PlanConfig;
 use lakeserve_plan::{KeptPlans, plan_statement, statement_plan};
@@ -49,6 +51,9 @@ impl Fixture {
         let mut options = SessionConfig::from(default_session_options());
         std::mem::swap(options.options_mut(), config.options_mut());
         config.set_extension(Arc::clone(&self.plans));
+        // The server runs its queries itself.
+        let runner = LocalJobRunner::new("kept".to_string());
+        config.set_extension(Arc::new(JobService::new(Box::new(runner))));
     }
 
     fn write(&self, name: &str, columns: Vec<(&str, ArrayRef)>) -> Result<()> {
@@ -506,5 +511,168 @@ async fn sessions_can_turn_kept_plans_off_or_verify_them() -> Result<()> {
             .is_kept("SELECT a FROM $t WHERE a = (SELECT max(a) FROM $t)")
             .await?
     );
+    Ok(())
+}
+
+/// Queries whose operators share state as they run, or fill dynamic filters that their scans
+/// apply, over 1000 values of `a` in two files: with their rows.
+const SHARING: [(&str, &str); 6] = [
+    ("SELECT a FROM $t ORDER BY a DESC LIMIT 3", "999|998|997"),
+    (
+        "SELECT s, count(*) AS n, max(a) AS m FROM $t GROUP BY s ORDER BY m DESC LIMIT 2",
+        "s499,2,999|s498,2,998",
+    ),
+    (
+        "SELECT min(a), max(a), count(*) FROM $t WHERE a > 10",
+        "11,999,989",
+    ),
+    (
+        "SELECT count(DISTINCT s), sum(a) FROM $t WHERE a >= 500",
+        "500,374750",
+    ),
+    (
+        "SELECT x.a FROM $t x JOIN $t y ON x.a = y.a + 1 WHERE y.a < 3 ORDER BY x.a",
+        "1|2|3",
+    ),
+    (
+        "SELECT a FROM $t UNION ALL SELECT a + 1000 FROM $t ORDER BY a DESC LIMIT 1",
+        "1999",
+    ),
+];
+
+/// Queries with subqueries, or with subplans that several operators read: whether their plans are
+/// copied or not, each run gives these rows.
+const NESTED: [(&str, &str); 5] = [
+    (
+        "SELECT count(*) FROM $t WHERE a > (SELECT avg(a) FROM $t)",
+        "500",
+    ),
+    (
+        "SELECT a FROM $t x WHERE EXISTS (SELECT 1 FROM $t y WHERE y.a = x.a + 997) ORDER BY a",
+        "0|1|2",
+    ),
+    (
+        "WITH c AS (SELECT s, max(a) AS m FROM $t GROUP BY s) \
+         SELECT count(*), max(x.m) FROM c x JOIN c y ON x.m = y.m + 1",
+        "499,999",
+    ),
+    (
+        "SELECT x.a, y.a FROM $t x LEFT JOIN (SELECT a FROM $t WHERE a > 998) y ON x.a = y.a \
+         WHERE x.a >= 998 ORDER BY x.a LIMIT 1",
+        "998,",
+    ),
+    (
+        "SELECT a FROM (SELECT a, row_number() OVER (PARTITION BY s ORDER BY a DESC) AS r \
+         FROM $t) WHERE r = 1 ORDER BY a DESC LIMIT 2",
+        "999|998",
+    ),
+];
+
+fn expected(rows: &str) -> Vec<String> {
+    rows.split('|').map(|row| row.replace(',', "|")).collect()
+}
+
+fn fixture_of_shared_state() -> Result<Fixture> {
+    let fixture = Fixture::new()?;
+    fixture.write("one", vec![("a", ints(0..500)), ("s", text(500))])?;
+    fixture.write("two", vec![("a", ints(500..1000)), ("s", text(500))])?;
+    Ok(fixture)
+}
+
+#[tokio::test]
+async fn a_repeated_query_runs_a_copy_of_its_physical_plan() -> Result<()> {
+    let fixture = fixture_of_shared_state()?;
+    let session = &fixture.tables.session;
+    for (sql, rows) in SHARING {
+        let before = fixture.plans.physical_plans_copied();
+        for run in 0..5u64 {
+            let (_, found) = fixture
+                .run_once(session, PlanConfig::default(), sql)
+                .await?;
+            assert_eq!(found, expected(rows), "{sql}, run {run}");
+            // The second run keeps the plan that the later ones copy.
+            assert_eq!(
+                fixture.plans.physical_plans_copied() - before,
+                run.saturating_sub(1),
+                "{sql}, run {run}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_files_are_planned_anew() -> Result<()> {
+    const SQL: &str = "SELECT a FROM $t ORDER BY a DESC LIMIT 1";
+    let fixture = fixture_of_shared_state()?;
+    let run = || fixture.run_once(&fixture.tables.session, PlanConfig::default(), SQL);
+    let copied = || fixture.plans.physical_plans_copied();
+    for _ in 0..3 {
+        assert_eq!(run().await?.1, ["999"]);
+    }
+    assert_eq!(copied(), 1);
+    let grown = [("three", 2000, 1999), ("two", 700, 1999), ("three", 5, 699)];
+    for (file, end, last) in grown {
+        fixture.write(file, vec![("a", ints(0..end)), ("s", text(end as usize))])?;
+        let before = copied();
+        assert_eq!(run().await?.1, [last.to_string()], "{file}");
+        assert_eq!(copied(), before, "{file}");
+        assert_eq!(run().await?.1, [last.to_string()], "{file}");
+        assert_eq!(copied(), before + 1, "{file}");
+    }
+    std::fs::remove_file(fixture.dir().join("two.parquet"))?;
+    assert_eq!(run().await?.1, ["499"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_queries_with_subqueries_keep_their_rows() -> Result<()> {
+    let fixture = fixture_of_shared_state()?;
+    for (sql, rows) in NESTED {
+        for run in 0..5 {
+            let session = &fixture.tables.session;
+            let (_, found) = fixture
+                .run_once(session, PlanConfig::default(), sql)
+                .await?;
+            assert_eq!(found, expected(rows), "{sql}, run {run}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn copies_of_one_physical_plan_run_at_once() -> Result<()> {
+    const TASKS: usize = 8;
+    let fixture = Arc::new(fixture_of_shared_state()?);
+    let queries = SHARING.map(|query| (query, true)).into_iter();
+    for ((sql, rows), copies) in queries.chain(NESTED.map(|query| (query, false))) {
+        fixture.run(sql).await?;
+        let copied = fixture.plans.physical_plans_copied();
+        let start = Arc::new(tokio::sync::Barrier::new(TASKS));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..TASKS {
+            let session = server_session(&fixture.tables.session)?;
+            fixture.share_plans(&session);
+            let (fixture, start) = (Arc::clone(&fixture), Arc::clone(&start));
+            tasks.spawn(async move {
+                start.wait().await;
+                for _ in 0..10 {
+                    let run = fixture.run_once(&session, PlanConfig::default(), sql);
+                    let (_, found) = run.await.map_err(|e| e.to_string())?;
+                    assert_eq!(found, expected(rows), "{sql}");
+                }
+                Ok::<_, String>(())
+            });
+        }
+        while let Some(task) = tasks.join_next().await {
+            task??;
+        }
+        // The sessions have a runtime, and with it a store and statistics, of their own: the
+        // plan of one is not that of another's files.
+        assert!(
+            !copies || fixture.plans.physical_plans_copied() > copied,
+            "{sql}"
+        );
+    }
     Ok(())
 }

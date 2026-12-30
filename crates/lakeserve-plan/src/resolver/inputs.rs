@@ -1,8 +1,9 @@
+use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
 use datafusion::catalog::Session;
-use datafusion_expr::TableSource;
+use datafusion_expr::{TableScan, TableSource};
 use lakeserve_source::datasource::{DataSourceRegistry, SourceInfo};
 
 /// What a query's resolution read of the world outside its text and its session's settings, by
@@ -44,6 +45,18 @@ impl FileRead {
             && registry
                 .get_data_source(&self.format)
                 .is_ok_and(|data| data.plans_alike(&self.source, &self.source))
+    }
+
+    /// What tells whether `scan` of this read's source would be planned as before: see
+    /// [`DataSource::planned_files`](lakeserve_source::datasource::DataSource::planned_files).
+    pub async fn planned_files(
+        &self,
+        registry: &DataSourceRegistry,
+        scan: &TableScan,
+        session: &dyn Session,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        let data = registry.get_data_source(&self.format).ok()?;
+        data.planned_files(scan, session).await.ok()?
     }
 
     /// Whether the read, asked again in `session`, gives a source that plans as the first did.

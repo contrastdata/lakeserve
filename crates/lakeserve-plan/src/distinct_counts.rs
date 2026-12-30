@@ -563,7 +563,7 @@ mod tests {
         let table = LogicalPlanBuilder::scan("t", Arc::clone(&session.table), None)?.build()?;
         let df = DataFrame::new(state.clone(), table);
         let logical = state.optimize(query(df)?.logical_plan())?;
-        crate::sized_plan(&state, &logical, PlanMode::WithHistory, || Ok(())).await
+        crate::sized_plan(&state, &logical, PlanMode::WithHistory, None, || Ok(())).await
     }
 
     async fn rows(session: &Session, plan: Arc<dyn ExecutionPlan>) -> Result<Vec<String>> {

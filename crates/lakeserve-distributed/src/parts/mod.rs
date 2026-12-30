@@ -50,10 +50,11 @@ use datafusion::physical_plan::{
 };
 use datafusion_datasource::ScanCost;
 use lakeserve_common_datafusion::scan::{
-    CachedBytes, MetadataReads, ParquetScanMetadata, ScanPart, cached_footer,
-    file_metadata_cache_for, parquet_scan, read_and_fetched, read_columns,
+    CachedBytes, KeptParts, MetadataReads, ParquetScanMetadata, Parts, PartsFor, ScanPart,
+    cached_footer, file_metadata_cache_for, parquet_scan, read_and_fetched, read_columns,
 };
 use lakeserve_iceberg::physical_plan::{IcebergReadFilesExec, ReadOverlap};
+use lakeserve_memory::detached;
 pub(crate) use top_n::{FilteredTopN, filtered_top_n, uses_index_bounds};
 
 /// The most parts a file range is read in on fewer cores than this; on more, a part per core.
@@ -87,7 +88,7 @@ const PARTS_PER_CORE: u128 = 4;
 /// `parquet.max-buffer-size`. A stream that holds a whole row group larger than its share would
 /// wait, holding it, for room for the rest; the room then lets reads past it, and memory grows
 /// until queries are cancelled. At least [`MIN_PART_BYTES`]. A range is read in at most
-/// [`MAX_READ_PARTS`] or one part per core (`parts_of`), so a part of a range larger than that
+/// [`MAX_READ_PARTS`] or one part per core (`split_of`), so a part of a range larger than that
 /// many times this bound holds more than it.
 pub(crate) fn largest_part(read_room: u64, cores: usize) -> u128 {
     (u128::from(read_room) / (2 * cores.max(1) as u128)).max(MIN_PART_BYTES)
@@ -95,7 +96,7 @@ pub(crate) fn largest_part(read_room: u64, cores: usize) -> u128 {
 
 /// How a scan reads its file ranges in parts.
 #[derive(Debug, PartialEq)]
-enum Parts {
+enum Split {
     /// Each range in this many parts, each part a partition of its own: ranges of no known cost.
     Spread(usize),
     /// Each range in the parts given for it, packed by their cost into this many partitions.
@@ -104,7 +105,7 @@ enum Parts {
 
 /// `plan` with each Parquet scan whose output may have any number of partitions reading its ranges
 /// in parts: below a top-N each in `top_n_parts` parts where that pays, otherwise if it has fewer
-/// ranges than twice `cores` or ranges larger than its share of a core, as [`parts_of`] has it.
+/// ranges than twice `cores` or ranges larger than its share of a core, as [`split_of`] has it.
 pub(crate) async fn scans_in_parts(
     runtime: &RuntimeEnv,
     plan: Arc<dyn ExecutionPlan>,
@@ -113,14 +114,12 @@ pub(crate) async fn scans_in_parts(
     largest_part: Option<u128>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let scans = free_scans(&plan)?;
+    let made_for = PartsFor {
+        cores,
+        largest_part,
+    };
     let mut parted: Vec<_> = futures::future::join_all(scans.into_iter().map(|scan| async {
-        // Ranges that statistics rule out would each be opened only to be pruned, and the
-        // partitions that hold only such ranges would start and finish without rows.
-        let kept = without_pruned_ranges(runtime, &scan, cores).await;
-        let base = kept.as_ref().unwrap_or(&scan);
-        let parts = scan_in_parts(runtime, base, cores, largest_part)
-            .await
-            .or(kept)?;
+        let parts = kept_or_planned(runtime, &scan, made_for).await?;
         Some((scan, parts))
     }))
     .await
@@ -161,6 +160,59 @@ pub(crate) async fn scans_in_parts(
         Ok(Transformed::yes(parted.swap_remove(index).1))
     })
     .map(|t| t.data)
+}
+
+/// `scan` read in parts as an earlier run of the same kept plan read it (see [`KeptParts`]), or as
+/// planned now, which is kept with the plan if it is a kept one. `None` if it is read as planned.
+async fn kept_or_planned(
+    runtime: &RuntimeEnv,
+    scan: &Arc<dyn ExecutionPlan>,
+    made_for: PartsFor,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let (config, source) = parquet_scan(scan)?;
+    let place = KeptParts::of(config);
+    let groups = &config.file_groups;
+    if let Some(parts) = place.and_then(|place| place.get(groups, made_for)) {
+        return in_groups(config, source, parts);
+    }
+    // Which rows are kept is only known of files whose footers are.
+    let place = place.filter(|_| {
+        let files: Vec<&PartitionedFile> = groups.iter().flat_map(FileGroup::iter).collect();
+        let (footers, _) = cached_footers(runtime, config, &files);
+        footers.iter().all(Option::is_some)
+    });
+
+    // Ranges that statistics rule out would each be opened only to be pruned, and the partitions
+    // that hold only such ranges would start and finish without rows.
+    let kept = without_pruned_ranges(runtime, config, source, made_for.cores).await;
+    let base = kept.as_ref().unwrap_or(groups);
+    let parts = scan_in_parts(runtime, config, source, base, made_for)
+        .await
+        .unwrap_or(Parts {
+            groups: kept,
+            pruned: false,
+        });
+    if let Some(place) = place {
+        // What is kept outlives the query, so it is allocated for none.
+        detached(|| place.put(groups, made_for, &parts));
+    }
+    in_groups(config, source, parts)
+}
+
+/// The scan of `config` and `source` of the file groups of `parts`; `None` if it has none.
+fn in_groups(
+    config: &FileScanConfig,
+    source: &ParquetSource,
+    parts: Parts,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let mut builder = FileScanConfigBuilder::from(config.clone());
+    if parts.pruned {
+        // The parts' plans hold only the pages the files keep: they do not prune them again.
+        builder = builder.with_source(Arc::new(source.clone().with_enable_page_index(false)));
+    }
+    Some(DataSourceExec::from_data_source(
+        builder.with_file_groups(parts.groups?).build(),
+    ))
 }
 
 /// The Parquet scans of `plan` whose output may have any number of partitions.
@@ -475,7 +527,7 @@ fn part_count(groups: &[FileGroup], cores: usize) -> Option<usize> {
 /// core, so that a part of a very large range may still be larger. `None` if the scan reads its
 /// ranges as planned: with as many ranges and none too large, its partitions already finish
 /// within a range of each other, and each part's edges would decode a page of each column again.
-fn parts_of(groups: &[FileGroup], cores: usize, largest_part: Option<u128>) -> Option<Parts> {
+fn split_of(groups: &[FileGroup], cores: usize, largest_part: Option<u128>) -> Option<Split> {
     let costs = groups
         .iter()
         .flat_map(FileGroup::iter)
@@ -489,9 +541,9 @@ fn parts_of(groups: &[FileGroup], cores: usize, largest_part: Option<u128>) -> O
         return Some(match costs {
             Some(costs) => {
                 let counts = within(shares(&costs, cores, 1), &costs, cores, largest_part);
-                Parts::Packed(counts, groups.len().max(cores))
+                Split::Packed(counts, groups.len().max(cores))
             }
-            None => Parts::Spread(count),
+            None => Split::Spread(count),
         });
     }
     if groups.iter().any(chosen) {
@@ -506,7 +558,7 @@ fn parts_of(groups: &[FileGroup], cores: usize, largest_part: Option<u128>) -> O
     counts
         .iter()
         .any(|&count| count > 1)
-        .then_some(Parts::Packed(counts, groups.len()))
+        .then_some(Split::Packed(counts, groups.len()))
 }
 
 /// `counts` parts of the ranges of `costs`, raised where a part would hold more than
@@ -580,17 +632,17 @@ fn reads_in_any_order(config: &FileScanConfig) -> bool {
         && config.limit.is_none()
 }
 
-/// `scan` without the file ranges of which the statistics of the static conjuncts of its
+/// The file groups of a scan without the ranges of which the statistics of the static conjuncts of its
 /// predicate rule out every row group, which its reader would prune as it opened them, in file
 /// groups without those left empty. A scan that keeps no range keeps its first, in a group of its
 /// own. `None` if it keeps every range, or cannot tell. A range with an access plan of its own,
 /// or of a file whose footer is not cached, is kept.
 async fn without_pruned_ranges(
     runtime: &RuntimeEnv,
-    scan: &Arc<dyn ExecutionPlan>,
+    config: &FileScanConfig,
+    source: &ParquetSource,
     cores: usize,
-) -> Option<Arc<dyn ExecutionPlan>> {
-    let (config, source) = parquet_scan(scan)?;
+) -> Option<Vec<FileGroup>> {
     if !reads_in_any_order(config) {
         return None;
     }
@@ -648,11 +700,7 @@ async fn without_pruned_ranges(
     if groups.is_empty() {
         groups.push(FileGroup::new(vec![first?]));
     }
-    Some(DataSourceExec::from_data_source(
-        FileScanConfigBuilder::from(config.clone())
-            .with_file_groups(groups)
-            .build(),
-    ))
+    Some(groups)
 }
 
 /// The footers of the objects of `files` of `config`'s scan that the metadata cache holds, as
@@ -679,24 +727,24 @@ fn cached_footers(
     (unique, indices)
 }
 
-/// `scan` reading each of its file ranges in parts, in file groups as [`parts_of`] has them. `None`
-/// if it reads them as planned, or if a footer cannot be read, which leaves the error to the scan.
+/// How the scan of `config` and `source` reads each of the file ranges of `groups` in parts, in
+/// file groups as [`split_of`] has them. `None` if it reads them as planned, or if a footer cannot
+/// be read, which leaves the error to the scan.
 async fn scan_in_parts(
     runtime: &RuntimeEnv,
-    scan: &Arc<dyn ExecutionPlan>,
-    cores: usize,
-    largest_part: Option<u128>,
-) -> Option<Arc<dyn ExecutionPlan>> {
-    let (config, source) = parquet_scan(scan)?;
+    config: &FileScanConfig,
+    source: &ParquetSource,
+    groups: &[FileGroup],
+    PartsFor {
+        cores,
+        largest_part,
+    }: PartsFor,
+) -> Option<Parts> {
     if !reads_in_any_order(config) {
         return None;
     }
-    let parts = parts_of(&config.file_groups, cores, largest_part)?;
-    let files: Vec<&PartitionedFile> = config
-        .file_groups
-        .iter()
-        .flat_map(FileGroup::iter)
-        .collect();
+    let split = split_of(groups, cores, largest_part)?;
+    let files: Vec<&PartitionedFile> = groups.iter().flat_map(FileGroup::iter).collect();
     let ranges = files.len();
     let (footers, of_file) = match footers(runtime, config, &files).await {
         Ok(footers) => footers,
@@ -725,9 +773,9 @@ async fn scan_in_parts(
         .enumerate()
         .flat_map(|(index, (file, object))| {
             let layout = &layouts[object];
-            let count = match &parts {
-                Parts::Spread(count) => *count,
-                Parts::Packed(counts, _) => counts[index],
+            let count = match &split {
+                Split::Spread(count) => *count,
+                Split::Packed(counts, _) => counts[index],
             };
             part_plans(
                 footers[object].row_groups(),
@@ -742,7 +790,6 @@ async fn scan_in_parts(
             .map(move |plan| (file, index, plan))
         })
         .collect();
-    let mut builder = FileScanConfigBuilder::from(config.clone());
     if pruned {
         // Parts that read no row are left out, but for one if all would be.
         let first = planned.remove(0);
@@ -750,8 +797,6 @@ async fn scan_in_parts(
         if planned.is_empty() || first.2.row_group_index_iter().next().is_some() {
             planned.insert(0, first);
         }
-        // The parts' plans hold only the pages the files keep: they do not prune them again.
-        builder = builder.with_source(Arc::new(source.clone().with_enable_page_index(false)));
     }
     // Each part says which it is of those of its range, which follow one another: the parts of
     // a range read all of what the scan keeps of it, and a scan with all of them reads the range.
@@ -774,11 +819,11 @@ async fn scan_in_parts(
                 file.clone().with_extension(plan).with_extension(place),
             )
         });
-    let groups = match parts {
-        Parts::Spread(_) => parts_in_place
+    let groups = match split {
+        Split::Spread(_) => parts_in_place
             .map(|(_, part)| FileGroup::new(vec![part]))
             .collect(),
-        Parts::Packed(_, partitions) => {
+        Split::Packed(_, partitions) => {
             // Each part weighs its share of its range's cost.
             let mut parts_of_range = vec![0u128; ranges];
             let parts: Vec<(usize, PartitionedFile)> = parts_in_place.collect();
@@ -798,9 +843,10 @@ async fn scan_in_parts(
             packed(weighed, partitions)
         }
     };
-    Some(DataSourceExec::from_data_source(
-        builder.with_file_groups(groups).build(),
-    ))
+    Some(Parts {
+        groups: Some(groups),
+        pruned,
+    })
 }
 
 /// Whether the files of a scan by `source`, of which `layouts` are the page layouts, prune when

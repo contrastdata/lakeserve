@@ -55,6 +55,10 @@ pub(super) struct KeptFiles {
 }
 
 impl KeptFiles {
+    pub(super) fn planned(&self) -> &ListFilesResult {
+        &self.planned
+    }
+
     fn is_for(&self, key: &FilesKey<'_>) -> bool {
         std::ptr::addr_eq(self.store.as_ptr(), Arc::as_ptr(key.store))
             && std::ptr::addr_eq(self.statistics.as_ptr(), Arc::as_ptr(key.statistics))
@@ -73,11 +77,11 @@ pub(super) fn candidates(key: &FilesKey<'_>) -> Vec<Arc<KeptFiles>> {
     kept.into_iter().filter(|kept| kept.is_for(key)).collect()
 }
 
-/// The planned files of the scan of `candidates` that listed what `listed` holds, sorted by path.
+/// The scan of `candidates` that listed what `listed` holds, sorted by path.
 pub(super) fn find(
     candidates: &[Arc<KeptFiles>],
     listed: &[PartitionedFile],
-) -> Option<ListFilesResult> {
+) -> Option<Arc<KeptFiles>> {
     let found = candidates
         .iter()
         .find(|kept| listed_alike(&kept.listed, listed))?;
@@ -89,13 +93,18 @@ pub(super) fn find(
     {
         scans.push_front(kept);
     }
-    Some(found.planned.clone())
+    Some(Arc::clone(found))
 }
 
-/// Keeps the `planned` files of a scan that listed `listed`, sorted by path.
-pub(super) fn keep(key: &FilesKey<'_>, listed: Vec<PartitionedFile>, planned: &ListFilesResult) {
+/// Keeps the `planned` files of a scan that listed `listed`, sorted by path, unless they are too
+/// many.
+pub(super) fn keep(
+    key: &FilesKey<'_>,
+    listed: Vec<PartitionedFile>,
+    planned: &ListFilesResult,
+) -> Option<Arc<KeptFiles>> {
     if listed.len() > MAX_FILES || column_sizes(planned) > MAX_COLUMN_SIZES {
-        return;
+        return None;
     }
     // Allocated for no query, as later ones use it, and what goes was allocated so too.
     detached(|| {
@@ -131,11 +140,12 @@ pub(super) fn keep(key: &FilesKey<'_>, listed: Vec<PartitionedFile>, planned: &L
             if scans.len() == MAX_SCANS {
                 gone.extend(scans.pop_back());
             }
-            scans.push_front(new);
+            scans.push_front(Arc::clone(&new));
         }
         // Freed without the lock.
         drop(gone);
-    });
+        Some(new)
+    })
 }
 
 /// Whether two listings, each sorted by path, found the same files: with the same sizes, times,

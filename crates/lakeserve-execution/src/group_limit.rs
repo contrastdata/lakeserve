@@ -34,7 +34,7 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{
-    BinaryExpr, Column, DynamicFilterPhysicalExpr, in_list, is_null, lit,
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, FilterRenewal, in_list, is_null, lit,
 };
 use datafusion::physical_expr::utils::{conjunction, split_conjunction};
 use datafusion::physical_expr_common::packed_keys::{Key128, KeyPacking};
@@ -382,6 +382,35 @@ impl ExecutionPlan for GroupLimitExec {
             .iter()
             .flat_map(|filter| filter.dynamic())
             .collect()
+    }
+
+    fn renewed(
+        &self,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        // One with keys was given them by a run.
+        if !matches!(self.admitting, Admitting::AsSeen) {
+            return Ok(None);
+        }
+        let filter = self.filter.as_ref().map(|filter| {
+            Arc::new(KeyFilter {
+                exprs: filter
+                    .exprs
+                    .iter()
+                    .map(|expr| renewal.filter(expr))
+                    .collect(),
+                groups: filter.groups.clone(),
+                columns: filter.columns.clone(),
+                schema: Arc::clone(&filter.schema),
+            })
+        });
+        Ok(Some(Arc::new(Self::with_filter(
+            children.swap_remove(0),
+            self.groups.clone(),
+            self.limit,
+            filter,
+        ))))
     }
 
     fn replace_children(

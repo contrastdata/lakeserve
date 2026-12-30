@@ -24,6 +24,7 @@ use lakeserve_execution::options::LakeserveOptions;
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 pub use crate::kept::{KeptPlans, StatementPlan};
+use crate::kept::{KeptQuery, Optimized};
 use crate::resolver::PlanResolver;
 pub use crate::resolver::plan::NamedPlan;
 
@@ -112,15 +113,28 @@ pub async fn plan_replannable(ctx: &SessionContext, named: NamedPlan) -> PlanRes
 /// The physical plan of `plan`, as [`resolve_and_execute_plan_replannable`] plans it. A query's
 /// plan is optimized here unless it was kept, and kept if it may be.
 pub async fn plan_statement(ctx: &SessionContext, plan: StatementPlan) -> PlanResult<Replannable> {
-    let (state, logical, fields) = plan.optimize(ctx).await?;
-    let (mode, validation) = planning(&state, &logical);
-    let physical = physical_plan(&state, &logical, fields.as_deref(), mode).await?;
+    let Optimized {
+        state,
+        plan: logical,
+        fields,
+        kept,
+    } = plan.optimize(ctx).await?;
+    let (mode, validation) = planning(&state, || match &kept {
+        Some(kept) => kept.fingerprint(),
+        None => query_fingerprint(&logical),
+    });
+    let physical = sized_plan(&state, &logical, mode, kept.as_ref(), || Ok(())).await?;
     let validation = validation.map(|(history, query)| Validation {
         history,
         query,
         mode,
-        plan: fingerprint(&displayable(physical.as_ref()).indent(false).to_string()),
+        plan: match &kept {
+            Some(kept) => kept.plan_fingerprint(&physical),
+            None => plan_fingerprint(&physical),
+        },
     });
+    let physical = renamed(physical, fields.as_deref())?;
+    // A run that failed taught the history, so its plan is made anew.
     let replan: Replan = Arc::new(move || {
         let (state, logical, fields) = (state.clone(), logical.clone(), fields.clone());
         Box::pin(async move { physical_plan(&state, &logical, fields.as_deref(), mode).await })
@@ -128,13 +142,13 @@ pub async fn plan_statement(ctx: &SessionContext, plan: StatementPlan) -> PlanRe
     Ok((physical, replan, HistoryScope::of(mode), validation))
 }
 
-/// How the final logical plan `plan` plans with the history: as the session pins it
+/// How the query of the fingerprint `query` plans with the history: as the session pins it
 /// (`lakeserve.optimizer.history_plan`), or else as the history that validates plans says the
 /// query's next run does, with that history and the query's fingerprint, by which the run is
 /// timed. With neither, with the history.
 fn planning(
     state: &SessionState,
-    plan: &LogicalPlan,
+    query: impl FnOnce() -> u64,
 ) -> (PlanMode, Option<(Arc<CardinalityHistory>, u64)>) {
     if let Some(mode) = LakeserveOptions::of(state.config().options())
         .ok()
@@ -148,14 +162,25 @@ fn planning(
     if !history.validates_plans() {
         return (PlanMode::WithHistory, None);
     }
-    let query = fingerprint(&plan.display_indent().to_string());
+    let query = query();
     let mode = history.verdicts().mode(query);
     (mode, Some((history, query)))
 }
 
 /// How the next run of the final logical plan `plan` plans with the history; see [`planning`].
 pub(crate) fn plan_mode(state: &SessionState, plan: &LogicalPlan) -> PlanMode {
-    planning(state, plan).0
+    planning(state, || query_fingerprint(plan)).0
+}
+
+/// The fingerprint of the query whose final logical plan is `plan`.
+fn query_fingerprint(plan: &LogicalPlan) -> u64 {
+    fingerprint(&plan.display_indent().to_string())
+}
+
+/// The fingerprint by which the history tells apart the plans that a query ran with. The names of
+/// its output fields are no part of it.
+fn plan_fingerprint(plan: &Arc<dyn ExecutionPlan>) -> u64 {
+    fingerprint(&displayable(plan.as_ref()).indent(false).to_string())
 }
 
 fn fingerprint(text: &str) -> u64 {
@@ -172,7 +197,17 @@ async fn physical_plan(
     fields: Option<&[String]>,
     mode: PlanMode,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let plan = sized_plan(state, plan, mode, || Ok(())).await?;
+    renamed(
+        sized_plan(state, plan, mode, None, || Ok(())).await?,
+        fields,
+    )
+}
+
+/// `plan` with its output fields renamed to `fields` if given.
+fn renamed(
+    plan: Arc<dyn ExecutionPlan>,
+    fields: Option<&[String]>,
+) -> Result<Arc<dyn ExecutionPlan>> {
     match fields {
         Some(fields) => rename_physical_plan(plan, fields),
         None => Ok(plan),
@@ -181,16 +216,18 @@ async fn physical_plan(
 
 /// Plan with the automatic parallelism unless one dense build can serve the ordered
 /// probe in the available memory, and with distinct counts that may not fit in memory together
-/// counted one at a time. EXPLAIN discards its first optimizer trace on a replan.
+/// counted one at a time. A run of a kept query takes a copy of its kept plan, if it can.
+/// EXPLAIN discards its first optimizer trace on a replan.
 async fn sized_plan(
     state: &SessionState,
     plan: &LogicalPlan,
     mode: PlanMode,
+    kept: Option<&KeptQuery>,
     before_replan: impl FnOnce() -> Result<()>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     // What sizes the plan sees as much of the history as its planning.
     HistoryScope::of(mode)
-        .run(sized_plan_in_scope(state, plan, mode, before_replan))
+        .run(sized_plan_in_scope(state, plan, mode, kept, before_replan))
         .await
 }
 
@@ -198,9 +235,13 @@ async fn sized_plan_in_scope(
     state: &SessionState,
     plan: &LogicalPlan,
     mode: PlanMode,
+    kept: Option<&KeptQuery>,
     before_replan: impl FnOnce() -> Result<()>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let physical = create_plan(state, plan, mode).await?;
+    let physical = match kept {
+        Some(kept) => kept.create_plan(state, mode).await?,
+        None => create_plan(state, plan, mode).await?,
+    };
     if let Some(split) = distinct_counts::serial_counts(state, plan, &physical)? {
         let logical = state.optimize(&split.plan)?;
         before_replan()?;
@@ -324,7 +365,7 @@ mod history_plan_tests {
         let plan = LogicalPlanBuilder::empty(false).build().unwrap();
         // The history decides, and times the run: a first run plans without the joins it
         // observed.
-        let (mode, timed) = planning(&state(None), &plan);
+        let (mode, timed) = planning(&state(None), || query_fingerprint(&plan));
         assert_eq!(mode, PlanMode::WithoutObservedJoins);
         assert!(timed.is_some());
         for (pin, expected) in [
@@ -332,7 +373,7 @@ mod history_plan_tests {
             ("without_observed_joins", PlanMode::WithoutObservedJoins),
             ("WITHOUT_HISTORY", PlanMode::WithoutHistory),
         ] {
-            let (mode, timed) = planning(&state(Some(pin)), &plan);
+            let (mode, timed) = planning(&state(Some(pin)), || query_fingerprint(&plan));
             assert_eq!(mode, expected, "{pin}");
             assert!(timed.is_none(), "{pin}");
         }

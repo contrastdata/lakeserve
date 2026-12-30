@@ -217,6 +217,13 @@ plans anew if it is another, and lists the files itself. Plans that no query tak
 are dropped, and so are the least used past 32 MiB. A very large query, such as one with thousands
 of literals, is planned each time.
 
+A single-process server also keeps the physical plan of such a query, from which each further run
+takes a copy of its own (`lakeserve.optimizer.keep_plans.physical`, on by default). It holds as long
+as the files, their statistics and the [query history](configuration.md) say the same: when a file is
+added, replaced or removed, or a run taught the server more about the data, the query is planned
+once more. A plan with an operator that cannot be copied, such as a scalar subquery, is planned
+each time.
+
 These queries are planned each time:
 
 - those that read a table, a view or a temporary view;

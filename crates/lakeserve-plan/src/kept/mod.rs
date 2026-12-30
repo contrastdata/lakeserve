@@ -5,14 +5,17 @@
 //! A plan is kept only of a query whose meaning is in its text, its session's settings and the
 //! schemas of the files it reads by their paths (see [`allowed`] and [`can_keep`]). It is taken
 //! for an equal query of a session with equal settings (see [`Key`]), once the data sources gave
-//! the same sources for the files again. Everything after it is as without: the physical plan is
-//! made for each run, and lists the files, reads their statistics and sees the history and the
-//! load as they are then.
+//! the same sources for the files again.
+//!
+//! With it, a server without workers keeps the physical plans that it was planned to (see
+//! [`physical`]). Each run lists the files, and asks the history and the load, and runs a copy of
+//! the plan that was made from the same answers, or else plans anew.
 
 use std::fmt::{self, Write};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datafusion::execution::SessionState;
@@ -38,6 +41,8 @@ use lakeserve_memory::{Tracked, detached};
 use lakeserve_source::datasource::DataSourceRegistry;
 use moka::sync::Cache;
 
+pub(crate) use self::physical::KeptQuery;
+use self::physical::{KeptPhysical, PhysicalKey};
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::execute_logical_plan;
@@ -46,6 +51,7 @@ use crate::resolver::inputs::{FileRead, PlanInputs};
 use crate::resolver::plan::NamedPlan;
 
 mod allowed;
+mod physical;
 #[cfg(test)]
 mod tests;
 
@@ -73,6 +79,9 @@ const IDLE: Duration = Duration::from_secs(600);
 pub struct KeptPlans {
     plans: Cache<Arc<Key>, Arc<KeptPlan>>,
     seen: Cache<u64, ()>,
+    physical: Cache<PhysicalKey, Arc<KeptPhysical>>,
+    /// How many runs took a copy of a kept physical plan.
+    copied: AtomicU64,
 }
 
 impl Default for KeptPlans {
@@ -87,6 +96,8 @@ impl Default for KeptPlans {
                 .max_capacity(MAX_SEEN)
                 .time_to_idle(IDLE)
                 .build(),
+            physical: physical::cache(),
+            copied: AtomicU64::new(0),
         }
     }
 }
@@ -103,9 +114,9 @@ impl KeptPlans {
         detached(|| self.plans.get(key))
     }
 
-    fn insert(&self, key: Key, plan: KeptPlan) {
+    fn insert(&self, key: Key, plan: Arc<KeptPlan>) {
         if plan.bytes <= MAX_PLAN_BYTES {
-            detached(|| self.plans.insert(Arc::new(key), Arc::new(plan)));
+            detached(|| self.plans.insert(Arc::new(key), plan));
         }
     }
 
@@ -118,6 +129,11 @@ impl KeptPlans {
             }
             before
         })
+    }
+
+    /// How many queries so far ran a copy of a physical plan that was kept.
+    pub fn physical_plans_copied(&self) -> u64 {
+        self.copied.load(Ordering::Relaxed)
     }
 
     /// How many plans are kept.
@@ -278,6 +294,7 @@ pub(crate) struct KeptPlan {
     /// The number of the last alias that was made up for it.
     last_alias: usize,
     bytes: u32,
+    physical: physical::OfPlan,
 }
 
 impl KeptPlan {
@@ -322,6 +339,7 @@ pub(crate) enum Made {
     },
     Before {
         kept: Arc<KeptPlan>,
+        plans: Arc<KeptPlans>,
         /// The state to plan it in, whose options the plan was made with.
         state: Box<SessionState>,
     },
@@ -338,31 +356,54 @@ impl StatementPlan {
     }
 
     /// The optimized plan, with the names of its fields and the state it is planned in.
-    pub(crate) async fn optimize(
-        self,
-        ctx: &SessionContext,
-    ) -> Result<(SessionState, LogicalPlan, Option<Vec<String>>)> {
+    pub(crate) async fn optimize(self, ctx: &SessionContext) -> Result<Optimized> {
         match self.0 {
-            Made::Before { kept, state } => {
+            Made::Before { kept, plans, state } => {
                 // What planning adds to the plan is named as if it had been optimized now.
                 let aliases = &state.execution_props().alias_generator;
                 aliases.update_min_id(kept.last_alias);
-                Ok((*state, kept.plan.clone(), kept.fields.clone()))
+                Ok(Optimized {
+                    state: *state,
+                    plan: kept.plan.clone(),
+                    fields: kept.fields.clone(),
+                    kept: Some(KeptQuery::new(plans, kept, false)),
+                })
             }
             Made::Now { named, keep } => {
                 let NamedPlan { plan, fields } = named;
                 if let Some(keep) = keep {
-                    let (state, plan) = keep.optimize(&plan, &fields)?;
-                    return Ok((state, plan, fields));
+                    let (state, plan, kept) = keep.optimize(&plan, &fields)?;
+                    return Ok(Optimized {
+                        state,
+                        plan,
+                        fields,
+                        kept,
+                    });
                 }
                 let (state, plan) = execute_logical_plan(ctx, plan).await?.into_parts();
                 // A query that runs in other processes is planned in their partitions.
                 let state = planning_state(state);
                 let plan = state.optimize(&plan)?;
-                Ok((state, plan, fields))
+                Ok(Optimized {
+                    state,
+                    plan,
+                    fields,
+                    kept: None,
+                })
             }
         }
     }
+}
+
+/// The optimized plan of a statement.
+pub(crate) struct Optimized {
+    /// The state to plan it in.
+    pub state: SessionState,
+    pub plan: LogicalPlan,
+    /// The names of its fields.
+    pub fields: Option<Vec<String>>,
+    /// The kept query that `plan` is of, with which its physical plans are kept.
+    pub kept: Option<KeptQuery>,
 }
 
 impl From<NamedPlan> for StatementPlan {
@@ -389,28 +430,32 @@ impl Keep {
         self,
         plan: &LogicalPlan,
         fields: &Option<Vec<String>>,
-    ) -> Result<(SessionState, LogicalPlan)> {
+    ) -> Result<(SessionState, LogicalPlan, Option<KeptQuery>)> {
         // What is kept outlives the query, so it is allocated for none.
         detached(|| {
             let state = self.state;
             let reads = today_reads();
             let plan = state.optimize(plan)?;
-            if let Some(kept) = &self.kept {
+            if let Some(kept) = self.kept {
                 kept.verify(&plan, fields.as_deref())?;
+                return Ok((state, plan, Some(KeptQuery::new(self.plans, kept, true))));
             }
+            let mut query = None;
             if today_reads() == reads {
                 let aliases = &state.execution_props().alias_generator;
-                let kept = KeptPlan {
+                let kept = Arc::new(KeptPlan {
                     last_alias: (aliases.next("").trim_start_matches('_').parse())
                         .unwrap_or_default(),
                     bytes: size(&plan)?,
                     plan: plan.clone(),
                     fields: fields.clone(),
                     files: self.files,
-                };
-                self.plans.insert(self.key, kept);
+                    physical: Default::default(),
+                });
+                self.plans.insert(self.key, Arc::clone(&kept));
+                query = Some(KeptQuery::new(self.plans, kept, false));
             }
-            Ok((state, plan))
+            Ok((state, plan, query))
         })
     }
 }
@@ -450,7 +495,7 @@ pub(crate) async fn statement_plan(
     }
     if let Some(kept) = kept.take_if(|_| !options.verify) {
         let state = Box::new(state);
-        return Ok(StatementPlan(Made::Before { kept, state }));
+        return Ok(StatementPlan(Made::Before { kept, plans, state }));
     }
     // The plan may outlive the query, so it is allocated for none.
     let (named, inputs, today) = Tracked::detached(async {

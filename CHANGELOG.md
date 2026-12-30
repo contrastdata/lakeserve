@@ -806,6 +806,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `lakeserve.optimizer.keep_plans.enabled = false` to plan every query anew. See
   [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
 
+- A single-process server also keeps the physical plan of such a query, and runs a copy of it while
+  the files, their statistics and the query history say the same. This saves milliseconds of
+  each run, the more the more cores and files there are. Set
+  `lakeserve.optimizer.keep_plans.physical = false` to plan every run anew.
+
+- The cache of decoded columns (`parquet.decoded_batches.enabled`) keeps the few rows that a scan
+  reads of a column chunk from their second recent read, where the file has no page index: each such
+  read fetched and decompressed the whole chunk. They were kept from the fourth read. A repeated
+  `SELECT *` with a `LIMIT` over filtered rows is fast from its third run rather than its fifth.
+
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
   used to miss the cache on every run. Different time zones still get separate results.

@@ -35,8 +35,8 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::session::job::JobService;
-use lakeserve_common_datafusion::session::parallelism::Parallelism;
-use lakeserve_common_datafusion::session::topology::{Deployment, PlacementClass};
+use lakeserve_common_datafusion::session::parallelism::{Parallelism, next_local_share};
+use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_function::aggregate::avg::SparkAvg;
 use lakeserve_function::aggregate::checked_sum::CheckedSum;
 
@@ -65,12 +65,7 @@ impl LocalParallelism {
         let Some(jobs) = self.jobs.upgrade() else {
             return maximum;
         };
-        let topology = jobs.runner().topology();
-        let mut site = topology.site(PlacementClass::Local);
-        // The runner counts this query when it starts executing, after planning.
-        site.process.cores = maximum;
-        site.concurrent = topology.running_here.saturating_add(1);
-        site.cores_for_query()
+        next_local_share(&jobs.runner().topology(), maximum)
     }
 }
 

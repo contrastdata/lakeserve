@@ -37,7 +37,7 @@ use lakeserve_source::datasource::create_sort_order;
 use object_store::ObjectStore;
 
 use crate::listing::delete::FileDeleteExec;
-use crate::listing::kept::{self, FilesKey};
+use crate::listing::kept::{self, FilesKey, KeptFiles};
 use crate::listing::source::{ListingScanInput, ListingSinkInput};
 use crate::listing::table::ListingTableSource;
 use crate::listing::utils::{
@@ -100,30 +100,19 @@ impl ExtensionPlanner for ListingPhysicalPlanner {
         };
 
         let projection = scan.projection.clone();
-        let filters = unnormalize_cols(scan.filters.clone());
         let limit = scan.fetch;
 
-        let partition_column_names = source
-            .config()
-            .schema
-            .table_partition_cols()
-            .iter()
-            .map(|col| col.name().as_str())
-            .collect::<Vec<_>>();
-
-        let (partition_filters, filters): (Vec<_>, Vec<_>) =
-            filters.iter().cloned().partition(|filter| {
-                can_be_evaluated_for_partition_pruning(&partition_column_names, filter)
-            });
-
-        let statistic_file_limit = if filters.is_empty() { limit } else { None };
+        let ScanFilters {
+            partition_filters,
+            file_limit,
+        } = ScanFilters::of(source, scan);
 
         let ListFilesResult {
             mut file_groups,
             statistics,
             grouped_by_partition: partitioned_by_file_group,
             partition_split_points,
-        } = list_files_for_scan(source, session, &partition_filters, statistic_file_limit).await?;
+        } = list_files_for_scan(source, session, &partition_filters, file_limit).await?;
 
         let table_schema = source.config().schema.table_schema();
         if file_groups.is_empty() {
@@ -287,21 +276,90 @@ fn try_create_output_ordering(
     )
 }
 
-pub(super) async fn list_files_for_scan<'a>(
+pub(super) async fn list_files_for_scan(
+    source: &ListingTableSource,
+    ctx: &dyn Session,
+    filters: &[Expr],
+    limit: Option<usize>,
+) -> datafusion_common::Result<ListFilesResult> {
+    Ok(match plan_files(source, ctx, filters, limit).await? {
+        PlannedFiles::Kept(kept) => kept.planned().clone(),
+        PlannedFiles::Once(planned) => planned,
+    })
+}
+
+/// The planned files that `scan` of `source` would read now, if they are kept for later scans:
+/// the same `Arc` for as long as the listing finds the same files, and nothing else that
+/// [`ListingPhysicalPlanner`] plans the scan from has changed.
+pub(super) async fn kept_files_for_scan(
+    source: &ListingTableSource,
+    scan: &TableScan,
+    ctx: &dyn Session,
+) -> datafusion_common::Result<Option<Arc<KeptFiles>>> {
+    let ScanFilters {
+        partition_filters,
+        file_limit,
+    } = ScanFilters::of(source, scan);
+    Ok(
+        match plan_files(source, ctx, &partition_filters, file_limit).await? {
+            PlannedFiles::Kept(kept) => Some(kept),
+            PlannedFiles::Once(_) => None,
+        },
+    )
+}
+
+/// The filters of a scan, as its planning takes them.
+struct ScanFilters {
+    /// Those that the partition values of the files decide.
+    partition_filters: Vec<Expr>,
+    /// How many rows the scan needs of the files at most, whichever they are.
+    file_limit: Option<usize>,
+}
+
+impl ScanFilters {
+    fn of(source: &ListingTableSource, scan: &TableScan) -> Self {
+        let partition_column_names = source
+            .config()
+            .schema
+            .table_partition_cols()
+            .iter()
+            .map(|col| col.name().as_str())
+            .collect::<Vec<_>>();
+        let (partition_filters, filters): (Vec<_>, Vec<_>) = unnormalize_cols(scan.filters.clone())
+            .into_iter()
+            .partition(|filter| {
+                can_be_evaluated_for_partition_pruning(&partition_column_names, filter)
+            });
+        Self {
+            partition_filters,
+            file_limit: scan.fetch.filter(|_| filters.is_empty()),
+        }
+    }
+}
+
+/// The planned files of a scan.
+enum PlannedFiles {
+    /// Kept for later scans.
+    Kept(Arc<KeptFiles>),
+    /// Of this scan alone.
+    Once(ListFilesResult),
+}
+
+async fn plan_files<'a>(
     source: &'a ListingTableSource,
     ctx: &'a dyn Session,
     filters: &'a [Expr],
     limit: Option<usize>,
-) -> datafusion_common::Result<ListFilesResult> {
+) -> datafusion_common::Result<PlannedFiles> {
     let (store, object_store_url) = if let Some(url) = source.config().table_paths.first() {
         (ctx.runtime_env().object_store(url)?, url.object_store())
     } else {
-        return Ok(ListFilesResult {
+        return Ok(PlannedFiles::Once(ListFilesResult {
             file_groups: vec![],
             statistics: Statistics::new_unknown(source.config().schema.file_schema()),
             grouped_by_partition: false,
             partition_split_points: vec![],
-        });
+        }));
     };
 
     let partition_cols: Vec<(String, DataType)> = source
@@ -370,8 +428,8 @@ pub(super) async fn list_files_for_scan<'a>(
         if !candidates.is_empty() {
             let mut listed: Vec<_> = file_list.try_collect().await?;
             sort_by_path(&mut listed);
-            if let Some(planned) = kept::find(&candidates, &listed) {
-                return Ok(planned);
+            if let Some(kept) = kept::find(&candidates, &listed) {
+                return Ok(PlannedFiles::Kept(kept));
             }
             file_list = stream::iter(listed.into_iter().map(Ok)).boxed();
         }
@@ -479,10 +537,15 @@ pub(super) async fn list_files_for_scan<'a>(
         grouped_by_partition,
         partition_split_points,
     };
-    if let Some((key, listed)) = key.zip(listed) {
-        kept::keep(&key, listed, &planned);
-    }
-    Ok(planned)
+    Ok(
+        match key
+            .zip(listed)
+            .and_then(|(key, listed)| kept::keep(&key, listed, &planned))
+        {
+            Some(kept) => PlannedFiles::Kept(kept),
+            None => PlannedFiles::Once(planned),
+        },
+    )
 }
 
 /// Sorts listed files by path: stores list them in any order.

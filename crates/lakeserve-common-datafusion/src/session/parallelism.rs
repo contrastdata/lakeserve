@@ -17,7 +17,7 @@ use datafusion::prelude::SessionConfig;
 use crate::extension::SessionExtension;
 use crate::options::{AutoDistinctRewrite, PlanResources};
 use crate::session::job::JobService;
-use crate::session::topology::{Deployment, Topology};
+use crate::session::topology::{Deployment, PlacementClass, Topology};
 
 /// The option that sets the partitions DataFusion plans a query in.
 pub const TARGET_PARTITIONS: &str = "datafusion.execution.target_partitions";
@@ -74,6 +74,16 @@ pub fn sizing_topology(config: &SessionConfig) -> Option<Arc<Topology>> {
         return None;
     }
     session_topology(config).filter(|topology| !topology.workers.is_empty())
+}
+
+/// The cores of `cores` that the next query of a process has beside those that run in it: what
+/// plans of local reductions are sized by.
+pub fn next_local_share(topology: &Topology, cores: usize) -> usize {
+    let mut site = topology.site(PlacementClass::Local);
+    // The runner counts this query when it starts executing, after planning.
+    site.process.cores = cores;
+    site.concurrent = topology.running_here.saturating_add(1);
+    site.cores_for_query()
 }
 
 /// `state` set to plan its operators in as many partitions as a process that runs them has cores,
