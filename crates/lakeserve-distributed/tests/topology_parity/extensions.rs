@@ -9,10 +9,12 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{JoinType, NullEquality, Result, plan_err};
 use datafusion::execution::TaskContext;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{Column, is_null};
 use datafusion::physical_expr::{
     EquivalenceProperties, KeyGroupedPartitioning, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::memory::MemoryStream;
@@ -483,27 +485,51 @@ async fn scans_with_the_same_groups_share_a_stage() -> Result<()> {
     let ctx = SessionContext::new_with_config(SessionConfig::from(options));
     let keys: Vec<u8> = (0..12).rev().collect();
     let event = Arc::new(Column::new("event", 0)) as Arc<dyn PhysicalExpr>;
-    let joined = HashJoinExec::try_new(
-        History::scan(keys.clone()),
-        History::scan(keys.clone()),
-        vec![(Arc::clone(&event), event)],
-        None,
-        &JoinType::Inner,
-        Some(vec![0]),
-        PartitionMode::Partitioned,
-        NullEquality::NullEqualsNothing,
-        false,
-    )?;
+    let joined = |left, mode| -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(HashJoinExec::try_new(
+            left,
+            History::scan(keys.clone()),
+            vec![(Arc::clone(&event), Arc::clone(&event))],
+            None,
+            &JoinType::Inner,
+            Some(vec![0]),
+            mode,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?))
+    };
+    let partitioned = joined(History::scan(keys.clone()), PartitionMode::Partitioned)?;
+    // Whoever planned this one did not know that its sides are on the same workers.
+    let collected = Arc::new(CoalescePartitionsExec::new(History::scan(keys.clone())));
+    let collected = joined(collected, PartitionMode::CollectLeft)?;
+    // Rows that are together by one of these are together by both.
+    let by = vec![
+        (Arc::clone(&event), "event".into()),
+        (is_null(Arc::clone(&event))?, "missing".into()),
+    ];
+    let schema = collected.schema();
+    let collected = Arc::new(AggregateExec::try_new(
+        AggregateMode::SinglePartitioned,
+        PhysicalGroupBy::new_single(by),
+        vec![],
+        vec![],
+        collected,
+        schema,
+    )?);
     let same = UnionExec::try_new(vec![
         History::scan(keys.clone()),
         History::scan(keys.clone()),
     ])?;
     // Unit 0 of one scan holds other keys than that of the other.
-    let other = UnionExec::try_new(vec![History::scan(keys), History::scan((0..12).collect())])?;
+    let other = UnionExec::try_new(vec![
+        History::scan(keys.clone()),
+        History::scan((0..12).collect()),
+    ])?;
     let events: Vec<i64> = (0..12).flat_map(|k| 10 * k..10 * k + 4).collect();
     let twice: Vec<i64> = events.iter().flat_map(|&e| [e, e]).collect();
     for (plan, stages, expected) in [
-        (Arc::new(joined) as Arc<dyn ExecutionPlan>, 1, &events),
+        (partitioned, 1, &events),
+        (collected, 1, &events),
         (same, 1, &twice),
         (other, 2, &twice),
     ] {

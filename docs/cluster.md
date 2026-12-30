@@ -262,6 +262,7 @@ The planner can place the whole query on one worker or split a leaf stage at the
 boundaries. The latter can feed a hash exchange. It accepts several extension scans if they all
 report `Partitioning::KeyGrouped` with the same schemes and partition count. Unit `i` of each scan
 then goes to the same worker, so joins and aggregations on the keys of the groups need no exchange.
+A join that would have collected one of these scans on the coordinator reads both in place instead.
 Name the scheme after everything that decides which keys a partition holds, such as the snapshot,
 the filter and the ranges, because equal schemes promise that partition `i` holds the same keys.
 Scans that do not match run in stages of their own.
