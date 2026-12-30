@@ -6,47 +6,15 @@ permissions:
   contents: read
   actions: read
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        arm: [BASE, NEW]
-        include:
-          - { arm: BASE, commit: 75ea71e7c0c0caa8d3654dd42f697fd88b49e629 }
-          - { arm: NEW, commit: 6b0b9f174430b254d1d17762c5fbffe7957d8104 }
-    runs-on: ${{ matrix.runner }}
-    container: 'amazonlinux:2023'
-    timeout-minutes: 120
-    env:
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - run: dnf install -y clang cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ matrix.commit }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
-        with:
-          toolchain: '1.99.0'
-      - run: cargo build --locked --profile fast-release -p lakeserve
-      - run: mkdir dist && cp target/fast-release/lakeserve dist/ && ls -l dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.runner }}-${{ matrix.arm }}
-          path: dist
   bench:
-    needs: build
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [S192, S0, C, T]
+        part: [A192, A0]
         include:
-          - { part: S192, slots: 192 }
-          - { part: S0, slots: 0 }
-          - { part: C, slots: 0 }
-          - { part: T, slots: 0, limit: '6442450944' }
+          - { part: A192, slots: 192 }
+          - { part: A0, slots: 0 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 200
     steps:
@@ -57,21 +25,21 @@ jobs:
         with:
           pattern: ${{ matrix.runner }}-*
           path: got
+          run-id: 52717655460
+          github-token: ${{ github.token }}
       - name: Fetch the files of hits
         run: |
           mkdir -p data bin/BASE bin/BASE2 bin/NEW
           cp got/${{ matrix.runner }}-BASE/lakeserve bin/BASE/; cp bin/BASE/lakeserve bin/BASE2/
           cp got/${{ matrix.runner }}-NEW/lakeserve bin/NEW/; rm -r got; chmod +x bin/*/lakeserve; sha256sum bin/*/lakeserve
           lscpu; free -m
-          for i in $(seq 0 19); do
+          for i in $(seq 0 4); do
             curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
           done
-          wait; [ "$(ls data | wc -l)" = 20 ]
+          wait; [ "$(ls data | wc -l)" = 5 ]
       - name: Measure
         shell: bash
         env:
-          TRIES: '3'
-          ALONE: '1'
           LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: ${{ matrix.slots }}
           PART: ${{ matrix.part }}
           LIMIT: ${{ matrix.limit }}
@@ -80,7 +48,7 @@ jobs:
           ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve NEW=bin/NEW/lakeserve"
           if [ -n "$LIMIT" ]; then export LAKESERVE_MEMORY__LIMIT=$LIMIT; fi
           case $PART in
-            S*) python3 bench/arm/paired.py 12x3 times.json data $ARMS ;;
+            A*) python3 bench/arm/paired.py 4x1 times.json data $ARMS ;;
             *) python3 bench/arm/clients.py 10 10 times.json data $ARMS ;;
           esac | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
