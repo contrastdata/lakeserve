@@ -36,10 +36,11 @@ jobs:
         shell: bash
         env:
           LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: ${{ matrix.slots }}
-        run: python3 bench/arm/screen.py 25 data bin/BASE/lakeserve | tee report.md
+        run: python3 bench/arm/slots.py 12 data bin/BASE/lakeserve 4 28 86 | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: screen-${{ matrix.slots }}-${{ matrix.runner }}
           path: |
             report.md
+            slots.json
