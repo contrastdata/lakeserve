@@ -76,6 +76,10 @@ def main():
     for function in ("extract(minute FROM {})", "DATE_TRUNC('minute', {})"):
         queries = [q.replace(function.format("EventTime"), function.format("CAST(EventTime AS TIMESTAMP)"))
                    for q in queries]
+    # QUERIES: the numbers of the queries to time, all if none are given. The report has their places.
+    if picked := os.environ.get("QUERIES", "").split():
+        queries = [queries[int(q)] for q in picked]
+        print("The rows of the table, in order, are queries", ", ".join(picked))
     times = {name: [[] for _ in queries] for name in arms}
     differ, rng = {}, random.Random(41)
     for session in range(sessions):
