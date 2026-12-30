@@ -668,6 +668,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Grouping by integers, dates and timestamps can use less CPU. When sending rows straight to
+  partitions, the engine can hash the keys as it packs them. Five such ClickBench queries on
+  six million rows used 3% less CPU on four cores.
+
 - Short queries that shuffle rows between many partitions start and end sooner. A shuffle between
   192 partitions on each side costs 1.2 ms where it cost 7.6 ms (x86-64, 4 cores).
 
