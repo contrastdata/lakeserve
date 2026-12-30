@@ -662,6 +662,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   codes does not take its table from an earlier query, which made repeats of four TPC-DS queries
   2% to 3% slower. Set `lakeserve.optimizer.dictionary_encoding = false` to turn codes off.
 
+- On a cluster, a join exchanges both its sides also where that spares the grouping above it more
+  than it costs. Rows exchanged by a product's key bring the rows of its name together, so that
+  one worker returns each group in place of all of them. Such a join copied its small side to
+  every worker before. At SF 10 on two workers, TPC-DS q39 takes 43% to 50% less time, q22 43%
+  and q67 33%. It needs the numbers of distinct values of the columns. Set
+  `lakeserve.distributed.costed_join_grouping_locality = false` to price joins as before.
+
 - On a cluster whose workers do not read one another's caches, such as one over local files, a
   stage that reads a few file ranges is divided more evenly. One worker could take up to half a
   range more than the 1.25 shares that `lakeserve.distributed.fanout_load_bound` stands for, such
