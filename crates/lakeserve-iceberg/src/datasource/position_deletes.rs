@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use datafusion::arrow::array::BooleanBufferBuilder;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::{
     DeferredParquetRowSelection, ParquetRowSelector,
@@ -48,15 +49,15 @@ pub(crate) fn position_delete_cache(size_limit: u64) -> PositionDeleteCache {
 #[derive(Debug)]
 pub(crate) enum DeletedPositions {
     /// Those of a deletion vector, which belongs to one data file.
-    Vector(DeletionVector),
+    Vector(FilePositions),
     /// Those of a Parquet file, by the path of each data file it names.
-    File(HashMap<String, RoaringTreemap>),
+    File(HashMap<String, FilePositions>),
 }
 
 impl DeletedPositions {
-    fn of(&self, data_file_path: &str) -> Option<&RoaringTreemap> {
+    fn of(&self, data_file_path: &str) -> Option<&FilePositions> {
         match self {
-            Self::Vector(vector) => Some(&vector.positions),
+            Self::Vector(positions) => Some(positions),
             Self::File(files) => files.get(data_file_path),
         }
     }
@@ -64,31 +65,27 @@ impl DeletedPositions {
     /// A rough size in memory, for cache weights.
     fn size(&self) -> usize {
         match self {
-            // Each position ends at most two runs of the rows the vector leaves.
-            Self::Vector(vector) => {
-                vector.positions.serialized_size()
-                    + 2 * size_of::<RowSelector>()
-                        * usize::try_from(vector.positions.len()).unwrap_or(usize::MAX)
-            }
+            Self::Vector(positions) => positions.size(),
             Self::File(files) => files
                 .iter()
-                .map(|(path, positions)| path.len() + positions.serialized_size())
+                .map(|(path, positions)| path.len() + positions.size())
                 .sum(),
         }
     }
 }
 
-/// The positions that a deletion vector deletes of its data file, and the rows they leave of it,
-/// which every scan of the file selects alike: once found, scans that follow take them as they
-/// are rather than walk the positions again.
+/// The positions that a delete file deletes of one data file, and the rows they leave of it,
+/// which every scan of the file selects alike: once found, the scans that follow, and the other
+/// parts of a file that several partitions read, take them as they are rather than walk the
+/// positions again.
 #[derive(Debug)]
-pub(crate) struct DeletionVector {
+pub(crate) struct FilePositions {
     positions: RoaringTreemap,
     /// The rows left of a file of the first count of rows asked for.
     live: OnceLock<(u64, Option<RowSelection>)>,
 }
 
-impl DeletionVector {
+impl FilePositions {
     fn new(positions: RoaringTreemap) -> Self {
         Self {
             positions,
@@ -96,7 +93,7 @@ impl DeletionVector {
         }
     }
 
-    /// The rows that the vector leaves of its file of `rows` rows, or `None` if it leaves
+    /// The rows that the positions leave of their file of `rows` rows, or `None` if they leave
     /// them all.
     fn live_rows(&self, rows: u64) -> Option<RowSelection> {
         let (counted, live) = self
@@ -107,6 +104,15 @@ impl DeletionVector {
         } else {
             live_rows(&self.positions, rows)
         }
+    }
+
+    /// A rough size in memory, with the rows left of a file that ends at the last position.
+    fn size(&self) -> usize {
+        let bytes = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
+        let mask = self.positions.max().map_or(0, |last| last / 8);
+        self.positions
+            .serialized_size()
+            .saturating_add(bytes(runs_size(&self.positions).min(mask)))
     }
 }
 
@@ -152,7 +158,7 @@ impl PositionDeleteReader {
                         path,
                         range,
                         cardinality,
-                    } => DeletedPositions::Vector(DeletionVector::new(
+                    } => DeletedPositions::Vector(FilePositions::new(
                         crate::io::deletion_vector::read_deletion_vector(
                             &store,
                             &path,
@@ -162,7 +168,13 @@ impl PositionDeleteReader {
                         .await?,
                     )),
                     PositionDeleteFile::Parquet { path, size } => {
-                        DeletedPositions::File(read_position_deletes(&store, &path, size).await?)
+                        let files = read_position_deletes(&store, &path, size).await?;
+                        DeletedPositions::File(
+                            files
+                                .into_iter()
+                                .map(|(path, positions)| (path, FilePositions::new(positions)))
+                                .collect(),
+                        )
                     }
                 };
                 Ok(Arc::new(positions))
@@ -292,32 +304,40 @@ impl ParquetRowSelector for PositionDeletes {
         )
         .await?;
         let rows = u64::try_from(metadata.file_metadata().num_rows()).unwrap_or(0);
-        if let [file] = files.as_slice()
-            && let DeletedPositions::Vector(vector) = file.as_ref()
-        {
-            return Ok(vector.live_rows(rows));
-        }
-        let deleted: Vec<&RoaringTreemap> = files
+        Ok(files
             .iter()
-            .filter_map(|file| file.of(&self.data_file_path))
-            .collect();
-        Ok(match deleted.as_slice() {
-            [] => None,
-            [deleted] => live_rows(deleted, rows),
-            _ => {
-                let mut all = RoaringTreemap::new();
-                for deleted in deleted {
-                    all |= deleted;
-                }
-                live_rows(&all, rows)
-            }
-        })
+            .filter_map(|file| file.of(&self.data_file_path)?.live_rows(rows))
+            .reduce(|left, live| left.intersection(&live)))
     }
 }
 
-/// The rows that `deleted` leaves of a file of `rows` rows, or `None` if it leaves them all.
+/// The most bytes of the runs of rows that `deleted` leaves: each position ends at most a run of
+/// selected rows and one of skipped rows.
+fn runs_size(deleted: &RoaringTreemap) -> u64 {
+    deleted
+        .len()
+        .saturating_mul(2 * size_of::<RowSelector>() as u64)
+}
+
+/// The rows that `deleted` leaves of a file of `rows` rows, or `None` if it leaves them all: a bit
+/// for each row, which a reader splits by row group and intersects without a look at every
+/// deleted one, unless so few are deleted that the runs of rows between them take less memory.
 fn live_rows(deleted: &RoaringTreemap, rows: u64) -> Option<RowSelection> {
-    // Every deleted position ends at most one run of selected rows and one of skipped rows.
+    if runs_size(deleted) <= rows / 8 {
+        return live_runs(deleted, rows);
+    }
+    let mut live = BooleanBufferBuilder::new(rows as usize);
+    live.append_n(rows as usize, true);
+    let mut left = rows;
+    for position in deleted.iter().take_while(|&position| position < rows) {
+        live.set_bit(position as usize, false);
+        left -= 1;
+    }
+    (left < rows).then(|| RowSelection::from_boolean_buffer(live.finish()))
+}
+
+/// [`live_rows`] as runs of rows.
+fn live_runs(deleted: &RoaringTreemap, rows: u64) -> Option<RowSelection> {
     let runs = usize::try_from(deleted.len()).unwrap_or(usize::MAX);
     let mut selectors = Vec::with_capacity(runs.saturating_mul(2).saturating_add(1));
     // The first row after the runs selected or skipped so far.
@@ -351,7 +371,10 @@ mod tests {
     use super::*;
 
     fn selectors(deleted: &[u64], rows: u64) -> Option<Vec<RowSelector>> {
-        live_rows(&deleted.iter().copied().collect(), rows).map(Into::into)
+        let deleted = deleted.iter().copied().collect();
+        let [mask, runs] = [live_rows, live_runs].map(|live| live(&deleted, rows));
+        assert_eq!(mask, runs);
+        runs.map(Into::into)
     }
 
     #[test]
@@ -378,8 +401,8 @@ mod tests {
     }
 
     #[test]
-    fn a_deletion_vector_keeps_the_rows_it_leaves() {
-        let vector = DeletionVector::new([2, 3, 7].into_iter().collect());
+    fn positions_keep_the_rows_they_leave() {
+        let vector = FilePositions::new([2, 3, 7].into_iter().collect());
         let expected = selectors(&[2, 3, 7], 10);
         assert_eq!(vector.live_rows(10).map(Vec::from), expected);
         assert!(vector.live.get().is_some());
@@ -397,5 +420,25 @@ mod tests {
             selectors(&[9, 10], 10),
             Some(vec![RowSelector::select(9), RowSelector::skip(1)])
         );
+    }
+
+    #[test]
+    fn live_rows_take_the_form_of_fewer_bytes() {
+        let deleted = |step| {
+            (0..100_000)
+                .step_by(step)
+                .map(|row| row + 1)
+                .collect::<RoaringTreemap>()
+        };
+        let is_mask = |step| {
+            let positions = FilePositions::new(deleted(step));
+            let live = positions.live_rows(100_000).unwrap();
+            assert_eq!(live.row_count() as u64, 100_000 - positions.positions.len());
+            // Close to what the cache counts it as.
+            assert!(positions.size() < positions.positions.serialized_size() + 100_000 / 8);
+            live.as_mask().is_some()
+        };
+        assert!(is_mask(100));
+        assert!(!is_mask(1000));
     }
 }
