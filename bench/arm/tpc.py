@@ -4,6 +4,7 @@
 Usage: tpc.py h|ds SESSIONSxROUNDS OUT DATA_DIR NAME=BINARY...   (from the repository root)
 
 DATA_DIR/TABLE/*.parquet are the tables, read through temporary views. TPCDS names the directory of its 99 queries.
+WORKERS starts that many workers on this machine beside the coordinator, all with the same settings.
 The first two binaries are the baseline and its copy. A query that fails counts as such, with its message for an answer.
 """
 
@@ -14,8 +15,10 @@ import math
 import os
 import pathlib
 import random
+import secrets
 import shutil
 import statistics
+import subprocess
 import sys
 import tempfile
 import time
@@ -31,6 +34,31 @@ def ask(server, sql, session=None):
     server.connection.request("POST", "/v1/query", json.dumps(body))
     answer = json.loads(server.connection.getresponse().read())
     return time.perf_counter() - started, answer
+
+
+def cluster(name, binary, home, count):
+    """A coordinator, and `count` workers if any; the processes, the coordinator's first."""
+    if not count:
+        s = Server(name, binary, home, 26000)
+        return s, [s.process]
+    secret = pathlib.Path(home) / "secret"
+    secret.write_text(secrets.token_hex(32))
+    secret.chmod(0o600)
+    s = Server(name, binary, home, 26000, ["--mesh-address", "127.0.0.1:26010", "--mesh-secret-file", str(secret)])
+    processes = [s.process]
+    for i in range(count):
+        spill = json.dumps([f"{home}/spill{i}"])
+        env = dict(os.environ, HOME=home, LAKESERVE_PARQUET__BINARY_AS_STRING="true",
+                   LAKESERVE_RUNTIME__TEMPORARY_FILES__PATHS=spill, RUST_LOG="info,lakeserve_distributed=debug")
+        log = open(f"{home}/worker{i}", "w")
+        processes.append(subprocess.Popen(
+            [binary, "worker", "--coordinator", "127.0.0.1:26010", "--mesh-secret-file", str(secret), "--id", f"w{i}",
+             "--mesh-address", f"127.0.0.1:{26020 + i}"], env=env, cwd=home, stdout=log, stderr=log))
+    for _ in range(300):
+        if all("registered with the coordinator" in open(f"{home}/worker{i}").read() for i in range(count)):
+            return s, processes
+        time.sleep(0.1)
+    sys.exit(f"{name}: the workers did not register: {open(s.log.name).read()[-2000:]} {open(f'{home}/worker0').read()[-2000:]}")
 
 
 def digest(answer):
@@ -64,7 +92,7 @@ def main():
     for number in range(sessions):
         for name, binary in rng.sample(list(arms.items()), len(arms)):
             with tempfile.TemporaryDirectory() as home:
-                s = Server(name, shutil.copy(binary, f"{home}/lakeserve"), home, 26000)
+                s, processes = cluster(name, shutil.copy(binary, f"{home}/lakeserve"), home, int(os.environ.get("WORKERS", "0")))
                 try:
                     session = ask(s, "SELECT 1")[1]["session"]
                     for t in tables:
@@ -78,15 +106,20 @@ def main():
                             found[name][q].add(digest(answer))
                             if r:
                                 times[name][q].append(seconds if "error" not in answer else None)
-                    peaks[name].append(next(int(x.split()[1]) // 1024 for x in open(f"/proc/{s.process.pid}/status")
-                                            if x.startswith("VmHWM")))
+                    peaks[name].append(sum(int(x.split()[1]) // 1024 for p in processes for x in open(f"/proc/{p.pid}/status")
+                                           if x.startswith("VmHWM")))
+                    for log in sorted(pathlib.Path(home).glob("worker*")) if number == 0 else ():
+                        text = log.read_text()
+                        print(name, log.name, "log lines:", text.count("\n"), "exchanges written:", text.count(" inputs in "))
                 except (OSError, http.client.HTTPException) as e:
                     print(f"LOST {name}: {e!r}, exit code {s.process.poll()}")
                     print(open(s.log.name).read()[-3000:], flush=True)
                     raise
                 finally:
-                    s.process.terminate()
-                    s.process.wait(60)
+                    for p in processes:
+                        p.terminate()
+                    for p in processes:
+                        p.wait(60)
         print(f"session {number + 1}: peak RSS, MB: { {n: p[-1] for n, p in peaks.items()} }", flush=True)
     json.dump({"sessions": sessions, "rounds": rounds, "times": times, "peaks": peaks,
                "found": {n: {q: sorted(v) for q, v in f.items()} for n, f in found.items()}}, open(out, "w"))
