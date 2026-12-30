@@ -425,13 +425,17 @@ impl Shared {
     /// last measurement is not recent: such a grant may be what takes the process past its
     /// limit.
     fn measure_for(&self, additional: usize) {
-        let large = (self.options.budget / LARGE_GRANT_DIVISOR).max(MIN_LARGE_GRANT);
+        // Every task of a heavy query asks for its growth here. Few of the grants are large, and
+        // the others do not touch the lock.
+        if additional < (self.options.budget / LARGE_GRANT_DIVISOR).max(MIN_LARGE_GRANT) {
+            return;
+        }
         let stale = self
             .measured
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_none_or(|at| at.elapsed() >= MIN_INTERVAL);
-        if additional >= large && stale {
+        if stale {
             self.measure();
         }
     }

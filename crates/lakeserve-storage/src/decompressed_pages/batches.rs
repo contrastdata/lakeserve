@@ -25,7 +25,7 @@
 
 use std::fmt;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,7 +42,7 @@ use lakeserve_memory::{Shared, detached};
 
 use super::duel::{Duel, Read};
 use super::sizing::Ceiling;
-use super::store::{History, Reads, Rule, Store};
+use super::store::{CLOCK_STEP, History, Reads, Rule, Store};
 use super::{FLOOR, lock};
 
 /// The least a batch takes, a byte or two a row, for how many the history must remember: those
@@ -100,7 +100,7 @@ pub struct DecodedBatches {
     batches: Store<FileBatch, ArrayRef>,
     history: History,
     duel: Duel,
-    /// The reads of batches so far.
+    /// The reads of batches so far, but the last few of each thread: see [`Self::tick`].
     clock: AtomicU64,
     limit: u64,
     /// What the memory governor lets the batches hold.
@@ -112,12 +112,52 @@ pub struct DecodedBatches {
 /// What reads of batches found and did, since the cache started.
 #[derive(Default)]
 struct BatchCounters {
+    reads: Box<[ReadCounters]>,
+    /// The hit bytes when the cache was last retuned.
+    tuned_bytes: AtomicU64,
+    admitted: AtomicU64,
+}
+
+/// What the reads of one thread, or of few, found. A query reads each column of each batch, and on
+/// many cores counting that in one place takes longer than to find the batch.
+#[derive(Default)]
+#[repr(align(128))]
+struct ReadCounters {
+    /// The reads that [`DecodedBatches::tick`] counted.
+    ticks: AtomicU64,
     hits: AtomicU64,
     hit_bytes: AtomicU64,
-    /// `hit_bytes` when the cache was last retuned.
-    tuned_bytes: AtomicU64,
     misses: AtomicU64,
-    admitted: AtomicU64,
+}
+
+const READ_COUNTERS: usize = 256;
+
+impl BatchCounters {
+    fn new() -> Self {
+        Self {
+            reads: (0..READ_COUNTERS)
+                .map(|_| ReadCounters::default())
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// The counters of this thread.
+    fn own(&self) -> &ReadCounters {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static THREAD: usize = THREADS.fetch_add(1, Ordering::Relaxed);
+        }
+        &self.reads[THREAD.with(|thread| thread % READ_COUNTERS)]
+    }
+
+    fn sum(&self, counter: impl Fn(&ReadCounters) -> &AtomicU64) -> u64 {
+        let counts = self
+            .reads
+            .iter()
+            .map(|c| counter(c).load(Ordering::Relaxed));
+        counts.sum()
+    }
 }
 
 /// A snapshot of the cache, for metrics.
@@ -155,7 +195,7 @@ impl DecodedBatches {
             limit,
             allowed: AtomicU64::new(limit),
             ceiling: Mutex::new(Ceiling::new(FLOOR, limit)),
-            counters: BatchCounters::default(),
+            counters: BatchCounters::new(),
         }))
     }
 
@@ -195,7 +235,7 @@ impl DecodedBatches {
     /// `refault_bytes` of files that the OS page cache drops for want of memory cost more than
     /// the batches saved.
     pub fn retune(&self, interval: Duration, refault_bytes: u64) {
-        let hit_bytes = self.counters.hit_bytes.load(Ordering::Relaxed);
+        let hit_bytes = self.counters.sum(|c| &c.hit_bytes);
         let tuned_bytes = self.counters.tuned_bytes.swap(hit_bytes, Ordering::Relaxed);
         let saved = hit_bytes.saturating_sub(tuned_bytes) as f64 * SAVED_NANOS_PER_BYTE;
         let mut ceiling = lock(&self.ceiling);
@@ -205,14 +245,13 @@ impl DecodedBatches {
 
     pub fn stats(&self) -> DecodedBatchesStats {
         let c = &self.counters;
-        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         DecodedBatchesStats {
             held_bytes: self.batches.held(),
             capacity_bytes: self.batches.capacity(),
-            hits: load(&c.hits),
-            hit_bytes: load(&c.hit_bytes),
-            misses: load(&c.misses),
-            admitted: load(&c.admitted),
+            hits: c.sum(|c| &c.hits),
+            hit_bytes: c.sum(|c| &c.hit_bytes),
+            misses: c.sum(|c| &c.misses),
+            admitted: c.admitted.load(Ordering::Relaxed),
         }
     }
 
@@ -228,8 +267,21 @@ impl DecodedBatches {
         }
     }
 
+    /// The time, in reads: those the clock counted, and the last few of this thread. Each thread
+    /// is behind by the last few of the others.
     fn now(&self) -> u64 {
-        self.clock.load(Ordering::Relaxed)
+        let ticks = self.counters.own().ticks.load(Ordering::Relaxed);
+        self.clock.load(Ordering::Relaxed) + ticks % CLOCK_STEP
+    }
+
+    /// Counts a read, and returns the time.
+    fn tick(&self) -> u64 {
+        let ticks = self.counters.own().ticks.fetch_add(1, Ordering::Relaxed) + 1;
+        if ticks.is_multiple_of(CLOCK_STEP) {
+            self.clock.fetch_add(CLOCK_STEP, Ordering::Relaxed) + CLOCK_STEP
+        } else {
+            self.clock.load(Ordering::Relaxed) + ticks % CLOCK_STEP
+        }
     }
 
     /// Counts a read of the batch with `hash`, which takes about `bytes` if it is kept, and
@@ -243,7 +295,7 @@ impl DecodedBatches {
         decoded: u64,
         keep: impl FnOnce(Option<Reads>) -> bool,
     ) -> (Option<Reads>, u64) {
-        let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = self.tick();
         let earlier = self.history.reads(hash, now);
         self.history.record(hash, now);
         if Duel::samples(hash) {
@@ -282,7 +334,7 @@ impl ArrayCache for FileBatches {
         let Self { batches, .. } = self;
         let key = self.key(key);
         let hash = key.hash64();
-        let c = &batches.counters;
+        let c = batches.counters.own();
         let Some((batch, bytes)) = batches.batches.get(&key, hash, batches.now()) else {
             c.misses.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -804,6 +856,38 @@ mod tests {
             });
         }
         assert!(query.allocated().signed().unsigned_abs() < 16 << 10);
+    }
+
+    #[test]
+    fn reads_of_all_threads_count() {
+        const THREADS: usize = 8;
+        const READS: usize = 100;
+        let batches = DecodedBatches::new(64 << 20).unwrap();
+        let file = batches.file(1);
+        let batch: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
+        file.offer(&key(0), &batch);
+        assert_eq!(batches.now(), 1);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..READS {
+                        let before = batches.now();
+                        assert!(file.get(&key(0)).is_some());
+                        assert!(batches.now() > before);
+                        assert!(file.get(&key(1)).is_none());
+                    }
+                });
+            }
+        });
+        let stats = batches.stats();
+        let reads = (THREADS * READS) as u64;
+        assert_eq!(
+            (stats.hits, stats.misses, stats.admitted),
+            (reads, reads, 1)
+        );
+        assert_eq!(stats.hit_bytes % reads, 0);
+        // But for the last few of each thread.
+        assert!((reads - THREADS as u64 * CLOCK_STEP..=reads + 1).contains(&batches.now()));
     }
 
     #[test]

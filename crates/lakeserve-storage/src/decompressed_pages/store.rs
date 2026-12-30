@@ -167,7 +167,7 @@ impl<K: Copy + Eq + Hash, V: Clone> Store<K, V> {
         let age = (now as u32).wrapping_sub((sampled >> 32) as u32);
         let rule = self.rule();
         if sampled != 0
-            && age < SAMPLE_READS
+            && age.wrapping_add(CLOCK_STEP as u32) < SAMPLE_READS + CLOCK_STEP as u32
             && !yields(rule, f32::from_bits(sampled as u32), reads)
         {
             return false;
@@ -349,6 +349,8 @@ pub(super) struct History {
 }
 
 const WAYS: usize = 4;
+/// The reads of a thread that the clock counts at once: the times of two threads differ by less.
+pub(super) const CLOCK_STEP: u64 = 16;
 /// A read counts half as much after this many reads for each key that is remembered: slowly
 /// enough that a round of many queries, each with its own columns, changes little.
 const HALF_LIFE: u64 = 8;
@@ -436,7 +438,9 @@ fn reads(record: u64) -> u64 {
 }
 
 fn gap(record: u64, now: u64) -> u64 {
-    now.wrapping_sub(record) & TIME
+    let gap = now.wrapping_sub(record) & TIME;
+    // The thread that made the record was ahead.
+    if gap > TIME - CLOCK_STEP { 0 } else { gap }
 }
 
 #[cfg(test)]
@@ -468,6 +472,8 @@ mod tests {
         // The time wraps around.
         history.record(hash(6), TIME);
         assert_eq!(reads(6, TIME + 3), Some((1, 3)));
+        // A thread a little behind the one that read it.
+        assert_eq!(reads(6, TIME + 1 - CLOCK_STEP), Some((1, 0)));
     }
 
     #[test]
