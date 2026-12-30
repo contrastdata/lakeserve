@@ -344,8 +344,6 @@ async fn rows(
         )
         .unwrap()
         .select(vec![col("id"), col("n"), col("m")])
-        .unwrap()
-        .sort(vec![col("id").sort(true, false)])
         .unwrap();
     let plan = plan.create_physical_plan().await.unwrap();
     let shown = displayable(plan.as_ref()).indent(false).to_string();
@@ -353,7 +351,11 @@ async fn rows(
     assert_eq!(shown.contains("RepartitionExec"), !grouped, "{shown}");
     let stream = runner.execute(ctx, plan).await.unwrap();
     let batches = common::collect(stream).await.unwrap();
-    pretty_format_batches(&batches).unwrap().to_string()
+    // Without an order that the join must keep, its outputs may help each other.
+    let shown = pretty_format_batches(&batches).unwrap().to_string();
+    let mut rows = shown.lines().collect::<Vec<_>>();
+    rows.sort_unstable();
+    rows.join("\n")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

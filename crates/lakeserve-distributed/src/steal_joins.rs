@@ -75,6 +75,8 @@ use datafusion::physical_plan::{
 };
 use futures::{Stream, StreamExt};
 
+use crate::planner::portability::is_builtin;
+
 /// `plan` with its partitioned hash joins run by outputs that help each other, where that gives
 /// the same rows (see the module).
 pub(crate) fn steal_worker_joins(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
@@ -151,11 +153,12 @@ fn stealable(join: &HashJoinExec, relied: Relied) -> Result<bool> {
         && !scans(join.right())?)
 }
 
-/// Whether `plan` reads a scan of its stage.
+/// Whether `plan` reads a scan of its stage: of files, or of a registered codec, which is a leaf
+/// that is no operator of the engine.
 fn scans(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
     let mut found = false;
     plan.apply(|node| {
-        if node.is::<DataSourceExec>() {
+        if node.is::<DataSourceExec>() || (node.children().is_empty() && !is_builtin(node.name())) {
             found = true;
             return Ok(TreeNodeRecursion::Stop);
         }
