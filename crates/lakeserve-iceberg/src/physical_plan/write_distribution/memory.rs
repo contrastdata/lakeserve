@@ -18,10 +18,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::array::AsArray;
-use datafusion::arrow::compute::{cast, concat_batches};
+use datafusion::arrow::compute::{
+    LexicographicalComparator, SortColumn, cast, concat_batches, lexsort_to_indices,
+};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::catalog::Session;
 use datafusion::common::Result;
 use datafusion::common::hash_utils::create_hashes;
@@ -110,7 +111,7 @@ pub(in crate::physical_plan) fn plan_memory_write(
     ) && context.sort_order.is_unsorted()
     {
         input
-            .keys(sources)
+            .keys(sources, KEY_WINDOWS)
             .and_then(|batch| partition_sample(&batch, context).ok())
     } else {
         None
@@ -277,11 +278,11 @@ fn partition_bounds(
         return None;
     }
 
-    // Reuse a value sample with full windows. Wide payloads
-    // can shorten each run enough to miss recurring partitions.
+    // Keep the same number of full windows for wide and narrow rows.
+    // If payloads shortened the runs, resample just the partition sources.
     let sample = match sample {
         Some(rows) if rows.num_rows() == VALUE_WINDOWS * WINDOW_ROWS => rows.clone(),
-        _ => input.keys(sources)?,
+        _ => input.keys(sources, VALUE_WINDOWS)?,
     };
     let order = sort_exprs(&keys[..prefix], &sample.schema(), context).ok()??;
     let bounds = balanced_bounds(&sample, &order, writers).ok()??;
@@ -298,16 +299,16 @@ fn balanced_bounds(
     }
     let columns = order
         .iter()
-        .map(|sort| sort.expr.evaluate(sample)?.into_array(sample.num_rows()))
+        .map(|sort| {
+            Ok(SortColumn {
+                values: sort.expr.evaluate(sample)?.into_array(sample.num_rows())?,
+                options: Some(sort.options),
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
-    let fields = order
-        .iter()
-        .zip(&columns)
-        .map(|(sort, column)| SortField::new_with_options(column.data_type().clone(), sort.options))
-        .collect();
-    let encoded = RowConverter::new(fields)?.convert_columns(&columns)?;
-    let mut rows = encoded.iter().enumerate().collect::<Vec<_>>();
-    rows.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+    let indices = lexsort_to_indices(&columns, None)?;
+    let rows = indices.values();
+    let comparator = LexicographicalComparator::try_new(&columns)?;
 
     // Move each cut by at most 5% of one writer's share. Even if its two
     // cuts move apart, a writer gets at most about 10% extra sampled rows.
@@ -315,9 +316,9 @@ fn balanced_bounds(
     let mut bounds = vec![];
     for i in 1..writers {
         let target = i * rows.len() / writers;
-        let key = rows[target].1;
-        let before = rows.partition_point(|r| r.1 < key);
-        let after = rows.partition_point(|r| r.1 <= key);
+        let key = rows[target] as usize;
+        let before = rows.partition_point(|&row| comparator.compare(row as usize, key).is_lt());
+        let after = rows.partition_point(|&row| !comparator.compare(row as usize, key).is_gt());
         let at = if target - before < after - target {
             before
         } else {
@@ -329,7 +330,7 @@ fn balanced_bounds(
         // DataFusion includes the split point in the range on its right.
         let values = columns
             .iter()
-            .map(|column| ScalarValue::try_from_array(column, rows[at].0))
+            .map(|column| ScalarValue::try_from_array(&column.values, rows[at] as usize))
             .collect::<Result<Vec<_>>>()?;
         bounds.push(SplitPoint::new(values));
     }
@@ -484,7 +485,7 @@ impl<'a> ResidentInput<'a> {
         self.sample(&self.schema, &self.indices, VALUE_WINDOWS, length)
     }
 
-    fn keys(&self, sources: &[String]) -> Option<RecordBatch> {
+    fn keys(&self, sources: &[String], windows: usize) -> Option<RecordBatch> {
         let projection = sources
             .iter()
             .map(|name| self.schema.index_of(name))
@@ -495,7 +496,7 @@ impl<'a> ResidentInput<'a> {
             .into_iter()
             .map(|i| self.indices[i])
             .collect::<Vec<_>>();
-        self.sample(&schema, &indices, KEY_WINDOWS, WINDOW_ROWS)
+        self.sample(&schema, &indices, windows, WINDOW_ROWS)
     }
 
     fn sample(
@@ -835,7 +836,9 @@ mod tests {
             return datafusion_common::internal_err!("expected a view cast");
         };
         assert_eq!(
-            source.keys(&["part".into()]).map(|batch| batch.num_rows()),
+            source
+                .keys(&["part".into()], KEY_WINDOWS)
+                .map(|batch| batch.num_rows()),
             Some(4096)
         );
         assert!(

@@ -1207,7 +1207,7 @@ async fn buffered_ranges_keep_balanced_partitions_whole() -> Result<()> {
     const ROWS: i64 = 131_072;
     let schema = Fixture::schema();
     let payload = "x".repeat(256);
-    for days in [1, 8] {
+    for (days, hash) in [(1, false), (8, false), (8, true)] {
         let fixture = Fixture::new();
         let (spec, columns) = by_day();
         let mut table = fixture.table(spec, true, "2").await;
@@ -1215,6 +1215,11 @@ async fn buffered_ranges_keep_balanced_partitions_whole() -> Result<()> {
             "write.target-file-size-bytes".into(),
             (128 << 20).to_string(),
         );
+        if hash {
+            table
+                .properties
+                .insert("write.distribution-mode".into(), "hash".into());
+        }
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -1238,7 +1243,10 @@ async fn buffered_ranges_keep_balanced_partitions_whole() -> Result<()> {
             node = node.children()[0];
         }
         let writer = node.downcast_ref::<IcebergWriterExec>().unwrap();
-        let aligned = days == 8;
+        if hash {
+            assert!(rendered.contains("partitioning=Hash("), "{rendered}");
+        }
+        let aligned = days == 8 && !hash;
         assert_eq!(
             rendered.contains("Range([__iceberg_partition_0@3 ASC]"),
             aligned,
@@ -1250,7 +1258,7 @@ async fn buffered_ranges_keep_balanced_partitions_whole() -> Result<()> {
         );
         collect(plan, fixture.session.task_ctx()).await?;
         let mut files = fixture.written_ids().await;
-        if aligned {
+        if days == 8 {
             assert_eq!(files.len(), 8, "{rendered}");
             files.sort_by_key(|rows| rows[0] % days);
             for (key, ids) in (0..days).zip(files) {
