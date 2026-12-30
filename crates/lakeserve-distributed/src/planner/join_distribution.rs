@@ -801,7 +801,6 @@ mod tests {
     use datafusion::common::stats::Precision;
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::common::{ColumnStatistics, JoinType, Result, ScalarValue, Statistics};
-    use datafusion::config::ConfigOptions;
     use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::execution::object_store::ObjectStoreUrl;
@@ -811,6 +810,7 @@ mod tests {
     use datafusion::physical_plan::joins::{HashJoinExec, HashJoinExecBuilder, PartitionMode};
     use datafusion::physical_plan::limit::GlobalLimitExec;
     use lakeserve_common_datafusion::statistics::Estimates;
+    use lakeserve_execution::options::default_session_options;
 
     use super::{
         Choice, DEMOTION_MARGIN, EXCHANGE_FIXED_BYTES, GROUPING_MARGIN, Input, Pricing,
@@ -1127,7 +1127,7 @@ mod tests {
         let mode = AggregateMode::Partial;
         let plan = AggregateExec::try_new(mode, group, vec![], vec![], input, schema)?;
         let estimates = Estimates::unregistered();
-        let config = ConfigOptions::default();
+        let config = default_session_options();
         let pricing = four_workers();
         let plan =
             exchange_for_grouping(Arc::new(plan), &pricing, partitions, &estimates, &config)?.data;
