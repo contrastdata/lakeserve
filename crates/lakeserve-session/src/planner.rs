@@ -517,7 +517,9 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
                 Arc::new(BarrierExec::new(preconditions.to_vec(), plan.clone()))
             }
         } else {
-            return internal_err!("unsupported logical extension node: {:?}", node);
+            // Give subsequent extension planners a chance to claim this node.
+            // DataFusion reports an error if no planner recognizes it.
+            return Ok(None);
         };
         Ok(Some(plan))
     }
@@ -705,6 +707,77 @@ mod tests {
 
     fn schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
+    }
+
+    #[tokio::test]
+    async fn a_host_planner_can_claim_an_unknown_extension() -> datafusion_common::Result<()> {
+        use datafusion_expr::{Extension, UserDefinedLogicalNodeCore};
+
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Hash)]
+        struct Wrapper(Arc<LogicalPlan>);
+
+        impl UserDefinedLogicalNodeCore for Wrapper {
+            fn name(&self) -> &str {
+                "Wrapper"
+            }
+            fn inputs(&self) -> Vec<&LogicalPlan> {
+                vec![&self.0]
+            }
+            fn schema(&self) -> &datafusion_common::DFSchemaRef {
+                self.0.schema()
+            }
+            fn expressions(&self) -> Vec<Expr> {
+                vec![]
+            }
+            fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("Wrapper")
+            }
+            fn with_exprs_and_inputs(
+                &self,
+                _: Vec<Expr>,
+                inputs: Vec<LogicalPlan>,
+            ) -> datafusion_common::Result<Self> {
+                let [input] = inputs.as_slice() else {
+                    return internal_err!("expected one input");
+                };
+                Ok(Self(Arc::new(input.clone())))
+            }
+        }
+
+        struct Host;
+
+        #[async_trait]
+        impl ExtensionPlanner for Host {
+            async fn plan_extension(
+                &self,
+                _: &dyn PhysicalPlanner,
+                node: &dyn UserDefinedLogicalNode,
+                _: &[&LogicalPlan],
+                inputs: &[Arc<dyn ExecutionPlan>],
+                _: &dyn Session,
+                _: &PhysicalPlanningContext,
+            ) -> datafusion_common::Result<Option<Arc<dyn ExecutionPlan>>> {
+                assert!(node.as_any().is::<Wrapper>());
+                Ok(inputs.first().cloned())
+            }
+        }
+
+        let state = SessionStateBuilder::new().build();
+        let input = LogicalPlanBuilder::empty(true).build()?;
+        let logical = LogicalPlan::Extension(Extension {
+            node: Arc::new(Wrapper(Arc::new(input))),
+        });
+        assert!(
+            new_query_planner()
+                .create_physical_plan(&logical, &state)
+                .await
+                .is_err()
+        );
+        let planner = query_planner_with(vec![], vec![Arc::new(Host)]);
+        let physical = planner.create_physical_plan(&logical, &state).await?;
+        let batches = collect(physical, state.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        Ok(())
     }
 
     #[tokio::test]

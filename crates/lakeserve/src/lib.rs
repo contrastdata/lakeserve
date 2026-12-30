@@ -39,6 +39,7 @@ use datafusion::logical_expr::AggregateUDF;
 use datafusion::optimizer::OptimizerRule;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_planner::ExtensionPlanner;
+use datafusion::prelude::SessionContext;
 use lakeserve_catalog::provider::CatalogProvider;
 use lakeserve_common_datafusion::logical_rewriter::LogicalRewriter;
 pub use lakeserve_distributed::{DistributedScan, ExecutionCodec, ExecutionPlacement, ScanUnit};
@@ -136,6 +137,17 @@ impl Server {
     /// Plan logical extensions the built-in planners did not handle.
     pub fn with_planner(mut self, planner: Arc<dyn ExtensionPlanner + Send + Sync>) -> Self {
         self.extensions.planners.push(planner);
+        self
+    }
+
+    /// Finish setting up each local or coordinator session after its catalog, functions
+    /// and planning rules are installed. Callbacks run in registration order. An error
+    /// stops initialization and rejects that session. Workers do not run these callbacks.
+    pub fn with_session_initializer(
+        mut self,
+        initialize: impl Fn(&SessionContext) -> datafusion::common::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.extensions.initializers.push(Arc::new(initialize));
         self
     }
 

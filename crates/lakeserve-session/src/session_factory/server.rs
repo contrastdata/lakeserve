@@ -57,7 +57,9 @@ use crate::optimizer::{
     server_physical_optimizer_rules,
 };
 use crate::planner::query_planner_with;
-use crate::runtime::{RuntimeEnvFactory, ServerResources, check_aggregate_functions};
+use crate::runtime::{
+    RuntimeEnvFactory, ServerResources, SessionInitializer, check_aggregate_functions,
+};
 use crate::session_factory::SessionFactory;
 use crate::session_manager::SessionManagerActor;
 
@@ -98,6 +100,7 @@ pub struct ServerSessionFactory {
     catalog_cache_manager: Arc<CatalogCacheManager>,
     catalog_providers: SharedCatalogProviders,
     sources: Vec<Arc<dyn DataSource>>,
+    initializers: Vec<SessionInitializer>,
     aggregate_functions: Vec<Arc<AggregateUDF>>,
     query_planner: Arc<dyn QueryPlanner + Send + Sync>,
     global_temporary_views: Arc<TemporaryViewManager>,
@@ -183,6 +186,7 @@ impl ServerSessionFactory {
             catalog_cache_manager,
             catalog_providers,
             sources: extensions.sources,
+            initializers: extensions.initializers,
             aggregate_functions: extensions.aggregate_functions,
             query_planner: query_planner_with(extensions.rewriters, extensions.planners),
             global_temporary_views: Arc::default(),
@@ -222,6 +226,9 @@ impl SessionFactory<ServerSessionInfo> for ServerSessionFactory {
                 .register_udaf(Arc::clone(function))?;
         }
 
+        for initialize in &self.initializers {
+            initialize(&context)?;
+        }
         Ok(context)
     }
 }

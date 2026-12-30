@@ -50,6 +50,10 @@ fn main() -> std::process::ExitCode {
 - `with_endpoint` runs alongside the listeners of `start` and `coordinator`. Use the supplied
   server to execute statements, enforce the supplied authenticator when present, stop accepting
   requests on `stopping` and close connections on `closing`.
+- `with_session_initializer` receives each local or coordinator session after its catalog and
+  functions are ready. Callbacks run in order. An error rejects the session. Workers have a
+  separate registry. The [composition test](../crates/lakeserve/tests/composition.rs) registers
+  a session-local scalar function for SQL.
 - `with_aggregate_function` adds an aggregate function to SQL. Its name must be free, and workers
   need the same registration. It cannot be called with `OVER`.
 - `with_execution_codec` lets a custom scan or partition-local operator
