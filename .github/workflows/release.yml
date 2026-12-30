@@ -11,10 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        arm: [BASE, NEW]
+        arm: [NEW]
         include:
-          - { arm: BASE, commit: 642415bd2738b9e228ffe284a50ae87c14a8ca6d }
-          - { arm: NEW, commit: 006a01963d72bf7bc461cdfaa3623f17ce8b48b2 }
+          - { arm: NEW, commit: 0717d7c9b998c9c308ceb21af4ae342f10a879d6 }
     runs-on: ${{ matrix.runner }}
     container: 'amazonlinux:2023'
     timeout-minutes: 120
@@ -42,10 +41,12 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [A, B]
+        part: [A, D, User, Watch]
         include:
-          - { part: A, files: 20, queries: '1 7 10 11 19 20 21 24 25 26 30 36 37 38 39 40 41 42' }
-          - { part: B, files: 5, queries: '' }
+          - { part: A, files: 20, queries: '0 8 9 10 11 13', slots: 0 }
+          - { part: D, files: 20, queries: '8 9', slots: 64 }
+          - { part: User, files: 20, queries: '9', slots: 0, column: UserID }
+          - { part: Watch, files: 20, queries: '9', slots: 0, column: WatchID }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     steps:
@@ -62,6 +63,8 @@ jobs:
           pattern: ${{ matrix.runner }}-BASE
           path: bin/BASE
           merge-multiple: true
+          run-id: 52663657213
+          github-token: ${{ github.token }}
       - name: Fetch the files of hits
         run: |
           chmod +x bin/*/lakeserve; mkdir bin/BASE2 data; cp bin/BASE/lakeserve bin/BASE2/; ls -l bin/*/lakeserve; lscpu; free -m
@@ -69,10 +72,16 @@ jobs:
             curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
           done
           wait; [ "$(ls data | wc -l)" = ${{ matrix.files }} ]
+      - name: Give the regions one size
+        if: matrix.column
+        run: |
+          python3 -m venv venv; venv/bin/pip install -q duckdb==1.4.3
+          venv/bin/python bench/arm/balanced.py ${{ matrix.column }} data balanced; rm -r data; mv balanced data; ls -l data | head -3
       - name: Measure
         shell: bash
         env:
           QUERIES: ${{ matrix.queries }}
+          LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: ${{ matrix.slots }}
         run: >-
           python3 bench/arm/paired.py 12x15 times.json data
           BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve NEW=bin/NEW/lakeserve | tee report.md
