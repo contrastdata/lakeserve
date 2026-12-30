@@ -92,7 +92,13 @@ impl PhysicalOptimizerRule for OptimizeScanPartitions {
         context: &dyn PhysicalOptimizerContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let statistics = session_statistics(context);
-        rewrite(plan, context.config_options(), &statistics, FanOut::None)
+        rewrite(
+            plan,
+            context.config_options(),
+            &statistics,
+            FanOut::None,
+            false,
+        )
     }
 
     fn name(&self) -> &str {
@@ -123,8 +129,13 @@ fn rewrite(
     config: &ConfigOptions,
     statistics: &SessionStatistics<'_>,
     fan_out: FanOut,
+    dynamic_parent: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let children = plan.children();
+    // Dynamic filters are pushed after partitioning. Preserve the original
+    // read-ahead granularity below a producer, including filters that the
+    // local preparation pass can restore after seeing the scan queue.
+    let dynamic_parent = dynamic_parent || !plan.dynamic_expressions_produced().is_empty();
     let fan_out_below = children_fan_out(&plan, statistics, fan_out, config);
     // Unknown scan partition counts may shrink through unary operators and
     // union/collect-left joins. Keep partition alignment for other multi-input
@@ -140,7 +151,13 @@ fn rewrite(
         .into_iter()
         .zip(fan_out_below)
         .map(|(child, fan_out)| {
-            let rewritten = rewrite(Arc::clone(child), config, statistics, fan_out)?;
+            let rewritten = rewrite(
+                Arc::clone(child),
+                config,
+                statistics,
+                fan_out,
+                dynamic_parent,
+            )?;
             if !allow_count_change
                 && rewritten.output_partitioning().partition_count()
                     != child.output_partitioning().partition_count()
@@ -159,7 +176,7 @@ fn rewrite(
         && plan.is::<DataSourceExec>()
     {
         // A scan of a probe side that should be spread with no exchange of its own above it.
-        let scan = rewrite_scan(plan, config, FanOut::None)?;
+        let scan = rewrite_scan(plan, config, FanOut::None, dynamic_parent)?;
         if fan_out == FanOut::Always || scan.output_partitioning().partition_count() < partitions {
             return Ok(Arc::new(RepartitionExec::try_new(
                 scan,
@@ -168,7 +185,7 @@ fn rewrite(
         }
         return Ok(scan);
     }
-    rewrite_scan(plan, config, fan_out)
+    rewrite_scan(plan, config, fan_out, dynamic_parent)
 }
 
 /// `plan`, a scan with its files regrouped by row groups, or a round-robin exchange over a scan
@@ -177,6 +194,7 @@ fn rewrite_scan(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
     fan_out: FanOut,
+    dynamic_parent: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if config.optimizer.repartition_file_scans
         && let Some(source) = plan.downcast_ref::<DataSourceExec>()
@@ -187,7 +205,7 @@ fn rewrite_scan(
         // every file and balance it little better.
         && !scan.balanced_as_it_runs(config.execution.target_partitions, config)
         && let Some(groups) =
-            repartition_row_groups(scan, config.optimizer.repartition_file_min_size)
+            repartition_row_groups(scan, config.optimizer.repartition_file_min_size, dynamic_parent)
     {
         let scan = FileScanConfigBuilder::from(scan.clone())
             .with_file_groups(groups)
@@ -496,7 +514,7 @@ fn matching_files(scan: &FileScanConfig, source: &ParquetSource) -> Option<Vec<b
         return None;
     }
     let filter = scan.file_source.filter()?;
-    if is_volatile(&filter) || DynamicFilterTracking::classify(&filter).contains_dynamic_filter() {
+    if is_volatile(&filter) {
         return None;
     }
     let schema = scan.file_source.table_schema().table_schema();
@@ -521,7 +539,11 @@ fn matching_files(scan: &FileScanConfig, source: &ParquetSource) -> Option<Vec<b
         .ok()
 }
 
-fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<FileGroup>> {
+fn repartition_row_groups(
+    scan: &FileScanConfig,
+    min_size: usize,
+    dynamic_parent: bool,
+) -> Option<Vec<FileGroup>> {
     // Retain file-group partitioning and ordering contracts. Limit pushdown can
     // also make the identity/order of a file group observable.
     if scan.file_groups.len() <= 1
@@ -535,13 +557,23 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
 
     let source = scan.file_source.downcast_ref::<ParquetSource>()?;
     let bounds = source.statistics_bounds();
-    let matches = matching_files(scan, source);
+    let dynamic_filter = !bounds
+        && scan.file_source.filter().is_some_and(|filter| {
+            DynamicFilterTracking::classify(&filter).contains_dynamic_filter()
+        });
+    let matches = if dynamic_filter {
+        None
+    } else {
+        matching_files(scan, source)
+    };
     let read = read_columns(scan);
     let read: Option<Vec<&str>> = read
         .as_ref()
         .map(|columns| columns.iter().map(String::as_str).collect());
-    // Each row group with its size, which decides how many groups there are, and its cost.
-    let mut units: Vec<(u64, u64, PartitionedFile)> = Vec::new();
+    // Price each admitted row group once. A file may already be cut into
+    // several byte ranges, each carrying the same whole-file metadata.
+    let mut inputs = Vec::new();
+    let mut costs = Vec::new();
     for (i, file) in scan
         .file_groups
         .iter()
@@ -566,47 +598,74 @@ fn repartition_row_groups(scan: &FileScanConfig, min_size: usize) -> Option<Vec<
         {
             return None;
         }
-        // Opening a range sets up the reader and predicates for the whole file. On a
-        // file with many small row groups, amortize this work across adjacent groups.
-        // Keep at least eight work units per stream before splitting by byte cost.
-        // A scan that prunes by statistics as it opens each unit keeps that granularity.
-        let width = if bounds {
+        let groups = &metadata.row_groups;
+        let range = match &file.range {
+            None => 0..groups.len(),
+            Some(range) => {
+                groups.partition_point(|g| g.offset < range.start)
+                    ..groups.partition_point(|g| g.offset < range.end)
+            }
+        };
+        if !range.is_empty() {
+            let first = costs.len();
+            costs.extend(
+                range
+                    .clone()
+                    .map(|index| metadata.read_bytes(index, read.as_deref()).max(1)),
+            );
+            inputs.push((file, metadata, file_end, range.start, first..costs.len()));
+        }
+    }
+    // Opening a range sets up the reader and predicates for the whole file.
+    // Share the target of eight units per stream across files. Cap additional
+    // packing by the same share of projected bytes so many tiny files cannot
+    // serialize the one file that does most of the work.
+    let target = scan.file_groups.len().saturating_mul(8);
+    let range_width = |groups: usize| {
+        if bounds {
             1
         } else {
-            (metadata.row_groups.len() / scan.file_groups.len() / 8).clamp(1, 16)
-        };
-        let groups = &metadata.row_groups;
+            (groups / target).clamp(1, 16)
+        }
+    };
+    let shared_width = if dynamic_parent || dynamic_filter {
+        1
+    } else {
+        range_width(costs.len())
+    };
+    let budget = if shared_width > 1 {
+        costs.iter().copied().fold(0u64, u64::saturating_add) / target as u64
+    } else {
+        0
+    };
+    let mut units: Vec<(u64, u64, PartitionedFile)> = Vec::new();
+    for (file, metadata, file_end, first, indices) in inputs {
+        // Include the following offset to end the last range, even if that
+        // next group belongs to another input. Only the priced groups are read.
+        let groups = &metadata.row_groups[first..];
+        let costs = &costs[indices];
+        // Keep the existing per-file packing, including on partially read files.
+        // A source that prunes by bounds at open still gets one group per unit.
+        let per_file = range_width(metadata.row_groups.len());
+        let width = shared_width.max(per_file);
         let mut next = 0;
-        while next < groups.len() {
+        while next < costs.len() {
             let start = next;
             let group = &groups[start];
-            next += 1;
-            if file
-                .range
-                .as_ref()
-                .is_some_and(|range| !range.contains(group.offset))
-            {
-                continue;
-            }
             let mut size = group.compressed_size.max(1);
             let mut rows = group.num_rows;
-            let mut cost = metadata.read_bytes(start, read.as_deref()).max(1);
-            while next - start < width && next < groups.len() {
+            let mut cost = costs[start];
+            next += 1;
+            while next - start < width && next < costs.len() {
                 let more = &groups[next];
-                if file
-                    .range
-                    .as_ref()
-                    .is_some_and(|range| !range.contains(more.offset))
-                {
-                    break;
-                }
-                let bytes = metadata.read_bytes(next, read.as_deref()).max(1);
-                if cost.saturating_add(bytes) > 8 << 20 {
+                let bytes = costs[next];
+                let combined = cost.saturating_add(bytes);
+                if combined > 8 << 20 || (next - start >= per_file && combined > budget) {
                     break;
                 }
                 size = size.checked_add(more.compressed_size.max(1))?;
                 rows = rows.checked_add(more.num_rows)?;
-                cost += bytes;
+                cost = combined;
                 next += 1;
             }
             let mut unit = file.clone();
@@ -742,6 +801,7 @@ mod tests {
             &config,
             &SessionStatistics::default(),
             FanOut::None,
+            false,
         )?;
         assert_eq!(exchanges(&many)?, 0);
         assert_eq!(many.output_partitioning().partition_count(), 20);
@@ -750,6 +810,7 @@ mod tests {
             &config,
             &SessionStatistics::default(),
             FanOut::None,
+            false,
         )?;
         assert_eq!(exchanges(&few)?, 4);
         assert_eq!(few.output_partitioning().partition_count(), 64);
@@ -808,7 +869,7 @@ mod tests {
                 FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
                     .with_file_groups(vec![FileGroup::new(vec![file]), FileGroup::default()])
                     .build();
-            repartition_row_groups(&config, 1).expect("local ranges")
+            repartition_row_groups(&config, 1, false).expect("local ranges")
         };
         let count = |groups: &[FileGroup]| groups.iter().map(FileGroup::len).sum::<usize>();
         // Only offsets 104 through 12204 belong to this range. A bounded scan
@@ -839,6 +900,142 @@ mod tests {
         }
         offsets.sort_unstable();
         assert_eq!(offsets, (104..12304).step_by(100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_scan_shares_its_range_budget_after_pruning_and_clipping() -> Result<()> {
+        use datafusion::common::stats::Precision::Exact;
+        use datafusion::common::{ScalarValue, Statistics};
+        use datafusion_datasource::FileRange;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let mut excluded = Statistics::new_unknown(&schema);
+        excluded.column_statistics[0].max_value = Exact(ScalarValue::from(5i64));
+        let predicate = Arc::new(BinaryExpr::new(col("a", &schema)?, Operator::Gt, lit(5i64)));
+        let source = ParquetSource::new(Arc::clone(&schema)).with_predicate(predicate);
+        let scan = |files: Vec<PartitionedFile>, bounds| {
+            let source = source.clone().with_statistics_bounds(bounds);
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .with_file_groups(vec![FileGroup::new(files), FileGroup::default()])
+                .with_projection_indices(Some(vec![0]))
+                .map(FileScanConfigBuilder::build)
+        };
+        let files: Vec<_> = (0..16).map(|i| file(&format!("f{i}"), [10, 10])).collect();
+        let count = |groups: Vec<FileGroup>| groups.iter().map(FileGroup::len).sum::<usize>();
+        // 32 small row groups across two streams allow pairs. Both groups of each
+        // file are still read exactly once, with their combined projection cost.
+        let whole = scan(files.clone(), false)?;
+        let groups = repartition_row_groups(&whole, 1, false).unwrap_or_default();
+        assert_eq!(groups.len(), 2);
+        let mut paths = Vec::new();
+        for unit in groups.iter().flat_map(FileGroup::iter) {
+            assert_eq!(unit.range, Some(FileRange { start: 4, end: 300 }));
+            assert_eq!(
+                unit.extensions.get::<ScanCost>().map(|cost| cost.0),
+                Some(20)
+            );
+            paths.push(unit.path().to_string());
+        }
+        paths.sort();
+        let mut expected: Vec<_> = files.iter().map(|f| f.path().to_string()).collect();
+        expected.sort();
+        assert_eq!(paths, expected);
+        assert_eq!(repartition_row_groups(&whole, 1, true).map(count), Some(32));
+        assert_eq!(
+            repartition_row_groups(&scan(files.clone(), true)?, 1, false).map(count),
+            Some(32)
+        );
+
+        // Excluding even one group drops the shared budget below two.
+        let mut partial = files.clone();
+        partial[0].range = Some(FileRange { start: 4, end: 104 });
+        assert_eq!(
+            repartition_row_groups(&scan(partial, false)?, 1, false).map(count),
+            Some(31)
+        );
+        let mut pruned = files.clone();
+        pruned[0].statistics = Some(Arc::new(excluded));
+        assert_eq!(
+            repartition_row_groups(&scan(pruned, false)?, 1, false).map(count),
+            Some(30)
+        );
+
+        // With the same file sizes, one heavy projection needs both streams.
+        let mut skewed = files;
+        skewed[0] = file("heavy", [90, 90]);
+        let groups = repartition_row_groups(&scan(skewed, false)?, 1, false).unwrap_or_default();
+        assert_eq!(groups.len(), 2);
+        for group in &groups {
+            assert_eq!(
+                group
+                    .iter()
+                    .filter(|f| f.path().as_ref() == "heavy")
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(count(groups), 17);
+        Ok(())
+    }
+
+    #[test]
+    fn a_running_bound_keeps_short_reads_before_filter_pushdown() -> Result<()> {
+        use datafusion::config::ConfigOptions;
+        use datafusion::functions_aggregate::min_max::min_udaf;
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion::physical_plan::aggregates::{
+            AggregateExec, AggregateMode, PhysicalGroupBy,
+        };
+        use datafusion_datasource::source::DataSourceExec;
+        use lakeserve_common_datafusion::scan::parquet_scan;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let source = ParquetSource::new(Arc::clone(&schema));
+        let files = (0..16).map(|i| file(&format!("f{i}"), [50, 50])).collect();
+        let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+            .with_file_groups(vec![FileGroup::new(files), FileGroup::default()])
+            .build();
+        let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(scan);
+        let bound = AggregateExprBuilder::new(min_udaf(), vec![col("a", &schema)?])
+            .schema(Arc::clone(&schema))
+            .alias("min")
+            .build()?;
+        let aggregate: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![]),
+            vec![Arc::new(bound)],
+            vec![None],
+            Arc::clone(&scan),
+            schema,
+        )?);
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = 4;
+        let optimize = |plan| {
+            rewrite(
+                plan,
+                &config,
+                &SessionStatistics::default(),
+                FanOut::None,
+                false,
+            )
+        };
+        let count = |plan: &Arc<dyn ExecutionPlan>| {
+            parquet_scan(plan)
+                .map(|(scan, _)| scan.file_groups.iter().map(FileGroup::len).sum::<usize>())
+        };
+        assert_eq!(count(&optimize(scan)?), Some(16));
+        let optimized = optimize(aggregate)?;
+        assert_eq!(
+            optimized.children().first().and_then(|child| count(child)),
+            Some(32)
+        );
+        Ok(())
     }
 
     #[test]
@@ -907,7 +1104,7 @@ mod tests {
 
         // Filter on a non-output column. Keep both row groups when statistics are
         // missing or inexact, and only the assigned range of the matching file.
-        let groups = repartition_row_groups(&scan, 1024).unwrap_or_default();
+        let groups = repartition_row_groups(&scan, 1024, false).unwrap_or_default();
         assert_eq!(groups.len(), 3);
         let mut units = groups
             .iter()
@@ -954,7 +1151,7 @@ mod tests {
                             .into(),
                     )
                     .build();
-            repartition_row_groups(&config, 1).unwrap_or_default()
+            repartition_row_groups(&config, 1, false).unwrap_or_default()
         };
         let a = col("a", &schema)?;
         let filter = Arc::new(BinaryExpr::new(Arc::clone(&a), Operator::Gt, lit(5i64)));
@@ -995,7 +1192,7 @@ mod tests {
             ])
             .with_projection_indices(Some(vec![]))?
             .build();
-        let costs = repartition_row_groups(&scan, 1).map(|groups| {
+        let costs = repartition_row_groups(&scan, 1, false).map(|groups| {
             groups
                 .iter()
                 .map(|group| {
@@ -1067,7 +1264,8 @@ mod tests {
             Arc::clone(&plan),
             &config,
             &SessionStatistics::default(),
-            FanOut::None
+            FanOut::None,
+            false
         )?));
         // Streams that read only their own groups are balanced by their row groups.
         config.execution.enable_file_stream_work_stealing = false;
@@ -1075,7 +1273,8 @@ mod tests {
             Arc::clone(&plan),
             &config,
             &SessionStatistics::default(),
-            FanOut::None
+            FanOut::None,
+            false
         )?));
         Ok(())
     }
@@ -1156,10 +1355,10 @@ mod tests {
         config.execution.target_partitions = 4;
         let statistics = SessionStatistics::default();
         // Each probe row matches the one build row of its key: as many rows as it probes with.
-        let plan = rewrite(joined(1, 1)?, &config, &statistics, FanOut::None)?;
+        let plan = rewrite(joined(1, 1)?, &config, &statistics, FanOut::None, false)?;
         assert!(!exchanges(&plan)?);
         // Each probe row matches all 5,000 build rows, which hold only key 1.
-        let plan = rewrite(joined(5000, 1)?, &config, &statistics, FanOut::None)?;
+        let plan = rewrite(joined(5000, 1)?, &config, &statistics, FanOut::None, false)?;
         assert!(exchanges(&plan)?);
         // A scan without an exchange gains one below such a join, and below one whose build side
         // would otherwise be exchanged, and not below a small one.
@@ -1169,7 +1368,7 @@ mod tests {
             (EXCHANGED_BUILD_ROWS, EXCHANGED_BUILD_ROWS, true),
             (1000, 1000, false),
         ] {
-            let plan = rewrite(bare(rows, keys)?, &config, &statistics, FanOut::None)?;
+            let plan = rewrite(bare(rows, keys)?, &config, &statistics, FanOut::None, false)?;
             assert_eq!(exchanges(&plan)?, exchanged, "{rows} rows of {keys} keys");
         }
         // A scan of as many partitions as the query has gains one below a join whose build side
@@ -1192,6 +1391,7 @@ mod tests {
                 &config,
                 &statistics,
                 FanOut::None,
+                false,
             )?;
             assert_eq!(exchanges(&plan)?, exchanged, "{rows} build rows");
         }
@@ -1270,6 +1470,7 @@ mod tests {
                 config,
                 &SessionStatistics::default(),
                 FanOut::None,
+                false,
             )?;
             assert_eq!(exchanges(&plan)?, usize::from(spread), "{build} x {probe}");
             assert_eq!(
@@ -1306,7 +1507,7 @@ mod tests {
             FileGroup::new(vec![]),
         ]);
         // 1,200 bytes fill a fraction of one group of 10 MiB, but they are six files.
-        let groups = repartition_row_groups(&planned, 10 << 20).unwrap_or_default();
+        let groups = repartition_row_groups(&planned, 10 << 20, false).unwrap_or_default();
         assert_eq!(groups.len(), 4);
         let mut units: Vec<(String, i64)> = groups
             .iter()
@@ -1326,7 +1527,7 @@ mod tests {
             FileGroup::new(vec![]),
         ]);
         assert_eq!(
-            repartition_row_groups(&two, 10 << 20).map(|groups| groups.len()),
+            repartition_row_groups(&two, 10 << 20, false).map(|groups| groups.len()),
             Some(2)
         );
         // One file's two row groups stay together.
@@ -1335,7 +1536,7 @@ mod tests {
             FileGroup::new(vec![]),
         ]);
         assert_eq!(
-            repartition_row_groups(&one, 10 << 20).map(|groups| groups.len()),
+            repartition_row_groups(&one, 10 << 20, false).map(|groups| groups.len()),
             Some(1)
         );
         Ok(())

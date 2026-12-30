@@ -681,6 +681,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   files. Set `parquet.decoded_batches.enabled = false` to keep none. See
   [Decoded Parquet batches](docs/monitoring.md#decoded-parquet-batches) for the metrics.
 
+- Parallel scans of many Parquet files with small row groups can open fewer readers.
+  Lakeserve counts the work left across the scan when deciding how many adjacent
+  row groups to read together within each file. It limits larger reads by the size
+  of the columns the scan needs.
+
 - When planning parallel Parquet scans, Lakeserve can skip files whose exact statistics
   rule out a filter before splitting the remaining files into row groups. This saves work
   opening ranges and starting partitions. Listings also compute the schema fingerprint
