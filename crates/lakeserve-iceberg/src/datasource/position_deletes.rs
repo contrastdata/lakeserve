@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::FileGroup;
 use datafusion::datasource::physical_plan::parquet::{
     DeferredParquetRowSelection, ParquetRowSelector,
 };
@@ -138,6 +139,13 @@ impl PositionDeleteReader {
         })
     }
 
+    /// Whether `other` reads the same table from the same store through the same cache.
+    fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store.base, &other.store.base)
+            && Arc::ptr_eq(&self.cache, &other.cache)
+            && self.table_url == other.table_url
+    }
+
     async fn read(&self, file: &PositionDeleteFile) -> Result<Arc<DeletedPositions>> {
         let (path, offset) = match file {
             PositionDeleteFile::DeletionVector { path, range, .. } => (path, range.start),
@@ -233,6 +241,44 @@ impl PositionDeletes {
         serde_json::to_string(&self.delete_files)
             .map_err(|error| plan_datafusion_err!("cannot encode position delete files: {error}"))
     }
+}
+
+/// Lets a session with `runtime` and `config` read the position deletes of the files of `groups`,
+/// which another session may have planned.
+pub fn read_deletes_by(
+    runtime: &RuntimeEnv,
+    config: &SessionConfig,
+    groups: &mut [FileGroup],
+) -> Result<()> {
+    // The files of a scan are most often of one table.
+    let mut reader: Option<PositionDeleteReader> = None;
+    for group in groups {
+        for index in 0..group.len() {
+            let Some(deletes) = PositionDeletes::of(&group[index]) else {
+                continue;
+            };
+            let of_table =
+                |reader: &PositionDeleteReader| reader.table_url.as_str() == deletes.table_url();
+            let reader = match reader.take().filter(of_table) {
+                Some(known) => reader.insert(known),
+                None => reader.insert(PositionDeleteReader::try_new(
+                    runtime,
+                    config,
+                    deletes.table_url(),
+                )?),
+            };
+            if deletes.reader.is_same(reader) {
+                continue;
+            }
+            let deletes = PositionDeletes::new(
+                reader.clone(),
+                deletes.data_file_path.clone(),
+                deletes.delete_files.clone(),
+            );
+            group[index].extensions.insert(deletes.into_extension());
+        }
+    }
+    Ok(())
 }
 
 impl fmt::Debug for PositionDeletes {

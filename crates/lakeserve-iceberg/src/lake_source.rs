@@ -18,11 +18,13 @@ use bytes::Bytes;
 use datafusion::arrow::datatypes::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, internal_err, not_impl_err, plan_err};
+use datafusion::datasource::physical_plan::FileGroup;
 use datafusion::execution::SessionState;
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
 use datafusion::logical_expr::{LogicalPlan, TableScan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_expr::expr::Sort;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
@@ -61,6 +63,7 @@ use url::Url;
 
 use crate::cache::IcebergMetadataCache;
 use crate::catalog_support::commit::IcebergCatalogCommitCoordinator;
+use crate::datasource::position_deletes::read_deletes_by;
 use crate::datasource::scan::IcebergScan;
 use crate::datasource::type_converter::{
     ICEBERG_ARROW_FIELD_DOC_KEY, arrow_schema_to_iceberg, iceberg_schema_to_arrow,
@@ -160,6 +163,15 @@ impl DataSource for IcebergLakeSource {
             )
             .await?;
         Ok(kept.map(|kept| kept as Arc<dyn Any + Send + Sync>))
+    }
+
+    fn read_files_by(
+        &self,
+        runtime: &RuntimeEnv,
+        config: &SessionConfig,
+        groups: &mut [FileGroup],
+    ) -> Result<()> {
+        read_deletes_by(runtime, config, groups)
     }
 
     async fn create_source(

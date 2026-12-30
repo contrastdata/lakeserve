@@ -42,11 +42,12 @@ use lakeserve_common_datafusion::scan::{
 
 use super::IcebergScan;
 use crate::datasource::partition_defaults::IdentityPartitionDefaults;
+use crate::datasource::position_deletes::PositionDeletes;
 use crate::spec::delete_index::PositionDeleteFile;
 
 /// The version of what planned files hold: a change to what planning attaches to them, or to
 /// how it plans them, changes it, so that no query takes files planned another way.
-const VERSION: u64 = 3;
+const VERSION: u64 = 4;
 
 /// A count of the bytes of the map of a planned file's extensions and of their entries.
 const EXTENSIONS_BYTES: usize = 512;
@@ -212,20 +213,17 @@ impl PlannedFiles {
     }
 
     /// The files as one Parquet scan reads them, as planning left them that plans them alike every
-    /// time (see [`PlannedGroups::repeatable`]). None for a scan with deletes, whose deletes each
-    /// query reads, or before such planning.
+    /// time (see [`PlannedGroups::repeatable`]), or none before such planning. Files with position
+    /// deletes hold them with the reader of the session that planned them, which others replace.
     ///
     /// [`PlannedGroups::repeatable`]: lakeserve_common_datafusion::scan::PlannedGroups::repeatable
     pub(super) fn layout(&self) -> Option<&Layout> {
-        self.layout.get().filter(|_| self.deletes.is_empty())
+        self.layout.get()
     }
 
     /// Keeps `groups`, the files as one scan reads them in a session of `partitions` partitions,
     /// which planning them again would give too, unless groups are kept already.
     pub(super) fn keep_layout(&self, partitions: usize, groups: Vec<FileGroup>) {
-        if !self.deletes.is_empty() {
-            return;
-        }
         let bytes = groups
             .iter()
             .flat_map(FileGroup::iter)
@@ -299,7 +297,7 @@ impl PlannedFiles {
     /// Drops the files that the layout, if planned, holds as one scan reads them: a cache keeps
     /// one copy of a scan's files.
     pub(super) fn keep_layout_only(&mut self) {
-        if self.layout.get().is_some() && self.deletes.is_empty() {
+        if self.layout.get().is_some() {
             self.files = Vec::new();
         }
     }
@@ -348,9 +346,11 @@ impl PlannedFiles {
             .deletes
             .iter()
             .map(|deletes| {
+                // A file and its deletes both name it.
                 size_of::<FileDeletes>()
-                    + deletes.data_file_path.len()
-                    + deletes.delete_files.len() * (size_of::<PositionDeleteFile>() + 128)
+                    + size_of::<PositionDeletes>()
+                    + 2 * (deletes.data_file_path.len()
+                        + deletes.delete_files.len() * (size_of::<PositionDeleteFile>() + 128))
             })
             .sum::<usize>();
         let filters =
