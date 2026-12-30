@@ -1,7 +1,10 @@
 //! Price row-independent work where the stage planner can move its gather.
 //! Work stays in plan order. Only a prefix of the pipeline can run remotely.
 
+use lakeserve_physical_plan::repartition::ExplicitRepartitionExec;
+
 use super::join_distribution::row_width;
+use super::portability::{Split, split};
 use super::spread::{DECODE_BYTES_PER_CORE_SECOND, PEER_BYTES_PER_SECOND, TASK_LATENCY_SECONDS};
 use super::*;
 use crate::RowCost;
@@ -137,6 +140,10 @@ pub(super) fn estimate(
         let cost = if node.is::<ProjectionExec>()
             || node.is::<FilterExec>()
             || node.is::<CooperativeExec>()
+            // Round-robin fan-out changes streams within a worker, not the
+            // scan units, row count or width. Hash and ordered exchanges stay boundaries.
+            || ((node.is::<RepartitionExec>() || node.is::<ExplicitRepartitionExec>())
+                && split(node.as_ref()) == Split::LeafPerPartition)
         {
             None
         } else {

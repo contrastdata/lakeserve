@@ -426,33 +426,40 @@ async fn row_costs_choose_between_whole_spread_and_gather_before_map() -> Result
             if enabled { "true" } else { "false" },
         )?;
         let ctx = SessionContext::new_with_config(SessionConfig::from(options));
-        let mut plan = History::scan((0..12).collect());
-        for cost in costs {
-            plan = Arc::new(History::Map {
-                cost: Some(cost),
-                worker,
-                input: plan,
-                executions: Arc::clone(&counts[0]),
-            });
-        }
-        let explain = runner.explain(&ctx, Arc::clone(&plan))?.unwrap();
-        let result = common::collect(runner.execute(&ctx, plan).await?).await?;
-        let mut actual = result.iter().flat_map(values).copied().collect::<Vec<_>>();
-        actual.sort_unstable();
-        assert_eq!(
-            actual,
-            (0..12)
-                .flat_map(|k| (10 * k)..(10 * k + 4))
-                .collect::<Vec<_>>()
-        );
-        let runs = counts.each_ref().map(|n| n.swap(0, Ordering::SeqCst) > 0);
-        if let Some(used) = used {
-            assert_eq!(runs, used, "{explain}");
-            if used[0] {
-                assert!(explain.contains("fan_out(2)"), "{explain}");
+        let scan = History::scan((0..12).collect());
+        // DataFusion can add parallelism between a scan and the first map.
+        let parallel = Arc::new(RepartitionExec::try_new(
+            Arc::clone(&scan),
+            Partitioning::RoundRobinBatch(16),
+        )?);
+        for mut plan in [scan, parallel] {
+            for &cost in &costs {
+                plan = Arc::new(History::Map {
+                    cost: Some(cost),
+                    worker,
+                    input: plan,
+                    executions: Arc::clone(&counts[0]),
+                });
             }
-        } else {
-            assert!(!runs[0] && runs[1] != runs[2], "{explain}");
+            let explain = runner.explain(&ctx, Arc::clone(&plan))?.unwrap();
+            let result = common::collect(runner.execute(&ctx, plan).await?).await?;
+            let mut actual = result.iter().flat_map(values).copied().collect::<Vec<_>>();
+            actual.sort_unstable();
+            assert_eq!(
+                actual,
+                (0..12)
+                    .flat_map(|k| (10 * k)..(10 * k + 4))
+                    .collect::<Vec<_>>()
+            );
+            let runs = counts.each_ref().map(|n| n.swap(0, Ordering::SeqCst) > 0);
+            if let Some(used) = used {
+                assert_eq!(runs, used, "{explain}");
+                if used[0] {
+                    assert!(explain.contains("fan_out(2)"), "{explain}");
+                }
+            } else {
+                assert!(!runs[0] && runs[1] != runs[2], "{explain}");
+            }
         }
     }
     Ok(())
