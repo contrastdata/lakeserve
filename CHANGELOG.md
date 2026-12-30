@@ -614,6 +614,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   common read the positions of the words faster. The position reader added up the counts of up
   to 127 other rows for every row it checked.
 
+- Substring and simple regular expression searches on a
+  [text index](docs/iceberg.md#text-indexes) with many different words read fewer of them. The
+  index now records which pairs of letters occur in each group of 256 words. Most distinct words
+  of a log are identifiers, which cannot hold a text such as `tion`. This applies to files written
+  or compacted from now on. Older files are searched as before, and older servers can read the
+  new indexes.
+
 - Planning takes about a millisecond less for queries whose filters are sampled. Each sample wrote
   the session's 300 or so options as text to tell its results from those under other options. It now
   uses the fingerprint of them that the server keeps.

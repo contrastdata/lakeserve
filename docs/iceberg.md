@@ -531,6 +531,10 @@ CALL system.materialize_index(
   stay those of the SQL expression. SQL checks files whose word list is too large
   and searches that match too many words. Other patterns, `ILIKE` and negated
   searches always use SQL.
+  An index with a long word list also records which pairs of letters occur in each
+  group of 256 words, so such a search reads only the groups that hold every pair of its
+  text. Files indexed before this was added have their whole word list read until
+  compaction rewrites them.
 - On mixed columns the writer can also prove that a frequent word only
   ever appears as a complete value. If a file has `checkout`, `cart` and
   `valkey-cart`, the index can answer `service = 'checkout'` directly
