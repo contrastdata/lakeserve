@@ -48,6 +48,8 @@ pub struct SessionExtensions {
     pub initializers: Vec<SessionInitializer>,
     pub sources: Vec<Arc<dyn DataSource>>,
     pub catalogs: Vec<Arc<dyn CatalogProvider>>,
+    /// What they make of a plan may depend on nothing but the plan and the session's user and
+    /// settings: a repeated query may run a copy of the physical plan of an earlier run.
     pub rewriters: Vec<Arc<dyn LogicalRewriter>>,
     pub planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>>,
     /// Further aggregate functions, called in SQL by their lowercase names. A worker needs the

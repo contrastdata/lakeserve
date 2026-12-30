@@ -2,10 +2,11 @@
 //! of dashboards and benchmarks do: resolving and optimizing a query over a wide view may take
 //! longer than running it.
 //!
-//! A plan is kept only of a query whose meaning is in its text, its session's settings and the
-//! schemas of the files it reads by their paths (see [`allowed`] and [`can_keep`]). It is taken
-//! for an equal query of a session with equal settings (see [`Key`]), once the data sources gave
-//! the same sources for the files again.
+//! A plan is kept only of a query whose meaning is in its text, its session's settings, the
+//! schemas of the files it reads by their paths and the tables that catalogs have under the names
+//! it reads (see [`allowed`] and [`can_keep`]). It is taken for an equal query of a session with
+//! equal settings (see [`Key`]), once that session read the files and tables again, as itself, and
+//! got the same sources. Tables that a commit changed are other sources.
 //!
 //! With it, a server without workers keeps the physical plans that it was planned to (see
 //! [`physical`]). Each run lists the files, and asks the history and the load, and runs a copy of
@@ -23,7 +24,7 @@ use datafusion::prelude::SessionContext;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, plan_err};
-use datafusion_expr::{Expr, LogicalPlan, ScalarUDF, Signature, TableSource, Volatility};
+use datafusion_expr::{Expr, LogicalPlan, ScalarUDF, Signature, Volatility};
 use futures::future::poll_fn;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::provider::Namespace;
@@ -47,7 +48,7 @@ use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::execute_logical_plan;
 use crate::resolver::PlanResolver;
-use crate::resolver::inputs::{FileRead, PlanInputs};
+use crate::resolver::inputs::PlanInputs;
 use crate::resolver::plan::NamedPlan;
 
 mod allowed;
@@ -290,7 +291,7 @@ impl Write for HashWriter {
 pub(crate) struct KeptPlan {
     plan: LogicalPlan,
     fields: Option<Vec<String>>,
-    files: Vec<FileRead>,
+    inputs: PlanInputs,
     /// The number of the last alias that was made up for it.
     last_alias: usize,
     bytes: u32,
@@ -298,19 +299,6 @@ pub(crate) struct KeptPlan {
 }
 
 impl KeptPlan {
-    /// Whether the files the plan reads would give the same plan now.
-    async fn is_current(&self, session: &SessionState) -> bool {
-        let Ok(registry) = session.extension::<DataSourceRegistry>() else {
-            return false;
-        };
-        for file in &self.files {
-            if !file.is_current(&registry, session).await {
-                return false;
-            }
-        }
-        true
-    }
-
     /// Fails if `plan`, made anew for a query that this plan was kept for, is another.
     fn verify(&self, plan: &LogicalPlan, fields: Option<&[String]>) -> Result<()> {
         let kept = self.plan.display_indent_schema().to_string();
@@ -426,7 +414,7 @@ pub(crate) struct Keep {
     key: Key,
     /// The state to plan it in, whose options are those of the key.
     state: SessionState,
-    files: Vec<FileRead>,
+    inputs: PlanInputs,
     /// The plan that was kept, if this one is made to verify it.
     kept: Option<Arc<KeptPlan>>,
 }
@@ -457,7 +445,7 @@ impl Keep {
                     bytes: size(&plan)?,
                     plan: plan.clone(),
                     fields: fields.clone(),
-                    files: self.files,
+                    inputs: self.inputs,
                     physical: Default::default(),
                 });
                 self.plans.insert(self.key, Arc::clone(&kept));
@@ -490,14 +478,14 @@ pub(crate) async fn statement_plan(
     };
     let query = Arc::new(query);
     let state = planning_state(session.clone());
-    let key = Key::try_new(Arc::clone(&query), config, &state)?;
+    let key = Key::try_new(Arc::clone(&query), Arc::clone(&config), &state)?;
     let mut kept = key.as_ref().and_then(|key| plans.get(key));
     let Some(key) = key.filter(|key| kept.is_some() || plans.ran_before(key)) else {
         let query = spec::Plan::Query(Arc::unwrap_or_clone(query));
         return Ok(resolver.resolve_named_plan(query).await?.into());
     };
     if let Some(plan) = &kept
-        && !plan.is_current(&session).await
+        && !plan.inputs.are_current(ctx, &config).await
     {
         kept = None;
     }
@@ -516,7 +504,7 @@ pub(crate) async fn statement_plan(
             plans,
             key: detached(|| key.copy()),
             state,
-            files: inputs.files,
+            inputs,
             kept,
         }))
     } else {
@@ -568,26 +556,17 @@ fn has_client_types(state: &SessionState) -> bool {
 }
 
 /// Whether the resolved `plan`, which read `inputs`, is the plan of its query for as long as the
-/// files it read give the same sources: it reads nothing but them, and no function in it takes
+/// files and tables it read give the same sources: it reads nothing but them, and no function in it takes
 /// its value from the time of planning.
 fn can_keep(session: &SessionState, plan: &LogicalPlan, inputs: &PlanInputs) -> Result<bool> {
     let registry = session.extension::<DataSourceRegistry>()?;
-    if inputs.others
-        || has_client_types(session)
-        || !inputs.files.iter().all(|file| file.can_be_kept(&registry))
-    {
+    if has_client_types(session) || !inputs.can_be_kept(&registry) {
         return Ok(false);
     }
-    let recorded = |source: &Arc<dyn TableSource>| {
-        inputs
-            .files
-            .iter()
-            .any(|file| Arc::ptr_eq(file.source(), source))
-    };
     let mut keeps = true;
     plan.apply_with_subqueries(|node| {
         keeps = match node {
-            LogicalPlan::TableScan(scan) => recorded(&scan.source),
+            LogicalPlan::TableScan(scan) => inputs.have(&scan.source),
             LogicalPlan::Extension(extension) => {
                 matches!(
                     extension.node.name(),

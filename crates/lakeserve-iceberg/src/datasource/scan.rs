@@ -13,7 +13,7 @@
 use std::borrow::Borrow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
@@ -198,6 +198,10 @@ pub struct IcebergScan {
     /// The store and metadata cache of a read with storage credentials of its own, whose
     /// `table_uri` names the table through that store.
     scoped: Option<crate::scoped::ScopedRead>,
+    /// The decoded metadata file that the scan was made from, which the server's cache gives every
+    /// read of the table until a commit replaces it. Held weakly: no other can have its address
+    /// meanwhile, and the scan does not keep it for others.
+    metadata: Weak<crate::spec::TableMetadata>,
 }
 
 impl IcebergScan {
@@ -374,6 +378,7 @@ impl IcebergScan {
             unanswered: None,
             streamed: None,
             scoped: None,
+            metadata: Weak::new(),
             partition_specs,
             default_spec_id,
             output_schema: arrow_schema.clone(),
@@ -433,6 +438,7 @@ impl IcebergScan {
             unanswered: None,
             streamed: None,
             scoped: None,
+            metadata: Weak::new(),
             partition_specs,
             default_spec_id,
             output_schema: arrow_schema.clone(),
@@ -552,6 +558,71 @@ impl IcebergScan {
         }
         self.scoped = scoped;
         self
+    }
+
+    /// The scan, made from `metadata`.
+    pub(crate) fn made_from(mut self, metadata: &Arc<crate::spec::TableMetadata>) -> Self {
+        self.metadata = Arc::downgrade(metadata);
+        self
+    }
+
+    /// Whether a logical plan over this scan of a table, as its read resolved it, is the plan over
+    /// `other` as well: both read the same snapshot with the same schema, by the same metadata
+    /// file, from which everything else of them is made. A read with storage credentials of its
+    /// own is like no other.
+    pub(crate) fn plans_as(&self, other: &Self) -> bool {
+        let snapshot = |scan: &Self| scan.snapshot.as_ref().map(Snapshot::snapshot_id);
+        let refined = |scan: &Self| {
+            scan.is_scoped()
+                || scan.file_sample.is_some()
+                || scan.copy_on_write_predicate.is_some()
+                || scan.top_n.is_some()
+                || scan.unanswered.is_some()
+                || scan.streamed.is_some()
+        };
+        self.metadata.strong_count() > 0
+            && Weak::ptr_eq(&self.metadata, &other.metadata)
+            && !refined(self)
+            && !refined(other)
+            && self.table_uri == other.table_uri
+            && snapshot(self) == snapshot(other)
+            && self.schema.schema_id() == other.schema.schema_id()
+            && self.output_schema == other.output_schema
+            && self.input_file_metadata_required == other.input_file_metadata_required
+            // Statistics that could not be read leave a scan without its frequent values.
+            && self.frequent_items.is_some() == other.frequent_items.is_some()
+    }
+
+    /// The planned files that a scan with `projection`, `filters` and `limit` would take, if they
+    /// are kept and are all that its physical plan is made from: the same `Arc` for as long as
+    /// planning the scan again gives the same plan. `None` for a scan that planning may answer
+    /// otherwise the next time, as by the Bloom filters and indexes that it probes, or that reads
+    /// deletes with a reader of its session's.
+    pub(crate) async fn kept_files(
+        &self,
+        session: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Option<Arc<PlannedFiles>>> {
+        if self.file_column_name.is_some()
+            || self.row_index_column_name.is_some()
+            || self.unanswered.is_some()
+            // Planning notes the lookups of a table that chooses its Bloom filters by them.
+            || (self.bloom_workload_table.is_some() && !filters.is_empty())
+            || self.streams_files(session, filters, limit).await?
+        {
+            return Ok(None);
+        }
+        let partitions = session.config().target_partitions();
+        Ok(FilesReuse::of(self, session, projection, filters, limit)
+            .and_then(|reuse| reuse.take(filters))
+            .filter(|planned| {
+                planned.filter_sample.get().is_some()
+                    && planned
+                        .layout()
+                        .is_some_and(|layout| layout.partitions == partitions)
+            }))
     }
 
     /// Whether the table is read with storage credentials of its own.
@@ -1964,7 +2035,7 @@ impl IcebergScan {
         let reader_factory = self.reader_factory(session, &object_store_url)?;
         let partitions = session.config().target_partitions();
         // The files as one scan read them for an earlier query of this session's partitions,
-        // planned from their footers alone: planned again, they would be planned alike.
+        // where planning them again would plan them alike.
         let layout = planned.layout();
         let sample_readers = Arc::clone(&reader_factory);
         let mut parquet_source =
@@ -2281,20 +2352,18 @@ impl IcebergScan {
             .map(|id| (id, &self.schema));
         let plan = async {
             if layout.is_some() {
-                // Kept only of planning that probed no Bloom filter, which the same filters and
-                // options never do: the lookup is noted, as planning would note it.
-                let probes = file_scan_config
-                    .file_source
-                    .downcast_ref::<ParquetSource>()
-                    .is_some_and(|parquet| {
-                        observe_lookup(
-                            planning_predicate.clone(),
-                            parquet,
-                            file_scan_config.file_schema(),
-                            workload,
-                        )
-                    });
-                debug_assert!(!probes, "a kept layout of a scan that probes Bloom filters");
+                // The lookup is noted, as planning the files would note it.
+                if let Some(workload) = workload
+                    && let Some(parquet) =
+                        file_scan_config.file_source.downcast_ref::<ParquetSource>()
+                {
+                    observe_lookup(
+                        planning_predicate.clone(),
+                        parquet,
+                        file_scan_config.file_schema(),
+                        workload,
+                    );
+                }
                 let scan: Arc<dyn ExecutionPlan> =
                     datafusion::datasource::source::DataSourceExec::from_data_source(
                         file_scan_config,
@@ -2312,7 +2381,7 @@ impl IcebergScan {
                 filtered_limit && !self.has_identity_partitions(),
             )
             .await?;
-            // One scan of files planned from their footers alone reads them alike every time.
+            // One scan of files that planning again would plan alike reads them alike every time.
             if repeatable
                 && lookup.is_none()
                 && layout.is_none()

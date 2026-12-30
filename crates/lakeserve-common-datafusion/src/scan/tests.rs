@@ -1527,3 +1527,76 @@ async fn planning_attaches_the_row_group_bounds_of_clustered_columns() -> Result
     }
     Ok(())
 }
+
+/// Whether planning `files` of `store` for `id = value` repeats, and the files that it leaves.
+async fn repeats(
+    store: &Arc<InMemory>,
+    files: Vec<PartitionedFile>,
+    value: i64,
+    limited: bool,
+) -> Result<(bool, usize)> {
+    let store = Arc::clone(store) as Arc<dyn ObjectStore>;
+    let cache = CacheManager::try_new(&CacheManagerConfig::default())?.get_file_metadata_cache();
+    let pruning = id_equals(value)?;
+    let planned = plan_parquet_groups(
+        vec![FileGroup::new(files)],
+        &store,
+        &cache,
+        None,
+        ConfigNonZeroUsize::try_new(4)?,
+        ParquetPlanning {
+            bloom_pruning: Some(&pruning),
+            limited,
+            one_process: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    // The process that reads the files finds what planning read in its caches.
+    let files = &planned.groups[0];
+    assert!(
+        files
+            .iter()
+            .all(|file| !file.extensions.contains::<PlannedReads>())
+    );
+    Ok((planned.repeatable, files.len()))
+}
+
+#[tokio::test]
+async fn planning_repeats_where_its_probes_are_certain() -> Result<()> {
+    let store = Arc::new(InMemory::new());
+    let count = PROBE_SAMPLE_FILES + 6;
+    let plain = same_files(&store, &file_without_bloom_filter(0..1_000)?, count).await?;
+    assert_eq!(
+        repeats(&store, plain.clone(), 5, false).await?,
+        (true, count)
+    );
+    // The files past the first wave are left to the scan.
+    assert_eq!(repeats(&store, plain, 5, true).await?, (false, count));
+
+    let holding = file_with_bloom_filter(0..200_000)?;
+    let other = file_with_bloom_filter(1_000_000..1_200_000)?;
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(&other)?;
+    let filter = Sbbf::read_from_column_chunk(metadata.row_group(0).column(0), &other)?
+        .expect("a Bloom filter");
+    let wanted = (77_777..).find(|v| !filter.check(v)).expect("a miss");
+    let store = Arc::new(InMemory::new());
+    // Probing that rules out no file stops after a sample, and would again.
+    let mut files = same_files(&store, &holding, count).await?;
+    assert_eq!(
+        repeats(&store, files.clone(), wanted, false).await?,
+        (true, count)
+    );
+    let path = Path::from("other.parquet");
+    store.put(&path, PutPayload::from(other)).await?;
+    files.insert(0, PartitionedFile::from(store.head(&path).await?));
+    // One that stops after it ruled out a file may rule out others.
+    assert_eq!(
+        repeats(&store, files.clone(), wanted, false).await?,
+        (false, count)
+    );
+    // One that probes every file rules out the same.
+    files.truncate(3);
+    assert_eq!(repeats(&store, files, wanted, false).await?, (true, 2));
+    Ok(())
+}

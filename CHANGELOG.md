@@ -683,6 +683,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - An allocation starts to load the free block that the next one takes, which it otherwise waits for.
   TPC-DS at scale 10 uses 1.4% less CPU.
+- Scans, joins and aggregates over columns with NULLs, and joins on integer keys, use less CPU.
+  TPC-DS at scale 10 takes 10% less time and 12% less CPU on eight CPUs, and TPC-H 6% less time.
+  - Reading Parquet: values and dictionary indices are unpacked, and delta-encoded integers added
+    up, a vector at a time where the CPU has AVX2. The values of a column with NULLs move to their
+    rows 64 at a time.
+  - Packing nullable columns into group and join keys takes no branch per row. TPC-DS q22 takes 37%
+    less time.
+  - Joins on one integer key whose values lie close together look keys up without a branch per row,
+    and pass an exact bitmap of the keys to the scan of the other side in place of a Bloom filter.
+
 - Grouping by integers, dates and timestamps can use less CPU. When sending rows straight to
   partitions, the engine can hash the keys as it packs them. Five such ClickBench queries on
   six million rows used 3% less CPU on four cores.
@@ -939,21 +949,43 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   constant can take a single multiplication when the result is exact at the requested
   scale. Spark rounding and overflow behaviour are unchanged.
 
-- A query that reads only files by their paths is resolved and optimized no more than twice while it
-  keeps coming: the server keeps its optimized logical plan from the second run on, for all sessions
-  with the same user and settings, and reads the schema of the files again for each run. Set
+- A query of tables, or of files by their paths, is resolved and optimized no more than twice while
+  it keeps coming: the server keeps its optimized logical plan from the second run on, for all
+  sessions with the same user and settings. Each run asks the catalog for the tables and reads the
+  schema of the files again, and plans anew if one changed. Set
   `lakeserve.optimizer.keep_plans.enabled = false` to plan every query anew. See
-  [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
+  [Repeated queries](docs/performance-tuning.md#repeated-queries).
 
 - A single-process server also keeps the physical plan of such a query, and runs a copy of it while
   the files, their statistics and the query history say the same. This saves milliseconds of
-  each run, the more the more cores and files there are. Set
+  each run, the more the more cores and files there are. Repeated TPC-DS queries over Iceberg tables
+  take 26% less time at scale 1 and 8% less at scale 10, and repeated ClickBench queries 14% less. Set
   `lakeserve.optimizer.keep_plans.physical = false` to plan every run anew.
+
+- The files that a scan of an Iceberg table was planned to are kept for later queries also where
+  planning tested the files' Bloom filters, as it does for a filter such as `year = 2001`, or read
+  samples of them. Such scans were planned from their files each time.
 
 - The cache of decoded columns (`parquet.decoded_batches.enabled`) keeps the few rows that a scan
   reads of a column chunk from their second recent read, where the file has no page index: each such
   read fetched and decompressed the whole chunk. They were kept from the fourth read. A repeated
   `SELECT *` with a `LIMIT` over filtered rows is fast from its third run rather than its fifth.
+
+- Local Parquet files without a page index are read in parts, as files with one are, once a scan
+  has read their columns whole: it notes where their pages are. Scans on many cores are cut
+  by the work that their rows take, so that one large file no longer keeps a query waiting.
+
+- Short queries on machines with many cores start faster: each partition of a merge, an exchange
+  or an aggregation is set up in its own task, not one after another.
+
+- A query for the first rows by an order (`ORDER BY` with a small `LIMIT`) over a large scan reads
+  on all cores of a server with 128 or more, not on 64, and no longer derives the schema of each
+  file before it starts.
+
+- On a server with 128 cores or more, a repeated grouping over local files is timed both in the
+  partitions that the planner chose for its rows and in one per core, and keeps what is faster.
+  Set `datafusion.execution.target_partitions` to have every run use the same number. See
+  [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
 
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`

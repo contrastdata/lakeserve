@@ -32,6 +32,7 @@ use datafusion::physical_plan::{RecordBatchStream, SendableRecordBatchStream};
 use futures::Stream;
 
 use crate::history::CardinalityHistory;
+use crate::session::width::WidthRun;
 
 tokio::task_local! {
     static WITHOUT_HISTORY: bool;
@@ -321,22 +322,49 @@ pub struct Validation {
     pub plan: u64,
 }
 
-/// `stream`, which records how long it took to end in the verdicts of `validation`'s history
-/// once it ends without error.
-pub fn timed(
-    stream: SendableRecordBatchStream,
-    validation: Validation,
-) -> SendableRecordBatchStream {
+/// A run whose time tells how the next ones of its query are planned.
+#[derive(Debug, Clone)]
+pub enum TimedRun {
+    /// With how much of the history.
+    History(Validation),
+    /// In how many partitions, for a query that plans the same however much of the history it sees.
+    Width(WidthRun),
+}
+
+impl TimedRun {
+    /// That the run failed, before or while it returned rows.
+    pub fn failed(&self) {
+        if let Self::Width(run) = self {
+            run.failed();
+        }
+    }
+
+    /// That the run, which started to return rows `start`, returned them all.
+    fn ended(&self, start: Instant) {
+        match self {
+            Self::History(run) => run.history.verdicts().record(
+                run.query,
+                run.mode,
+                run.plan,
+                start.elapsed().as_secs_f64(),
+            ),
+            Self::Width(run) => run.ended(),
+        }
+    }
+}
+
+/// `stream`, which records in `run` how long it took to end, once it ends without error.
+pub fn timed(stream: SendableRecordBatchStream, run: TimedRun) -> SendableRecordBatchStream {
     Box::pin(TimedStream {
         inner: stream,
-        validation: Some(validation),
+        run: Some(run),
         start: Instant::now(),
     })
 }
 
 struct TimedStream {
     inner: SendableRecordBatchStream,
-    validation: Option<Validation>,
+    run: Option<TimedRun>,
     start: Instant,
 }
 
@@ -347,17 +375,15 @@ impl Stream for TimedStream {
         let poll = self.inner.as_mut().poll_next(cx);
         match &poll {
             Poll::Ready(None) => {
-                if let Some(validation) = self.validation.take() {
-                    let seconds = self.start.elapsed().as_secs_f64();
-                    validation.history.verdicts().record(
-                        validation.query,
-                        validation.mode,
-                        validation.plan,
-                        seconds,
-                    );
+                if let Some(run) = self.run.take() {
+                    run.ended(self.start);
                 }
             }
-            Poll::Ready(Some(Err(_))) => self.validation = None,
+            Poll::Ready(Some(Err(_))) => {
+                if let Some(run) = self.run.take() {
+                    run.failed();
+                }
+            }
             _ => {}
         }
         poll

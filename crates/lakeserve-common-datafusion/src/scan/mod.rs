@@ -51,6 +51,7 @@ pub use fetched::{cached_footer, chunk_ranges, read_and_fetched};
 pub use filter_sample::{
     FilterSample, FilterSampler, SampledColumn, is_sampled_type, position, scan_filter_sample,
 };
+pub use footer_facts::file_schema;
 use footer_facts::footer_facts;
 pub use frequencies::{ColumnFrequencies, FileRows, ValueFrequencies};
 use futures::StreamExt;
@@ -418,6 +419,9 @@ pub struct ParquetPlanning<'a> {
     /// planning reads the footers of a first wave of files only, and of the rest only if
     /// the wave has Bloom filters the scan can use.
     pub limited: bool,
+    /// Whether the process that plans the files reads them too: it finds what planning read in its
+    /// caches, and the files carry no [`PlannedReads`] for workers.
+    pub one_process: bool,
 }
 
 /// What per-file size hints cover, and when planning reads the page indexes they cover.
@@ -454,6 +458,36 @@ pub async fn plan_parquet_files(
     concurrency: ConfigNonZeroUsize,
     options: ParquetPlanning<'_>,
 ) -> Result<Vec<FileGroup>> {
+    let planned = plan_parquet_groups(
+        file_groups,
+        store,
+        metadata_cache,
+        metadata_size_hint,
+        concurrency,
+        options,
+    );
+    Ok(planned.await?.groups)
+}
+
+/// The files of a Parquet scan as [`plan_parquet_groups`] planned them.
+pub struct PlannedGroups {
+    pub groups: Vec<FileGroup>,
+    /// Whether planning the same files again would plan them alike: files are immutable, planning
+    /// read the footer of every one and each sample it took, and probing their Bloom filters
+    /// would leave the same files again.
+    pub repeatable: bool,
+}
+
+/// Plans the files of a Parquet scan as [`plan_parquet_files`] does, and tells whether planning
+/// them again would give the same.
+pub async fn plan_parquet_groups(
+    file_groups: Vec<FileGroup>,
+    store: &Arc<dyn ObjectStore>,
+    metadata_cache: &Arc<FileMetadataCache>,
+    metadata_size_hint: Option<usize>,
+    concurrency: ConfigNonZeroUsize,
+    options: ParquetPlanning<'_>,
+) -> Result<PlannedGroups> {
     let ParquetPlanning {
         bloom_pruning,
         local_files,
@@ -462,6 +496,7 @@ pub async fn plan_parquet_files(
         field_id_schema,
         index_hints,
         limited,
+        one_process,
     } = options;
     let (files, statistics): (Vec<_>, Vec<_>) = file_groups
         .into_iter()
@@ -499,6 +534,7 @@ pub async fn plan_parquet_files(
         field_id_schema,
         index_hints,
         page_index: false,
+        one_process,
     });
     let mut plans = match limited {
         true => planner.plan_limited(&files, concurrency).await?,
@@ -513,8 +549,13 @@ pub async fn plan_parquet_files(
     }
     let files = Arc::unwrap_or_clone(files);
     let planned = planner.planned_reads(&files, &mut plans, concurrency).await;
-    let samples = planner.samples(&files, &plans).await;
-    Ok(regroup(files, &sizes, statistics, plans, planned, samples))
+    let (samples, sampled) = planner.samples(&files, &plans).await;
+    let count = files.len();
+    let unplanned = plans.iter().any(|plan| matches!(plan, FilePlan::Unplanned));
+    Ok(PlannedGroups {
+        repeatable: sampled && !unplanned && planner.probing.repeatable(count),
+        groups: regroup(files, &sizes, statistics, plans, planned, samples),
+    })
 }
 
 /// Plans the files of a Parquet scan one at a time, as they become known, as
@@ -553,6 +594,7 @@ impl ArrivingFilePlanner {
                 field_id_schema,
                 index_hints: IndexHints::Absent,
                 page_index,
+                one_process: false,
             },
         }
     }
@@ -807,6 +849,8 @@ struct FilePlanner {
     /// pages by it: the scan then finds both cached, rather than read the index as it opens
     /// the file.
     page_index: bool,
+    /// See [`ParquetPlanning::one_process`].
+    one_process: bool,
 }
 
 impl FilePlanner {
@@ -974,7 +1018,7 @@ impl FilePlanner {
     /// What planning read of each file, for a lookup that probing narrowed to at most
     /// [`MAX_PLANNED_FILES`] files: every file probed, few kept. Their footers are read again
     /// with the page index, which their scans read next; a file whose page index cannot be read
-    /// is left to its scan.
+    /// is left to its scan. Where this process scans them, reading them leaves them in its caches.
     async fn planned_reads(
         &self,
         files: &[PartitionedFile],
@@ -1004,23 +1048,25 @@ impl FilePlanner {
             .buffer_unordered(concurrency)
             .collect::<Vec<_>>()
             .await;
-        for (index, reads) in read.into_iter().flatten() {
-            planned[index] = Some(reads);
+        if !self.one_process {
+            for (index, reads) in read.into_iter().flatten() {
+                planned[index] = Some(reads);
+            }
         }
         planned
     }
 
     /// Samples of the sampled columns of a few kept files: their dictionaries, or else runs of
     /// their rows. A file whose sample cannot be read has none: estimates fall back to their
-    /// defaults.
+    /// defaults. With the samples comes whether every one was read.
     async fn samples(
         &self,
         files: &[PartitionedFile],
         plans: &[FilePlan],
-    ) -> Vec<Option<ColumnSamples>> {
+    ) -> (Vec<Option<ColumnSamples>>, bool) {
         let mut samples = (0..files.len()).map(|_| None).collect::<Vec<_>>();
         let Some(sampling) = &self.sampling else {
-            return samples;
+            return (samples, true);
         };
         let kept = plans
             .iter()
@@ -1077,10 +1123,12 @@ impl FilePlanner {
                 Some((index, sample))
             }
         });
-        for (index, sample) in futures::future::join_all(read).await.into_iter().flatten() {
+        let read = futures::future::join_all(read).await;
+        let sampled = read.iter().all(Option::is_some);
+        for (index, sample) in read.into_iter().flatten() {
             samples[index] = Some(sample);
         }
-        samples
+        (samples, sampled)
     }
 
     async fn metadata(

@@ -129,6 +129,17 @@ fn top_n_of(
     Arc::new(SortPreservingMergeExec::new(ordering, Arc::new(sort)).with_fetch(Some(fetch)))
 }
 
+/// The scan of `top_n` in parts for `cores` cores.
+async fn parted_scan(
+    ctx: &TaskContext,
+    top_n: &TopNScan,
+    cores: usize,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let parts = top_n.in_parts(&ctx.runtime_env(), cores, 8).await?;
+    let (config, source) = parquet_scan(top_n.scan())?;
+    super::super::in_groups(config, source, parts)
+}
+
 /// `plan` with its top-N's scan in parts for `cores` cores, the top-N's filter handed to the
 /// scan; `None` if the scan stays as planned.
 async fn in_parts(
@@ -137,7 +148,7 @@ async fn in_parts(
     cores: usize,
 ) -> Option<Arc<dyn ExecutionPlan>> {
     let [scan] = top_n_scans(plan).unwrap().try_into().ok()?;
-    let parted = scan.in_parts(&ctx.runtime_env(), cores, 8).await?;
+    let parted = parted_scan(ctx, &scan, cores).await?;
     let replace = |plan: &Arc<dyn ExecutionPlan>, child| {
         let options = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
         Arc::clone(plan)
@@ -394,7 +405,7 @@ async fn a_top_n_over_parts_has_the_fingerprint_of_one_over_the_ranges() {
             .unwrap()
     };
     let [scan] = top_n_scans(&plan).unwrap().try_into().ok().unwrap();
-    let parts = scan.in_parts(&ctx.runtime_env(), 2, 8).await.unwrap();
+    let parts = parted_scan(&ctx, &scan, 2).await.unwrap();
     assert!(parquet_parts(&parts).len() > 2);
     let recompute = || ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
     let sort = Arc::clone(plan.children()[0]).replace_children(vec![parts], recompute());

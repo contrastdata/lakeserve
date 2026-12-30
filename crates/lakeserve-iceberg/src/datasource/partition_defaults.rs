@@ -26,12 +26,15 @@ use datafusion_pruning::PruningPredicateBuilder;
 use lakeserve_common_datafusion::scan::{
     BloomPruning, ColumnGroupStatistics, ColumnSamples, FileBounds, FileBuckets, FileFieldIds,
     IndexHints, ParquetPlanning, ParquetReaderFactoryProvider, ParquetScanMetadata, PlannedReads,
-    RowGroupBounds, Sampling, ScanTable, ValueFrequencies, is_scoped_store_url, plan_parquet_files,
+    RowGroupBounds, Sampling, ScanTable, ValueFrequencies, is_scoped_store_url,
+    plan_parquet_groups,
 };
 use lakeserve_common_datafusion::schema_evolution::{
     FIELD_DEFAULT_METADATA_KEY, SchemaEvolutionCastColumnExpr, StructFieldMatching,
     encode_field_default,
 };
+use lakeserve_common_datafusion::session::parallelism::session_topology;
+use lakeserve_common_datafusion::session::topology::Deployment;
 use serde::{Deserialize, Serialize};
 
 use crate::datasource::type_converter::{iceberg_field_id, iceberg_type_to_arrow};
@@ -134,9 +137,8 @@ const MAX_PLANNING_PROBE_VALUES: usize = 8;
 /// its filter keeps leaves files to be planned as its streams reach them: see
 /// [`ParquetPlanning::limited`].
 ///
-/// With the scan comes whether planning it read nothing but the files' footers, so that the same
-/// files planned again would be planned alike: it probed no Bloom filter, sampled no column and
-/// planned every file.
+/// With the scan comes whether the same files planned again would be planned alike (see
+/// [`PlannedGroups::repeatable`](lakeserve_common_datafusion::scan::PlannedGroups::repeatable)).
 pub(super) async fn create_data_scan(
     session: &dyn Session,
     mut config: FileScanConfig,
@@ -188,8 +190,7 @@ pub(super) async fn create_data_scan(
         } else {
             None
         };
-        repeatable = pruning.is_none() && sampling.is_none() && !limited;
-        config.file_groups = plan_parquet_files(
+        let planned = plan_parquet_groups(
             config.file_groups,
             &store,
             &metadata_cache,
@@ -203,9 +204,13 @@ pub(super) async fn create_data_scan(
                 field_id_schema,
                 index_hints,
                 limited,
+                one_process: session_topology(session.config())
+                    .is_some_and(|topology| topology.deployment() == Deployment::SingleProcess),
             },
         )
         .await?;
+        repeatable = planned.repeatable;
+        config.file_groups = planned.groups;
     }
     Ok((
         create_data_scan_with_partition_defaults(config)?,
@@ -215,16 +220,13 @@ pub(super) async fn create_data_scan(
 
 /// Notes `predicate`, the filter of a scan of `parquet` whose files were planned before, as a
 /// lookup of the `workload` table, as planning its files would (see [`create_data_scan`]).
-/// Whether planning would probe the files' Bloom filters for it.
 pub(super) fn observe_lookup(
     predicate: Option<Arc<dyn PhysicalExpr>>,
     parquet: &ParquetSource,
     file_schema: &SchemaRef,
-    workload: Option<(uuid::Uuid, &crate::spec::Schema)>,
-) -> bool {
-    bloom_pruning(predicate, parquet, file_schema, workload)
-        .0
-        .is_some()
+    workload: (uuid::Uuid, &crate::spec::Schema),
+) {
+    bloom_pruning(predicate, parquet, file_schema, Some(workload));
 }
 
 /// How planning rules files out by their Bloom filters, with `predicate` or else the source's

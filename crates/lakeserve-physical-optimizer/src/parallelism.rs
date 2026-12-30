@@ -37,6 +37,7 @@ use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, next_local_share};
 use lakeserve_common_datafusion::session::topology::Deployment;
+use lakeserve_common_datafusion::session::width::lowers_partitions;
 use lakeserve_function::aggregate::avg::SparkAvg;
 use lakeserve_function::aggregate::checked_sum::CheckedSum;
 
@@ -155,7 +156,7 @@ fn makes_strings(data_type: &DataType) -> bool {
         || matches!(data_type, DataType::Boolean | DataType::Null))
 }
 
-/// Accept only reductions over bounded inputs. A semi or anti join cannot
+/// Accept only reductions over bounded inputs, with an exchange to size. A semi or anti join cannot
 /// multiply its probe rows. Both sides must qualify and receive the same
 /// target. A general join, a full sort, an explicit repartition, a writer
 /// or an unfamiliar operator leaves the whole plan unchanged.
@@ -168,9 +169,12 @@ pub(super) fn scan_target(
     if maximum < 2 * MIN_IDLE_PARTITIONS || !config.optimizer.repartition_file_scans {
         return None;
     }
+    // Whether the plan has an exchange whose fan-out a smaller width cuts. A top-K alone has
+    // none: its inputs are merged once, and fewer of them only leave cores idle.
+    let mut exchanges = false;
     let mut reduces = false;
     let mut rows = 0usize;
-    let mut planned = maximum;
+    let mut planned: Option<usize> = None;
     let visited = plan
         .apply(|node| {
             if let Some(source) = node.downcast_ref::<DataSourceExec>() {
@@ -189,11 +193,12 @@ pub(super) fn scan_target(
                 }
                 // A scalar final merge has no all-to-all cost. It may follow a
                 // partitioned distinct reduction, so keep looking below it.
-                reduces |= !aggregate.group_expr().is_empty()
+                exchanges |= !aggregate.group_expr().is_empty()
                     && matches!(
                         aggregate.mode(),
                         AggregateMode::FinalPartitioned | AggregateMode::SinglePartitioned
                     );
+                reduces |= exchanges;
             } else if let Some(sort) = node.downcast_ref::<SortExec>() {
                 // Bound the rows kept at each input. Large fetches can approach
                 // a full sort, whose spill behavior depends on the input width.
@@ -220,10 +225,11 @@ pub(super) fn scan_target(
                 {
                     return Ok(TreeNodeRecursion::Stop);
                 }
+                exchanges = true;
                 reduces = true;
             } else if prepared && node.is::<RepartitionExec>() {
-                // Load can have fallen since this exchange was planned.
-                planned = planned.min(node.output_partitioning().partition_count());
+                let count = node.output_partitioning().partition_count();
+                planned = Some(planned.map_or(count, |planned| planned.min(count)));
             } else if !(node.is::<ProjectionExec>()
                 || node.is::<FilterExec>()
                 || node.is::<GlobalLimitExec>()
@@ -273,10 +279,11 @@ pub(super) fn scan_target(
             Ok(TreeNodeRecursion::Continue)
         })
         .ok()?;
-    if visited == TreeNodeRecursion::Stop || !reduces || rows == 0 {
+    if visited == TreeNodeRecursion::Stop || !exchanges || rows == 0 {
         return None;
     }
-    let width = target(rows).min(planned);
+    // Load can have fallen since the exchange was planned, or its width been chosen by time.
+    let width = planned.unwrap_or_else(|| target(rows));
     (width < maximum).then_some(width)
 }
 
@@ -338,6 +345,9 @@ fn requirements_config(
     let maximum = config.execution.target_partitions;
     let share = scope.share(maximum);
     let width = width.min(share.max(MIN_BUSY_PARTITIONS));
+    if !lowers_partitions() {
+        return None;
+    }
     log::debug!(
         "Local reduction planned in {width} partitions (target {maximum}, available share {share})"
     );
@@ -537,6 +547,13 @@ mod tests {
         let top: Arc<dyn ExecutionPlan> = Arc::new(sort.with_fetch(Some(10)));
         let full: Arc<dyn ExecutionPlan> = Arc::new(sort);
         assert_eq!(scan_target(&full, &config, false), None);
+        // Nor has a top-K an exchange, unless it is over a grouping.
+        assert_eq!(scan_target(&top, &config, false), None);
+        let groups = grouped(self::scan(Precision::Exact(100_000_000), 100))?;
+        let order = LexOrdering::new([PhysicalSortExpr::new_default(col("id", &groups.schema())?)])
+            .ok_or_else(|| datafusion::common::internal_datafusion_err!("missing ordering"))?;
+        let top: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(order, groups).with_fetch(Some(10)));
         assert_eq!(scan_target(&top, &config, false), Some(64));
         assert!(requirements_config(&top, &config, None).is_none());
         assert!(

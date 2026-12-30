@@ -7,12 +7,16 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
+use datafusion::execution::cache::condition_cache::ConditionKey;
+use datafusion::parquet::file::metadata::ParquetMetaData;
 
 /// What a scan's parts depend on besides the scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartsFor {
     pub cores: usize,
     pub largest_part: Option<u128>,
+    /// The parts of each range that a scan below a top-N is read in; `None` for any other scan.
+    pub top_n: Option<usize>,
 }
 
 /// The file groups of a scan read in parts.
@@ -22,6 +26,13 @@ pub struct Parts {
     pub groups: Option<Vec<FileGroup>>,
     /// Whether the parts' plans leave out the pages that the scan's predicate rules out.
     pub pruned: bool,
+    /// The column chunks whose pages were located in this process by then
+    /// ([`ParquetMetaData::learned_column_chunks`]), if those of a chunk of the scan were not, but
+    /// may be once it is read: the scan may then be read in more parts.
+    pub located: Option<u64>,
+    /// What the condition cache knows the scan's filter on one of its files by, if it knew
+    /// nothing of it: once it does, the scan may be read in fewer parts.
+    pub unrecorded: Option<ConditionKey>,
 }
 
 /// The parts that the last run of a kept plan read one of its scans in. The scan's first file
@@ -66,7 +77,9 @@ impl KeptParts {
         let same = |(files, group): (&Weak<_>, &FileGroup)| {
             std::ptr::eq(files.as_ptr(), Arc::as_ptr(group.shared_files()))
         };
+        let located = entry.parts.located;
         (entry.made_for == made_for
+            && located.is_none_or(|chunks| chunks == ParquetMetaData::learned_column_chunks())
             && entry.of.len() == groups.len()
             && entry.of.iter().zip(groups).all(same))
         .then(|| entry.parts.clone())
@@ -117,6 +130,7 @@ mod tests {
     const MADE_FOR: PartsFor = PartsFor {
         cores: 8,
         largest_part: None,
+        top_n: None,
     };
 
     fn group(names: &[&str]) -> FileGroup {
@@ -138,6 +152,8 @@ mod tests {
         let parts = Parts {
             groups: Some(vec![groups[2].clone(), groups[1].clone()]),
             pruned: true,
+            located: None,
+            unrecorded: None,
         };
         kept.put(&groups, MADE_FOR, &parts);
 
@@ -166,6 +182,8 @@ mod tests {
         let parts = Parts {
             groups: Some(groups.clone()),
             pruned: false,
+            located: None,
+            unrecorded: None,
         };
         kept.put(&groups, MADE_FOR, &parts);
         let held = Arc::downgrade(&kept.0);

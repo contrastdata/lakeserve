@@ -1,5 +1,5 @@
 //! Which queries may be kept, as their text says it: the nodes and expressions whose meaning is
-//! in the query itself, the session's settings and the schemas of files read by their paths.
+//! in the query itself, the session's settings, and the files and tables it reads.
 //! Each node and expression is named, so that one added later is decided here.
 
 use lakeserve_common::spec::{self, Expr, QueryNode, QueryPlan, ReadType};
@@ -7,7 +7,7 @@ use lakeserve_common::spec::{self, Expr, QueryNode, QueryPlan, ReadType};
 use crate::resolver::query::read::is_file_read_function;
 
 /// Whether the optimized plan of `plan` may be kept, as far as the query tells. A name may still
-/// be a table of a catalog, and a function one that gives another value next time: resolving
+/// be a view of a catalog, and a function one that gives another value next time: resolving
 /// the query tells those.
 pub(super) fn query(plan: &QueryPlan) -> bool {
     match &plan.node {

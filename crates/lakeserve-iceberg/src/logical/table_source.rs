@@ -39,6 +39,12 @@ impl IcebergTableSource {
         }
     }
 
+    /// Whether a logical plan over this source, as a read of a table gave it, is the plan over
+    /// `other` as well.
+    pub(crate) fn plans_as(&self, other: &Self) -> bool {
+        self.prepared.is_none() && other.prepared.is_none() && self.scan.plans_as(&other.scan)
+    }
+
     /// Preserve file provenance without invalidating the prepared file selection.
     pub fn with_input_file_metadata_required(&self) -> Self {
         if self.scan.input_file_metadata_required() {

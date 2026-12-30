@@ -15,8 +15,8 @@ Planning starts with one partition per core of the processes that run a query.
   core.
 
 On a server without a mesh and with at least 128 cores, the planner can lower
-the target for a partitioned grouping, a top-K of at most one batch, or a
-partitioned semi or anti equijoin. It adds the row counts available for
+the target for a partitioned grouping or a partitioned semi or anti equijoin,
+also below a top-K of at most one batch. It adds the row counts available for
 unordered local files and in-memory tables before filtering. A scan with
 a pushed predicate can still supply its original row count. Other estimates require
 `execution.use_row_number_estimates_to_optimize_partitioning`.
@@ -24,9 +24,10 @@ a pushed predicate can still supply its original row count. Other estimates requ
 An exchange with P inputs and P outputs can have P² pairs. To amortize
 the cost of splitting work, the planner budgets about 24,576 rows of
 input per pair. It rounds up the square root of the input rows divided by
-that number. A small top-K uses the same budget to limit the number
-of streams it merges. The budget is a heuristic. A fused aggregate can
-subdivide its partitions internally.
+that number. The budget is a heuristic. A fused aggregate can
+subdivide its partitions internally. A top-K over a scan has no exchange,
+and reads on all cores. A [repeated query over files](#repeated-queries-over-files)
+is also timed with one partition per core, and keeps what is faster.
 
 The planner keeps at least 64 partitions when idle. Narrower plans can
 slow down decoding and processing wide rows, even on small inputs. An
@@ -204,18 +205,20 @@ that path. A nondefault `dynamic_scans_prior_rate` takes precedence over local r
 A change to either `dynamic_scans_cold_us` or
 `dynamic_scans_cold_percent` keeps the configured prices.
 
-## Repeated queries over files
+## Repeated queries
 
-A server keeps the optimized logical plan of a query that reads only files by their paths, such as
-`` parquet.`/data/*.parquet` `` or `read_parquet(...)`, when it runs for the second time, and takes
-it when an equal query comes again (`lakeserve.optimizer.keep_plans.enabled`, on by default). Over
-a view of a hundred columns that saves a few milliseconds a run. Sessions share a plan if they have
-the same user, settings, time zone and current database.
+A server keeps the optimized logical plan of a query that reads tables, or files by their paths,
+such as `` parquet.`/data/*.parquet` `` or `read_parquet(...)`, when it runs for the second time,
+and takes it when an equal query comes again (`lakeserve.optimizer.keep_plans.enabled`, on by
+default). Over a table of a hundred columns that saves a few milliseconds a run. Sessions share a
+plan if they have the same user, settings, time zone and current database.
 
-The rows are always those of the files as they are: each run reads the schema of the files again,
-plans anew if it is another, and lists the files itself. Plans that no query takes for ten minutes
-are dropped, and so are the least used past 32 MiB. A very large query, such as one with thousands
-of literals, is planned each time.
+The rows are always those of the tables and files as they are. Each run asks the catalog for the
+tables as its own session, which must have access to them, and plans anew if a commit changed one;
+`lakeserve.max_staleness_secs` applies as it does without a kept plan. It reads the schema of the
+files again, plans anew if it is another, and lists the files itself. Plans that no query takes for
+ten minutes are dropped, and so are the least used past 32 MiB. A very large query, such as one with
+thousands of literals, is planned each time.
 
 A single-process server also keeps the physical plan of such a query, from which each further run
 takes a copy of its own (`lakeserve.optimizer.keep_plans.physical`, on by default). It holds as long
@@ -224,9 +227,18 @@ added, replaced or removed, or a run taught the server more about the data, the 
 once more. A plan with an operator that cannot be copied, such as a scalar subquery, is planned
 each time.
 
+Such a query also finds out by itself how many partitions suit it, where the planner gives a
+[reduction](#parallelism) fewer than there are cores. While no other query runs, its runs take turns
+between the planner's number and one per core, twice each. It then keeps the planner's number
+unless one per core was at least 5% faster, and times the other way again every 32 runs. After a run
+with one per core failed, the query is not tried so again. `EXPLAIN` shows the planner's number.
+Setting `datafusion.execution.target_partitions`, or turning
+`lakeserve.optimizer.keep_plans.physical` off, makes every run use the same number.
+
 These queries are planned each time:
 
-- those that read a table, a view or a temporary view;
+- those that read a view, a temporary view or a metadata table such as `t.snapshots`;
+- those that read a table with storage credentials of its own or that its catalog vended;
 - those that call `now()`, `current_date`, `rand()` or another function whose value changes;
 - samples, `PIVOT`, recursive `WITH`, `IDENTIFIER(...)` and time travel;
 - those whose paths are URLs with a query or a password, which may be secret.

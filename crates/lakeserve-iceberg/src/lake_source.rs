@@ -10,6 +10,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -18,7 +19,8 @@ use datafusion::arrow::datatypes::{DataType, Field as ArrowField, Fields, Schema
 use datafusion::catalog::Session;
 use datafusion::common::{DataFusionError, Result, internal_err, not_impl_err, plan_err};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{LogicalPlan, TableSource};
+use datafusion::logical_expr::expr_rewriter::unnormalize_cols;
+use datafusion::logical_expr::{LogicalPlan, TableScan, TableSource};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use datafusion_expr::expr::Sort;
@@ -128,6 +130,36 @@ impl DataSource for IcebergLakeSource {
     ) -> Option<Arc<dyn TableSource>> {
         let source = source.downcast_ref::<IcebergTableSource>()?;
         Some(Arc::new(source.with_file_sample(sample)))
+    }
+
+    fn plans_alike(&self, a: &Arc<dyn TableSource>, b: &Arc<dyn TableSource>) -> bool {
+        match (
+            a.downcast_ref::<IcebergTableSource>(),
+            b.downcast_ref::<IcebergTableSource>(),
+        ) {
+            (Some(a), Some(b)) => a.plans_as(b),
+            _ => false,
+        }
+    }
+
+    async fn planned_files(
+        &self,
+        scan: &TableScan,
+        ctx: &dyn Session,
+    ) -> Result<Option<Arc<dyn Any + Send + Sync>>> {
+        let Some(source) = scan.source.downcast_ref::<IcebergTableSource>() else {
+            return Ok(None);
+        };
+        let kept = source
+            .scan()
+            .kept_files(
+                ctx,
+                scan.projection.as_ref(),
+                &unnormalize_cols(scan.filters.clone()),
+                scan.fetch,
+            )
+            .await?;
+        Ok(kept.map(|kept| kept as Arc<dyn Any + Send + Sync>))
     }
 
     async fn create_source(

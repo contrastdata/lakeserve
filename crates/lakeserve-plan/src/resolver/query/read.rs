@@ -33,7 +33,7 @@ use super::sample::SAMPLE_ROUNDING_EPSILON;
 use crate::error::{PlanError, PlanResult};
 use crate::function::{get_built_in_table_function, is_built_in_generator_function};
 use crate::resolver::PlanResolver;
-use crate::resolver::inputs::FileRead;
+use crate::resolver::inputs::{FileRead, TableRead};
 use crate::resolver::state::PlanResolverState;
 
 /// The table functions that read files, as DuckDB names them, and the data source each reads;
@@ -130,7 +130,7 @@ impl PlanResolver<'_> {
     /// Resolves a named table or view reference into a logical plan node.
     /// Looks up the name in the catalog and produces the appropriate plan
     /// depending on whether it's a table, view, or temporary view.
-    pub(super) async fn resolve_query_read_named_table(
+    pub(in crate::resolver) async fn resolve_query_read_named_table(
         &self,
         table: spec::ReadNamedTable,
         state: &mut PlanResolverState,
@@ -197,10 +197,6 @@ impl PlanResolver<'_> {
             };
         }
 
-        // What a catalog has under a name may change at any time.
-        if let Some(inputs) = &mut state.inputs {
-            inputs.others = true;
-        }
         let reference: Vec<String> = name.clone().into();
         let manager = self.ctx.extension::<CatalogManager>()?;
         let data_source_registry = self.ctx.extension::<DataSourceRegistry>()?;
@@ -294,6 +290,15 @@ impl PlanResolver<'_> {
             Err(_) if lake_relation.is_some() => state.register_relation_name(reference.clone()),
             Err(error) => return Err(error),
         };
+        // What a catalog has under a name may change at any time: a read of a table is recorded
+        // where its source is made, to be asked again. Nothing else is.
+        let recorded = matches!(status.kind, TableKind::Table { .. })
+            && lake_relation.is_none()
+            && temporal.is_none()
+            && sample.is_none();
+        if let Some(inputs) = &mut state.inputs {
+            inputs.others |= !recorded;
+        }
         let plan = match &status.kind {
             TableKind::Table {
                 columns,
@@ -326,6 +331,12 @@ impl PlanResolver<'_> {
                             .await?
                     }
                 };
+                let asked = state.inputs.is_some().then(|| spec::ReadNamedTable {
+                    name,
+                    temporal: None,
+                    sample: None,
+                    options: options.clone(),
+                });
                 // TODO: detect duplicated keys in each set of options
                 let options = vec![
                     OptionLayer::TablePropertyList {
@@ -387,6 +398,15 @@ impl PlanResolver<'_> {
                                     .create_source(&self.ctx.state(), info)
                                     .await?;
                                 state.insert_table_source(source_key, Arc::clone(&table_source));
+                                if let (Some(inputs), Some(asked)) = (&mut state.inputs, asked) {
+                                    let source = Arc::clone(&table_source);
+                                    inputs.tables.push(TableRead::new(
+                                        format.clone(),
+                                        asked,
+                                        location.as_deref(),
+                                        source,
+                                    ));
+                                }
                                 table_source
                             }
                         }

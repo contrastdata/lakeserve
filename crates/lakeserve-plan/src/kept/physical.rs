@@ -3,8 +3,13 @@
 //! What a query plans to depends on more than its logical plan: on the files that its scans list,
 //! and their statistics; on what the history answers; and on how many queries run, by which a
 //! reduction is sized. A plan is kept with all of these, and a run takes it only if they are the
-//! same again. What planning decides by the free memory it decides for each run, on the plan it
-//! gets from here (see `sized_plan`).
+//! same again. The files of a table are, for as long as its catalog has the same metadata for it,
+//! which each run asks before it takes the logical plan. What planning decides by the free memory
+//! it decides for each run, on the plan it gets from here (see `sized_plan`).
+//!
+//! A query that runs alone may be kept with two plans, of a reduction in the partitions that the
+//! planner's rule gives it and in one per core, to run in what takes less time (see
+//! [`WidthByTime`]).
 //!
 //! A kept plan never runs. Each run gets a copy with metrics, shared state and dynamic filters of
 //! its own (see [`renewed_plan`]), which reads its files as its own session does. Runs of one query
@@ -27,9 +32,11 @@ use datafusion_common::{Result, plan_err};
 use datafusion_expr::{LogicalPlan, TableScan};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::history::{CardinalityHistory, Consulted, PlanMode, consulting};
+use lakeserve_common_datafusion::logical_rewriter::rewriting;
 use lakeserve_common_datafusion::scan::{KeptParts, parquet_reader_factory};
 use lakeserve_common_datafusion::session::parallelism::{next_local_share, session_topology};
 use lakeserve_common_datafusion::session::topology::Deployment;
+use lakeserve_common_datafusion::session::width::{WidthByTime, WidthRun, sized};
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::row_fetch::RowFetchExec;
 use lakeserve_memory::{Tracked, detached};
@@ -52,6 +59,8 @@ pub(super) struct PhysicalKey {
     mode: Option<PlanMode>,
     /// The cores that the query has beside those that run.
     share: usize,
+    /// Whether its reductions have a partition per core whatever their rows: see [`WidthByTime`].
+    full: bool,
 }
 
 pub(super) fn cache() -> Cache<PhysicalKey, Arc<KeptPhysical>> {
@@ -70,12 +79,15 @@ pub(super) struct KeptPhysical {
     consulted: Consulted,
     /// The [`plan_fingerprint`] of the plan and of its copies, once one was asked for.
     fingerprint: Arc<OnceLock<u64>>,
+    /// Whether the partitions of the query's reductions are chosen by time: whether the planner's
+    /// rule lowers them, and the history plays no part in the plan.
+    sized: bool,
     bytes: u32,
 }
 
-/// The files that each scan of a query was planned with, as its data source tells them apart.
-/// They are held weakly, so that a kept plan does not keep them for others; no others can have
-/// their addresses meanwhile.
+/// The files that each scan of a query was planned with, as its data source tells them apart:
+/// none for a query of tables alone, whose files are those of their metadata. They are held weakly,
+/// so that a kept plan does not keep them for others; no others can have their addresses meanwhile.
 struct PlannedFiles(Vec<Weak<dyn Any + Send + Sync>>);
 
 impl fmt::Debug for PlannedFiles {
@@ -101,6 +113,7 @@ pub(crate) struct OfPlan {
     /// The number of the query, by which its physical plans are found.
     query: u64,
     fingerprint: OnceLock<u64>,
+    width: Arc<WidthByTime>,
     /// Whether a plan of the query had an operator that cannot be copied.
     cannot_be_copied: AtomicBool,
 }
@@ -111,6 +124,7 @@ impl Default for OfPlan {
         Self {
             query: QUERIES.fetch_add(1, Ordering::Relaxed),
             fingerprint: OnceLock::new(),
+            width: Arc::default(),
             cannot_be_copied: AtomicBool::new(false),
         }
     }
@@ -122,6 +136,8 @@ struct Taken {
     copy: Weak<dyn ExecutionPlan>,
     /// The [`plan_fingerprint`] that it shares with the kept plan.
     fingerprint: Arc<OnceLock<u64>>,
+    /// Whether it was planned with a partition per core, if that is chosen by time.
+    full: Option<bool>,
 }
 
 /// A query whose optimized logical plan is kept, to plan with the physical plans kept of it.
@@ -156,17 +172,30 @@ impl KeptQuery {
         }
     }
 
+    /// The run of `plan` that starts now, if its time tells in how many partitions the next runs
+    /// of the query are planned.
+    pub(crate) fn width_run(&self, plan: &Arc<dyn ExecutionPlan>) -> Option<WidthRun> {
+        let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let full = taken
+            .as_ref()
+            .filter(|taken| std::ptr::addr_eq(taken.copy.as_ptr(), Arc::as_ptr(plan)))?
+            .full?;
+        Some(self.plan.physical.width.start(full))
+    }
+
     /// `copy` of a kept plan with `fingerprint`, for this run in `state`.
     fn take(
         &self,
         state: &SessionState,
         copy: Arc<dyn ExecutionPlan>,
         fingerprint: &Arc<OnceLock<u64>>,
+        full: Option<bool>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let copy = read_by(state, copy)?;
         let taken = Taken {
             copy: Arc::downgrade(&copy),
             fingerprint: Arc::clone(fingerprint),
+            full,
         };
         *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = Some(taken);
         Ok(copy)
@@ -194,13 +223,18 @@ impl KeptQuery {
         if of_plan.cannot_be_copied.load(Ordering::Relaxed) {
             return anew().await;
         }
-        let Some(files) = self.files(state).await else {
+        let Some(files) = self.listed_files(state).await else {
             return anew().await;
         };
+        // Beside other queries a reduction has its share of the cores.
+        let idle = share == state.config().target_partitions();
+        let full = idle && of_plan.width.full();
+        let anew = || sized(full, anew());
         let key = |mode| PhysicalKey {
             query: of_plan.query,
             mode,
             share,
+            full,
         };
         let history = state.config().get_extension::<CardinalityHistory>();
         for key in [key(None), key(Some(mode))] {
@@ -212,18 +246,22 @@ impl KeptQuery {
                 && let Some(plan) = renewed_plan(&kept.plan)?
             {
                 if self.verify {
-                    verify(&kept.plan, &anew().await?)?;
+                    verify(&kept.plan, &anew().await.0?)?;
                 }
                 self.plans.copied.fetch_add(1, Ordering::Relaxed);
-                return self.take(state, plan, &kept.fingerprint);
+                let full = kept.sized.then_some(full);
+                return self.take(state, plan, &kept.fingerprint, full);
             }
         }
 
         // What is kept outlives the query, so it is allocated for none.
-        let (plan, consulted) = Tracked::detached(consulting(anew())).await;
+        let planning = rewriting(consulting(anew()));
+        let (((plan, lowered), consulted), planned_from) = Tracked::detached(planning).await;
         let plan = plan?;
         // The scans listed the files themselves, between the two listings here.
-        if self.files(state).await.as_ref() != Some(&files) {
+        if self.listed_files(state).await.as_ref() != Some(&files)
+            || !self.plans_tables_alike(state, &planned_from).await
+        {
             return Ok(plan);
         }
         // The copy leaves how its scans were read in parts to the later ones.
@@ -238,32 +276,66 @@ impl KeptQuery {
         };
         let bytes = size(&plan);
         let fingerprint = Arc::<OnceLock<u64>>::default();
+        // Without anything of the history, every mode plans as this one.
+        let any = mode == PlanMode::WithHistory && consulted.nothing_known();
+        let sized = any && idle && lowered;
+        if full && !sized {
+            // No run of this plan would be timed, to say that the rule's is faster by now.
+            of_plan.width.forget();
+        }
         if bytes <= MAX_PLAN_BYTES {
-            // Without anything of the history, every mode plans as this one.
-            let any = mode == PlanMode::WithHistory && consulted.nothing_known();
             detached(|| {
                 let kept = KeptPhysical {
                     plan,
                     files,
                     consulted,
                     fingerprint: Arc::clone(&fingerprint),
+                    sized,
                     bytes,
                 };
                 let key = key((!any).then_some(mode));
                 self.plans.physical.insert(key, Arc::new(kept));
             });
         }
-        self.take(state, copy, &fingerprint)
+        self.take(state, copy, &fingerprint, sized.then_some(full))
     }
 
-    /// The files that the scans of the query would read now; none if a data source cannot tell.
-    async fn files(&self, state: &SessionState) -> Option<PlannedFiles> {
+    /// The files that the scans of a query that reads files by their paths would read now; none if a
+    /// data source cannot tell.
+    async fn listed_files(&self, state: &SessionState) -> Option<PlannedFiles> {
+        if self.plan.inputs.files.is_empty() {
+            return Some(PlannedFiles(vec![]));
+        }
+        self.files(state, &self.plan.plan).await
+    }
+
+    /// Whether planning a query of tables alone again would read their files as it did when it
+    /// made the logical plans `planned_from`: what it adds to the scans there, as the order of the
+    /// first rows that a query takes, says which files they read.
+    async fn plans_tables_alike(&self, state: &SessionState, planned_from: &[LogicalPlan]) -> bool {
+        if !self.plan.inputs.files.is_empty() {
+            return true;
+        }
+        let [plan] = planned_from else {
+            return false;
+        };
+        self.files(state, plan).await.is_some()
+    }
+
+    /// The files that the scans of `plan` would read now; none if a data source cannot tell.
+    async fn files(&self, state: &SessionState, plan: &LogicalPlan) -> Option<PlannedFiles> {
         let registry = state.extension::<DataSourceRegistry>().ok()?;
         let mut files = vec![];
-        for scan in scans(&self.plan.plan) {
-            let mut reads = self.plan.files.iter();
-            let read = reads.find(|read| Arc::ptr_eq(read.source(), &scan.source))?;
-            let planned = read.planned_files(&registry, &scan, state).await?;
+        for scan in scans(plan) {
+            let inputs = &self.plan.inputs;
+            let Some(planned) = inputs.planned_files(&registry, &scan, state).await else {
+                log::debug!(
+                    "no physical plan of a repeated query is kept, whose scan of {} may be planned \
+                     otherwise the next time",
+                    scan.table_name
+                );
+                return None;
+            };
             files.push(Arc::downgrade(&planned));
         }
         Some(PlannedFiles(files))

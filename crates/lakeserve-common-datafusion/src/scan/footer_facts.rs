@@ -3,8 +3,10 @@
 //! again.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
+use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::file::metadata::ParquetMetaData;
 
 use super::row_group_bounds::{FileClusteredColumns, clustered_columns};
@@ -21,6 +23,23 @@ pub(super) struct FooterFacts {
     pub scan_metadata: Option<ParquetScanMetadata>,
     /// The columns whose bounds tell the file's row groups apart.
     pub clustered: Option<FileClusteredColumns>,
+    /// The Arrow schema the file is read as, derived when first asked for.
+    schema: OnceLock<Option<SchemaRef>>,
+}
+
+/// The schema that the file with metadata `footer`, of `size` bytes, is read as, derived once
+/// while the footer is cached: for a file of many columns that takes longer than what planning
+/// looks up in it.
+pub fn file_schema(footer: &Arc<ParquetMetaData>, size: u64) -> Option<SchemaRef> {
+    let derive = || {
+        let file = footer.file_metadata();
+        let schema = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata());
+        schema.ok().map(Arc::new)
+    };
+    footer_facts(footer, size)
+        .schema
+        .get_or_init(derive)
+        .clone()
 }
 
 /// The facts of a footer, with a weak reference to it: the entry of a footer is found only while
@@ -54,6 +73,7 @@ pub(super) fn footer_facts(footer: &Arc<ParquetMetaData>, size: u64) -> Arc<Foot
         field_ids: FileFieldIds::of(footer),
         scan_metadata: scan_metadata(footer, None),
         clustered: clustered_columns(footer),
+        schema: OnceLock::new(),
     });
     let mut kept = FACTS.lock().unwrap_or_else(PoisonError::into_inner);
     if kept.len() >= KEPT {

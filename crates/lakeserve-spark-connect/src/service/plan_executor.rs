@@ -258,19 +258,23 @@ async fn handle_execute_plan(
             }
             let run_ctx = request_ctx.as_ref().unwrap_or(ctx);
             // A run that fails for memory runs again on the plan made then, from what it saw.
-            let (plan, replan, scope, validation) = plan_statement(run_ctx, plan).await?;
+            let (plan, replan, scope, timing) = plan_statement(run_ctx, plan).await?;
             let span = Span::enter_with_parent("JobRunner::execute", &span);
             // The runner decides what to evaluate first, prune and distribute by the estimates
             // the query was planned with.
             let stream = scope
                 .run(service.runner().execute_replannable(run_ctx, plan, replan))
                 .in_span(span)
-                .await?;
-            // A query's run is timed for the history to keep what plans it faster.
-            Ok(match validation {
-                Some(validation) if query => timed(stream, validation),
-                _ => stream,
-            })
+                .await;
+            // A query's run is timed, to keep what plans it faster.
+            match (stream, timing.filter(|_| query)) {
+                (Ok(stream), Some(run)) => Ok(timed(stream, run)),
+                (Err(error), Some(run)) => {
+                    run.failed();
+                    Err(error.into())
+                }
+                (stream, None) => Ok(stream?),
+            }
         })
         .await?;
     registration.ran = true;

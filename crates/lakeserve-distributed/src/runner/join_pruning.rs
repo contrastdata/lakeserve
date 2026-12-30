@@ -40,8 +40,8 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::logical_expr::Operator;
+use datafusion::object_store::path::Path;
 use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, KeySetExpr, lit,
 };
@@ -60,8 +60,8 @@ use futures::StreamExt;
 use lakeserve_common_datafusion::fingerprint::fingerprint_in;
 use lakeserve_common_datafusion::input_file::is_volatile;
 use lakeserve_common_datafusion::scan::{
-    FileBucket, FileBuckets, ParquetScanMetadata, bounds_tell_units_apart, parquet_scan,
-    unit_bounds,
+    FileBucket, FileBuckets, ParquetScanMetadata, bounds_tell_units_apart, file_schema,
+    parquet_scan, unit_bounds,
 };
 use lakeserve_common_datafusion::schema_evolution::{file_field_of, widens_exactly};
 use lakeserve_common_datafusion::session::topology::PlacementClass;
@@ -1075,7 +1075,7 @@ pub(crate) struct RowGroupBounds<'a> {
     cache: &'a FileMetadataCache,
     /// The bounds of each row group of a file's column, by file and table column; `None` where
     /// the footer is not cached or the column's type in the file differs.
-    files: HashMap<(String, usize), Option<FileRowGroupBounds>>,
+    files: HashMap<Path, Vec<(usize, Option<FileRowGroupBounds>)>>,
 }
 
 impl<'a> RowGroupBounds<'a> {
@@ -1124,15 +1124,15 @@ impl<'a> RowGroupBounds<'a> {
         column: usize,
         groups: usize,
     ) -> Option<FileRowGroupBounds> {
-        let key = (unit.object_meta.location.to_string(), column);
-        match self.files.get(&key) {
-            Some(bounds) => bounds.clone(),
-            None => {
-                let bounds = self.file_bounds(config, unit, column, groups);
-                self.files.insert(key, bounds.clone());
-                bounds
-            }
+        let location = &unit.object_meta.location;
+        let found = self.files.get(location);
+        if let Some((_, bounds)) = found.and_then(|file| file.iter().find(|(c, _)| *c == column)) {
+            return bounds.clone();
         }
+        let bounds = self.file_bounds(config, unit, column, groups);
+        let file = self.files.entry(location.clone()).or_default();
+        file.push((column, bounds.clone()));
+        bounds
     }
 
     fn file_bounds(
@@ -1155,8 +1155,7 @@ impl<'a> RowGroupBounds<'a> {
             return None;
         }
         let metadata = footer.file_metadata();
-        let file_schema =
-            parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata()).ok()?;
+        let file_schema = file_schema(footer, unit.object_meta.size)?;
         let table_schema = config.file_source.table_schema().table_schema();
         let field = table_schema.fields().get(column)?;
         // The file's column as the scan reads it, whose bounds, in the table's type, are still
