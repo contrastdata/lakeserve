@@ -75,14 +75,15 @@ impl LocalParallelism {
 const MIN_IDLE_PARTITIONS: usize = 64;
 // When queries compete for the same cores, leave some slack for skew.
 const MIN_BUSY_PARTITIONS: usize = 32;
-const BATCHES_PER_PAIR: usize = 3;
+/// Input rows that pay for a pair of an exchange.
+const ROWS_PER_PAIR: usize = 3 * 8192;
 
 /// An ordinary exchange can open P² input/output pairs. Use that as a
 /// budget for fan-out, not a prediction of tasks (a fused aggregate can
 /// subdivide its partitions).
-fn target(rows: usize, batch_size: usize) -> usize {
-    // ceil(sqrt(rows / (batch_size * BATCHES_PER_PAIR))) without overflow.
-    let pairs = rows.saturating_sub(1) / batch_size / BATCHES_PER_PAIR;
+fn target(rows: usize) -> usize {
+    // ceil(sqrt(rows / ROWS_PER_PAIR)) without overflow.
+    let pairs = rows.saturating_sub(1) / ROWS_PER_PAIR;
     (pairs.isqrt() + 1).max(MIN_IDLE_PARTITIONS)
 }
 
@@ -275,7 +276,7 @@ pub(super) fn scan_target(
     if visited == TreeNodeRecursion::Stop || !reduces || rows == 0 {
         return None;
     }
-    let width = target(rows, config.execution.batch_size.get()).min(planned);
+    let width = target(rows).min(planned);
     (width < maximum).then_some(width)
 }
 
@@ -572,19 +573,22 @@ mod tests {
         }
         small.execution.target_partitions = 128;
         assert_eq!(scan_target(&plan, &small, false), Some(64));
-        assert_eq!(target(usize::MAX, 1), (usize::MAX / 3).isqrt() + 1);
         Ok(())
     }
 
     #[test]
-    fn input_size_and_batch_budget_have_no_fixed_ceiling() -> Result<()> {
+    fn input_size_alone_sets_the_width_without_a_ceiling() -> Result<()> {
         let mut cfg = config();
         let plan = grouped(scan(Precision::Exact(100_000_000), 100))?;
-        cfg.execution.batch_size = datafusion::common::config::ConfigNonZeroUsize::try_new(2048)?;
-        assert_eq!(scan_target(&plan, &cfg, false), Some(128));
-        cfg.execution.batch_size = datafusion::common::config::ConfigNonZeroUsize::try_new(1)?;
-        assert_eq!(scan_target(&plan, &cfg, false), None);
-        let mut cfg = config();
+        let larger = grouped(scan(Precision::Exact(400_000_000), 100))?;
+        let largest = grouped(scan(Precision::Exact(1_000_000_000), 100))?;
+        for batch_size in [2048, 8192, 16384] {
+            cfg.execution.batch_size =
+                datafusion::common::config::ConfigNonZeroUsize::try_new(batch_size)?;
+            assert_eq!(scan_target(&plan, &cfg, false), Some(64));
+            assert_eq!(scan_target(&larger, &cfg, false), Some(128));
+            assert_eq!(scan_target(&largest, &cfg, false), None);
+        }
         cfg.optimizer.repartition_file_scans = false;
         assert_eq!(scan_target(&plan, &cfg, false), None);
         cfg.optimizer.repartition_file_scans = true;
@@ -593,9 +597,10 @@ mod tests {
         cfg.execution
             .use_row_number_estimates_to_optimize_partitioning = true;
         assert_eq!(scan_target(&estimate, &cfg, false), Some(64));
-        assert_eq!(target(64 * 64 * 3 * 8192, 8192), 64);
-        assert_eq!(target(64 * 64 * 3 * 8192 + 1, 8192), 65);
-        assert_eq!(target(usize::MAX, usize::MAX), 64);
+        assert_eq!(target(64 * 64 * ROWS_PER_PAIR), 64);
+        assert_eq!(target(64 * 64 * ROWS_PER_PAIR + 1), 65);
+        assert_eq!(target(usize::MAX), (usize::MAX / ROWS_PER_PAIR).isqrt() + 1);
+        assert_eq!(target(0), 64);
         Ok(())
     }
 

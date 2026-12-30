@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- `execution.batch_size` is 16,384 rows by default, not 8,192. Scans and aggregations spend less
+  time on each batch. `datafusion.execution.batch_size` sets it for a session, as before. The
+  number of partitions that the planner picks for a grouping on a large server now depends on the
+  rows it reads alone, and stays as it was with the old default.
+
 - A server that holds at most three quarters of its memory budget returns freed memory to the
   operating system every ten seconds rather than every half second. Queries in quick
   succession no longer fault the same memory in again. Its resident memory can stay up to ten
