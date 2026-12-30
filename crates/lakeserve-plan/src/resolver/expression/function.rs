@@ -21,8 +21,8 @@ use crate::function::common::{
     AggFunction, AggFunctionBuilder, AggFunctionInput, FunctionContextInput, ScalarFunctionInput,
 };
 use crate::function::{
-    get_built_in_aggregate_function, get_built_in_function, is_higher_order_function,
-    unknown_function_error,
+    cast_function_type, get_built_in_aggregate_function, get_built_in_function,
+    is_higher_order_function, unknown_function_error,
 };
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
@@ -119,7 +119,26 @@ impl PlanResolver<'_> {
         // function of the same name. Registering functions belongs to Python UDF support, which
         // is a work in progress and not reachable from any public API (see
         // `lakeserve_common::unsupported`), so only internal callers register them.
-        let func = match catalog_manager.get_function(&canonical_function_name)? {
+        let registered = catalog_manager.get_function(&canonical_function_name)?;
+        if registered.is_none()
+            && let Some(cast_to_type) = cast_function_type(&canonical_function_name)
+        {
+            if is_distinct || ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
+                return Err(PlanError::invalid("invalid scalar function clause"));
+            }
+            let cast_to_type = self.resolve_data_type(&cast_to_type, state)?;
+            let expr = self.cast_value(
+                arguments.one()?,
+                cast_to_type,
+                None,
+                false,
+                self.config.ansi_mode,
+                schema,
+            )?;
+            // Spark names the column after the argument.
+            return Ok(NamedExpr::new(argument_display_names, expr));
+        }
+        let func = match registered {
             Some(udf) => {
                 if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
                     return Err(PlanError::invalid("invalid scalar function clause"));

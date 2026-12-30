@@ -36,6 +36,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   null counts in its files' footers. Set `optimizer.enable_single_distinct_to_group_by
   = false` to disable the rewrite.
 
+- `int(x)`, `string(x)`, `timestamp(x)` and the other functions named after a type convert as `CAST`
+  does, as in Spark. `bigint` and `double` of a TIMESTAMP are seconds, not microseconds. `timestamp`
+  returns a TIMESTAMP, and takes a number as seconds. `string` writes a DOUBLE, an array, a map and a
+  struct as `CAST` writes them. With ANSI mode off, a value that does not convert is NULL instead of
+  an error. `date` and `binary` of a number are refused. The column is named after the argument, `x`
+  and not `int(x)`, so that a query which refers to the old name needs an alias.
+
 - [Adaptive inserts](docs/ingest.md#writing-files-before-publishing) are on by
   default. Repeated bursts can commit sooner. Two full writers can share a
   snapshot when observed file sizes and publication costs justify it. This can
