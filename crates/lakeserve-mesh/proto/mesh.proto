@@ -35,6 +35,10 @@ message Register {
 
 message Registered {
   uint64 membership_version = 1;
+  // Whether the coordinator answers BlockReads, on connections of their own to its mesh port, with
+  // the slices of small reads that its block cache holds, such as the footers it planned with.
+  // Absent from coordinators that do not, which end such a connection.
+  bool serves_slices = 2;
 }
 
 message Heartbeat {

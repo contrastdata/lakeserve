@@ -270,6 +270,16 @@ impl Metrics {
                 peers.refused_late,
             ),
             (
+                "lakeserve_block_cache_peer_slice_reads_total",
+                "Of the reads asked of other servers' caches, those of footers, page indexes and other small reads.",
+                peers.slice_reads,
+            ),
+            (
+                "lakeserve_block_cache_peer_slice_held_reads_total",
+                "Of those, reads that the server asked held, answered before object storage was asked.",
+                peers.slice_held_reads,
+            ),
+            (
                 "lakeserve_memory_reclaims_total",
                 "Times the server took memory back from operators by having them spill.",
                 self.pool.reclaim_counters().0,

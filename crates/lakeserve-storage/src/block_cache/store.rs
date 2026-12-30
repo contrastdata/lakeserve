@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::{Bytes, BytesMut};
-use futures::StreamExt;
 use futures::future::{Either, try_join_all};
 use futures::stream::{self, BoxStream};
+use futures::{FutureExt, StreamExt};
 use lakeserve_common_datafusion::scan::{ProbeCache, ProbeRead};
 use lakeserve_memory::{Charged, Tracked};
 pub use lakeserve_object_store::CacheFill;
@@ -25,7 +25,7 @@ use super::completion::Partial;
 use super::fetch::{FetchFor, Started};
 use super::files::{BeyondEnd, Block, BlockFiles, Piece, ReadError, Reading};
 use super::meta::{Object, decode_meta};
-use super::peers::{PeerCounters, PeerStatus};
+use super::peers::{PeerCounters, PeerNotHeld, PeerStatus};
 use super::pread::PiecesRead;
 use super::write_through::StagedUpload;
 use super::{
@@ -79,6 +79,9 @@ pub struct BlockCacheObjectStore {
     pub(super) peers: bool,
     /// Whether the reader is fetching selected rows. See [`Self::for_selected_rows`].
     pub(super) selective: bool,
+    /// The file that the reads are of, as the plan of a scan knows it: the first read of it may
+    /// ask a peer. See [`Self::of_planned_file`].
+    pub(super) planned: Option<Arc<ObjectMeta>>,
     /// Probes learning an object's version, shared by readers of this store.
     pub(super) learning: Arc<ColdProbes>,
 }
@@ -144,6 +147,8 @@ pub(super) struct Learned {
     unit: Unit,
     first: u64,
     bytes: Vec<Bytes>,
+    /// Where the request was answered.
+    tier: super::Tier,
 }
 
 impl Learned {
@@ -230,6 +235,7 @@ impl BlockCacheObjectStore {
             fill: true,
             peers: true,
             selective: false,
+            planned: None,
             learning: Arc::default(),
         }
     }
@@ -327,8 +333,115 @@ impl BlockCacheObjectStore {
             return Err(changed(location));
         }
         let store = self.without_peers();
+        self.served_to_peer(async {
+            let read = store.read_ranges(location, std::slice::from_ref(&range));
+            let read = read.await?;
+            // The version the read found, which a read that learned the object learned.
+            if !self
+                .cache
+                .known(&key)
+                .is_some_and(|object| is_version(&object))
+            {
+                return Err(changed(location));
+            }
+            Ok(read.into_iter().next().unwrap_or_default())
+        })
+        .await
+    }
+
+    /// How this cache answers a peer's read of `range` of the object under `location`, at the
+    /// version of `size` and `e_tag`, if it serves only the slices of small reads that it holds,
+    /// as a coordinator serves the footers it planned with: with them, by declining, or as
+    /// fetching what it does not hold as slices of that version, which it never does for a peer.
+    /// The permit is as [`Self::peer_status`]'s.
+    pub fn slice_status(
+        &self,
+        location: &Path,
+        size: u64,
+        e_tag: Option<&str>,
+        range: &Range<u64>,
+    ) -> (PeerStatus, Option<PeerPermit>) {
+        let Some(files) = &self.cache.files else {
+            return (PeerStatus::Unable, None);
+        };
+        let slices = serving_slices(&self.cache, range);
+        let Ok(permit) = Arc::clone(&self.cache.peer_serving).try_acquire_many_owned(slices) else {
+            return (PeerStatus::Busy, None);
+        };
+        let held = !range.is_empty()
+            && range.end <= size
+            && (self.cache.known(&self.location_key(location))).is_some_and(|object| {
+                object.matches_version(size, e_tag)
+                    && Unit::Slice
+                        .of(range)
+                        .all(|n| files.contains(Unit::Slice.key(&object.key, n)))
+            });
+        let status = match held {
+            true => PeerStatus::Held,
+            false => PeerStatus::Fetching,
+        };
+        (status, Some(PeerPermit { _held: permit }))
+    }
+
+    /// The entity tag of the version of the object under `location` that this server's reads
+    /// know, for a peer that knows none.
+    pub fn known_e_tag(&self, location: &Path) -> Option<String> {
+        let object = self.cache.known(&self.location_key(location))?;
+        object.meta.e_tag.clone()
+    }
+
+    /// Reads `range` of `location`, at the version of `size` and `e_tag`, for a peer from the
+    /// slices of small reads that this server holds, as [`Self::slice_status`] found them. Fails if
+    /// it holds them no longer, without a request to the store.
+    pub async fn read_slices_for_peer(
+        &self,
+        location: &Path,
+        size: u64,
+        e_tag: Option<&str>,
+        range: Range<u64>,
+        _serving: &PeerPermit,
+    ) -> Result<Bytes> {
+        let gone = || {
+            cache_error(std::io::Error::other(
+                "the slices are no longer cached here",
+            ))
+        };
+        let files = self.cache.files.as_ref().ok_or_else(gone)?;
+        let object = (self.cache.known(&self.location_key(location)))
+            .filter(|object| object.matches_version(size, e_tag))
+            .ok_or_else(gone)?;
+        let pieces = Unit::Slice
+            .of(&range)
+            .map(|n| {
+                Some(Piece {
+                    block: self.find(files, Unit::Slice.key(&object.key, n))?,
+                    range: Unit::Slice.within(n, &range),
+                    unit: Unit::Slice,
+                    n,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(gone)?;
+        self.served_to_peer(async move {
+            match files.read(PiecesRead::new(pieces)).await {
+                Ok(bytes) => Ok(bytes),
+                Err(ReadError::Lost { read, at }) => {
+                    let (unit, n) = read.unit(at);
+                    if let Block::File(file) = read.block(at) {
+                        files.forget(unit.key(&object.key, n), file.generation);
+                    }
+                    Err(gone())
+                }
+                Err(ReadError::Short) => Err(out_of_range(location, &range)),
+                Err(ReadError::Failed(e)) => Err(cache_error(e)),
+            }
+        })
+        .await
+    }
+
+    /// `read`, for a peer, counted among those served once it succeeds.
+    async fn served_to_peer(&self, read: impl Future<Output = Result<Bytes>>) -> Result<Bytes> {
         let begun = std::time::Instant::now();
-        let read = store.read_ranges(location, std::slice::from_ref(&range));
         // A future can resume on another thread. Measure each poll on its own
         // thread, excluding time asleep waiting for a disk read or S3.
         #[cfg(target_os = "linux")]
@@ -350,19 +463,22 @@ impl BlockCacheObjectStore {
         #[cfg(not(target_os = "linux"))]
         let read = read.await?;
         let took = begun.elapsed().as_micros() as u64;
-        // The version the read found, which a read that learned the object learned.
-        if !self
-            .cache
-            .known(&key)
-            .is_some_and(|object| is_version(&object))
-        {
-            return Err(changed(location));
-        }
-        let bytes = read.into_iter().next().unwrap_or_default();
         PeerCounters::add(&self.cache.peer.served, 1);
-        PeerCounters::add(&self.cache.peer.served_bytes, bytes.len() as u64);
+        PeerCounters::add(&self.cache.peer.served_bytes, read.len() as u64);
         PeerCounters::add(&self.cache.peer.served_micros, took);
-        Ok(bytes)
+        Ok(read)
+    }
+
+    /// This store, through the same cache, for reads of the file of `meta`, as the plan of a scan
+    /// knows it. The store tells the version of a file that the cache does not know with the
+    /// first bytes read of it; a planned file's size is known before, so its first read of
+    /// metadata can ask a peer, which checks it.
+    pub(crate) fn of_planned_file(&self, meta: &ObjectMeta) -> Self {
+        Self {
+            planned: (self.peers && self.cache.peers.get().is_some())
+                .then(|| Arc::new(meta.clone())),
+            ..self.clone()
+        }
     }
 
     /// This store, through the same cache, with reads that do not fill it.
@@ -628,8 +744,14 @@ impl BlockCacheObjectStore {
             }
         };
         let size = unit.size();
+        let units = first * size..(last + 1) * size;
+        if unit == Unit::Slice
+            && let Some(learned) = self.learn_from_peer(files, location, units.clone()).await
+        {
+            return Ok(learned);
+        }
         let options = GetOptions {
-            range: Some(GetRange::Bounded(first * size..(last + 1) * size)),
+            range: Some(GetRange::Bounded(units)),
             ..Default::default()
         };
         let result = self.inner.get_opts(location, options).await?;
@@ -641,11 +763,77 @@ impl BlockCacheObjectStore {
         if !object.is_version_of(&meta) {
             return Err(changed(location));
         }
-        let bytes = (fetched.chunks(size as usize))
+        let learned = self.keep_learned(files, &object, unit, first, fetched, super::Tier::Store);
+        Ok((object, Some(learned)))
+    }
+
+    /// Learns the object under `location` from a peer that holds the slices of `units` of it: a
+    /// scan's plan gave its size, which the peer checks, and the peer its entity tag, for the reads
+    /// of the store that follow to be of the same version. `None` if the plan did not, or no peer is
+    /// known to hold them, answers with them, or knows their tag: the store then tells the version.
+    async fn learn_from_peer(
+        &self,
+        files: &Arc<BlockFiles>,
+        location: &Path,
+        units: Range<u64>,
+    ) -> Option<(Arc<Object>, Option<Learned>)> {
+        let meta = (self.planned.as_deref()).filter(|meta| meta.location == *location)?;
+        let key = self.location_key(location);
+        // Not yet the version that reads know: a peer that does not hold it changes nothing.
+        let object = Arc::new(Object::new(key.clone(), meta.clone()));
+        let read = self.peer_read(location, &object, units.clone(), true)?;
+        let tagged = meta.e_tag.is_some();
+        let answer = read.answer.map(move |answer| match answer {
+            Ok(answer) if !tagged && answer.e_tag.is_none() => Err(PeerNotHeld.into()),
+            answer => answer,
+        });
+        let (start, bytes) = (units.start, units.end - units.start);
+        let permits = (bytes.div_ceil(SLICE_SIZE) as usize)
+            .min(self.cache.fetch_concurrency * PERMITS_PER_BLOCK) as u32;
+        // A task of its own, as others wait for the share of reads from peers that it holds: the
+        // reader may not be polled until those others have finished.
+        let (store, path) = (self.clone(), location.clone());
+        let fetched = self.cache.runtime.spawn(async move {
+            let fetched =
+                store.fetch_from_peer(&path, &object, start, bytes, permits, answer.boxed(), true);
+            fetched.await
+        });
+        let (fetched, tier, e_tag) = fetched.await.ok()?.ok()?;
+        let meta = ObjectMeta {
+            e_tag: e_tag.or_else(|| meta.e_tag.clone()),
+            ..meta.clone()
+        };
+        let object = self.cache.remember(&key, &meta);
+        // Another read learned the object at another version meanwhile.
+        if !object.is_version_of(&meta) {
+            return None;
+        }
+        if self.fill && !matches!(tier, super::Tier::Store) {
+            PeerCounters::add(&self.cache.peer.admitted_bytes, fetched.len() as u64);
+        }
+        // A copy of its own, so that the cache does not hold the connection's buffer.
+        let fetched = Bytes::copy_from_slice(&fetched);
+        let first = start / SLICE_SIZE;
+        let learned = self.keep_learned(files, &object, Unit::Slice, first, fetched, tier);
+        Some((object, Some(learned)))
+    }
+
+    /// The units of kind `unit` from `first` on that `fetched` holds of `object`, kept if reads
+    /// fill the cache.
+    fn keep_learned(
+        &self,
+        files: &Arc<BlockFiles>,
+        object: &Object,
+        unit: Unit,
+        first: u64,
+        fetched: Bytes,
+        tier: super::Tier,
+    ) -> Learned {
+        let bytes = (fetched.chunks(unit.size() as usize))
             .map(|chunk| fetched.slice_ref(chunk))
             .collect::<Vec<_>>();
         if self.fill {
-            keep_meta(files, &object);
+            keep_meta(files, object);
             for (n, bytes) in (first..).zip(&bytes) {
                 let id = unit.key(&object.key, n);
                 if !files.contains(id) && !lock(&self.cache.fetching).contains_key(&id) {
@@ -653,8 +841,12 @@ impl BlockCacheObjectStore {
                 }
             }
         }
-        let learned = Learned { unit, first, bytes };
-        Ok((object, Some(learned)))
+        Learned {
+            unit,
+            first,
+            bytes,
+            tier,
+        }
     }
 
     /// The pieces of the units that a read of `range` through `unit` takes, fetching those that
@@ -1196,8 +1388,9 @@ impl BlockCacheObjectStore {
         n: u64,
         learned: Option<&Learned>,
     ) -> Option<Block> {
-        match learned.and_then(|learned| learned.get(unit, n)) {
-            Some(bytes) => Some(Block::Fetched(bytes.clone(), super::Tier::Store)),
+        let learned = learned.and_then(|learned| Some((learned.get(unit, n)?, learned.tier)));
+        match learned {
+            Some((bytes, tier)) => Some(Block::Fetched(bytes.clone(), tier)),
             None => self.find(files, unit.key(&object.key, n)),
         }
     }
@@ -1647,10 +1840,20 @@ impl BlockCacheObjectStore {
         Ok((object, bytes))
     }
 
-    /// Forgets `known` if a request for a part of it failed because it changed.
+    /// Forgets `known` if a request for a part of it failed because it changed. A planned file is
+    /// then learned again from the store: the peer that planned with its footer may still hold that
+    /// of the version it replaced, and name it to the next reader.
     pub(super) fn failed(&self, known: Option<&Object>, e: &object_store::Error) {
         if let (Some(known), object_store::Error::Precondition { .. }) = (known, e) {
             self.cache.forget(known);
+            if let Some(planned) = &self.planned {
+                let (store, location) = (self.clone(), planned.location.clone());
+                self.cache.runtime.spawn(async move {
+                    if let Ok(meta) = store.inner.head(&location).await {
+                        store.cache.observe(&store.location_key(&location), &meta);
+                    }
+                });
+            }
         }
     }
 

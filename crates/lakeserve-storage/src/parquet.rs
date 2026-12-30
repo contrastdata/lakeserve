@@ -240,6 +240,7 @@ impl ParquetFileReaderFactory for PrefetchingReaderFactory {
         let object_meta = partitioned_file.object_meta.clone();
         let store = Arc::new(
             self.store_for(&partitioned_file)
+                .of_planned_file(&object_meta)
                 .with_metrics(metrics, partition_index),
         );
         let inner = ParquetFileReader::new(file_metrics, store.clone(), partitioned_file)

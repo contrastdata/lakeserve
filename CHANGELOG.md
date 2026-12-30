@@ -764,6 +764,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A query that grows after another one freed memory gets that memory at once. On a server at its memory
   budget, its first operator to grow could return all of it to the operating system first, while
   the query waited: about 0.4 seconds on a server with 20 GiB, for queries that take 0.15.
+- A worker that opens a file for the first time takes its footer from the coordinator that planned
+  the scan, if that still holds it in its disk block cache, rather than from object storage
+  (`lakeserve.distributed.peer_cache_reads`). It takes what the coordinator does not hold, or does
+  not send in time, from object storage as before, and the coordinator fetches nothing for it.
+  First runs of TPC-DS at scale 10 on two workers took 10% less time with rows near date order, 14%
+  less with rows in date order and 6% less for the median query with rows in no order, against a
+  store that answers in 30 ms. Workers use this only with coordinators of this version on.
 - A server that runs short of memory gets back the empty memory that its idle threads kept, rather
   than count it against queries. On workers with 2 GiB, large joins and aggregates spill less.
 - A repeated query over an Iceberg table with filters on two or more columns that it does not return

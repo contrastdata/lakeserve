@@ -4162,9 +4162,50 @@ struct TestPeer {
     reads: std::sync::atomic::AtomicU64,
     /// Whether the reader keeps what it reads at once, as of ranges it owns.
     keep: std::sync::atomic::AtomicBool,
+    /// The reads of slices asked of it, once it serves those it holds as a coordinator does, and
+    /// the entity tag it names their version by.
+    slice_reads: std::sync::atomic::AtomicU64,
+    serves_slices: std::sync::atomic::AtomicBool,
+    names_tag: std::sync::atomic::AtomicBool,
 }
 
 impl PeerReads for TestPeer {
+    fn read_slice(&self, read: PeerRead) -> Option<PeerReply> {
+        use futures::FutureExt;
+        if !self.serves_slices.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.slice_reads.fetch_add(1, Ordering::Relaxed);
+        let (owner, answer) = (self.owner.clone(), self.answer);
+        let names_tag = self.names_tag.load(Ordering::Relaxed);
+        Some(PeerReply {
+            keep: true,
+            answer: async move {
+                let (location, size) = (read.location, read.size);
+                let e_tag = read.e_tag.as_deref();
+                let status = owner.slice_status(&location, size, e_tag, &read.range);
+                let (super::PeerStatus::Held, Some(serving)) = status else {
+                    return Err(Box::new(super::PeerNotHeld) as super::PeerReadError);
+                };
+                let known = owner.known_e_tag(&location).filter(|_| names_tag);
+                let bytes = async move {
+                    if answer == PeerAnswer::Slow {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                    let read =
+                        owner.read_slices_for_peer(&location, size, None, read.range, &serving);
+                    Ok(read.await?)
+                };
+                Ok(super::PeerAnswer {
+                    held: true,
+                    e_tag: known,
+                    bytes: bytes.boxed(),
+                })
+            }
+            .boxed(),
+        })
+    }
+
     fn read(&self, read: PeerRead) -> Option<PeerReply> {
         use futures::FutureExt;
         self.reads.fetch_add(1, Ordering::Relaxed);
@@ -4206,6 +4247,7 @@ impl PeerReads for TestPeer {
                 };
                 Ok(super::PeerAnswer {
                     held,
+                    e_tag: None,
                     bytes: bytes.boxed(),
                 })
             }
@@ -4238,6 +4280,9 @@ async fn store_with_peer(
         answer,
         reads: Default::default(),
         keep: Default::default(),
+        slice_reads: Default::default(),
+        serves_slices: Default::default(),
+        names_tag: true.into(),
     });
     store.cache.read_peers_through(Arc::clone(&peer) as _);
     (store, data, peer, counters, dir)
@@ -4632,5 +4677,227 @@ fn a_reader_can_take_its_first_block_from_a_peer_before_it_knows_the_tag() {
         assert_eq!(store.requests(), 0);
         assert_eq!(gets(&owner_requests), before);
         assert_eq!(store.cache.peer_read_stats().read_bytes, BLOCK_SIZE);
+    })
+}
+
+/// The first read of a planned file through a cache with a peer that serves the slices it holds:
+/// the last bytes of an object of two blocks and a bit, of which the plan gave the size alone.
+/// The peer planned with them if `planned`.
+struct FirstRead {
+    store: TestStore,
+    data: Vec<u8>,
+    peer: Arc<TestPeer>,
+    peer_requests: Arc<ObjectStoreCounters>,
+    reader: BlockCacheObjectStore,
+    range: Range<u64>,
+    _dir: TempDir,
+}
+
+impl FirstRead {
+    async fn new(answer: PeerAnswer, planned: bool) -> Self {
+        let size = 2 * BLOCK_SIZE as usize + 100_000;
+        let (store, data, peer, peer_requests, dir) = store_with_peer(size, answer).await;
+        peer.serves_slices.store(true, Ordering::Relaxed);
+        let (path, size) = (Path::from("f"), size as u64);
+        let range = size - 1000..size;
+        if planned {
+            peer.owner.get_range(&path, range.clone()).await.unwrap();
+            settled(&peer.owner).await;
+        }
+        let meta = ObjectMeta {
+            e_tag: None,
+            ..store.objects.head(&path).await.unwrap()
+        };
+        let reader = store.of_planned_file(&meta);
+        Self {
+            store,
+            data,
+            peer,
+            peer_requests,
+            reader,
+            range,
+            _dir: dir,
+        }
+    }
+
+    /// Reads `range` of the file, which must be right, and the requests to the store that this
+    /// cache and the peer's made for it.
+    async fn read(&self, range: Range<u64>) -> (u64, u64) {
+        let before = (self.store.requests(), gets(&self.peer_requests));
+        let read = self.reader.get_range(&Path::from("f"), range.clone()).await;
+        let expected = &self.data[range.start as usize..range.end as usize];
+        assert_eq!(&read.unwrap()[..], expected);
+        settled(&self.store).await;
+        (
+            self.store.requests() - before.0,
+            gets(&self.peer_requests) - before.1,
+        )
+    }
+
+    fn stats(&self) -> super::PeerReadStats {
+        self.store.cache.peer_read_stats()
+    }
+}
+
+#[test]
+fn the_first_read_of_a_planned_footer_takes_the_slices_a_peer_holds() {
+    run(async {
+        let first = FirstRead::new(PeerAnswer::Serve, true).await;
+        measured_like_s3(&first.store);
+        assert_eq!(first.read(first.range.clone()).await, (0, 0));
+        let stats = first.stats();
+        assert_eq!((stats.slice_reads, stats.slice_held_reads), (1, 1));
+        // Reads of data alone say what a peer's cache costs.
+        assert_eq!((stats.reads, stats.held_reads), (1, 0));
+        assert_eq!(stats.admitted_bytes, stats.read_bytes);
+        // Kept, and read again from here. The peer named the version.
+        assert_eq!(first.read(first.range.clone()).await, (0, 0));
+        assert_eq!(first.peer.slice_reads.load(Ordering::Relaxed), 1);
+        let path = Path::from("f");
+        let known = first.store.known_e_tag(&path);
+        assert!(known.is_some());
+        assert_eq!(known, first.store.objects.head(&path).await.unwrap().e_tag);
+        // A replaced object of the same size: the read of its data finds the change.
+        let other = vec![9u8; first.data.len()];
+        (first
+            .store
+            .objects
+            .put(&path, PutPayload::from(other))
+            .await)
+            .unwrap();
+        assert!(first.reader.get_range(&path, 0..BLOCK_SIZE).await.is_err());
+        // The peer still holds the footer of the version before: the store names the new one.
+        let new = first.store.objects.head(&path).await.unwrap().e_tag;
+        let learned = async {
+            while first.store.known_e_tag(&path) != new {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(10);
+        tokio::time::timeout(limit, learned).await.unwrap();
+        let read = first.reader.get_range(&path, first.range.clone()).await;
+        assert_eq!(&read.unwrap()[..], &[9u8; 1000]);
+    })
+}
+
+#[test]
+fn a_footer_that_a_peer_does_not_hold_comes_from_the_store() {
+    run(async {
+        // The peer never read the file, or not these slices of it: it fetches nothing for this
+        // cache.
+        for planned in [false, true] {
+            let first = FirstRead::new(PeerAnswer::Serve, planned).await;
+            measured_like_s3(&first.store);
+            let range = match planned {
+                true => 100..200,
+                false => first.range.clone(),
+            };
+            assert_eq!(first.read(range).await, (1, 0));
+            let stats = first.stats();
+            assert_eq!((stats.slice_reads, stats.slice_held_reads), (1, 0));
+            assert_eq!((stats.declined, stats.failed), (1, 0));
+        }
+    })
+}
+
+#[test]
+fn a_footer_of_another_version_than_the_plans_comes_from_the_store() {
+    run(async {
+        let first = FirstRead::new(PeerAnswer::Serve, true).await;
+        measured_like_s3(&first.store);
+        let path = Path::from("f");
+        let grown = vec![5u8; first.data.len() + 10];
+        let put = PutPayload::from(grown.clone());
+        first.store.objects.put(&path, put).await.unwrap();
+        let meta = first.store.objects.head(&path).await.unwrap();
+        // By its size, and by its tag.
+        for (size, e_tag) in [
+            (grown.len() as u64, None),
+            (first.data.len() as u64, meta.e_tag.clone()),
+        ] {
+            let range = size - 1000..size;
+            let (status, _) =
+                (first.peer.owner).slice_status(&path, size, e_tag.as_deref(), &range);
+            assert!(matches!(status, super::PeerStatus::Fetching));
+        }
+        let reader = first.store.of_planned_file(&meta);
+        let size = grown.len() as u64;
+        let read = reader.get_range(&path, size - 1000..size).await.unwrap();
+        assert_eq!(&read[..], &grown[..1000]);
+        assert_eq!(first.peer.slice_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(first.stats().slice_held_reads, 0);
+    })
+}
+
+#[test]
+fn a_footer_whose_version_nobody_names_comes_from_the_store() {
+    run(async {
+        let first = FirstRead::new(PeerAnswer::Serve, true).await;
+        measured_like_s3(&first.store);
+        first.peer.names_tag.store(false, Ordering::Relaxed);
+        assert_eq!(first.read(first.range.clone()).await, (1, 0));
+        let stats = first.stats();
+        assert_eq!((stats.slice_held_reads, stats.declined), (0, 1));
+        assert!(first.store.known_e_tag(&Path::from("f")).is_some());
+    })
+}
+
+#[test]
+fn a_peer_slower_with_a_footer_than_the_store_is_raced_by_it() {
+    run(async {
+        let first = FirstRead::new(PeerAnswer::Slow, true).await;
+        let started = std::time::Instant::now();
+        assert_eq!(first.read(first.range.clone()).await, (1, 0));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let stats = first.stats();
+        assert_eq!((stats.hedged, stats.store_won), (1, 1));
+        assert_eq!(stats.slice_held_reads, 0);
+        // The store named the version.
+        assert!(first.store.known_e_tag(&Path::from("f")).is_some());
+    })
+}
+
+#[test]
+fn a_file_that_no_plan_named_or_reads_without_peers_ask_no_peer() {
+    run(async {
+        let first = FirstRead::new(PeerAnswer::Serve, true).await;
+        let path = Path::from("f");
+        let meta = first.store.objects.head(&path).await.unwrap();
+        for reader in [
+            first.store.cached.clone(),
+            first.store.without_peers().of_planned_file(&meta),
+        ] {
+            reader.get_range(&path, first.range.clone()).await.unwrap();
+            first.store.cache.forget(
+                &first
+                    .store
+                    .cache
+                    .known(&reader.location_key(&path))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(first.peer.slice_reads.load(Ordering::Relaxed), 0);
+    })
+}
+
+#[test]
+fn slices_dropped_after_the_answer_are_not_fetched_for_a_peer() {
+    run(async {
+        let first = FirstRead::new(PeerAnswer::Serve, true).await;
+        let (owner, path) = (&first.peer.owner, Path::from("f"));
+        let size = first.data.len() as u64;
+        let (status, serving) = owner.slice_status(&path, size, None, &first.range);
+        assert!(matches!(status, super::PeerStatus::Held));
+        let serving = serving.unwrap();
+        let before = gets(&first.peer_requests);
+        let read =
+            |e_tag| owner.read_slices_for_peer(&path, size, e_tag, first.range.clone(), &serving);
+        assert!(read(None).await.is_ok());
+        assert!(read(Some("other")).await.is_err());
+        owner
+            .cache
+            .forget(&owner.cache.known(&owner.location_key(&path)).unwrap());
+        assert!(read(None).await.is_err());
+        assert_eq!(gets(&first.peer_requests), before);
     })
 }
