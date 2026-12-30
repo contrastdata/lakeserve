@@ -362,7 +362,7 @@ fn unpack(runs: Vec<Run>, pages: Arc<Pages>, cache: Option<Arc<dyn PageCache>>) 
 }
 
 impl UnpackingReader {
-    async fn unpack(&self, ranges: &[Range<u64>], data: &[Bytes]) {
+    async fn unpack(&mut self, ranges: &[Range<u64>], data: &[Bytes]) {
         let footer = self.pages.footer.get();
         let Some(runs) = footer.and_then(|footer| runs(footer, ranges, data)) else {
             return;
