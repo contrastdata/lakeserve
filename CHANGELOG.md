@@ -681,6 +681,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   of its own. Running medians and moving `collect_set`s no longer take time that grows with the
   square of the rows.
 
+- Shuffling rows between workers uses smaller row indices when the rows come from one batch.
+  Twelve grouping queries on six million ClickBench rows took 3% less time on two workers.
+
 - Short queries that shuffle rows between many partitions start and end sooner. A shuffle between
   192 partitions on each side costs 1.2 ms where it cost 7.6 ms (x86-64, 4 cores).
 

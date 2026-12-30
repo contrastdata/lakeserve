@@ -1,7 +1,7 @@
 //! Rows hashed into exchange partitions, as `RepartitionExec` hashes them.
 
-use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::compute::interleave_record_batch;
+use datafusion::arrow::array::{RecordBatch, UInt32Array};
+use datafusion::arrow::compute::{interleave_record_batch, take_record_batch};
 use datafusion::common::Result;
 use datafusion::common::hash_utils::{RandomState, create_hashes};
 use datafusion::physical_expr::PhysicalExprRef;
@@ -39,7 +39,11 @@ pub(crate) fn hash_partition_ids(
     )?;
     let partitions = partitions as u64;
     partition_ids.clear();
-    partition_ids.extend(hashes.iter().map(|hash| (hash % partitions) as u32));
+    if partitions.is_power_of_two() {
+        partition_ids.extend(hashes.iter().map(|hash| (hash & (partitions - 1)) as u32));
+    } else {
+        partition_ids.extend(hashes.iter().map(|hash| (hash % partitions) as u32));
+    }
     Ok(())
 }
 
@@ -98,18 +102,36 @@ impl PartitionedRows {
             self.starts.push(start);
             start += count;
         }
-        self.order.clear();
-        self.order.resize(start, (0, 0));
-        let mut partitions = self.partition_ids.iter();
-        for (index, batch) in self.batches.iter().enumerate() {
-            for (row, partition) in (0..batch.num_rows()).zip(&mut partitions) {
-                let next = &mut self.starts[*partition as usize];
-                self.order[*next] = (index, row);
-                *next += 1;
+        let grouped = if let [batch] = self.batches.as_slice()
+            && u32::try_from(start).is_ok()
+        {
+            // A single batch needs only row indices. Keep it as is when every row
+            // goes to the same destination.
+            if self.counts.contains(&start) {
+                batch.clone()
+            } else {
+                let mut order = vec![0_u32; start];
+                for (row, partition) in self.partition_ids.iter().enumerate() {
+                    let next = &mut self.starts[*partition as usize];
+                    order[*next] = row as u32;
+                    *next += 1;
+                }
+                take_record_batch(batch, &UInt32Array::from(order))?
             }
-        }
-        let batches: Vec<&RecordBatch> = self.batches.iter().collect();
-        let grouped = interleave_record_batch(&batches, &self.order)?;
+        } else {
+            self.order.clear();
+            self.order.resize(start, (0, 0));
+            let mut partitions = self.partition_ids.iter();
+            for (index, batch) in self.batches.iter().enumerate() {
+                for (row, partition) in (0..batch.num_rows()).zip(&mut partitions) {
+                    let next = &mut self.starts[*partition as usize];
+                    self.order[*next] = (index, row);
+                    *next += 1;
+                }
+            }
+            let batches: Vec<&RecordBatch> = self.batches.iter().collect();
+            interleave_record_batch(&batches, &self.order)?
+        };
         let mut parts = vec![];
         let mut start = 0;
         for (partition, count) in self.counts.iter_mut().enumerate() {
@@ -225,5 +247,47 @@ mod tests {
         assert!(rows.take().unwrap().is_empty());
         rows.push(batch(vec![30]), &[1]);
         assert_eq!(values(&rows.take().unwrap()[0].1), vec![30]);
+    }
+
+    #[test]
+    fn single_batch_routes_sliced_nullable_columns_like_several_batches() {
+        use datafusion::arrow::array::{ArrayRef, DictionaryArray, StringViewArray};
+        use datafusion::arrow::datatypes::Int8Type;
+
+        let values = [
+            Some("unused"),
+            None,
+            Some("a long value in the backing buffer"),
+            Some("a"),
+            Some("b"),
+            None,
+            Some("a"),
+            Some("unused"),
+        ];
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "row",
+                Arc::new(Int64Array::from_iter_values(0..8)) as ArrayRef,
+            ),
+            (
+                "view",
+                Arc::new(StringViewArray::from_iter(values)) as ArrayRef,
+            ),
+            (
+                "dict",
+                Arc::new(DictionaryArray::<Int8Type>::from_iter(values)) as ArrayRef,
+            ),
+        ])
+        .unwrap()
+        .slice(1, 6);
+        let mut rows = PartitionedRows::new(5);
+        for ids in [[4, 2, 0, 2, 4, 4], [3; 6], [2, 0, 2, 1, 1, 3]] {
+            rows.push(batch.clone(), &ids);
+            let single = rows.take().unwrap();
+            rows.push(batch.slice(0, 2), &ids[..2]);
+            rows.push(batch.slice(2, 4), &ids[2..]);
+            assert_eq!(single, rows.take().unwrap());
+            assert!(rows.take().unwrap().is_empty());
+        }
     }
 }

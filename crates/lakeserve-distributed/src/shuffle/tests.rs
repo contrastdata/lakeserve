@@ -1149,3 +1149,48 @@ async fn every_row_reaches_its_partition_once_whichever_side_encodes_it() {
     assert!(all.batches_encoded_by_inputs > 0, "{all:?}");
     assert!(all.batches_encoded_by_writers > 0, "{all:?}");
 }
+
+#[tokio::test]
+async fn an_input_keeps_row_order_across_grouped_and_independent_batches() {
+    let ctx = Arc::new(TaskContext::default());
+    let size = ctx.session_config().batch_size();
+    for partitions in [1, 3, 8] {
+        let query = format!("mixed input sizes {partitions}");
+        let keys = partition_keys(partitions);
+        let mut next = 0;
+        // The first full batch must follow the short prefix. The next two can each go
+        // straight to the partitions. Only end of input flushes the last few rows.
+        let batches = [17, 0, size, size, size, 9]
+            .into_iter()
+            .map(|len| {
+                let rows = next..next + len;
+                next += len;
+                wide_batch(
+                    rows.clone().map(|i| keys[i % partitions]),
+                    rows.map(|i| i as i64),
+                )
+            })
+            .collect();
+        let mut readers = vec![];
+        let mut reads = vec![];
+        for _ in 0..partitions {
+            let (receiver, sender) = stream().await;
+            readers.push(attached(sender));
+            reads.push(tokio::spawn(read_partition(receiver, None)));
+        }
+        let writer = writer_over(&query, vec![Source::of(batches, Rest::Ends)], readers);
+        let (_stop, stop_writer) = stop();
+        writer.run(Arc::clone(&ctx), stop_writer).await.unwrap();
+        for (partition, read) in reads.into_iter().enumerate() {
+            let mut expected = (partition..next).step_by(partitions);
+            for batch in read.await.unwrap() {
+                assert_eq!(batch.schema(), wide_schema());
+                for value in batch.column(1).as_string::<i32>() {
+                    let id = expected.next().unwrap();
+                    assert_eq!(value.unwrap(), format!("{id:064}"));
+                }
+            }
+            assert_eq!(expected.next(), None);
+        }
+    }
+}
