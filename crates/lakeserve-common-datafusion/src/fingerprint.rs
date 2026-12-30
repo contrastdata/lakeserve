@@ -2,6 +2,8 @@
 //! [`datafusion::physical_plan::fingerprint`].
 
 use std::any::Any;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::datasource::listing::PartitionedFile;
@@ -161,8 +163,12 @@ fn scan(
         if !reads_ranges_whole(config) {
             return Err("the scan reads some of the parts of a range of a file".to_string());
         }
+        // Split ranges can share metadata across file groups. Remember the sorted prefix
+        // by allocation, since the same path can carry different metadata. The borrowed
+        // file groups keep those allocations alive for this walk.
+        let prefixes = RefCell::new(HashMap::new());
         config
-            .files_fingerprint(&file_extensions)
+            .files_fingerprint(&|file, state| file_extensions(file, state, &prefixes))
             .map_err(|error| error.reason().to_string())
     });
     Some(match files {
@@ -203,6 +209,7 @@ fn reads_ranges_whole(config: &FileScanConfig) -> bool {
 fn file_extensions(
     file: &PartitionedFile,
     state: &mut Fingerprinter,
+    prefixes: &RefCell<HashMap<*const ParquetScanMetadata, usize>>,
 ) -> Result<FileRead, NoFingerprint> {
     let extensions = &file.extensions;
     // Iceberg snapshot data files are immutable. Other scans need an object identity
@@ -295,14 +302,36 @@ fn file_extensions(
     }
     // A range reads the row groups whose first page is in it.
     let row_groups = extensions.get::<ParquetScanMetadata>().map(|metadata| {
-        let read = |offset| {
-            file.range
-                .as_ref()
-                .is_none_or(|range| range.contains(offset))
+        let groups = &metadata.row_groups;
+        let Some(range) = &file.range else {
+            return (0..groups.len()).collect();
         };
-        (0..metadata.row_groups.len())
-            .filter(|&index| read(metadata.row_groups[index].offset))
-            .collect()
+        // A linear scan costs less on small footers. On larger ones, search up to
+        // the first decrease in offsets and check the remaining groups in file order.
+        let prefix = if groups.len() < 256 {
+            0
+        } else {
+            *prefixes
+                .borrow_mut()
+                .entry(std::ptr::from_ref(metadata))
+                .or_insert_with(|| {
+                    groups
+                        .windows(2)
+                        .position(|pair| pair[0].offset > pair[1].offset)
+                        .map_or(groups.len(), |index| index + 1)
+                })
+        };
+        let (sorted, rest) = groups.split_at(prefix);
+        // FileRange includes its start and excludes its end, also at duplicate offsets.
+        let first = sorted.partition_point(|group| group.offset < range.start);
+        let end = sorted.partition_point(|group| group.offset < range.end);
+        let mut selected: Vec<_> = (first..end).collect();
+        for (index, group) in rest.iter().enumerate() {
+            if range.contains(group.offset) {
+                selected.push(prefix + index);
+            }
+        }
+        selected
     });
     Ok(row_groups.map_or(FileRead::Range, FileRead::Parts))
 }
@@ -467,29 +496,80 @@ mod tests {
         assert_eq!(ranges(&[(0, 25), (60, 100)]), ranges(&[(60, 100), (0, 25)]));
     }
 
+    fn with_row_groups(offsets: impl IntoIterator<Item = i64>) -> PartitionedFile {
+        let row_groups = offsets
+            .into_iter()
+            .map(|offset| ParquetRowGroup {
+                offset,
+                compressed_size: 20,
+                num_rows: 10,
+                column_sizes: vec![20],
+            })
+            .collect();
+        file("a").with_extension(ParquetScanMetadata {
+            pages: None,
+            row_groups,
+            columns: vec!["a".to_string()].into(),
+        })
+    }
+
     /// File `a` with its row groups, which start at `offsets`, read in each of `ranges`.
     fn row_groups(offsets: &[i64], ranges: &[(i64, i64)]) -> Result<Fingerprint, NoFingerprint> {
-        let planned = || {
-            let row_groups = offsets
-                .iter()
-                .map(|&offset| ParquetRowGroup {
-                    offset,
-                    compressed_size: 20,
-                    num_rows: 10,
-                    column_sizes: vec![20],
-                })
-                .collect();
-            file("a").with_extension(ParquetScanMetadata {
-                pages: None,
-                row_groups,
-                columns: vec!["a".to_string()].into(),
-            })
-        };
+        let planned = || with_row_groups(offsets.iter().copied());
         let groups = ranges
             .iter()
             .map(|(start, end)| vec![planned().with_range(*start, *end)])
             .collect();
         files(groups)
+    }
+
+    #[test]
+    fn range_membership_follows_offsets_in_file_order() {
+        // Split copies can share metadata. Files with the same path can have different offsets.
+        let sorted = with_row_groups((0..512).map(|i| i / 2));
+        let mut swapped = (0..512).map(|i| i / 2).collect::<Vec<_>>();
+        swapped.swap(2, 411);
+        let mut late = (0..512).collect::<Vec<_>>();
+        late.swap(510, 511);
+        let files = [
+            sorted.clone(),
+            with_row_groups(swapped),
+            with_row_groups(late),
+            with_row_groups((0..512).rev()),
+            sorted,
+            with_row_groups(0..0),
+            with_row_groups(0..16),
+            with_row_groups(0..255),
+            with_row_groups(0..256),
+        ];
+        let prefixes = RefCell::new(HashMap::new());
+        for file in &files {
+            let groups = &file
+                .extensions
+                .get::<ParquetScanMetadata>()
+                .unwrap()
+                .row_groups;
+            for (start, end) in [
+                (0, 0),
+                (0, 1),
+                (1, 2),
+                (1, 64),
+                (64, 1),
+                (510, 511),
+                (511, 512),
+                (i64::MIN, 0),
+                (0, i64::MAX),
+            ] {
+                let ranged = file.clone().with_range(start, end);
+                let expected = (0..groups.len())
+                    .filter(|&i| (start..end).contains(&groups[i].offset))
+                    .collect();
+                let read = file_extensions(&ranged, &mut Fingerprinter::part(), &prefixes).unwrap();
+                assert_eq!(read, FileRead::Parts(expected));
+            }
+            let whole = file_extensions(file, &mut Fingerprinter::part(), &prefixes).unwrap();
+            assert_eq!(whole, FileRead::Parts((0..groups.len()).collect()));
+        }
     }
 
     #[test]
