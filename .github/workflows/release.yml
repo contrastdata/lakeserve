@@ -13,7 +13,7 @@ jobs:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
         arm: [NEW]
         include:
-          - { arm: NEW, commit: 5c9e2c452d85095050ad152123b5be137ae54f66 }
+          - { arm: NEW, commit: f870c3f1626cc5f80399afc26aa0e0ffa639d60e }
     runs-on: ${{ matrix.runner }}
     container: 'amazonlinux:2023'
     timeout-minutes: 120
@@ -40,12 +40,11 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [S0, S192, H, DS]
+        part: [S0a, S0b, S192]
         include:
-          - { part: H, kind: h, shape: 6x3 }
-          - { part: DS, kind: ds, shape: 5x3 }
           - { part: S192, slots: 192 }
-          - { part: S0, slots: 0 }
+          - { part: S0a, slots: 0 }
+          - { part: S0b, slots: 0 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 340
     steps:
@@ -62,15 +61,21 @@ jobs:
           path: got/${{ matrix.runner }}-BASE
           run-id: 52815973595
           github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.runner }}-NEW
+          path: got/OLD
+          run-id: 52834167564
+          github-token: ${{ github.token }}
       - name: Set up the arms
         run: |
-          mkdir -p data bin/BASE bin/BASE2 bin/NEW bin/F8 bin/B16
-          cp got/${{ matrix.runner }}-BASE/lakeserve bin/BASE/; cp got/${{ matrix.runner }}-NEW/lakeserve bin/NEW/; mkdir raw; mv bin/BASE bin/NEW raw/; mkdir bin/BASE; rm -r got
-          for n in BASE:8:BASE BASE2:8:BASE F8:8:NEW B16:16:NEW; do
+          mkdir -p data bin/BASE bin/BASE2 bin/NEW bin/B16 bin/C16
+          cp got/${{ matrix.runner }}-BASE/lakeserve bin/BASE/; cp got/${{ matrix.runner }}-NEW/lakeserve bin/NEW/; mkdir raw; mv bin/BASE bin/NEW got/OLD raw/; mkdir bin/BASE; rm -r got
+          for n in BASE:8:BASE BASE2:8:BASE B16:16:OLD C16:16:NEW; do
             IFS=: read -r arm k from <<< "$n"
             printf '#!/bin/sh\nLAKESERVE_EXECUTION__BATCH_SIZE=%s exec %s "$@"\n' $((k * 1024)) "$PWD/raw/$from/lakeserve" > bin/$arm/lakeserve
           done
-          chmod +x bin/*/lakeserve raw/*/lakeserve; tail -n1 bin/BASE*/lakeserve bin/F8/lakeserve bin/B16/lakeserve
+          chmod +x bin/*/lakeserve raw/*/lakeserve; tail -n1 bin/BASE*/lakeserve bin/B16/lakeserve bin/C16/lakeserve
           lscpu; free -m; sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc; df -h .
       - name: Fetch the files of hits
         if: startsWith(matrix.part, 'S')
@@ -95,7 +100,7 @@ jobs:
           SLOTS: ${{ matrix.slots }}
         run: |
           set -o pipefail
-          ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve F8=bin/F8/lakeserve B16=bin/B16/lakeserve"
+          ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve B16=bin/B16/lakeserve C16=bin/C16/lakeserve"
           if [ -n "$SLOTS" ]; then
             TRIES=3 ALONE=1 LAKESERVE_EXECUTION__DEFAULT_PARALLELISM=$SLOTS python3 bench/arm/paired.py 12x3 times.json data $ARMS | tee report.md
             exit
