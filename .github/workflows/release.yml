@@ -11,10 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        arm: [NEW, BASE]
+        arm: [NEW]
         include:
-          - { arm: NEW, commit: 3fb5cefa6ce9f09914ee7cba3bcc5226325fa642 }
-          - { arm: BASE, commit: 71a2872a5125f00522d20b405186d7651f2205f0 }
+          - { arm: NEW, commit: 37c67bc65f381d57ec65b926b8bd2a27ad9f5d1f }
     runs-on: ${{ matrix.runner }}
     container: 'amazonlinux:2023'
     timeout-minutes: 120
@@ -44,8 +43,8 @@ jobs:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
         part: [S192, S0]
         include:
-          - { part: S192, files: 20, queries: '1 7 8 10 11 12 14 15 17 21 22 30 31 35 36 37 38 39 40 41 42', slots: 192 }
-          - { part: S0, files: 20, queries: '1 7 8 10 11 12 14 15 17 21 22 30 31 35 36 37 38 39 40 41 42', slots: 0 }
+          - { part: S192, files: 20, queries: '1 2 7 12 14 15 16 18 28 30 31 32 33 34 35', slots: 192 }
+          - { part: S0, files: 20, queries: '1 2 7 12 14 15 16 18 28 30 31 32 33 34 35', slots: 0 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     steps:
@@ -54,11 +53,19 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ${{ matrix.runner }}-*
-          path: bin
+          pattern: ${{ matrix.runner }}-NEW
+          path: bin/NEW
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ matrix.runner }}-NEW
+          path: bin/BASE
+          merge-multiple: true
+          run-id: 52675364226
+          github-token: ${{ github.token }}
       - name: Fetch the files of hits
         run: |
-          mkdir data bin/NEW bin/BASE bin/BASE2; for v in NEW BASE; do mv bin/${{ matrix.runner }}-$v/lakeserve bin/$v/; done
+          mkdir data bin/BASE2
           cp bin/BASE/lakeserve bin/BASE2/; chmod +x bin/*/lakeserve; ls -l bin/*/lakeserve
           lscpu; free -m
           for i in $(seq 0 $((${{ matrix.files }} - 1))); do
