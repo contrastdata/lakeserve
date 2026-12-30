@@ -678,6 +678,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - An allocation starts to load the free block that the next one takes, which it otherwise waits for.
   TPC-DS at scale 10 uses 1.4% less CPU.
+- Scans, joins and aggregates over columns with NULLs, and joins on integer keys, use less CPU.
+  TPC-DS at scale 10 takes 10% less time and 12% less CPU on eight CPUs, and TPC-H 6% less time.
+  - Reading Parquet: values and dictionary indices are unpacked, and delta-encoded integers added
+    up, a vector at a time where the CPU has AVX2. The values of a column with NULLs move to their
+    rows 64 at a time.
+  - Packing nullable columns into group and join keys takes no branch per row. TPC-DS q22 takes 37%
+    less time.
+  - Joins on one integer key whose values lie close together look keys up without a branch per row,
+    and pass an exact bitmap of the keys to the scan of the other side in place of a Bloom filter.
+
 - Grouping by integers, dates and timestamps can use less CPU. When sending rows straight to
   partitions, the engine can hash the keys as it packs them. Five such ClickBench queries on
   six million rows used 3% less CPU on four cores.
