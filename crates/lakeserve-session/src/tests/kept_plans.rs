@@ -646,14 +646,21 @@ async fn copies_of_one_physical_plan_run_at_once() -> Result<()> {
     let fixture = Arc::new(fixture_of_shared_state()?);
     let queries = SHARING.map(|query| (query, true)).into_iter();
     for ((sql, rows), copies) in queries.chain(NESTED.map(|query| (query, false))) {
-        fixture.run(sql).await?;
+        // One session, as each has a store and statistics of its own, which its plans are for. Its
+        // second run keeps the plan that the tasks copy.
+        let session = server_session(&fixture.tables.session)?;
+        fixture.share_plans(&session);
+        for _ in 0..2 {
+            fixture
+                .run_once(&session, PlanConfig::default(), sql)
+                .await?;
+        }
         let copied = fixture.plans.physical_plans_copied();
         let start = Arc::new(tokio::sync::Barrier::new(TASKS));
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..TASKS {
-            let session = server_session(&fixture.tables.session)?;
-            fixture.share_plans(&session);
             let (fixture, start) = (Arc::clone(&fixture), Arc::clone(&start));
+            let session = session.clone();
             tasks.spawn(async move {
                 start.wait().await;
                 for _ in 0..10 {
@@ -667,12 +674,8 @@ async fn copies_of_one_physical_plan_run_at_once() -> Result<()> {
         while let Some(task) = tasks.join_next().await {
             task??;
         }
-        // The sessions have a runtime, and with it a store and statistics, of their own: the
-        // plan of one is not that of another's files.
-        assert!(
-            !copies || fixture.plans.physical_plans_copied() > copied,
-            "{sql}"
-        );
+        let copied = fixture.plans.physical_plans_copied() - copied;
+        assert!(!copies || copied > 0, "{sql}");
     }
     Ok(())
 }
