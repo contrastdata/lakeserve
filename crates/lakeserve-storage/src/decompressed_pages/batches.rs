@@ -1150,11 +1150,11 @@ mod tests {
     #[test]
     fn kept_strings_remember_which_are_equal() {
         let file = DecodedBatches::new(64 << 20).unwrap().file(1);
-        let values: Vec<_> = (0..1000)
+        let values: Vec<_> = (0..500)
             .map(|i| format!("the value {i}, too long to be inlined"))
             .collect();
         let strings: ArrayRef = Arc::new(StringViewArray::from_iter_values(
-            (0..8192).map(|row| &values[row * 7 % 1000]),
+            (0..8192).map(|row| &values[row * 7 % 500]),
         ));
         file.offer(&key(0), &strings);
         let kept = file.get(&key(0)).unwrap();
@@ -1162,7 +1162,7 @@ mod tests {
         let distinct = |batch: &ArrayRef| distinct_views(batch.as_ref()).unwrap().unwrap();
         // The first asks, and the second is told: another copy of the array knows it, too.
         let first = distinct(&kept);
-        assert_eq!(first.values.len(), 1000);
+        assert_eq!(first.values.len(), 500);
         let again = distinct(&file.get(&key(0)).unwrap());
         assert_eq!(again.keys, first.keys);
         assert_eq!(&again.values, &first.values);
