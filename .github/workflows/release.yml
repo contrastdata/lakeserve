@@ -11,16 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [H, DS, HL, DSL, H64, DSC, S192, S0]
+        part: [DSC]
         include:
-          - { part: H, kind: h, shape: 8x4 }
-          - { part: DS, kind: ds, shape: 6x3 }
-          - { part: HL, kind: h, shape: 5x3, limit: '3221225472' }
-          - { part: DSL, kind: ds, shape: 5x3, limit: '3221225472' }
-          - { part: H64, kind: h, shape: 5x3, parallelism: 64 }
           - { part: DSC, kind: ds, shape: 4x2, workers: 2, limit: '4294967296' }
-          - { part: S192, slots: 192 }
-          - { part: S0, slots: 0 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 340
     steps:
