@@ -374,7 +374,8 @@ fn result_type(operation: TryOperation, left: &DataType, right: &DataType) -> Op
 }
 
 /// `f` of each pair of values, with NULL where an operand is NULL or `f` gives `None`. `f` also
-/// sees whatever values are under NULLs.
+/// sees whatever values are under NULLs. The loop writes a `bool` and not a bit for each row, so that
+/// the compiler can vectorize it.
 fn map<L, R, O>(
     left: &PrimitiveArray<L>,
     right: &PrimitiveArray<R>,
@@ -399,15 +400,21 @@ where
     O: ArrowPrimitiveType,
 {
     let rows = left.len();
-    let mut values = Vec::with_capacity(rows);
-    let mut pairs = left.values().iter().zip(right.values().iter());
-    let succeeded = BooleanBuffer::collect_bool(rows, |_| {
-        let value = pairs.next().and_then(|(&left, &right)| f(left, right));
-        values.push(value.unwrap_or_default());
-        value.is_some()
-    });
-    let failures = NullBuffer::new(succeeded);
-    let failures = (failures.null_count() > 0).then_some(failures);
+    let mut values = vec![O::Native::default(); rows];
+    let mut succeeded = vec![false; rows];
+    let mut all = true;
+    for (((value, succeeded), &left), &right) in values
+        .iter_mut()
+        .zip(&mut succeeded)
+        .zip(left.values().iter())
+        .zip(right.values().iter())
+    {
+        let result = f(left, right);
+        *succeeded = result.is_some();
+        all &= result.is_some();
+        *value = result.unwrap_or_default();
+    }
+    let failures = (!all).then(|| NullBuffer::new(BooleanBuffer::from(succeeded)));
     let nulls = NullBuffer::union(left.nulls(), right.nulls());
     PrimitiveArray::new(
         values.into(),
