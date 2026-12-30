@@ -24,6 +24,7 @@ pub use observe::{
 };
 pub use store::{CardinalityHistory, Feedback, HistoryCounters, HistoryOptions};
 pub use validate::{
-    HistoryScope, PlanMode, Validation, Verdicts, history_hidden, observed_joins_hidden, timed,
-    without_history, without_observed_joins,
+    HistoryScope, PlanMode, TimedRun, Validation, Verdicts, history_hidden, observed_joins_hidden,
+    timed, without_history, without_observed_joins,
 };
+pub(crate) use validate::{MARGIN, RECHECK_EVERY};

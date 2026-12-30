@@ -37,6 +37,7 @@ use datafusion::prelude::SessionConfig;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, next_local_share};
 use lakeserve_common_datafusion::session::topology::Deployment;
+use lakeserve_common_datafusion::session::width::lowers_partitions;
 use lakeserve_function::aggregate::avg::SparkAvg;
 use lakeserve_function::aggregate::checked_sum::CheckedSum;
 
@@ -172,7 +173,7 @@ pub(super) fn scan_target(
     let mut exchanges = false;
     let mut reduces = false;
     let mut rows = 0usize;
-    let mut planned = maximum;
+    let mut planned: Option<usize> = None;
     let visited = plan
         .apply(|node| {
             if let Some(source) = node.downcast_ref::<DataSourceExec>() {
@@ -226,8 +227,8 @@ pub(super) fn scan_target(
                 exchanges = true;
                 reduces = true;
             } else if prepared && node.is::<RepartitionExec>() {
-                // Load can have fallen since this exchange was planned.
-                planned = planned.min(node.output_partitioning().partition_count());
+                let count = node.output_partitioning().partition_count();
+                planned = Some(planned.map_or(count, |planned| planned.min(count)));
             } else if !(node.is::<ProjectionExec>()
                 || node.is::<FilterExec>()
                 || node.is::<GlobalLimitExec>()
@@ -280,7 +281,8 @@ pub(super) fn scan_target(
     if visited == TreeNodeRecursion::Stop || !exchanges || rows == 0 {
         return None;
     }
-    let width = target(rows, config.execution.batch_size.get()).min(planned);
+    // Load can have fallen since the exchange was planned, or its width been chosen by time.
+    let width = planned.unwrap_or_else(|| target(rows, config.execution.batch_size.get()));
     (width < maximum).then_some(width)
 }
 
@@ -342,6 +344,9 @@ fn requirements_config(
     let maximum = config.execution.target_partitions;
     let share = scope.share(maximum);
     let width = width.min(share.max(MIN_BUSY_PARTITIONS));
+    if !lowers_partitions() {
+        return None;
+    }
     log::debug!(
         "Local reduction planned in {width} partitions (target {maximum}, available share {share})"
     );

@@ -7,3 +7,4 @@ pub mod policy;
 pub mod repartition;
 pub mod topology;
 pub mod user_defined_type;
+pub mod width;

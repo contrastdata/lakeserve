@@ -26,7 +26,8 @@ the cost of splitting work, the planner budgets about three batches of
 input per pair. It rounds up the square root of the input rows divided by
 three batch sizes. The budget is a heuristic. A fused aggregate can
 subdivide its partitions internally. A top-K over a scan has no exchange,
-and reads on all cores.
+and reads on all cores. A [repeated query over files](#repeated-queries-over-files)
+is also timed with one partition per core, and keeps what is faster.
 
 The planner keeps at least 64 partitions when idle. Narrower plans can
 slow down decoding and processing wide rows, even on small inputs. With
@@ -223,6 +224,14 @@ as the files, their statistics and the [query history](configuration.md) say the
 added, replaced or removed, or a run taught the server more about the data, the query is planned
 once more. A plan with an operator that cannot be copied, such as a scalar subquery, is planned
 each time.
+
+Such a query also finds out by itself how many partitions suit it, where the planner gives a
+[reduction](#parallelism) fewer than there are cores. While no other query runs, its runs take turns
+between the planner's number and one per core, twice each. It then keeps the planner's number
+unless one per core was at least 5% faster, and times the other way again every 32 runs. After a run
+with one per core failed, the query is not tried so again. `EXPLAIN` shows the planner's number.
+Setting `datafusion.execution.target_partitions`, or turning
+`lakeserve.optimizer.keep_plans.physical` off, makes every run use the same number.
 
 These queries are planned each time:
 

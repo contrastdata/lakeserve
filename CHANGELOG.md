@@ -971,6 +971,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   on all cores of a server with 128 or more, not on 64, and no longer derives the schema of each
   file before it starts.
 
+- On a server with 128 cores or more, a repeated grouping over local files is timed both in the
+  partitions that the planner chose for its rows and in one per core, and keeps what is faster.
+  Set `datafusion.execution.target_partitions` to have every run use the same number. See
+  [Repeated queries over files](docs/performance-tuning.md#repeated-queries-over-files).
+
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
   used to miss the cache on every run. Different time zones still get separate results.

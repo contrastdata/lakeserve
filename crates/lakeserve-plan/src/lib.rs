@@ -17,7 +17,8 @@ use futures::TryStreamExt;
 use lakeserve_common::spec;
 use lakeserve_common::stack::Room;
 use lakeserve_common_datafusion::history::{
-    CardinalityHistory, HistoryScope, PlanMode, Validation, without_history, without_observed_joins,
+    CardinalityHistory, HistoryScope, PlanMode, TimedRun, Validation, without_history,
+    without_observed_joins,
 };
 use lakeserve_common_datafusion::nesting::room_to_plan;
 use lakeserve_common_datafusion::rename::physical_plan::rename_physical_plan;
@@ -86,7 +87,7 @@ pub async fn resolve_and_execute_plan(
 /// learned from the failed run.
 ///
 /// With it come how much of the history the query was planned with, which the run is to see too
-/// (see [`HistoryScope`]), and how to time the run, if the session's history validates its plans.
+/// (see [`HistoryScope`]), and how to time the run, if its time tells how the next one is planned.
 pub async fn resolve_and_execute_plan_replannable(
     ctx: &SessionContext,
     config: Arc<PlanConfig>,
@@ -102,7 +103,7 @@ pub type Replannable = (
     Arc<dyn ExecutionPlan>,
     Replan,
     HistoryScope,
-    Option<Validation>,
+    Option<TimedRun>,
 );
 
 /// The logical plan that `plan` resolves to, before it is optimized, with the names of its output
@@ -156,15 +157,20 @@ async fn plan_statement_in_room(
         None => query_fingerprint(&logical),
     });
     let physical = sized_plan(&state, &logical, mode, kept.as_ref(), || Ok(())).await?;
-    let validation = validation.map(|(history, query)| Validation {
-        history,
-        query,
-        mode,
-        plan: match &kept {
-            Some(kept) => kept.plan_fingerprint(&physical),
-            None => plan_fingerprint(&physical),
-        },
-    });
+    let timing = match kept.as_ref().and_then(|kept| kept.width_run(&physical)) {
+        Some(run) => Some(TimedRun::Width(run)),
+        None => validation.map(|(history, query)| {
+            TimedRun::History(Validation {
+                history,
+                query,
+                mode,
+                plan: match &kept {
+                    Some(kept) => kept.plan_fingerprint(&physical),
+                    None => plan_fingerprint(&physical),
+                },
+            })
+        }),
+    };
     let physical = renamed(physical, fields.as_deref())?;
     // A run that failed taught the history, so its plan is made anew.
     let replan: Replan =
@@ -174,7 +180,7 @@ async fn plan_statement_in_room(
                 physical_plan(&state, &logical, fields.as_deref(), mode).await
             }))
         });
-    Ok((physical, replan, HistoryScope::of(mode), validation))
+    Ok((physical, replan, HistoryScope::of(mode), timing))
 }
 
 /// How the query of the fingerprint `query` plans with the history: as the session pins it

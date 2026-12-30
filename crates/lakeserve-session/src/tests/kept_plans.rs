@@ -2,19 +2,28 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::parquet::arrow::ArrowWriter;
-use datafusion::physical_plan::{collect, displayable};
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{ExecutionPlan, Partitioning, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
+use futures::TryStreamExt;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::history::timed;
 use lakeserve_common_datafusion::session::job::JobService;
+use lakeserve_common_datafusion::session::parallelism::Parallelism;
 use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::options::default_session_options;
+use lakeserve_physical_optimizer::parallelism::local_parallelism;
+use lakeserve_physical_optimizer::{PhysicalOptimizerOptions, get_physical_optimizers};
 use lakeserve_plan::config::PlanConfig;
 use lakeserve_plan::{KeptPlans, plan_statement, statement_plan};
 use lakeserve_sql_analyzer::parser::parse_one_statement;
@@ -676,6 +685,85 @@ async fn copies_of_one_physical_plan_run_at_once() -> Result<()> {
         }
         let copied = fixture.plans.physical_plans_copied() - copied;
         assert!(!copies || copied > 0, "{sql}");
+    }
+    Ok(())
+}
+
+/// The partitions of the exchange of `plan`.
+fn exchanged(plan: &Arc<dyn ExecutionPlan>) -> Result<usize> {
+    let mut partitions = None;
+    plan.apply(|node| {
+        if let Some(exchange) = node.downcast_ref::<RepartitionExec>()
+            && let Partitioning::Hash(_, count) = exchange.partitioning()
+        {
+            partitions = Some(*count);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    partitions.ok_or_else(|| "no exchange".into())
+}
+
+#[tokio::test]
+async fn a_repeated_grouping_runs_in_the_partitions_that_took_less_time() -> Result<()> {
+    const GROUPS: &str = "SELECT a, count(*) AS n FROM $t GROUP BY a";
+    let fixture = Fixture::new()?;
+    let parallelism = Arc::new(Parallelism::new(false));
+    let session = {
+        let state = fixture.tables.session.state();
+        let config = (state.config().clone())
+            .with_target_partitions(192)
+            .with_extension(Arc::clone(&parallelism));
+        let rules = get_physical_optimizers(PhysicalOptimizerOptions {
+            local_parallelism: local_parallelism(&config),
+            ..Default::default()
+        });
+        SessionContext::new_with_state(
+            SessionStateBuilder::new_from_existing(state)
+                .with_config(config)
+                .with_physical_optimizer_rules(rules)
+                .build(),
+        )
+    };
+    // The partitions of the next run of `sql`, which ends after `wait` in that many.
+    let run = async |sql: &str, wait: fn(usize) -> u64| -> Result<usize> {
+        let plan = from_ast_statement(parse_one_statement(&fixture.sql(sql))?)?;
+        let plan = statement_plan(&session, Arc::default(), plan).await?;
+        let (plan, _, _, timing) = plan_statement(&session, plan).await?;
+        let partitions = exchanged(&plan)?;
+        let batches = collect(plan, session.task_ctx()).await?;
+        let mut rows = rows_of(&batches)?;
+        rows.sort();
+        assert_eq!(rows, strings(&["1|1", "2|1", "3|1"]));
+        if let Some(timing) = timing {
+            tokio::time::sleep(Duration::from_millis(wait(partitions))).await;
+            let schema = batches[0].schema();
+            let rows = futures::stream::iter(batches.into_iter().map(Ok));
+            let rows = Box::pin(RecordBatchStreamAdapter::new(schema, rows));
+            let rows: Vec<_> = timed(rows, timing).try_collect().await?;
+            assert!(!rows.is_empty());
+        }
+        Ok(partitions)
+    };
+    let mut ran = vec![];
+    for _ in 0..8 {
+        ran.push(run(GROUPS, |n| if n == 64 { 400 } else { 0 }).await?);
+    }
+    // The first run is not a repeated one.
+    assert_eq!(ran, [64, 64, 192, 64, 192, 192, 192, 192]);
+
+    // Another query is another matter.
+    let other = GROUPS.replace("AS n", "AS m");
+    let mut ran = vec![];
+    for _ in 0..7 {
+        ran.push(run(&other, |n| if n == 192 { 400 } else { 0 }).await?);
+    }
+    assert_eq!(ran, [64, 64, 192, 64, 192, 64, 64]);
+
+    // Partitions that were set are left alone.
+    parallelism.record_set(true);
+    let set = GROUPS.replace("AS n", "AS o");
+    for _ in 0..4 {
+        assert_eq!(run(&set, |_| 0).await?, 192);
     }
     Ok(())
 }
