@@ -1,6 +1,9 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::task::Context;
+
+use futures::task::AtomicWaker;
 
 use crate::slots::{self, QuerySlots};
 use crate::tracker::MemoryTracker;
@@ -20,6 +23,8 @@ pub struct QueryMemory {
     pub(crate) fetches: AtomicUsize,
     /// What the query held when it was cancelled.
     held_when_cancelled: OnceLock<usize>,
+    /// What to wake once the query is cancelled: the tasks of its [`CancelWatch`]es.
+    watches: Mutex<Vec<Weak<AtomicWaker>>>,
     /// Whether the query has ended, so that nothing reads what its work still computes.
     ended: AtomicBool,
     /// What the CPU slots know of the query: see [`slots`](crate::slots).
@@ -42,6 +47,7 @@ impl QueryMemory {
             reserved_peak: AtomicUsize::new(0),
             fetches: AtomicUsize::new(0),
             held_when_cancelled: OnceLock::new(),
+            watches: Mutex::default(),
             ended: AtomicBool::new(false),
             slots,
             work,
@@ -150,7 +156,27 @@ impl QueryMemory {
 
     /// Records the allocation or reservation used by the server to choose this query.
     pub fn cancel_with_held(&self, held: usize) -> bool {
-        self.held_when_cancelled.set(held).is_ok()
+        if self.held_when_cancelled.set(held).is_err() {
+            return false;
+        }
+        let watches = std::mem::take(&mut *self.watches.lock().unwrap_or_else(|e| e.into_inner()));
+        for watch in watches.iter().filter_map(Weak::upgrade) {
+            watch.wake();
+        }
+        true
+    }
+
+    /// Watches for the server to cancel the query, for a task that waits on the query's work.
+    pub fn watch(self: &Arc<Self>) -> CancelWatch {
+        let waker = Arc::new(AtomicWaker::new());
+        let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+        watches.retain(|watch| watch.strong_count() > 0);
+        watches.push(Arc::downgrade(&waker));
+        drop(watches);
+        CancelWatch {
+            query: Arc::clone(self),
+            waker,
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -174,6 +200,27 @@ impl QueryMemory {
             Some(&held) => Err(MemoryExceeded { held }),
             None => Ok(()),
         }
+    }
+}
+
+/// Wakes the task that last checked it once the server cancels the query: see
+/// [`QueryMemory::watch`].
+#[derive(Debug)]
+pub struct CancelWatch {
+    query: Arc<QueryMemory>,
+    waker: Arc<AtomicWaker>,
+}
+
+impl CancelWatch {
+    pub fn query(&self) -> &Arc<QueryMemory> {
+        &self.query
+    }
+
+    /// Fails once the server cancelled the query, and has `cx`'s task woken when it does.
+    pub fn check(&self, cx: &Context<'_>) -> Result<(), MemoryExceeded> {
+        // Before the check, so that a cancellation after it finds the waker.
+        self.waker.register(cx.waker());
+        self.query.check()
     }
 }
 
@@ -222,5 +269,31 @@ mod tests {
         assert!(!query.cancel());
         query.release(3 << 20);
         assert_eq!(query.check(), Err(MemoryExceeded { held: 3 << 20 }));
+    }
+
+    #[test]
+    fn a_cancelled_query_wakes_every_task_that_watches_it() {
+        struct Woken(AtomicUsize);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let query = QueryMemory::new();
+        let woken = Arc::new(Woken(AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        let cx = Context::from_waker(&waker);
+        let (first, second, gone) = (query.watch(), query.watch(), query.watch());
+        for watch in [&first, &second, &gone] {
+            assert_eq!(watch.check(&cx), Ok(()));
+        }
+        drop(gone);
+        assert!(query.cancel_with_held(5));
+        assert_eq!(woken.0.load(Ordering::Relaxed), 2);
+        assert!(!query.cancel_with_held(6));
+        assert_eq!(woken.0.load(Ordering::Relaxed), 2);
+        for watch in [first, second, query.watch()] {
+            assert_eq!(watch.check(&cx), Err(MemoryExceeded { held: 5 }));
+        }
     }
 }

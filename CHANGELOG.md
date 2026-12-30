@@ -254,6 +254,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `from_csv` accepts a string column of an Iceberg table. It failed unless the column was cast to
   `STRING`.
 
+- A query that the server cancels for want of memory stops at once, and frees what it holds. One
+  that could spill might go on writing spill files instead, for minutes.
 - An aggregation near the server's memory limit no longer spills while the caches still hold
   memory that they can give back. Several of its threads run out of room at the same time, and
   one was refused when another had just made the room that they all needed.

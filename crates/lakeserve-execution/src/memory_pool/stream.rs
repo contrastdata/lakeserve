@@ -15,7 +15,7 @@ use datafusion::physical_plan::{ExecutionPlan, execute_stream, execute_stream_pa
 use futures::future::BoxFuture;
 use futures::{Stream, StreamExt};
 use lakeserve_memory::{
-    QueryMemory, Tracked, current, hand_to_caller, in_scope, run_blocking, works_for,
+    CancelWatch, QueryMemory, Tracked, current, hand_to_caller, in_scope, run_blocking, works_for,
 };
 
 use super::cancelled;
@@ -60,20 +60,23 @@ pub fn execute_query_partitioned(
 /// A stream of a query's batches, polled as the query's work, that fails once the server cancels
 /// the query and drops what it streams from, which stops the operators and tasks behind it.
 ///
+/// The cancellation wakes the task that waits on the stream: an operator refused memory for it
+/// may take that as its cue to spill, and go on spilling its input without returning a batch.
+///
 /// Whatever error the query fails with once cancelled, such as a scan's whose read the cancellation
 /// stopped, the stream returns the cancellation, out of memory, so that the query may run again.
 pub struct QueryStream {
     schema: SchemaRef,
     inner: Option<Tracked<SendableRecordBatchStream>>,
-    memory: Arc<QueryMemory>,
+    memory: CancelWatch,
 }
 
 impl QueryStream {
     pub fn new(stream: SendableRecordBatchStream, memory: Arc<QueryMemory>) -> Self {
         Self {
             schema: stream.schema(),
-            inner: Some(Tracked::new(stream, Arc::clone(&memory))),
-            memory,
+            memory: memory.watch(),
+            inner: Some(Tracked::new(stream, memory)),
         }
     }
 }
@@ -86,21 +89,23 @@ impl Stream for QueryStream {
         let Some(inner) = this.inner.as_mut() else {
             return Poll::Ready(None);
         };
-        if let Err(e) = this.memory.check() {
+        if let Err(e) = this.memory.check(cx) {
             this.inner = None;
             return Poll::Ready(Some(Err(cancelled(e))));
         }
         let next = inner.poll_next_unpin(cx);
         match &next {
             Poll::Ready(Some(Err(_))) => {
-                if let Err(e) = this.memory.check() {
+                if let Err(e) = this.memory.query().check() {
                     this.inner = None;
                     return Poll::Ready(Some(Err(cancelled(e))));
                 }
             }
             // A batch returned to work outside the query: that work asks whose it is, with
             // `handed`, to free it in the query's scope.
-            Poll::Ready(Some(Ok(_))) if !works_for(&this.memory) => hand_to_caller(&this.memory),
+            Poll::Ready(Some(Ok(_))) if !works_for(this.memory.query()) => {
+                hand_to_caller(this.memory.query())
+            }
             _ => {}
         }
         next
@@ -181,5 +186,31 @@ mod tests {
             "{error}"
         );
         assert!(stream.next().await.is_none());
+    }
+
+    /// The operators behind a stream may work on for long without returning a batch.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_query_s_stream_fails_while_it_waits_for_a_batch() {
+        let memory = QueryMemory::new();
+        let (running, stopped) = tokio::sync::oneshot::channel::<()>();
+        let batches = futures::stream::once(async move {
+            let _running = running;
+            std::future::pending().await
+        });
+        let inner = RecordBatchStreamAdapter::new(Arc::new(Schema::empty()), batches);
+        let mut stream = QueryStream::new(Box::pin(inner), Arc::clone(&memory));
+        let next = tokio::spawn(async move { stream.next().await });
+        // The task runs until it waits, as the paused clock moves only then.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        assert!(!next.is_finished());
+        memory.cancel();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(60), next).await;
+        let error = next.unwrap().unwrap().unwrap().unwrap_err();
+        assert!(
+            matches!(error, DataFusionError::ResourcesExhausted(_)),
+            "{error}"
+        );
+        // What it streamed from is gone.
+        assert!(stopped.await.is_err());
     }
 }
