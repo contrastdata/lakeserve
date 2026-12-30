@@ -255,6 +255,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   as in `try_add('x', 1)`. An error inside an operand, as in `try_add(CAST('x' AS INT), 1)`, is
   still an error. `try_mod` of the least integer and -1 is 0, not NULL.
 
+- Arithmetic takes a string next to a number, as in Spark, where it failed the query. The string is a
+  BIGINT next to an integer and a DOUBLE next to another number, so that `'7' + 1` is the BIGINT 8
+  and `'7' + 1.5` the DOUBLE 8.5. Without ANSI mode it is always a DOUBLE. `avg`, `ceil`, `pow`,
+  `substr`, `repeat` and other functions of numbers take strings too. `+x`, `median` and `percentile`
+  of a string are a DOUBLE and not the string.
+
 - `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
   or another expression as their default.
 

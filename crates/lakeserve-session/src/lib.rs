@@ -76,6 +76,7 @@ mod tests {
     mod sliding_aggregates;
     mod statistics_on_write;
     mod storage_credentials;
+    mod string_arguments;
     mod struct_comparisons;
     mod tables;
     mod text_readers;

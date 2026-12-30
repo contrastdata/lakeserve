@@ -23,6 +23,7 @@ mod literal;
 mod misc;
 mod predicate;
 mod sort;
+mod string_arguments;
 mod subquery;
 mod udf;
 mod wildcard;

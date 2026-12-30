@@ -133,6 +133,8 @@ impl PlanResolver<'_> {
                         "[DISTINCT_WINDOW_FUNCTION_UNSUPPORTED] Distinct window functions are not supported: \"{name}\"."
                     )));
                 }
+                let arguments =
+                    self.cast_string_arguments(&canonical_function_name, arguments, None, schema)?;
                 let input = WinFunctionInput {
                     arguments,
                     partition_by,

@@ -187,6 +187,12 @@ impl PlanResolver<'_> {
                                 _ => argument,
                             })
                             .collect();
+                        let arguments = self.cast_string_arguments(
+                            &canonical_function_name,
+                            arguments,
+                            None,
+                            schema,
+                        )?;
                         let input = ScalarFunctionInput {
                             arguments,
                             function_context: FunctionContextInput {
@@ -237,7 +243,12 @@ impl PlanResolver<'_> {
                                         .map(expr::Expr::Column)
                                         .collect()
                                 } else {
-                                    arguments
+                                    self.cast_string_arguments(
+                                        &canonical_function_name,
+                                        arguments,
+                                        filter.as_deref(),
+                                        schema,
+                                    )?
                                 };
                                 let input = AggFunctionInput {
                                     arguments,
