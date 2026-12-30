@@ -124,6 +124,8 @@ config_namespace! {
         /// Whether a query or stage small enough for one worker is spread over the owners of its
         /// ranges when that is estimated to cost less, by where its ranges were last read and how
         /// busy the workers are. Without it, it runs whole on the worker owning the most of it.
+        /// Also price row-independent extensions across gathers and balance provider units by
+        /// their estimated work. Worker compatibility requirements apply in either mode.
         pub spread_by_cost: bool, default = true
         /// Whether workers read the blocks of file ranges that other workers own from those
         /// workers' block caches rather than from object storage, so that each range is fetched

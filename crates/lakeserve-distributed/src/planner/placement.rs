@@ -118,7 +118,8 @@ impl StagePlanner<'_> {
         scan: ExtensionScan<'_>,
     ) -> Result<Vec<ExtensionTask>> {
         let units = scan.scan.units();
-        let cost = |i: usize| units[i].bytes.max(1);
+        let work = self.row_work(stage).unwrap_or_default();
+        let cost = |i: usize| work.weight(&units[i]);
         let mut order: Vec<_> = (0..units.len()).collect();
         order.sort_unstable_by_key(|&i| (std::cmp::Reverse((cost(i), units[i].rows)), i));
         let total = order

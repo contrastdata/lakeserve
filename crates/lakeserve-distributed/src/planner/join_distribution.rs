@@ -558,7 +558,7 @@ fn exchange_for_grouping(
     )?))
 }
 
-fn row_width(schema: &datafusion::arrow::datatypes::Schema) -> u64 {
+pub(super) fn row_width(schema: &datafusion::arrow::datatypes::Schema) -> u64 {
     let widths = schema.fields().iter().map(|field| {
         let width = field.data_type().primitive_width();
         width.map_or(VARIABLE_WIDTH, |width| width as u64)

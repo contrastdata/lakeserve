@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use datafusion::arrow::array::{Int64Array, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -22,7 +23,7 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
 use lakeserve_distributed::{
-    DistributedScan, ExecutionCodec, ExecutionCodecs, ExecutionPlacement, ScanUnit,
+    DistributedScan, ExecutionCodec, ExecutionCodecs, ExecutionPlacement, RowCost, ScanUnit,
 };
 use lakeserve_execution::options::default_session_options;
 
@@ -38,6 +39,12 @@ enum History {
         keys: Vec<u8>,
         units: Vec<ScanUnit>,
         properties: Arc<PlanProperties>,
+    },
+    Map {
+        cost: Option<RowCost>,
+        worker: Option<&'static str>,
+        input: Arc<dyn ExecutionPlan>,
+        executions: Arc<AtomicUsize>,
     },
     Match {
         input: Arc<dyn ExecutionPlan>,
@@ -102,20 +109,21 @@ impl ExecutionPlan for History {
         match self {
             Self::Scan { .. } => SCAN,
             Self::Match { .. } => MATCH,
+            Self::Map { .. } => "MapRows",
         }
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         match self {
             Self::Scan { properties, .. } => properties,
-            Self::Match { input, .. } => input.properties(),
+            Self::Match { input, .. } | Self::Map { input, .. } => input.properties(),
         }
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         match self {
             Self::Scan { .. } => vec![],
-            Self::Match { input, .. } => vec![input],
+            Self::Match { input, .. } | Self::Map { input, .. } => vec![input],
         }
     }
 
@@ -132,6 +140,20 @@ impl ExecutionPlan for History {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         match (self.as_ref(), children.as_slice()) {
             (Self::Scan { .. }, []) => Ok(self),
+            (
+                Self::Map {
+                    cost,
+                    worker,
+                    executions,
+                    ..
+                },
+                [input],
+            ) => Ok(Arc::new(Self::Map {
+                cost: *cost,
+                worker: *worker,
+                input: Arc::clone(input),
+                executions: Arc::clone(executions),
+            })),
             (Self::Match { executions, .. }, [input]) => Ok(Arc::new(Self::Match {
                 input: Arc::clone(input),
                 executions: Arc::clone(executions),
@@ -161,6 +183,12 @@ impl ExecutionPlan for History {
                     self.schema(),
                     None,
                 )?))
+            }
+            Self::Map {
+                input, executions, ..
+            } => {
+                executions.fetch_add(1, Ordering::SeqCst);
+                input.execute(partition, ctx)
             }
             Self::Match { input, executions } => {
                 executions.fetch_add(1, Ordering::SeqCst);
@@ -208,14 +236,38 @@ impl ExecutionCodec for Codec {
         let history = plan.downcast_ref::<History>()?;
         Some(match history {
             History::Scan { .. } => ExecutionPlacement::Scan(history),
-            History::Match { .. } => ExecutionPlacement::PerPartition,
+            History::Match { .. } | History::Map { .. } => ExecutionPlacement::PerPartition,
         })
+    }
+
+    fn supports_worker(
+        &self,
+        plan: &dyn ExecutionPlan,
+        worker: &lakeserve_mesh::WorkerInfo,
+    ) -> bool {
+        match plan.downcast_ref::<History>() {
+            Some(History::Map {
+                worker: Some(id), ..
+            }) => worker.id == *id,
+            _ => true,
+        }
+    }
+
+    fn row_cost(
+        &self,
+        plan: &dyn ExecutionPlan,
+        _: Option<&Arc<dyn PhysicalExpr>>,
+    ) -> Option<RowCost> {
+        match plan.downcast_ref::<History>()? {
+            History::Map { cost, .. } => *cost,
+            _ => None,
+        }
     }
 
     fn encode(&self, plan: &dyn ExecutionPlan) -> Result<Vec<u8>> {
         match plan.downcast_ref::<History>().unwrap() {
             History::Scan { keys, .. } => Ok(keys.clone()),
-            History::Match { .. } => Ok(vec![]),
+            History::Match { .. } | History::Map { .. } => Ok(vec![]),
         }
     }
 
@@ -227,6 +279,12 @@ impl ExecutionCodec for Codec {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         match (self.0, inputs) {
             (SCAN, []) => Ok(History::scan(bytes.to_vec())),
+            ("MapRows", [input]) => Ok(Arc::new(History::Map {
+                cost: None,
+                worker: None,
+                input: Arc::clone(input),
+                executions: Arc::clone(&self.2),
+            })),
             (MATCH, [input]) => Ok(Arc::new(History::Match {
                 input: Arc::clone(input),
                 executions: Arc::clone(&self.2),
@@ -316,5 +374,86 @@ async fn ordered_units_run_once_on_compatible_workers() -> Result<()> {
     );
     let result = common::collect(runner.execute(&ctx, scan).await?).await?;
     assert_eq!(rows(&result), [10, 11, 12, 13]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_costs_choose_between_whole_spread_and_gather_before_map() -> Result<()> {
+    // The same tiny input fits on one worker. Change only cost and eligibility.
+    let counts = [0; 3].map(|_| Arc::new(AtomicUsize::new(0)));
+    let registry = |i: usize| {
+        let scan = Arc::new(Codec(SCAN, 1, Arc::default())) as Arc<dyn ExecutionCodec>;
+        let map = Arc::new(Codec("MapRows", 1, Arc::clone(&counts[i]))) as Arc<dyn ExecutionCodec>;
+        Arc::new(ExecutionCodecs::try_new([scan, map]).unwrap())
+    };
+    let (runner, _) = start_cluster_with_codecs(registry(0), vec![registry(1), registry(2)]).await;
+    let remote = RowCost {
+        coordinator: Duration::from_millis(20),
+        worker: Duration::from_millis(10),
+        rows_per_input: 1.,
+        bytes_per_output: None,
+        filter_selectivity: None,
+    };
+    let local = RowCost {
+        coordinator: Duration::from_millis(1),
+        ..remote
+    };
+    let wide = RowCost {
+        coordinator: Duration::ZERO,
+        worker: Duration::ZERO,
+        bytes_per_output: Some(512_000),
+        ..remote
+    };
+    let invalid = RowCost {
+        rows_per_input: f64::NAN,
+        ..remote
+    };
+    let second = Some("worker-1");
+    for (costs, worker, enabled, used) in [
+        (vec![local], None, true, Some([true, false, false])),
+        (vec![remote], None, true, Some([false, true, true])),
+        (vec![remote, local], None, true, Some([true, true, true])),
+        (vec![remote], second, true, Some([false, false, true])),
+        (vec![remote], second, false, Some([false, false, true])),
+        (vec![invalid], None, true, None),
+        (vec![local], None, false, None),
+        (vec![wide], None, true, Some([true, false, false])),
+    ] {
+        let mut options = default_session_options();
+        options.set("lakeserve.distributed.single_worker_threshold", "100000")?;
+        options.set(
+            "lakeserve.distributed.spread_by_cost",
+            if enabled { "true" } else { "false" },
+        )?;
+        let ctx = SessionContext::new_with_config(SessionConfig::from(options));
+        let mut plan = History::scan((0..12).collect());
+        for cost in costs {
+            plan = Arc::new(History::Map {
+                cost: Some(cost),
+                worker,
+                input: plan,
+                executions: Arc::clone(&counts[0]),
+            });
+        }
+        let explain = runner.explain(&ctx, Arc::clone(&plan))?.unwrap();
+        let result = common::collect(runner.execute(&ctx, plan).await?).await?;
+        let mut actual = result.iter().flat_map(values).copied().collect::<Vec<_>>();
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            (0..12)
+                .flat_map(|k| (10 * k)..(10 * k + 4))
+                .collect::<Vec<_>>()
+        );
+        let runs = counts.each_ref().map(|n| n.swap(0, Ordering::SeqCst) > 0);
+        if let Some(used) = used {
+            assert_eq!(runs, used, "{explain}");
+            if used[0] {
+                assert!(explain.contains("fan_out(2)"), "{explain}");
+            }
+        } else {
+            assert!(!runs[0] && runs[1] != runs[2], "{explain}");
+        }
+    }
     Ok(())
 }

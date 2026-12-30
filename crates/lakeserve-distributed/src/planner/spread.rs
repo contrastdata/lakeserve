@@ -60,7 +60,7 @@ use crate::task_times::TaskTimes;
 /// Decoded bytes a core scans, filters and aggregates per second: the scans and aggregations of
 /// single tables, warm on one worker, took 1.2 to 2.9 GB per second of a Graviton4 core, 1.4 at
 /// the median.
-const DECODE_BYTES_PER_CORE_SECOND: f64 = 1.4e9;
+pub(super) const DECODE_BYTES_PER_CORE_SECOND: f64 = 1.4e9;
 
 /// Decoded bytes a worker fetches per second of ranges it does not hold: a cold read of a narrow
 /// column from S3 by one worker measured about 175 MB/s decoded.
@@ -75,7 +75,7 @@ const FETCH_LATENCY_SECONDS: f64 = 0.025;
 /// many bytes in flight either way, so by Little's law its rate goes as the inverse of a read's
 /// latency: reads of 1.2 to 1.3 MB that owners held took 3.7 to 4.3 ms on Graviton4 hosts, where
 /// an S3 request for as much takes about 41 ms, so about ten times [`FETCH_BYTES_PER_SECOND`].
-const PEER_BYTES_PER_SECOND: f64 = 2e9;
+pub(super) const PEER_BYTES_PER_SECOND: f64 = 2e9;
 
 /// The first byte of a worker's reads from another worker's cache: owners read the blocks they
 /// held in 0.3 to 0.5 ms, before a round trip within the cluster.
@@ -83,7 +83,7 @@ const PEER_LATENCY_SECONDS: f64 = 0.001;
 
 /// What each task beyond the first adds to a query's time: its start, plan decoding and the
 /// gathering of its partial results.
-const TASK_LATENCY_SECONDS: f64 = 0.002;
+pub(super) const TASK_LATENCY_SECONDS: f64 = 0.002;
 
 /// Core time each task takes besides its scan: decoding its plan, opening its scans, and
 /// producing and merging partial results. Under saturation, spreading the short queries of a
