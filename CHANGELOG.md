@@ -170,6 +170,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
+  comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
+  THEN p ELSE q END, b LIMIT 10`.
+
 - Aggregate functions accept `FILTER (WHERE ...)` with `OVER`. A `FILTER` whose condition is not
   BOOLEAN, or has an aggregate or window function in it, is refused as in Spark.
 
@@ -625,6 +629,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `round` and `bround` of `-0.0` return `0.0`, as in Spark.
 
 ### Faster
+
+- Short queries that shuffle rows between many partitions start and end sooner. A shuffle between
+  192 partitions on each side costs 1.2 ms where it cost 7.6 ms (x86-64, 4 cores).
 
 - `last(x) IGNORE NULLS` over a window whose frames grow with each row takes 40% of the CPU time
   that it took, for partitions of 5,000 rows. It looks for the value from the end of the frame.
