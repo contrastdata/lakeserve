@@ -1,10 +1,11 @@
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::mem::size_of_val;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use datafusion::arrow::array::{
-    ArrayRef, ArrowNativeTypeOp, AsArray, BooleanArray, PrimitiveArray,
+    Array, ArrayRef, ArrowNativeTypeOp, AsArray, BooleanArray, PrimitiveArray,
 };
 use datafusion::arrow::compute::DecimalCast;
 use datafusion::arrow::datatypes::{
@@ -21,6 +22,7 @@ use datafusion_expr::{
     ReversedUDAF, Signature,
 };
 use datafusion_functions_aggregate_common::running::running_primitive;
+use datafusion_functions_aggregate_common::sliding::slide;
 
 pub fn spark_avg_udaf() -> Arc<AggregateUDF> {
     static AVG: LazyLock<Arc<AggregateUDF>> = LazyLock::new(|| {
@@ -302,6 +304,15 @@ type RunningAverages<S, O> = fn(
     Option<(<S as ArrowPrimitiveType>::Native, u64)>,
 ) -> Result<PrimitiveArray<O>>;
 
+/// [`sliding_averages`] of one input type.
+type SlidingAverages<S, O> = fn(
+    &DecimalAverage<S>,
+    &ArrayRef,
+    &Range<usize>,
+    &[Range<usize>],
+    (<S as ArrowPrimitiveType>::Native, u64),
+) -> Result<PrimitiveArray<O>>;
+
 /// The state of `avg`: the count, then the sum.
 fn sum_and_count<S: DecimalType>(state: &[ScalarValue]) -> Result<(Option<S::Native>, u64)>
 where
@@ -361,6 +372,7 @@ where
         inner,
         read_state,
         running: running_averages::<I, S, O>,
+        sliding: sliding_averages::<I, S, O>,
         average: DecimalAverage::try_new(sum_type, &return_type)?,
         return_type,
         _output: PhantomData,
@@ -393,6 +405,46 @@ where
     )
 }
 
+/// The averages of the values in each of `frames`, see [`Accumulator::update_sliding`]. `state` is
+/// the sum and the count of the rows `held`.
+fn sliding_averages<I, S, O>(
+    average: &DecimalAverage<S>,
+    values: &ArrayRef,
+    held: &Range<usize>,
+    frames: &[Range<usize>],
+    mut state: (S::Native, u64),
+) -> Result<PrimitiveArray<O>>
+where
+    I: DecimalType,
+    S: DecimalType,
+    O: DecimalType,
+    I::Native: Into<S::Native>,
+    S::Native: DecimalCast,
+    O::Native: DecimalCast,
+{
+    let values = values.as_primitive::<I>();
+    slide::<O, _>(
+        values.nulls(),
+        held,
+        frames,
+        &mut state,
+        |state| *state = (S::Native::ZERO, 0),
+        |(sum, count), row| {
+            *sum = sum.add_wrapping(values.value(row).into());
+            *count += 1;
+        },
+        |(sum, count), row| {
+            *sum = sum.sub_wrapping(values.value(row).into());
+            *count -= 1;
+        },
+        |(sum, count), _| {
+            (*count > 0)
+                .then(|| average.average::<O>(*sum, *count))
+                .transpose()
+        },
+    )
+}
+
 fn rounded_groups_accumulator<S, O>(
     inner: Box<dyn GroupsAccumulator>,
     sum_type: &DataType,
@@ -418,6 +470,7 @@ struct RoundedAvgAccumulator<S: DecimalType, O: DecimalType> {
     inner: Box<dyn Accumulator>,
     read_state: ReadState<S>,
     running: RunningAverages<S, O>,
+    sliding: SlidingAverages<S, O>,
     average: DecimalAverage<S>,
     return_type: DataType,
     _output: PhantomData<O>,
@@ -478,6 +531,26 @@ where
                 let last = values[0].slice(*start, values[0].len() - start);
                 self.inner.update_running(&[last], &[0])?;
             }
+        }
+        Ok(Arc::new(averages.with_data_type(self.return_type.clone())))
+    }
+
+    fn supports_sliding_update(&self) -> bool {
+        self.inner.supports_sliding_update()
+    }
+
+    fn update_sliding(
+        &mut self,
+        values: &[ArrayRef],
+        held: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let (sum, count) = (self.read_state)(&self.inner.state()?)?;
+        let state = (sum.unwrap_or(S::Native::ZERO), count);
+        let averages = (self.sliding)(&self.average, &values[0], held, frames, state)?;
+        if let Some(last) = frames.last() {
+            self.inner
+                .update_sliding(values, held, std::slice::from_ref(last))?;
         }
         Ok(Arc::new(averages.with_data_type(self.return_type.clone())))
     }
@@ -556,7 +629,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use datafusion::arrow::array::{Array, Decimal128Array};
+    use datafusion::arrow::array::Decimal128Array;
     use datafusion::arrow::compute::cast;
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::physical_expr::PhysicalExpr;
@@ -731,6 +804,22 @@ mod tests {
 
         let distinct = with_args(true, |args| SparkAvg::new().accumulator(args))?;
         assert!(!distinct.supports_running_update());
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_decimal_averages_are_those_of_each_frame() -> Result<()> {
+        let mut accumulator = with_args(false, |args| SparkAvg::new().accumulator(args))?;
+        assert!(accumulator.supports_sliding_update());
+        let values = [decimals(&[1, 2, 2, 5, -4])];
+        let averages = accumulator.update_sliding(&values, &(0..0), &[0..1, 0..3])?;
+        assert_eq!(averages.as_ref(), outputs(&[10_000, 16_667]).as_ref());
+        // The state goes on from the last frame.
+        let averages = accumulator.update_sliding(&values, &(0..3), &[1..4, 3..5])?;
+        assert_eq!(averages.as_ref(), outputs(&[30_000, 5_000]).as_ref());
+        assert_eq!(accumulator.evaluate()?, output(5_000));
+        let averages = accumulator.update_sliding(&values, &(3..5), &[5..5])?;
+        assert!(averages.is_null(0));
         Ok(())
     }
 

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array};
@@ -11,6 +12,7 @@ use datafusion_expr::{
     Accumulator, AggregateUDFImpl, EmitTo, GroupsAccumulator, Signature, Volatility,
 };
 use datafusion_functions_aggregate_common::running::running_primitive;
+use datafusion_functions_aggregate_common::sliding::slide;
 use indexmap::IndexSet;
 
 use super::utils::filtered_null_mask;
@@ -308,37 +310,31 @@ struct Window {
     negative: i128,
     distinct: bool,
 }
-impl Accumulator for Window {
-    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        for v in values[0].as_primitive::<Int64Type>().iter().flatten() {
-            self.values.push_back(v);
-            self.positive += i128::from(v.max(0));
-            self.negative += i128::from(v.min(0));
-        }
-        Ok(())
+impl Window {
+    #[inline]
+    fn add(&mut self, value: i64) {
+        self.values.push_back(value);
+        self.positive += i128::from(value.max(0));
+        self.negative += i128::from(value.min(0));
     }
-    fn supports_retract_batch(&self) -> bool {
-        true
+
+    /// Takes out `value`, the oldest one.
+    #[inline]
+    fn remove(&mut self, value: i64) {
+        self.values.pop_front();
+        self.positive -= i128::from(value.max(0));
+        self.negative -= i128::from(value.min(0));
     }
-    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        for v in values[0].as_primitive::<Int64Type>().iter().flatten() {
-            self.values.pop_front();
-            self.positive -= i128::from(v.max(0));
-            self.negative -= i128::from(v.min(0));
-        }
-        Ok(())
-    }
-    fn evaluate(&mut self) -> Result<ScalarValue> {
+
+    fn total(&self) -> Result<Option<i64>> {
         if self.values.is_empty() {
-            return Ok(ScalarValue::Int64(None));
+            return Ok(None);
         }
         if !self.distinct
             && self.positive <= i128::from(i64::MAX)
             && self.negative >= i128::from(i64::MIN)
         {
-            return Ok(ScalarValue::Int64(Some(
-                (self.positive + self.negative) as i64,
-            )));
+            return Ok(Some((self.positive + self.negative) as i64));
         }
         let mut seen = HashSet::new();
         let mut total = None;
@@ -347,7 +343,52 @@ impl Accumulator for Window {
                 add(&mut total, v)?;
             }
         }
-        Ok(ScalarValue::Int64(total))
+        Ok(total)
+    }
+}
+impl Accumulator for Window {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for v in values[0].as_primitive::<Int64Type>().iter().flatten() {
+            self.add(v);
+        }
+        Ok(())
+    }
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for v in values[0].as_primitive::<Int64Type>().iter().flatten() {
+            self.remove(v);
+        }
+        Ok(())
+    }
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        Ok(ScalarValue::Int64(self.total()?))
+    }
+    fn supports_sliding_update(&self) -> bool {
+        true
+    }
+    fn update_sliding(
+        &mut self,
+        values: &[ArrayRef],
+        held: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let values = values[0].as_primitive::<Int64Type>();
+        let sums = slide::<Int64Type, _>(
+            values.nulls(),
+            held,
+            frames,
+            self,
+            |window| {
+                window.values.clear();
+                (window.positive, window.negative) = (0, 0);
+            },
+            |window, row| window.add(values.value(row)),
+            |window, row| window.remove(values.value(row)),
+            |window, _| window.total(),
+        )?;
+        Ok(Arc::new(sums))
     }
     fn size(&self) -> usize {
         size_of_val(self) + self.values.capacity() * size_of::<i64>()
@@ -402,6 +443,27 @@ mod tests {
             .as_ref()
         );
         assert!(sum().update_running(&values, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_sums_fail_only_for_a_frame_that_overflows() -> Result<()> {
+        let values = [input(&[Some(i64::MAX), Some(-1), None, Some(1), Some(5)])];
+        // The third frame would overflow with the first row, which has left it.
+        let frames = [0..1, 0..2, 1..4, 2..5, 5..5];
+        let sums = Window::default().update_sliding(&values, &(0..0), &frames)?;
+        assert_eq!(
+            sums.as_ref(),
+            input(&[Some(i64::MAX), Some(i64::MAX - 1), Some(0), Some(6), None]).as_ref()
+        );
+        let values = [input(&[Some(i64::MAX), Some(1), Some(-1)])];
+        // The sum fits, but not that of its first two rows.
+        let frame = [0..3];
+        assert!(
+            Window::default()
+                .update_sliding(&values, &(0..0), &frame)
+                .is_err()
+        );
         Ok(())
     }
 
