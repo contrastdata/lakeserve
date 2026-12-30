@@ -9,19 +9,21 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from paired import Server  # noqa: E402
 
-def forms(key):
-    order = "ORDER BY c DESC, u DESC LIMIT 10"
-    sums = "SUM(AdvEngineID) AS s, COUNT(*) AS c, SUM(ResolutionWidth) AS r"
-    pairs = f"(SELECT {key}, COUNT(UserID) AS u FROM (SELECT {key}, UserID FROM hits GROUP BY {key}, UserID) GROUP BY {key})"
+def forms(keys, where):
+    each = ", ".join(keys)
+    on = " AND ".join(f"h.{k} = t.{k}" for k in keys)
+    mine = ", ".join(f"h.{k}" for k in keys)
+    rest = "SUM(IsRefresh) AS r, AVG(ResolutionWidth) AS w"
     return {
-        "planned": f"SELECT {key}, SUM(AdvEngineID) AS s, COUNT(*) AS c, AVG(ResolutionWidth) AS w, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY {key} {order}",
-        "pairs carry": f"SELECT {key}, SUM(s) AS s, SUM(c) AS c, SUM(r) / SUM(c) AS w, COUNT(UserID) AS u FROM (SELECT {key}, UserID, {sums} FROM hits GROUP BY {key}, UserID) GROUP BY {key} {order}",
-        "union": f"SELECT {key}, SUM(s) AS s, SUM(c) AS c, SUM(r) / SUM(c) AS w, SUM(u) AS u FROM (SELECT {key}, {sums}, CAST(0 AS BIGINT) AS u FROM hits GROUP BY {key} UNION ALL SELECT {key}, CAST(0 AS BIGINT), CAST(0 AS BIGINT), CAST(0 AS BIGINT), u FROM {pairs}) GROUP BY {key} {order}",
-        "join": f"SELECT a.{key}, s, c, r / c AS w, u FROM (SELECT {key}, {sums} FROM hits GROUP BY {key}) a JOIN {pairs} b ON a.{key} <=> b.{key} {order}",
+        "planned": f"SELECT {each}, COUNT(*) AS c, {rest} FROM hits {where} GROUP BY {each} ORDER BY c DESC LIMIT 10",
+        "counts alone": f"SELECT {each}, COUNT(*) AS c FROM hits {where} GROUP BY {each} ORDER BY c DESC LIMIT 10",
+        "late": f"SELECT {mine}, COUNT(*) AS c, {rest} FROM hits h JOIN (SELECT {each}, COUNT(*) AS n FROM hits {where} GROUP BY {each} ORDER BY n DESC LIMIT 10) t ON {on} {where} GROUP BY {mine} ORDER BY c DESC LIMIT 10",
     }
 
 
-QUERIES = {f"{key}: {form}": sql for key in ("RegionID", "CounterID", "SearchPhrase", "ClientIP") for form, sql in forms(key).items()}
+SHAPES = {"Q30": (["SearchEngineID", "ClientIP"], "WHERE SearchPhrase <> ''"), "Q31": (["WatchID", "ClientIP"], "WHERE SearchPhrase <> ''"),
+          "Q32": (["WatchID", "ClientIP"], "")}
+QUERIES = {f"{q}: {form}": sql for q, shape in SHAPES.items() for form, sql in forms(*shape).items()}
 
 
 def cpu(pid):
@@ -38,7 +40,7 @@ with tempfile.TemporaryDirectory() as home:
         for _ in range(5):
             rows = s.ask(sql)[1]["rows"]
         print(name, rows[:2])
-        if name.startswith("RegionID"):
+        if name == "Q32: late":
             view, s.prefix = s.prefix, "EXPLAIN " + s.prefix
             print("\n".join(r[-1] for r in s.ask(sql)[1]["rows"]))
             s.prefix = view

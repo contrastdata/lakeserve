@@ -11,7 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        slots: [0, 64]
+        slots: [0]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     steps:
