@@ -2,6 +2,7 @@
 //! pruning, and before reading any Parquet metadata. Only an exact, fully covered planned
 //! scan can discharge the probed conjunct before projecting Parquet columns.
 
+mod late;
 mod limit;
 mod pattern;
 
@@ -23,6 +24,7 @@ use datafusion::physical_plan::metrics::{Count, MetricBuilder};
 use futures::{StreamExt, stream};
 use lakeserve_common_datafusion::scan::RequiredRowSelection;
 use lakeserve_common_datafusion::session::job::JobService;
+pub(super) use late::{FirstFile, LateScan};
 pub(super) use limit::SMALL_LIMIT;
 use object_store::ObjectStore;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};

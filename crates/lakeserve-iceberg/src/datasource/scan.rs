@@ -23,14 +23,16 @@ use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::scalar::ScalarValue;
 use datafusion::common::stats::{ColumnStatistics, Precision, Statistics};
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Result, ToDFSchema, plan_err};
+use datafusion::common::{Result, ToDFSchema, internal_datafusion_err, plan_err};
 use datafusion::datasource::file_format::parquet::transform_schema_to_view;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::physical_plan::parquet::{
     ParquetFileReaderFactory, ParquetRowSelection,
 };
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{
+    FileGroup, FileScanConfigBuilder, FileSource, ParquetSource,
+};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::utils::conjunction;
@@ -42,6 +44,7 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
+use datafusion::physical_plan::metrics::MetricBuilder;
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
@@ -100,6 +103,7 @@ mod statistics;
 mod value_index;
 
 use column_groups::snapshot_column_groups;
+use equality::{FirstFile, LateScan};
 pub(crate) use frequencies::FrequentItems;
 use frequencies::{FrequencyStatistics, FrequentColumns};
 use lakeserve_common_datafusion::statistics::decoded_size_estimate;
@@ -1975,6 +1979,8 @@ impl IcebergScan {
         let mut direct_rows = None;
         let mut counted_rows = 0;
         let mut sequential = false;
+        // The expected candidates of a scan whose files, but for the first, wait to be looked up.
+        let mut waiting = None;
         let file_groups = match layout {
             Some(kept) => {
                 // Grouped for another session's partitions, the files are grouped again: planning
@@ -2049,22 +2055,58 @@ impl IcebergScan {
                         } else {
                             None
                         };
-                        partitioned_files = lookup
-                            .select_files(
-                                &store_ctx.base,
-                                partitioned_files,
-                                concurrency,
-                                deadline,
-                                exact_limit,
-                            )
-                            .await;
+                        // Files read one after another for a small request are looked up as
+                        // the scan opens them, if the first promises enough rows.
+                        let mut resolved = vec![];
+                        if exact_limit.is_some()
+                            && self.top_n.is_none()
+                            && self.file_column_name.is_none()
+                            && !self.has_identity_partitions()
+                            && let Some(limit) = limit
+                            && lookup.can_wait(&partitioned_files)
+                        {
+                            let late = self.late_scan(
+                                session,
+                                store_ctx,
+                                planned,
+                                &object_store_url,
+                                &parquet_source,
+                            )?;
+                            match lookup
+                                .first_file(&late, &mut partitioned_files, limit)
+                                .await
+                            {
+                                FirstFile::Enough(rows) => waiting = Some(rows),
+                                FirstFile::Alone(read) => {
+                                    let first = partitioned_files.remove(0);
+                                    resolved.extend(read.then_some(first));
+                                }
+                            }
+                        }
+                        if waiting.is_none() {
+                            let others = lookup
+                                .select_files(
+                                    &store_ctx.base,
+                                    partitioned_files,
+                                    concurrency,
+                                    deadline,
+                                    exact_limit,
+                                )
+                                .await;
+                            resolved.extend(others);
+                            partitioned_files = resolved;
+                        }
                     }
                     if partitioned_files.is_empty() {
                         return Ok(Arc::new(EmptyExec::new(
                             self.projected_arrow_schema(projection)?,
                         )));
                     }
-                    fully_indexed = partitioned_files
+                    let looked_up = match waiting {
+                        Some(_) => 1,
+                        None => partitioned_files.len(),
+                    };
+                    fully_indexed = partitioned_files[..looked_up]
                         .iter()
                         .all(|file| file.extensions.contains::<ParquetRowSelection>());
                     // Only shrink the prefetch when we also disable Bloom reads.
@@ -2084,16 +2126,19 @@ impl IcebergScan {
                             .files
                             .iter()
                             .any(|file| file.extensions.contains::<ParquetRowSelection>())
-                        && let Some(remaining) = lookup.direct_residual(&mut partitioned_files)
+                        && let Some(remaining) =
+                            lookup.direct_residual(&mut partitioned_files[..looked_up])
                     {
                         pushdown_filters = remaining;
-                        direct_rows = partitioned_files.iter().try_fold(0usize, |total, file| {
-                            let rows = file
-                                .extensions
-                                .get::<ParquetRowSelection>()?
-                                .selection()
-                                .row_count();
-                            total.checked_add(rows)
+                        direct_rows = waiting.or_else(|| {
+                            partitioned_files.iter().try_fold(0usize, |total, file| {
+                                let rows = file
+                                    .extensions
+                                    .get::<ParquetRowSelection>()?
+                                    .selection()
+                                    .row_count();
+                                total.checked_add(rows)
+                            })
                         });
                     }
                 }
@@ -2302,6 +2347,60 @@ impl IcebergScan {
             plan = global_limit(plan, limit);
         }
         Ok(plan)
+    }
+
+    /// How a scan of `planned` files looks one up as it opens it, and what it reads if the index
+    /// then cannot answer: the positions of the rows that pass the whole filter.
+    fn late_scan(
+        &self,
+        session: &dyn Session,
+        store_ctx: &StoreContext,
+        planned: &PlannedFiles,
+        url: &ObjectStoreUrl,
+        source: &ParquetSource,
+    ) -> Result<LateScan> {
+        let position = parquet_row_position_field(&self.arrow_schema);
+        let schema = TableSchema::builder(self.arrow_schema.clone())
+            .with_virtual_columns(vec![Arc::clone(&position)])
+            .build();
+        let table_schema = Arc::clone(schema.table_schema());
+        let filter = conjunction(planned.pushdown_filters.to_vec())
+            .ok_or_else(|| internal_datafusion_err!("an index lookup without a filter"))?;
+        let filter_text = filter.to_string();
+        let predicate = simplify_expr(
+            session,
+            &table_schema.as_ref().clone().to_dfschema()?,
+            filter,
+        )?;
+        let mut rescan = ParquetSource::new(schema)
+            .with_table_parquet_options(source.table_parquet_options().clone());
+        if let Some(factory) = source.parquet_file_reader_factory() {
+            rescan = rescan.with_parquet_file_reader_factory(Arc::clone(factory));
+        }
+        let rescan = Arc::new(rescan);
+        let index = table_schema.index_of(position.name())?;
+        let url = url.clone();
+        let plan = move |file: PartitionedFile| {
+            let config = FileScanConfigBuilder::new(url.clone(), Arc::clone(&rescan) as _)
+                .with_file(file)
+                .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
+                .build();
+            let scan = datafusion::datasource::source::DataSourceExec::from_data_source(config);
+            let rows = Arc::new(FilterExec::try_new(Arc::clone(&predicate), scan)?);
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(position.name(), index));
+            let plan: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+                vec![(column, position.name().clone())],
+                rows,
+            )?);
+            Ok(plan)
+        };
+        Ok(LateScan {
+            store: Arc::clone(&store_ctx.base),
+            rescan: Arc::new(plan),
+            context: session.task_ctx(),
+            filter: filter_text.into(),
+            late: MetricBuilder::new(source.metrics()).global_counter("equality_index_files_late"),
+        })
     }
 
     /// Attaches to the files of `deletes` their position deletes: they choose the file's rows
