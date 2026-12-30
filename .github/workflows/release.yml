@@ -6,47 +6,14 @@ permissions:
   contents: read
   actions: read
 jobs:
-  build:
+  count:
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        arm: [NEW]
-        include:
-          - { arm: NEW, commit: 37c67bc65f381d57ec65b926b8bd2a27ad9f5d1f }
+        slots: [192, 0]
     runs-on: ${{ matrix.runner }}
-    container: 'amazonlinux:2023'
-    timeout-minutes: 120
-    env:
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - run: dnf install -y clang cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ matrix.commit }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
-        with:
-          toolchain: '1.99.0'
-      - run: cargo build --locked --profile fast-release -p lakeserve
-      - run: mkdir dist && cp target/fast-release/lakeserve dist/ && ls -l dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.runner }}-${{ matrix.arm }}
-          path: dist
-  bench:
-    needs: build
-    if: always()
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [S192, S0]
-        include:
-          - { part: S192, files: 20, queries: '1 2 7 12 14 15 16 18 28 30 31 32 33 34 35', slots: 192 }
-          - { part: S0, files: 20, queries: '1 2 7 12 14 15 16 18 28 30 31 32 33 34 35', slots: 0 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,41 +21,23 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ matrix.runner }}-NEW
-          path: bin/NEW
-          merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: ${{ matrix.runner }}-NEW
-          path: bin/BASE
+          path: bin
           merge-multiple: true
           run-id: 52675364226
           github-token: ${{ github.token }}
-      - name: Fetch the files of hits
+      - name: Install bpftrace and fetch 20 files of hits
         run: |
-          mkdir data bin/BASE2
-          cp bin/BASE/lakeserve bin/BASE2/; chmod +x bin/*/lakeserve; ls -l bin/*/lakeserve
-          lscpu; free -m
-          for i in $(seq 0 $((${{ matrix.files }} - 1))); do
-            curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
-          done
-          wait; [ "$(ls data | wc -l)" = ${{ matrix.files }} ]
-      - name: Give the regions one size
-        if: matrix.column
-        run: |
-          python3 -m venv venv; venv/bin/pip install -q duckdb==1.4.3
-          venv/bin/python bench/arm/balanced.py ${{ matrix.column }} data balanced; rm -r data; mv balanced data; ls -l data | head -3
-      - name: Measure
-        shell: bash
+          chmod +x bin/lakeserve; lscpu; free -m
+          sudo apt-get update -q; sudo apt-get install -yq bpftrace gcc libc6-dev; bpftrace --version
+          mkdir data
+          seq 0 19 | xargs -P 5 -I{} curl -fsS --retry 5 -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
+          [ "$(ls data | wc -l)" = 20 ]
+      - shell: bash
         env:
-          QUERIES: ${{ matrix.queries }}
           LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: ${{ matrix.slots }}
-        run: >-
-          python3 bench/arm/paired.py 12x15 times.json data
-          BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve NEW=bin/NEW/lakeserve | tee report.md
+        run: python3 bench/arm/kernel.py kernel.json data bin/lakeserve | tee kernel.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: times-${{ matrix.part }}-${{ matrix.runner }}
-          path: |
-            report.md
-            times.json
+          name: kernel-${{ matrix.slots }}-${{ matrix.runner }}
+          path: kernel.*
