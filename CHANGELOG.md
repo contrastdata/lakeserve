@@ -954,8 +954,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A single-process server also keeps the physical plan of such a query, and runs a copy of it while
   the files, their statistics and the query history say the same. This saves milliseconds of
   each run, the more the more cores and files there are. Repeated TPC-DS queries over Iceberg tables
-  at scale 1 take 26% less time. Set
+  take 26% less time at scale 1 and 8% less at scale 10, and repeated ClickBench queries 14% less. Set
   `lakeserve.optimizer.keep_plans.physical = false` to plan every run anew.
+
+- The files that a scan of an Iceberg table was planned to are kept for later queries also where
+  planning tested the files' Bloom filters, as it does for a filter such as `year = 2001`, or read
+  samples of them. Such scans were planned from their files each time.
 
 - The cache of decoded columns (`parquet.decoded_batches.enabled`) keeps the few rows that a scan
   reads of a column chunk from their second recent read, where the file has no page index: each such
