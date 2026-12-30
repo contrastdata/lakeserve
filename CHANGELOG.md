@@ -957,6 +957,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Short queries on machines with many cores start faster: each partition of a merge, an exchange
   or an aggregation is set up in its own task, not one after another.
 
+- A query for the first rows by an order (`ORDER BY` with a small `LIMIT`) over a large scan reads
+  on all cores of a server with 128 or more, not on 64, and no longer derives the schema of each
+  file before it starts.
+
 - Repeated queries that cast dates, timestamps or other values to strings can reuse cached
   results across plans and workers. For example, grouping by `substr(CAST(d AS STRING), 1, 7)`
   used to miss the cache on every run. Different time zones still get separate results.

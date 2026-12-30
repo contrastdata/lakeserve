@@ -15,8 +15,8 @@ Planning starts with one partition per core of the processes that run a query.
   core.
 
 On a server without a mesh and with at least 128 cores, the planner can lower
-the target for a partitioned grouping, a top-K of at most one batch, or a
-partitioned semi or anti equijoin. It adds the row counts available for
+the target for a partitioned grouping or a partitioned semi or anti equijoin,
+also below a top-K of at most one batch. It adds the row counts available for
 unordered local files and in-memory tables before filtering. A scan with
 a pushed predicate can still supply its original row count. Other estimates require
 `execution.use_row_number_estimates_to_optimize_partitioning`.
@@ -24,9 +24,9 @@ a pushed predicate can still supply its original row count. Other estimates requ
 An exchange with P inputs and P outputs can have P² pairs. To amortize
 the cost of splitting work, the planner budgets about three batches of
 input per pair. It rounds up the square root of the input rows divided by
-three batch sizes. A small top-K uses the same budget to limit the number
-of streams it merges. The budget is a heuristic. A fused aggregate can
-subdivide its partitions internally.
+three batch sizes. The budget is a heuristic. A fused aggregate can
+subdivide its partitions internally. A top-K over a scan has no exchange,
+and reads on all cores.
 
 The planner keeps at least 64 partitions when idle. Narrower plans can
 slow down decoding and processing wide rows, even on small inputs. With
