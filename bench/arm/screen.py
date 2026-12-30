@@ -39,7 +39,9 @@ with tempfile.TemporaryDirectory() as home:
             rows = s.ask(sql)[1]["rows"]
         print(name, rows[:2])
         if name.startswith("RegionID"):
-            print("\n".join(r[-1] for r in s.ask("EXPLAIN " + sql)[1]["rows"]))
+            view, s.prefix = s.prefix, "EXPLAIN " + s.prefix
+            print("\n".join(r[-1] for r in s.ask(sql)[1]["rows"]))
+            s.prefix = view
     wall, used = {n: [] for n in QUERIES}, {n: 0.0 for n in QUERIES}
     for _ in range(rounds):
         for name in random.sample(list(QUERIES), len(QUERIES)):
