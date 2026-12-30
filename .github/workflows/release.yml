@@ -6,45 +6,15 @@ permissions:
   contents: read
   actions: read
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        arm: [NEW]
-        include:
-          - { arm: NEW, commit: 86543d271b69fb0140db4c2513f4a811f9792417 }
-    runs-on: ${{ matrix.runner }}
-    container: 'amazonlinux:2023'
-    timeout-minutes: 120
-    env:
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - run: dnf install -y clang cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ matrix.commit }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
-        with:
-          toolchain: '1.99.0'
-      - run: cargo build --locked --profile fast-release -p lakeserve
-      - run: mkdir dist && cp target/fast-release/lakeserve dist/ && ls -l dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ matrix.runner }}-${{ matrix.arm }}
-          path: dist
   bench:
-    needs: build
-    if: always()
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [A, D, User, Watch]
+        part: [A, User, Watch, Ids]
         include:
           - { part: A, files: 20, queries: '0 8 9 10 11 13', slots: 0 }
-          - { part: D, files: 20, queries: '8 9', slots: 64 }
+          - { part: Ids, files: 20, queries: '9', slots: 0, column: Ids }
           - { part: User, files: 20, queries: '9', slots: 0, column: UserID }
           - { part: Watch, files: 20, queries: '9', slots: 0, column: WatchID }
     runs-on: ${{ matrix.runner }}
@@ -58,6 +28,8 @@ jobs:
           pattern: ${{ matrix.runner }}-NEW
           path: bin/NEW
           merge-multiple: true
+          run-id: 52666755810
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ matrix.runner }}-BASE
@@ -82,13 +54,11 @@ jobs:
         env:
           QUERIES: ${{ matrix.queries }}
           LAKESERVE_EXECUTION__DEFAULT_PARALLELISM: ${{ matrix.slots }}
-        run: >-
-          python3 bench/arm/paired.py 12x15 times.json data
-          BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve NEW=bin/NEW/lakeserve | tee report.md
+        run: python3 bench/arm/plans.py data bin/BASE/lakeserve bin/NEW/lakeserve | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: times-${{ matrix.part }}-${{ matrix.runner }}
+          name: plans-${{ matrix.part }}-${{ matrix.runner }}
           path: |
             report.md
             times.json
