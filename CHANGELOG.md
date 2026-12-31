@@ -259,6 +259,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
+  refuses `DISTINCT`, as Spark does, which it ignored.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
@@ -706,6 +709,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
   keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
   by that key. It is off by default.
+- The table function `sql_keywords()` lists the keywords of the SQL dialect.
+
+- `*` and `t.*` as arguments of any function and in `IN` lists, as in `coalesce(*)`,
+  `concat(t.*, 'x')`, `struct(* EXCEPT (b))` or `2 IN (*)`. They failed with "Physical plan does not
+  support logical expression Wildcard". `count(t.*)` is refused, as in Spark.
+
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
   implements one append call. See
@@ -714,10 +723,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A server built with `Server::with_aggregate_function` adds an aggregate function to SQL.
   Workers need the same registration. See
   [the server's extensions](docs/architecture.md#building-a-server-with-extensions).
-
-- `*` and `t.*` as arguments of any function and in `IN` lists, as in `coalesce(*)`,
-  `concat(t.*, 'x')`, `struct(* EXCEPT (b))` or `2 IN (*)`. They failed with "Physical plan does not
-  support logical expression Wildcard". `count(t.*)` is refused, as in Spark.
 
 - Servers embedding Lakeserve can [run custom scans and partition-local operators on
   workers](docs/cluster.md#extension-operators). A scan defines the units of work that

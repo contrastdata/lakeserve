@@ -64,6 +64,7 @@ mod tests {
     mod materialize_index;
     mod merge_on_read;
     mod metadata_cleanup;
+    mod modes;
     mod pivoting;
     mod plan_approval;
     mod pruning;
@@ -76,6 +77,8 @@ mod tests {
     mod sf100;
     mod sliding_aggregates;
     mod star_arguments;
+
+    mod sql_keywords;
     mod statistics_on_write;
     mod storage_credentials;
     mod string_arguments;
