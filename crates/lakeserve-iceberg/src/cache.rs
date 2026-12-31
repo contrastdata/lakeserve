@@ -19,16 +19,23 @@ use crate::datasource::equality_deletes::LastApplied;
 use crate::datasource::position_deletes::{
     DeletedKeysCache, PositionDeleteCache, deleted_keys_cache, position_delete_cache,
 };
-use crate::datasource::scan::FrequentItems;
 use crate::datasource::scan::snapshot_files::{
     ManifestCache, SnapshotCache, SnapshotFiles, manifest_cache,
 };
+use crate::datasource::scan::{FrequentItems, IcebergScan};
 use crate::operations::statistics_file::SnapshotSketches;
 use crate::spec::TableMetadata;
 use crate::utils::external_error;
 
 /// How long the files a commit wrote are kept for the reads after it.
 const WRITTEN_TTL: Duration = Duration::from_secs(300);
+
+/// The share of the bytes of decoded metadata files that the scans made from them may take on top.
+const CURRENT_SCANS_SHARE: u64 = 4;
+
+/// The estimated bytes of a scan without its schemas, and of each field of a schema of its table.
+const SCAN_BYTES: u64 = 4096;
+const SCAN_BYTES_PER_FIELD: usize = 512;
 
 /// How much Iceberg metadata a server keeps.
 #[derive(Debug, Clone)]
@@ -98,11 +105,26 @@ const KEYS_PER_POSITIONS: u64 = 8;
 /// A decoded metadata file together with its estimated memory footprint in bytes.
 type CachedMetadata = (Arc<TableMetadata>, u64);
 
+/// The scan of a table's current snapshot as its metadata file gives it (see
+/// [`IcebergMetadataCache::current_scan`]).
+struct CurrentScan {
+    /// The decoded metadata file. Held weakly: no other can have its address while this is, and a
+    /// file that is decoded again is another.
+    metadata: Weak<TableMetadata>,
+    table_url: Url,
+    string_views: bool,
+    scan: IcebergScan,
+    bytes: u64,
+}
+
 /// The Iceberg metadata a server holds in memory.
 pub struct IcebergMetadataCache {
     metadata: Cache<String, CachedMetadata>,
     metadata_size_limit: u64,
     metadata_used: Arc<AtomicU64>,
+    /// The scans that reads of tables start from, by the location of the metadata file: every
+    /// query of a table between two commits makes the same one.
+    current_scans: Cache<String, Arc<CurrentScan>>,
     pub(crate) snapshots: SnapshotCache,
     /// Only snapshots that reached the minimum lookup count. Maintenance
     /// must not refresh the idle time of the snapshots it checks.
@@ -185,6 +207,18 @@ impl IcebergMetadataCache {
             } else {
                 options.metadata_size_limit
             },
+            current_scans: Cache::builder()
+                .name("iceberg-current-scans")
+                .max_capacity(if options.metadata_max_entries == 0 {
+                    0
+                } else {
+                    options.metadata_size_limit / CURRENT_SCANS_SHARE
+                })
+                .weigher(|_: &String, scan: &Arc<CurrentScan>| {
+                    u32::try_from(scan.bytes).unwrap_or(u32::MAX)
+                })
+                .time_to_idle(options.metadata_max_idle)
+                .build(),
             snapshots: moka::future::Cache::builder()
                 .name("iceberg-snapshot-files")
                 .max_capacity(options.snapshot_max_entries)
@@ -447,6 +481,41 @@ impl IcebergMetadataCache {
 
     pub(crate) fn table_metadata(&self, location: &str) -> Option<Arc<TableMetadata>> {
         self.metadata.get(location).map(|(metadata, _)| metadata)
+    }
+
+    /// The scan that `make` makes of the current snapshot of the table at `table_url` from
+    /// `metadata`, its metadata file at `location`, with strings read as views or not: a copy of
+    /// the one made before, while the decoded file is the same.
+    pub(crate) fn current_scan(
+        &self,
+        location: &str,
+        metadata: &Arc<TableMetadata>,
+        table_url: &Url,
+        string_views: bool,
+        make: impl FnOnce() -> Result<IcebergScan>,
+    ) -> Result<IcebergScan> {
+        if let Some(kept) = self.current_scans.get(location)
+            && std::ptr::eq(kept.metadata.as_ptr(), Arc::as_ptr(metadata))
+            && kept.table_url == *table_url
+            && kept.string_views == string_views
+        {
+            return Ok(kept.scan.clone());
+        }
+        let scan = make()?;
+        // A scan has the schemas of the table, those as Arrow has them and little else.
+        let fields: usize = metadata.schemas.iter().map(|s| s.fields().len()).sum();
+        let bytes = SCAN_BYTES + (fields * SCAN_BYTES_PER_FIELD + location.len()) as u64;
+        self.current_scans.insert(
+            location.to_string(),
+            Arc::new(CurrentScan {
+                metadata: Arc::downgrade(metadata),
+                table_url: table_url.clone(),
+                string_views,
+                scan: scan.clone(),
+                bytes,
+            }),
+        );
+        Ok(scan)
     }
 
     /// The bytes of resolved manifests held, as estimated.

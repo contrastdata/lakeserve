@@ -16,29 +16,49 @@ permissions:
   contents: read
   actions: read
 jobs:
-  bench:
+  build:
+    if: inputs.runs == 'build'
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+        with:
+          toolchain: '1.99.0'
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update -q; sudo apt-get install -yq protobuf-compiler libprotobuf-dev clang lld cmake > /dev/null
+          RUSTFLAGS="-C force-frame-pointers=yes" CARGO_INCREMENTAL=0 CARGO_PROFILE_FAST_PROFILING_DEBUG=0 cargo build --locked --profile fast-profiling -p lakeserve
+          zstd -T0 -9 target/fast-profiling/lakeserve -o lakeserve.zst; ls -l lakeserve.zst target/fast-profiling/lakeserve
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: symbols-${{ inputs.runner }}
+          path: lakeserve.zst
+  bench:
+    needs: build
+    if: always()
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ inputs.runner }}-SOON
-          path: got
-          run-id: ${{ inputs.runs }}
+          name: symbols-${{ inputs.runner }}
+          run-id: ${{ inputs.runs == 'build' && github.run_id || inputs.runs }}
           github-token: ${{ github.token }}
       - run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
-          sudo apt-get update -q; sudo apt-get install -yq lld linux-tools-common "linux-tools-$(uname -r)"; sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          mkdir -p link bin; zstd -dc got/link.tar.zst | tar -xf - -C link --strip-components=1
-          sed 's/^--strip-all$/--strip-debug/' link/response.txt > link/r.txt; (cd link && ld.lld @r.txt -o $PWD/../bin/lakeserve); rm -r link got; ls -l bin
-          mkdir data; seq 0 $((${{ inputs.files }} - 1)) | xargs -P 5 -I{} curl -fsS --retry 5 --retry-all-errors -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
+          sudo apt-get update -q; sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)" > /dev/null; sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          mkdir -p bin data; zstd -qd lakeserve.zst -o bin/lakeserve; chmod +x bin/lakeserve
+          seq 0 $((${{ inputs.files }} - 1)) | xargs -P 5 -I{} curl -fsS --retry 5 --retry-all-errors -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
       - shell: bash
         run: |
           set -o pipefail
-          python3 bench/arm/firstprof.py data bin/lakeserve ${{ inputs.plans }} ${{ inputs.queries }} | tee report.md
+          python3 -u bench/arm/firstprof.py data bin/lakeserve ${{ inputs.plans }} ${{ inputs.queries }} | tee report.md
       - if: failure()
         run: tail -50 wide/log; df -h .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

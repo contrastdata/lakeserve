@@ -149,7 +149,7 @@ pub struct IcebergScan {
     /// The table location (URI)
     table_uri: String,
     /// The current schema of the table
-    schema: Schema,
+    schema: Arc<Schema>,
     schema_history: Arc<[Schema]>,
     name_mapping: Option<crate::spec::name_mapping::NameMapping>,
     format_version: crate::spec::FormatVersion,
@@ -366,7 +366,7 @@ impl IcebergScan {
             schema_history: Arc::from([schema.clone()]),
             name_mapping: None,
             format_version: crate::spec::FormatVersion::V2,
-            schema,
+            schema: Arc::new(schema),
             snapshot: Some(snapshot),
             input_file_metadata_required: false,
             column_ndv: Arc::default(),
@@ -426,7 +426,7 @@ impl IcebergScan {
             schema_history: Arc::from([schema.clone()]),
             name_mapping: None,
             format_version: crate::spec::FormatVersion::V2,
-            schema,
+            schema: Arc::new(schema),
             snapshot: None,
             input_file_metadata_required: false,
             column_ndv: Arc::default(),
@@ -2297,7 +2297,7 @@ impl IcebergScan {
         let workload = self
             .bloom_workload_table
             .filter(|_| !self.is_scoped())
-            .map(|id| (id, &self.schema));
+            .map(|id| (id, self.schema.as_ref()));
         let plan = async {
             if layout.is_some() {
                 // The lookup is noted, as planning the files would note it.
@@ -2467,7 +2467,7 @@ impl IcebergScan {
         if tasks.iter().all(|task| task.deletes.equality.is_empty()) {
             return Ok(planned);
         }
-        let schemas = self.schema_history.iter().chain([&self.schema]);
+        let schemas = self.schema_history.iter().chain([self.schema.as_ref()]);
         let keys = PartitionKeys::new(&self.partition_specs, schemas);
         // Files that share both have the same delete files, but for those older than a data
         // file or without its keys, which do not delete its rows.

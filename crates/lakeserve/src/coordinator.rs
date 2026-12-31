@@ -12,12 +12,12 @@ use lakeserve_common_datafusion::history::CardinalityHistory;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_distributed::{
     BackgroundOptions, CLUSTERED_SESSION_DEFAULTS, Cluster, DistributedJobRunnerFactory,
-    ExecutionCodec, ExecutionCodecs, Placements,
+    ExecutionCodec, ExecutionCodecs, Placements, serve_slices,
 };
 use lakeserve_execution::admission::{
     Admission, AdmissionConfig, AdmissionOptions, DEFAULT_MAX_QUEUED, MemoryAdmissionMode,
 };
-use lakeserve_mesh::{Coordinator, Secret};
+use lakeserve_mesh::{BlockReadSink, Coordinator, Secret};
 use lakeserve_object_store::cleanup;
 use lakeserve_pgwire::{PgEndpoint, endpoint as pg_endpoint};
 use lakeserve_session::optimizer::local_physical_optimizer_rules;
@@ -286,7 +286,10 @@ pub(crate) fn run_engine(
             }),
         )?;
         let cluster = start_cluster(
-            mesh.map(|(secret, address)| (secret, address, mesh_config.compression)),
+            mesh.map(|(secret, address)| {
+                let block_reads = serve_slices(Arc::clone(&node.block_cache));
+                (secret, address, mesh_config.compression, block_reads)
+            }),
             &admission_config,
             &runtimes,
             &admission,
@@ -449,9 +452,15 @@ fn apply_clustered_defaults(config: &mut AppConfig) {
 }
 
 /// Listens for workers on the mesh if the coordinator has a mesh secret, with the bounds on queries
-/// following the workers as they join and leave.
+/// following the workers as they join and leave, and answers their reads of the footers it planned
+/// with.
 async fn start_cluster(
-    mesh: Option<(Secret, SocketAddr, lakeserve_mesh::MeshCompression)>,
+    mesh: Option<(
+        Secret,
+        SocketAddr,
+        lakeserve_mesh::MeshCompression,
+        Option<BlockReadSink>,
+    )>,
     config: &AdmissionConfig,
     runtimes: &Runtimes,
     admission: &Arc<Admission>,
@@ -460,11 +469,12 @@ async fn start_cluster(
     placements: Arc<Placements>,
     codecs: Arc<ExecutionCodecs>,
 ) -> Result<Option<Cluster>, Box<dyn Error>> {
-    let Some((secret, mesh_address, compression)) = mesh else {
+    let Some((secret, mesh_address, compression, block_reads)) = mesh else {
         return Ok(None);
     };
     let (mut coordinator, address) =
-        Coordinator::bind(mesh_address, secret, runtimes.mesh().clone()).await?;
+        Coordinator::bind_serving(mesh_address, secret, runtimes.mesh().clone(), block_reads)
+            .await?;
     coordinator.compression = compression;
     info!("mesh listening on {address}");
     follow_workers(

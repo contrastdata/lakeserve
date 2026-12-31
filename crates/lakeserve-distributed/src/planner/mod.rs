@@ -80,7 +80,9 @@ use self::qualify::{
     fetched_top_n, in_memory_rows_bytes, intermediate_qualifies, is_shippable_leaf, key_groups,
     leaf_qualifies, replicated_scan_bytes, scan_files,
 };
-pub(crate) use self::split::{RANGE_BYTES, placement_ranges, ranked_workers, run_bounds};
+pub(crate) use self::split::{
+    RANGE_BYTES, peer_readable, placement_ranges, ranked_workers, run_bounds,
+};
 use self::split::{Split, split_files};
 use self::spread::Read;
 pub(crate) use self::stages::strip_orphaned_dynamic_filters;

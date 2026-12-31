@@ -79,7 +79,8 @@ struct Worker {
     runtime_filters: Arc<RuntimeFilterRegistry>,
     peers: Arc<Peers>,
     /// The owners of the ranges this worker's tasks read and do not own, whose caches its own
-    /// reads blocks of those ranges from; none if it has no block cache.
+    /// reads blocks of those ranges from, and the coordinators that planned their files; none if
+    /// it has no block cache.
     blocks: Option<Arc<PeerBlocks>>,
     encoder: BatchEncoder,
     background: Handle,
@@ -273,6 +274,9 @@ async fn serve_coordinator(
                     info.address,
                     registration.membership_version
                 );
+                if let Some(blocks) = &worker.blocks {
+                    blocks.learn_coordinator(coordinator, registration.serves_slices);
+                }
                 let mux = registration.mux.clone();
                 let reporter = Arc::clone(worker);
                 let address = coordinator.to_owned();
@@ -284,6 +288,9 @@ async fn serve_coordinator(
                     _ = feedback => {}
                 }
                 log::warn!("lost the coordinator at {coordinator}");
+                if let Some(blocks) = &worker.blocks {
+                    blocks.learn_coordinator(coordinator, false);
+                }
                 // Its queries end with it here: none will end them.
                 worker.shared_builds.end_coordinator(coordinator);
             }
@@ -497,11 +504,13 @@ mod peer_read_bench;
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod block_read_tests {
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::execution::object_store::ObjectStoreUrl;
     use lakeserve_mesh::proto::{OwnedRange, Peer};
     use lakeserve_storage::{BlockCacheConfig, BlockCacheDiskConfig, PeerRead, PeerReads};
     use object_store::memory::InMemory;
     use object_store::path::Path;
-    use object_store::{ObjectStoreExt, PutPayload};
+    use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
     use super::*;
 
@@ -739,6 +748,183 @@ mod block_read_tests {
         let answer = moved.read(read()).unwrap().answer.await.unwrap();
         assert!(answer.held);
         assert_eq!(&answer.bytes.await.unwrap()[..], expected);
+    }
+
+    /// A coordinator that serves the slices its block cache holds, over `objects` as the store at
+    /// `s3://bucket`: where it is reached, what its cache reads that store through, the cache, and
+    /// the directory of its files.
+    struct Planner {
+        coordinator: lakeserve_mesh::Coordinator,
+        address: String,
+        store: Arc<lakeserve_storage::BlockCacheObjectStore>,
+        cache: Arc<BlockCache>,
+        requests: Arc<lakeserve_storage::ObjectStoreCounters>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Planner {
+        async fn new(objects: &Arc<InMemory>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let config = BlockCacheConfig {
+                disk: BlockCacheDiskConfig {
+                    path: Some(dir.path().display().to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let cache = Arc::new(BlockCache::try_new(&config, None, Handle::current()).unwrap());
+            let requests = Arc::new(lakeserve_storage::ObjectStoreCounters::default());
+            let counted = Arc::new(lakeserve_storage::CountingObjectStore::new(
+                Arc::clone(objects) as Arc<dyn ObjectStore>,
+                Arc::clone(&requests),
+            ));
+            let store = cache.serve(counted, &url::Url::parse("s3://bucket").unwrap());
+            let bound = lakeserve_mesh::Coordinator::bind_serving(
+                "127.0.0.1:0",
+                Secret::new(&[7; 32]),
+                Handle::current(),
+                crate::serve_slices(Arc::clone(&cache)),
+            );
+            let (coordinator, address) = bound.await.unwrap();
+            Self {
+                coordinator,
+                address: address.to_string(),
+                store,
+                cache,
+                requests,
+                _dir: dir,
+            }
+        }
+
+        /// Reads `range` of `path`, as planning reads a footer, until its slices are on disk.
+        async fn plan_with(&self, path: &Path, range: std::ops::Range<u64>) {
+            let size = self
+                .store
+                .get_range(path, range.clone())
+                .await
+                .map(|_| range.end);
+            let size = size.unwrap();
+            let held = async {
+                while !matches!(
+                    self.store.slice_status(path, size, None, &range),
+                    (lakeserve_storage::PeerStatus::Held, _)
+                ) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), held)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn coordinators_serve_the_footers_they_planned_with_and_fetch_nothing() {
+        let objects = Arc::new(InMemory::new());
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 241) as u8).collect();
+        let size = data.len() as u64;
+        let paths = ["t/0.parquet", "t/1.parquet"].map(Path::from);
+        for path in &paths {
+            let put = PutPayload::from(data.clone());
+            objects.put(path, put).await.unwrap();
+        }
+        let (x, y) = (Planner::new(&objects).await, Planner::new(&objects).await);
+        let footer = size - 1000..size;
+        x.plan_with(&paths[0], footer.clone()).await;
+        y.plan_with(&paths[1], footer.clone()).await;
+        let peers = Arc::new(Peers::new(Secret::new(&[7; 32]), Handle::current()));
+        let blocks = PeerBlocks::new("a".into(), peers);
+        let url = ObjectStoreUrl::parse("s3://bucket").unwrap();
+        for (planner, path) in [(&x, &paths[0]), (&y, &paths[1])] {
+            blocks.learn_coordinator(&planner.address, true);
+            let file = PartitionedFile::new(path.to_string(), size);
+            blocks.learn_planned(&planner.address, &url, &[file]);
+        }
+        let slices = 4 * (64 << 10)..size;
+        let read = |path: &Path, range: std::ops::Range<u64>| PeerRead {
+            scope: Arc::from("s3://bucket"),
+            location: path.clone(),
+            size,
+            e_tag: None,
+            range,
+            budget: None,
+        };
+        let requests = |planner: &Planner| planner.requests.snapshot().get_requests;
+        let before = [requests(&x), requests(&y)];
+        // Each of the coordinator that planned the file, with the version the plan did not name.
+        for (planner, path) in [(&x, &paths[0]), (&y, &paths[1])] {
+            let reply = blocks.read_slice(read(path, slices.clone())).unwrap();
+            assert!(reply.keep);
+            let answer = reply.answer.await.unwrap();
+            assert!(answer.held);
+            assert_eq!(answer.e_tag, objects.head(path).await.unwrap().e_tag);
+            let bytes = answer.bytes.await.unwrap();
+            assert_eq!(&bytes[..], &data[slices.start as usize..]);
+            let served = planner.cache.peer_read_stats();
+            assert_eq!(
+                (served.served, served.served_bytes),
+                (1, size - slices.start)
+            );
+        }
+        // What a coordinator does not hold it says so of, and does not fetch: slices that it did
+        // not plan with, another version, and data, even of a reader that would have it fetch.
+        let miss = blocks.read_slice(read(&paths[0], 0..100)).unwrap();
+        let another = PeerRead {
+            e_tag: Some("other".into()),
+            ..read(&paths[0], slices.clone())
+        };
+        let another = blocks.read_slice(another).unwrap();
+        for reply in [miss, another] {
+            let missed = reply.answer.await;
+            assert!(missed.is_err_and(|e| e.is::<lakeserve_storage::PeerNotHeld>()));
+        }
+        blocks.learn(
+            &[Peer {
+                worker_id: "x".into(),
+                address: x.address.clone(),
+            }],
+            &[OwnedRange {
+                store: "s3://bucket/".into(),
+                location: paths[0].to_string(),
+                start: 0,
+                end: size,
+                owner: "x".into(),
+                placement: 0,
+                held_only: false,
+                keep: false,
+            }],
+        );
+        let data_read = blocks.read(read(&paths[0], 0..200_000)).unwrap();
+        let missed = data_read.answer.await;
+        assert!(missed.is_err_and(|e| e.is::<lakeserve_storage::PeerNotHeld>()));
+        assert_eq!([requests(&x), requests(&y)], before);
+        // Reading blocks made this worker a member of neither cluster.
+        for planner in [&x, &y] {
+            assert!(planner.coordinator.membership().borrow().workers.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_coordinator_that_cannot_be_reached_is_left_alone() {
+        let peers = Arc::new(Peers::new(Secret::new(&[7; 32]), Handle::current()));
+        let blocks = PeerBlocks::new("a".into(), peers);
+        let url = ObjectStoreUrl::parse("s3://bucket").unwrap();
+        // Bound and closed again: nothing listens there.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = gone.local_addr().unwrap().to_string();
+        blocks.learn_coordinator(&gone, true);
+        blocks.learn_planned(&gone, &url, &[PartitionedFile::new("t/0", 1000)]);
+        let read = || PeerRead {
+            scope: Arc::from("s3://bucket"),
+            location: Path::from("t/0"),
+            size: 1000,
+            e_tag: None,
+            range: 0..1000,
+            budget: None,
+        };
+        let failed = blocks.read_slice(read()).unwrap().answer.await;
+        assert!(failed.is_err_and(|e| !e.is::<lakeserve_storage::PeerNotHeld>()));
+        assert!(blocks.read_slice(read()).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

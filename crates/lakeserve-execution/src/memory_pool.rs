@@ -99,7 +99,7 @@ pub const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const RECLAIM_WAIT: Duration = Duration::from_millis(250);
 const RECLAIM_POLL: Duration = Duration::from_millis(5);
 /// A refused operator that cannot spill waits while memory is being freed; once this long passes
-/// without any, the query that holds the most gives way.
+/// in which queries never held less than they had before, the one that holds the most gives way.
 const NO_PROGRESS: Duration = Duration::from_secs(1);
 /// What an operator may always hold, as the share of the pool [`ServerMemoryPool::floor`] gives
 /// it, and at most [`MAX_FLOOR`]: a batch, a merge's cursors, an empty table.
@@ -909,7 +909,9 @@ impl QueryMemoryPool {
     ) -> Result<()> {
         let consumer = reservation.consumer().id();
         self.server.reclaim_waits.fetch_add(1, Ordering::Relaxed);
-        let mut held = self.server.reserved_by_queries();
+        // The least that queries held since the wait began. Other queries that come and go free
+        // only what they took: a stream of them must not keep this one waiting for ever.
+        let mut least = self.server.reserved_by_queries();
         let mut freed_at = Instant::now();
         let mut reclaimed_at: Option<Instant> = None;
         let mut gave_way_at: Option<Instant> = None;
@@ -930,10 +932,10 @@ impl QueryMemoryPool {
             }
             let now = Instant::now();
             let reserved = self.server.reserved_by_queries();
-            if reserved < held {
+            if reserved < least {
                 freed_at = now;
+                least = reserved;
             }
-            held = reserved;
             if now.duration_since(freed_at) < NO_PROGRESS {
                 continue;
             }
@@ -1608,6 +1610,30 @@ mod tests {
         let request = MemoryConsumer::new("join").register(&pool);
         assert!(request.try_grow(200).is_err());
         assert!(stalled.reclaimable() > 0);
+    }
+
+    #[test]
+    fn queries_that_come_and_go_do_not_extend_a_wait() {
+        let server = server(1000, None);
+        let (large, small) = (query(&server), query(&server));
+        let table = MemoryConsumer::new("join").register(&large);
+        table.try_grow(900).unwrap();
+        let (done, waited) = (AtomicBool::new(false), Instant::now());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let batch = MemoryConsumer::new("scan").register(&small);
+                while !done.load(Ordering::Relaxed) && waited.elapsed() < 10 * NO_PROGRESS {
+                    batch.grow(50);
+                    std::thread::sleep(4 * RECLAIM_POLL);
+                    batch.free();
+                    std::thread::sleep(4 * RECLAIM_POLL);
+                }
+            });
+            let grown = table.try_grow(200);
+            done.store(true, Ordering::Relaxed);
+            assert!(grown.is_err());
+        });
+        assert!(waited.elapsed() < 5 * NO_PROGRESS);
     }
 
     #[test]

@@ -228,7 +228,7 @@ async fn table(name: &str, partitions: i32, spark: bool) -> Table {
             Some(sequence),
             None,
             ManifestMetadata::new(
-                Arc::new(scan.schema.clone()),
+                Arc::clone(&scan.schema),
                 0,
                 spec.clone(),
                 FormatVersion::V2,

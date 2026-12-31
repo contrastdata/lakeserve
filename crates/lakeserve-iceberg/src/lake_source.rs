@@ -1857,8 +1857,7 @@ async fn resolve_iceberg_scan(ctx: &dyn Session, mut info: SourceInfo) -> Result
         .parquet
         .schema_force_view_types;
     Ok(table
-        .new_scan(&read.options)?
-        .with_string_views(string_views)
+        .cached_scan(&cache, &read.options, string_views)?
         .with_scoped_read(scoped))
 }
 

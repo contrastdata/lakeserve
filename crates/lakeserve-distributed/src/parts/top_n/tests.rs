@@ -136,8 +136,7 @@ async fn parted_scan(
     cores: usize,
 ) -> Option<Arc<dyn ExecutionPlan>> {
     let parts = top_n.in_parts(&ctx.runtime_env(), cores, 8).await?;
-    let (config, source) = parquet_scan(top_n.scan())?;
-    super::super::in_groups(config, source, parts)
+    super::super::in_groups(top_n.scan(), parts)
 }
 
 /// `plan` with its top-N's scan in parts for `cores` cores, the top-N's filter handed to the

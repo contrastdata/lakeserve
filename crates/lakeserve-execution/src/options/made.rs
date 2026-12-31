@@ -91,7 +91,7 @@ fn same_extension(a: &dyn ExtensionOptions, b: &dyn ExtensionOptions) -> bool {
         a_any.downcast_ref::<PlanResources>(),
         b_any.downcast_ref::<PlanResources>(),
     ) {
-        return a.memory_per_partition == b.memory_per_partition;
+        return a.memory_per_partition == b.memory_per_partition && a.local_cores == b.local_cores;
     }
     // One of an embedding application, whose type has no comparison.
     let (a, b) = (a.entries(), b.entries());

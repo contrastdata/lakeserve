@@ -14,6 +14,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion_datasource::file_stream::{FileFeed, SharedWorkSource, WorkObserver};
 use lakeserve_common_datafusion::scan::{Steered, steered};
@@ -130,6 +131,9 @@ struct ScanQueue {
     /// Where the owners of the pieces given to the queue are learned, for the worker's cache to
     /// read them from theirs; none unless the workers read peers' caches.
     owners: Option<Owners>,
+    /// Where it is learned that the coordinator planned the files given to the queue, of the store
+    /// at the URL; none unless the session reads peers' caches.
+    planned: Option<(Arc<PeerBlocks>, ObjectStoreUrl)>,
 }
 
 /// The worker's directory of the owners of ranges, with where to reach the task's peers.
@@ -593,6 +597,8 @@ pub(crate) fn install(
                 }),
                 _ => None,
             };
+            let planned = (steer.blocks.filter(|_| options.peer_cache_reads))
+                .map(|blocks| (Arc::clone(blocks), config.object_store_url.clone()));
             let (cold_us, cold_slowdown) = super::model::cold_costs(
                 options.dynamic_scans_cold_us as f64,
                 options.dynamic_scans_cold_percent as f64 / 100.0,
@@ -602,7 +608,11 @@ pub(crate) fn install(
                 if let Some(owners) = &owners {
                     owners.learn(&added.owned_ranges);
                 }
-                files.extend(decode_grant(steer.ctx, added, tag)?);
+                let added = decode_grant(steer.ctx, added, tag)?;
+                if let Some((blocks, store)) = &planned {
+                    blocks.learn_planned(steer.coordinator, store, &added);
+                }
+                files.extend(added);
             }
             let streams = config.file_groups.len().max(1);
             let progress = Arc::new(Progress {
@@ -639,6 +649,7 @@ pub(crate) fn install(
                 told: Mutex::default(),
                 sequence: AtomicU64::new(0),
                 owners,
+                planned,
             });
             steer.queues.register(&queue);
             steering.loops.push(tokio::spawn(request_more(
@@ -722,6 +733,9 @@ async fn request_more(queue: Arc<ScanQueue>, mux: Mux, ctx: Arc<TaskContext>, ta
         // from their owners.
         if let Some(owners) = &queue.owners {
             owners.learn(&grant.owned_ranges);
+        }
+        if let Some((blocks, store)) = &queue.planned {
+            blocks.learn_planned(&queue.key.coordinator, store, &files);
         }
         {
             let mut feed = queue.feed();
