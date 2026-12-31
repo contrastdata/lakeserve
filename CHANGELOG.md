@@ -259,15 +259,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
-- A number in an array, map or struct that is cast to a TIMESTAMP is a count of seconds, as it is
-  outside of them, and a TIMESTAMP cast to a number gives seconds. `CAST(array(1700000000) AS
-  ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
-  them convert as other values do too, and fail with the same errors or give NULL under `try_cast`.
-
-- `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
-  `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
-  these casts returned an unrelated value.
-
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
@@ -283,6 +274,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   parts there, and stops that work when its query ends. `CREATE TABLE ... AS SELECT ... ORDER BY`
   over 28.8 million rows on one server passed 40 of 40 times with limits from 576 to 1408 MiB, 24
   of 40 before. It takes half the time at 1024 and 1408 MiB, and 12% longer at 576 MiB.
+
+- `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
+  `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
+  these casts returned an unrelated value.
+
+- A number in an array, map or struct that is cast to a TIMESTAMP is a count of seconds, as it is
+  outside of them, and a TIMESTAMP cast to a number gives seconds. `CAST(array(1700000000) AS
+  ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
+  them convert as other values do too, and fail with the same errors or give NULL under `try_cast`.
 
 - A query that waits for memory gives up, or has the largest query make room, once queries have
   freed none for a second. Small queries that came and went counted as memory being freed, so a
@@ -681,8 +681,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
-- Numbers and strings can be cast to every type of interval, as in `CAST('1 2:3:4.5' AS INTERVAL DAY
-  TO SECOND)`, `CAST(90 AS INTERVAL MINUTE)` or `CAST('1-2' AS INTERVAL YEAR TO MONTH)`.
+- `INSERT INTO t BY NAME REPLACE WHERE ...` matches the columns of the query by name, as in Spark.
+  Without `BY NAME` it still matches them by position.
 
 - On a cluster, a scan that an embedding server registers can take part in
   [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
@@ -693,6 +693,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   one node and on a cluster. `MAX RECURSION LEVEL n`, `spark.sql.cteRecursionLevelLimit` (100) and
   `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects
   fail with its error classes. These queries were rejected as not implemented.
+
+- Numbers and strings can be cast to every type of interval, as in `CAST('1 2:3:4.5' AS INTERVAL DAY
+  TO SECOND)`, `CAST(90 AS INTERVAL MINUTE)` or `CAST('1-2' AS INTERVAL YEAR TO MONTH)`.
 
 - Scans of local Parquet files that a text index, equality index or page statistics narrow to some
   rows now keep the [decoded columns](docs/monitoring.md#decoded-parquet-batches) they read, as full
@@ -900,6 +903,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
   binaries are a quarter smaller and have the code that usual queries call in one place. The
   server is ready once it has read that code, and reads the rest ten seconds later.
+
+- The first queries on a host that has just booted are faster on a cluster and for PostgreSQL and
+  Spark clients: on hosts with four cores, short queries on a cluster take a quarter less time
+  and the cluster is ready a tenth sooner. The code that these use is now among the code that a
+  server reads before it is ready, which takes a single server about 10 ms longer.
 
 - Short queries that run again and again start sooner. The server keeps the scan it makes of a
   table's current snapshot until the next commit, instead of converting the table's schema again
