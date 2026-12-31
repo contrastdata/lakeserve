@@ -1,23 +1,15 @@
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, TimeUnit};
+use arrow::datatypes::DataType;
 use datafusion::functions::expr_fn;
-use datafusion_common::{DFSchemaRef, ScalarValue};
+use datafusion_common::ScalarValue;
 use datafusion_expr::{ExprSchemable, cast, expr, lit, try_cast, when};
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
-use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
-use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
-use lakeserve_logical_optimizer::type_coercion::with_names_of_first;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{
-    FunctionContextInput, ScalarFunction, ScalarFunctionInput, merge_nullability,
-};
-use crate::function::datetime_utils::{
-    cast_to_session_timestamp, coerce_timestamp_ntz_values, is_timestamp_ntz_mix,
-};
-use crate::resolver::coerce_comparison_predicate;
+use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::datetime_utils::{cast_to_session_timestamp, is_timestamp_ntz_mix};
+use crate::resolver::{Unified, coerce_comparison_predicate, with_interval_units};
 
 fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
@@ -40,17 +32,21 @@ fn case(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             }
         }
     }
-    let branch_values = coerce_string_temporal_values(branch_values, &function_context)?;
+    let Unified {
+        values: branch_values,
+        field,
+    } = function_context.unify("CASE", branch_values)?;
     let when_then_expr = conditions
         .into_iter()
         .zip(branch_values)
         .map(|(condition, value)| (Box::new(condition), Box::new(value)))
         .collect();
-    Ok(expr::Expr::Case(expr::Case {
+    let case = expr::Expr::Case(expr::Case {
         expr: None, // Expr::Case in from_ast_expression incorporates into when_then_expr
         when_then_expr,
         else_expr: None,
-    }))
+    });
+    Ok(with_interval_units(case, field))
 }
 
 fn if_expr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -59,13 +55,14 @@ fn if_expr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
     let (when_expr, then_expr, else_expr) = arguments.three()?;
-    let (then_expr, else_expr) =
-        coerce_string_temporal_values(vec![then_expr, else_expr], &function_context)?.two()?;
-    Ok(expr::Expr::Case(expr::Case {
+    let Unified { values, field } = function_context.unify("if", vec![then_expr, else_expr])?;
+    let (then_expr, else_expr) = values.two()?;
+    let case = expr::Expr::Case(expr::Case {
         expr: None,
         when_then_expr: vec![(Box::new(when_expr), Box::new(then_expr))],
         else_expr: Some(Box::new(else_expr)),
-    }))
+    });
+    Ok(with_interval_units(case, field))
 }
 
 fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -73,81 +70,16 @@ fn coalesce(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         arguments,
         function_context,
     } = input;
-    let arguments = coerce_string_temporal_values(arguments, &function_context)?;
-    let arguments = with_structs_of_first(arguments, function_context.schema)?;
-    Ok(expr_fn::coalesce(arguments))
-}
-
-/// The arguments of a function that returns any of them, with the names of the first in all
-/// structs. Fields that can be NULL in one of them can be NULL in all, as the branches of a `CASE`
-/// have one type.
-fn with_structs_of_first(
-    arguments: Vec<expr::Expr>,
-    schema: &DFSchemaRef,
-) -> PlanResult<Vec<expr::Expr>> {
-    let arguments = with_names_of_first(arguments, schema)?;
-    let types = arguments
-        .iter()
-        .map(|argument| argument.get_type(schema))
-        .collect::<Result<Vec<_>, _>>()?;
-    let common = types
-        .iter()
-        .cloned()
-        .reduce(|left, right| merge_nullability(&left, &right))
-        .unwrap_or(DataType::Null);
-    Ok(arguments
-        .into_iter()
-        .zip(types)
-        .map(|(argument, data_type)| {
-            let nullable = merge_nullability(&data_type, &common);
-            if data_type.is_null() || nullable == data_type {
-                argument
-            } else {
-                cast(argument, nullable)
-            }
-        })
-        .collect())
+    let Unified { values, field } = function_context.unify("coalesce", arguments)?;
+    Ok(with_interval_units(expr_fn::coalesce(values), field))
 }
 
 /// Spark defines `nvl2` as `if` on whether the first argument is not null.
 fn nvl2(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let ScalarFunctionInput {
-        arguments,
-        function_context,
-    } = input;
-    let (value, then_value, else_value) = arguments.three()?;
-    let schema = function_context.schema;
-    let then_type = then_value.get_type(schema)?;
-    let else_type = else_value.get_type(schema)?;
-    let is_timestamp = |data_type: &DataType| matches!(data_type, DataType::Timestamp(_, Some(_)));
-    let date_timestamp_mix = (is_date_type(&then_type) && is_timestamp(&else_type))
-        || (is_timestamp(&then_type) && is_date_type(&else_type));
-    // TODO: Use `if` for all types once it returns the common type of its branches.
-    if !date_timestamp_mix && !is_timestamp_ntz_mix(&[then_type.clone(), else_type.clone()]) {
-        let (then_value, else_value) =
-            with_structs_of_first(vec![then_value, else_value], schema)?.two()?;
-        return Ok(expr_fn::nvl2(value, then_value, else_value));
-    }
-    // Spark casts a DATE to TIMESTAMP at the start of its day in the session time zone, whatever
-    // zone labels the other value.
-    let timezone = &function_context.plan_config.session_timezone_label();
-    // The cast of midnight converts like Spark in a DST gap or overlap, where Arrow's cast fails.
-    let session_date = |value: expr::Expr, data_type: &DataType| {
-        if is_date_type(data_type) {
-            cast_timestamp_ntz_to_ltz(
-                cast(value, DataType::Timestamp(TimeUnit::Microsecond, None)),
-                timezone,
-                false,
-            )
-        } else {
-            value
-        }
-    };
-    let then_value = session_date(then_value, &then_type);
-    let else_value = session_date(else_value, &else_type);
+    let (value, then_value, else_value) = input.arguments.three()?;
     if_expr(ScalarFunctionInput {
         arguments: vec![value.is_not_null(), then_value, else_value],
-        function_context,
+        function_context: input.function_context,
     })
 }
 
@@ -190,107 +122,6 @@ fn nvl(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         arguments: vec![left, right],
         function_context,
     })
-}
-
-fn coerce_string_temporal_values(
-    arguments: Vec<expr::Expr>,
-    function_context: &FunctionContextInput<'_>,
-) -> PlanResult<Vec<expr::Expr>> {
-    let data_types = arguments
-        .iter()
-        .map(|arg| arg.get_type(function_context.schema))
-        .collect::<Result<Vec<_>, _>>()?;
-    let has_string = data_types.iter().any(is_string_type);
-    let temporal_type =
-        common_temporal_type(&data_types, &function_context.plan_config.session_timezone);
-    let arguments = if has_string {
-        if let Some(temporal_type) = temporal_type {
-            if function_context.plan_config.ansi_mode {
-                arguments
-                    .into_iter()
-                    .zip(data_types.iter())
-                    .map(|(arg, data_type)| coerce_to_temporal(arg, data_type, &temporal_type))
-                    .collect::<PlanResult<Vec<_>>>()?
-            } else {
-                arguments
-                    .into_iter()
-                    .zip(data_types)
-                    .map(|(arg, data_type)| {
-                        if is_temporal_type(&data_type) {
-                            SparkToUtf8::udf(None).call(vec![arg])
-                        } else {
-                            arg
-                        }
-                    })
-                    .collect()
-            }
-        } else {
-            arguments
-        }
-    } else {
-        coerce_timestamp_ntz_values(
-            arguments,
-            function_context.schema,
-            &function_context.plan_config.session_timezone_label(),
-        )?
-    };
-    Ok(arguments)
-}
-
-fn coerce_to_temporal(
-    arg: expr::Expr,
-    data_type: &DataType,
-    target_type: &DataType,
-) -> PlanResult<expr::Expr> {
-    if data_type == target_type {
-        return Ok(arg);
-    }
-    if is_string_type(data_type) {
-        // This is only reached when ANSI mode requires a temporal common type.
-        let mode = SparkCastMode::Fail;
-        Ok(SparkCast::cast(arg, data_type, target_type, mode)?)
-    } else if is_temporal_type(data_type) {
-        Ok(cast(arg, target_type.clone()))
-    } else {
-        Ok(arg)
-    }
-}
-
-fn common_temporal_type(data_types: &[DataType], session_timezone: &Arc<str>) -> Option<DataType> {
-    if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
-    {
-        Some(DataType::Timestamp(
-            TimeUnit::Microsecond,
-            Some(Arc::clone(session_timezone)),
-        ))
-    } else if data_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, None)))
-    {
-        Some(DataType::Timestamp(TimeUnit::Microsecond, None))
-    } else {
-        data_types
-            .iter()
-            .any(is_date_type)
-            .then_some(DataType::Date32)
-    }
-}
-
-fn is_string_type(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    )
-}
-
-fn is_temporal_type(data_type: &DataType) -> bool {
-    is_date_type(data_type) || matches!(data_type, DataType::Timestamp(_, _))
-}
-
-fn is_date_type(data_type: &DataType) -> bool {
-    matches!(data_type, DataType::Date32 | DataType::Date64)
 }
 
 pub(super) fn list_built_in_conditional_functions() -> Vec<(&'static str, ScalarFunction)> {

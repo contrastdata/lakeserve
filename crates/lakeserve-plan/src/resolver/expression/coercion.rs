@@ -4,6 +4,9 @@
 //! finds the type in which Spark compares the values, by one rule for values that are not nested
 //! ([`Comparison::common_type`]), and casts each value to it as `CAST` does. Values that need no other
 //! type than native coercion gives them are left to it.
+//!
+//! Values that become those of one column or array go through [`unify`], by the rule of
+//! [`CommonType`].
 //! <https://github.com/apache/spark/blob/v4.1.1/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/AnsiTypeCoercion.scala>
 //! <https://github.com/apache/spark/blob/v4.1.1/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/TypeCoercion.scala>
 
@@ -11,12 +14,17 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::{DFSchema, Result, ScalarValue};
+use datafusion_expr::expr::Cast;
 use datafusion_expr::{Expr, ExprSchemable, cast};
 use datafusion_expr_common::operator::Operator;
+use lakeserve_common::spec::SPARK_INTERVAL_METADATA_KEY;
+use lakeserve_common_datafusion::type_coercion::common_type::CommonType;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
 use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 
 use crate::config::PlanConfig;
+use crate::error::{PlanError, PlanResult};
 use crate::resolver::expression::predicate::stringify_non_ansi_expression;
 
 /// What compares the values. Without ANSI mode, Spark's type depends on it.
@@ -85,8 +93,9 @@ impl<'a> Comparison<'a> {
         for ((value, target), schema) in values.iter_mut().zip(targets).zip(schemas) {
             if value.data_type != target {
                 let expr = std::mem::take(&mut value.value);
-                value.value =
-                    cast_implicitly(expr, &value.data_type, &target, schema, self.config)?;
+                let field = |data_type: &DataType| Field::new("value", data_type.clone(), true);
+                let (from, to) = (field(&value.data_type), field(&target));
+                value.value = cast_implicitly(expr, &from, &to, schema, self.config)?;
                 value.data_type = target;
             }
         }
@@ -265,31 +274,111 @@ impl<'a> Comparison<'a> {
 /// `CAST` does. A cast of a TIMESTAMP depends on the session's time zone, whatever zone labels it.
 pub(crate) fn cast_implicitly(
     value: Expr,
-    from: &DataType,
-    to: &DataType,
+    from: &Field,
+    to: &Field,
     schema: &DFSchema,
     config: &PlanConfig,
 ) -> Result<Expr> {
     let timezone = &config.session_timezone_label();
-    match (from, to) {
+    match (from.data_type(), to.data_type()) {
+        (from, to) if from == to => Ok(value),
         (
             DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None),
             DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
         ) => Ok(cast_timestamp_ntz_to_ltz(value, timezone, false)),
+        (DataType::Timestamp(..), DataType::Timestamp(..)) => {
+            Ok(cast(value, to.data_type().clone()))
+        }
         (from, to) if to.is_string() && text_differs(from) => {
             let text = stringify_non_ansi_expression(value, from, schema, timezone)?;
             SparkCast::cast(text, &DataType::Utf8, to, SparkCastMode::Fail)
         }
-        _ => {
-            let local = in_zone(from, timezone);
-            let value = if from.is_nested() && local != *from {
+        (data_type, _) => {
+            let local = in_zone(data_type, timezone);
+            let value = if data_type.is_nested() && &local != data_type {
                 cast(value, local.clone())
             } else {
                 value
             };
-            SparkCast::cast(value, &local, to, SparkCastMode::new(config.ansi_mode))
+            let from = from.clone().with_data_type(local);
+            SparkCast::cast_field(value, &from, to, SparkCastMode::new(config.ansi_mode))
         }
     }
+}
+
+/// Values that become those of one column, or the results of one expression.
+pub(crate) struct Unified {
+    /// The values, cast to their common type.
+    pub values: Vec<Expr>,
+    /// The common type, whose metadata tells the units of an interval.
+    pub field: Field,
+}
+
+/// How Spark finds the common type of values. A string has one in common with other values only
+/// `with_strings`.
+pub(crate) fn common_type<'a>(
+    with_strings: bool,
+    session_timezone: &'a Arc<str>,
+    config: &PlanConfig,
+) -> CommonType<'a> {
+    CommonType {
+        ansi_mode: config.ansi_mode,
+        case_sensitive: config.case_sensitive,
+        session_timezone,
+        with_strings,
+    }
+}
+
+/// Casts the arguments `values` of `function` to their common type.
+pub(crate) fn unify(
+    function: &str,
+    values: Vec<Expr>,
+    with_strings: bool,
+    schema: &DFSchema,
+    config: &PlanConfig,
+) -> PlanResult<Unified> {
+    let fields = values
+        .iter()
+        .map(|value| Ok(value.to_field(schema)?.1))
+        .collect::<Result<Vec<_>>>()?;
+    let field = common_type(with_strings, &config.session_timezone_label(), config)
+        .of(fields.iter().map(AsRef::as_ref))
+        .ok_or_else(|| {
+            let types = fields.iter().map(|field| spark_sql_type(field));
+            PlanError::analysis(format!(
+                "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] the arguments of {function} must have the \
+                 same type, but they have the types {}",
+                types.collect::<Vec<_>>().join(", ")
+            ))
+        })?;
+    let values = values
+        .into_iter()
+        .zip(&fields)
+        .map(|(value, from)| cast_implicitly(value, from, &field, schema, config))
+        .collect::<Result<_>>()?;
+    Ok(Unified { values, field })
+}
+
+/// `value` with the units of intervals that `field`, its type, tells: a function does not keep those
+/// of its arguments.
+pub(crate) fn with_interval_units(value: Expr, field: Field) -> Expr {
+    if has_interval_units(&field) {
+        Expr::Cast(Cast::new_from_field(Box::new(value), Arc::new(field)))
+    } else {
+        value
+    }
+}
+
+fn has_interval_units(field: &Field) -> bool {
+    field.metadata().contains_key(SPARK_INTERVAL_METADATA_KEY)
+        || match field.data_type() {
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::Map(field, _) => has_interval_units(field),
+            DataType::Struct(fields) => fields.iter().any(|field| has_interval_units(field)),
+            _ => false,
+        }
 }
 
 /// Whether Spark writes a value of this type, which is not nested, otherwise than Arrow.

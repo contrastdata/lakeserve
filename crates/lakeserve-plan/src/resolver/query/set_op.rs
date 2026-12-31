@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{Field, FieldRef};
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
@@ -13,13 +13,12 @@ use datafusion_expr::{
 };
 use lakeserve_common::spec;
 use lakeserve_common::stack::check_depth;
-use lakeserve_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_logical_optimizer::type_coercion::TypeCoercion;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::cast_implicitly;
+use crate::resolver::expression::{cast_implicitly, common_type};
 use crate::resolver::state::PlanResolverState;
 
 /// What a set operation does with its inputs.
@@ -228,7 +227,7 @@ impl PlanResolver<'_> {
                 } else {
                     (left, right)
                 };
-                let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
+                let (left, right) = self.unify_set_operation_inputs(left, right)?;
                 // Spark Connect treats Union as a leaf for DataFrame plan IDs.
                 // WithCTE restores separately reachable definition bindings.
                 for field in left.schema().fields() {
@@ -253,40 +252,7 @@ impl PlanResolver<'_> {
                 } else {
                     JoinType::LeftAnti
                 };
-                let left_len = left.schema().fields().len();
-                let right_len = right.schema().fields().len();
-
-                if left_len != right_len {
-                    return Err(PlanError::invalid(format!(
-                        "`EXCEPT ALL` must have the same number of columns. Left has {left_len} columns, right has {right_len} columns."
-                    )));
-                }
-                let (left, right) = self.coerce_set_operation_timestamps(left, right)?;
-
-                let timezone = self.config.session_timezone_label();
-                let types = left
-                    .schema()
-                    .fields()
-                    .iter()
-                    .zip(right.schema().fields())
-                    .map(|(left, right)| {
-                        set_operation_coercion(
-                            left.data_type(),
-                            right.data_type(),
-                            self.config.ansi_mode,
-                            &timezone,
-                        )
-                        .ok_or_else(|| {
-                            PlanError::analysis(format!(
-                                "incompatible set operation types: {} and {}",
-                                left.data_type(),
-                                right.data_type()
-                            ))
-                        })
-                    })
-                    .collect::<PlanResult<Vec<_>>>()?;
-                let left = self.cast_set_operation_input(left, &types)?;
-                let right = self.cast_set_operation_input(right, &types)?;
+                let (left, right) = self.unify_set_operation_inputs(left, right)?;
 
                 let mut join_keys = left
                     .schema()
@@ -388,18 +354,24 @@ impl PlanResolver<'_> {
     pub(super) fn cast_set_operation_input(
         &self,
         plan: LogicalPlan,
-        types: &[DataType],
+        types: &[Field],
     ) -> PlanResult<LogicalPlan> {
-        let exprs = plan
-            .schema()
+        let schema = plan.schema();
+        let same_type = |(from, to): (&FieldRef, &Field)| from.data_type() == to.data_type();
+        if schema.fields().iter().zip(types).all(same_type) {
+            return Ok(plan);
+        }
+        let exprs = schema
             .columns()
             .into_iter()
+            .zip(schema.fields())
             .zip(types)
-            .map(|(column, data_type)| {
+            .map(|((column, from), to)| {
                 let value = Expr::Column(column.clone());
-                let source_type = value.get_type(plan.schema())?;
-                let schema = plan.schema();
-                let value = cast_implicitly(value, &source_type, data_type, schema, &self.config)?;
+                if from.data_type() == to.data_type() {
+                    return Ok(value);
+                }
+                let value = cast_implicitly(value, from, to, schema, &self.config)?;
                 Ok(value.alias_qualified(column.relation, column.name))
             })
             .collect::<PlanResult<Vec<_>>>()?;
@@ -448,7 +420,7 @@ impl PlanResolver<'_> {
                 _ => Arc::new(union(std::mem::take(&mut open))?),
             };
             let (left, right) =
-                self.coerce_set_operation_timestamps(Arc::unwrap_or_clone(left), input)?;
+                self.unify_set_operation_inputs(Arc::unwrap_or_clone(left), input)?;
             open = vec![Arc::new(union(vec![Arc::new(left), Arc::new(right)])?)];
         }
         match open.len() {
@@ -457,52 +429,48 @@ impl PlanResolver<'_> {
         }
     }
 
-    /// Spark's common type for TIMESTAMP_NTZ and TIMESTAMP columns of a set operation.
-    fn coerce_set_operation_timestamps(
+    /// Casts the columns of the inputs of a set operation to their common types.
+    fn unify_set_operation_inputs(
         &self,
         left: LogicalPlan,
         right: LogicalPlan,
     ) -> PlanResult<(LogicalPlan, LogicalPlan)> {
-        let left_schema = Arc::clone(left.schema());
-        let right_schema = Arc::clone(right.schema());
-        let timezone = &self.config.session_timezone_label();
-        let is_mix = |left: &DataType, right: &DataType| {
-            session_timestamp_targets(left, right, timezone).is_some()
-        };
-        if left_schema.fields().len() != right_schema.fields().len()
-            || !left_schema
-                .fields()
-                .iter()
-                .zip(right_schema.fields())
-                .any(|(left, right)| is_mix(left.data_type(), right.data_type()))
-        {
-            return Ok((left, right));
-        }
-        let coerce = |schema: &DFSchema, other: &DFSchema| {
-            schema
-                .iter()
-                .zip(other.fields())
-                .map(|((qualifier, field), other)| {
-                    let column = Expr::Column(Column::from((qualifier, field.as_ref())));
-                    match session_timestamp_targets(field.data_type(), other.data_type(), timezone)
-                    {
-                        Some((target, _)) => cast_to_common_timestamp_type(
-                            column,
-                            field.data_type(),
-                            &target,
-                            timezone,
-                        )
-                        .alias_qualified(qualifier.cloned(), field.name()),
-                        None => column,
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-        let left_expressions = coerce(&left_schema, &right_schema);
-        let right_expressions = coerce(&right_schema, &left_schema);
+        let types = self.set_operation_types(left.schema(), right.schema())?;
         Ok((
-            project(left, left_expressions)?,
-            project(right, right_expressions)?,
+            self.cast_set_operation_input(left, &types)?,
+            self.cast_set_operation_input(right, &types)?,
         ))
+    }
+
+    /// The types of the columns of a set operation.
+    pub(super) fn set_operation_types(
+        &self,
+        left: &DFSchema,
+        right: &DFSchema,
+    ) -> PlanResult<Vec<Field>> {
+        let (left, right) = (left.fields(), right.fields());
+        if left.len() != right.len() {
+            return Err(PlanError::analysis(format!(
+                "[NUM_COLUMNS_MISMATCH] a set operation has inputs with the same number of \
+                 columns, but the first input has {} columns and the second input has {} columns",
+                left.len(),
+                right.len()
+            )));
+        }
+        let timezone = self.config.session_timezone_label();
+        let common = common_type(true, &timezone, &self.config);
+        left.iter()
+            .zip(right)
+            .map(|(left, right)| {
+                common.of([left.as_ref(), right.as_ref()]).ok_or_else(|| {
+                    PlanError::analysis(format!(
+                        "[INCOMPATIBLE_COLUMN_TYPE] a set operation has columns with compatible \
+                         types, but their types are {} and {}",
+                        spark_sql_type(left),
+                        spark_sql_type(right)
+                    ))
+                })
+            })
+            .collect()
     }
 }

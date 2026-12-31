@@ -30,7 +30,8 @@ mod udf;
 mod wildcard;
 mod window;
 
-pub(super) use coercion::{Compared, ComparedBy, Comparison, cast_implicitly};
+pub(super) use coercion::{Compared, ComparedBy, Comparison};
+pub(crate) use coercion::{Unified, cast_implicitly, common_type, unify, with_interval_units};
 pub(crate) use predicate::coerce_comparison_predicate;
 pub(super) use predicate::spark_interval_metadata_for_expression;
 

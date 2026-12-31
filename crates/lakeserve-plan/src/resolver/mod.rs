@@ -20,7 +20,9 @@ mod schema;
 mod state;
 mod tree;
 
-pub(crate) use expression::coerce_comparison_predicate;
+pub(crate) use expression::{
+    Unified, cast_implicitly, coerce_comparison_predicate, common_type, unify, with_interval_units,
+};
 
 /// The target of an upload, as resolved before reading its body.
 pub struct AppendSchema {

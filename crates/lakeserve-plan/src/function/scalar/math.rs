@@ -48,6 +48,7 @@ use crate::function::datetime_utils::{
     coerce_timestamp_ntz_values, date_interval_arithmetic, session_timestamp_interval_arithmetic,
     session_timestamp_subtraction,
 };
+use crate::resolver::{Unified, with_interval_units};
 
 fn add_day_time_interval_to_string(
     string: Expr,
@@ -800,30 +801,13 @@ fn ceil_floor(input: ScalarFunctionInput, name: &str) -> PlanResult<Expr> {
 /// session time zone, and decimals compare as doubles when a float or double is among the
 /// arguments, as Spark finds their common type; DataFusion's would make the doubles decimals.
 fn greatest_least(
+    name: &'static str,
     f: fn(Vec<Expr>) -> Expr,
 ) -> impl Fn(ScalarFunctionInput) -> PlanResult<Expr> + Send + Sync + 'static {
     move |input| {
-        let schema = input.function_context.schema;
-        let arguments = coerce_timestamp_ntz_values(
-            input.arguments,
-            schema,
-            &input.function_context.plan_config.session_timezone_label(),
-        )?;
-        let types = arguments
-            .iter()
-            .map(|argument| argument.get_type(schema))
-            .collect::<Result<Vec<_>, _>>()?;
-        if !(types.iter().any(DataType::is_floating) && types.iter().any(DataType::is_decimal)) {
-            return Ok(f(arguments));
-        }
-        Ok(f(arguments
-            .into_iter()
-            .zip(types)
-            .map(|(argument, data_type)| match data_type.is_decimal() {
-                true => cast(argument, DataType::Float64),
-                false => argument,
-            })
-            .collect()))
+        let context = input.function_context;
+        let Unified { values, field } = context.unify_without_strings(name, input.arguments)?;
+        Ok(with_interval_units(f(values), field))
     }
 }
 
@@ -1074,10 +1058,13 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("expm1", F::unary(math_fn::expm1)),
         ("factorial", F::unary(expr_fn::factorial)),
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
-        ("greatest", F::custom(greatest_least(expr_fn::greatest))),
+        (
+            "greatest",
+            F::custom(greatest_least("greatest", expr_fn::greatest)),
+        ),
         ("hex", F::custom(hex)),
         ("hypot", F::binary(hypot)),
-        ("least", F::custom(greatest_least(expr_fn::least))),
+        ("least", F::custom(greatest_least("least", expr_fn::least))),
         ("ln", F::unary(double(ln))),
         ("log", F::binary(double2(log))),
         ("log10", F::unary(double(log10))),

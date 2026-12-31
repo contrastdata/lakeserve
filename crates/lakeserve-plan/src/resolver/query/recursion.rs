@@ -11,11 +11,12 @@ use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, RecursiveQuery, SubqueryA
 use lakeserve_common::spec;
 use lakeserve_common::stack::Deeper;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
-use lakeserve_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_logical_optimizer::type_coercion::{TypeCoercion, union_by_position};
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::common_type;
 use crate::resolver::query::cte::{CteInfo, CteKind};
 use crate::resolver::query::set_op::SetOperator;
 use crate::resolver::state::PlanResolverState;
@@ -138,7 +139,10 @@ impl PlanResolver<'_> {
             .schema()
             .fields()
             .iter()
-            .map(|field| with_nullable_values(field.data_type()))
+            .map(|field| {
+                let data_type = with_nullable_values(field.data_type());
+                field.as_ref().clone().with_data_type(data_type)
+            })
             .collect();
         let typed_anchor = self.cast_set_operation_input(typed_anchor, &types)?;
         let typed_anchor = Self::name_recursion_output(typed_anchor, recursion, state)?;
@@ -148,8 +152,9 @@ impl PlanResolver<'_> {
             names
                 .into_iter()
                 .zip(&types)
-                .map(|(name, data_type)| {
-                    Field::new(state.register_field_name(name), data_type.clone(), true)
+                .map(|(name, field)| {
+                    let field = field.clone().with_name(state.register_field_name(name));
+                    field.with_nullable(true)
                 })
                 .collect::<Vec<_>>(),
         );
@@ -225,12 +230,11 @@ impl PlanResolver<'_> {
             )));
         }
         let timezone = self.config.session_timezone_label();
+        let common_type = common_type(true, &timezone, &self.config);
         for (anchor, term) in anchor.iter().zip(term) {
-            let (anchor, term) = (anchor.data_type(), term.data_type());
-            let common = set_operation_coercion(anchor, term, self.config.ansi_mode, &timezone)
-                .map(|common| self.sql_type(&common))
-                .transpose()?;
-            let (anchor, term) = (self.sql_type(anchor)?, self.sql_type(term)?);
+            let common = common_type.of([anchor.as_ref(), term.as_ref()]);
+            let common = common.map(|common| spark_sql_type(&common));
+            let (anchor, term) = (spark_sql_type(anchor), spark_sql_type(term));
             if common.as_ref() != Some(&anchor) {
                 return Err(PlanError::analysis(format!(
                     "[CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE] Failed to merge incompatible data \
