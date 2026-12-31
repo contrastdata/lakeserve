@@ -268,6 +268,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
   these casts returned an unrelated value.
 
+- A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
+  the view `Recent`, which was not found. Two temporary views can no longer have names that
+  differ in case alone.
+
 - After a grouping ran below an `ORDER BY` with a `LIMIT`, such as `SELECT k, count(*) AS n FROM t
   GROUP BY k ORDER BY n DESC LIMIT 10`, later queries that join or group the result of the same
   grouping are planned with all its groups. They were planned as if it had only the few that could
@@ -289,6 +293,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   queries had to wait until the disk took them. Beyond a twelfth of the memory the server uses,
   they now give it back when queries need it, and a later read fetches those blocks again. Servers
   that use 6 GiB or more do not change.
+
+- On a server without a disk for its block cache, a join could hang when it read several hundred
+  small pieces of its files at a time. Reads that waited for the other side of the join kept that
+  side from reading.
 
 - Workers take the footers of plain Parquet files from the coordinator too, as they do those of
   Iceberg tables. The coordinator kept them as data, where workers did not find them, so that each
@@ -812,6 +820,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `round` and `bround` of `-0.0` return `0.0`, as in Spark.
 
 ### Faster
+
+- On a cluster, a grouping that made at least three groups of every four rows when it last ran
+  sends its rows to the workers that own their groups at once. Grouping them on each worker first
+  reduced hardly anything. ClickBench q32 takes 38% less time on two workers of 4 cores.
 
 - On a cluster, groupings whose groups are many are finished by partitioning them first, so that each
   part is aggregated in the cache, as one process already does. On two workers of 4 cores ClickBench

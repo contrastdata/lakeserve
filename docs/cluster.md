@@ -23,6 +23,13 @@ the plan runs.
   coordinator streams the input and keeps the commit. The small write rule
   still covers ordinary in-memory writes.
 
+A grouping runs twice on a cluster: each worker reduces the rows it reads, and the workers that
+own the groups finish them. Where the history of row counts says that the same grouping made at
+least three groups of every four rows, and a row is no wider than its aggregation states, the
+workers send the rows and only the owners group (`planner/group_once.rs`). `EXPLAIN` then shows
+one `SinglePartitioned` aggregation above the exchange. One process needs no such choice: its
+fused aggregation decides as it reads.
+
 ## Placement under load
 
 For a split stage, rendezvous hashing gives each 64 MiB file range a preferred worker, its

@@ -1825,9 +1825,20 @@ async fn cold_probes_without_fill_do_not_hold_up_other_readers() {
 
 /// Delay the store's response so the reads overlap even with an in-memory store.
 async fn slow_store() -> (TestStore, Vec<u8>) {
+    let (store, data) = store(2 * SLICE_SIZE as usize).await;
+    (slowed(store), data)
+}
+
+async fn slow_store_without_a_directory() -> (TestStore, Vec<u8>) {
+    let config = BlockCacheConfig::default();
+    let (store, data) = store_with(2 * SLICE_SIZE as usize, &config, None).await;
+    (slowed(store), data)
+}
+
+/// `store`, whose requests take 10 ms.
+fn slowed(mut store: TestStore) -> TestStore {
     use object_store::throttle::{ThrottleConfig, ThrottledStore};
 
-    let (mut store, data) = store(2 * SLICE_SIZE as usize).await;
     store.cached.inner = Arc::new(ThrottledStore::new(
         Arc::clone(&store.counted),
         ThrottleConfig {
@@ -1835,7 +1846,7 @@ async fn slow_store() -> (TestStore, Vec<u8>) {
             ..Default::default()
         },
     ));
-    (store, data)
+    store
 }
 
 #[tokio::test(start_paused = true)]
@@ -3605,6 +3616,44 @@ fn without_a_directory_reads_go_to_the_store_but_tiny_reads_are_kept() {
         }
         assert_eq!(store.requests(), 3);
     })
+}
+
+/// As the inputs of a join do: the readers that came first are not polled again before the one that
+/// came after them has finished. They are as many as may read at once.
+#[tokio::test(start_paused = true)]
+async fn tiny_reads_that_are_not_polled_hold_up_no_other() {
+    let (store, data) = slow_store_without_a_directory().await;
+    let path = Path::from("f");
+    let read = |n: usize| Box::pin(store.get_range(&path, (16 * n) as u64..(16 * n + 16) as u64));
+    let mut first: Vec<_> = (0..super::TINY_READ_CONCURRENCY).map(read).collect();
+    for reader in &mut first {
+        assert!(futures::poll!(reader).is_pending());
+    }
+    let after = super::TINY_READ_CONCURRENCY;
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(1), read(after))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[..], &data[16 * after..16 * after + 16]);
+    for (n, bytes) in try_join_all(first).await.unwrap().iter().enumerate() {
+        assert_eq!(&bytes[..], &data[16 * n..16 * n + 16]);
+    }
+    assert_eq!(store.requests(), after as u64 + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tiny_read_ends_with_its_reader() {
+    let (store, _) = slow_store_without_a_directory().await;
+    let path = Path::from("f");
+    let mut reader = Box::pin(store.get_range(&path, 0..16));
+    assert!(futures::poll!(&mut reader).is_pending());
+    tokio::task::yield_now().await;
+    let free = || store.cache.tiny_fetches.available_permits();
+    assert_eq!(free(), super::TINY_READ_CONCURRENCY - 1);
+    drop(reader);
+    tokio::task::yield_now().await;
+    assert_eq!(free(), super::TINY_READ_CONCURRENCY);
+    assert!(store.cache.tiny_reads.iter().next().is_none());
 }
 
 #[test]

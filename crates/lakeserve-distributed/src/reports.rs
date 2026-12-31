@@ -679,25 +679,38 @@ pub(crate) mod tests {
         values: fn(i64) -> i64,
     ) -> Arc<dyn ExecutionPlan> {
         use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+
+        let column: ArrayRef = Arc::new(Int64Array::from_iter_values((0..rows).map(values)));
+        scan_of(
+            dir,
+            name,
+            &RecordBatch::try_from_iter([(name, column)]).unwrap(),
+        )
+    }
+
+    /// A scan of a table `name` of the rows of `batch`, written to `dir`.
+    pub(crate) fn scan_of(
+        dir: &std::path::Path,
+        name: &str,
+        batch: &datafusion::arrow::array::RecordBatch,
+    ) -> Arc<dyn ExecutionPlan> {
         use datafusion::datasource::listing::PartitionedFile;
         use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
         use datafusion::execution::object_store::ObjectStoreUrl;
         use datafusion::parquet::arrow::ArrowWriter;
 
-        let column: ArrayRef = Arc::new(Int64Array::from_iter_values((0..rows).map(values)));
-        let batch = RecordBatch::try_from_iter([(name, column)]).unwrap();
         let path = dir.join(format!("{name}.parquet"));
         let mut writer =
             ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None)
                 .unwrap();
-        writer.write(&batch).unwrap();
+        writer.write(batch).unwrap();
         writer.close().unwrap();
         let size = std::fs::metadata(&path).unwrap().len();
         let mut file = PartitionedFile::new(path.to_string_lossy().trim_start_matches('/'), size);
         file.extensions.insert(ScanTable {
             table: Arc::from(name),
             snapshot: 1,
-            rows: Some(rows as u64),
+            rows: Some(batch.num_rows() as u64),
         });
         let config = FileScanConfigBuilder::new(
             ObjectStoreUrl::local_filesystem(),

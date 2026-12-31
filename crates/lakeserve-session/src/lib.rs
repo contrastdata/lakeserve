@@ -81,6 +81,7 @@ mod tests {
     mod string_arguments;
     mod struct_comparisons;
     mod tables;
+    mod temporary_view_names;
     mod text_readers;
     mod time_travel;
     mod try_arithmetic;

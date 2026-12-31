@@ -6,6 +6,7 @@
 //! highest qualifying cut wins.
 
 mod exchange_unions;
+mod group_once;
 pub(crate) mod join_distribution;
 #[cfg(test)]
 mod join_pruning_worker_tests;
@@ -54,6 +55,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use datafusion::prelude::SessionConfig;
 use lakeserve_common::storage_credentials::is_scoped_scheme;
+use lakeserve_common_datafusion::history::CardinalityHistory;
 use lakeserve_common_datafusion::scan::{parquet_scan, without_statistics_bounds};
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::{Classification, PlacementClass, Role};
@@ -67,6 +69,7 @@ use lakeserve_mesh::WorkerInfo;
 use lakeserve_mesh::proto::FileTable;
 
 use self::exchange_unions::ExchangeUnionBranches;
+use self::group_once::group_once;
 use self::join_distribution::exchange_bytes;
 use self::partition_collected_joins::PartitionCollectedJoins;
 pub(crate) use self::placement::FanoutStats;
@@ -538,6 +541,7 @@ pub(crate) fn distribute_summarizing(
     planner.summaries = summaries;
     planner.config = Some(config);
     planner.estimates = Estimates::of_session(session);
+    planner.history = session.get_extension::<CardinalityHistory>();
     planner.reuse = fingerprints.as_deref();
     planner.build_session =
         (reuse.enabled && reuse.join_builds != JoinBuildReuse::Off && !reuse.verify)
@@ -1330,6 +1334,8 @@ struct StagePlanner<'a> {
     /// compute: its stages and exchanges are planned with the fingerprints of their rows.
     reuse: Option<&'a PlanFingerprints>,
     build_session: Option<&'a SessionConfig>,
+    /// The rows that earlier queries observed, if the session keeps them.
+    history: Option<Arc<CardinalityHistory>>,
     /// Why the last part of the plan tried as a stage did not qualify.
     refusal: RefCell<Option<WhyNot>>,
     /// Whether each branch of a union kept here is tried as a stage of its own
@@ -1396,6 +1402,7 @@ impl<'a> StagePlanner<'a> {
             next_exchange: 1,
             reuse: None,
             build_session: None,
+            history: None,
             refusal: RefCell::new(None),
             stage_union_branches: false,
             forwarded_waits: RefCell::new(vec![]),
@@ -1447,6 +1454,10 @@ impl<'a> StagePlanner<'a> {
         root: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let root = match &self.history {
+            Some(history) => group_once(root, history)?,
+            None => root,
+        };
         let placed = self.cut(root)?;
         if !placed.transformed {
             return Ok(None);
