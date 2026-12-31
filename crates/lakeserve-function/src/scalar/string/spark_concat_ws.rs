@@ -129,7 +129,14 @@ impl ScalarUDFImpl for SparkConcatWs {
         }
         arg_types
             .iter()
-            .map(|arg_type| match arg_type {
+            .enumerate()
+            .map(|(i, arg_type)| match arg_type {
+                // The separator is a string, and the elements of the arrays are.
+                _ if i > 0
+                    && let Some(strings) = as_list_of_strings(arg_type) =>
+                {
+                    Ok(strings)
+                }
                 DataType::Null => Ok(DataType::Null),
                 DataType::Utf8 | DataType::Utf8View => Ok(DataType::Utf8),
                 DataType::LargeUtf8 => Ok(DataType::LargeUtf8),
@@ -150,6 +157,29 @@ impl ScalarUDFImpl for SparkConcatWs {
             })
             .collect()
     }
+}
+
+/// The type of an array of values that Spark casts to STRING, with STRING elements.
+fn as_list_of_strings(data_type: &DataType) -> Option<DataType> {
+    let (element, is_large) = match data_type {
+        DataType::List(element)
+        | DataType::ListView(element)
+        | DataType::FixedSizeList(element, _) => (element, false),
+        DataType::LargeList(element) | DataType::LargeListView(element) => (element, true),
+        _ => return None,
+    };
+    if element.data_type().is_string()
+        || element.data_type().is_null()
+        || element.data_type().is_nested()
+    {
+        return None;
+    }
+    let element = element.as_ref().clone().with_data_type(DataType::Utf8);
+    Some(if is_large {
+        DataType::LargeList(Arc::new(element))
+    } else {
+        DataType::List(Arc::new(element))
+    })
 }
 
 /// Join each row's parts with the separator. `args[0]` is the separator; the rest

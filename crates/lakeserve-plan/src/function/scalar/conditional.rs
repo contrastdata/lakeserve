@@ -131,7 +131,7 @@ pub(super) fn list_built_in_conditional_functions() -> Vec<(&'static str, Scalar
         ("coalesce", F::custom(coalesce)),
         ("if", F::custom(if_expr)),
         ("ifnull", F::custom(nvl)),
-        ("nanvl", F::binary(expr_fn::nanvl)),
+        ("nanvl", F::custom(nanvl)),
         ("nullif", F::custom(nullif)),
         ("nullifzero", F::custom(nullifzero)),
         ("nvl", F::custom(nvl)),
@@ -140,6 +140,21 @@ pub(super) fn list_built_in_conditional_functions() -> Vec<(&'static str, Scalar
         ("when", F::custom(case)),
         ("case", F::custom(case)),
     ]
+}
+
+/// Spark's `nanvl`, which evaluates the second argument only where the first is NaN.
+fn nanvl(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let (value, replacement) = arguments.two()?;
+    if matches!(replacement, expr::Expr::Literal(..) | expr::Expr::Column(_))
+        || !value.get_type(function_context.schema)?.is_floating()
+    {
+        return Ok(expr_fn::nanvl(value, replacement));
+    }
+    Ok(when(expr_fn::isnan(value.clone()), replacement).otherwise(value)?)
 }
 
 fn nullifzero(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {

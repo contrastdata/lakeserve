@@ -10,10 +10,14 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::{cast, interleave, take};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::physical_expr_common::distinct_views::evaluate_distinct;
-use datafusion_common::cast::as_string_view_array;
+use datafusion_common::cast::{as_int32_array, as_string_view_array};
+use datafusion_common::types::{logical_int32, logical_string};
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::function::Hint;
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_expr::{
+    Coercion, ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
+    TypeSignatureClass, Volatility,
+};
 use datafusion_functions::regex::regexpreplace::RegexpReplaceFunc;
 use fancy_regex::{Captures, Regex};
 use regex_syntax::hir::Look;
@@ -51,14 +55,22 @@ impl SparkRegex {
     pub fn new(kind: SparkRegexKind) -> Self {
         Self {
             kind,
-            signature: Signature::string(
-                if kind == SparkRegexKind::Replace {
-                    3
-                } else {
-                    2
-                },
-                Volatility::Immutable,
-            ),
+            signature: match kind {
+                SparkRegexKind::Replace => Signature::one_of(
+                    vec![
+                        TypeSignature::String(3),
+                        // From a position, which counts UTF-16 code units from 1.
+                        TypeSignature::Coercible(vec![
+                            Coercion::new_exact(TypeSignatureClass::Native(logical_string())),
+                            Coercion::new_exact(TypeSignatureClass::Native(logical_string())),
+                            Coercion::new_exact(TypeSignatureClass::Native(logical_string())),
+                            Coercion::new_exact(TypeSignatureClass::Native(logical_int32())),
+                        ]),
+                    ],
+                    Volatility::Immutable,
+                ),
+                _ => Signature::string(2, Volatility::Immutable),
+            },
         }
     }
 
@@ -111,12 +123,13 @@ impl ScalarUDFImpl for SparkRegex {
 impl SparkRegex {
     /// Evaluates every row.
     fn invoke_rows(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let has_position = self.kind == SparkRegexKind::Replace && args.args.len() == 4;
         let expected = if self.kind == SparkRegexKind::Replace {
             3
         } else {
             2
         };
-        if args.args.len() != expected {
+        if args.args.len() != expected && !has_position {
             return exec_err!("{} requires {expected} arguments", self.name());
         }
         let kind = self.kind;
@@ -124,6 +137,10 @@ impl SparkRegex {
             move |args| evaluate(kind, args),
             vec![Hint::Pad, Hint::AcceptsSingular, Hint::AcceptsSingular],
         );
+        if has_position {
+            args.args[3] = ColumnarValue::Array(args.args[3].to_array(args.number_rows)?);
+            return fallback(&args.args);
+        }
         if kind != SparkRegexKind::Replace {
             return fallback(&args.args);
         }
@@ -459,6 +476,8 @@ fn absolute_extract(pattern: &str) -> Option<Extraction> {
 }
 
 pub(crate) fn evaluate(kind: SparkRegexKind, args: &[ArrayRef]) -> Result<ArrayRef> {
+    let (args, positions) = args.split_at(args.len().min(3));
+    let positions = positions.first();
     let arrays = args
         .iter()
         .map(|a| cast(a, &DataType::Utf8View))
@@ -466,16 +485,18 @@ pub(crate) fn evaluate(kind: SparkRegexKind, args: &[ArrayRef]) -> Result<ArrayR
     // Dispatch once per batch so varying patterns keep their direct memo lookup
     // without checking for a compiled scalar on every row.
     if arrays[1].len() == 1 {
-        evaluate_rows::<true>(kind, &arrays)
+        evaluate_rows::<true>(kind, &arrays, positions)
     } else {
-        evaluate_rows::<false>(kind, &arrays)
+        evaluate_rows::<false>(kind, &arrays, positions)
     }
 }
 
 fn evaluate_rows<const SCALAR: bool>(
     kind: SparkRegexKind,
     arrays: &[ArrayRef],
+    positions: Option<&ArrayRef>,
 ) -> Result<ArrayRef> {
+    let positions = positions.map(|a| as_int32_array(a.as_ref())).transpose()?;
     let values = as_string_view_array(&arrays[0])?;
     let patterns = as_string_view_array(&arrays[1])?;
     let replacements = arrays
@@ -510,6 +531,7 @@ fn evaluate_rows<const SCALAR: bool>(
         if values.is_null(row)
             || (!SCALAR && patterns.is_null(row))
             || replacements.is_some_and(|a| a.is_null(r))
+            || positions.is_some_and(|a| a.is_null(row))
         {
             match kind {
                 SparkRegexKind::Replace | SparkRegexKind::Substr => strings.append_null(),
@@ -530,9 +552,14 @@ fn evaluate_rows<const SCALAR: bool>(
                 let replacement = replacements
                     .ok_or_else(|| exec_datafusion_err!("regexp_replace requires a replacement"))?
                     .value(r);
+                let start = match positions {
+                    Some(positions) => byte_offset(value, positions.value(row))?,
+                    None => 0,
+                };
                 strings.append_value(replace_all(
                     regex,
                     value,
+                    start,
                     replacement,
                     &mut replacement_buffer,
                 )?);
@@ -572,13 +599,39 @@ fn evaluate_rows<const SCALAR: bool>(
     })
 }
 
+/// The offset in bytes of a position that counts the UTF-16 code units of a string from 1, as Java
+/// does. A position past the end is the end.
+fn byte_offset(value: &str, position: i32) -> Result<usize> {
+    let Some(mut units) = usize::try_from(position)
+        .ok()
+        .and_then(|position| position.checked_sub(1))
+    else {
+        return exec_err!("regexp_replace requires a position of at least 1, not {position}");
+    };
+    for (at, c) in value.char_indices() {
+        if units == 0 {
+            return Ok(at);
+        }
+        units = units.saturating_sub(c.len_utf16());
+    }
+    Ok(value.len())
+}
+
+/// `text` with the matches from the byte `start` on replaced, as if `text` began there.
 fn replace_all<'a>(
     regex: &Regex,
-    value: &'a str,
+    text: &'a str,
+    start: usize,
     replacement: &str,
     output: &'a mut String,
 ) -> Result<&'a str> {
+    let (skipped, value) = text.split_at(start);
+    // Java replaces nothing from the end on, not even an empty match.
+    if start > 0 && value.is_empty() {
+        return Ok(text);
+    }
     output.clear();
+    output.push_str(skipped);
     let mut end = None;
     for captures in java_regex::captures_iter(regex, value) {
         let captures = captures?;
@@ -590,7 +643,7 @@ fn replace_all<'a>(
         end = Some(matched.end());
     }
     let Some(end) = end else {
-        return Ok(value);
+        return Ok(text);
     };
     output.push_str(&value[end..]);
     Ok(output.as_str())

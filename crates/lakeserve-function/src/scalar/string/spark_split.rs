@@ -220,17 +220,17 @@ pub fn for_each_part<'a>(
     let limit = usize::try_from(limit).unwrap_or(0);
     let (mut start, mut parts) = (0, 1);
     match separator {
-        Separator::Empty => {
-            let count = if limit > 0 { limit } else { usize::MAX };
-            for (at, c) in value.char_indices().take(count) {
-                f(&value[at..at + c.len_utf8()]);
-            }
-            if value.is_empty() {
-                f(value);
-            }
-            return Ok(());
-        }
         _ if limit == 1 => {}
+        Separator::Empty => {
+            for (at, _) in value.char_indices().skip(1) {
+                f(&value[start..at]);
+                start = at;
+                parts += 1;
+                if parts == limit {
+                    break;
+                }
+            }
+        }
         Separator::Text(finder) => {
             for at in finder.find_iter(value.as_bytes()) {
                 f(&value[start..at]);
@@ -363,8 +363,9 @@ mod tests {
     fn split_empty_matches_and_limits() -> Result<()> {
         for (value, pattern, limit, expected) in [
             ("abc", "", -1, vec!["a", "b", "c"]),
-            ("abc", "", 1, vec!["a"]),
-            ("abc", "", 2, vec!["a", "b"]),
+            ("abc", "", 1, vec!["abc"]),
+            ("abc", "", 2, vec!["a", "bc"]),
+            ("abc", "", 3, vec!["a", "b", "c"]),
             ("é中😀", "", 0, vec!["é", "中", "😀"]),
             ("", "", -1, vec![""]),
             ("abc", "^", -1, vec!["abc"]),

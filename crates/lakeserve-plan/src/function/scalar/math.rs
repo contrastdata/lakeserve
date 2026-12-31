@@ -852,6 +852,17 @@ fn log(base: Expr, num: Expr) -> Expr {
     expr_fn::log(base, positive_or_null(num))
 }
 
+/// Spark's `log([base,] number)`, the natural logarithm without a base.
+fn log_with_base(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let double = |argument| cast(argument, DataType::Float64);
+    let arguments: Vec<_> = input.arguments.into_iter().map(double).collect();
+    if arguments.len() == 1 {
+        return Ok(ln(arguments.one()?));
+    }
+    let (base, number) = arguments.two()?;
+    Ok(log(positive_or_null(base), number))
+}
+
 fn log10(expr: Expr) -> Expr {
     expr_fn::log10(positive_or_null(expr))
 }
@@ -1089,7 +1100,7 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("hypot", F::binary(hypot)),
         ("least", F::custom(greatest_least("least", expr_fn::least))),
         ("ln", F::unary(double(ln))),
-        ("log", F::binary(double2(log))),
+        ("log", F::custom(log_with_base)),
         ("log10", F::unary(double(log10))),
         ("log1p", F::unary(double(log1p))),
         ("log2", F::unary(double(log2))),
