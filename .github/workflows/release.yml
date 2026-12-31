@@ -61,8 +61,10 @@ jobs:
           SLOTS: ${{ matrix.slots }}
           SHAPE: ${{ matrix.shape || '12x3' }}
           SQL: ${{ matrix.sql }}
+          THREADS: ${{ matrix.threads }}
         run: |
           set -o pipefail
+          if [ -n "$THREADS" ]; then export TOKIO_WORKER_THREADS=$THREADS; fi
           if [ -n "$SLOTS" ]; then export LAKESERVE_EXECUTION__DEFAULT_PARALLELISM=$SLOTS; fi
           ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE/lakeserve SOON=bin/SOON/lakeserve"
           case $PART in
