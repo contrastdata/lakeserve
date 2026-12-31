@@ -25,6 +25,20 @@ use object_store::{
 /// small from the page cache takes less than handing it to another thread and back.
 const READ_IN_PLACE: u64 = 1 << 20;
 
+/// Tells of ranges of a file that a read is about to wait for what else to ask the disk for.
+pub type Around = Arc<dyn Fn(&[Range<u64>]) -> Vec<Range<u64>> + Send + Sync>;
+
+tokio::task_local! {
+    static AROUND: Around;
+}
+
+/// `read` of ranges of a local file, which asks the kernel for what `around` tells of them, too, if
+/// it waits for the disk. Whether it does, the store learns as it reads: asking the page cache once
+/// more before each read would cost the reads that it serves.
+pub fn reading_around<R: Future>(around: Around, read: R) -> impl Future<Output = R::Output> {
+    AROUND.scope(around, read)
+}
+
 /// Local files, read in place by calls that read at most [`READ_IN_PLACE`] bytes of ranges, or
 /// more that the page cache holds. A read in place that fails is made again by the local file
 /// system, for its error. So is a request for one small range that the page cache does not hold.
@@ -87,8 +101,14 @@ impl Drop for Joined<'_> {
 }
 
 impl Reads {
-    /// Reads `ranges` of the file at `path` from disk, or joins a read of them in progress.
-    async fn read(&self, path: PathBuf, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+    /// Reads `ranges` of the file at `path` from disk, or joins a read of them in progress. The
+    /// kernel is asked for the ranges `around` them first.
+    async fn read(
+        &self,
+        path: PathBuf,
+        ranges: &[Range<u64>],
+        around: Vec<Range<u64>>,
+    ) -> Option<Vec<Bytes>> {
         let key = (path, ranges.to_vec());
         let read = {
             let mut reads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -101,6 +121,7 @@ impl Reads {
                     let buffers = buffers(&ranges);
                     let read = move || {
                         let file = File::open(path).ok()?;
+                        read_ahead(&file, &around);
                         read_ahead(&file, &ranges);
                         read_ranges(file, &ranges, buffers?)
                     };
@@ -290,15 +311,6 @@ fn read_ranges(mut file: File, ranges: &[Range<u64>], buffers: Vec<Vec<u8>>) -> 
         .collect()
 }
 
-/// Whether a read of `file` at `offset` would wait for the disk, as far as the file system tells.
-pub fn waits_for_disk(file: &File, offset: u64) -> bool {
-    let byte = offset..offset + 1;
-    matches!(
-        cached_ranges(file, std::slice::from_ref(&byte)),
-        Cached::Waits
-    )
-}
-
 /// Ranges with at most as many bytes between them are asked for as one: a request costs a volume
 /// that serves some thousands of them a second about as much as so many bytes.
 #[cfg(any(target_os = "linux", test))]
@@ -324,7 +336,7 @@ fn joined(ranges: &[Range<u64>]) -> Vec<Range<u64>> {
 
 /// Starts reading `ranges` of `file` into the page cache, which a read of them then waits for.
 #[cfg(target_os = "linux")]
-pub fn read_ahead(file: &File, ranges: &[Range<u64>]) {
+fn read_ahead(file: &File, ranges: &[Range<u64>]) {
     use std::os::fd::AsRawFd;
     for range in joined(ranges) {
         let (Ok(offset), Ok(len)) = (
@@ -340,7 +352,7 @@ pub fn read_ahead(file: &File, ranges: &[Range<u64>]) {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn read_ahead(_file: &File, _ranges: &[Range<u64>]) {}
+fn read_ahead(_file: &File, _ranges: &[Range<u64>]) {}
 
 impl fmt::Display for LocalFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -417,9 +429,12 @@ impl ObjectStore for LocalFiles {
         // volume that serves so many requests a second would be busy long before its bandwidth is.
         if (waits || size > READ_IN_PLACE)
             && let Ok(path) = self.inner.path_to_filesystem(location)
-            && let Some(bytes) = self.reads.read(path, ranges).await
         {
-            return Ok(bytes);
+            let around = AROUND.try_with(|around| if waits { around(ranges) } else { vec![] });
+            let read = self.reads.read(path, ranges, around.unwrap_or_default());
+            if let Some(bytes) = read.await {
+                return Ok(bytes);
+            }
         }
         self.inner.get_ranges(location, ranges).await
     }
@@ -857,11 +872,24 @@ mod tests {
         // SAFETY: reads only the descriptor. A file system in memory keeps the pages, and the
         // ranges are then copied from there.
         unsafe { libc::posix_fadvise(written.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        let waits = matches!(files.read_cached(&location, &ranges), Cached::Waits);
+        let asked = Arc::new(Mutex::new(vec![]));
+        let around: Around = {
+            let asked = Arc::clone(&asked);
+            Arc::new(move |ranges: &[Range<u64>]| {
+                asked.lock().unwrap().push(ranges.to_vec());
+                vec![3 << 20..4 << 20]
+            })
+        };
         for _ in 0..2 {
-            let read = files.get_ranges(&location, &ranges).await.unwrap();
+            let read = files.get_ranges(&location, &ranges);
+            let read = reading_around(Arc::clone(&around), read).await.unwrap();
             assert_eq!(read[0].as_ref(), &content[5..70_000]);
             assert_eq!(read[1].as_ref(), &content[1 << 20..(1 << 20) + 300_000]);
         }
+        // Only the read that waited asked what is around it.
+        let expected = if waits { vec![ranges.to_vec()] } else { vec![] };
+        assert_eq!(*asked.lock().unwrap(), expected);
         assert!(files.reads.0.lock().unwrap().is_empty());
     }
 
@@ -874,7 +902,7 @@ mod tests {
         for round in 0..500 {
             let reads = (0..8).map(|_| {
                 let (files, path) = (Arc::clone(&files), path.clone());
-                tokio::spawn(async move { files.reads.read(path, &[0..64]).await })
+                tokio::spawn(async move { files.reads.read(path, &[0..64], vec![]).await })
             });
             for read in futures::future::join_all(reads).await {
                 assert_eq!(read.unwrap().unwrap()[0].as_ref(), &[7; 64]);
@@ -893,7 +921,7 @@ mod tests {
         let ranges = vec![7..(2 << 20), (3 << 20)..(4 << 20)];
         let reads = (0..16).map(|_| {
             let (files, path, ranges) = (Arc::clone(&files), path.clone(), ranges.clone());
-            tokio::spawn(async move { files.reads.read(path, &ranges).await })
+            tokio::spawn(async move { files.reads.read(path, &ranges, vec![]).await })
         });
         for read in futures::future::join_all(reads).await {
             let read = read.unwrap().unwrap();
@@ -905,7 +933,7 @@ mod tests {
         assert!(
             files
                 .reads
-                .read(path, &[(4 << 20) - 1..(4 << 20) + 1])
+                .read(path, &[(4 << 20) - 1..(4 << 20) + 1], vec![])
                 .await
                 .is_none()
         );

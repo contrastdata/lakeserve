@@ -16,7 +16,7 @@ mod registry;
 mod s3;
 pub mod scoped;
 
-pub use layers::local::{read_ahead, waits_for_disk};
+pub use layers::local::{Around, reading_around};
 pub use path::{
     ResolvedObjectStorePath, delete_object_store_prefix_objects, resolve_object_store_path,
 };

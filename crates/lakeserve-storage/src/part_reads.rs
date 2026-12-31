@@ -7,9 +7,7 @@
 //! therefore asks the kernel for the whole [`BLOCK`]s around its pages, of which the others are the
 //! next parts' own: they find their pages in the page cache, or on their way there.
 
-use std::fs::File;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -22,8 +20,7 @@ use datafusion::parquet::file::metadata::ParquetMetaData;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lakeserve_common_datafusion::scan::ScanPart;
-use lakeserve_object_store::{read_ahead, waits_for_disk};
-use object_store::local::LocalFileSystem;
+use lakeserve_object_store::{Around, reading_around};
 
 /// What a part asks for around its pages: the bytes of a file from one multiple of this to the next.
 const BLOCK: u64 = 1 << 20;
@@ -31,10 +28,10 @@ const BLOCK: u64 = 1 << 20;
 /// A reader of one of several parts of a range of a local file.
 pub(crate) struct PartReader {
     inner: Box<dyn AsyncFileReader + Send>,
-    path: PathBuf,
     /// The rows that the part reads.
     rows: Arc<ParquetAccessPlan>,
-    metadata: Option<Arc<ParquetMetaData>>,
+    /// See [`around`]; `None` until the reader has the file's metadata.
+    around: Option<Around>,
 }
 
 impl PartReader {
@@ -49,15 +46,13 @@ impl PartReader {
             .get::<ScanPart>()
             .filter(|part| part.of > 1 && part.together);
         let rows = part.and_then(|_| file.extensions.get_arc::<ParquetAccessPlan>());
-        let path = LocalFileSystem::new().path_to_filesystem(&file.object_meta.location);
-        match (rows, path) {
-            (Some(rows), Ok(path)) => Box::new(Self {
+        match rows {
+            Some(rows) => Box::new(Self {
                 inner: reader,
-                path,
                 rows,
-                metadata: None,
+                around: None,
             }),
-            _ => reader,
+            None => reader,
         }
     }
 }
@@ -68,20 +63,11 @@ impl AsyncFileReader for PartReader {
     }
 
     fn get_byte_ranges(&mut self, ranges: Vec<Range<u64>>) -> BoxFuture<'_, Result<Vec<Bytes>>> {
-        async move {
-            if let Some(metadata) = &self.metadata
-                && let Ok(file) = File::open(&self.path)
-                && runs(&ranges).any(|start| waits_for_disk(&file, start))
-            {
-                let around = around(metadata, &self.rows, &ranges);
-                // The volume's queue may be full: the kernel then waits for it to take a request.
-                let asked = tokio::task::spawn_blocking(move || read_ahead(&file, &around));
-                // Without it, the read below still reads the part's own pages.
-                drop(asked.await);
-            }
-            self.inner.get_byte_ranges(ranges).await
+        let read = self.inner.get_byte_ranges(ranges);
+        match &self.around {
+            Some(around) => reading_around(Arc::clone(around), read).boxed(),
+            None => read,
         }
-        .boxed()
     }
 
     fn get_metadata_ranges(
@@ -97,7 +83,10 @@ impl AsyncFileReader for PartReader {
     ) -> BoxFuture<'a, Result<Arc<ParquetMetaData>>> {
         async move {
             let metadata = self.inner.get_metadata(options).await?;
-            self.metadata = Some(Arc::clone(&metadata));
+            let (rows, of) = (Arc::clone(&self.rows), Arc::clone(&metadata));
+            self.around = Some(Arc::new(move |ranges: &[Range<u64>]| {
+                around(&of, &rows, ranges)
+            }));
             Ok(metadata)
         }
         .boxed()
@@ -160,15 +149,6 @@ fn around(
         }
     }
     blocks
-}
-
-/// Where each run of `ranges` that follow one another in the file starts.
-fn runs(ranges: &[Range<u64>]) -> impl Iterator<Item = u64> + '_ {
-    let mut end = None;
-    ranges
-        .iter()
-        .filter(move |range| end.replace(range.end) != Some(range.start))
-        .map(|range| range.start)
 }
 
 /// The rows that `access` selects of a row group if they follow one another and are not all.
@@ -294,10 +274,6 @@ mod tests {
         assert!(block.start.is_multiple_of(BLOCK) || block.start == chunk(0).start);
         assert!(block.end.is_multiple_of(BLOCK) || block.end == chunk(0).end);
         assert!(block.end - block.start > 4 * (numbers[3].end - numbers[0].start));
-
-        // One look at the page cache tells whether the pages of a column wait for the disk.
-        assert!(runs(&numbers).eq([numbers[0].start]));
-        assert!(runs(&[0..5, 7..9, 9..12, 3..4]).eq([0, 7, 3]));
 
         // Those of each column that it reads.
         let mut both = numbers.clone();
