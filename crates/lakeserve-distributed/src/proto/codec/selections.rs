@@ -1,11 +1,14 @@
 //! A scan can keep its SQL predicate and send sparse hints, or rely on exact index
 //! matches. The latter must survive both initial placement and later work grants.
 
+use std::collections::hash_map::Entry;
+
 use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::parquet::ParquetRowSelection;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use lakeserve_common_datafusion::scan::RequiredRowSelection;
+use lakeserve_iceberg::datasource::equality_deletes::{EqualityDeleteSet, FileEqualityDeletes};
 
 use super::*;
 
@@ -124,6 +127,8 @@ impl RemoteExecutionCodec {
     )> {
         let mut table_url = None;
         let mut files = vec![];
+        let mut equality_sets = vec![];
+        let mut encoded_sets = HashMap::new();
         let mut selected = vec![];
         let mut budget = MAX_SCAN_RUNS;
         let mut bytes = RequiredRowSelection::MAX_BYTES;
@@ -139,10 +144,28 @@ impl RemoteExecutionCodec {
             }
             if let Some(deletes) = PositionDeletes::of(file) {
                 table_url.get_or_insert_with(|| deletes.table_url().to_string());
+                let equality = deletes
+                    .equality()
+                    .map(|equality| -> Result<_> {
+                        let set = match encoded_sets.entry(Arc::as_ptr(equality.set())) {
+                            Entry::Occupied(known) => *known.get(),
+                            Entry::Vacant(new) => {
+                                equality_sets.push(equality.set().encode()?);
+                                *new.insert(equality_sets.len() as u32 - 1)
+                            }
+                        };
+                        Ok(r#gen::IcebergFileEqualityDeletes {
+                            set,
+                            files: equality.files().to_vec(),
+                            data_sequence_number: equality.data_sequence_number(),
+                        })
+                    })
+                    .transpose()?;
                 files.push(r#gen::IcebergFilePositionDeletes {
                     file: index as u64,
                     data_file_path: deletes.data_file_path().to_string(),
                     delete_files_json: deletes.encode_delete_files()?,
+                    equality,
                 });
             }
             let Some(hint) = file.extensions.get::<ParquetRowSelection>() else {
@@ -176,7 +199,11 @@ impl RemoteExecutionCodec {
             }
         }
         Ok((
-            table_url.map(|table_url| r#gen::IcebergPositionDeletes { table_url, files }),
+            table_url.map(|table_url| r#gen::IcebergPositionDeletes {
+                table_url,
+                files,
+                equality_sets_json: equality_sets,
+            }),
             (!selected.is_empty()).then_some(r#gen::ParquetRowSelections {
                 files: selected,
                 required,
@@ -196,13 +223,19 @@ impl RemoteExecutionCodec {
         let reader = position_deletes
             .as_ref()
             .map(|deletes| {
-                PositionDeleteReader::try_new(
-                    ctx.runtime_env().as_ref(),
-                    ctx.session_config(),
-                    &deletes.table_url,
-                )
+                let runtime = ctx.runtime_env();
+                let config = ctx.session_config();
+                let reader = PositionDeleteReader::try_new(&runtime, config, &deletes.table_url)?;
+                if deletes.equality_sets_json.is_empty() {
+                    return Ok(reader);
+                }
+                reader.with_equality_deletes(&runtime, config)
             })
             .transpose()?;
+        let equality_sets = (position_deletes.iter())
+            .flat_map(|deletes| &deletes.equality_sets_json)
+            .map(|set| EqualityDeleteSet::try_decode(set).map(Arc::new))
+            .collect::<Result<Vec<_>>>()?;
         let mut deletes = position_deletes
             .into_iter()
             .flat_map(|p| p.files)
@@ -224,11 +257,27 @@ impl RemoteExecutionCodec {
                         if let Some(reader) = &reader
                             && let Some(deletes) = deletes.next_if(|deletes| deletes.file == index)
                         {
+                            let equality = deletes
+                                .equality
+                                .map(|equality| {
+                                    let set = (equality_sets.get(equality.set as usize))
+                                        .ok_or_else(|| {
+                                            plan_datafusion_err!("unknown equality delete set")
+                                        })?;
+                                    FileEqualityDeletes::try_new(
+                                        Arc::clone(set),
+                                        equality.files,
+                                        equality.data_sequence_number,
+                                        file.object_meta.clone(),
+                                    )
+                                })
+                                .transpose()?;
                             let deletes = PositionDeletes::try_decode(
                                 reader.clone(),
                                 deletes.data_file_path,
                                 &deletes.delete_files_json,
-                            )?;
+                            )?
+                            .with_equality(equality);
                             file.extensions.insert(deletes.into_extension());
                         }
                         let rows = selections.next_if(|rows| rows.file == index);

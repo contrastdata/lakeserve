@@ -291,14 +291,7 @@ impl RemoteExecutionCodec {
                 Ok(Arc::new(ScalarUDF::from(SparkArrayPosition::new())))
             }
             "spark_array_compact" => Ok(Arc::new(ScalarUDF::from(SparkArrayCompact::new()))),
-            name if let Some(cast) = SparkStringCast::from_name(name) => {
-                Ok(Arc::new(ScalarUDF::from(cast)))
-            }
-            name if let Some(cast) = SparkNestedCast::from_name(name) => {
-                Ok(Arc::new(ScalarUDF::from(cast)))
-            }
-            "spark_numeric_cast" => Ok(Arc::new(SparkNumericCast::udf())),
-            "spark_string_to_decimal" => Ok(Arc::new(ScalarUDF::from(SparkStringToDecimal::new()))),
+            name if let Some(cast) = SparkCast::from_name(name) => Ok(Arc::new(cast.udf())),
             "vector_cosine_similarity" => {
                 Ok(Arc::new(ScalarUDF::from(VectorCosineSimilarity::new())))
             }
@@ -631,10 +624,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<ArrayIntersect>()
             || node_inner.is::<SparkArrayPosition>()
             || node_inner.is::<SparkArrayCompact>()
-            || node_inner.is::<SparkStringCast>()
-            || node_inner.is::<SparkStringToDecimal>()
-            || node_inner.is::<SparkNestedCast>()
-            || node_inner.is::<SparkNumericCast>()
+            || node_inner.is::<SparkCast>()
             || node_inner.is::<TupleSketchFunction>()
             || node_inner.is::<VectorCosineSimilarity>()
             || node_inner.is::<VectorInnerProduct>()

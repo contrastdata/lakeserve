@@ -12,7 +12,7 @@
 
 use std::borrow::Borrow;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::sync::{Arc, Weak};
 
 use datafusion::arrow::array::{Array, BooleanArray};
@@ -61,6 +61,9 @@ use lakeserve_common_datafusion::schema_evolution::{
 use lakeserve_source::datasource::FileSample;
 
 use crate::cache::IcebergMetadataCache;
+use crate::datasource::equality_deletes::{
+    EqualityDeleteFile, EqualityDeleteSet, FileEqualityDeletes,
+};
 use crate::datasource::expressions::simplify_expr;
 use crate::datasource::partition_defaults::{
     IdentityPartitionDefaults, create_data_scan, observe_lookup,
@@ -69,14 +72,13 @@ use crate::datasource::position_deletes::{PositionDeleteReader, PositionDeletes,
 use crate::datasource::predicate::Predicate;
 use crate::datasource::type_converter::{iceberg_field_id, iceberg_schema_to_spark_arrow};
 use crate::io::StoreContext;
-use crate::physical_plan::delete_apply_exec::IcebergDeleteApplyExec;
 use crate::physical_plan::merge_metadata_exec::IcebergMergeMetadataExec;
 use crate::physical_plan::metadata_scan_exec::IcebergMetadataScanExec;
 use crate::row_level_metadata::{
     MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN, RowLevelFileMetadata,
     RowLevelMetadataColumns, parquet_row_position_field,
 };
-use crate::spec::delete_index::{DeleteFileRef, PositionDeleteFile};
+use crate::spec::delete_index::{DeleteFileRef, PartitionKeys, PositionDeleteFile};
 use crate::spec::transform::Transform;
 use crate::spec::types::values::{Datum, Literal, PrimitiveLiteral};
 use crate::spec::types::{NestedField, PrimitiveType, Type};
@@ -133,7 +135,7 @@ fn global_limit(plan: Arc<dyn ExecutionPlan>, limit: usize) -> Arc<dyn Execution
     Arc::new(GlobalLimitExec::new(plan, 0, Some(limit)))
 }
 
-fn iceberg_schema_evolution_adapter() -> Arc<dyn PhysicalExprAdapterFactory> {
+pub(crate) fn iceberg_schema_evolution_adapter() -> Arc<dyn PhysicalExprAdapterFactory> {
     Arc::new(SchemaEvolutionPhysicalExprAdapterFactoryWithMatching::new(
         StructFieldMatching::FieldId,
     ))
@@ -970,23 +972,56 @@ impl IcebergScan {
             .collect()
     }
 
+    /// The row lineage of the files of `tasks`, by their paths, if the table's rows have any.
+    fn file_lineage(
+        &self,
+        tasks: &[&IcebergFileScanTask],
+    ) -> HashMap<String, crate::row_lineage::RowLineage> {
+        if !self.has_row_lineage() {
+            return HashMap::new();
+        }
+        tasks
+            .iter()
+            .map(|task| {
+                let lineage = crate::row_lineage::RowLineage {
+                    first_row_id: task.data_file.first_row_id,
+                    data_sequence_number: task.data_sequence_number,
+                };
+                (task.data_file.file_path.clone(), lineage)
+            })
+            .collect()
+    }
+
+    /// The files of `tasks` with their deletes, for a scan that names each row's file and place.
     fn create_merge_partitioned_files(
         &self,
+        session: &dyn Session,
         store_ctx: &StoreContext,
-        data_files: Vec<Arc<DataFile>>,
+        tasks: &[&IcebergFileScanTask],
     ) -> Result<Vec<PartitionedFile>> {
-        let file_metadata = data_files
+        let file_metadata = tasks
             .iter()
-            .map(|file| {
+            .map(|task| {
+                let file = &task.data_file;
+                let replaced = self.replaced_deletes(file, &task.deletes.positional);
                 Ok((
                     file.file_path.clone(),
                     file.partition_spec_id,
-                    RowLevelFileMetadata::encode(file, self.replaced_deletes_snapshot(), &[])?,
+                    RowLevelFileMetadata::encode(
+                        file,
+                        self.replaced_deletes_snapshot(),
+                        &replaced,
+                    )?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut partitioned_files =
-            self.create_partitioned_files(store_ctx, data_files, &StatisticsColumns::All)?;
+        let mut partitioned_files = self.create_partitioned_files(
+            store_ctx,
+            tasks.iter().map(|task| Arc::clone(&task.data_file)),
+            &StatisticsColumns::All,
+        )?;
+        let deletes = self.file_deletes(tasks, &partitioned_files)?;
+        self.select_live_rows(session, &deletes, &mut partitioned_files)?;
         for (partitioned_file, (file_path, partition_spec_id, partition_json)) in
             partitioned_files.iter_mut().zip(file_metadata)
         {
@@ -1115,26 +1150,6 @@ impl IcebergScan {
         ObjectStoreUrl::parse(&table_url[..url::Position::BeforePath]).map_err(external_error)
     }
 
-    fn equality_scan(&self, deletes: &[DeleteFileRef]) -> Result<Self> {
-        let mut read_scan = self.clone();
-        read_scan.schema = crate::equality_schema::equality_read_schema(
-            &self.schema,
-            &self.schema_history,
-            deletes
-                .iter()
-                .flat_map(|delete| delete.data_file.equality_ids.iter().copied()),
-        )?;
-        let schema = iceberg_schema_to_spark_arrow(&read_scan.schema)?;
-        read_scan.arrow_schema = Arc::new(match &self.name_mapping {
-            Some(mapping) => {
-                crate::datasource::type_converter::apply_name_mapping(&schema, mapping)?
-            }
-            None => schema,
-        });
-        read_scan.rebuild_output_schema()?;
-        Ok(read_scan)
-    }
-
     fn project_scan_schema(
         &self,
         input: Arc<dyn ExecutionPlan>,
@@ -1243,26 +1258,22 @@ impl IcebergScan {
         )
     }
 
+    /// The columns of `projection`, then those that only `filters` read, in the table's order: the
+    /// same scan has the same plan each time, by whose text join orders are found again.
     fn expanded_projection(
         &self,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
     ) -> Option<Vec<usize>> {
-        if let Some(used) = projection {
-            let mut cols: Vec<usize> = used.clone();
-            if let Some(expr) = conjunction(filters.iter().cloned()) {
-                for c in expr.column_refs() {
-                    if let Ok(idx) = self.arrow_schema.index_of(c.name.as_str())
-                        && !cols.contains(&idx)
-                    {
-                        cols.push(idx);
-                    }
-                }
-            }
-            Some(cols)
-        } else {
-            None
-        }
+        let mut columns = projection?.clone();
+        let filtered: BTreeSet<usize> = filters
+            .iter()
+            .flat_map(|filter| filter.column_refs())
+            .filter_map(|column| self.arrow_schema.index_of(&column.name).ok())
+            .filter(|index| !columns.contains(index))
+            .collect();
+        columns.extend(filtered);
+        Some(columns)
     }
 
     /// Aggregate table-level statistics from a list of Iceberg data files, for `columns`
@@ -1703,123 +1714,88 @@ impl IcebergScan {
         }
         let residual_filters = planned.residual_filters();
         let (_, pushdown_filters) = self.separate_filters(&residual_filters);
-        // Position deletes are row selections of the scan that reads the files without deletes;
-        // equality deletes need the rows of their files, which scans of their own read.
-        let (scanned, equality): (Vec<_>, Vec<_>) = planned
-            .tasks
-            .iter()
-            .partition(|task| task.deletes.equality.is_empty());
-        if equality.is_empty() {
-            // The planned files of the scan of all of the snapshot's files, of which this scan
-            // reads those it selects as that scan reads them.
-            let derived = reuse
-                .as_ref()
-                .filter(|_| residual_filters.is_empty() && limit.is_none())
-                .and_then(FilesReuse::all)
-                .and_then(|all| {
-                    let partitions = session.config().target_partitions();
-                    self.derive_planned_files(
-                        &all, &store_ctx, &scanned, projection, filters, partitions,
-                    )
-                });
-            let verifies = reuse.as_ref().is_some_and(FilesReuse::verifies);
-            let planned = match derived.as_ref().filter(|_| !verifies) {
-                Some(derived) => {
-                    // A scan of constants reads none of the files, as planning them finds.
-                    let data_files: Vec<Arc<DataFile>> = scanned
-                        .iter()
-                        .map(|task| Arc::clone(&task.data_file))
-                        .collect();
-                    if !self.input_file_metadata_required
-                        && let Some(scan) = self.constant_projection_scan(
-                            &data_files,
-                            projection,
-                            limit,
-                            session.config().batch_size(),
-                        )?
-                    {
-                        keep_answer(Answer::Constants)?;
-                        return Ok(scan);
-                    }
-                    Arc::clone(derived)
-                }
-                None => match self.plan_scanned_files(
-                    session,
-                    &store_ctx,
-                    &scanned,
-                    projection,
-                    filters,
-                    &residual_filters,
-                    &pushdown_filters,
-                    limit,
-                )? {
-                    ScannedFiles::Constant(scan) => {
-                        keep_answer(Answer::Constants)?;
-                        return Ok(scan);
-                    }
-                    ScannedFiles::Planned(planned) => planned,
-                },
-            };
-            let mut planned = planned;
-            let scan = self
-                .scan_planned_files(
-                    session,
-                    &store_ctx,
-                    &planned,
-                    projection,
-                    limit,
-                    filtered_limit,
+        let scanned: Vec<_> = planned.tasks.iter().collect();
+        // The planned files of the scan of all of the snapshot's files, of which this scan
+        // reads those it selects as that scan reads them.
+        let derived = reuse
+            .as_ref()
+            .filter(|_| residual_filters.is_empty() && limit.is_none())
+            .and_then(FilesReuse::all)
+            .and_then(|all| {
+                let partitions = session.config().target_partitions();
+                self.derive_planned_files(
+                    &all, &store_ctx, &scanned, projection, filters, partitions,
                 )
-                .await?;
-            // A session that verifies plans the files that it derives again, and fails if they
-            // differ.
-            if verifies
-                && let Some(derived) = &derived
-                && !(derived.plans_as(&planned) && derived.statistics == planned.statistics)
-            {
-                return plan_err!(
-                    "the files taken of a scan of all of the snapshot's files differ from those \
-                     planned again; set lakeserve.reuse.enabled = false to plan every scan's files"
-                );
-            }
-            // Kept once planned whole: as one scan reads the files, if planning found it, in
-            // place of the files it planned them from.
-            if let Some(reuse) = &reuse {
-                if let Some(planned) = Arc::get_mut(&mut planned) {
-                    planned.keep_layout_only();
+            });
+        let verifies = reuse.as_ref().is_some_and(FilesReuse::verifies);
+        let planned = match derived.as_ref().filter(|_| !verifies) {
+            Some(derived) => {
+                // A scan of constants reads none of the files, as planning them finds.
+                let data_files: Vec<Arc<DataFile>> = scanned
+                    .iter()
+                    .map(|task| Arc::clone(&task.data_file))
+                    .collect();
+                if !self.input_file_metadata_required
+                    && let Some(scan) = self.constant_projection_scan(
+                        &data_files,
+                        projection,
+                        limit,
+                        session.config().batch_size(),
+                    )?
+                {
+                    keep_answer(Answer::Constants)?;
+                    return Ok(scan);
                 }
-                reuse.keep(&planned, selected_earlier + start.elapsed())?;
+                Arc::clone(derived)
             }
-            return Ok(scan);
-        }
-        let target = self.projected_arrow_schema(projection)?;
-        let mut branches = Vec::with_capacity(2);
-        if !scanned.is_empty() {
-            let plan = self
-                .scan_data_files(
-                    session,
-                    &store_ctx,
-                    &scanned,
-                    projection,
-                    &residual_filters,
-                    &pushdown_filters,
-                    limit,
-                    filtered_limit,
-                )
-                .await?;
-            branches.push(self.project_scan_schema(plan, &target)?);
-        }
-        let plan = self
-            .scan_with_equality_deletes(session, &store_ctx, &equality)
+            None => match self.plan_scanned_files(
+                session,
+                &store_ctx,
+                &scanned,
+                projection,
+                filters,
+                &residual_filters,
+                &pushdown_filters,
+                limit,
+            )? {
+                ScannedFiles::Constant(scan) => {
+                    keep_answer(Answer::Constants)?;
+                    return Ok(scan);
+                }
+                ScannedFiles::Planned(planned) => planned,
+            },
+        };
+        let mut planned = planned;
+        let scan = self
+            .scan_planned_files(
+                session,
+                &store_ctx,
+                &planned,
+                projection,
+                limit,
+                filtered_limit,
+            )
             .await?;
-        let plan =
-            self.filter_project_limit(session, plan, projection, &pushdown_filters, limit)?;
-        branches.push(self.project_scan_schema(plan, &target)?);
-        let plan = UnionExec::try_new(branches)?;
-        Ok(match limit {
-            Some(limit) => global_limit(plan, limit),
-            None => plan,
-        })
+        // A session that verifies plans the files that it derives again, and fails if they
+        // differ.
+        if verifies
+            && let Some(derived) = &derived
+            && !(derived.plans_as(&planned) && derived.statistics == planned.statistics)
+        {
+            return plan_err!(
+                "the files taken of a scan of all of the snapshot's files differ from those \
+                 planned again; set lakeserve.reuse.enabled = false to plan every scan's files"
+            );
+        }
+        // Kept once planned whole: as one scan reads the files, if planning found it, in
+        // place of the files it planned them from.
+        if let Some(reuse) = &reuse {
+            if let Some(planned) = Arc::get_mut(&mut planned) {
+                planned.keep_layout_only();
+            }
+            reuse.keep(&planned, selected_earlier + start.elapsed())?;
+        }
+        Ok(scan)
     }
 
     /// The planned files of `tasks`, which select some of `all`'s files with `filters` that
@@ -1889,47 +1865,7 @@ impl IcebergScan {
         Some(Arc::new(planned))
     }
 
-    /// The scan of the files of `tasks`, which have no equality deletes: one Parquet scan with
-    /// the filters, the projection and the limit above it, which leaves out the rows that the
-    /// files' position deletes delete.
-    #[expect(clippy::too_many_arguments)]
-    async fn scan_data_files(
-        &self,
-        session: &dyn Session,
-        store_ctx: &StoreContext,
-        tasks: &[&IcebergFileScanTask],
-        projection: Option<&Vec<usize>>,
-        residual_filters: &[Expr],
-        pushdown_filters: &[Expr],
-        limit: Option<usize>,
-        filtered_limit: bool,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        match self.plan_scanned_files(
-            session,
-            store_ctx,
-            tasks,
-            projection,
-            &[],
-            residual_filters,
-            pushdown_filters,
-            limit,
-        )? {
-            ScannedFiles::Constant(scan) => Ok(scan),
-            ScannedFiles::Planned(planned) => {
-                self.scan_planned_files(
-                    session,
-                    store_ctx,
-                    &planned,
-                    projection,
-                    limit,
-                    filtered_limit,
-                )
-                .await
-            }
-        }
-    }
-
-    /// Plans the files of `tasks`, which have no equality deletes, from their manifest entries:
+    /// Plans the files of `tasks` from their manifest entries:
     /// the scan's statistics, and each file with its statistics, bounds, partition defaults and
     /// buckets. Unless every projected column of every file holds one value, which the scan
     /// then reads from metadata alone.
@@ -2008,24 +1944,7 @@ impl IcebergScan {
                 file.metadata_size_hint = data.parquet_index_hint();
             }
         }
-        let deletes = tasks
-            .iter()
-            .enumerate()
-            .filter(|(_, task)| !task.deletes.positional.is_empty())
-            .map(|(index, task)| {
-                let delete_files = task
-                    .deletes
-                    .positional
-                    .iter()
-                    .map(|delete| PositionDeleteFile::try_from(&delete.data_file))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(FileDeletes {
-                    index,
-                    data_file_path: task.data_file.file_path().to_string(),
-                    delete_files,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let deletes = self.file_deletes(tasks, &files)?;
         Ok(ScannedFiles::Planned(Arc::new(PlannedFiles {
             answer: None,
             filters: filters.to_vec(),
@@ -2500,7 +2419,115 @@ impl IcebergScan {
         })
     }
 
-    /// Attaches to the files of `deletes` their position deletes: they choose the file's rows
+    /// The deletes of the data files of `tasks`, which `files` scan.
+    fn file_deletes(
+        &self,
+        tasks: &[&IcebergFileScanTask],
+        files: &[PartitionedFile],
+    ) -> Result<Vec<FileDeletes>> {
+        let mut equality = self.equality_deletes(tasks, files)?;
+        tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| !task.deletes.is_empty())
+            .map(|(index, task)| {
+                let delete_files = task
+                    .deletes
+                    .positional
+                    .iter()
+                    .map(|delete| PositionDeleteFile::try_from(&delete.data_file))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(FileDeletes {
+                    index,
+                    data_file_path: task.data_file.file_path().to_string(),
+                    delete_files,
+                    equality: equality[index].take(),
+                })
+            })
+            .collect()
+    }
+
+    /// The equality deletes of the data files of `tasks`, which `files` scan. The data files of a
+    /// partition share one set of delete files, so that a scan that finds the rows they delete
+    /// loads the keys of each once.
+    fn equality_deletes(
+        &self,
+        tasks: &[&IcebergFileScanTask],
+        files: &[PartitionedFile],
+    ) -> Result<Vec<Option<FileEqualityDeletes>>> {
+        #[derive(Default)]
+        struct Partition<'a> {
+            data_files: Vec<(usize, Vec<u32>)>,
+            delete_files: Vec<EqualityDeleteFile>,
+            places: HashMap<(&'a str, i64), u32>,
+        }
+
+        let mut planned = vec![None; tasks.len()];
+        if tasks.iter().all(|task| task.deletes.equality.is_empty()) {
+            return Ok(planned);
+        }
+        let schemas = self.schema_history.iter().chain([&self.schema]);
+        let keys = PartitionKeys::new(&self.partition_specs, schemas);
+        // Files that share both have the same delete files, but for those older than a data
+        // file or without its keys, which do not delete its rows.
+        let mut partitions = HashMap::<_, Partition>::new();
+        for (index, task) in tasks.iter().enumerate() {
+            if task.deletes.equality.is_empty() {
+                continue;
+            }
+            let data_file = &task.data_file;
+            let partition = partitions
+                .entry((keys.of(data_file), keys.data_in_any_bucket(data_file)))
+                .or_default();
+            let deletes = (task.deletes.equality.iter())
+                .map(|delete| {
+                    let file = (delete.data_file.file_path(), delete.data_sequence_number);
+                    *partition.places.entry(file).or_insert_with(|| {
+                        partition.delete_files.push(delete.into());
+                        partition.delete_files.len() as u32 - 1
+                    })
+                })
+                .collect();
+            partition.data_files.push((index, deletes));
+        }
+        for partition in partitions.into_values() {
+            let ids = partition
+                .delete_files
+                .iter()
+                .flat_map(|file| file.equality_ids.iter().copied())
+                .collect::<std::collections::BTreeSet<_>>();
+            let schema = crate::equality_schema::equality_key_schema(
+                &self.schema,
+                &self.schema_history,
+                ids,
+            )?;
+            let Some(&(first, _)) = partition.data_files.first() else {
+                continue;
+            };
+            let defaults = IdentityPartitionDefaults::from_file(
+                &tasks[first].data_file,
+                &self.partition_specs,
+                &schema,
+            )?;
+            let set = Arc::new(EqualityDeleteSet::try_new(
+                schema,
+                self.name_mapping.clone(),
+                defaults,
+                partition.delete_files,
+            )?);
+            for (index, deletes) in partition.data_files {
+                planned[index] = Some(FileEqualityDeletes::try_new(
+                    Arc::clone(&set),
+                    deletes,
+                    tasks[index].data_sequence_number,
+                    files[index].object_meta.clone(),
+                )?);
+            }
+        }
+        Ok(planned)
+    }
+
+    /// Attaches to the files of `deletes` their deletes: they choose the file's rows
     /// when a scan opens it, so the file's statistics no longer count its rows exactly.
     fn select_live_rows(
         &self,
@@ -2508,11 +2535,18 @@ impl IcebergScan {
         deletes: &[FileDeletes],
         files: &mut [PartitionedFile],
     ) -> Result<()> {
-        let reader = PositionDeleteReader::try_new(
+        if deletes.is_empty() {
+            return Ok(());
+        }
+        let mut reader = PositionDeleteReader::try_new(
             session.runtime_env().as_ref(),
             session.config(),
             &self.table_uri,
         )?;
+        if deletes.iter().any(|deletes| deletes.equality.is_some()) {
+            reader =
+                reader.with_equality_deletes(session.runtime_env().as_ref(), session.config())?;
+        }
         for deletes in deletes {
             let file = &mut files[deletes.index];
             if let Some(statistics) = file.statistics.take() {
@@ -2526,86 +2560,11 @@ impl IcebergScan {
                     deletes.data_file_path.clone(),
                     deletes.delete_files.clone(),
                 )
+                .with_equality(deletes.equality.clone())
                 .into_extension(),
             );
         }
         Ok(())
-    }
-
-    /// The scan of the files of `tasks`, which have equality deletes: each file as a scan of its
-    /// own that applies its deletes.
-    async fn scan_with_equality_deletes(
-        &self,
-        session: &dyn Session,
-        store_ctx: &StoreContext,
-        tasks: &[&IcebergFileScanTask],
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let object_store_url = self.object_store_url()?;
-        let reader_factory = self.reader_factory(session, &object_store_url)?;
-        let mut branches: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(tasks.len());
-        for task in tasks {
-            let delete_scan = self.equality_scan(&task.deletes.equality)?;
-            let partitioned = delete_scan.create_partitioned_files(
-                store_ctx,
-                vec![task.data_file.clone()],
-                &StatisticsColumns::All,
-            )?;
-            let parquet_source =
-                delete_scan.build_parquet_source(session, false, Arc::clone(&reader_factory));
-            let file_scan_config =
-                FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
-                    .with_file_groups(vec![FileGroup::from(partitioned)])
-                    // Position deletes require the original file order and absolute offsets.
-                    .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)))
-                    .with_preserve_order(true)
-                    .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
-                    .build();
-            let data_scan = create_data_scan(session, file_scan_config, None, vec![], None, false)
-                .await?
-                .0;
-            let apply: Arc<dyn ExecutionPlan> = Arc::new(IcebergDeleteApplyExec::new(
-                data_scan,
-                task.data_file.file_path().to_string(),
-                task.deletes.positional.clone(),
-                task.deletes.equality.clone(),
-                self.table_uri.clone(),
-                delete_scan.schema.clone(),
-            ));
-            branches.push(self.project_scan_schema(apply, &self.arrow_schema)?);
-        }
-        UnionExec::try_new(branches)
-    }
-
-    /// `plan`, which reads every column of the table, with `filters`, the projection and the
-    /// limit above it: below them, equality deletes apply to whole files read in order.
-    fn filter_project_limit(
-        &self,
-        session: &dyn Session,
-        mut plan: Arc<dyn ExecutionPlan>,
-        projection: Option<&Vec<usize>>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        if let Some(predicate) = conjunction(filters.to_vec()) {
-            let schema = Arc::clone(&self.arrow_schema).to_dfschema()?;
-            let predicate = simplify_expr(session, &schema, predicate)?;
-            plan = Arc::new(FilterExec::try_new(predicate, plan)?);
-        }
-        if let Some(projection) = projection {
-            let exprs = projection
-                .iter()
-                .map(|&index| {
-                    let field = self.arrow_schema.field(index);
-                    let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
-                    (column, field.name().to_string())
-                })
-                .collect::<Vec<_>>();
-            plan = Arc::new(ProjectionExec::try_new(exprs, plan)?);
-        }
-        if let Some(limit) = limit {
-            plan = global_limit(plan, limit);
-        }
-        Ok(plan)
     }
 
     /// Whether a partition spec of the table has an identity field.
@@ -2685,160 +2644,53 @@ impl IcebergScan {
                 "Iceberg merge metadata scan requires a file column".to_string(),
             )
         })?;
-        let mut clean_files = Vec::new();
-        let mut file_lineage = HashMap::new();
-        let mut dirty_units = Vec::new();
-
-        for task in planned.tasks {
-            let data_file = task.data_file;
-            let sequence_number = task.data_sequence_number;
-            let matched = task.deletes;
-            if matched.is_empty() {
-                if self.has_row_lineage() {
-                    file_lineage.insert(
-                        data_file.file_path.clone(),
-                        crate::row_lineage::RowLineage {
-                            first_row_id: data_file.first_row_id,
-                            data_sequence_number: sequence_number,
-                        },
-                    );
-                }
-                clean_files.push(data_file);
-            } else {
-                dirty_units.push((
-                    data_file,
-                    sequence_number,
-                    matched.positional,
-                    matched.equality,
-                ));
-            }
-        }
-
+        let tasks: Vec<_> = planned.tasks.iter().collect();
+        let file_lineage = self.file_lineage(&tasks);
         let reader_factory = self.reader_factory(session, &object_store_url)?;
-        let mut branches: Vec<Arc<dyn ExecutionPlan>> =
-            Vec::with_capacity(dirty_units.len() + usize::from(!clean_files.is_empty()));
-
-        if !clean_files.is_empty() {
-            let partitioned_files = self.create_merge_partitioned_files(&store_ctx, clean_files)?;
-            // A group for each file (its path is the first partition value), in the order of the
-            // partition values, so that the groups are ranges of them.
-            let file_count = partitioned_files.len();
-            let (file_groups, split_points) = FileGroup::new(partitioned_files)
-                .group_by_partition_values_with_split_points(file_count);
-            let mut delete_scan = self.clone();
-            if self.has_row_lineage() {
-                delete_scan.arrow_schema = Arc::new(crate::row_lineage::append_lineage_fields(
-                    &self.arrow_schema,
-                )?);
-            }
-            let parquet_source = delete_scan.build_merge_parquet_source(
-                session,
-                file_column_name.as_str(),
-                Arc::clone(&reader_factory),
-            );
-            let output_partitioning = output_range_partitioning_from_split_points(
-                parquet_source.table_schema().table_schema(),
-                parquet_source.table_schema().table_partition_cols(),
-                split_points,
-            )?
-            .unwrap_or_else(|| Partitioning::UnknownPartitioning(file_groups.len()));
-            let file_scan_config =
-                FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
-                    .with_file_groups(file_groups)
-                    // Keep whole files together for delete routing and per-file metadata.
-                    // These flags also make create_data_scan skip eager footer reads, which
-                    // fail on missing or inaccessible files before the planner can discard this
-                    // scan for a metadata-only delete. Keep them: a metadata-only delete must
-                    // succeed when data files are unavailable.
-                    .with_output_partitioning(Some(output_partitioning))
-                    .with_preserve_order(true)
-                    .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
-                    .build();
-            let data_scan = create_data_scan(session, file_scan_config, None, vec![], None, false)
-                .await?
-                .0;
-            branches.push(Arc::new(
-                IcebergMergeMetadataExec::try_new_partitioned_files(
-                    data_scan,
-                    file_column_name.clone(),
-                    self.row_index_column_name.clone(),
-                    file_lineage,
-                )?,
-            ));
+        let partitioned_files = self.create_merge_partitioned_files(session, &store_ctx, &tasks)?;
+        // A group for each file (its path is the first partition value), in the order of the
+        // partition values, so that the groups are ranges of them.
+        let file_count = partitioned_files.len();
+        let (file_groups, split_points) = FileGroup::new(partitioned_files)
+            .group_by_partition_values_with_split_points(file_count);
+        let mut delete_scan = self.clone();
+        if self.has_row_lineage() {
+            delete_scan.arrow_schema = Arc::new(crate::row_lineage::append_lineage_fields(
+                &self.arrow_schema,
+            )?);
         }
-
-        for (df, sequence_number, positional_deletes, equality_deletes) in dirty_units {
-            let mut delete_scan = self.equality_scan(&equality_deletes)?;
-            let row_lineage = self
-                .has_row_lineage()
-                .then_some(crate::row_lineage::RowLineage {
-                    first_row_id: df.first_row_id,
-                    data_sequence_number: sequence_number,
-                });
-            if row_lineage.is_some() {
-                delete_scan.arrow_schema = Arc::new(crate::row_lineage::append_lineage_fields(
-                    &delete_scan.arrow_schema,
-                )?);
-            }
-            let partitioned = delete_scan.create_partitioned_files(
-                &store_ctx,
-                vec![df.clone()],
-                &StatisticsColumns::All,
-            )?;
-            let parquet_source =
-                delete_scan.build_parquet_source(session, false, Arc::clone(&reader_factory));
-            let file_scan_config =
-                FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
-                    .with_file_groups(vec![FileGroup::from(partitioned)])
-                    // Preserve file order and absolute row positions for existing deletes and
-                    // MERGE.
-                    // These flags also make create_data_scan skip eager footer reads, which
-                    // fail on missing or inaccessible files before the planner can discard this
-                    // scan for a metadata-only delete. Keep them: a metadata-only delete must
-                    // succeed when data files are unavailable.
-                    .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)))
-                    .with_preserve_order(true)
-                    .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
-                    .build();
-            let data_scan: Arc<dyn ExecutionPlan> =
-                create_data_scan(session, file_scan_config, None, vec![], None, false)
-                    .await?
-                    .0;
-            let with_metadata: Arc<dyn ExecutionPlan> =
-                Arc::new(IcebergMergeMetadataExec::try_new(
-                    data_scan,
-                    df.file_path.clone(),
-                    df.partition_spec_id,
-                    RowLevelFileMetadata::encode(
-                        &df,
-                        self.replaced_deletes_snapshot(),
-                        &self.replaced_deletes(&df, &positional_deletes),
-                    )?,
-                    self.file_column_name.clone(),
-                    self.row_index_column_name.clone(),
-                    row_lineage,
-                )?);
-
-            let apply: Arc<dyn ExecutionPlan> = Arc::new(IcebergDeleteApplyExec::new(
-                with_metadata,
-                df.file_path.clone(),
-                positional_deletes,
-                equality_deletes,
-                self.table_uri.clone(),
-                delete_scan.schema.clone(),
-            ));
-            branches.push(self.project_scan_schema(apply, &self.output_schema)?);
-        }
-
-        let unioned: Arc<dyn ExecutionPlan> = if branches.len() == 1 {
-            branches.into_iter().next().ok_or_else(|| {
-                datafusion::common::DataFusionError::Internal(
-                    "unreachable: branches.len() == 1 but next() returned None".to_string(),
-                )
-            })?
-        } else {
-            UnionExec::try_new(branches)?
-        };
+        let parquet_source = delete_scan.build_merge_parquet_source(
+            session,
+            file_column_name.as_str(),
+            Arc::clone(&reader_factory),
+        );
+        let output_partitioning = output_range_partitioning_from_split_points(
+            parquet_source.table_schema().table_schema(),
+            parquet_source.table_schema().table_partition_cols(),
+            split_points,
+        )?
+        .unwrap_or_else(|| Partitioning::UnknownPartitioning(file_groups.len()));
+        let file_scan_config = FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
+            .with_file_groups(file_groups)
+            // Keep whole files together for delete routing and per-file metadata.
+            // These flags also make create_data_scan skip eager footer reads, which
+            // fail on missing or inaccessible files before the planner can discard this
+            // scan for a metadata-only delete. Keep them: a metadata-only delete must
+            // succeed when data files are unavailable.
+            .with_output_partitioning(Some(output_partitioning))
+            .with_preserve_order(true)
+            .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
+            .build();
+        let data_scan = create_data_scan(session, file_scan_config, None, vec![], None, false)
+            .await?
+            .0;
+        let scanned: Arc<dyn ExecutionPlan> =
+            Arc::new(IcebergMergeMetadataExec::try_new_partitioned_files(
+                data_scan,
+                file_column_name.clone(),
+                self.row_index_column_name.clone(),
+                file_lineage,
+            )?);
 
         let after_filter: Arc<dyn ExecutionPlan> = if !parquet_pushdown_filters.is_empty() {
             let df_schema = self.output_schema.clone().to_dfschema()?;
@@ -2848,9 +2700,9 @@ impl IcebergScan {
                 )
             })?;
             let simplified = simplify_expr(session, &df_schema, pushdown_expr)?;
-            Arc::new(FilterExec::try_new(simplified, unioned)?)
+            Arc::new(FilterExec::try_new(simplified, scanned)?)
         } else {
-            unioned
+            scanned
         };
 
         let after_projection: Arc<dyn ExecutionPlan> = if let Some(proj) = projection {

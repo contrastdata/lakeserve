@@ -18,7 +18,7 @@ uses DataFusion's and `datafusion-spark`'s functions directly where they match S
   `aggregate`, ...) are in `array/` and `map/`.
 - `src/scalar/*.rs` (top level): internal UDFs that the resolver and optimizer rules insert, never
   called by name: `MultiExpr`, `Explode`, `NormalizeFloatKeys`, `MixedNumeric`, `CorrelationCast`,
-  casts such as `SparkNumericCast` and struct helpers such as `DropStructField`.
+  casts such as `SparkCast` and struct helpers such as `DropStructField`.
 - `src/aggregate/`: aggregate functions, one file each. `iceberg_column_statistics.rs`,
   `iceberg_theta_sketch.rs`, `iceberg_frequent_items.rs` and `iceberg_value.rs` compute Iceberg
   statistics for `lakeserve-iceberg`. `utils.rs` has helpers shared by aggregates.

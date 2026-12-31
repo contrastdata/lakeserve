@@ -24,7 +24,7 @@ use lakeserve_execution::memory_pool::{
 use lakeserve_execution::options::default_session_options;
 use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::IcebergMetadataCache;
-use lakeserve_memory::SERVER;
+use lakeserve_memory::{SERVER, ScanGate};
 use lakeserve_mesh::Secret;
 use lakeserve_object_store::{ObjectStoreLayers, cleanup};
 use lakeserve_session::runtime::ServerResources;
@@ -295,12 +295,7 @@ impl Node {
         let mut governor_options = budget.governor();
         governor_options.huge_page_slack =
             (huge_pages == HugePages::Auto).then_some(budget.huge_page_slack);
-        let governor = MemoryGovernor::new(
-            governor_options,
-            &SERVER,
-            metadata.clone(),
-            artifacts.clone(),
-        );
+        let scan_gate = ScanGate::new(&SERVER);
         let cache = Arc::new(
             BlockCache::try_new_with_read_budget(
                 block_cache,
@@ -309,7 +304,15 @@ impl Node {
                 Some(budget.reads() as u64),
             )
             .map_err(|e| format!("cannot open the block cache: {e}"))?
-            .with_scan_gate(governor.scan_gate()),
+            .with_scan_gate(Arc::clone(&scan_gate)),
+        );
+        let governor = MemoryGovernor::new(
+            governor_options,
+            &SERVER,
+            Arc::clone(&scan_gate),
+            metadata.clone(),
+            Arc::clone(&cache),
+            artifacts.clone(),
         );
         let disk_manager = lakeserve_session::runtime::disk_manager(config)?;
         let partitions = match config.execution.default_parallelism {
@@ -332,7 +335,6 @@ impl Node {
         crate::spill::keep_cache_limited(Arc::clone(&cache));
         let pool = Self::memory_pool(budget.execution, budget.query_floor, governor.arbiter());
         let slack = governor.slack();
-        let scan_gate = governor.scan_gate();
         let governor = governor.start(Arc::clone(&pool))?;
         let page_tuner = metadata
             .pages

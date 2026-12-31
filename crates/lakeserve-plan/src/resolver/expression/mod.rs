@@ -16,6 +16,7 @@ use crate::resolver::state::PlanResolverState;
 
 pub(super) mod attribute;
 mod cast;
+mod coercion;
 mod function;
 mod grouping;
 mod lambda;
@@ -29,8 +30,9 @@ mod udf;
 mod wildcard;
 mod window;
 
+pub(super) use coercion::{Compared, ComparedBy, Comparison, cast_implicitly};
 pub(crate) use predicate::coerce_comparison_predicate;
-pub(super) use predicate::{ansi_float_comparison_types, spark_interval_metadata_for_expression};
+pub(super) use predicate::spark_interval_metadata_for_expression;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct NamedExpr {
@@ -153,10 +155,10 @@ impl PlanResolver<'_> {
             Expr::Cast {
                 expr,
                 cast_to_type,
-                rename,
                 is_try,
+                ..
             } => {
-                self.resolve_expression_cast(*expr, cast_to_type, rename, is_try, schema, state)
+                self.resolve_expression_cast(*expr, cast_to_type, is_try, false, schema, state)
                     .await
             }
             Expr::UnresolvedRegex { col_name, plan_id } => {

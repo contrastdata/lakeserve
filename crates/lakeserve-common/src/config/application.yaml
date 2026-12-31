@@ -1155,8 +1155,8 @@
   type: number
   default: "0"
   description: |
-    The most bytes of decoded Iceberg position deletes and deletion vectors a server keeps for
-    the scans of the data files they belong to. `0` means a sixty-fourth of the server's memory.
+    The most bytes of decoded Iceberg position deletes and deletion vectors, and of the rows that
+    equality deletes delete, a server keeps for the scans of the data files they belong to. `0` means a sixty-fourth of the server's memory.
     The limit is not set aside: queries leave decoded metadata a sixty-fourth of the server's
     memory to grow into, and the OS page cache gives way to what it holds.
   experimental: false

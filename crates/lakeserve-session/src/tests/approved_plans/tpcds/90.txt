@@ -1,5 +1,5 @@
-ProjectionExec: expr=[spark_decimal_divide(spark_numeric_cast(#0@1, NULL, "BIGINT", "DECIMAL(15,4)", fail), CASE WHEN __common_expr_2@0 = 0.0000 THEN CAST(raise_error(Division by zero) AS Decimal128(15, 4)) ELSE __common_expr_2@0 END) as #1]
-  ProjectionExec: expr=[spark_numeric_cast(count(Int64(1)) FILTER (WHERE time_dim.#2 >= Int64(14) AND time_dim.#2 <= Int64(15))@1, NULL, "BIGINT", "DECIMAL(15,4)", fail) as __common_expr_2, count(Int64(1)) FILTER (WHERE time_dim.#2 >= Int64(6) AND time_dim.#2 <= Int64(7))@0 as #0]
+ProjectionExec: expr=[spark_decimal_divide(spark_ansi_cast(#0@1, NULL, decimal(15,4)), CASE WHEN __common_expr_2@0 = 0.0000 THEN CAST(raise_error(Division by zero) AS Decimal128(15, 4)) ELSE __common_expr_2@0 END) as #1]
+  ProjectionExec: expr=[spark_ansi_cast(count(Int64(1)) FILTER (WHERE time_dim.#2 >= Int64(14) AND time_dim.#2 <= Int64(15))@1, NULL, decimal(15,4)) as __common_expr_2, count(Int64(1)) FILTER (WHERE time_dim.#2 >= Int64(6) AND time_dim.#2 <= Int64(7))@0 as #0]
     GlobalLimitExec: skip=0, fetch=100
       AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)) FILTER (WHERE time_dim.#2 >= Int64(6) AND time_dim.#2 <= Int64(7)), count(Int64(1)) FILTER (WHERE time_dim.#2 >= Int64(14) AND time_dim.#2 <= Int64(15))]
         CoalescePartitionsExec

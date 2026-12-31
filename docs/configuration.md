@@ -307,7 +307,7 @@ How a server buffers small inserts and commits them together. See [inserting row
 | `iceberg.statistics_on_write` | `true` | Whether writes keep table statistics: overwrites and writes into empty tables compute them, appends merge into the latest, and row-level writes and partition overwrites keep the parent's. | Stable |
 | `iceberg.statistics_max_column_groups` | `8` | Most column groups that `compute_table_stats` without `column_groups`, or `ANALYZE TABLE ... FOR ALL COLUMNS`, adds from those planning asked for; `0` adds none. | Stable |
 | `iceberg.manifest_cache.size_limit` | `0` | Most bytes of decoded manifests a coordinator keeps; `0` for 1/16 of the server's memory. Workers keep none. Not set aside from queries. | Stable |
-| `iceberg.position_delete_cache.size_limit` | `0` | Most bytes of decoded position deletes and deletion vectors; `0` for 1/64 of the server's memory. Not set aside from queries. | Stable |
+| `iceberg.position_delete_cache.size_limit` | `0` | Most bytes of decoded position deletes and deletion vectors, and of the rows that equality deletes delete; `0` for 1/64 of the server's memory. Not set aside from queries. | Stable |
 | `iceberg.metadata_cache.max_entries` | `4096` | Table metadata files kept decoded. | Stable |
 | `iceberg.metadata_cache.max_idle_secs` | `3600` | Seconds a decoded metadata file is kept after its last use. | Stable |
 | `iceberg.metadata_cache.size_limit` | `0` | Most bytes of decoded table metadata files, least recently used evicted first; `0` for 1/64 of the server's memory. A table that commits every second writes a metadata file holding all its snapshots each time. Not set aside from queries. | Stable |

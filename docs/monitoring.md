@@ -155,7 +155,7 @@ Object store counters count requests to remote (S3) stores.
 | `lakeserve_block_cache_disk_blocking_read_bytes_total` | counter | | Bytes of those reads done on blocking threads, mostly page cache misses. | Stable |
 | `lakeserve_block_cache_disk_blocking_opens_total` | counter | | Cache files opened on blocking threads because opening them had to wait for the disk. | Stable |
 | `lakeserve_block_cache_disk_write_bytes_total` | counter | | Bytes the block cache wrote to its files. | Stable |
-| `lakeserve_block_cache_disk_dropped_bytes_total` | counter | | Bytes of fetched blocks not written because the write queue was full. | Stable |
+| `lakeserve_block_cache_disk_dropped_bytes_total` | counter | | Bytes of fetched blocks not written because the write queue was full, or because queries needed the memory they waited in. | Stable |
 | `lakeserve_block_cache_prefetch_fetched_bytes_total` | counter | | Bytes of blocks fetched ahead of reads. | Stable |
 | `lakeserve_block_cache_prefetch_advised_bytes_total` | counter | | Bytes of block files the page cache was asked to read ahead. | Stable |
 | `lakeserve_block_cache_prefetch_skipped_bytes_total` | counter | | Bytes not fetched ahead: the write queue was too full, or enough fetches were already ahead. | Stable |
@@ -188,7 +188,7 @@ Object store counters count requests to remote (S3) stores.
 |---|---|---|---|---|
 | `lakeserve_iceberg_manifest_cache_bytes` | gauge | | Estimated bytes of decoded Iceberg manifests held. | Stable |
 | `lakeserve_iceberg_manifest_cache_limit_bytes` | gauge | | Size limit of the manifest cache. | Stable |
-| `lakeserve_iceberg_position_delete_cache_bytes` | gauge | | Estimated bytes of decoded Iceberg position deletes held. | Stable |
+| `lakeserve_iceberg_position_delete_cache_bytes` | gauge | | Estimated bytes of decoded Iceberg deletes held, and of the keys of equality deletes while data files are looked up in them, which the limit does not count. | Stable |
 | `lakeserve_iceberg_position_delete_cache_limit_bytes` | gauge | | Size limit of the position delete cache. | Stable |
 | `lakeserve_parquet_metadata_cache_bytes` | gauge | | Estimated bytes of decoded Parquet footers and page indexes held. | Stable |
 | `lakeserve_parquet_metadata_cache_limit_bytes` | gauge | | Size limit of the Parquet metadata cache. | Stable |

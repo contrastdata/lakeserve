@@ -141,7 +141,7 @@ Diagnostic keys.
 | Property | Default | Meaning | [Status](README.md#status) |
 |---|---|---|---|
 | `block_cache.fetch_concurrency` | from the read budget: 128 to 256 | Blocks' worth of bytes (2 MiB each) fetched from object storage at once; at least 1. | Internal |
-| `block_cache.disk.write_queue_size` | twice the fetch window's bytes, at least 256 MiB | Bytes of fetched blocks waiting to be written; blocks beyond it are not written. `0` writes none. | Internal |
+| `block_cache.disk.write_queue_size` | twice the fetch window's bytes, at least 256 MiB | Bytes of fetched blocks waiting to be written; blocks beyond it are not written. The default gives what it takes beyond a third of the read budget back to queries that need the memory; a size set here does not. `0` writes none. | Internal |
 | `block_cache.disk.writer_threads` | `4` | Threads that write fetched blocks; `0` uses the I/O runtime's blocking threads. | Internal |
 | `block_cache.disk.index_share` | `0.1` | Share of `size` reserved for footers, page indexes, Bloom filters and object metadata, which data blocks do not evict; between 0 and 1. | Internal |
 | `block_cache.prefetch.speculative_chunk_bytes` | `8388608` (8 MiB) | With the columns a decoder reads first, its row group's other columns of up to this many bytes are prefetched; `0` for none. | Internal |

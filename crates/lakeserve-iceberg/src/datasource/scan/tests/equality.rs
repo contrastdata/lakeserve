@@ -152,14 +152,12 @@ async fn planned_and_streamed_lookups_skip_footers_and_keep_residuals() -> Resul
         let state = context.state();
         let eq = lit(TRACE).eq(col("trace_id"));
         assert_eq!(
-            scanned_ids(&scan, &state, std::slice::from_ref(&eq))
-                .await?
-                .0,
+            scanned_ids(&scan, &state, std::slice::from_ref(&eq)).await?,
             [0, 4]
         );
         let alternatives = col("trace_id").in_list(vec![lit(TRACE), lit("a"), lit(TRACE)], false);
         assert_eq!(
-            scanned_ids(&scan, &state, &[alternatives]).await?.0,
+            scanned_ids(&scan, &state, &[alternatives]).await?,
             [0, 3, 4]
         );
         // Only the last candidate passes both residuals. A limit must count
@@ -191,7 +189,7 @@ async fn planned_and_streamed_lookups_skip_footers_and_keep_residuals() -> Resul
         })?;
         assert_eq!(observed, [3]);
         let absent = col("trace_id").eq(lit("not-present"));
-        assert!(scanned_ids(&scan, &state, &[absent]).await?.0.is_empty());
+        assert!(scanned_ids(&scan, &state, &[absent]).await?.is_empty());
         if !streamed {
             let plan = scan
                 .create_physical_plan(&state, None, &[col("trace_id").eq(lit(TRACE))], None, None)
@@ -360,7 +358,7 @@ async fn adding_a_field_preserves_covered_conjuncts_and_rechecks_the_rest() -> R
             (red.clone().or(id(1)), vec![0, 1, 2]),
             (red.and(col("trace_id").eq(lit("blue")).or(id(0))), vec![0]),
         ] {
-            assert_eq!(scanned_ids(&scan, &state, &[filter]).await?.0, expected);
+            assert_eq!(scanned_ids(&scan, &state, &[filter]).await?, expected);
         }
     }
     Ok(())
@@ -399,15 +397,11 @@ async fn missing_corrupt_and_legacy_indexes_fall_back_per_file() -> Result<()> {
     let state = context.state();
     let eq = col("trace_id").eq(lit(TRACE));
     assert_eq!(
-        scanned_ids(&scan, &state, std::slice::from_ref(&eq))
-            .await?
-            .0,
+        scanned_ids(&scan, &state, std::slice::from_ref(&eq)).await?,
         [0, 10, 20, 30]
     );
     assert_eq!(
-        scanned_ids(&scan, &state, &[eq.or(col("id").eq(lit(1)))])
-            .await?
-            .0,
+        scanned_ids(&scan, &state, &[eq.or(col("id").eq(lit(1)))]).await?,
         [0, 1, 10, 20, 30]
     );
     Ok(())
@@ -487,7 +481,7 @@ async fn sparse_lookup_intersects_deletes_in_original_file_coordinates() -> Resu
         } else {
             vec![2, 3, 4]
         };
-        assert_eq!(scanned_ids(&scan, &state, &[eq]).await?.0, expected);
+        assert_eq!(scanned_ids(&scan, &state, &[eq]).await?, expected);
     }
     Ok(())
 }
@@ -817,9 +811,7 @@ async fn check_ordered_limit(config: SessionConfig) -> Result<()> {
             .collect();
         expected.sort_unstable();
         assert_eq!(
-            scanned_ids(&scan, &state, std::slice::from_ref(&eq))
-                .await?
-                .0,
+            scanned_ids(&scan, &state, std::slice::from_ref(&eq)).await?,
             expected
         );
 
@@ -836,14 +828,14 @@ async fn check_ordered_limit(config: SessionConfig) -> Result<()> {
         all.sort_unstable();
         let filter = eq.clone().and(col("id").not_eq(lit(40)));
         let filtered: Vec<_> = all.iter().copied().filter(|id| *id != 40).collect();
-        assert_eq!(scanned_ids(&scan, &state, &[filter]).await?.0, filtered);
+        assert_eq!(scanned_ids(&scan, &state, &[filter]).await?, filtered);
         let more = scan.with_top_n(TopNFiles {
             field_id: 1,
             descending,
             nulls_first: false,
             fetch: 4,
         });
-        assert_eq!(scanned_ids(&more, &state, &[eq]).await?.0, all);
+        assert_eq!(scanned_ids(&more, &state, &[eq]).await?, all);
     }
     Ok(())
 }
@@ -954,7 +946,7 @@ async fn tantivy_token_and_exact_filters_skip_an_unreadable_parquet_file_only_on
                     .await?;
                 assert_eq!(streamed_condition_cache(&plan)?, [false]);
             }
-            let ids = scanned_ids(&scan, &context.state(), &[predicate]).await?.0;
+            let ids = scanned_ids(&scan, &context.state(), &[predicate]).await?;
             assert_eq!(ids, expected);
         }
     }
@@ -1116,17 +1108,17 @@ async fn exact_token_projection_intersects_live_rows_and_counts_once() -> Result
         })?;
         assert_eq!(direct, 1);
         assert_eq!(
-            scanned_ids(&scan, &state, &[token("blue")]).await?.0,
+            scanned_ids(&scan, &state, &[token("blue")]).await?,
             expected
         );
         let either = token("green").or(token("blue")).or(token("unknown"));
-        assert_eq!(scanned_ids(&scan, &state, &[either]).await?.0, expected);
+        assert_eq!(scanned_ids(&scan, &state, &[either]).await?, expected);
         // An unrelated arm makes the whole OR ineligible.
         let mixed = token("blue").or(col("id").eq(lit(1)));
         let mut with_other = expected.clone();
         with_other.push(1);
         with_other.sort_unstable();
-        assert_eq!(scanned_ids(&scan, &state, &[mixed]).await?.0, with_other);
+        assert_eq!(scanned_ids(&scan, &state, &[mixed]).await?, with_other);
         let green: Vec<_> = expected
             .iter()
             .copied()
@@ -1135,7 +1127,7 @@ async fn exact_token_projection_intersects_live_rows_and_counts_once() -> Result
         let filter = token("blue")
             .and(token("green"))
             .and(col("id").gt(lit(16_500)));
-        assert_eq!(scanned_ids(&scan, &state, &[filter]).await?.0, green);
+        assert_eq!(scanned_ids(&scan, &state, &[filter]).await?, green);
     }
     Ok(())
 }
@@ -1239,39 +1231,31 @@ async fn broad_prefix_and_unproven_string_prefix_keep_sql_semantics() -> Result<
     };
     let mut expected = (0..600).collect::<Vec<_>>();
     assert_eq!(
-        scanned_ids(&scan, &state, &[col("trace_id").like(lit("event%"))])
-            .await?
-            .0,
+        scanned_ids(&scan, &state, &[col("trace_id").like(lit("event%"))]).await?,
         expected
     );
     expected.push(601);
     assert_eq!(
-        scanned_ids(&scan, &state, &[prefix("event")]).await?.0,
+        scanned_ids(&scan, &state, &[prefix("event")]).await?,
         expected
     );
     assert_eq!(
-        scanned_ids(&scan, &state, &[!prefix("event")]).await?.0,
+        scanned_ids(&scan, &state, &[!prefix("event")]).await?,
         [602]
     );
     assert_eq!(
-        scanned_ids(&scan, &state, &[prefix("event0").and(prefix("event1"))])
-            .await?
-            .0,
+        scanned_ids(&scan, &state, &[prefix("event0").and(prefix("event1"))]).await?,
         [601]
     );
     // A matching token anywhere is only a candidate for a value prefix.
     // Never subtract it in a negation or skip the whole-value check.
     let starts = col("trace_id").like(lit("event0%"));
     assert_eq!(
-        scanned_ids(&scan, &state, std::slice::from_ref(&starts))
-            .await?
-            .0,
+        scanned_ids(&scan, &state, std::slice::from_ref(&starts)).await?,
         [0]
     );
     assert_eq!(
-        scanned_ids(&scan, &state, &[prefix("event0").and(!starts)])
-            .await?
-            .0,
+        scanned_ids(&scan, &state, &[prefix("event0").and(!starts)]).await?,
         [601]
     );
     // A verified miss, on the other hand, can avoid Parquet entirely.
@@ -1279,7 +1263,6 @@ async fn broad_prefix_and_unproven_string_prefix_keep_sql_semantics() -> Result<
     assert!(
         scanned_ids(&scan, &state, &[col("trace_id").like(lit("doesnotexist%"))])
             .await?
-            .0
             .is_empty()
     );
     Ok(())
@@ -1330,7 +1313,7 @@ async fn a_missing_conjunct_avoids_even_the_first_terms_postings() -> Result<()>
         token("aaa").and(token("absent")),
         token("absent").and(token("aaa")),
     ] {
-        assert!(scanned_ids(&scan, &state, &[filter]).await?.0.is_empty());
+        assert!(scanned_ids(&scan, &state, &[filter]).await?.is_empty());
     }
     Ok(())
 }
@@ -1720,9 +1703,7 @@ async fn unindexed_file_preserves_exact_sql_predicate_and_count() -> Result<()> 
     let state = context.state();
     let filter = col("trace_id").eq(lit("a"));
     assert_eq!(
-        scanned_ids(&scan, &state, std::slice::from_ref(&filter))
-            .await?
-            .0,
+        scanned_ids(&scan, &state, std::slice::from_ref(&filter)).await?,
         [2, 3, 12, 13]
     );
     let plan = scan

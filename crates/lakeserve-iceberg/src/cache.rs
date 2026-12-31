@@ -15,7 +15,10 @@ use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use url::Url;
 
-use crate::datasource::position_deletes::{PositionDeleteCache, position_delete_cache};
+use crate::datasource::equality_deletes::LastApplied;
+use crate::datasource::position_deletes::{
+    DeletedKeysCache, PositionDeleteCache, deleted_keys_cache, position_delete_cache,
+};
 use crate::datasource::scan::FrequentItems;
 use crate::datasource::scan::snapshot_files::{ManifestCache, SnapshotCache, manifest_cache};
 use crate::operations::statistics_file::SnapshotSketches;
@@ -82,6 +85,14 @@ impl Default for IcebergMetadataCacheOptions {
     }
 }
 
+/// The data files whose equality deletes a cache finds again to apply the later ones only. It
+/// holds the files' paths, not their deletes.
+const LAST_APPLIED_FILES: u64 = 1 << 16;
+
+/// How many times the bytes of the positions kept the deleted keys may take while they are looked
+/// up: a data file whose keys did not fit would load them again.
+const KEYS_PER_POSITIONS: u64 = 8;
+
 /// A decoded metadata file together with its estimated memory footprint in bytes.
 type CachedMetadata = (Arc<TableMetadata>, u64);
 
@@ -95,6 +106,8 @@ pub struct IcebergMetadataCache {
     pub(crate) manifest_prefetch: bool,
     pub(crate) stream_files: bool,
     pub(crate) position_deletes: PositionDeleteCache,
+    pub(crate) deleted_keys: DeletedKeysCache,
+    pub(crate) last_applied_deletes: LastApplied,
     /// None disables the feature. A zero limit still permits lookups without retaining pages.
     pub(crate) text_index_limit: Option<u64>,
     text_index_cache: OnceLock<crate::equality_index::IndexCache>,
@@ -177,6 +190,10 @@ impl IcebergMetadataCache {
             manifest_prefetch: options.manifest_prefetch,
             stream_files: options.stream_files,
             position_deletes: position_delete_cache(options.position_delete_size_limit),
+            deleted_keys: deleted_keys_cache(
+                (options.position_delete_size_limit).saturating_mul(KEYS_PER_POSITIONS),
+            ),
+            last_applied_deletes: Cache::new(LAST_APPLIED_FILES),
             text_index_limit: options
                 .text_indexes
                 .then_some(options.text_index_size_limit),
@@ -433,9 +450,10 @@ impl IcebergMetadataCache {
         self.manifests.policy().max_capacity().unwrap_or(u64::MAX)
     }
 
-    /// The bytes of decoded position deletes held, as estimated.
+    /// The bytes of decoded position deletes held, as estimated, and of the deleted keys that
+    /// data files are looked up in.
     pub fn position_deletes_memory_used(&self) -> u64 {
-        self.position_deletes.weighted_size()
+        self.position_deletes.weighted_size() + self.deleted_keys.weighted_size()
     }
 
     /// The most bytes of decoded position deletes the cache holds.

@@ -339,7 +339,11 @@ pub(crate) fn run_engine(
             admission_config.background_max_running,
         )
         .with_memory_admission(admission_config.memory == MemoryAdmissionMode::On)
-        .with_inflight(admission_config.inflight, resources.plan_artifacts.as_ref())
+        .with_inflight(
+            admission_config.inflight,
+            resources.plan_artifacts.as_ref(),
+            &admission,
+        )
         .with_written_files_warmed(block_cache.disk.write_through)
         .with_resources(node.process_resources(local_cores));
         let engine = Engine {

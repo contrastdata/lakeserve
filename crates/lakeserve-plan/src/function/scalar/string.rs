@@ -14,7 +14,7 @@ use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::collection::spark_concat::SparkConcat;
-use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_function::scalar::string::format_number::FormatNumber;
 use lakeserve_function::scalar::string::has_token::HasToken;
@@ -77,7 +77,7 @@ fn regexp_instr(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     }
     let ansi_mode = input.function_context.plan_config.ansi_mode;
     let index = if index_type.is_string() && !ansi_mode {
-        ScalarUDF::from(SparkStringCast::int32()).call(vec![index])
+        SparkCast::cast(index, &index_type, &DataType::Int32, SparkCastMode::Legacy)?
     } else {
         // ANSI conversion is deferred until the search arguments are evaluated.
         // Non-ANSI numeric narrowing preserves NULLs, and the converted value is unused.

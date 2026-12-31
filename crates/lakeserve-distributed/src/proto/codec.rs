@@ -41,7 +41,6 @@ use datafusion::optimizer::aggregate_state::{AggregateMerge, AggregateState};
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use datafusion::physical_expr::equivalence::{EquivalenceClass, EquivalenceGroup};
 use datafusion::physical_expr::expressions::{Column, KeySetExpr, LambdaExpr, LambdaVariable};
-use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr::{
     AcrossPartitions, ConstExpr, EquivalenceProperties, LexOrdering, LexRequirement, Partitioning,
     PhysicalExpr, PhysicalSortExpr,
@@ -240,10 +239,7 @@ use lakeserve_function::scalar::mixed_numeric::MixedNumeric;
 use lakeserve_function::scalar::multi_expr::MultiExpr;
 use lakeserve_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 use lakeserve_function::scalar::predicate::rewrite_like_pattern::RewriteLikePatternFunc;
-use lakeserve_function::scalar::spark_nested_cast::SparkNestedCast;
-use lakeserve_function::scalar::spark_numeric_cast::SparkNumericCast;
-use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
-use lakeserve_function::scalar::spark_string_to_decimal::SparkStringToDecimal;
+use lakeserve_function::scalar::spark_cast::SparkCast;
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 use lakeserve_function::scalar::spark_to_string::{SparkToLargeUtf8, SparkToUtf8, SparkToUtf8View};
 use lakeserve_function::scalar::string::format_number::FormatNumber;
@@ -294,9 +290,9 @@ use lakeserve_function::scalar::xml::xpath::Xpath;
 use lakeserve_function::scalar::xml::xpath_typed::{XpathTyped, xpath_typed_name_to_kind};
 use lakeserve_function::window::{SparkFirstLastValue, SparkFirstLastValueKind, SparkNtile};
 use lakeserve_iceberg::physical_plan::{
-    IcebergCommitExec, IcebergDeleteApplyExec, IcebergEqualityDeleteWriterExec,
-    IcebergMergeMetadataExec, IcebergMetadataRelationExec, IcebergMetadataScanExec,
-    IcebergPartitionTransformExpr, IcebergProcedureExec, IcebergWriterExec,
+    IcebergCommitExec, IcebergEqualityDeleteWriterExec, IcebergMergeMetadataExec,
+    IcebergMetadataRelationExec, IcebergMetadataScanExec, IcebergPartitionTransformExpr,
+    IcebergProcedureExec, IcebergWriterExec,
 };
 use lakeserve_iceberg::position_deletes::{PositionDeleteReader, PositionDeletes};
 use lakeserve_iceberg::spec::Transform as IcebergTransform;

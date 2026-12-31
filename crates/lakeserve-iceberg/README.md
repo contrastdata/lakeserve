@@ -85,9 +85,9 @@ Read in this order:
    - Otherwise `plan_files` in `scan/planning.rs` chooses the files at planning, with the delete
      index for those it keeps, which joins, placement on workers and the reuse of what queries
      compute need. Planned files can be reused by a later query (`PlannedFiles`, `FilesReuse`).
-     Files without equality deletes become one Parquet `DataSourceExec`. Position deletes and
-     deletion vectors are row selections of that scan. Files with equality deletes go through
-     `IcebergDeleteApplyExec` in a second branch of a `UnionExec`.
+     They become one Parquet `DataSourceExec`, which reads the deletes of a file as it opens it
+     (`position_deletes.rs`) and leaves the deleted rows out. Equality deletes become the
+     positions of the rows with their keys first (`equality_deletes.rs`).
    `iceberg.stream_files = false` chooses every scan's files at planning.
 
 ### Write

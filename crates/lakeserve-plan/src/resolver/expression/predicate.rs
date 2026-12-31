@@ -1,478 +1,81 @@
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{DFSchemaRef, Result as DataFusionResult, ScalarValue};
-use datafusion_expr::expr::{BinaryExpr, HigherOrderFunction, InList, Lambda, LambdaVariable};
-use datafusion_expr::{ExprSchemable, HigherOrderUDF, ScalarUDF, cast, expr, lit};
+use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
+use datafusion_expr::expr::{BinaryExpr, InList};
+use datafusion_expr::{ExprSchemable, cast, expr, lit};
 use datafusion_expr_common::operator::Operator;
-use datafusion_functions::core::get_field;
 use lakeserve_common::spec;
-use lakeserve_function::scalar::array::spark_array_transform::SparkArrayTransform;
-use lakeserve_function::scalar::datetime::spark_date::SparkDate;
-use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
-use lakeserve_function::scalar::spark_cast_mode::SparkCastMode;
-use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
-use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
-use lakeserve_function::scalar::update_struct_field::UpdateStructField;
 
 use crate::config::PlanConfig;
-use crate::error::PlanResult;
+use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::coercion::{Compared, ComparedBy, Comparison};
 use crate::resolver::state::PlanResolverState;
 
-static SPARK_IN_ARRAY_TRANSFORM_UDF: LazyLock<Arc<HigherOrderUDF>> =
-    LazyLock::new(|| Arc::new(HigherOrderUDF::new_from_impl(SparkArrayTransform::new())));
-
-enum TimestampStringInCoercion {
-    ToString,
-    ToTimestamp(Option<Arc<str>>),
-    List {
-        null_input_type: DataType,
-        element: Box<TimestampStringInCoercion>,
-    },
-    Struct {
-        null_input_type: DataType,
-        field_names: Vec<String>,
-        fields: Vec<Option<TimestampStringInCoercion>>,
-    },
-}
-
-fn find_timestamp_string_in_coercion(
-    data_types: &[DataType],
-    session_timezone: &Arc<str>,
-    ansi_mode: bool,
-    case_sensitive: bool,
-) -> Option<TimestampStringInCoercion> {
-    let non_null_types = data_types
-        .iter()
-        .filter(|data_type| !data_type.is_null())
-        .cloned()
-        .collect::<Vec<_>>();
-    let first = non_null_types.first()?;
-
-    match first {
-        DataType::List(_) | DataType::LargeList(_) => {
-            let fields = non_null_types
-                .iter()
-                .map(|data_type| match data_type {
-                    DataType::List(field) | DataType::LargeList(field) => Some(field.as_ref()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
-            let element_types = fields
-                .iter()
-                .map(|field| field.data_type().clone())
-                .collect::<Vec<_>>();
-            let element = find_timestamp_string_in_coercion(
-                &element_types,
-                session_timezone,
-                ansi_mode,
-                case_sensitive,
-            )?;
-            return Some(TimestampStringInCoercion::List {
-                null_input_type: first.clone(),
-                element: Box::new(element),
-            });
-        }
-        DataType::Struct(first_fields) => {
-            let structs = non_null_types
-                .iter()
-                .map(|data_type| match data_type {
-                    DataType::Struct(fields) => Some(fields),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
-            if structs.iter().any(|fields| {
-                fields.len() != first_fields.len()
-                    || fields
-                        .iter()
-                        .zip(first_fields.iter())
-                        .any(|(field, first)| {
-                            !struct_field_names_equal(field.name(), first.name(), case_sensitive)
-                        })
-            }) {
-                return None;
-            }
-
-            let fields = first_fields
-                .iter()
-                .enumerate()
-                .map(|(index, _)| {
-                    let field_types = structs
-                        .iter()
-                        .map(|fields| fields[index].data_type().clone())
-                        .collect::<Vec<_>>();
-                    find_timestamp_string_in_coercion(
-                        &field_types,
-                        session_timezone,
-                        ansi_mode,
-                        case_sensitive,
-                    )
-                })
-                .collect::<Vec<_>>();
-            if fields.iter().all(Option::is_none) {
-                return None;
-            }
-            return Some(TimestampStringInCoercion::Struct {
-                null_input_type: first.clone(),
-                field_names: first_fields
-                    .iter()
-                    .map(|field| field.name().clone())
-                    .collect(),
-                fields,
-            });
-        }
-        _ => {}
-    }
-
-    let has_timestamp = non_null_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, _)));
-    let has_string = non_null_types.iter().any(is_string_type);
-    if !has_timestamp || !has_string {
-        return None;
-    }
-
-    if !ansi_mode {
-        return data_types
-            .iter()
-            .all(non_ansi_in_string_promotable)
-            .then_some(TimestampStringInCoercion::ToString);
-    }
-
-    if !data_types.iter().all(|data_type| {
-        data_type.is_null()
-            || data_type.is_string()
-            || matches!(
-                data_type,
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _)
-            )
-    }) {
-        return None;
-    }
-
-    let timezone = non_null_types
-        .iter()
-        .any(|data_type| matches!(data_type, DataType::Timestamp(_, Some(_))))
-        .then(|| Arc::clone(session_timezone));
-    Some(TimestampStringInCoercion::ToTimestamp(timezone))
-}
-
-fn apply_timestamp_string_in_coercion(
-    expression: expr::Expr,
-    data_type: &DataType,
-    coercion: &TimestampStringInCoercion,
-    schema: &DFSchemaRef,
-    session_timezone: &Arc<str>,
-    ansi_mode: bool,
-    list_depth: usize,
-) -> DataFusionResult<expr::Expr> {
-    if !timestamp_string_coercion_requires_rewrite(data_type, coercion) {
-        return Ok(expression);
-    }
-
-    match coercion {
-        TimestampStringInCoercion::ToString => {
-            if data_type.is_null() {
-                Ok(cast(expression, DataType::Utf8))
-            } else {
-                stringify_non_ansi_expression(expression, data_type, schema, session_timezone)
-            }
-        }
-        TimestampStringInCoercion::ToTimestamp(timezone) => {
-            let target_type = DataType::Timestamp(TimeUnit::Microsecond, timezone.clone());
-            Ok(match data_type {
-                data_type if data_type.is_string() => {
-                    ScalarUDF::from(SparkTimestamp::try_new(timezone.clone(), ansi_mode, false)?)
-                        .call(vec![expression])
-                }
-                DataType::Null => cast(expression, target_type),
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None)
-                    if timezone.is_some() =>
-                {
-                    let string = SparkToUtf8::udf(None).call(vec![expression]);
-                    ScalarUDF::from(SparkTimestamp::try_new(timezone.clone(), ansi_mode, false)?)
-                        .call(vec![string])
-                }
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
-                    cast(expression, target_type)
-                }
-                _ => expression,
-            })
-        }
-        TimestampStringInCoercion::List {
-            null_input_type,
-            element,
-        } => {
-            let mut expression = expression;
-            let data_type = if data_type.is_null() {
-                expression = cast(expression, null_input_type.clone());
-                null_input_type
-            } else {
-                data_type
-            };
-            let field = match data_type {
-                DataType::List(field) | DataType::LargeList(field) => Arc::clone(field),
-                _ => return Ok(expression),
-            };
-            let parameter = format!("__lakeserve_in_element_{list_depth}");
-            let variable = expr::Expr::LambdaVariable(LambdaVariable::new(
-                parameter.clone(),
-                Some(Arc::clone(&field)),
-            ));
-            let body = apply_timestamp_string_in_coercion(
-                variable,
-                field.data_type(),
-                element,
-                schema,
-                session_timezone,
-                ansi_mode,
-                list_depth + 1,
-            )?;
-            Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
-                Arc::clone(&SPARK_IN_ARRAY_TRANSFORM_UDF),
-                vec![
-                    expression,
-                    expr::Expr::Lambda(Lambda::new(vec![parameter], body)),
-                ],
-            )))
-        }
-        TimestampStringInCoercion::Struct {
-            null_input_type,
-            field_names,
-            fields: field_coercions,
-        } => {
-            let mut expression = expression;
-            let data_type = if data_type.is_null() {
-                expression = cast(expression, null_input_type.clone());
-                null_input_type
-            } else {
-                data_type
-            };
-            let source_fields = match data_type {
-                DataType::Struct(fields) => fields,
-                _ => return Ok(expression),
-            };
-
-            let unique_names = (0..source_fields.len())
-                .map(|index| format!("__lakeserve_in_field_{index}"))
-                .collect::<Vec<_>>();
-            let unique_fields = source_fields
-                .iter()
-                .zip(&unique_names)
-                .map(|(field, name)| Arc::new(field.as_ref().clone().with_name(name)))
-                .collect::<Vec<Arc<Field>>>();
-            expression = ScalarUDF::from(SparkStructRename::new(DataType::Struct(Fields::from(
-                unique_fields,
-            ))))
-            .call(vec![expression]);
-
-            for ((field, field_coercion), unique_name) in
-                source_fields.iter().zip(field_coercions).zip(&unique_names)
-            {
-                let Some(field_coercion) = field_coercion else {
-                    continue;
-                };
-                let value = get_field().call(vec![expression.clone(), lit(unique_name.clone())]);
-                let value = apply_timestamp_string_in_coercion(
-                    value,
-                    field.data_type(),
-                    field_coercion,
-                    schema,
-                    session_timezone,
-                    ansi_mode,
-                    list_depth,
-                )?;
-                expression = ScalarUDF::from(UpdateStructField::new(vec![unique_name.clone()]))
-                    .call(vec![expression, value]);
-            }
-
-            let DataType::Struct(updated_fields) = expression.get_type(schema.as_ref())? else {
-                return Ok(expression);
-            };
-            let output_fields = updated_fields
-                .iter()
-                .zip(field_names)
-                .map(|(field, name)| Arc::new(field.as_ref().clone().with_name(name)))
-                .collect::<Vec<Arc<Field>>>();
-            Ok(
-                ScalarUDF::from(SparkStructRename::new(DataType::Struct(Fields::from(
-                    output_fields,
-                ))))
-                .call(vec![expression]),
-            )
-        }
-    }
-}
-
-fn timestamp_string_coercion_requires_rewrite(
-    data_type: &DataType,
-    coercion: &TimestampStringInCoercion,
-) -> bool {
-    match coercion {
-        TimestampStringInCoercion::ToString => !is_string_type(data_type),
-        TimestampStringInCoercion::ToTimestamp(timezone) => {
-            data_type != &DataType::Timestamp(TimeUnit::Microsecond, timezone.clone())
-        }
-        TimestampStringInCoercion::List { element, .. } => {
-            data_type.is_null()
-                || match data_type {
-                    DataType::List(field) | DataType::LargeList(field) => {
-                        timestamp_string_coercion_requires_rewrite(field.data_type(), element)
-                    }
-                    _ => false,
-                }
-        }
-        TimestampStringInCoercion::Struct {
-            field_names,
-            fields: field_coercions,
-            ..
-        } => {
-            data_type.is_null()
-                || match data_type {
-                    DataType::Struct(fields) => fields.iter().enumerate().any(|(index, field)| {
-                        field.name() != &field_names[index]
-                            || field_coercions[index].as_ref().is_some_and(|coercion| {
-                                timestamp_string_coercion_requires_rewrite(
-                                    field.data_type(),
-                                    coercion,
-                                )
-                            })
-                    }),
-                    _ => false,
-                }
-        }
-    }
-}
-
-/// Apply Spark's numeric precision and timestamp parsing rules before native coercion.
+/// Casts the operands of a comparison or an `IN` list to the types in which Spark compares them.
 pub(crate) fn coerce_comparison_predicate(
     expression: expr::Expr,
     schema: &DFSchemaRef,
     config: &PlanConfig,
 ) -> PlanResult<expr::Expr> {
-    Ok(match expression {
+    match expression {
         expr::Expr::BinaryExpr(BinaryExpr { left, op, right }) if is_comparison(op) => {
-            let (left, right) = coerce_comparison_pair(*left, *right, op, schema, config)?;
-            expr::Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
+            let mut operands = [
+                Compared::new(*left, schema)?,
+                Compared::new(*right, schema)?,
+            ];
+            let comparison = Comparison::new(ComparedBy::Operator(op), config);
+            comparison.coerce(&mut operands, &[schema])?;
+            let [left, right] = operands.map(|operand| Box::new(operand.value));
+            Ok(expr::Expr::BinaryExpr(BinaryExpr::new(left, op, right)))
         }
         expr::Expr::InList(InList {
-            mut expr,
-            mut list,
+            expr,
+            list,
             negated,
-        }) => {
-            let mut expr_type = expr.get_type(schema.as_ref())?;
-            let mut list_types = list
-                .iter()
-                .map(|value| value.get_type(schema.as_ref()))
-                .collect::<DataFusionResult<Vec<_>>>()?;
-            let mut data_types = Vec::with_capacity(list_types.len() + 1);
-            data_types.push(expr_type.clone());
-            data_types.extend(list_types.iter().cloned());
+        }) => coerce_in_list(*expr, list, negated, schema, config),
+        expression => Ok(expression),
+    }
+}
 
-            if !config.ansi_mode
-                && compares_legacy_list_as_strings(&data_types)
-                && !strings_are_written_as_integers(&expr_type, &list, &list_types)
-            {
-                let as_string = |(value, data_type): (expr::Expr, &DataType)| {
-                    stringify_non_ansi_expression(
-                        value,
-                        data_type,
-                        schema,
-                        &config.session_timezone,
-                    )
-                };
-                let expr = as_string((*expr, &expr_type))?;
-                let list = list.into_iter().zip(&list_types).map(as_string);
-                let list = list.collect::<DataFusionResult<_>>()?;
-                return Ok(expr::Expr::InList(InList::new(
-                    Box::new(expr),
-                    list,
-                    negated,
-                )));
-            }
-
-            let mut widened = false;
-            let column = matches!(expr.as_ref(), expr::Expr::Column(_));
-            if config.ansi_mode
-                && widens_float_comparison(
-                    &std::iter::once((expr.as_ref(), &expr_type))
-                        .chain(list.iter().zip(&list_types))
-                        .collect::<Vec<_>>(),
-                )
-                && let Some(targets) =
-                    ansi_float_comparison_types(&data_types, config.case_sensitive)
-            {
-                widened = true;
-                expr = Box::new(cast_comparison_operand(*expr, &expr_type, &targets[0]));
-                list = list
-                    .into_iter()
-                    .zip(&list_types)
-                    .zip(&targets[1..])
-                    .map(|((value, from), to)| cast_comparison_operand(value, from, to))
-                    .collect();
-                expr_type = targets[0].clone();
-                list_types = targets[1..].to_vec();
-                data_types = targets;
-            }
-
-            let Some(coercion) = find_timestamp_string_in_coercion(
-                &data_types,
-                &config.session_timezone,
-                config.ansi_mode,
-                config.case_sensitive,
-            ) else {
-                // DataFusion rewrites a short IN list on a column into equalities, which merge
-                // -0.0 and 0.0; its IN set does not. Keep that rewrite for the cast column.
-                if widened
-                    && column
-                    && (1..=3).contains(&list.len())
-                    && !list.iter().any(is_null_literal_expression)
-                {
-                    return Ok(recursive_list_in_as_comparisons(*expr, list, negated));
-                }
-                return Ok(expr::Expr::InList(InList::new(expr, list, negated)));
-            };
-            let has_null_list_value = list.iter().any(is_null_literal_expression);
-            let recursive_list_coercion =
-                matches!(&coercion, TimestampStringInCoercion::List { .. });
-
-            let expr = apply_timestamp_string_in_coercion(
-                *expr,
-                &expr_type,
-                &coercion,
-                schema,
-                &config.session_timezone,
-                config.ansi_mode,
-                0,
-            )?;
-            let list = list
-                .into_iter()
-                .zip(list_types)
-                .map(|(value, data_type)| {
-                    apply_timestamp_string_in_coercion(
-                        value,
-                        &data_type,
-                        &coercion,
-                        schema,
-                        &config.session_timezone,
-                        config.ansi_mode,
-                        0,
-                    )
-                })
-                .collect::<DataFusionResult<Vec<_>>>()?;
-            if recursive_list_coercion && has_null_list_value && !expr.is_volatile() {
-                // A static nested IN set can miss an equal value when the set also contains NULL.
-                // Spark defines IN as a Kleene equality disjunction for non-volatile operands.
-                recursive_list_in_as_comparisons(expr, list, negated)
-            } else {
-                expr::Expr::InList(InList::new(Box::new(expr), list, negated))
-            }
-        }
-        expression => expression,
+fn coerce_in_list(
+    value: expr::Expr,
+    list: Vec<expr::Expr>,
+    negated: bool,
+    schema: &DFSchemaRef,
+    config: &PlanConfig,
+) -> PlanResult<expr::Expr> {
+    let is_column = matches!(value, expr::Expr::Column(_));
+    let mut values = std::iter::once(value)
+        .chain(list)
+        .map(|value| Compared::new(value, schema))
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    if !config.ansi_mode {
+        read_integers_in_strings(&mut values);
+    }
+    let changed = Comparison::new(ComparedBy::List, config).coerce(&mut values, &[schema])?;
+    let is_list = values[0].data_type.is_list();
+    let is_float = values[0].data_type == DataType::Float64;
+    let mut values = values.into_iter().map(|value| value.value);
+    let Some(value) = values.next() else {
+        return Err(PlanError::internal("an IN list without its value"));
+    };
+    let list = values.collect::<Vec<_>>();
+    let has_null = list.iter().any(is_null_literal_expression);
+    // DataFusion rewrites a short IN list on a column into equalities, which merge -0.0 and 0.0; its
+    // IN set does not. Keep that rewrite for a column that is cast. A set of lists with a NULL can
+    // miss an equal value: Spark defines IN as a disjunction of equalities.
+    let as_equalities = is_float && is_column && list.len() <= 3 && !has_null
+        || is_list && has_null && !value.is_volatile();
+    Ok(if changed && as_equalities {
+        recursive_list_in_as_comparisons(value, list, negated)
+    } else {
+        expr::Expr::InList(InList::new(Box::new(value), list, negated))
     })
 }
 
@@ -553,8 +156,10 @@ pub(super) fn coerce_ansi_float_widening(
             values
                 .into_iter()
                 .zip(&types)
-                .map(|(value, from)| cast_comparison_operand(value, from, &DataType::Float64))
-                .collect()
+                .map(|(value, from)| {
+                    SparkCast::cast(value, from, &DataType::Float64, SparkCastMode::Fail)
+                })
+                .collect::<DataFusionResult<_>>()?
         } else {
             values
         })
@@ -606,303 +211,44 @@ pub(super) fn coerce_ansi_float_widening(
     })
 }
 
-/// Whether to compare FLOAT and integral operands as DOUBLE, like Spark ANSI. Integral
-/// literals that FLOAT represents exactly compare the same either way, without casting
-/// every FLOAT value.
-fn widens_float_comparison(operands: &[(&expr::Expr, &DataType)]) -> bool {
-    const FLOAT_EXACT: i128 = 1 << 24;
-    let exact_literal = |expression: &expr::Expr| match expression {
-        expr::Expr::Literal(value, _) => match value {
-            ScalarValue::Int8(Some(v)) => i128::from(*v).abs() <= FLOAT_EXACT,
-            ScalarValue::Int16(Some(v)) => i128::from(*v).abs() <= FLOAT_EXACT,
-            ScalarValue::Int32(Some(v)) => i128::from(*v).abs() <= FLOAT_EXACT,
-            ScalarValue::Int64(Some(v)) => i128::from(*v).abs() <= FLOAT_EXACT,
-            _ => false,
-        },
-        _ => false,
+/// Reads the constant strings of an `IN` list for an integer, its first value, as integers if Spark
+/// would write the same integers as these strings. Without ANSI mode it compares strings, with the
+/// same result, but only a comparison of integers can use the statistics of a column.
+fn read_integers_in_strings(values: &mut [Compared]) {
+    let Some((value, list)) = values.split_first_mut() else {
+        return;
     };
-    !operands
-        .iter()
-        .all(|(expression, data_type)| match data_type {
-            DataType::Float32 | DataType::Null => true,
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-                exact_literal(expression)
-            }
-            _ => false,
-        })
-}
-
-/// Spark ANSI compares FLOAT with integral values as DOUBLE, including nested leaves.
-/// Keep each operand's other fields intact for the existing coercion rules.
-pub(in crate::resolver) fn ansi_float_comparison_types(
-    data_types: &[DataType],
-    case_sensitive: bool,
-) -> Option<Vec<DataType>> {
-    use DataType::*;
-    if data_types.iter().any(|t| matches!(t, Float32))
-        && data_types
-            .iter()
-            .any(|t| matches!(t, Int8 | Int16 | Int32 | Int64))
-        && data_types.iter().all(|t| {
-            matches!(t, Null | Int8 | Int16 | Int32 | Int64 | Float32 | Float64)
-                || t.is_string()
-                || t.is_decimal()
-        })
-    {
-        return Some(vec![Float64; data_types.len()]);
-    }
-    let first = data_types.iter().find(|t| !t.is_null())?;
-    match first {
-        List(_) | LargeList(_) | FixedSizeList(_, _) => {
-            let elements = data_types
-                .iter()
-                .map(|t| match t {
-                    List(field) | LargeList(field) | FixedSizeList(field, _) => {
-                        Some(field.data_type().clone())
-                    }
-                    Null => Some(Null),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
-            let targets = ansi_float_comparison_types(&elements, case_sensitive)?;
-            Some(
-                data_types
-                    .iter()
-                    .zip(targets)
-                    .map(|(t, target)| match t {
-                        List(field) => {
-                            List(Arc::new(field.as_ref().clone().with_data_type(target)))
-                        }
-                        LargeList(field) => {
-                            LargeList(Arc::new(field.as_ref().clone().with_data_type(target)))
-                        }
-                        FixedSizeList(field, size) => FixedSizeList(
-                            Arc::new(field.as_ref().clone().with_data_type(target)),
-                            *size,
-                        ),
-                        _ => t.clone(),
-                    })
-                    .collect(),
-            )
-        }
-        Struct(first_fields) => {
-            if !data_types.iter().all(|t| match t {
-                Struct(fields) => {
-                    fields.len() == first_fields.len()
-                        && fields.iter().zip(first_fields).all(|(field, first)| {
-                            struct_field_names_equal(field.name(), first.name(), case_sensitive)
-                        })
-                }
-                Null => true,
-                _ => false,
-            }) {
-                return None;
-            }
-            let mut result = data_types
-                .iter()
-                .map(|t| match t {
-                    Struct(fields) => Some(fields.to_vec()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            let mut changed = false;
-            for index in 0..first_fields.len() {
-                let fields = data_types
-                    .iter()
-                    .map(|t| match t {
-                        Struct(fields) => fields[index].data_type().clone(),
-                        _ => Null,
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(targets) = ansi_float_comparison_types(&fields, case_sensitive) {
-                    changed = true;
-                    for (fields, target) in result.iter_mut().zip(targets) {
-                        if let Some(fields) = fields {
-                            fields[index] =
-                                Arc::new(fields[index].as_ref().clone().with_data_type(target));
-                        }
-                    }
-                }
-            }
-            changed.then(|| {
-                result
-                    .into_iter()
-                    .zip(data_types)
-                    .map(|(fields, original)| {
-                        fields.map_or_else(|| original.clone(), |fields| Struct(fields.into()))
-                    })
-                    .collect()
-            })
+    let to = &value.data_type;
+    let read = |value: &Compared| match &value.value {
+        expr::Expr::Literal(string, _) if value.data_type.is_string() => {
+            let string = string.try_as_str().flatten()?;
+            let number = string.parse::<i64>().ok()?;
+            let is_written = number.to_string() == string;
+            is_written.then_some(ScalarValue::Int64(Some(number)).cast_to(to).ok()?)
         }
         _ => None,
-    }
-}
-
-fn cast_comparison_operand(expression: expr::Expr, from: &DataType, to: &DataType) -> expr::Expr {
-    if from == to {
-        expression
-    } else if super::cast::decimal_float_needs_exact_rounding(from, to) {
-        super::cast::decimal_float_cast(expression, to)
-    } else {
-        // Cast the complete operand once, including volatile arrays and structs.
-        cast(expression, to.clone())
-    }
-}
-
-fn coerce_comparison_pair(
-    left: expr::Expr,
-    right: expr::Expr,
-    operator: Operator,
-    schema: &DFSchemaRef,
-    config: &PlanConfig,
-) -> DataFusionResult<(expr::Expr, expr::Expr)> {
-    let left_type = left.get_type(schema.as_ref())?;
-    let right_type = right.get_type(schema.as_ref())?;
-
-    if (left_type.is_decimal() && matches!(right_type, DataType::Float32 | DataType::Float64))
-        || (right_type.is_decimal() && matches!(left_type, DataType::Float32 | DataType::Float64))
-    {
-        return Ok((
-            cast_comparison_operand(left, &left_type, &DataType::Float64),
-            cast_comparison_operand(right, &right_type, &DataType::Float64),
-        ));
-    }
-
-    if config.ansi_mode
-        && widens_float_comparison(&[(&left, &left_type), (&right, &right_type)])
-        && let Some(targets) = ansi_float_comparison_types(
-            &[left_type.clone(), right_type.clone()],
-            config.case_sensitive,
-        )
-    {
-        return Ok((
-            cast_comparison_operand(left, &left_type, &targets[0]),
-            cast_comparison_operand(right, &right_type, &targets[1]),
-        ));
-    }
-
-    if !config.ansi_mode
-        && config.legacy_type_coercion_datetime_to_string
-        && is_ordering_comparison(operator)
-    {
-        if is_date_or_timestamp_ltz(&left_type) && is_string_type(&right_type) {
-            let left =
-                stringify_non_ansi_expression(left, &left_type, schema, &config.session_timezone)?;
-            return Ok((left, right));
-        }
-        if is_string_type(&left_type) && is_date_or_timestamp_ltz(&right_type) {
-            let right = stringify_non_ansi_expression(
-                right,
-                &right_type,
-                schema,
-                &config.session_timezone,
-            )?;
-            return Ok((left, right));
-        }
-    }
-
-    if let Some(timezone) = timestamp_parse_timezone_for_type(&left_type, &config.session_timezone)
-        && is_string_type(&right_type)
-    {
-        let right = coerce_string_to_timestamp(right, timezone, config.ansi_mode)?;
-        return Ok((left, right));
-    }
-    if let Some(timezone) = timestamp_parse_timezone_for_type(&right_type, &config.session_timezone)
-        && is_string_type(&left_type)
-    {
-        let left = coerce_string_to_timestamp(left, timezone, config.ansi_mode)?;
-        return Ok((left, right));
-    }
-    if !config.ansi_mode {
-        if is_string_type(&left_type) {
-            return Ok(legacy_string_comparison(left, right, &right_type));
-        }
-        if is_string_type(&right_type) {
-            let (right, left) = legacy_string_comparison(right, left, &left_type);
-            return Ok((left, right));
-        }
-    }
-    Ok((left, right))
-}
-
-/// The operands that Spark compares without ANSI mode instead of `string` and `other`: the string
-/// takes the other's type, and is NULL if it does not convert. With a DECIMAL both are a DOUBLE.
-fn legacy_string_comparison(
-    string: expr::Expr,
-    other: expr::Expr,
-    other_type: &DataType,
-) -> (expr::Expr, expr::Expr) {
-    let (string_type, other) = if other_type.is_decimal() {
-        let other = cast_comparison_operand(other, other_type, &DataType::Float64);
-        (&DataType::Float64, other)
-    } else {
-        (other_type, other)
     };
-    let string = if let Some(cast) = SparkStringCast::try_new(string_type, SparkCastMode::Legacy) {
-        ScalarUDF::from(cast).call(vec![string])
-    } else if string_type == &DataType::Date32 {
-        ScalarUDF::from(SparkDate::new(true)).call(vec![string])
-    } else {
-        string
-    };
-    (string, other)
+    let numbers = list.iter().map(read).collect::<Vec<_>>();
+    let all_read = list.iter().zip(&numbers).all(|(value, number)| {
+        number.is_some() || value.data_type.is_integer() || value.data_type.is_null()
+    });
+    if to.is_integer() && all_read {
+        for (value, number) in list.iter_mut().zip(numbers) {
+            if let Some(number) = number {
+                value.value = lit(number);
+                value.data_type = to.clone();
+            }
+        }
+    }
 }
 
-/// Whether the value of an `IN` list is an integer, and the strings in the list are constants that
-/// Spark would write the same integers as. A comparison of integers then has the same result as one
-/// of strings, and can use the statistics of a column.
-fn strings_are_written_as_integers(
-    value_type: &DataType,
-    list: &[expr::Expr],
-    list_types: &[DataType],
-) -> bool {
-    let is_written = |text: &str| {
-        text.parse::<i64>().is_ok_and(|number| {
-            number.to_string() == text
-                && ScalarValue::Int64(Some(number)).cast_to(value_type).is_ok()
-        })
-    };
-    value_type.is_integer()
-        && list
-            .iter()
-            .zip(list_types)
-            .all(|(value, data_type)| match value {
-                _ if !is_string_type(data_type) => data_type.is_integer() || data_type.is_null(),
-                expr::Expr::Literal(value, _) => {
-                    value.try_as_str().flatten().is_some_and(is_written)
-                }
-                _ => false,
-            })
-}
-
-/// Whether Spark compares the values of an `IN` list of these types as strings, which it does
-/// without ANSI mode if some are strings and others numbers or dates.
-fn compares_legacy_list_as_strings(data_types: &[DataType]) -> bool {
-    let has = |matches: fn(&DataType) -> bool| data_types.iter().any(matches);
-    let other = |t: &DataType| t.is_numeric() || t == &DataType::Date32;
-    has(is_string_type)
-        && data_types.iter().any(other)
-        && data_types
-            .iter()
-            .all(|t| is_string_type(t) || other(t) || t.is_null())
-}
-
-fn coerce_string_to_timestamp(
-    expression: expr::Expr,
-    timezone: Option<Arc<str>>,
-    ansi_mode: bool,
-) -> DataFusionResult<expr::Expr> {
-    let function = ScalarUDF::from(SparkTimestamp::try_new(timezone, ansi_mode, false)?);
-    Ok(function.call(vec![expression]))
-}
-
-fn stringify_non_ansi_expression(
+pub(super) fn stringify_non_ansi_expression(
     expression: expr::Expr,
     data_type: &DataType,
-    schema: &DFSchemaRef,
+    schema: &DFSchema,
     session_timezone: &Arc<str>,
 ) -> DataFusionResult<expr::Expr> {
-    if is_string_type(data_type) || data_type == &DataType::Null {
+    if data_type.is_string() || data_type == &DataType::Null {
         return Ok(expression);
     }
     if let Some(interval) = spark_interval_metadata_for_expression(&expression, schema)? {
@@ -917,9 +263,9 @@ fn stringify_non_ansi_expression(
 
 pub(in crate::resolver) fn spark_interval_metadata_for_expression(
     expression: &expr::Expr,
-    schema: &DFSchemaRef,
+    schema: &DFSchema,
 ) -> DataFusionResult<Option<spec::SparkIntervalMetadata>> {
-    let field = expression.to_field(schema.as_ref())?.1;
+    let field = expression.to_field(schema)?.1;
     if !matches!(
         field.data_type(),
         DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
@@ -930,7 +276,7 @@ pub(in crate::resolver) fn spark_interval_metadata_for_expression(
     let interval_type = field.data_type().clone();
     let mut combined = None::<spec::SparkIntervalMetadata>;
     expression.apply(|candidate| {
-        let field = candidate.to_field(schema.as_ref())?.1;
+        let field = candidate.to_field(schema)?.1;
         if field.data_type() != &interval_type {
             return Ok(TreeNodeRecursion::Jump);
         }
@@ -964,124 +310,6 @@ fn localize_timestamp_for_string(
         ),
         _ => expression,
     }
-}
-
-fn non_ansi_in_string_promotable(data_type: &DataType) -> bool {
-    data_type.is_null()
-        || data_type.is_numeric()
-        || data_type.is_string()
-        || (data_type.is_temporal()
-            && !matches!(data_type, DataType::Interval(IntervalUnit::MonthDayNano)))
-}
-
-fn is_string_type(data_type: &DataType) -> bool {
-    data_type.is_string()
-}
-
-/// Coerces an IN-subquery pair whose right-hand expression belongs to a separate logical plan.
-pub(super) fn coerce_in_subquery_pair(
-    left: expr::Expr,
-    left_type: &DataType,
-    left_schema: &DFSchemaRef,
-    right: expr::Expr,
-    right_type: &DataType,
-    right_schema: &DFSchemaRef,
-    config: &PlanConfig,
-) -> DataFusionResult<(expr::Expr, expr::Expr, bool, bool)> {
-    let targets = (config.ansi_mode
-        && widens_float_comparison(&[(&left, left_type), (&right, right_type)]))
-    .then(|| {
-        ansi_float_comparison_types(
-            &[left_type.clone(), right_type.clone()],
-            config.case_sensitive,
-        )
-    })
-    .flatten();
-    let (left, right, left_type, right_type, left_numeric, right_numeric) =
-        if let Some(targets) = targets {
-            (
-                cast_comparison_operand(left, left_type, &targets[0]),
-                cast_comparison_operand(right, right_type, &targets[1]),
-                targets[0].clone(),
-                targets[1].clone(),
-                left_type != &targets[0],
-                right_type != &targets[1],
-            )
-        } else {
-            (
-                left,
-                right,
-                left_type.clone(),
-                right_type.clone(),
-                false,
-                false,
-            )
-        };
-    let Some(coercion) = find_timestamp_string_in_coercion(
-        &[left_type.clone(), right_type.clone()],
-        &config.session_timezone,
-        config.ansi_mode,
-        config.case_sensitive,
-    ) else {
-        return Ok((left, right, left_numeric, right_numeric));
-    };
-
-    let left_changed =
-        left_numeric || timestamp_string_coercion_requires_rewrite(&left_type, &coercion);
-    let right_changed =
-        right_numeric || timestamp_string_coercion_requires_rewrite(&right_type, &coercion);
-    let left = apply_timestamp_string_in_coercion(
-        left,
-        &left_type,
-        &coercion,
-        left_schema,
-        &config.session_timezone,
-        config.ansi_mode,
-        0,
-    )?;
-    let right = apply_timestamp_string_in_coercion(
-        right,
-        &right_type,
-        &coercion,
-        right_schema,
-        &config.session_timezone,
-        config.ansi_mode,
-        0,
-    )?;
-    Ok((left, right, left_changed, right_changed))
-}
-
-fn timestamp_parse_timezone_for_type(
-    data_type: &DataType,
-    session_timezone: &Arc<str>,
-) -> Option<Option<Arc<str>>> {
-    match data_type {
-        DataType::Timestamp(_, Some(_)) => Some(Some(Arc::clone(session_timezone))),
-        DataType::Timestamp(_, None) => Some(None),
-        _ => None,
-    }
-}
-
-fn struct_field_names_equal(left: &str, right: &str, case_sensitive: bool) -> bool {
-    if case_sensitive {
-        left == right
-    } else {
-        left.eq_ignore_ascii_case(right)
-    }
-}
-
-fn is_date_or_timestamp_ltz(data_type: &DataType) -> bool {
-    matches!(
-        data_type,
-        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, Some(_))
-    )
-}
-
-fn is_ordering_comparison(operator: Operator) -> bool {
-    matches!(
-        operator,
-        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
-    )
 }
 
 fn is_comparison(operator: Operator) -> bool {

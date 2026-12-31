@@ -1,16 +1,15 @@
 use std::sync::Arc;
 
 use datafusion_common::{Column, JoinType, NullEquality};
-use datafusion_expr::{
-    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, build_join_schema, cast,
-};
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, build_join_schema};
+use datafusion_expr_common::operator::Operator;
 use lakeserve_common::spec;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunctionInput};
 use crate::function::get_built_in_function;
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::ansi_float_comparison_types;
+use crate::resolver::expression::{Compared, ComparedBy, Comparison};
 use crate::resolver::state::PlanResolverState;
 
 const IMPLICIT_CARTESIAN_PRODUCT_MSG: &str = "Detected implicit cartesian product for INNER join between logical plans. \
@@ -174,24 +173,17 @@ impl PlanResolver<'_> {
             NullEquality::NullEqualsNothing,
         )?;
         let mut plan = builder.build()?;
-        if self.config.ansi_mode
-            && let LogicalPlan::Join(join) = &mut plan
-        {
-            // USING/NATURAL keys bypass expression resolution, but need the same precision as ON.
+        let comparison = Comparison::new(ComparedBy::Operator(Operator::Eq), &self.config);
+        if let LogicalPlan::Join(join) = &mut plan {
+            // USING and NATURAL keys bypass expression resolution, but compare as ON does.
+            let schemas = [join.left.schema().as_ref(), join.right.schema().as_ref()];
             for (left, right) in &mut join.on {
-                let types = [
-                    left.get_type(join.left.schema())?,
-                    right.get_type(join.right.schema())?,
+                let mut pair = [
+                    Compared::new(left.clone(), schemas[0])?,
+                    Compared::new(right.clone(), schemas[1])?,
                 ];
-                if let Some(targets) =
-                    ansi_float_comparison_types(&types, self.config.case_sensitive)
-                {
-                    if types[0] != targets[0] {
-                        *left = cast(left.clone(), targets[0].clone());
-                    }
-                    if types[1] != targets[1] {
-                        *right = cast(right.clone(), targets[1].clone());
-                    }
+                if comparison.coerce(&mut pair, &schemas)? {
+                    [*left, *right] = pair.map(|key| key.value);
                 }
             }
         }
@@ -241,32 +233,23 @@ impl PlanResolver<'_> {
             }
             JoinType::Full => {
                 let join_schema = builder.schema().clone();
+                // The visible key has the type of the comparison. Without ANSI mode, a string and
+                // another type have the type STRING in common, though they compare as the other.
+                let common = if self.config.ansi_mode {
+                    comparison
+                } else {
+                    Comparison::new(ComparedBy::List, &self.config)
+                };
                 let coalesce_function = get_built_in_function("coalesce")?;
                 let projections = join_columns
                     .into_iter()
                     .map(|(name, (left, right))| {
-                        let mut arguments = vec![Expr::Column(left), Expr::Column(right)];
-                        if self.config.ansi_mode {
-                            let types = arguments
-                                .iter()
-                                .map(|arg| arg.get_type(&join_schema))
-                                .collect::<datafusion_common::Result<Vec<_>>>()?;
-                            if let Some(targets) =
-                                ansi_float_comparison_types(&types, self.config.case_sensitive)
-                            {
-                                // The visible FULL-join key must retain the comparison's precision.
-                                arguments = arguments
-                                    .into_iter()
-                                    .zip(types)
-                                    .zip(targets)
-                                    .map(
-                                        |((arg, from), to)| {
-                                            if from == to { arg } else { cast(arg, to) }
-                                        },
-                                    )
-                                    .collect();
-                            }
-                        }
+                        let mut keys = [
+                            Compared::new(Expr::Column(left), &join_schema)?,
+                            Compared::new(Expr::Column(right), &join_schema)?,
+                        ];
+                        common.coerce(&mut keys, &[&join_schema])?;
+                        let arguments = keys.map(|key| key.value).to_vec();
                         let expression = coalesce_function(ScalarFunctionInput {
                             arguments,
                             function_context: FunctionContextInput {

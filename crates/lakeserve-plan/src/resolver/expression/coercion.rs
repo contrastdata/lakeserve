@@ -1,0 +1,325 @@
+//! Spark's types for comparing values of different types.
+//!
+//! `=`, `IN`, `IN (SELECT ..)`, `JOIN .. USING` and `nullif` all go through [`Comparison::coerce`]: it
+//! finds the type in which Spark compares the values, by one rule for values that are not nested
+//! ([`Comparison::common_type`]), and casts each value to it as `CAST` does. Values that need no other
+//! type than native coercion gives them are left to it.
+//! <https://github.com/apache/spark/blob/v4.1.1/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/AnsiTypeCoercion.scala>
+//! <https://github.com/apache/spark/blob/v4.1.1/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/TypeCoercion.scala>
+
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, IntervalUnit, TimeUnit};
+use datafusion_common::{DFSchema, Result, ScalarValue};
+use datafusion_expr::{Expr, ExprSchemable, cast};
+use datafusion_expr_common::operator::Operator;
+use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
+
+use crate::config::PlanConfig;
+use crate::resolver::expression::predicate::stringify_non_ansi_expression;
+
+/// What compares the values. Without ANSI mode, Spark's type depends on it.
+#[derive(Clone, Copy)]
+pub(crate) enum ComparedBy {
+    /// A comparison operator, or the key of a join with `USING`.
+    Operator(Operator),
+    /// `IN`, with a list or a subquery.
+    List,
+}
+
+/// A value that is compared, and its type.
+pub(crate) struct Compared {
+    pub value: Expr,
+    pub data_type: DataType,
+}
+
+impl Compared {
+    pub fn new(value: Expr, schema: &DFSchema) -> Result<Self> {
+        let data_type = value.get_type(schema)?;
+        Ok(Self { value, data_type })
+    }
+
+    /// The type that decides how the value is compared. An integer constant that FLOAT holds exactly
+    /// compares with FLOATs as one of them, which saves casting them all to DOUBLE.
+    fn deciding_type(&self, among_floats: bool) -> DataType {
+        const FLOAT_EXACT: i64 = 1 << 24;
+        let exact = |value: i64| value.unsigned_abs() <= FLOAT_EXACT.unsigned_abs();
+        let is_exact = match &self.value {
+            Expr::Literal(ScalarValue::Int8(Some(_)) | ScalarValue::Int16(Some(_)), _) => true,
+            Expr::Literal(ScalarValue::Int32(Some(value)), _) => exact(i64::from(*value)),
+            Expr::Literal(ScalarValue::Int64(Some(value)), _) => exact(*value),
+            _ => false,
+        };
+        if among_floats && is_exact {
+            DataType::Float32
+        } else {
+            self.data_type.clone()
+        }
+    }
+}
+
+pub(crate) struct Comparison<'a> {
+    by: ComparedBy,
+    config: &'a PlanConfig,
+}
+
+impl<'a> Comparison<'a> {
+    pub fn new(by: ComparedBy, config: &'a PlanConfig) -> Self {
+        Self { by, config }
+    }
+
+    /// Casts `values` to the types in which Spark compares them. Returns whether one changed.
+    pub fn coerce(&self, values: &mut [Compared], schemas: &[&DFSchema]) -> Result<bool> {
+        let among_floats = values
+            .iter()
+            .any(|value| value.data_type == DataType::Float32);
+        let types = values
+            .iter()
+            .map(|value| value.deciding_type(among_floats))
+            .collect::<Vec<_>>();
+        let Some(targets) = self.common_types(&types.iter().collect::<Vec<_>>()) else {
+            return Ok(false);
+        };
+        let schemas = schemas.iter().cycle();
+        for ((value, target), schema) in values.iter_mut().zip(targets).zip(schemas) {
+            if value.data_type != target {
+                let expr = std::mem::take(&mut value.value);
+                value.value =
+                    cast_implicitly(expr, &value.data_type, &target, schema, self.config)?;
+                value.data_type = target;
+            }
+        }
+        Ok(true)
+    }
+
+    /// The type for each of `types` in which Spark compares values of these types. A nested type
+    /// keeps its own form, and has the common types of what is in it. `None` if native coercion
+    /// finds the types.
+    pub fn common_types(&self, types: &[&DataType]) -> Option<Vec<DataType>> {
+        let first = types.iter().find(|t| !t.is_null())?;
+        match first {
+            DataType::Struct(fields) => {
+                let structs = types
+                    .iter()
+                    .map(|t| match t {
+                        DataType::Struct(other) if self.same_names(fields, other) => Some(other),
+                        DataType::Null => Some(fields),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let mut columns = Vec::with_capacity(fields.len());
+                let mut changed = false;
+                for (index, name) in fields.iter().map(|field| field.name()).enumerate() {
+                    let column = structs.iter().map(|fields| &fields[index]);
+                    let types = column.clone().map(|field| field.data_type());
+                    let targets = self.common_types(&types.collect::<Vec<_>>());
+                    changed |= targets.is_some();
+                    columns.push(match targets {
+                        Some(targets) => column
+                            .zip(targets)
+                            .map(|(field, target)| {
+                                Arc::new(with_type(field, target).with_name(name))
+                            })
+                            .collect::<Vec<_>>(),
+                        None => column.cloned().collect(),
+                    });
+                }
+                changed.then(|| {
+                    (0..types.len())
+                        .map(|row| {
+                            let fields = columns.iter().map(|column| Arc::clone(&column[row]));
+                            DataType::Struct(fields.collect())
+                        })
+                        .collect()
+                })
+            }
+            DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => {
+                let fields = types
+                    .iter()
+                    .map(|t| match (t, first) {
+                        (DataType::Null, t) | (t, _) => match t {
+                            DataType::List(field)
+                            | DataType::LargeList(field)
+                            | DataType::FixedSizeList(field, _) => Some(field),
+                            _ => None,
+                        },
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let elements = fields.iter().map(|field| field.data_type());
+                let targets = self.common_types(&elements.collect::<Vec<_>>())?;
+                let of = |(t, (field, target)): (&&DataType, (&FieldRef, DataType))| {
+                    let field = Arc::new(with_type(field, target));
+                    match if t.is_null() { first } else { t } {
+                        DataType::LargeList(_) => DataType::LargeList(field),
+                        DataType::FixedSizeList(_, size) => DataType::FixedSizeList(field, *size),
+                        _ => DataType::List(field),
+                    }
+                };
+                Some(
+                    types
+                        .iter()
+                        .zip(fields.into_iter().zip(targets))
+                        .map(of)
+                        .collect(),
+                )
+            }
+            _ => {
+                let target = self.common_type(types)?;
+                Some(vec![target; types.len()])
+            }
+        }
+    }
+
+    /// The type in which Spark compares values of `types`, none of them nested, if it differs from
+    /// the one that native coercion finds.
+    fn common_type(&self, types: &[&DataType]) -> Option<DataType> {
+        let others = types
+            .iter()
+            .filter(|t| !t.is_string() && !t.is_null())
+            .copied()
+            .collect::<Vec<_>>();
+        let all = |is: fn(&DataType) -> bool| others.iter().all(|t| is(t));
+        let any = |is: fn(&DataType) -> bool| others.iter().any(|t| is(t));
+        let is_float = |t: &DataType| matches!(t, DataType::Float32 | DataType::Float64);
+        if !types.iter().any(|t| t.is_string()) {
+            // FLOAT holds neither every integer nor every DECIMAL.
+            let widens = any(DataType::is_decimal) && any(is_float)
+                || self.config.ansi_mode
+                    && any(|t| t == &DataType::Float32)
+                    && any(DataType::is_integer);
+            return (widens && all(DataType::is_numeric)).then_some(DataType::Float64);
+        }
+        if others.is_empty() {
+            return None;
+        }
+        let is_time = |t: &DataType| {
+            matches!(
+                t,
+                DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)
+            )
+        };
+        if self.config.ansi_mode {
+            // A string takes the widest type of the others' kind.
+            return if all(DataType::is_integer) {
+                Some(DataType::Int64)
+            } else if all(DataType::is_numeric) {
+                Some(DataType::Float64)
+            } else if all(|t| t == &DataType::Boolean) {
+                Some(DataType::Boolean)
+            } else if all(|t| t == &DataType::Date32) {
+                Some(DataType::Date32)
+            } else if all(is_time) {
+                Some(self.timestamp(&others))
+            } else {
+                None
+            };
+        }
+        match self.by {
+            ComparedBy::List => all(|t| {
+                t.is_numeric()
+                    || t.is_temporal() && t != &DataType::Interval(IntervalUnit::MonthDayNano)
+            })
+            .then_some(DataType::Utf8),
+            ComparedBy::Operator(operator) => {
+                let to_string = self.config.legacy_type_coercion_datetime_to_string
+                    && is_ordering(operator)
+                    && any(|t| {
+                        matches!(
+                            t,
+                            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, Some(_))
+                        )
+                    });
+                match others.first()? {
+                    _ if to_string => Some(DataType::Utf8),
+                    other if other.is_decimal() => Some(DataType::Float64),
+                    DataType::Timestamp(..) => Some(self.timestamp(&others)),
+                    other => SparkCast::applies(&DataType::Utf8, other).then(|| (*other).clone()),
+                }
+            }
+        }
+    }
+
+    /// TIMESTAMP if one of `types` is, and else TIMESTAMP_NTZ.
+    fn timestamp(&self, types: &[&DataType]) -> DataType {
+        let zoned = types
+            .iter()
+            .any(|t| matches!(t, DataType::Timestamp(_, Some(_))));
+        let timezone = zoned.then(|| self.config.session_timezone_label());
+        DataType::Timestamp(TimeUnit::Microsecond, timezone)
+    }
+
+    fn same_names(&self, left: &Fields, right: &Fields) -> bool {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(left, right)| {
+                if self.config.case_sensitive {
+                    left.name() == right.name()
+                } else {
+                    left.name().eq_ignore_ascii_case(right.name())
+                }
+            })
+    }
+}
+
+/// Casts `value` from the type `from` to the type `to` that it has in common with other values, as
+/// `CAST` does. A cast of a TIMESTAMP depends on the session's time zone, whatever zone labels it.
+pub(crate) fn cast_implicitly(
+    value: Expr,
+    from: &DataType,
+    to: &DataType,
+    schema: &DFSchema,
+    config: &PlanConfig,
+) -> Result<Expr> {
+    let timezone = &config.session_timezone_label();
+    match (from, to) {
+        (
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None),
+            DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
+        ) => Ok(cast_timestamp_ntz_to_ltz(value, timezone, false)),
+        (from, to) if to.is_string() && text_differs(from) => {
+            let text = stringify_non_ansi_expression(value, from, schema, timezone)?;
+            SparkCast::cast(text, &DataType::Utf8, to, SparkCastMode::Fail)
+        }
+        _ => {
+            let local = in_zone(from, timezone);
+            let value = if from.is_nested() && local != *from {
+                cast(value, local.clone())
+            } else {
+                value
+            };
+            SparkCast::cast(value, &local, to, SparkCastMode::new(config.ansi_mode))
+        }
+    }
+}
+
+/// Whether Spark writes a value of this type, which is not nested, otherwise than Arrow.
+fn text_differs(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Float32 | DataType::Float64) || data_type.is_temporal()
+}
+
+/// `data_type` with `timezone` as the label of each TIMESTAMP in it.
+fn in_zone(data_type: &DataType, timezone: &Arc<str>) -> DataType {
+    let field = |field: &FieldRef| Arc::new(with_type(field, in_zone(field.data_type(), timezone)));
+    match data_type {
+        DataType::Timestamp(unit, Some(_)) => {
+            DataType::Timestamp(*unit, Some(Arc::clone(timezone)))
+        }
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
+        DataType::List(element) => DataType::List(field(element)),
+        DataType::LargeList(element) => DataType::LargeList(field(element)),
+        DataType::FixedSizeList(element, size) => DataType::FixedSizeList(field(element), *size),
+        DataType::Map(entries, sorted) => DataType::Map(field(entries), *sorted),
+        other => other.clone(),
+    }
+}
+
+fn with_type(field: &FieldRef, data_type: DataType) -> Field {
+    field.as_ref().clone().with_data_type(data_type)
+}
+
+pub(crate) fn is_ordering(operator: Operator) -> bool {
+    matches!(
+        operator,
+        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+    )
+}

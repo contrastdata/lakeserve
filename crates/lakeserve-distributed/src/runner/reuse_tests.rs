@@ -27,14 +27,15 @@ use datafusion::object_store::{
 };
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
-use datafusion::physical_expr::expressions::{BinaryExpr, Column};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
 use datafusion::physical_expr::{LexOrdering, Partitioning, PhysicalExprRef, PhysicalSortExpr};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
 use datafusion::physical_plan::joins::{HashJoinExecBuilder, PartitionMode};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::reuse::PlanReuse;
 use datafusion::physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
@@ -43,9 +44,11 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::{ExecutionPlan, collect, common};
 use datafusion::prelude::SessionConfig;
 use futures::stream::BoxStream;
+use lakeserve_common_datafusion::utils::plan::node_id;
 use lakeserve_execution::options::default_session_options;
 use lakeserve_execution::reuse::{ArtifactCache, ArtifactCacheStats};
 use lakeserve_execution::reuse_rows::ReuseRowsExec;
+use lakeserve_execution::shared_subplans::repeated_parts;
 use lakeserve_mesh::{Coordinator, MeshCompression, MeshError, Secret};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -1239,6 +1242,48 @@ async fn a_part_that_a_query_computes_twice_is_evaluated_once_for_both_copies() 
     let on = servers.session(&repeated_parts_options(true, "268435456"), &kept);
     assert_eq!(servers.executed(&on, &plan).await, expected);
     assert!(REPEATED_PARTS.evaluated.load(Ordering::Relaxed) > evaluated);
+    assert!(REPEATED_PARTS.copies_replaced.load(Ordering::Relaxed) >= replaced + 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_that_drops_the_keys_its_rows_are_hashed_by_is_evaluated_once() {
+    use std::sync::atomic::Ordering;
+    let servers = Servers::new(b"repeated-parts-keyless", [64 << 20; 2]).await;
+    let kept = nothing();
+    // The sums that pass a filter, without the keys that the workers grouped them by, as TPC-DS
+    // q23 reads the items sold often: no node above the filter can name what hashed its rows.
+    let scan = servers.scan_of(4..12);
+    let passed = || -> Arc<dyn ExecutionPlan> {
+        let sums = sums(&scan);
+        let v = Arc::new(Column::new_with_schema("v", &sums.schema()).unwrap());
+        let some = BinaryExpr::new(v, Operator::Gt, lit(0i64));
+        let filter = FilterExecBuilder::new(Arc::new(some), sums)
+            .apply_projection(Some(vec![1]))
+            .unwrap();
+        Arc::new(filter.build().unwrap())
+    };
+    let copies = [passed(), passed()];
+    // The query makes another column of each copy, so that nothing above them is equal, and
+    // reads a scan besides them, which keeps it on the workers.
+    let joinable = |copy: &Arc<dyn ExecutionPlan>, name: &str| -> Arc<dyn ExecutionPlan> {
+        let v = Arc::new(Column::new_with_schema("v", &copy.schema()).unwrap());
+        let key = Arc::new(BinaryExpr::new(v, Operator::Modulo, lit(7i64)));
+        let expr = vec![(key as PhysicalExprRef, name.to_string())];
+        Arc::new(ProjectionExec::try_new(expr, Arc::clone(copy)).unwrap())
+    };
+    let (a, b) = (joinable(&copies[0], "a"), joinable(&copies[1], "b"));
+    let plan = joined(&a, &joined(&b, &scan, 0), 0);
+    let off = servers.session(&repeated_parts_options(false, "268435456"), &kept);
+    let expected = servers.executed(&off, &plan).await;
+    assert!(!expected.is_empty());
+    let on = servers.session(&repeated_parts_options(true, "268435456"), &kept);
+    // The filters are the copies, and not only the sums below them.
+    let options = on.state_ref().read().config().options().clone();
+    let parts = repeated_parts(&plan, &options, &|_| false).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(copies.iter().all(|copy| parts.contains_key(&node_id(copy))));
+    let replaced = REPEATED_PARTS.copies_replaced.load(Ordering::Relaxed);
+    assert_eq!(servers.executed(&on, &plan).await, expected);
     assert!(REPEATED_PARTS.copies_replaced.load(Ordering::Relaxed) >= replaced + 2);
 }
 

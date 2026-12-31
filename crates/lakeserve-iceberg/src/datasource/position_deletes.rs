@@ -1,10 +1,12 @@
-//! The position deletes of a data file as a row selection of its scan. A scan carries the delete
-//! files of each data file, not their rows: whoever opens the data file reads them, and keeps
-//! them decoded for the scans that follow.
+//! The deletes of a data file as a row selection of its scan. A scan carries the delete files of
+//! each data file, not their rows: whoever opens the data file reads them, and keeps the
+//! positions they delete for the scans that follow. Equality deletes, which name the keys of
+//! deleted rows, become positions too (see [`equality_deletes`](super::equality_deletes)).
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::BooleanBufferBuilder;
@@ -14,45 +16,107 @@ use datafusion::datasource::physical_plan::parquet::{
     DeferredParquetRowSelection, ParquetRowSelector,
 };
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::physical_plan::fingerprint::{Fingerprinter, NoFingerprint};
+use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter, NoFingerprint};
 use datafusion::prelude::SessionConfig;
-use datafusion_common::{DataFusionError, Result, plan_datafusion_err};
+use datafusion_common::{DataFusionError, Result, internal_datafusion_err, plan_datafusion_err};
 use moka::future::Cache;
+use moka::policy::EvictionPolicy;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringTreemap;
 use url::Url;
 
 use crate::cache::IcebergMetadataCache;
+use crate::datasource::equality_deletes::{
+    AppliedDeletes, DeletedKeys, EqualityDeleteSet, FileEqualityDeletes, KeyReader,
+};
+use crate::io::delete_files::read_position_deletes;
 use crate::io::{StoreContext, absolute_location};
-use crate::physical_plan::delete_apply_exec::read_position_deletes;
 use crate::shared_load::SharedLoadCache;
 use crate::spec::delete_index::PositionDeleteFile;
 use crate::utils::{external_error, parse_table_uri};
 
-/// Decoded position delete files, by their absolute locations and, for deletion vectors, their
-/// offsets there.
-pub(crate) type PositionDeleteCache = SharedLoadCache<(String, u64), Arc<DeletedPositions>>;
+/// Decoded delete files, and the rows that equality deletes delete.
+pub(crate) type PositionDeleteCache = SharedLoadCache<DeletesKey, Arc<DeletedPositions>>;
 
-/// A cache of decoded position delete files of about `size_limit` bytes in all.
+/// What the cache of deletes keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum DeletesKey {
+    /// A position delete file, by its absolute location and, for a deletion vector, its offset
+    /// there.
+    Positions(String, u64),
+    /// The rows of a data file, by its table and location, that equality deletes of a fingerprint
+    /// delete.
+    Equality(String, Fingerprint),
+}
+
+impl DeletesKey {
+    fn size(&self) -> usize {
+        size_of::<Self>()
+            + match self {
+                Self::Positions(location, _) | Self::Equality(location, _) => location.len(),
+            }
+    }
+}
+
+/// A cache of deletes of about `size_limit` bytes in all, which keeps those read last: each commit
+/// of a table replaces deletes that were read often with others.
 pub(crate) fn position_delete_cache(size_limit: u64) -> PositionDeleteCache {
     Cache::builder()
         .name("iceberg-position-deletes")
-        .weigher(|key: &(String, u64), positions: &Arc<DeletedPositions>| {
-            u32::try_from(key.0.len() + positions.size()).unwrap_or(u32::MAX)
+        .weigher(|key: &DeletesKey, positions: &Arc<DeletedPositions>| {
+            u32::try_from(key.size() + positions.size()).unwrap_or(u32::MAX)
         })
         .max_capacity(size_limit)
+        .eviction_policy(EvictionPolicy::lru())
         .build()
         .into()
 }
 
-/// The positions that a position delete file deletes.
+/// The keys of equality delete files, by their table and fingerprint, while the data files of a scan
+/// are looked up in them. They are of no use once the rows they delete are known, so they do not
+/// take the place of those.
+pub(crate) type DeletedKeysCache = SharedLoadCache<(String, Fingerprint), Arc<DeletedKeys>>;
+
+/// How long the keys are kept from one data file to the next.
+const KEYS_IDLE: Duration = Duration::from_secs(30);
+
+/// A cache of keys of about `size_limit` bytes in all.
+pub(crate) fn deleted_keys_cache(size_limit: u64) -> DeletedKeysCache {
+    Cache::builder()
+        .name("iceberg-deleted-keys")
+        .weigher(
+            |(table, _): &(String, Fingerprint), keys: &Arc<DeletedKeys>| {
+                u32::try_from(table.len() + keys.size()).unwrap_or(u32::MAX)
+            },
+        )
+        .max_capacity(size_limit)
+        .eviction_policy(EvictionPolicy::lru())
+        .time_to_idle(KEYS_IDLE)
+        .build()
+        .into()
+}
+
+/// Frees the keys that `cache` holds once they are idle: it does so itself only when it is used.
+async fn drop_idle_keys(cache: DeletedKeysCache) {
+    loop {
+        tokio::time::sleep(KEYS_IDLE).await;
+        cache.run_pending_tasks().await;
+        if cache.entry_count() == 0 {
+            return;
+        }
+    }
+}
+
+/// What a cached delete file, or several, deletes.
 #[derive(Debug)]
 pub(crate) enum DeletedPositions {
     /// Those of a deletion vector, which belongs to one data file.
     Vector(FilePositions),
     /// Those of a Parquet file, by the path of each data file it names.
     File(HashMap<String, FilePositions>),
+    /// Those of the rows of one data file that equality deletes delete.
+    Equality(Arc<AppliedDeletes>),
 }
 
 impl DeletedPositions {
@@ -60,6 +124,7 @@ impl DeletedPositions {
         match self {
             Self::Vector(positions) => Some(positions),
             Self::File(files) => files.get(data_file_path),
+            Self::Equality(applied) => Some(&applied.positions),
         }
     }
 
@@ -71,6 +136,7 @@ impl DeletedPositions {
                 .iter()
                 .map(|(path, positions)| path.len() + positions.size())
                 .sum(),
+            Self::Equality(applied) => applied.size(),
         }
     }
 }
@@ -81,13 +147,13 @@ impl DeletedPositions {
 /// positions again.
 #[derive(Debug)]
 pub(crate) struct FilePositions {
-    positions: RoaringTreemap,
+    pub(crate) positions: RoaringTreemap,
     /// The rows left of a file of the first count of rows asked for.
     live: OnceLock<(u64, Option<RowSelection>)>,
 }
 
 impl FilePositions {
-    fn new(positions: RoaringTreemap) -> Self {
+    pub(crate) fn new(positions: RoaringTreemap) -> Self {
         Self {
             positions,
             live: OnceLock::new(),
@@ -108,7 +174,7 @@ impl FilePositions {
     }
 
     /// A rough size in memory, with the rows left of a file that ends at the last position.
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         let bytes = |count: u64| usize::try_from(count).unwrap_or(usize::MAX);
         let mask = self.positions.max().map_or(0, |last| last / 8);
         self.positions
@@ -117,13 +183,15 @@ impl FilePositions {
     }
 }
 
-/// What reads the position deletes of a table's data files: the table's store, and the cache of
-/// the server that reads them.
+/// What reads the deletes of a table's data files: the table's store, and the cache of the server
+/// that reads them.
 #[derive(Clone)]
 pub struct PositionDeleteReader {
     table_url: Arc<Url>,
     store: StoreContext,
     cache: Arc<IcebergMetadataCache>,
+    /// What reads the key columns of the data files, for equality deletes.
+    keys: Option<KeyReader>,
 }
 
 impl PositionDeleteReader {
@@ -142,7 +210,21 @@ impl PositionDeleteReader {
                 cache
             },
             table_url: Arc::new(table_url),
+            keys: None,
         })
+    }
+
+    /// This reader, for equality deletes too, in the session with `runtime` and `config` that it
+    /// is of.
+    pub fn with_equality_deletes(
+        mut self,
+        runtime: &RuntimeEnv,
+        config: &SessionConfig,
+    ) -> Result<Self> {
+        if self.keys.is_none() {
+            self.keys = Some(KeyReader::try_new(runtime, config, &self.table_url)?);
+        }
+        Ok(self)
     }
 
     /// Whether `other` reads the same table from the same store through the same cache.
@@ -190,19 +272,61 @@ impl PositionDeleteReader {
         };
         self.cache
             .position_deletes
-            .get_or_load(&(location, offset), load)
+            .get_or_load(&DeletesKey::Positions(location, offset), load)
             .await
             .map_err(DataFusionError::Shared)
     }
+
+    /// The rows that `deletes` delete.
+    async fn read_equality(&self, deletes: &FileEqualityDeletes) -> Result<Arc<DeletedPositions>> {
+        // Tables of several stores may have files at the same place.
+        let file = format!("{} {}", self.table_url, deletes.location());
+        let key = DeletesKey::Equality(file.clone(), deletes.fingerprint());
+        let load = || {
+            let (reader, deletes) = (self.clone(), deletes.clone());
+            async move {
+                let keys = (reader.keys.as_ref())
+                    .ok_or_else(|| internal_datafusion_err!("no reader of equality deletes"))?;
+                let last = &reader.cache.last_applied_deletes;
+                let load_keys = |files| reader.read_keys(Arc::clone(deletes.set()), files);
+                let applied = keys.apply(&deletes, file, last, load_keys).await?;
+                Ok(Arc::new(DeletedPositions::Equality(applied)))
+            }
+        };
+        self.cache
+            .position_deletes
+            .get_or_load(&key, load)
+            .await
+            .map_err(DataFusionError::Shared)
+    }
+
+    /// The keys of the files of `set` at `files`.
+    async fn read_keys(
+        &self,
+        set: Arc<EqualityDeleteSet>,
+        files: Vec<usize>,
+    ) -> Result<Arc<DeletedKeys>> {
+        let key = (self.table_url.to_string(), set.fingerprint(&files));
+        let cache = &self.cache.deleted_keys;
+        let load = || {
+            let (store, cache) = (self.store.clone(), cache.clone());
+            async move {
+                let keys = DeletedKeys::load(&store, &set, &files).await?;
+                tokio::spawn(drop_idle_keys(cache));
+                Ok(Arc::new(keys))
+            }
+        };
+        (cache.get_or_load(&key, load).await).map_err(DataFusionError::Shared)
+    }
 }
 
-/// The rows of a data file that its position delete files leave, chosen when a scan opens the
-/// file.
+/// The rows of a data file that its deletes leave, chosen when a scan opens the file.
 pub struct PositionDeletes {
     reader: PositionDeleteReader,
     /// The file's path as the table's metadata and its delete files name it.
     data_file_path: String,
     delete_files: Vec<PositionDeleteFile>,
+    equality: Option<FileEqualityDeletes>,
 }
 
 impl PositionDeletes {
@@ -215,7 +339,19 @@ impl PositionDeletes {
             reader,
             data_file_path,
             delete_files,
+            equality: None,
         }
+    }
+
+    /// These deletes and the `equality` deletes of the same data file, which the reader must
+    /// read (see [`PositionDeleteReader::with_equality_deletes`]).
+    pub fn with_equality(mut self, equality: Option<FileEqualityDeletes>) -> Self {
+        self.equality = equality;
+        self
+    }
+
+    pub fn equality(&self) -> Option<&FileEqualityDeletes> {
+        self.equality.as_ref()
     }
 
     /// The position deletes of the data file at `data_file_path` from their encoded
@@ -255,7 +391,7 @@ impl PositionDeletes {
     }
 }
 
-/// Lets a session with `runtime` and `config` read the position deletes of the files of `groups`,
+/// Lets a session with `runtime` and `config` read the deletes of the files of `groups`,
 /// which another session may have planned.
 pub fn read_deletes_by(
     runtime: &RuntimeEnv,
@@ -279,14 +415,18 @@ pub fn read_deletes_by(
                     deletes.table_url(),
                 )?),
             };
-            if deletes.reader.is_same(reader) {
+            if deletes.equality.is_none() && deletes.reader.is_same(reader) {
                 continue;
+            }
+            if deletes.equality.is_some() && reader.keys.is_none() {
+                *reader = reader.clone().with_equality_deletes(runtime, config)?;
             }
             let deletes = PositionDeletes::new(
                 reader.clone(),
                 deletes.data_file_path.clone(),
                 deletes.delete_files.clone(),
-            );
+            )
+            .with_equality(deletes.equality.clone());
             group[index].extensions.insert(deletes.into_extension());
         }
     }
@@ -298,6 +438,7 @@ impl fmt::Debug for PositionDeletes {
         f.debug_struct("PositionDeletes")
             .field("data_file_path", &self.data_file_path)
             .field("delete_files", &self.delete_files)
+            .field("equality", &self.equality)
             .finish()
     }
 }
@@ -310,6 +451,7 @@ impl ParquetRowSelector for PositionDeletes {
             reader: _,
             data_file_path,
             delete_files,
+            equality,
         } = self;
         state.write_str(data_file_path);
         // The delete files apply together, whatever their order.
@@ -341,17 +483,24 @@ impl ParquetRowSelector for PositionDeletes {
         files.sort_unstable();
         state.write_usize(files.len());
         files.iter().for_each(|file| state.write_fingerprint(file));
+        state.write_bool(equality.is_some());
+        if let Some(equality) = equality {
+            state.write_fingerprint(&equality.fingerprint());
+        }
         Ok(())
     }
 
     async fn row_selection(&self, metadata: &ParquetMetaData) -> Result<Option<RowSelection>> {
-        let files = futures::future::try_join_all(
+        let positions = futures::future::try_join_all(
             self.delete_files.iter().map(|file| self.reader.read(file)),
-        )
-        .await?;
+        );
+        let equality = futures::future::try_join_all(
+            (self.equality.iter()).map(|deletes| self.reader.read_equality(deletes)),
+        );
+        let (positions, equality) = futures::future::try_join(positions, equality).await?;
         let rows = u64::try_from(metadata.file_metadata().num_rows()).unwrap_or(0);
-        Ok(files
-            .iter()
+        Ok((positions.iter())
+            .chain(&equality)
             .filter_map(|file| file.of(&self.data_file_path)?.live_rows(rows))
             .reduce(|left, live| left.intersection(&live)))
     }
@@ -422,6 +571,24 @@ mod tests {
         let [mask, runs] = [live_rows, live_runs].map(|live| live(&deleted, rows));
         assert_eq!(mask, runs);
         runs.map(Into::into)
+    }
+
+    #[tokio::test]
+    async fn the_cache_keeps_the_deletes_read_last() {
+        let entry = || {
+            let positions = FilePositions::new((0..100_000).step_by(100).collect());
+            Arc::new(DeletedPositions::Vector(positions))
+        };
+        let key = |commit: usize| DeletesKey::Positions(format!("deletes-{commit}"), 0);
+        let cache = position_delete_cache(4 * (key(0).size() + entry().size()) as u64);
+        for commit in 0..50 {
+            cache.insert(key(commit), entry()).await;
+            cache.run_pending_tasks().await;
+            for _ in 0..20 {
+                assert!(cache.get(&key(commit)).await.is_some(), "commit {commit}");
+            }
+        }
+        assert!(cache.get(&key(0)).await.is_none());
     }
 
     #[test]

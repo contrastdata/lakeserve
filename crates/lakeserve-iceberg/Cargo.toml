@@ -39,6 +39,7 @@ lakeserve-sql-analyzer = { path = "../lakeserve-sql-analyzer" }
 # DataFusion dependencies
 datafusion = { workspace = true }
 datafusion-common = { workspace = true }
+datafusion-functions-aggregate-common = { workspace = true }
 datafusion-datasource = { workspace = true }
 datafusion-expr = { workspace = true }
 datafusion-pruning = { workspace = true }
@@ -53,6 +54,7 @@ chrono = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
 futures = { workspace = true }
+hashbrown = { workspace = true }
 moka = { workspace = true }
 flate2 = { workspace = true }
 serde = { workspace = true }

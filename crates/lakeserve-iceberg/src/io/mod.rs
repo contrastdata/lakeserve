@@ -21,6 +21,7 @@ use url::Url;
 use crate::spec::{FormatVersion, Manifest, ManifestList};
 use crate::utils::external_error;
 
+pub(crate) mod delete_files;
 pub(crate) mod deletion_vector;
 pub(crate) mod parquet_reader;
 

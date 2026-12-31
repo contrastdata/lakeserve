@@ -66,8 +66,26 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `'1.5f'` are a FLOAT or DOUBLE. The same holds in arrays, maps and structs. A string that does not
   convert fails with Spark's `CAST_INVALID_INPUT` error, which names the string and the type.
 
+- A string argument that a function takes as a number, as in `sum`, `avg`, `isnan`, `round`,
+  `nullifzero` or `-x`, converts as `CAST` does: `sum('4d')` is 4.0 and failed before. A string that
+  does not convert fails with `CAST_INVALID_INPUT`. Without ANSI mode, `try_add('4d', 1)` is 5.0,
+  and was NULL.
+
+- The column of a cast of a cast is named as in Spark: `CAST(CAST(s AS INT) AS BIGINT)`, and `s`
+  before. The cast of a column still has the column's name.
+
 - An interval of days, hours or minutes that is cast to an integer or a DECIMAL is a number of those,
   as in Spark. `CAST(INTERVAL '26' HOUR AS INT)` is 26, and was 93600, the seconds.
+
+- A string that is compared with a number takes the widest type of its kind, as in Spark: BIGINT with
+  an integer, and DOUBLE with a DECIMAL, a FLOAT or a DOUBLE. `'3000000000' = 2Y` is false, and
+  failed before. `'2.505'` is not equal to the DECIMAL(5,2) 2.51, and `'0.1'` not to the FLOAT 0.1. A
+  NULL string next to a BOOLEAN gives NULL. This holds for `IN`, `CASE`, `BETWEEN`,
+  `nullif` and `JOIN .. USING` too. Without ANSI mode, the key of a `FULL JOIN .. USING` of a string
+  and another type is a string.
+
+- Files are skipped by the statistics of a DECIMAL column of more than 15 digits that is compared
+  with a DOUBLE or FLOAT constant, or, without ANSI mode, with a string. Every file was read before.
 
 - [Adaptive inserts](docs/ingest.md#writing-files-before-publishing) are on by
   default. Repeated bursts can commit sooner. Two full writers can share a
@@ -202,6 +220,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
     metrics.
 
 ### Fixed
+
+- A server with little memory no longer pauses its scans for seconds while the block cache writes to
+  disk. Up to 512 MiB of fetched blocks can wait to be written, whatever the server's memory, and
+  queries had to wait until the disk took them. Beyond a twelfth of the memory the server uses,
+  they now give it back when queries need it, and a later read fetches those blocks again. Servers
+  that use 6 GiB or more do not change.
 
 - A sort of string columns that spills could take minutes on a server short of memory. It counted
   the rows it read back from disk many times over, so that it merged few files at a time, or took
@@ -715,10 +739,23 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- A server on a host that has just booted is ready in about a third of the time: with the ClickBench
-  data, 0.12 seconds rather than 0.45 on x86-64 and 0.14 rather than 0.38 on ARM64, on four cores. The
-  Linux binaries are a quarter smaller, and have the code that usual queries call in one place. The
+- A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
+  than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
+  binaries are a quarter smaller and have the code that usual queries call in one place. The
   server is ready once it has read that code, and reads the rest ten seconds later.
+- A query on a server short of memory spills less where it groups by several columns and the
+  values of a text column repeat, such as a product's name in a report by product, store and day.
+  Once its memory runs out, equal texts of the groups are held once. TPC-DS q67 at scale 10 takes
+  26% less time on two workers with 2 GiB and writes a fifth as much to disk. With 1.5 GiB it
+  takes as long as before.
+
+- Grouping by one integer column whose values lie close together takes less time with thousands
+  of groups or more: 37% to 47% less for 10,000 and 100,000 groups.
+
+- A `GROUP BY` of many distinct numeric keys that runs short of memory writes its rows to disk
+  rather than run out and start again. On six million rows, one such query takes about 40% less
+  time with 320 to 384 MiB.
+
 - On nodes with many cores, exchanges between the stages of a query no longer make their inputs
   wait for each other. A grouping by many keys that spent most of its time there took 1.1 s
   rather than 5.7 s on 192 cores.
@@ -726,6 +763,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `NOT EXISTS`, `EXISTS`, `LEFT` and `FULL` joins whose build side is hashed mark the rows that
   matched without a lock. One that few rows matched took 0.35 s rather than 3 s on 192 cores.
 
+- A subquery or common table expression that a query reads in several places is also computed once
+  where its result leaves out a column that it groups by. Such copies were not recognized as the
+  same: on a cluster, each could run in full. TPC-DS q23a and q23b at scale 10 over plain Parquet
+  tables take 38% and 36% less time on two workers with 2 GiB, and 39% less CPU. Over Iceberg
+  tables they were fast already and take as long as before.
+- Tables with equality deletes, which streaming upserts write, are read nearly as fast as tables
+  without deletes. With 1% of the rows upserted in ten commits, TPC-H at scale 1 takes 0.7 seconds
+  rather than 106. A server finds the rows that the deletes delete of a data file once, by reading
+  its key columns, and after another commit looks up only the keys that the commit deletes.
+- Compaction, `DELETE`, `UPDATE` and `MERGE` read files with deletes as queries do. On a table at
+  scale 10 with 1% of the rows upserted in ten commits, compaction takes a quarter of the time and
+  the commands a sixth. With position deletes or deletion vectors, the commands take less than half.
 - Tables with merge-on-read deletes are read faster. With 1% of the rows deleted, TPC-H takes 40%
   less time at scale 1 and 33% less at scale 10 with position delete files, and 31% and 25% less
   with deletion vectors. The rows that deletes leave of a file are a mask that its columns are
@@ -737,6 +786,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the query waited: about 0.4 seconds on a server with 20 GiB, for queries that take 0.15.
 - A server that runs short of memory gets back the empty memory that its idle threads kept, rather
   than count it against queries. On workers with 2 GiB, large joins and aggregates spill less.
+- A repeated query over an Iceberg table with filters on two or more columns that it does not return
+  finds its join order again. The columns came in another order from run to run, so that the server
+  searched for the same join order once for each: 55 ms for TPC-DS query 64.
 - An allocation starts to load the free block that the next one takes, which it otherwise waits for.
   TPC-DS at scale 10 uses 1.4% less CPU.
 - Scans, joins and aggregates over columns with NULLs, and joins on integer keys, use less CPU.
@@ -773,6 +825,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `xpath` and the functions like it take an eighth of the CPU time for small documents, and a tenth
   to a fifth for one of 4 MB, with about half of the memory. They read a document in one pass.
+
+- On a server without workers, two overlapping reads can share an aggregate when the
+  second request already has an admission slot as the first starts execution. Previously
+  it took at least three overlapping reads to share an aggregate.
 
 - On a cluster, a worker computing several `min` or `max` values in one scan can skip
   Parquet reads once it has seen values the remaining files cannot improve on. Each worker

@@ -4,10 +4,10 @@ use datafusion::arrow::datatypes::Schema;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal, TryCastExpr};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_expr::intervals::utils::is_datatype_supported;
 use datafusion::physical_expr::utils::collect_columns;
-use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
+use lakeserve_function::scalar::spark_cast::physical_cast_input;
 
 /// The fraction of the value pairs within the overlap of two columns' ranges that an inequality
 /// between them keeps, as in Trino's `ComparisonStatsCalculator`.
@@ -77,14 +77,8 @@ pub(super) fn unknown_value_selectivity(
 
 /// The column `expr` reads, if it is a column or a cast of one.
 pub(super) fn column_of(expr: &Arc<dyn PhysicalExpr>) -> Option<&Column> {
-    if let Some(cast) = expr.downcast_ref::<CastExpr>() {
-        return column_of(cast.expr());
-    }
-    if let Some(cast) = expr.downcast_ref::<TryCastExpr>() {
-        return column_of(cast.expr());
-    }
-    if let Some(string) = SparkStringCast::physical_input_of(expr) {
-        return column_of(string);
+    if let Some(input) = physical_cast_input(expr) {
+        return column_of(input);
     }
     expr.downcast_ref::<Column>()
 }
@@ -223,14 +217,8 @@ impl ColumnEstimate {
     /// its order, or a column times a positive constant or plus or minus a constant, whose range
     /// the constant scales or shifts and whose distinct values and nulls it keeps.
     fn of(expr: &Arc<dyn PhysicalExpr>, input: &Statistics, rows: usize) -> Option<Self> {
-        if let Some(cast) = expr.downcast_ref::<CastExpr>() {
-            return Self::of(cast.expr(), input, rows);
-        }
-        if let Some(cast) = expr.downcast_ref::<TryCastExpr>() {
-            return Self::of(cast.expr(), input, rows);
-        }
-        if let Some(string) = SparkStringCast::physical_input_of(expr) {
-            return Self::of(string, input, rows);
+        if let Some(value) = physical_cast_input(expr) {
+            return Self::of(value, input, rows);
         }
         if let Some(column) = expr.downcast_ref::<Column>() {
             return Some(Self::new(

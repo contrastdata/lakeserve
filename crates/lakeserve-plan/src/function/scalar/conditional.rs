@@ -3,12 +3,10 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::functions::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
+use datafusion_expr::{ExprSchemable, cast, expr, lit, try_cast, when};
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_function::scalar::datetime::spark_date::SparkDate;
-use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
-use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_logical_optimizer::type_coercion::with_names_of_first;
 
@@ -163,28 +161,21 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = function_context.schema;
     let left_type = left.get_type(schema)?;
     let right_type = right.get_type(schema)?;
-    // The first argument is evaluated twice, so a volatile one keeps the native function.
-    // TODO: The native function returns the common type rather than the first argument's type.
-    let condition = if left.is_volatile() {
+    // The native function compares other types than Spark does, and returns their common type. The
+    // expression evaluates the first argument twice, so a volatile one keeps the native function.
+    if left.is_volatile() || left_type == right_type && !left_type.is_nested() {
         return Ok(expr_fn::nullif(left, right));
-    } else if is_timestamp_ntz_mix(&[left_type.clone(), right_type.clone()]) {
+    }
+    let types = [left_type, right_type];
+    let condition = if is_timestamp_ntz_mix(&types) {
         let timezone = &function_context.plan_config.session_timezone_label();
-        cast_to_session_timestamp(left.clone(), &left_type, timezone).eq(cast_to_session_timestamp(
-            right,
-            &right_type,
-            timezone,
-        ))
-    } else if left_type.is_nested() {
-        // The native function matches the fields of structs by name, `=` by position.
-        left.clone().eq(right)
-    } else if !function_context.plan_config.ansi_mode
-        && is_string_type(&left_type) != is_string_type(&right_type)
-    {
-        // The native function would refuse a string that does not convert.
-        coerce_comparison_predicate(left.clone().eq(right), schema, function_context.plan_config)?
+        let [left, right] = [(left.clone(), &types[0]), (right, &types[1])]
+            .map(|(value, from)| cast_to_session_timestamp(value, from, timezone));
+        left.eq(right)
     } else {
-        return Ok(expr_fn::nullif(left, right));
+        coerce_comparison_predicate(left.clone().eq(right), schema, function_context.plan_config)?
     };
+    let [left_type, _] = types;
     Ok(when(condition, lit(ScalarValue::try_from(&left_type)?)).otherwise(left)?)
 }
 
@@ -255,17 +246,9 @@ fn coerce_to_temporal(
         return Ok(arg);
     }
     if is_string_type(data_type) {
-        match target_type {
-            DataType::Date32 => Ok(ScalarUDF::from(SparkDate::new(false)).call(vec![arg])),
-            // This is only reached when ANSI mode requires a temporal common type.
-            DataType::Timestamp(_, timezone) => {
-                Ok(
-                    ScalarUDF::from(SparkTimestamp::try_new(timezone.clone(), true, false)?)
-                        .call(vec![arg]),
-                )
-            }
-            _ => Ok(cast(arg, target_type.clone())),
-        }
+        // This is only reached when ANSI mode requires a temporal common type.
+        let mode = SparkCastMode::Fail;
+        Ok(SparkCast::cast(arg, data_type, target_type, mode)?)
     } else if is_temporal_type(data_type) {
         Ok(cast(arg, target_type.clone()))
     } else {
@@ -337,11 +320,13 @@ fn nullifzero(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ansi_mode = function_context.plan_config.ansi_mode;
     let condition = match arg.get_type(function_context.schema)? {
         data_type if is_string_type(&data_type) => {
-            let value = if ansi_mode {
-                cast(arg.clone(), DataType::Int64)
+            let to = if ansi_mode {
+                DataType::Int64
             } else {
-                ScalarUDF::from(SparkStringCast::int32()).call(vec![arg.clone()])
+                DataType::Int32
             };
+            let mode = SparkCastMode::new(ansi_mode);
+            let value = SparkCast::cast(arg.clone(), &data_type, &to, mode)?;
             value.eq(lit(0_i32))
         }
         DataType::Boolean if !ansi_mode => arg.clone().eq(lit(false)),

@@ -6,12 +6,13 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::ScalarUDFImpl;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::physical_expr::HigherOrderFunctionExpr;
+use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr_common::physical_expr::proto_decode::PhysicalExprDecode;
 use datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprEncode;
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion_proto::protobuf::PhysicalExprNode;
 use lakeserve_function::scalar::math::spark_try_arithmetic::TryOperation;
-use lakeserve_function::scalar::spark_cast_mode::SparkCastMode;
+use lakeserve_function::scalar::spark_cast::SparkCast;
 
 use super::*;
 
@@ -1335,6 +1336,7 @@ fn round_trip_position_deletes(required: bool) -> Result<()> {
     use datafusion::prelude::SessionConfig;
     use lakeserve_common_datafusion::scan::RequiredRowSelection;
     use lakeserve_iceberg::cache::IcebergMetadataCache;
+    use lakeserve_iceberg::datasource::equality_deletes::{EqualityDeleteSet, FileEqualityDeletes};
 
     let config = SessionConfig::new()
         .with_extension(Arc::new(IcebergMetadataCache::new(&Default::default())));
@@ -1344,12 +1346,24 @@ fn round_trip_position_deletes(required: bool) -> Result<()> {
         ctx.session_config(),
         "file:///tmp/position-deletes/",
     )?;
+    let set = r#"{"columns":{"schema":{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"value","required":false,"type":"long"}]},"name_mapping":null,"defaults":{}},"files":[{"path":"e1","size":9,"data_sequence_number":4,"equality_ids":[1]},{"path":"e2","size":8,"data_sequence_number":5,"equality_ids":[1]}]}"#;
+    let set = Arc::new(EqualityDeleteSet::try_decode(set)?);
     let deleted = |path: &str, vector: &str| -> Result<PartitionedFile> {
         let delete_files = format!(
             r#"[{{"DeletionVector":{{"path":"{vector}","range":{{"start":4,"end":40}},"cardinality":2}}}}]"#
         );
         let deletes = PositionDeletes::try_decode(reader.clone(), path.to_string(), &delete_files)?;
-        Ok(PartitionedFile::new(path, 0).with_extension(deletes.into_extension()))
+        let file = PartitionedFile::new(path, 0);
+        // The files share a set, and each has deletes of its own in it.
+        let files = if path == "b.parquet" {
+            vec![0, 1]
+        } else {
+            vec![1]
+        };
+        let equality =
+            FileEqualityDeletes::try_new(Arc::clone(&set), files, 3, file.object_meta.clone())?;
+        let deletes = deletes.with_equality(Some(equality));
+        Ok(file.with_extension(deletes.into_extension()))
     };
     let mask = RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(73, |i| i % 2 == 0));
     let runs = RowSelection::from_consecutive_ranges([0..1, 3..6].into_iter(), 8);
@@ -1399,6 +1413,18 @@ fn round_trip_position_deletes(required: bool) -> Result<()> {
                             deletes.table_url().to_string(),
                             deletes.data_file_path().to_string(),
                             deletes.encode_delete_files()?,
+                            deletes
+                                .equality()
+                                .map(|equality| {
+                                    let sequence_number = equality.data_sequence_number();
+                                    let files = equality.files().to_vec();
+                                    Ok::<_, datafusion::common::DataFusionError>((
+                                        equality.set().encode()?,
+                                        files,
+                                        sequence_number,
+                                    ))
+                                })
+                                .transpose()?,
                         ))
                     })
                     .transpose()
@@ -1948,37 +1974,20 @@ fn test_round_trip_normalize_float_keys_udf() -> Result<()> {
 }
 
 #[test]
-fn test_round_trip_spark_string_cast_udfs() -> Result<()> {
-    let modes = [
-        SparkCastMode::Legacy,
-        SparkCastMode::Fail,
-        SparkCastMode::Null,
-    ];
-    for target in [
-        DataType::Boolean,
-        DataType::Int8,
-        DataType::Int16,
-        DataType::Int32,
-        DataType::Int64,
-        DataType::Float32,
-        DataType::Float64,
+fn test_round_trip_spark_cast_udfs() -> Result<()> {
+    for name in [
+        "spark_cast",
+        "spark_ansi_cast",
+        "spark_try_cast",
+        "spark_cast_timestamps",
+        "spark_ansi_cast_timestamps",
+        "spark_try_cast_timestamps",
     ] {
-        for mode in modes {
-            let cast = SparkStringCast::try_new(&target, mode).ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("no cast to {target}")
-            })?;
-            let decoded = round_trip_udf(ScalarUDF::from(cast))?;
-            let decoded = downcast_udf::<SparkStringCast>(&decoded, "SparkStringCast")?;
-            assert_eq!(
-                Some(decoded),
-                SparkStringCast::try_new(&target, mode).as_ref()
-            );
-        }
-    }
-    for mode in modes {
-        let decoded = round_trip_udf(ScalarUDF::from(SparkNestedCast::new(mode)))?;
-        let decoded = downcast_udf::<SparkNestedCast>(&decoded, "SparkNestedCast")?;
-        assert_eq!(decoded, &SparkNestedCast::new(mode));
+        let cast = SparkCast::from_name(name)
+            .ok_or_else(|| datafusion::common::internal_datafusion_err!("no function {name}"))?;
+        let decoded = round_trip_udf(cast.udf())?;
+        let decoded = downcast_udf::<SparkCast>(&decoded, "SparkCast")?;
+        assert_eq!(Some(decoded), SparkCast::from_name(name).as_ref());
     }
     Ok(())
 }
@@ -2585,7 +2594,6 @@ fn test_round_trip_distributed_aggregate_element_first() -> Result<()> {
 
 #[test]
 fn test_round_trip_distributed_filter_in_projection_plan() -> Result<()> {
-    use datafusion::physical_expr::projection::ProjectionExpr;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::projection::ProjectionExec;
 

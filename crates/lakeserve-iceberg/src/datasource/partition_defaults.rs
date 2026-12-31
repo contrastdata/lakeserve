@@ -115,7 +115,7 @@ impl IdentityPartitionDefaults {
         Ok(field)
     }
 
-    fn schema(&self, schema: &Schema) -> Result<SchemaRef> {
+    pub(crate) fn schema(&self, schema: &Schema) -> Result<SchemaRef> {
         Ok(Arc::new(Schema::new_with_metadata(
             schema
                 .fields()

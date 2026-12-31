@@ -148,6 +148,11 @@ define_to_string_udf!(
 
 // [Credit]: <https://github.com/apache/arrow-rs/blob/main/arrow-cast/src/cast/string.rs>
 
+/// The text of the values of `field` inside nested values.
+pub(super) fn to_utf8(array: &ArrayRef, field: &Field) -> Result<ArrayRef> {
+    value_to_string::<i32>(array, &SparkToUtf8::new().options, field)
+}
+
 fn value_to_string<O: OffsetSizeTrait>(
     array: &dyn Array,
     options: &FormatOptions<'_>,

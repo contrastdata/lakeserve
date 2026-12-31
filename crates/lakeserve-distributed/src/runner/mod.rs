@@ -44,6 +44,7 @@ use lakeserve_common_datafusion::session::topology::{
     Classification, PlacementClass, ProcessResources, Role, Topology,
 };
 use lakeserve_common_datafusion::statistics::planning_statistics_registry;
+use lakeserve_execution::admission::Admission;
 use lakeserve_execution::inflight::{Flights, InflightConfig};
 use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::kept_rows::reusing_rows;
@@ -975,12 +976,14 @@ impl DistributedJobRunnerFactory {
         mut self,
         config: InflightConfig,
         artifacts: Option<&Arc<ArtifactCache>>,
+        admission: &Arc<Admission>,
     ) -> Self {
         if self.cluster.is_none()
             && let Some(artifacts) = artifacts
             && let Some(flights) = Flights::new(config, artifacts.clone())
         {
-            self.local_queries = Arc::new(LocalQueries::with_flights(flights));
+            self.local_queries =
+                Arc::new(LocalQueries::with_flights(flights, Arc::clone(admission)));
         }
         self
     }

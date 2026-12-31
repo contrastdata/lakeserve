@@ -92,16 +92,12 @@ pub(crate) fn is_scoped_url(url: &str) -> bool {
 /// names its store by, if it is one.
 pub fn exec_table_url(node: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> Option<&str> {
     use crate::physical_plan::{
-        IcebergDeleteApplyExec, IcebergListFilesExec, IcebergMetadataRelationExec,
-        IcebergReadFilesExec,
+        IcebergListFilesExec, IcebergMetadataRelationExec, IcebergReadFilesExec,
     };
     if let Some(exec) = node.downcast_ref::<IcebergListFilesExec>() {
         return Some(exec.table_url());
     }
     if let Some(exec) = node.downcast_ref::<IcebergReadFilesExec>() {
-        return Some(exec.table_url());
-    }
-    if let Some(exec) = node.downcast_ref::<IcebergDeleteApplyExec>() {
         return Some(exec.table_url());
     }
     if let Some(exec) = node.downcast_ref::<IcebergMetadataRelationExec>() {

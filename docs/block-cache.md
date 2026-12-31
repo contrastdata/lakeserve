@@ -95,7 +95,9 @@ blocks. A read that detects a change fails to avoid mixing versions.
 
 **Background writes.** Fetched blocks are written in the background, so reads never wait.
 Blocks beyond `block_cache.disk.write_queue_size` waiting bytes (512 MiB to 1 GiB by default) are
-not written.
+not written. On a server that uses less than 6 GiB of memory, blocks that wait beyond a twelfth of
+that memory give it back when queries need it: the newest are not written, and a later read fetches
+them again.
 
 **Prefetch.** Scans prefetch the blocks they read next, within half of the write queue, and stop
 past the memory budget. They also prefetch:

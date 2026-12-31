@@ -1,13 +1,13 @@
 //! Cached blocks as files in a local directory, read through the OS page cache.
 
-use std::collections::{HashMap, hash_map};
+use std::collections::{HashMap, VecDeque, hash_map};
 use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, mem};
 
@@ -582,9 +582,10 @@ pub(super) struct BlockFiles {
     /// Generations below this boundary were recovered from an earlier process.
     pub(super) first_local_generation: u64,
     next_generation: AtomicU64,
-    /// The disk space of the blocks waiting to be written, and its bound.
+    /// The disk space of the blocks waiting to be written, its bound now, and what that may be.
     queued: AtomicU64,
-    queue_size: u64,
+    queue_bound: AtomicU64,
+    queue_size: QueueSize,
     /// When a failure of the disk was last logged.
     logged: Mutex<Option<Instant>>,
     /// Whether the file system reads what the page cache holds without waiting for reads from
@@ -612,40 +613,155 @@ pub(super) struct BlockFiles {
     writers: Writers,
 }
 
-/// Where the writes of blocks run.
-enum Writers {
-    /// On threads of their own, in the order they are queued, as ClickHouse's background
-    /// download threads and Foyer's flushers write.
-    Threads(mpsc::Sender<(QueuedWrite, Bytes)>),
-    /// On the runtime's blocking threads.
-    Runtime,
+/// The bytes of blocks that may wait to be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct QueueSize {
+    /// What always may.
+    pub(super) kept: u64,
+    /// What may while queries leave the memory for it: see [`BlockFiles::resize_queue`].
+    pub(super) most: u64,
+}
+
+impl QueueSize {
+    /// `bytes`, whatever memory queries need.
+    pub(super) fn fixed(bytes: u64) -> Self {
+        Self {
+            kept: bytes,
+            most: bytes,
+        }
+    }
+}
+
+/// The writes of blocks, which run in the order they are queued: on threads of their own, as
+/// ClickHouse's background download threads and Foyer's flushers write, or on the runtime's
+/// blocking threads.
+struct Writers {
+    waiting: Arc<WaitingWrites>,
+    threads: bool,
+}
+
+/// The writes that no writer has taken yet.
+#[derive(Default)]
+struct WaitingWrites {
+    state: Mutex<Waiting>,
+    /// Told of each write that arrives, and of the end.
+    arrived: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// Oldest first.
+    writes: VecDeque<(QueuedWrite, Bytes)>,
+    /// The disk space of the blocks of data among them.
+    data: u64,
+    ended: bool,
+}
+
+impl Waiting {
+    fn pop(&mut self) -> Option<(QueuedWrite, Bytes)> {
+        let next = self.writes.pop_front()?;
+        self.data -= next.0.data_weight();
+        Some(next)
+    }
+}
+
+impl WaitingWrites {
+    fn push(&self, write: QueuedWrite, bytes: Bytes) {
+        let mut state = lock(&self.state);
+        state.data += write.data_weight();
+        state.writes.push_back((write, bytes));
+        drop(state);
+        self.arrived.notify_one();
+    }
+
+    /// The next write, waiting for one; none once there will be no more.
+    fn next(&self) -> Option<(QueuedWrite, Bytes)> {
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(next) = state.pop() {
+                return Some(next);
+            }
+            if state.ended {
+                return None;
+            }
+            state = (self.arrived.wait(state)).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// The disk space of the blocks of data that wait.
+    fn data(&self) -> u64 {
+        lock(&self.state).data
+    }
+
+    /// Takes the newest blocks of data out until those that wait take at most `bound`: they would
+    /// wait the longest, and a full queue would not have admitted them. Metadata stays: it is
+    /// small, and every scan of its file reads it.
+    fn give_up(&self, bound: u64) -> Vec<(QueuedWrite, Bytes)> {
+        let mut state = lock(&self.state);
+        let mut given_up = vec![];
+        let mut at = state.writes.len();
+        while state.data > bound && at > 0 {
+            at -= 1;
+            let weight = state.writes[at].0.data_weight();
+            if weight > 0
+                && let Some(write) = state.writes.remove(at)
+            {
+                state.data -= weight;
+                given_up.push(write);
+            }
+        }
+        given_up
+    }
+}
+
+/// A turn on the runtime's blocking threads for the next write. A runtime that shuts down drops the
+/// turns that have not run, and the write each was for with it.
+struct WriteTurn(Option<Arc<WaitingWrites>>);
+
+impl WriteTurn {
+    fn next(waiting: &WaitingWrites) -> Option<(QueuedWrite, Bytes)> {
+        lock(&waiting.state).pop()
+    }
+
+    fn run(mut self) {
+        if let Some((write, bytes)) = self.0.take().and_then(|waiting| Self::next(&waiting)) {
+            write.run(&bytes);
+        }
+    }
+}
+
+impl Drop for WriteTurn {
+    fn drop(&mut self) {
+        drop(self.0.take().and_then(|waiting| Self::next(&waiting)));
+    }
 }
 
 impl Writers {
     /// `count` threads that write the blocks sent to them, or none to write them on the
     /// runtime's blocking threads. The threads end once nothing can send them more.
     fn start(count: usize) -> io::Result<Self> {
-        if count == 0 {
-            return Ok(Self::Runtime);
-        }
-        let (sender, receiver) = mpsc::channel::<(QueuedWrite, Bytes)>();
-        let receiver = Arc::new(Mutex::new(receiver));
+        let writers = Self {
+            waiting: Arc::default(),
+            threads: count > 0,
+        };
         for index in 0..count {
-            let receiver = Arc::clone(&receiver);
+            let waiting = Arc::clone(&writers.waiting);
             std::thread::Builder::new()
                 .name(format!("lakeserve-block-writer-{index}"))
                 .spawn(move || {
-                    loop {
-                        // One thread waits for the next write at a time.
-                        let next = lock(&receiver).recv();
-                        let Ok((write, bytes)) = next else {
-                            return;
-                        };
+                    while let Some((write, bytes)) = waiting.next() {
                         write.run(&bytes);
                     }
                 })?;
         }
-        Ok(Self::Threads(sender))
+        Ok(writers)
+    }
+}
+
+impl Drop for Writers {
+    fn drop(&mut self) {
+        lock(&self.waiting.state).ended = true;
+        self.waiting.arrived.notify_all();
     }
 }
 
@@ -676,7 +792,7 @@ impl BlockFiles {
     pub(super) fn open(
         disks: Vec<(PathBuf, u64)>,
         config: &BlockCacheDiskConfig,
-        queue_size: u64,
+        queue_size: QueueSize,
         open_file_limit: Option<u64>,
         runtime: Handle,
     ) -> io::Result<Self> {
@@ -723,6 +839,7 @@ impl BlockFiles {
             first_local_generation: 0,
             next_generation: AtomicU64::new(0),
             queued: AtomicU64::new(0),
+            queue_bound: AtomicU64::new(queue_size.most),
             queue_size,
             logged: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -955,10 +1072,34 @@ impl BlockFiles {
         self.index.weight().saturating_add(self.metadata.weight())
     }
 
-    /// The bytes of fetched blocks that may wait to be written.
-    #[cfg(test)]
-    pub(super) fn queue_size(&self) -> u64 {
+    /// The bytes of fetched blocks that may ever wait to be written, and those that always may.
+    pub(super) fn queue_size(&self) -> QueueSize {
         self.queue_size
+    }
+
+    /// The bytes of fetched blocks that may wait to be written now.
+    pub(super) fn queue_bound(&self) -> u64 {
+        self.queue_bound.load(Ordering::Relaxed)
+    }
+
+    /// The bytes of the blocks of data waiting to be written that no writer has taken.
+    pub(super) fn waiting_bytes(&self) -> u64 {
+        self.writers.waiting.data()
+    }
+
+    /// Lets blocks of `bound` bytes wait to be written, within the queue's size, and gives up the
+    /// writes of the newest beyond it, whose blocks a later read fetches again. Returns the bytes
+    /// given up; reads that have them already keep them until they are done.
+    pub(super) fn resize_queue(&self, bound: u64) -> u64 {
+        let bound = bound.clamp(self.queue_size.kept, self.queue_size.most);
+        self.queue_bound.store(bound, Ordering::Relaxed);
+        // Dropped outside the lock of the queue, and for no query: the blocks were fetched for none.
+        let given_up = self.writers.waiting.give_up(bound);
+        let weight = given_up.iter().map(|(write, _)| write.weight).sum();
+        let bytes = given_up.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+        self.dropped_bytes.fetch_add(bytes, Ordering::Relaxed);
+        lakeserve_memory::detached(|| drop(given_up));
+        weight
     }
 
     /// The bytes of prefetched blocks kept for their first read.
@@ -1368,7 +1509,7 @@ impl BlockFiles {
 
     fn write_opened(self: &Arc<Self>, id: u128, bytes: Bytes, open: bool) -> bool {
         let weight = weight(file_len(bytes.len() as u64) as usize);
-        match self.reserve(weight, self.queue_size) {
+        match self.reserve(weight, self.queue_bound()) {
             Some(room) => {
                 self.queue_write(id, bytes, room, open);
                 true
@@ -1386,7 +1527,7 @@ impl BlockFiles {
     /// most half: what prefetches take never fills the queue, and so never keeps the blocks that
     /// readers wait for from being written.
     pub(super) fn reserve_unit(self: &Arc<Self>, size: u64) -> Option<QueueRoom> {
-        let bound = (self.queue_size / 2).saturating_sub(self.held_bytes());
+        let bound = (self.queue_bound() / 2).saturating_sub(self.held_bytes());
         self.reserve(weight(file_len(size) as usize), bound)
     }
 
@@ -1496,14 +1637,10 @@ impl BlockFiles {
             weight,
             open,
         };
-        match &self.writers {
-            Writers::Threads(sender) => {
-                // The writers end only with the files: a write that cannot be sent is dropped.
-                drop(sender.send((write, bytes)));
-            }
-            Writers::Runtime => {
-                self.runtime.spawn_blocking(move || write.run(&bytes));
-            }
+        self.writers.waiting.push(write, bytes);
+        if !self.writers.threads {
+            let turn = WriteTurn(Some(Arc::clone(&self.writers.waiting)));
+            self.runtime.spawn_blocking(move || turn.run());
         }
     }
 
@@ -1624,6 +1761,14 @@ struct QueuedWrite {
 }
 
 impl QueuedWrite {
+    /// The disk space of a block of data; none for metadata.
+    fn data_weight(&self) -> u64 {
+        match self.id & METADATA_BIT {
+            0 => self.weight,
+            _ => 0,
+        }
+    }
+
     fn run(self, bytes: &[u8]) {
         let (files, file) = (&self.files, self.entry.file(self.id));
         // A block evicted while it waited has nothing to write.

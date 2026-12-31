@@ -357,7 +357,114 @@ async fn a_string_takes_the_type_it_is_compared_with_without_ansi() -> Result<()
             assert_eq!(rows, [expected], "{sql}");
         }
     }
+    // The key of a FULL JOIN is a string, though it compares as a number.
+    let config = PlanConfig {
+        ansi_mode: false,
+        ..Default::default()
+    };
+    let sql = "SELECT k, typeof(k) FROM VALUES ('07'), ('3000000000') AS a(k) \
+               FULL JOIN (VALUES (7Y), (8Y) AS b(k)) USING (k) ORDER BY k";
+    assert_eq!(
+        rows_of(&tables.sql_with_config(sql, config).await?)?,
+        ["07|string", "3000000000|string", "8|string"]
+    );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_string_takes_the_widest_type_of_what_it_is_compared_with() -> Result<()> {
+    let tables = Tables::new()?;
+    for (value, predicates, expected) in [
+        (
+            "'3000000000'",
+            "x = 2Y, x > 7S, 7 < x, x <=> 1, x BETWEEN 1Y AND 9L",
+            "false|true|true|false|false",
+        ),
+        (
+            "' 7 '",
+            "x = 7Y, x IN (1Y, 7S), 7Y IN (x, '3000000000'), x NOT IN (7D, 1), \
+             x IN (1, CAST(7 AS FLOAT))",
+            "true|true|true|false|true",
+        ),
+        (
+            "'2.505'",
+            "x = CAST(2.5 AS DECIMAL(5,2)), x > CAST(2.5 AS DECIMAL(5,2)), 2.5 IN (x, '2.50')",
+            "false|true|true",
+        ),
+        ("'NaN'", "x > 1.5, x = 1.5D, 2.5 <=> x", "true|false|false"),
+        // The FLOAT 0.1 is another DOUBLE than 0.1.
+        ("'0.1'", "x = CAST(0.1 AS FLOAT), x = 0.1D", "false|true"),
+        (
+            "'yes'",
+            "x = true, false = x, true IN ('no', x)",
+            "true|false|true",
+        ),
+        (
+            "CAST(NULL AS STRING)",
+            "x = true, x <=> false, x = 1, x IN (1, 2), x = 2.5",
+            "|false|||",
+        ),
+        (
+            "'8'",
+            "nullif(x, 7Y), nullif(7Y, x), nullif(8Y, x), CASE x WHEN 8Y THEN 'a' ELSE 'b' END",
+            "8|7||a",
+        ),
+        (
+            "'3000000000'",
+            "nullif(7Y, x), x IN (SELECT 7Y), 7Y IN (SELECT '3000000000' AS y), x = (SELECT 7Y)",
+            "7|false|false|false",
+        ),
+    ] {
+        for source in [
+            format!("(SELECT {value} AS x)"),
+            // A column, which the planner does not evaluate.
+            format!("(SELECT if(id = 0, {value}, NULL) AS x FROM range(1))"),
+        ] {
+            let columns = split_expressions(predicates);
+            let sql = format!("SELECT {columns} FROM {source}");
+            assert_eq!(rows_of(&tables.sql(&sql).await?)?, [expected], "{sql}");
+        }
+    }
+    for refused in [
+        "x = 1Y",
+        "x IN (1, 7)",
+        "7 IN (x, '7')",
+        "x IN (1, CAST(7 AS FLOAT))",
+        "x < 2.5",
+        "x = true",
+        "x = DATE '2024-01-01'",
+        "nullif(x, 1)",
+        "x IN (SELECT 7Y)",
+    ] {
+        let sql =
+            format!("SELECT {refused} FROM (SELECT if(id = 0, 'x', NULL) AS x FROM range(1))");
+        let error = tables.sql(&sql).await;
+        assert!(
+            error.is_err_and(|error| error.to_string().contains("[CAST_INVALID_INPUT]")),
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
+/// The expressions of a list, each with a name of its own.
+fn split_expressions(list: &str) -> String {
+    let mut depth = 0_i32;
+    let mut columns = vec![String::new()];
+    for letter in list.chars() {
+        depth += match letter {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        match columns.last_mut() {
+            Some(column) if letter != ',' || depth > 0 => column.push(letter),
+            _ => columns.push(String::new()),
+        }
+    }
+    let columns = columns.iter().enumerate();
+    let columns = columns.map(|(index, column)| format!("{column} AS c{index}"));
+    columns.collect::<Vec<_>>().join(", ")
 }
 
 #[tokio::test]
@@ -373,12 +480,17 @@ async fn a_cast_function_names_its_column_after_the_argument() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_cast_of_a_string_keeps_the_column_name_and_the_type_of_nan() -> Result<()> {
+async fn a_cast_names_its_column_as_in_spark_and_keeps_the_type_of_nan() -> Result<()> {
     let tables = Tables::new()?;
-    let sql = "SELECT s FROM (SELECT CAST(CAST(s AS INT) AS BIGINT) FROM VALUES ('7') AS t(s)) \
-               UNION ALL SELECT s FROM (SELECT CAST(CAST(s AS ARRAY<INT>)[0] AS BIGINT) AS s \
-               FROM VALUES (array('8')) AS t(s))";
-    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["7", "8"]);
+    // Only the cast of a value with a name keeps the name.
+    let sql = "SELECT s FROM (SELECT CAST(s AS INT) FROM VALUES ('7') AS t(s)) UNION ALL \
+               SELECT `CAST(CAST(s AS INT) AS BIGINT)` FROM \
+               (SELECT CAST(CAST(s AS INT) AS BIGINT) FROM VALUES ('8') AS t(s)) UNION ALL \
+               SELECT `CAST(CAST(d AS INT) AS BIGINT)` FROM \
+               (SELECT CAST(CAST(d AS INT) AS BIGINT) FROM VALUES (9.5D) AS t(d)) UNION ALL \
+               SELECT `CAST(TRY_CAST(CAST(i AS INT) AS INT) AS BIGINT)` FROM \
+               (SELECT CAST(try_cast(CAST(i AS INT) AS INT) AS BIGINT) FROM VALUES (10) AS t(i))";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["7", "8", "9", "10"]);
     let sql = "SELECT typeof(a), a FROM VALUES (CAST('NaN' AS FLOAT)), (1.5) AS t(a)";
     assert_eq!(
         rows_of(&tables.sql(sql).await?)?,
@@ -388,20 +500,76 @@ async fn a_cast_of_a_string_keeps_the_column_name_and_the_type_of_nan() -> Resul
 }
 
 #[tokio::test]
-async fn a_list_of_strings_written_as_integers_prunes_without_ansi() -> Result<()> {
+async fn a_comparison_with_a_constant_string_prunes() -> Result<()> {
     let tables = Tables::new()?;
-    tables.create("numbers", "a INT", "parquet").await?;
+    let columns = "a INT, b BIGINT, d DECIMAL(5,1), e DECIMAL(38,2)";
+    tables.create("numbers", columns, "parquet").await?;
     tables
-        .sql("INSERT INTO numbers VALUES (5), (6), (7)")
+        .sql("INSERT INTO numbers VALUES (5, 5, 5, 5), (6, 6, 6, 6), (7, 7, 7, 7)")
         .await?;
-    for (list, prunes) in [("'5', '6'", true), ("'5', 'x'", false)] {
-        let config = PlanConfig {
-            ansi_mode: false,
-            ..Default::default()
-        };
-        let sql = format!("EXPLAIN SELECT a FROM numbers WHERE a IN ({list})");
-        let plan = rows_of(&tables.sql_with_config(&sql, config).await?)?.concat();
-        assert_eq!(plan.contains("pruning_predicate"), prunes, "{plan}");
+    for (predicate, ansi, legacy) in [
+        ("a = '6'", true, true),
+        ("a > '5'", true, true),
+        ("b = '6'", true, true),
+        ("a IN ('5', '6')", true, true),
+        ("d = '6.0'", true, true),
+        ("e >= '6'", true, true),
+        ("e IN ('5', '6.0')", true, false),
+        // Spark compares both as a DOUBLE.
+        ("d < '6.55'", true, true),
+        ("d = 6.05D", true, true),
+        ("e < '1234567890123456789.1'", true, true),
+    ] {
+        for (ansi_mode, prunes) in [(true, ansi), (false, legacy)] {
+            let config = || PlanConfig {
+                ansi_mode,
+                ..Default::default()
+            };
+            let sql = format!("EXPLAIN SELECT a FROM numbers WHERE {predicate}");
+            let plan = rows_of(&tables.sql_with_config(&sql, config()).await?)?.concat();
+            // Statistics need no cast, or one that keeps every DECIMAL of up to 15 digits apart.
+            let as_stored = !plan.contains("Float64") || predicate.starts_with('d');
+            let pruned = plan.contains("pruning_predicate") && as_stored;
+            assert_eq!(pruned, prunes, "{ansi_mode} {plan}");
+        }
     }
+    let config = PlanConfig {
+        ansi_mode: false,
+        ..Default::default()
+    };
+    let sql = "EXPLAIN SELECT a FROM numbers WHERE a IN ('5', 'x')";
+    let plan = rows_of(&tables.sql_with_config(sql, config).await?)?.concat();
+    assert!(!plan.contains("pruning_predicate"), "{plan}");
+    let sql = "SELECT a FROM numbers WHERE d < '6.55' AND e >= '6' AND a IN ('6', '7') ORDER BY a";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["6"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_string_argument_converts_as_cast_does() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT sum(x), -max(x), isnan(max(x)), nullifzero(' 0 '), try_add(max(x), 1.5D) \
+               FROM VALUES ('4d'), (' 1 ') AS t(x)";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["5.0|-4.0|false||5.5"]);
+    for sql in ["SELECT sum(x) FROM VALUES ('on') AS t(x)", "SELECT -'on'"] {
+        let error = match tables.sql(sql).await {
+            Ok(_) => "none".to_string(),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("[CAST_INVALID_INPUT] The value 'on'"),
+            "{sql}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_fields_of_a_struct_convert_by_position() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT string(CAST(array(named_struct('a', '1', 'b', 2.50)) \
+               AS ARRAY<STRUCT<b: INT, a: DOUBLE>>)), \
+               CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<p: INT, q: STRING>).q";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["[{1, 2.5}]|x"]);
     Ok(())
 }

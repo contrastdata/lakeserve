@@ -12,7 +12,6 @@
 
 pub mod action_schema;
 pub mod commit;
-pub mod delete_apply_exec;
 mod delete_writer_common;
 pub mod equality_delete_writer_exec;
 pub mod merge_metadata_exec;
@@ -37,7 +36,6 @@ mod writer_options;
 mod writer_store;
 
 pub use commit::commit_exec::IcebergCommitExec;
-pub use delete_apply_exec::IcebergDeleteApplyExec;
 pub use equality_delete_writer_exec::IcebergEqualityDeleteWriterExec;
 pub use merge_metadata_exec::IcebergMergeMetadataExec;
 pub use metadata_relation_exec::IcebergMetadataRelationExec;

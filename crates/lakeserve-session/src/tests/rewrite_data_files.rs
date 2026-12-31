@@ -1195,6 +1195,50 @@ async fn a_finished_file_between_inputs_is_not_an_equality_delete_barrier() -> R
     Ok(())
 }
 
+/// Rows written again after an equality delete of their keys stay, whether a query found the rows
+/// deleted before it, some of them or none.
+#[tokio::test]
+async fn equality_deletes_apply_to_the_rows_written_before_them() -> Result<()> {
+    for version in [2, 3] {
+        let shape = Shape {
+            version,
+            partitioned: false,
+            deletes: Deletes::Equality,
+        };
+        let (each, last) = (shape.table().await?, shape.table().await?);
+        let mut expected = vec![];
+        for tables in [&each, &last] {
+            let mut rows = std::collections::BTreeSet::new();
+            for step in 0..6 {
+                insert_rows(tables, step * 10, step * 10 + 30).await?;
+                rows.extend(step * 10..step * 10 + 30);
+                if step % 2 == 1 {
+                    equality_delete(tables, &format!("id % 4 = {}", step % 4)).await?;
+                    rows.retain(|id| id % 4 != step % 4);
+                }
+                if std::ptr::eq(tables, &each) {
+                    let ids = sorted(tables, "SELECT DISTINCT id FROM t").await?;
+                    let mut kept: Vec<_> = rows.iter().map(ToString::to_string).collect();
+                    kept.sort_unstable();
+                    assert_eq!(ids, kept, "format version {version}, step {step}");
+                }
+            }
+            expected.push(content(tables).await?);
+        }
+        assert_eq!(expected[0], expected[1]);
+        // Earlier snapshots, whose files have fewer deletes than were applied last.
+        assert_eq!(history(&each).await?.len(), 9);
+        let rows = |history: Vec<(String, Vec<String>)>| {
+            history
+                .into_iter()
+                .map(|(_, rows)| rows)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(history(&each).await?), rows(history(&last).await?));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_concurrent_equality_delete_applies_to_the_rewritten_rows() -> Result<()> {
     for version in [2, 3] {

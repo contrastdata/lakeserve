@@ -954,6 +954,40 @@ async fn an_aggregate_that_only_groups_reads_each_constant_once() -> Result<()> 
 }
 
 #[test]
+fn a_scan_reads_the_columns_of_its_filters_in_one_order() -> Result<()> {
+    use datafusion::logical_expr::col;
+
+    let fields = (0..8).map(|id| {
+        let int = Type::Primitive(PrimitiveType::Int);
+        Arc::new(NestedField::optional(id + 1, format!("c{id}"), int))
+    });
+    let schema = Schema::builder()
+        .with_schema_id(0)
+        .with_fields(fields)
+        .build()
+        .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+    let scan = IcebergScan::new_empty(
+        "file:///tmp/filter_columns/".to_string(),
+        schema,
+        vec![PartitionSpec::unpartitioned_spec()],
+        0,
+    )?;
+    let filters = [
+        col("c7").gt(col("c1")).and(col("c4").gt(col("c2"))),
+        col("c5").gt(col("c0")),
+    ];
+    // Any order would do, but another one each time is another plan each time.
+    for _ in 0..16 {
+        assert_eq!(
+            scan.expanded_projection(Some(&vec![6, 2]), &filters),
+            Some(vec![6, 2, 0, 1, 4, 5, 7])
+        );
+    }
+    assert_eq!(scan.expanded_projection(None, &filters), None);
+    Ok(())
+}
+
+#[test]
 fn statistics_are_built_only_for_the_columns_asked_for() -> Result<()> {
     let (read_scan, file) = statistics_fixture("statistics")?;
     let stats = read_scan.create_file_statistics(&file, &StatisticsColumns::of(2, &[0]));
@@ -1642,25 +1676,18 @@ fn file_of_ids(
     Ok((file, bytes))
 }
 
-/// The `id`s that the scan of `read_scan` with `filters` returns, in order, and the scans
-/// of its plan that apply deletes to one file's rows.
+/// The `id`s that the scan of `read_scan` with `filters` returns, in order.
 async fn scanned_ids(
     read_scan: &IcebergScan,
     state: &datafusion::execution::SessionState,
     filters: &[Expr],
-) -> Result<(Vec<i32>, usize)> {
+) -> Result<Vec<i32>> {
     use datafusion::arrow::array::Int32Array;
-    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::physical_plan::collect;
 
     let plan = read_scan
         .create_physical_plan(state, Some(&vec![0]), filters, None, None)
         .await?;
-    let mut delete_scans = 0;
-    plan.apply(|node| {
-        delete_scans += usize::from(node.is::<IcebergDeleteApplyExec>());
-        Ok(TreeNodeRecursion::Continue)
-    })?;
     let mut ids: Vec<i32> = collect(plan, state.task_ctx())
         .await?
         .iter()
@@ -1674,7 +1701,7 @@ async fn scanned_ids(
         })
         .collect();
     ids.sort_unstable();
-    Ok((ids, delete_scans))
+    Ok(ids)
 }
 
 /// Commits to the statistics fixture's table `data.parquet` with ids 0 to 5 and
@@ -1762,11 +1789,11 @@ async fn position_deletes_select_rows_of_the_scan_of_all_files() -> Result<()> {
 
     assert_eq!(
         scanned_ids(&read_scan, &state, &[]).await?,
-        (vec![0, 2, 3, 5, 11, 12, 13], 0)
+        vec![0, 2, 3, 5, 11, 12, 13]
     );
     assert_eq!(
         scanned_ids(&read_scan, &state, &[col("id").gt_eq(lit(3))]).await?,
-        (vec![3, 5, 11, 12, 13], 0)
+        vec![3, 5, 11, 12, 13]
     );
     // One scan reads both files, and its statistics no longer count their rows.
     let plan = read_scan
@@ -1784,7 +1811,7 @@ async fn position_deletes_select_rows_of_the_scan_of_all_files() -> Result<()> {
 }
 
 #[tokio::test]
-async fn equality_deletes_apply_beside_the_scan_of_the_other_files() -> Result<()> {
+async fn equality_deletes_select_rows_of_the_scan_of_all_files() -> Result<()> {
     use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 
     let (mut read_scan, file) = statistics_fixture("equality-deletes")?;
@@ -1795,29 +1822,35 @@ async fn equality_deletes_apply_beside_the_scan_of_the_other_files() -> Result<(
     // The equality delete can only match the rows of `other.parquet`.
     assert_eq!(
         scanned_ids(&read_scan, &state, &[]).await?,
-        (vec![0, 2, 3, 5, 12, 13], 1)
+        vec![0, 2, 3, 5, 12, 13]
     );
     assert_eq!(
         scanned_ids(&read_scan, &state, &[col("id").gt_eq(lit(3))]).await?,
-        (vec![3, 5, 12, 13], 1)
+        vec![3, 5, 12, 13]
     );
 
-    // No rule tells the rows that equality deletes leave, so the scan has no fingerprint.
-    let plan = read_scan
-        .create_physical_plan(&state, Some(&vec![0]), &[], None, None)
-        .await?;
-    let options = state.config_options();
-    let fingerprints = lakeserve_common_datafusion::fingerprint::plan_fingerprints(
-        plan.as_ref(),
-        options.as_ref(),
-    );
-    let reason = fingerprints.fingerprint.err().map(|none| none.to_string());
-    assert!(
-        reason
-            .as_ref()
-            .is_some_and(|reason| reason.contains("IcebergDeleteApplyExec")),
-        "{reason:?}"
-    );
+    // The delete files tell the rows they leave, so the scan has a fingerprint, which another
+    // delete changes. Each commit is of the same snapshot, so a session of its own reads it.
+    let mut scans = vec![];
+    for equality_delete in [true, true, false] {
+        let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
+        commit_deletes(&mut read_scan, &file, &context, equality_delete).await?;
+        let state = context.state();
+        let plan = read_scan
+            .create_physical_plan(&state, Some(&vec![0]), &[], None, None)
+            .await?;
+        let options = state.config_options();
+        let fingerprints = lakeserve_common_datafusion::fingerprint::plan_fingerprints(
+            plan.as_ref(),
+            options.as_ref(),
+        );
+        scans.push(
+            (fingerprints.fingerprint)
+                .map_err(|none| datafusion_common::internal_datafusion_err!("{none}"))?,
+        );
+    }
+    assert_eq!(scans[0], scans[1]);
+    assert_ne!(scans[0], scans[2]);
     Ok(())
 }
 

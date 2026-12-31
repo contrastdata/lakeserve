@@ -15,6 +15,7 @@ use lakeserve_common_datafusion::utils::items::ItemTaker;
 use crate::scalar::datetime::format::DateTimeFormat;
 use crate::scalar::datetime::timestamp_parser::{ParsedTimestamp, parse_timestamp_string};
 use crate::scalar::datetime::utils::string_array_iter;
+use crate::scalar::spark_string_cast::invalid_input;
 
 /// Truncates a DateTime's nanoseconds to microseconds.
 /// This preserves fractional seconds when converting from nanosecond precision to microsecond precision.
@@ -253,8 +254,12 @@ impl SparkTimestamp {
     }
 
     pub(crate) fn cast_strings(&self, array: &ArrayRef) -> Result<ArrayRef> {
+        let target = DataType::Timestamp(TimeUnit::Microsecond, self.timezone.clone());
         let values = string_array_iter(array.as_ref())?.map(|value| match value {
-            Some(value) => self.parser.string_to_microseconds(value, self.safe()),
+            Some(value) => match self.parser.string_to_microseconds(value, true)? {
+                None if !self.safe() => Err(invalid_input(value, &target)),
+                micros => Ok(micros),
+            },
             None => Ok(None),
         });
         let values = values.collect::<Result<PrimitiveArray<TimestampMicrosecondType>>>()?;
