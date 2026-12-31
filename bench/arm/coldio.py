@@ -22,6 +22,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import workloads  # noqa: E402
 
 HTTP = 15080
+# Bytes and reads a second of the disk. A runner has 4 CPUs beside it: for the 16 of a c6a.4xlarge, a quarter.
+DISK = (os.environ.get("DISK") or "250M 3000").split()
 
 
 def sh(command):
@@ -63,7 +65,7 @@ class Server:
         env = {"HOME": home, "LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_PARQUET__BINARY_AS_STRING": "true",
                "LAKESERVE_EXECUTION__DEFAULT_PARALLELISM": slots, "LAKESERVE_MAINTENANCE__ENABLED": "false",
                **({"TOKIO_WORKER_THREADS": t} if limited and (t := os.environ.get("THREADS")) else {}), **more}
-        limits = ["-p", f"IOReadBandwidthMax=/dev/{DEVICE} 250M", "-p", f"IOReadIOPSMax=/dev/{DEVICE} 3000"] if limited else []
+        limits = ["-p", f"IOReadBandwidthMax=/dev/{DEVICE} {DISK[0]}", "-p", f"IOReadIOPSMax=/dev/{DEVICE} {DISK[1]}"] if limited else []
         subprocess.run(["sudo", "systemd-run", "-q", "--unit=ls", "--collect", f"--uid={os.getuid()}", "-p", "LimitNOFILE=1000000",
                         "-p", f"StandardOutput=append:{self.log}", "-p", f"StandardError=append:{self.log}", *limits,
                         *(x for k, v in env.items() for x in ("-E", f"{k}={v}")), binary, "start", "--data-dir", f"{home}/data"], check=True)
