@@ -1,5 +1,6 @@
 mod token;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -192,7 +193,7 @@ fn possible_terminator(bytes: &[u8]) -> bool {
 }
 
 /// As in Arrow's adjacent substring search, amortize search setup over
-/// nearby values, and back off on layouts such as dictionary gathers.
+/// nearby values, and back off where many of them have line breaks.
 fn terminated_rows(values: &StringViewArray) -> Vec<u32> {
     const CHUNK: usize = 64;
     // There is no shared storage to search in an all-inline array.
@@ -207,7 +208,7 @@ fn terminated_rows(values: &StringViewArray) -> Vec<u32> {
 
     let mut rows = Vec::new();
     // Occasional gaps should only cost one chunk. Repeated failures
-    // (scattered views or many line breaks) back off to one probe in 16.
+    // (many line breaks) back off to one probe in 16.
     let mut retry = 0;
     let mut delay = 1;
     for (i, views) in values.views().chunks(CHUNK).enumerate() {
@@ -230,11 +231,24 @@ fn terminated_rows(values: &StringViewArray) -> Vec<u32> {
 }
 
 /// Only a negative result is conclusive. A hit can be in a gap between
-/// views, including a Parquet length prefix. In that case, or if the views
-/// aren't adjacent, the caller checks each string separately.
+/// views, including a Parquet length prefix. In that case the caller checks
+/// each string separately.
+///
+/// Every run of adjacent views is searched at once. A batch that holds each of
+/// its strings once has the views of one that it repeats further back, between
+/// those of new ones.
 fn no_terminators(values: &StringViewArray, views: &[u128]) -> bool {
     // Allow small gaps for length prefixes, inline strings and filtered rows.
     const MAX_GAP: usize = 32;
+    // A null slot can contain arbitrary bits. Only search a valid span.
+    let is_clean = |buffer: u32, span: Range<usize>| {
+        span.is_empty()
+            || values
+                .data_buffers()
+                .get(buffer as usize)
+                .and_then(|b| b.get(span))
+                .is_some_and(|bytes| !possible_terminator(bytes))
+    };
     let mut buffer = 0;
     let mut start = 0;
     let mut end = 0;
@@ -251,29 +265,24 @@ fn no_terminators(values: &StringViewArray, views: &[u128]) -> bool {
 
         let view = ByteView::from(raw);
         let offset = view.offset as usize;
-        if end == 0 {
+        if end == 0 || view.buffer_index != buffer || offset < end || offset - end > MAX_GAP {
+            if !is_clean(buffer, start..end) {
+                return false;
+            }
             buffer = view.buffer_index;
             start = offset;
-        } else if view.buffer_index != buffer || offset < end || offset - end > MAX_GAP {
-            return false;
         }
         let Some(next) = offset.checked_add(len as usize) else {
             return false;
         };
         end = next;
+        // Bound the second scan on a hit. For wide strings the cost of
+        // starting an individual search is small compared to the scan itself.
+        if end - start > 32 * 1024 {
+            return false;
+        }
     }
-    // Bound the second scan on a hit. For wide strings the cost of
-    // starting an individual search is small compared to the scan itself.
-    if end - start > 32 * 1024 {
-        return false;
-    }
-    // A null slot can contain arbitrary bits. Only search a valid span.
-    end == 0
-        || values
-            .data_buffers()
-            .get(buffer as usize)
-            .and_then(|b| b.get(start..end))
-            .is_some_and(|bytes| !possible_terminator(bytes))
+    is_clean(buffer, start..end)
 }
 
 fn can_extract(args: &[ColumnarValue]) -> Result<bool> {
@@ -840,6 +849,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn no_terminators_searches_every_run_of_adjacent_views() -> Result<()> {
+        let mut builder = StringViewBuilder::new();
+        let texts = [
+            "the first long string",
+            "the second long string",
+            "a\nlong string of two lines",
+        ];
+        let block = builder.append_block(texts.concat().into_bytes().into());
+        let mut add = |text: usize| {
+            let offset = texts[..text].concat().len() as u32;
+            builder.try_append_view(block, offset, texts[text].len() as u32)
+        };
+        // Forward, back to an earlier string and on again.
+        for text in [0, 1, 0, 1, 1, 2, 0] {
+            add(text)?;
+        }
+        let values = builder.finish();
+        assert!(no_terminators(&values, &values.views()[..5]));
+        assert!(!no_terminators(&values, &values.views()[..6]));
+        assert!(!no_terminators(&values, &values.views()[4..]));
+        assert!(no_terminators(&values, &values.views()[6..]));
+        assert_eq!(terminated_rows(&values), vec![5]);
+        Ok(())
     }
 
     #[test]
