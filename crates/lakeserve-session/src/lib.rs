@@ -62,6 +62,7 @@ mod tests {
     mod listing_reads;
     mod local_drop;
     mod materialize_index;
+    mod math_edges;
     mod merge_on_read;
     mod metadata_cleanup;
     mod pivoting;

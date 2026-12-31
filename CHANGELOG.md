@@ -259,6 +259,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `log` takes one argument, for the natural logarithm, and is NULL if the base is not positive.
+  `factorial` is NULL out of 0 to 20 instead of an error, and takes other numbers and strings.
+  `sign` and `signum` keep the sign of a zero.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
