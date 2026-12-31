@@ -30,7 +30,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake protobuf-compiler libprotobuf-dev
+          sudo apt-get install -y clang cmake lld protobuf-compiler libprotobuf-dev
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
         with:
           toolchain: '1.99.0'

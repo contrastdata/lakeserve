@@ -8,6 +8,12 @@
 #        OUT names another directory than `dist`, and
 #        PROFILE another Cargo profile than `release`, such as `fast-release`, whose thin LTO fits
 #        hosts with less memory.
+#
+# Most of the time that a server takes to start after a reboot goes into reading its executable from
+# the disk. So the Linux binaries have one codegen unit per crate and one copy of functions with the
+# same code, and are linked twice, the second time with the code that queries run in one place
+# (packaging/order-code/order-code.py). That needs lld, a C compiler, Python with venv, and the
+# network for tpchgen-cli and DuckDB.
 set -euo pipefail
 
 case "$(uname -s)-$(uname -m)" in
@@ -25,8 +31,30 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 # Before the build, so that a host without cargo-about fails at once.
 packaging/licenses.sh "$stage"
-cargo build --profile "$profile" -p lakeserve
-cp "${CARGO_TARGET_DIR:-target}/$profile/lakeserve" "$stage/"
+if [[ $target = linux-* ]]; then
+  export CARGO_PROFILE_FAST_RELEASE_CODEGEN_UNITS=1
+  flags=(-C link-arg=-Wl,--icf=all -C "link-arg=-Wl,--reproduce=$stage/link.tar")
+  if [ "$target" = linux-x86_64 ]; then
+    # Rust's own lld is its default linker here.
+    lld="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+  else
+    lld=lld
+    flags+=(-C linker=clang -C link-arg=-fuse-ld=lld)
+  fi
+  cargo rustc --profile "$profile" -p lakeserve --bin lakeserve -- "${flags[@]}"
+  mkdir "$stage/link"
+  tar -xf "$stage/link.tar" -C "$stage/link" --strip-components=1
+  python3 -m venv "$stage/venv"
+  "$stage/venv/bin/pip" install --quiet duckdb==1.4.5 tpchgen-cli==4.0.0
+  "$stage/venv/bin/tpchgen-cli" parquet --scale-factor 0.1 --output-dir "$stage/tpch"
+  "$stage/venv/bin/tpchgen-cli" parquet --scale-factor 1 --tables lineitem,orders --parts 10 \
+    --output-dir "$stage/tpch/large"
+  LLD=$lld "$stage/venv/bin/python" packaging/order-code/order-code.py \
+    "$stage/link" "$stage/tpch" "$stage/lakeserve"
+else
+  cargo build --profile "$profile" -p lakeserve
+  cp "${CARGO_TARGET_DIR:-target}/$profile/lakeserve" "$stage/"
+fi
 mkdir -p "$out"
 archive=$out/lakeserve-$target.tar.gz
 tar -czf "$archive" -C "$stage" lakeserve LICENSE NOTICE THIRD-PARTY-LICENSES.txt
