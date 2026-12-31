@@ -9,15 +9,7 @@ use lakeserve_sql_parser::ast::literal::IntegerLiteral;
 use lakeserve_sql_parser::ast::operator::Comma;
 use lakeserve_sql_parser::ast::query::{
     AliasClause, ClusterByClause, DistributeByClause, FromClause, FromFirstBody, GroupByClause,
-    GroupByModifier, HavingClause, HintClause, IdentList, JoinCriteria, JoinOperator,
-    LateralViewClause, LimitClause, LimitValue, NamedExpr, NamedExprList, NamedQuery, NamedWindow,
-    OffsetClause, OrderByClause, PipeAssignment, PipeGroupByClause, PipeModifiers, PipeOperator,
-    PivotClause, Query, QueryBody, QueryFromFirst, QueryModifier, QuerySelect, QueryTerm,
-    QueryTransform, SelectClause, SetOperator, SetQuantifier, SortByClause, TableFactor,
-    TableFunction, TableJoin, TableModifier, TableSampleClause, TableSampleKind, TableSampleMethod,
-    TableSampleRepeatable, TableWithJoins, TemporalClause, UnpivotClause, UnpivotColumnSet,
-    UnpivotColumns, UnpivotNulls, ValuesClause, WatermarkClause, WhereClause, WindowClause,
-    WithClause,
+    GroupByModifier, HavingClause, HintClause, IdentList, JoinCriteria, JoinOperator, LateralViewClause, LimitClause, LimitValue, NamedExpr, NamedExprList, NamedQuery, NamedWindow, OffsetClause, OrderByClause, PipeAssignment, PipeGroupByClause, PipeModifiers, PipeOperator, PivotClause, Query, QueryBody, QueryFromFirst, QueryModifier, QuerySelect, QueryTerm, QueryTransform, SelectClause, SetOperator, SetQuantifier, SortByClause, TableExtension, TableFactor, TableFunction, TableJoin, TableModifier, TableSampleClause, TableSampleKind, TableSampleMethod, TableSampleRepeatable, TableWithJoins, TemporalClause, UnpivotClause, UnpivotColumnSet, UnpivotColumns, UnpivotNulls, ValuesClause, WatermarkClause, WhereClause, WindowClause, WithClause,
 };
 use lakeserve_sql_parser::ast::statement::RowFormat;
 use lakeserve_sql_parser::common::Sequence;
@@ -870,13 +862,11 @@ fn from_ast_table(
     let TableWithJoins {
         lateral,
         table,
-        joins,
+        extensions,
     } = table;
     if lateral.is_some() {
-        if !joins.is_empty() {
-            return Err(SqlError::unsupported("lateral table with join"));
-        }
-        match &table {
+        let count = extensions.len();
+        let plan = below(count, || match &table {
             TableFactor::TableFunction { .. } => {
                 query_plan_with_lateral_table_factor(input, table, false)
             }
@@ -886,9 +876,12 @@ fn from_ast_table(
             _ => Err(SqlError::invalid(
                 "expected function or subquery for lateral table factor",
             )),
-        }
+        })?;
+        extensions
+            .into_iter()
+            .try_fold(plan, query_plan_with_table_extension)
     } else {
-        query_plan_with_table_factor(input, table, joins)
+        query_plan_with_table_factor(input, table, extensions)
     }
 }
 
@@ -909,12 +902,27 @@ pub fn from_ast_tables(tables: Vec<TableWithJoins>) -> SqlResult<spec::QueryPlan
 
 pub fn from_ast_table_factor_with_joins(
     table: TableFactor,
-    joins: Vec<TableJoin>,
+    extensions: Vec<TableExtension>,
 ) -> SqlResult<spec::QueryPlan> {
-    below(joins.len(), || {
+    below(extensions.len(), || {
         let plan = from_ast_table_factor(table)?;
-        joins.into_iter().try_fold(plan, query_plan_with_join)
+        extensions
+            .into_iter()
+            .try_fold(plan, query_plan_with_table_extension)
     })
+}
+
+fn query_plan_with_table_extension(
+    plan: spec::QueryPlan,
+    extension: TableExtension,
+) -> SqlResult<spec::QueryPlan> {
+    match extension {
+        TableExtension::Join(join) => query_plan_with_join(plan, *join),
+        TableExtension::Modifier(modifier, alias) => {
+            let plan = query_plan_with_table_modifier(plan, *modifier)?;
+            query_plan_with_table_alias(plan, alias)
+        }
+    }
 }
 
 fn from_ast_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan> {
@@ -1536,9 +1544,9 @@ fn query_plan_with_table_alias(
 fn query_plan_with_table_factor(
     left: Option<spec::QueryPlan>,
     table: TableFactor,
-    joins: Vec<TableJoin>,
+    extensions: Vec<TableExtension>,
 ) -> SqlResult<spec::QueryPlan> {
-    let right = from_ast_table_factor_with_joins(table, joins)?;
+    let right = from_ast_table_factor_with_joins(table, extensions)?;
     match left {
         Some(left) => Ok(spec::QueryPlan::new(spec::QueryNode::Join(spec::Join {
             left: Box::new(left),
