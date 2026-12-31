@@ -40,8 +40,9 @@ use super::tables::{Result, Tables, on_server_stack};
 use super::{catalog_manager, memory_catalog, plan_service, sf100};
 use crate::formats::create_data_source_registry;
 use crate::optimizer::{
-    default_analyzer_rules, local_physical_optimizer_rules, optimizer_rules_for,
-    server_optimizer_rules, server_partitioning_rules, server_physical_optimizer_rules,
+    default_analyzer_rules, default_optimizer_rules, local_physical_optimizer_rules,
+    optimizer_rules_for, server_optimizer_rules, server_partitioning_rules,
+    server_physical_optimizer_rules,
 };
 use crate::planner::new_query_planner;
 use crate::session_factory::{physical_optimizer_options, session_options};
@@ -290,7 +291,7 @@ fn server_session(
     if let Some(distinct) = &distinct {
         session_config = session_config.with_extension(Arc::clone(distinct));
     }
-    let mut optimizer_rules = optimizer_rules_for(distinct);
+    let mut optimizer_rules = optimizer_rules_for(&default_optimizer_rules(), distinct);
     optimizer_rules.extend(server_optimizer_rules());
     let state = SessionStateBuilder::new()
         .with_config(session_config)
