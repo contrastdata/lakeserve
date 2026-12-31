@@ -411,10 +411,13 @@ impl ConvertTz {
         timezone: &Arc<str>,
     ) -> Result<ArrayRef> {
         let zone = |name: &str| ColumnarValue::Scalar(ScalarValue::from(name));
-        let value = ColumnarValue::Array(microseconds_to_timestamp(
-            timestamp_to_microseconds(instants)?,
-            TimeUnit::Microsecond,
-        )?);
+        // The wall-clock times in UTC, whatever zone labels the instants.
+        let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let value = cast::cast(
+            &cast::cast(instants, &utc)?,
+            &DataType::Timestamp(TimeUnit::Microsecond, None),
+        )?;
+        let value = ColumnarValue::Array(value);
         self.invoke_cast(&[zone("UTC"), zone(timezone), value])?
             .to_array(instants.len())
     }
