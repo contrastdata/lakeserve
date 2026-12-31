@@ -52,7 +52,8 @@ class Server:
     def __init__(self, binary, home, slots, limited, **more):
         self.log = f"{home}/log"
         env = {"HOME": home, "LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_PARQUET__BINARY_AS_STRING": "true",
-               "LAKESERVE_EXECUTION__DEFAULT_PARALLELISM": slots, "LAKESERVE_MAINTENANCE__ENABLED": "false", **more}
+               "LAKESERVE_EXECUTION__DEFAULT_PARALLELISM": slots, "LAKESERVE_MAINTENANCE__ENABLED": "false",
+               **({"TOKIO_WORKER_THREADS": t} if (t := os.environ.get("THREADS")) else {}), **more}
         limits = ["-p", f"IOReadBandwidthMax=/dev/{DEVICE} 250M", "-p", f"IOReadIOPSMax=/dev/{DEVICE} 3000"] if limited else []
         subprocess.run(["sudo", "systemd-run", "-q", "--unit=ls", "--collect", f"--uid={os.getuid()}", "-p", "LimitNOFILE=1000000",
                         "-p", f"StandardOutput=append:{self.log}", "-p", f"StandardError=append:{self.log}", *limits,
