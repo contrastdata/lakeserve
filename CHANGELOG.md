@@ -235,6 +235,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   they now give it back when queries need it, and a later read fetches those blocks again. Servers
   that use 6 GiB or more do not change.
 
+- `GROUP BY 1` finds the column at that position under its own name too when it has an alias, in
+  other expressions, `HAVING` and window functions: `SELECT a AS g, a + 1 FROM t GROUP BY 1` failed
+  with `No field named`.
+
 - A sort of string columns that spills could take minutes on a server short of memory. It counted
   the rows it read back from disk many times over, so that it merged few files at a time, or took
   the rows as too wide to merge and wrote them again one at a time.

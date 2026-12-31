@@ -219,3 +219,31 @@ async fn grouping_ids_number_the_columns_as_written() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_column_grouped_by_position_is_found_under_its_own_name_too() -> Result<()> {
+    let tables = Tables::new()?;
+    for (query, expected) in [
+        (
+            "SELECT a AS g, a + 1, sum(v) FROM t GROUP BY 1",
+            vec!["1|2|7", "2|3|6", "||5"],
+        ),
+        (
+            "SELECT a AS g, row_number() OVER (PARTITION BY a ORDER BY sum(v) DESC, b), sum(v) \
+             FROM t GROUP BY 1, b",
+            vec!["1|1|4", "1|2|3", "2|1|6", "|1|5"],
+        ),
+        (
+            "SELECT a + 1 AS g, (a + 1) * 2, sum(v) FROM t GROUP BY 1 HAVING a + 1 > 2",
+            vec!["3|6|6"],
+        ),
+        (
+            "SELECT a AS g, a + 1, sum(v) FROM t GROUP BY ROLLUP (1)",
+            vec!["1|2|7", "2|3|6", "||18", "||5"],
+        ),
+    ] {
+        let sql = format!("WITH t AS (SELECT * FROM {ROWS}) {query}");
+        assert_eq!(sorted_rows(&tables, &sql).await?, expected, "{query}");
+    }
+    Ok(())
+}
