@@ -204,13 +204,22 @@ impl LocalFiles {
     }
 }
 
+/// Whether an experiment turns off `what`.
+fn off(what: &str) -> bool {
+    static OFF: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| std::env::var("LAKESERVE_EXPERIMENT_OFF").unwrap_or_default());
+    !OFF.is_empty() && OFF.contains(what)
+}
+
 /// Opens the file at `path` for reads of ranges, of which the kernel reads no more than is asked for.
 /// It takes a long read for the start of a sequential one, and would read as much as two of the
 /// disk's largest requests past its end: into the next column, which a query may not read.
 fn open(path: &std::path::Path) -> std::io::Result<File> {
     let file = File::open(path)?;
     #[cfg(target_os = "linux")]
-    advise(&file, &(0..0), libc::POSIX_FADV_RANDOM);
+    if !off("RANDOM") {
+        advise(&file, &(0..0), libc::POSIX_FADV_RANDOM);
+    }
     Ok(file)
 }
 
@@ -368,6 +377,10 @@ const ASKED_AT_ONCE: u64 = 256 << 10;
 #[cfg(target_os = "linux")]
 fn read_ahead(file: &File, ranges: &[Range<u64>]) {
     for range in joined(ranges) {
+        if off("PIECES") {
+            advise(file, &range, libc::POSIX_FADV_WILLNEED);
+            continue;
+        }
         let mut start = range.start;
         while start < range.end {
             let end = range.end.min(start + ASKED_AT_ONCE);
