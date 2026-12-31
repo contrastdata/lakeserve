@@ -259,6 +259,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `percentile(value, percentage, frequency)` counts each value as often as its frequency says. It
+  ignored the third argument, and so gave another answer. `percentile` of no percentages is NULL.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.

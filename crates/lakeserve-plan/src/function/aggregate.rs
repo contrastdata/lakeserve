@@ -1043,11 +1043,44 @@ fn median(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     }))
 }
 
+/// The arguments of `percentile`: the values, the percentage, and the frequency of each value
+/// unless that is one.
+pub(crate) fn percentile_arguments(
+    mut arguments: Vec<expr::Expr>,
+    schema: &DFSchema,
+) -> PlanResult<Vec<expr::Expr>> {
+    if !(2..=3).contains(&arguments.len()) {
+        return Err(PlanError::invalid(format!(
+            "percentile takes 2 or 3 arguments, not {}",
+            arguments.len()
+        )));
+    }
+    if arguments.len() == 3
+        && let Some(frequency) = arguments.pop()
+    {
+        let data_type = frequency.get_type(schema)?;
+        if !data_type.is_integer() && !data_type.is_null() {
+            return Err(PlanError::AnalysisError(format!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] The third parameter of percentile requires the \"INTEGRAL\" type, not {data_type}"
+            )));
+        }
+        let is_one = matches!(
+            &frequency,
+            expr::Expr::Literal(ScalarValue::Int32(Some(1)) | ScalarValue::Int64(Some(1)), _)
+        );
+        if !is_one {
+            arguments.push(cast(frequency, DataType::Int64));
+        }
+    }
+    Ok(arguments)
+}
+
 fn percentile_exact(input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    let arguments = percentile_arguments(input.arguments, input.function_context.schema)?;
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
         func: Arc::new(AggregateUDF::from(PercentileFunction::new())),
         params: AggregateFunctionParams {
-            args: input.arguments,
+            args: arguments,
             distinct: input.distinct,
             filter: input.filter,
             order_by: input.order_by,
