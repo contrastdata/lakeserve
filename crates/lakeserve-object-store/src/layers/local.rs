@@ -649,7 +649,7 @@ mod tests {
             let expected = files.inner.get_opts(&location, options).await.unwrap();
             // A file system may not support reads that never wait.
             #[cfg(target_os = "linux")]
-            if files.read_cached(&location, &[0..1]).is_some() {
+            if matches!(files.read_cached(&location, &[0..1]), Cached::Held(_)) {
                 assert_eq!(in_place(&got), small, "{range:?}");
             }
             assert!(small || !in_place(&got), "{range:?}");
