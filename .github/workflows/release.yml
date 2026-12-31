@@ -6,6 +6,7 @@ on:
       runner: { required: true, default: ubuntu-24.04-arm }
       base: { required: true }
       soon: { required: true }
+      parts: { required: true }
 permissions:
   contents: read
   actions: read
@@ -14,11 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { part: COLD, files: 10 }
-          - { part: S10, files: 10 }
-          - { part: H, kind: h, shape: 10x4 }
-          - { part: DS, kind: ds, shape: 6x3 }
+        include: ${{ fromJSON(inputs.parts) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 340
     steps:
@@ -61,12 +58,15 @@ jobs:
         env:
           TPCDS: df/datafusion/core/tests/tpc-ds
           PART: ${{ matrix.part }}
+          SLOTS: ${{ matrix.slots }}
+          SHAPE: ${{ matrix.shape || '12x3' }}
         run: |
           set -o pipefail
+          if [ -n "$SLOTS" ]; then export LAKESERVE_EXECUTION__DEFAULT_PARALLELISM=$SLOTS; fi
           ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE/lakeserve SOON=bin/SOON/lakeserve"
           case $PART in
             COLD) python3 bench/arm/cold.py 4 times.json data $ARMS | tee report.md; exit;;
-            S10) TRIES=3 ALONE=1 python3 bench/arm/paired.py 12x3 times.json data $ARMS | tee report.md; exit;;
+            S*) TRIES=3 ALONE=1 python3 bench/arm/paired.py $SHAPE times.json data $ARMS | tee report.md; exit;;
           esac
           SCALE=1 python3 bench/arm/tpc.py ${{ matrix.kind }} 1x1 smoke.json data1 $ARMS | tail -130 | cut -c1-400
           python3 bench/arm/tpc.py ${{ matrix.kind }} ${{ matrix.shape }} times.json data10 $ARMS | tee report.md
