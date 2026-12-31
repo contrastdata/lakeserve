@@ -12,6 +12,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   block storage serves several times faster. After a reboot it answered up to 0.7 s later than
   it does now on a general-purpose EBS volume.
 
+- When an Iceberg writer knows that at most a tenth of its last batch remains, it
+  can keep those rows in the same file instead of opening a tiny final file.
+
+- On [maintained Iceberg tables](docs/maintenance.md#reclustering), repeated selective
+  reads of a sort key can trigger a background rewrite of overlapping files, even
+  when the files have reached their target size. Set `lakeserve.maintenance.recluster`
+  to `false` to disable these rewrites.
+
 - On a single server, queries are planned as if [table maintenance](docs/maintenance.md) did not
   run beside them: its threads run at a lower priority and give way. A compaction used to count
   as another query, so that a `count(DISTINCT)` over a whole table was merged on one core, and

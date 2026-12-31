@@ -42,9 +42,11 @@ pub struct Policy {
     /// The size of the files a compaction writes: `write.target-file-size-bytes`, 512 MiB
     /// unless the table sets it.
     pub target_file_size: u64,
-    /// The size from which a data file is done and never compacted again, Iceberg's
+    /// The size from which size-based compaction leaves a file alone, Iceberg's
     /// `min-file-size-bytes`: 75% of the target unless set (`min-file-size-bytes`).
     pub min_file_size: u64,
+    /// Recluster overlapping files after repeated selective reads (`recluster`).
+    pub recluster: bool,
     /// The most files one compaction reads, as ClickHouse merges at most 100 parts at once
     /// (`max-files-per-compaction`).
     pub max_files_per_run: usize,
@@ -111,6 +113,7 @@ impl Default for Policy {
         Self {
             target_file_size: DEFAULT_TARGET_FILE_SIZE,
             min_file_size: DEFAULT_TARGET_FILE_SIZE / 4 * 3,
+            recluster: true,
             max_files_per_run: 100,
             max_bytes_per_run: 4 << 30,
             base: 8.0,
@@ -167,6 +170,9 @@ impl Policy {
         }
         set(&mut self.min_file_size, own("min-file-size-bytes"));
         self.min_file_size = self.min_file_size.min(self.target_file_size - 1);
+        if let Some(enabled) = own("recluster") {
+            self.recluster = !enabled.eq_ignore_ascii_case("false");
+        }
         set(&mut self.max_files_per_run, own("max-files-per-compaction"));
         self.max_files_per_run = self.max_files_per_run.max(2);
         set(&mut self.max_bytes_per_run, own("max-bytes-per-compaction"));

@@ -22,6 +22,12 @@ pub enum Action {
     Compact {
         runs: Vec<Run>,
     },
+    /// Merge the sorted streams of one partition to reduce key overlap, even if
+    /// this removes no files.
+    Recluster {
+        paths: Vec<String>,
+        bytes: u64,
+    },
     /// `rewrite_data_files` of the data files with too many deletes, in the named partitions,
     /// and the removal of the delete files that no longer apply.
     RemoveDeletes {
@@ -42,6 +48,7 @@ impl Action {
     pub fn kind(&self) -> &'static str {
         match self {
             Action::Compact { .. } => "compact",
+            Action::Recluster { .. } => "recluster",
             Action::RemoveDeletes { .. } => "remove_deletes",
             Action::ExpireSnapshots { .. } => "expire_snapshots",
             Action::ComputeStats => "compute_stats",

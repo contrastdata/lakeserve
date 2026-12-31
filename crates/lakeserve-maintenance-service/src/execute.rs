@@ -59,6 +59,21 @@ pub fn statement(
                 format!(", strategy => '{strategy}', files => array({files})"),
             )
         }
+        Action::Recluster { paths, .. } => {
+            let files = paths
+                .iter()
+                .map(|path| literal(path))
+                .collect::<Vec<_>>()
+                .join(", ");
+            // Parallel sorts may still run, but merge their streams in order. Otherwise
+            // each writer sorts its own subset and their output ranges overlap again.
+            call(
+                "rewrite_data_files",
+                format!(
+                    ", strategy => 'sort', files => array({files}), options => map('max-concurrent-file-group-rewrites', '1')"
+                ),
+            )
+        }
         Action::RemoveDeletes { .. } => call(
             "rewrite_data_files",
             format!(

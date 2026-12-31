@@ -19,7 +19,8 @@ mod policy;
 mod pressure;
 
 pub use counts::{
-    DataFileInfo, PartitionFiles, PartitionId, SnapshotInfo, StatisticsState, TableFileCounts,
+    DataFileInfo, PartitionFiles, PartitionId, SnapshotInfo, SortedSnapshot, StatisticsState,
+    TableFileCounts,
 };
 pub use plan::{Action, Backlog, LastRuns, Plan, plan};
 pub use policy::{

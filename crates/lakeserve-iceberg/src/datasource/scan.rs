@@ -87,6 +87,7 @@ use crate::utils::conversions::{primitive_to_scalar_default, to_scalar};
 use crate::utils::{external_error, get_object_store_from_session, parse_table_uri};
 
 pub(crate) mod answered;
+pub(crate) mod clustering;
 mod column_groups;
 mod delete_manifests;
 mod equality;

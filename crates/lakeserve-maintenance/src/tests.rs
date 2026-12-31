@@ -550,3 +550,21 @@ fn files_with_many_deletes_are_rewritten_on_their_own() {
     let other = select_in_partition(&partition(0), &counts.partitions[&partition(0)], &policy, 0);
     assert_eq!(other, None);
 }
+
+#[test]
+fn reclustering_can_be_disabled_without_disabling_size_compaction() {
+    let properties = [(
+        "lakeserve.maintenance.recluster".to_string(),
+        "FALSE".to_string(),
+    )]
+    .into();
+    let policy = Policy::for_table(&properties);
+    assert_eq!(
+        policy,
+        Policy {
+            recluster: false,
+            ..Policy::default()
+        }
+    );
+    assert!(Policy::default().recluster);
+}

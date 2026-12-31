@@ -83,6 +83,7 @@ over all tables. Actions run as [background queries](capacity.md#background-quer
 | Action | When | What it does |
 |---|---|---|
 | Compaction | A partition has a run of unfinished files worth merging (below). | `rewrite_data_files` of exactly those files, with `strategy => 'sort'` when the table has a sort order. |
+| Reclustering | An idle, sorted table has overlapping finished files under repeated selective reads. | `rewrite_data_files` of one group with `strategy => 'sort'` and one ordered output stream. |
 | Delete clean-up | A partition has `delete-files` (16) delete files, or they delete `delete-ratio` (30%) of its rows; at most every `delete-min-interval-ms` (10 minutes). | `rewrite_data_files` with Iceberg's delete thresholds and `remove-dangling-deletes`. |
 | Snapshot expiry | The table holds a tenth more snapshots than `max-snapshots` (500), or a snapshot is older than `history.expire.max-snapshot-age-ms` (5 days, checked hourly). Never with `gc.enabled=false`. | `expire_snapshots`, down to `max-snapshots` snapshots when the count asks. Iceberg's retention rules, branches and tags hold. |
 | Statistics | The table has rows and no statistics, or row-level changes and appends since its statistics reach `stats-changed-ratio` (10%) of its rows; at most every `stats-min-interval-ms` (5 minutes). | `compute_table_stats` of the current snapshot. |
@@ -146,6 +147,39 @@ The sequence order above is among unfinished files. A finished file between two 
 place: the rewrite reads each input with its applicable deletes and gives the output the starting
 snapshot's data sequence number. An old equality delete is not reapplied to a later insert.
 
+### Reclustering
+
+Eight sorted files can each span the entire customer ID range. A lookup then opens
+all eight files. An ordered merge can put most IDs in just one file, even when
+there are still eight files. It costs a rewrite and can make filters on other
+columns more expensive.
+
+On a maintained table the service considers this only after the current snapshot
+has been idle for `idle-after-ms` and all other actions have caught up. It skips
+snapshots with delete manifests. The existing file and byte caps apply. The
+service sorts one group from one partition, using a single writer so that parallel
+sorts merge in order. Equal keys can still straddle file boundaries. The action is
+called `recluster` in status and included in the compaction counters. It creates
+no insert pressure.
+
+The scan planner observes point and narrow range predicates on the first field
+of the declared sort order. It uses identity transforms with integer or temporal
+bounds. A range must be inside each file's bounds and span at most an eighth of
+its interval. The planner samples up to 16 candidate files and remembers one
+group per cached snapshot. At least four finished Parquet files in the current
+spec and sort order must share at least half their combined key span.
+
+A single hot value is insufficient. Lookups must reach more than one part of
+the interval. Each group needs at least 64 qualifying plans per row group or
+`file-cost-bytes` of file size, using the largest of those counts across the
+inputs. A zero file cost disables reclustering. A lookup on another column that selects fewer than four files discounts
+16 plans. These are planning observations, so plan reuse and streaming scans can
+leave some reads uncounted. Snapshot changes and cache eviction discard the
+observations. Full scans alone never trigger a rewrite.
+
+Set `lakeserve.maintenance.recluster` to `false` to keep size-based compaction
+without this extra work.
+
 ### Pressure
 
 Pressure is counted per partition, from the unfinished files that a compaction could merge:
@@ -171,6 +205,7 @@ default.
 |---|---|---|
 | `lakeserve.maintenance.enabled` | unset | `true` to maintain the table. |
 | `lakeserve.maintenance.min-file-size-bytes` | 75% of the target | Size from which a data file is finished. |
+| `lakeserve.maintenance.recluster` | `true` | Let repeated selective reads trigger an ordered merge of overlapping finished files. |
 | `lakeserve.maintenance.max-files-per-compaction` | `100` | Most files one compaction reads; at least 2. |
 | `lakeserve.maintenance.max-bytes-per-compaction` | `4294967296` | Most bytes one compaction reads. |
 | `lakeserve.maintenance.base` | `8` | How much larger than its largest file a run must be to merge. |

@@ -265,6 +265,9 @@ impl IcebergScan {
             })
             .collect::<Result<_>>()?;
         if limit.is_none() {
+            snapshot_files
+                .overlap
+                .observe(self, &predicates, &planned.tasks);
             self.keep_planned_value_rows(
                 filters,
                 &pruning_filters,
