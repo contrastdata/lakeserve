@@ -429,7 +429,7 @@ impl PlanResolver<'_> {
         Ok((input, resolved))
     }
 
-    pub(super) fn rewrite_wildcard(
+    pub(in crate::resolver) fn rewrite_wildcard(
         &self,
         input: LogicalPlan,
         expr: Vec<NamedExpr>,
@@ -724,7 +724,10 @@ impl PlanResolver<'_> {
         Ok((rewriter.into_plan(), expressions))
     }
 
-    pub(super) fn rewrite_multi_expr(&self, expr: Vec<NamedExpr>) -> PlanResult<Vec<NamedExpr>> {
+    pub(in crate::resolver) fn rewrite_multi_expr(
+        &self,
+        expr: Vec<NamedExpr>,
+    ) -> PlanResult<Vec<NamedExpr>> {
         let mut out = vec![];
         for e in expr {
             let NamedExpr {

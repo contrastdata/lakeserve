@@ -301,7 +301,7 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let expr = Box::new(self.resolve_expression(expr, schema, state).await?);
-        let list = self.resolve_expressions(list, schema, state).await?;
+        let (_, list) = self.resolve_expression_list(list, schema, state).await?;
         let expression = coerce_comparison_predicate(
             expr::Expr::InList(expr::InList::new(expr, list, negated)),
             schema,
