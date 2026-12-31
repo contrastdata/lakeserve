@@ -76,6 +76,9 @@ def main():
     for function in ("extract(minute FROM {})", "DATE_TRUNC('minute', {})"):
         queries = [q.replace(function.format("EventTime"), function.format("CAST(EventTime AS TIMESTAMP)"))
                    for q in queries]
+    # SQL: a file of other statements over the same table.
+    if own := os.environ.get("SQL"):
+        queries = [q.strip() for q in open(own).read().split(";") if q.strip()]
     # QUERIES: the numbers of the queries to time, all if none are given. The report has their places.
     if picked := os.environ.get("QUERIES", "").split():
         queries = [queries[int(q)] for q in picked]

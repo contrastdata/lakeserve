@@ -60,6 +60,7 @@ jobs:
           PART: ${{ matrix.part }}
           SLOTS: ${{ matrix.slots }}
           SHAPE: ${{ matrix.shape || '12x3' }}
+          SQL: ${{ matrix.sql }}
         run: |
           set -o pipefail
           if [ -n "$SLOTS" ]; then export LAKESERVE_EXECUTION__DEFAULT_PARALLELISM=$SLOTS; fi
