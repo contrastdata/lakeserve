@@ -8,6 +8,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::{ProcessResources, Role, Site};
+use lakeserve_execution::admission::Admission;
 use lakeserve_execution::inflight::Flights;
 
 use crate::prepare::{PrepareEnv, prepare};
@@ -36,7 +37,7 @@ impl Work {
 pub(super) struct LocalQueries {
     users: AtomicUsize,
     server: AtomicUsize,
-    flights: Option<Arc<Flights>>,
+    flights: Option<(Arc<Flights>, Arc<Admission>)>,
 }
 
 /// One of the queries running in this process, until dropped.
@@ -55,20 +56,19 @@ pub(super) struct Running {
 }
 
 impl LocalQueries {
-    pub(super) fn with_flights(flights: Arc<Flights>) -> Self {
+    pub(super) fn with_flights(flights: Arc<Flights>, admission: Arc<Admission>) -> Self {
         Self {
-            flights: Some(flights),
+            flights: Some((flights, admission)),
             ..Self::default()
         }
     }
 
-    // Use the count we already took on admission. The first job never
-    // consults sharing policy, session identity or the plan's eligibility.
+    // The first local job can already have a peer planning its read. It
+    // can offer an aggregate before that peer starts execution. Neither
+    // waits for a peer to arrive. A solo read skips matching as before.
     pub(super) fn overlap(&self, running: Running) -> Option<&Arc<Flights>> {
-        if running.all <= 1 {
-            return None;
-        }
-        self.flights.as_ref()
+        let (flights, admission) = self.flights.as_ref()?;
+        (running.all > 1 || admission.running() > 1).then_some(flights)
     }
 
     /// The users' queries running in this process now, which a next one shares the cores with.
@@ -155,8 +155,11 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn inflight_bypasses_a_solo_query_even_after_a_burst() {
+    #[tokio::test]
+    async fn inflight_includes_an_admitted_peer_still_planning_but_skips_solo_jobs() {
+        use std::time::Duration;
+
+        use lakeserve_execution::admission::{AdmissionOptions, Wait};
         use lakeserve_execution::inflight::InflightConfig;
         use lakeserve_execution::reuse::ArtifactCache;
 
@@ -167,9 +170,35 @@ mod tests {
             ArtifactCache::new(64 << 20).unwrap(),
         )
         .unwrap();
-        let queries = Arc::new(LocalQueries::with_flights(flights));
+        let admission = Arc::new(Admission::new(AdmissionOptions {
+            max_running: 2,
+            max_queued: 0,
+            wait: Wait::Fixed(Duration::from_secs(1)),
+        }));
+        let queries = Arc::new(LocalQueries::with_flights(flights, Arc::clone(&admission)));
+        let _place = admission.admit(None).await.unwrap();
         let (first, running) = queries.start(Work::User);
         assert!(queries.overlap(running).is_none());
+
+        // Another request is planning. The scan still sizes itself for
+        // one local job. Cancellation removes the opportunity to share.
+        let planning = admission.admit(None).await.unwrap();
+        assert_eq!(queries.running(), 1);
+        assert!(queries.overlap(running).is_some());
+        drop(planning);
+        assert!(queries.overlap(running).is_none());
+
+        // A queued request cannot reach the aggregate until the other
+        // finishes, so it should not make a solo job open an offer.
+        admission.resize(1, 1);
+        {
+            let mut waiting = std::pin::pin!(admission.admit(None));
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert_eq!(admission.snapshot().queued, 1);
+            assert!(queries.overlap(running).is_none());
+        }
+
+        // Preserve overlap of local jobs independent of server places.
         let (second, concurrent) = queries.start(Work::User);
         assert!(queries.overlap(concurrent).is_some());
         assert!(queries.overlap(running).is_none());

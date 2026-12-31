@@ -122,12 +122,13 @@ Setting `lakeserve.reuse.enabled = false` opts out in every mode. Verifying
 reuse or caching subplans also bypasses live sharing. The explicit `exact`,
 `compatible` and `observe` modes work even when result caching is off.
 
-The first query on an idle server takes the ordinary path. With two overlapping
-queries the second can offer an aggregate. A third query can join before output
-begins. Producers never wait for readers. A reader reserves space before it
-waits. It takes every partition from one completed aggregate or executes its own
-plan. The waiting deadline is 500 ms from the offer. A fallback can therefore
-add latency. No rows are kept for later requests by this feature.
+A query running alone skips matching. If a second request already holds an
+admission slot, the first query can offer its aggregate while the second is
+still planning. Another query can join until output begins. Producers never
+wait for readers. A reader reserves space before it waits. It takes every
+partition from one completed aggregate or executes its own plan. The waiting
+deadline is 500 ms from the offer. A fallback can therefore add latency.
+No rows are kept for later requests by this feature.
 
 In `auto`, an unmatched offer skips estimating output size. A potential
 reader estimates its identical aggregate outside the directory lock, then

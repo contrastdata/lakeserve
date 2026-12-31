@@ -772,6 +772,12 @@ impl Admission {
         self.inner.publish(&state);
     }
 
+    /// Requests that hold a place, including those still planning. A hint
+    /// for sharing work. Only the admission queue can grant a place.
+    pub fn running(&self) -> usize {
+        self.inner.counters.running.load(Ordering::Relaxed)
+    }
+
     /// What admission did and holds now.
     pub fn snapshot(&self) -> AdmissionSnapshot {
         let counters = &self.inner.counters;
@@ -783,7 +789,7 @@ impl Admission {
             refused_wait: counters.refused_wait.load(Ordering::Relaxed),
             refused_timeout: counters.refused_timeout.load(Ordering::Relaxed),
             refused_shed: counters.refused_shed.load(Ordering::Relaxed),
-            running: counters.running.load(Ordering::Relaxed),
+            running: self.running(),
             queued: counters.queued.load(Ordering::Relaxed),
             overloaded: counters.overloaded.load(Ordering::Relaxed),
         }

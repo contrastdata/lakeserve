@@ -729,6 +729,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `xpath` and the functions like it take an eighth of the CPU time for small documents, and a tenth
   to a fifth for one of 4 MB, with about half of the memory. They read a document in one pass.
 
+- On a server without workers, two overlapping reads can share an aggregate when the
+  second request already has an admission slot as the first starts execution. Previously
+  it took at least three overlapping reads to share an aggregate.
+
 - On a cluster, a worker computing several `min` or `max` values in one scan can skip
   Parquet reads once it has seen values the remaining files cannot improve on. Each worker
   estimates the savings from the files assigned to it.
