@@ -108,11 +108,15 @@ fn scanned_rows(
                         .any(|group| !matches!(group, RowGroupAccess::Scan))
                 })
                 || file.extensions.contains::<ParquetRowSelection>()
-                || file.extensions.contains::<DeferredParquetRowSelection>()
             {
                 return None;
             }
-            Some(sum.add(&file.statistics.as_ref()?.num_rows))
+            let rows = &file.statistics.as_ref()?.num_rows;
+            // The deletes that a scan applies when it opens the file leave at most its rows.
+            if file.extensions.contains::<DeferredParquetRowSelection>() {
+                return Some(sum.add(&rows.to_inexact()));
+            }
+            Some(sum.add(rows))
         },
     )?;
     Some(if config.file_source.filter().is_some() {
