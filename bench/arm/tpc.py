@@ -85,6 +85,8 @@ def main():
         queries = [(str(n), sql) for n, sql in workloads.tpch("{}", f"sf{scale}")]
     else:
         queries = [q for n in range(1, 100) for q in workloads.tpcds(os.environ["TPCDS"], n)]
+    if picked := os.environ.get("QUERIES", "").split():
+        queries = [(q, sql) for q, sql in queries if q in picked]
     tables = sorted(p.name for p in data.iterdir() if p.is_dir())
     times = {name: {q: [] for q, _ in queries} for name in arms}
     found = {name: {q: set() for q, _ in queries} for name in arms}
