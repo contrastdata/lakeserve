@@ -251,6 +251,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- After a grouping ran below an `ORDER BY` with a `LIMIT`, such as `SELECT k, count(*) AS n FROM t
+  GROUP BY k ORDER BY n DESC LIMIT 10`, later queries that join or group the result of the same
+  grouping are planned with all its groups. They were planned as if it had only the few that could
+  be among the first ten.
+
 - Large sorts under a small memory limit fail less often for memory that nothing counted. When the
   server took back what a sort had buffered, the sort went on to write thousands of small files and
   then read them all at once. It now waits until the memory taken from it is written, merges fewer
