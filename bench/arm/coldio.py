@@ -109,6 +109,13 @@ def main():
     # The columns that the queries read, as 192 writers of all 105 take more memory than the runner has.
     columns = ("WatchID, Title, timestamp_seconds(EventTime) AS EventTime, CounterID, ClientIP, RegionID, UserID, URL, Referer, "
                "IsRefresh, ResolutionWidth, AdvEngineID, SearchEngineID, SearchPhrase, MobilePhone, MobilePhoneModel")
+    if os.environ.get("ALL_COLUMNS"):
+        home = os.path.abspath("names")
+        os.makedirs(home)
+        server = Server(binary, home, "4", False)
+        kinds = {"EventTime": "timestamp_seconds(EventTime) AS EventTime", "EventDate": "date_add(DATE '1970-01-01', CAST(EventDate AS INT)) AS EventDate"}
+        columns = ", ".join(kinds.get(c["name"], c["name"]) for c in ask(f"SELECT * FROM parquet.`{data}/*.parquet` LIMIT 1")["columns"])
+        server.stop()
     load = f"CREATE TABLE hits USING iceberg AS SELECT {columns} FROM parquet.`{data}/*.parquet`"
     for slots in layouts:
         home = os.path.abspath(f"layout{slots}")
