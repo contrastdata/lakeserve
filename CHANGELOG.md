@@ -660,6 +660,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- `INSERT INTO t BY NAME REPLACE WHERE ...` matches the columns of the query by name, as in Spark.
+  Without `BY NAME` it still matches them by position.
+
 - On a cluster, a scan that an embedding server registers can take part in
   [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
   others to the keys of its build side. A filter of a small build now carries the keys
