@@ -10,11 +10,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        arm: [ICF, ICF1]
+        runner: [ubuntu-24.04]
+        arm: [LINK]
         include:
-          - { arm: ICF, units: 16 }
-          - { arm: ICF1, units: 1 }
+          - { arm: LINK, units: 16 }
     runs-on: ${{ matrix.runner }}
     container: 'amazonlinux:2023'
     timeout-minutes: 180
@@ -22,7 +21,7 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_FAST_RELEASE_CODEGEN_UNITS: ${{ matrix.units }}
     steps:
-      - run: dnf install -y clang lld cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel binutils time
+      - run: dnf install -y clang lld cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel binutils time zstd
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -33,11 +32,9 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          flags='-C link-arg=-Wl,--icf=all'
-          if [ "$(uname -m)" = aarch64 ]; then flags="$flags -C linker=clang -C link-arg=-fuse-ld=lld"; fi
-          export RUSTFLAGS="$flags"
-          time cargo build --locked --profile fast-release -p lakeserve
-          mkdir dist && cp target/fast-release/lakeserve dist/ && ls -l dist && size -A dist/lakeserve && readelf -p .comment dist/lakeserve
+          time cargo rustc --locked --profile fast-release -p lakeserve --bin lakeserve -- -C link-arg=-Wl,--reproduce=/tmp/link.tar
+          ls -l /tmp/link.tar target/fast-release/lakeserve
+          mkdir dist && cp target/fast-release/lakeserve dist/ && zstd -q -T0 -10 /tmp/link.tar -o dist/link.tar.zst && ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.runner }}-${{ matrix.arm }}
