@@ -402,13 +402,13 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
              condition,
          }| condition,
     );
+    // WHERE reads the columns of the lateral views too.
+    let plan = query_plan_with_lateral_views(plan, lateral_views)?;
     let plan = if let Some(condition) = condition {
         query_plan_with_filter(plan, condition)?
     } else {
         plan
     };
-
-    let plan = query_plan_with_lateral_views(plan, lateral_views)?;
 
     let projection = projection
         .into_items()
@@ -878,7 +878,7 @@ fn from_ast_table(
         }
         match &table {
             TableFactor::TableFunction { .. } => {
-                query_plan_with_lateral_table_factor(input, table, true)
+                query_plan_with_lateral_table_factor(input, table, false)
             }
             TableFactor::Query { .. } => {
                 query_plan_with_lateral_subquery(input, table, None, spec::JoinType::Cross)
@@ -1560,22 +1560,41 @@ fn query_plan_with_join(left: spec::QueryPlan, join: TableJoin) -> SqlResult<spe
         other: right,
         criteria,
     } = join;
+    if lateral.is_some() && natural.is_some() {
+        return Err(SqlError::unsupported(
+            "[UNSUPPORTED_FEATURE.LATERAL_NATURAL_JOIN] The feature is not supported: NATURAL join \
+             with LATERAL correlation.",
+        ));
+    }
     if lateral.is_some() {
         return match &right {
             TableFactor::TableFunction { .. } => {
-                if criteria.is_some() {
-                    return Err(SqlError::unsupported(
-                        "LATERAL table function with criteria",
-                    ));
-                }
                 let outer = match operator {
-                    None | Some(JoinOperator::Inner(_)) => false,
-                    Some(JoinOperator::LeftOuter(_, _))
-                    | Some(JoinOperator::Left(_))
-                    | Some(JoinOperator::Cross(_)) => true,
+                    None | Some(JoinOperator::Inner(_)) | Some(JoinOperator::Cross(_)) => false,
+                    Some(JoinOperator::LeftOuter(_, _)) | Some(JoinOperator::Left(_)) => true,
                     _ => return Err(SqlError::invalid("LATERAL JOIN operator")),
                 };
-                query_plan_with_lateral_table_factor(Some(left), right, outer)
+                match criteria {
+                    None => query_plan_with_lateral_table_factor(Some(left), right, outer),
+                    Some(JoinCriteria::On(_, condition)) if outer => {
+                        // The rows of the function are those of a subquery, of which the
+                        // condition keeps some.
+                        let right = query_plan_with_lateral_table_factor(None, right, false)?;
+                        Ok(spec::QueryPlan::new(spec::QueryNode::LateralJoin {
+                            left: Box::new(left),
+                            right: Box::new(right),
+                            join_condition: Some(from_ast_expression(condition)?),
+                            join_type: spec::JoinType::LeftOuter,
+                        }))
+                    }
+                    Some(JoinCriteria::On(_, condition)) => {
+                        let plan = query_plan_with_lateral_table_factor(Some(left), right, false)?;
+                        query_plan_with_filter(plan, condition)
+                    }
+                    Some(JoinCriteria::Using(..)) => {
+                        Err(SqlError::unsupported("LATERAL JOIN with USING"))
+                    }
+                }
             }
             TableFactor::Query { .. } => {
                 let join_type = match operator {

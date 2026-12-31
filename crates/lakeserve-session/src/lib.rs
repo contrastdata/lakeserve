@@ -63,6 +63,7 @@ mod tests {
     mod kept_plans;
     mod correlated_subqueries;
     mod lateral_joins;
+    mod lateral_views;
     mod listing_reads;
     mod local_drop;
     mod materialize_index;
