@@ -88,29 +88,137 @@ impl Preload {
 /// the code of the first queries would otherwise be read from the disk one page fault at a time,
 /// which slows short queries on network block storage. The file is read rather than advised:
 /// Linux reads at most a readahead window for each `WILLNEED`.
+///
+/// Most of a release's code runs for no usual query. `packaging/order-code.py` puts what does in
+/// one place, and only the rest of the file is read after the server has become ready.
 #[cfg(target_os = "linux")]
 pub(crate) fn preload_executable() -> Preload {
-    let preload = || {
-        use std::io::Read;
-        let mut file = std::fs::File::open("/proc/self/exe")?;
-        let mut buffer = vec![0; 1 << 20];
-        while file.read(&mut buffer)? > 0 {}
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let preload = move || {
+        let file = std::fs::File::open("/proc/self/exe")?;
+        let len = file.metadata()?.len();
+        let maps = std::fs::read_to_string("/proc/self/maps")?;
+        let rest = rarely_run_code(&maps, ordered_code());
+        for part in without(0..len, &rest) {
+            read_range(&file, part)?;
+        }
+        // Nobody may be waiting.
+        let _ = done.send(());
+        if !rest.is_empty() {
+            std::thread::sleep(PRELOAD_REST_AFTER);
+        }
+        for part in rest {
+            read_range(&file, part)?;
+        }
         Ok::<_, std::io::Error>(())
     };
-    let (done, finished) = tokio::sync::oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name("preload".to_string())
         .spawn(move || {
             if let Err(e) = preload() {
                 log::debug!("cannot preload the executable: {e}");
             }
-            // Nobody may be waiting.
-            let _ = done.send(());
         });
     if let Err(e) = spawned {
         log::debug!("cannot preload the executable: {e}");
     }
     Preload(Some(finished))
+}
+
+/// How long the code that hardly ever runs leaves the disk to the first queries.
+#[cfg(target_os = "linux")]
+const PRELOAD_REST_AFTER: Duration = Duration::from_secs(10);
+
+/// Ordered code closer together than this was not ordered: the linker put the two marks where
+/// the compiler had them.
+#[cfg(target_os = "linux")]
+const ORDERED_CODE_AT_LEAST: usize = 1 << 20;
+
+/// The first function of the code that `packaging/order-code.py` has the linker put together.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "C" fn lakeserve_ordered_code_begins() -> u32 {
+    std::hint::black_box(1)
+}
+
+/// The last function of the code that `packaging/order-code.py` has the linker put together. It
+/// differs from the first one, or the linker could fold the two.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "C" fn lakeserve_ordered_code_ends() -> u32 {
+    std::hint::black_box(2)
+}
+
+/// Where the code that usual queries run is in memory, if the linker put it together.
+#[cfg(target_os = "linux")]
+fn ordered_code() -> Option<std::ops::Range<usize>> {
+    let begins = std::hint::black_box(lakeserve_ordered_code_begins as extern "C" fn() -> u32);
+    let ends = std::hint::black_box(lakeserve_ordered_code_ends as extern "C" fn() -> u32);
+    let range = begins as usize..ends as usize;
+    (range.end.saturating_sub(range.start) >= ORDERED_CODE_AT_LEAST).then_some(range)
+}
+
+/// The parts of the executable's file with code outside of `ordered`, which is in one of the
+/// mappings that `maps`, the text of `/proc/self/maps`, lists.
+#[cfg(target_os = "linux")]
+fn rarely_run_code(
+    maps: &str,
+    ordered: Option<std::ops::Range<usize>>,
+) -> Vec<std::ops::Range<u64>> {
+    let Some(ordered) = ordered else {
+        return Vec::new();
+    };
+    let mapping = maps.lines().find_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let start = usize::from_str_radix(start, 16).ok()?;
+        let end = usize::from_str_radix(end, 16).ok()?;
+        let offset = u64::from_str_radix(fields.nth(1)?, 16).ok()?;
+        (start <= ordered.start && ordered.end <= end).then_some((start, end, offset))
+    });
+    let Some((start, end, offset)) = mapping else {
+        return Vec::new();
+    };
+    let at = |address: usize| offset + (address - start) as u64;
+    [at(start)..at(ordered.start), at(ordered.end)..at(end)]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// `whole` without `parts`, which are in order and do not overlap.
+#[cfg(target_os = "linux")]
+fn without(
+    whole: std::ops::Range<u64>,
+    parts: &[std::ops::Range<u64>],
+) -> Vec<std::ops::Range<u64>> {
+    let mut left = Vec::with_capacity(parts.len() + 1);
+    let mut from = whole.start;
+    for part in parts {
+        left.push(from..part.start);
+        from = part.end;
+    }
+    left.push(from..whole.end);
+    left.retain(|part| !part.is_empty());
+    left
+}
+
+/// Reads a part of a file, or what there is of it, for the page cache alone.
+#[cfg(target_os = "linux")]
+fn read_range(file: &std::fs::File, part: std::ops::Range<u64>) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut buffer = vec![0; 1 << 20];
+    let mut at = part.start;
+    while at < part.end {
+        let wanted = usize::try_from(part.end - at).map_or(buffer.len(), |n| n.min(buffer.len()));
+        match file.read_at(&mut buffer[..wanted], at)? {
+            0 => break,
+            read => at += read as u64,
+        }
+    }
+    Ok(())
 }
 
 /// Does nothing: macOS keeps executables in its unified buffer cache as it maps them.
@@ -586,6 +694,40 @@ mod tests {
     async fn the_executable_is_read_once_the_preload_finishes() {
         let finished = preload_executable().0.unwrap();
         assert_eq!(finished.await, Ok(()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn code_outside_of_the_ordered_part_is_read_last() {
+        let maps = "\
+55d0a0000000-55d0a2000000 r--p 00000000 08:01 42 /usr/bin/lakeserve
+55d0a2001000-55d0aa001000 r-xp 02000000 08:01 42 /usr/bin/lakeserve
+55d0aa002000-55d0aa100000 rw-p 0a000000 08:01 42 /usr/bin/lakeserve
+";
+        let ordered = 0x55d0_a300_1000..0x55d0_a500_1000;
+        let rest = rarely_run_code(maps, Some(ordered));
+        assert_eq!(rest, [0x200_0000..0x300_0000, 0x500_0000..0xa00_0000]);
+        assert_eq!(
+            without(0..0xa10_0000, &rest),
+            [
+                0..0x200_0000,
+                0x300_0000..0x500_0000,
+                0xa00_0000..0xa10_0000
+            ]
+        );
+        // At the very front of the code.
+        let rest = rarely_run_code(maps, Some(0x55d0_a200_1000..0x55d0_a300_1000));
+        assert_eq!(rest, [0x300_0000..0xa00_0000]);
+        // Not ordered, or not found: the whole file is read first.
+        assert!(rarely_run_code(maps, None).is_empty());
+        assert!(rarely_run_code(maps, Some(1..2)).is_empty());
+        assert_eq!(without(0..7, &[]), [0..7]);
+        // This test's own executable is not ordered, and its marks are two functions.
+        assert_eq!(ordered_code(), None);
+        assert_ne!(
+            lakeserve_ordered_code_begins(),
+            lakeserve_ordered_code_ends()
+        );
     }
 
     #[cfg(target_os = "linux")]
