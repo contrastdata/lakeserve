@@ -711,6 +711,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On nodes with many cores, exchanges between the stages of a query no longer make their inputs
+  wait for each other. A grouping by many keys that spent most of its time there took 1.1 s
+  rather than 5.7 s on 192 cores.
+
+- `NOT EXISTS`, `EXISTS`, `LEFT` and `FULL` joins whose build side is hashed mark the rows that
+  matched without a lock. One that few rows matched took 0.35 s rather than 3 s on 192 cores.
+
 - Tables with merge-on-read deletes are read faster. With 1% of the rows deleted, TPC-H takes 40%
   less time at scale 1 and 33% less at scale 10 with position delete files, and 31% and 25% less
   with deletion vectors. The rows that deletes leave of a file are a mask that its columns are
