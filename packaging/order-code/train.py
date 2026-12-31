@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
 """Runs the usual kinds of query on a lakeserve, for order-code.py to see which functions they call.
 
-Usage: train.py BINARY DATA   (from the repository root, by a Python with duckdb)
+Usage: train.py BINARY DATA   (from the repository root, by a Python with duckdb, pyspark-client and
+       psycopg)
 
 DATA is a directory of TPC-H tables as TABLE.parquet, as tpchgen-cli writes them, and of the larger
 large/lineitem and large/orders in several files each. The workload is TPC-H, a few statements of
 every other kind, and the common operations on a column of every type, in files that the server
-wrote and in one of another program.
+wrote and in one of another program. A part of it runs again on a cluster, from Spark Connect and
+PostgreSQL clients, and on files in a bucket.
 """
 
+import contextlib
+import functools
+import http.server
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import duckdb
@@ -121,11 +129,15 @@ def queries(tables):
     for sql in GENERIC:
         yield sql.format(**tables) if "{" in sql else sql
     for i in range(1, 23):
-        sql = (workloads.BENCH / "tpch" / "queries" / f"q{i}.sql").read_text()
-        sql = workloads.qualify(sql, "@{}@")
-        for name, table in tables.items():
-            sql = sql.replace(f"@{name}@", table)
-        yield sql
+        yield tpch(i, tables)
+
+
+def tpch(i, tables):
+    sql = (workloads.BENCH / "tpch" / "queries" / f"q{i}.sql").read_text()
+    sql = workloads.qualify(sql, "@{}@")
+    for name, table in tables.items():
+        sql = sql.replace(f"@{name}@", table)
+    return sql
 
 
 def in_memory(data, tables, files):
@@ -177,40 +189,230 @@ def in_a_directory(tables, files):
     yield "UPDATE made SET c11 = 'other' WHERE k = 8"
     yield "SELECT c11, count(*) FROM made WHERE k BETWEEN 3 AND 20 GROUP BY c11 ORDER BY 2 DESC LIMIT 5"
     yield from queries(tables)
+    yield from by_other_clients(tables, files)
     yield "DROP TABLE made"
 
 
-def serve(binary, arguments, settings, statements):
-    with tempfile.TemporaryDirectory() as home:
+def on_a_cluster(data):
+    """On a coordinator with two workers: Iceberg tables, which are read on the workers."""
+    yield "CREATE DATABASE tpch"
+    for file in sorted(data.glob("*.parquet")):
+        yield f"CREATE TABLE tpch.{file.stem} USING iceberg AS SELECT * FROM parquet.`{file}`"
+    # Of several files, so that their scans, joins and groups are spread over both workers.
+    for name in ("lineitem", "orders"):
+        yield f"CREATE TABLE tpch.large_{name} USING iceberg AS SELECT * FROM parquet.`{data}/large/{name}/*.parquet`"
+    yield "SHOW TABLES IN tpch"
+    yield "DESCRIBE tpch.orders"
+    tables = {file.stem: f"tpch.{file.stem}" for file in data.glob("*.parquet")}
+    yield from short_queries(tables)
+    yield from queries(tables)
+    large = {name: f"tpch.large_{name}" for name in ("lineitem", "orders")}
+    yield from queries({**tables, **large})
+    yield "INSERT INTO tpch.large_orders SELECT * FROM tpch.orders WHERE o_orderkey < 1000"
+    yield "DELETE FROM tpch.large_orders WHERE o_orderkey = 7"
+    yield "SELECT count(*), sum(o_totalprice) FROM tpch.large_orders"
+
+
+def short_queries(tables):
+    """What dashboards and applications ask of tables, beside reports."""
+    for sql in (
+        "SELECT * FROM {nation}",
+        "SELECT n_name, r_name FROM {nation} JOIN {region} ON n_regionkey = r_regionkey",
+        "SELECT n_regionkey, count(*) FROM {nation} GROUP BY n_regionkey ORDER BY 1",
+        "SELECT min(o_orderdate), max(o_orderdate) FROM {orders}",
+        "SELECT * FROM {orders} WHERE o_orderkey = 7",
+        "SELECT o_custkey, o_totalprice FROM {orders} WHERE o_orderkey IN (1, 7, 39) ORDER BY o_orderkey",
+        "SELECT count(*) FROM {lineitem} WHERE l_orderkey < 1000",
+    ):
+        yield sql.format(**tables)
+
+
+def in_a_bucket(data):
+    """On a server that reads files through S3's protocol."""
+    tables = {file.stem: f"parquet.`s3://training/{file.name}`" for file in data.glob("*.parquet")}
+    tables["orders"] = "parquet.`s3://training/large/orders/`"
+    yield from short_queries(tables)
+    for i in (1, 3, 6, 13):
+        yield tpch(i, tables)
+
+
+@contextlib.contextmanager
+def bucket(directory):
+    """The settings of a server that finds `directory` in S3 buckets of every name."""
+
+    class Bucket(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def do_HEAD(self):
+            self.do_GET()
+
+        def do_GET(self):
+            url = urllib.parse.urlsplit(self.path)
+            key = urllib.parse.unquote(url.path).lstrip("/").partition("/")[2]
+            if not key:
+                return self.list(dict(urllib.parse.parse_qsl(url.query)))
+            file = directory / key
+            if not file.is_file():
+                return self.answer(404, b"", {})
+            size, asked = file.stat().st_size, self.headers.get("Range")
+            first, end = 0, size
+            if asked:
+                low, _, high = asked.removeprefix("bytes=").partition("-")
+                first = int(low) if low else size - int(high)
+                end = min(int(high) + 1, size) if low and high else size
+            headers = {"ETag": '"1"', "Last-Modified": "Thu, 01 Jan 2026 00:00:00 GMT"}
+            if asked:
+                headers["Content-Range"] = f"bytes {first}-{end - 1}/{size}"
+            if self.command == "HEAD":
+                return self.answer(200, b"", {**headers, "Content-Length": size})
+            with open(file, "rb") as content:
+                content.seek(first)
+                self.answer(206 if asked else 200, content.read(end - first), headers)
+
+        def list(self, query):
+            prefix = query.get("prefix", "")
+            found = sorted(p for p in directory.rglob("*") if p.is_file())
+            found = [(str(p.relative_to(directory)), p.stat().st_size) for p in found]
+            items = "".join(
+                f"<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified>"
+                f"<ETag>&quot;1&quot;</ETag><Size>{size}</Size></Contents>"
+                for key, size in found
+                if key.startswith(prefix)
+            )
+            self.answer(200, f"<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>".encode(), {})
+
+        def answer(self, status, body, headers):
+            self.send_response(status)
+            for name, value in {"Content-Length": len(body), **headers}.items():
+                self.send_header(name, str(value))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield {
+            "AWS_ENDPOINT_URL": f"http://127.0.0.1:{server.server_port}",
+            "AWS_ALLOW_HTTP": "true",
+            "AWS_REGION": "us-east-1",
+            "AWS_ACCESS_KEY_ID": "training",
+            "AWS_SECRET_ACCESS_KEY": "training",
+        }
+    finally:
+        server.shutdown()
+
+
+def by_other_clients(tables, files):
+    """Asks a server as Spark and PostgreSQL clients do."""
+    yield from by_spark(tables, files)
+    yield from by_postgres()
+
+
+def by_spark(tables, files):
+    from pyspark.sql import SparkSession
+    from pyspark.sql import functions as f
+
+    spark = SparkSession.builder.remote(f"sc://{SPARK}").getOrCreate()
+    for sql in [*short_queries(tables), *(tpch(i, tables) for i in (1, 3, 5, 13, 18))]:
+        yield functools.partial(lambda sql: spark.sql(sql).collect(), sql)
+    orders = spark.sql(f"SELECT * FROM {tables['orders']}")
+    yield lambda: orders.printSchema()
+    yield lambda: orders.show(5)
+    yield lambda: orders.count()
+    yield lambda: orders.limit(1000).toPandas()
+    yield lambda: (
+        orders.filter(f.col("o_totalprice") > 1000)
+        .withColumn("month", f.date_trunc("month", "o_orderdate"))
+        .groupBy("month")
+        .agg(f.count("*").alias("n"), f.sum("o_totalprice"), f.avg("o_totalprice"))
+        .orderBy(f.desc("n"))
+        .collect()
+    )
+    yield lambda: orders.join(orders.select("o_orderkey", "o_clerk"), "o_orderkey").limit(10).collect()
+    yield lambda: orders.createOrReplaceTempView("some_orders")
+    yield lambda: spark.table("some_orders").select("o_orderstatus").distinct().collect()
+    yield lambda: spark.createDataFrame([(1, "a", 1.5), (2, "b", None)], ["i", "s", "d"]).collect()
+    yield lambda: spark.read.parquet(f"{files}/0-0.parquet").select("k", "c11").limit(10).collect()
+    yield lambda: spark.catalog.listTables()
+    yield lambda: spark.stop()
+
+
+def by_postgres():
+    import psycopg
+
+    with psycopg.connect(f"postgres://{POSTGRES}/default", autocommit=True) as connection:
+        typed_columns = ", ".join(f"c{i}" for i in range(len(TYPES)))
+        for sql in (
+            "SELECT 1",
+            "SELECT version()",
+            "SHOW server_version",
+            "SELECT n.nspname, c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'v') ORDER BY 1, 2",
+            "SELECT table_name, column_name, data_type FROM information_schema.columns ORDER BY 1, 2 LIMIT 20",
+            f"SELECT k, {typed_columns} FROM made LIMIT 100",
+            "SELECT c11, count(*) AS n, sum(c3), avg(c5) FROM made GROUP BY c11 ORDER BY n DESC",
+        ):
+            # Unprepared in the text format, and prepared in the binary one.
+            yield functools.partial(lambda sql: connection.execute(sql).fetchall(), sql)
+            yield functools.partial(
+                lambda sql: connection.cursor(binary=True).execute(sql, prepare=True).fetchall(), sql
+            )
+        yield lambda: connection.execute("SELECT count(*) FROM made WHERE k = %s AND c11 <> %s", (3, "x")).fetchall()
+
+
+def serve(binary, arguments, settings, statements, workers=0):
+    with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as started_nodes:
         env = dict(os.environ, HOME=home, **settings)
-        command = [binary, *(a.format(home=home) for a in arguments)]
-        with open(f"{home}/log", "w") as log:
-            server = subprocess.Popen(command + ["--http-address", HTTP], env=env, stdout=log, stderr=log)
+
+        def start(name, arguments):
+            command = [binary, *(a.format(home=home) for a in arguments)]
+            log = f"{home}/log-{name}"
+            with open(log, "w") as output:
+                node = subprocess.Popen(command, env=env, stdout=output, stderr=output)
+            started_nodes.callback(node.wait, 120)
+            started_nodes.callback(node.terminate)
+            return node, pathlib.Path(log)
+
+        if workers:
+            secret = pathlib.Path(home) / "secret"
+            secret.touch(0o600)
+            secret.write_text("of this training only, on a loopback address")
+            arguments = [*arguments, "--mesh-secret-file", str(secret), "--mesh-address", MESH]
+        server, log = start("server", [*arguments, "--http-address", HTTP])
         failed = asked = 0
-        try:
-            for _ in range(600):
-                if server.poll() is not None:
-                    sys.exit(f"the server stopped with {server.returncode}: {open(f'{home}/log').read()[-2000:]}")
+        for _ in range(600):
+            if server.poll() is not None:
+                sys.exit(f"the server stopped with {server.returncode}: {log.read_text()[-2000:]}")
+            try:
+                run("SELECT 1")
+                break
+            except (urllib.error.URLError, ConnectionError):
+                time.sleep(0.1)
+        for i in range(workers):
+            mesh = ["--coordinator", MESH, "--mesh-secret-file", str(secret), "--mesh-address", f"127.0.0.1:{25311 + i}"]
+            start(f"worker-{i}", ["worker", "--id", f"w{i}", *mesh])
+        for _ in range(600):
+            if len(re.findall("mesh worker .* registered", log.read_text())) >= workers:
+                break
+            time.sleep(0.1)
+        else:
+            sys.exit(f"the workers did not register: {log.read_text()[-2000:]}")
+        started = time.monotonic()
+        for statement in statements:
+            # Twice, as a repeated query takes other paths.
+            text = isinstance(statement, str)
+            for _ in range(2 if text and statement.startswith(("SELECT", "WITH")) else 1):
+                asked += 1
                 try:
-                    run("SELECT 1")
+                    run(statement) if text else statement()
+                except Exception as e:
+                    failed += 1
+                    why = e.read()[60:360] if isinstance(e, urllib.error.HTTPError) else str(e)[:300]
+                    print(f"FAILED {statement if text else asked}: {why!r}"[:600], flush=True)
                     break
-                except (urllib.error.URLError, ConnectionError):
-                    time.sleep(0.1)
-            started = time.monotonic()
-            for sql in statements:
-                # Twice, as a repeated query takes other paths.
-                for _ in range(2 if sql.startswith(("SELECT", "WITH")) else 1):
-                    asked += 1
-                    try:
-                        run(sql)
-                    except urllib.error.HTTPError as e:
-                        failed += 1
-                        print(f"FAILED {sql[:200]!r}: {e.read()[60:360]!r}", flush=True)
-                        break
-            print(f"{asked} statements in {time.monotonic() - started:.1f} s, {failed} failed", flush=True)
-        finally:
-            server.terminate()
-            server.wait(120)
+        print(f"{asked} statements in {time.monotonic() - started:.1f} s, {failed} failed", flush=True)
     return failed
 
 
@@ -223,6 +425,9 @@ def run(sql):
 
 
 HTTP = "127.0.0.1:25380"
+SPARK = "127.0.0.1:25302"
+POSTGRES = "127.0.0.1:25432"
+MESH = "127.0.0.1:25310"
 
 
 def main():
@@ -236,10 +441,19 @@ def main():
             # Queries over lineitem run in the background, as those over more than 1 GiB do.
             "LAKESERVE_ADMISSION__BACKGROUND_SCAN_BYTES": "10000000",
         }
-        arguments = ["coordinator", "--address", "127.0.0.1:25302"]
+        arguments = ["coordinator", "--address", SPARK]
         failed = serve(binary, arguments, settings, in_memory(data, tables, files))
-        arguments = ["start", "--data-dir", "{home}/data", "--address", "127.0.0.1:25302"]
-        failed += serve(binary, arguments, {}, in_a_directory(tables, files))
+        start = ["start", "--data-dir", "{home}/data", "--address", SPARK, "--pg-address", POSTGRES]
+        failed += serve(binary, start, {}, in_a_directory(tables, files))
+        with bucket(data) as settings:
+            failed += serve(binary, arguments, settings, in_a_bucket(data))
+        config = pathlib.Path(shared) / "cluster.toml"
+        config.write_text(
+            f'[catalog]\nlist = [{{ name = "local", type = "iceberg_local", warehouse = "file://{shared}/warehouse" }}]\n'
+            'default_catalog = "local"\n'
+        )
+        cluster = ["--config", str(config), *arguments]
+        failed += serve(binary, cluster, {}, on_a_cluster(data), workers=2)
     sys.exit(1 if failed else 0)
 
 
