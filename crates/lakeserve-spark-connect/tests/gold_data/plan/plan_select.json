@@ -42,7 +42,8 @@
                                     }
                                   }
                                 }
-                              ]
+                              ],
+                              "pipe": null
                             },
                             "planId": null
                           },
@@ -105,7 +106,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -116,7 +118,7 @@
       "input": "\nSELECT *\nFROM\nVALUES (1, 1), (2, 2)\nWATERMARK ts DELAY OF INTERVAL 10 seconds AS dst\nWHERE a > 1\n",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'ts'. SQLSTATE: 42601 (line 5, pos 10)\n\n== SQL ==\n\nSELECT *\nFROM\nVALUES (1, 1), (2, 2)\nWATERMARK ts DELAY OF INTERVAL 10 seconds AS dst\n----------^^^\nWHERE a > 1\n",
       "output": {
-        "failure": "invalid argument: found DELAY at 50:55 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found DELAY at 50:55 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
@@ -219,7 +221,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -301,7 +304,8 @@
                                     "metadata": null
                                   }
                                 }
-                              ]
+                              ],
+                              "pipe": null
                             },
                             "planId": null
                           },
@@ -364,7 +368,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -462,7 +467,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -503,7 +509,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -761,7 +768,8 @@
                                         "metadata": null
                                       }
                                     }
-                                  ]
+                                  ],
+                                  "pipe": null
                                 },
                                 "planId": null
                               },
@@ -789,7 +797,8 @@
                                 "isMetadataColumn": false
                               }
                             }
-                          ]
+                          ],
+                          "pipe": null
                         },
                         "planId": null
                       },
@@ -852,7 +861,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -869,7 +879,7 @@
     {
       "input": "SELECT * FROM (SELECT * FROM t CHANGES FROM VERSION 1 TO VERSION 5) sub",
       "output": {
-        "failure": "invalid argument: found FROM at 39:43 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', or ')'"
+        "failure": "invalid argument: found FROM at 39:43 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', or ')'"
       }
     },
     {
@@ -924,7 +934,8 @@
                             }
                           }
                         }
-                      ]
+                      ],
+                      "pipe": null
                     },
                     "planId": null
                   },
@@ -947,7 +958,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1013,7 +1025,8 @@
                             "metadata": null
                           }
                         }
-                      ]
+                      ],
+                      "pipe": null
                     },
                     "planId": null
                   },
@@ -1039,7 +1052,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1087,7 +1101,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1130,7 +1145,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1151,116 +1167,116 @@
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM SYSTEM_TIME '2026-01-01' TO SYSTEM_TIME '2026-02-01'",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM SYSTEM_VERSION 10 TO SYSTEM_VERSION 20",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM TIMESTAMP '2026-01-01'",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM TIMESTAMP '2026-01-01' EXCLUSIVE TO TIMESTAMP '2026-02-01' EXCLUSIVE",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM TIMESTAMP '2026-01-01' INCLUSIVE TO TIMESTAMP '2026-02-01' INCLUSIVE",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM TIMESTAMP '2026-01-01' TO TIMESTAMP '2026-02-01'",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION '5765898212649545898' TO VERSION '8439568982649545102'",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 EXCLUSIVE TO VERSION 20",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 EXCLUSIVE TO VERSION 20 EXCLUSIVE",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 INCLUSIVE TO VERSION 20 INCLUSIVE",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20 EXCLUSIVE",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20 WITH (computeUpdates = 'true')",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20 WITH (deduplicationMode = 'DROPCARRYOVERS')",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20 WITH (deduplicationMode = 'invalid')",
       "exception": "\n[INVALID_CDC_OPTION.INVALID_DEDUPLICATION_MODE] Invalid Change Data Capture (CDC) option. Invalid `deduplicationMode`: 'invalid'. Expected one of: none, dropCarryovers, netChanges. SQLSTATE: 42K03\n== SQL ==\nSELECT * FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20 WITH (deduplicationMode = 'invalid')",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20 WITH (deduplicationMode = 'netChanges')",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20 WITH (deduplicationMode = 'none')",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20 WITH (deduplicationMode = 'none', computeUpdates = 'true')",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM a.b.c CHANGES FROM VERSION 5",
       "output": {
-        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 28:32 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
@@ -1309,7 +1325,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1358,7 +1375,8 @@
                                       "orderBy": null
                                     }
                                   }
-                                ]
+                                ],
+                                "pipe": null
                               },
                               "planId": null
                             }
@@ -1387,7 +1405,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1448,7 +1467,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1501,7 +1521,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1554,7 +1575,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1607,7 +1629,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1656,7 +1679,8 @@
                                       "orderBy": null
                                     }
                                   }
-                                ]
+                                ],
+                                "pipe": null
                               },
                               "planId": null
                             }
@@ -1685,7 +1709,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1746,7 +1771,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1799,7 +1825,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1852,7 +1879,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1905,7 +1933,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -1954,7 +1983,8 @@
                                       "orderBy": null
                                     }
                                   }
-                                ]
+                                ],
+                                "pipe": null
                               },
                               "planId": null
                             }
@@ -1983,7 +2013,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2044,7 +2075,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2097,7 +2129,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2150,7 +2183,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2203,7 +2237,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2252,7 +2287,8 @@
                                       "orderBy": null
                                     }
                                   }
-                                ]
+                                ],
+                                "pipe": null
                               },
                               "planId": null
                             }
@@ -2281,7 +2317,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2349,7 +2386,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2402,7 +2440,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2455,7 +2494,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2517,7 +2557,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2579,7 +2620,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2589,7 +2631,7 @@
     {
       "input": "SELECT * FROM my_table CHANGES FROM VERSION 1",
       "output": {
-        "failure": "invalid argument: found FROM at 31:35 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 31:35 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
@@ -2648,7 +2690,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2718,7 +2761,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2776,7 +2820,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2838,7 +2883,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2900,7 +2946,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -2962,7 +3009,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3024,7 +3072,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3035,21 +3084,21 @@
       "input": "SELECT * FROM t CHANGES FROM TIMESTAMP '2026-01-01' TO TIMESTAMP (SELECT MAX(ts) FROM other_table)",
       "exception": "\n[INVALID_CDC_OPTION.INVALID_TIMESTAMP_EXPR] Invalid Change Data Capture (CDC) option. The timestamp expression for CDC queries must not contain subqueries. SQLSTATE: 42K03\n== SQL ==\nSELECT * FROM t CHANGES FROM TIMESTAMP '2026-01-01' TO TIMESTAMP (SELECT MAX(ts) FROM other_table)",
       "output": {
-        "failure": "invalid argument: found FROM at 24:28 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 24:28 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM t CHANGES FROM TIMESTAMP (SELECT MAX(ts) FROM other_table)",
       "exception": "\n[INVALID_CDC_OPTION.INVALID_TIMESTAMP_EXPR] Invalid Change Data Capture (CDC) option. The timestamp expression for CDC queries must not contain subqueries. SQLSTATE: 42K03\n== SQL ==\nSELECT * FROM t CHANGES FROM TIMESTAMP (SELECT MAX(ts) FROM other_table)",
       "output": {
-        "failure": "invalid argument: found FROM at 24:28 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 24:28 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "SELECT * FROM t CHANGES FROM TIMESTAMP col_name",
       "exception": "\nInvalid time travel spec: timestamp expression cannot refer to any columns.\n== SQL (line 1, position 15) ==\nSELECT * FROM t CHANGES FROM TIMESTAMP col_name\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "invalid argument: found FROM at 24:28 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 24:28 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
@@ -3093,7 +3142,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3141,7 +3191,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3192,7 +3243,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3235,7 +3287,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3262,7 +3315,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3326,7 +3380,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3383,7 +3438,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3440,7 +3496,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3504,7 +3561,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3561,7 +3619,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3611,7 +3670,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3654,7 +3714,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3704,7 +3765,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3747,7 +3809,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3797,7 +3860,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3840,7 +3904,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3883,7 +3948,8 @@
                     "orderBy": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3920,7 +3986,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -3966,7 +4033,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4003,7 +4071,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4013,7 +4082,7 @@
     {
       "input": "SELECT t.* FROM a.b.c CHANGES FROM VERSION 10 TO VERSION 20 AS t",
       "output": {
-        "failure": "invalid argument: found FROM at 30:34 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found FROM at 30:34 expected '(', 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
@@ -4075,7 +4144,8 @@
                             "metadata": null
                           }
                         }
-                      ]
+                      ],
+                      "pipe": null
                     },
                     "planId": null
                   },
@@ -4108,7 +4178,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4149,7 +4220,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4223,7 +4295,8 @@
                                   "orderBy": null
                                 }
                               }
-                            ]
+                            ],
+                            "pipe": null
                           },
                           "planId": null
                         }
@@ -4235,7 +4308,8 @@
                     "metadata": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4338,7 +4412,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4349,21 +4424,21 @@
       "input": "select *\nfrom t\nlateral view explode(x) expl\npivot (\n  sum(x)\n  FOR y IN ('a', 'b')\n)",
       "exception": "\n[NOT_ALLOWED_IN_FROM.LATERAL_WITH_PIVOT] Not allowed in the FROM clause: LATERAL together with PIVOT. SQLSTATE: 42601\n== SQL (line 2, position 1) ==\nfrom t\n^^^^^^\nlateral view explode(x) expl\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^\npivot (\n^^^^^^^\n  sum(x)\n^^^^^^^^\n  FOR y IN ('a', 'b')\n^^^^^^^^^^^^^^^^^^^^^\n)\n^\n",
       "output": {
-        "failure": "invalid argument: found ( at 51:52 expected ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found ( at 51:52 expected ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "select *\nfrom t\nlateral view explode(x) expl\npivot (\n  sum(x)\n  FOR y IN ('a', 'b')\n)\nunpivot (\n  val FOR y IN (x)\n)",
       "exception": "\n[NOT_ALLOWED_IN_FROM.UNPIVOT_WITH_PIVOT] Not allowed in the FROM clause: UNPIVOT together with PIVOT. SQLSTATE: 42601\n== SQL (line 2, position 1) ==\nfrom t\n^^^^^^\nlateral view explode(x) expl\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^\npivot (\n^^^^^^^\n  sum(x)\n^^^^^^^^\n  FOR y IN ('a', 'b')\n^^^^^^^^^^^^^^^^^^^^^\n)\n^\nunpivot (\n^^^^^^^^^\n  val FOR y IN (x)\n^^^^^^^^^^^^^^^^^^\n)\n^\n",
       "output": {
-        "failure": "invalid argument: found ( at 51:52 expected ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found ( at 51:52 expected ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
       "input": "select *\nfrom t\nlateral view explode(x) expl\nunpivot (\n  val FOR y IN (x)\n)",
       "exception": "\n[NOT_ALLOWED_IN_FROM.LATERAL_WITH_UNPIVOT] Not allowed in the FROM clause: LATERAL together with UNPIVOT. SQLSTATE: 42601\n== SQL (line 2, position 1) ==\nfrom t\n^^^^^^\nlateral view explode(x) expl\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nunpivot (\n^^^^^^^^^\n  val FOR y IN (x)\n^^^^^^^^^^^^^^^^^^\n)\n^\n",
       "output": {
-        "failure": "invalid argument: found ( at 53:54 expected ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "invalid argument: found ( at 53:54 expected ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
       }
     },
     {
@@ -4400,7 +4475,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4410,7 +4486,7 @@
     {
       "input": "select * from (from a select * select *)",
       "output": {
-        "failure": "invalid argument: found select at 31:37 expected 'EXCEPT', '.', '[', '::', 'COLLATE', 'ESCAPE', 'IS', 'NOT', 'IN', '*', '/', '%', 'DIV', '+', '-', '||', '>>>', '>>', '<<', '&', '^', '|', '!=', '!>', '!<', '==', '=', '>=', '>', '<=>', '<=', '<>', '<', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'AND', 'OR', 'AS', identifier, '(', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'MINUS', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', or ')'"
+        "failure": "invalid argument: found select at 31:37 expected 'EXCEPT', '.', '[', '::', 'COLLATE', 'ESCAPE', 'IS', 'NOT', 'IN', '*', '/', '%', 'DIV', '+', '-', '||', '>>>', '>>', '<<', '&', '^', '|', '!=', '!>', '!<', '==', '=', '>=', '>', '<=>', '<=', '<>', '<', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'AND', 'OR', 'AS', identifier, '(', ',', 'LATERAL', 'WHERE', 'GROUP', 'HAVING', 'INTERSECT', 'UNION', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', or ')'"
       }
     },
     {
@@ -4469,7 +4545,8 @@
                                     }
                                   }
                                 }
-                              ]
+                              ],
+                              "pipe": null
                             },
                             "planId": null
                           },
@@ -4515,7 +4592,8 @@
                                 }
                               }
                             }
-                          ]
+                          ],
+                          "pipe": null
                         },
                         "planId": null
                       },
@@ -4543,7 +4621,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4584,7 +4663,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4634,7 +4714,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4675,7 +4756,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4716,7 +4798,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4786,7 +4869,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4850,7 +4934,8 @@
                                           }
                                         }
                                       }
-                                    ]
+                                    ],
+                                    "pipe": null
                                   },
                                   "planId": null
                                 }
@@ -4880,7 +4965,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -4948,7 +5034,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5013,7 +5100,8 @@
                                           }
                                         }
                                       }
-                                    ]
+                                    ],
+                                    "pipe": null
                                   },
                                   "planId": null
                                 }
@@ -5043,7 +5131,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5141,7 +5230,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5225,7 +5315,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5299,7 +5390,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5351,7 +5443,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5404,7 +5497,8 @@
                                         }
                                       }
                                     }
-                                  ]
+                                  ],
+                                  "pipe": null
                                 },
                                 "planId": null
                               }
@@ -5434,7 +5528,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5475,7 +5570,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5524,7 +5620,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5565,7 +5662,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5616,7 +5714,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5657,7 +5756,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5718,7 +5818,8 @@
                                 }
                               }
                             }
-                          ]
+                          ],
+                          "pipe": null
                         },
                         "planId": null
                       },
@@ -5746,7 +5847,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5808,7 +5910,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5870,7 +5973,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -5932,7 +6036,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6002,7 +6107,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6077,7 +6183,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6146,7 +6253,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6189,7 +6297,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -6243,7 +6352,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -6346,7 +6456,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6408,7 +6519,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6477,7 +6589,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6541,7 +6654,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6603,7 +6717,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6686,7 +6801,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6769,7 +6885,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6831,7 +6948,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6893,7 +7011,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -6964,7 +7083,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7021,7 +7141,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7093,7 +7214,8 @@
                                       "isMetadataColumn": false
                                     }
                                   }
-                                ]
+                                ],
+                                "pipe": null
                               },
                               "planId": null
                             }
@@ -7126,7 +7248,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7169,7 +7292,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -7230,7 +7354,8 @@
                             }
                           }
                         }
-                      ]
+                      ],
+                      "pipe": null
                     },
                     "planId": null
                   },
@@ -7284,7 +7409,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7311,7 +7437,8 @@
                     }
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7349,7 +7476,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7387,7 +7515,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7434,7 +7563,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7515,7 +7645,8 @@
                   "orderBy": null
                 }
               },
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }
@@ -7599,7 +7730,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7683,7 +7815,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7767,7 +7900,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7814,7 +7948,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7861,7 +7996,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7899,7 +8035,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7946,7 +8083,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -7983,7 +8121,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -8056,7 +8195,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -8093,7 +8233,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -8142,7 +8283,8 @@
                         "isMetadataColumn": false
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -8185,7 +8327,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -8222,7 +8365,8 @@
                     "metadata": null
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -8259,7 +8403,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -8296,7 +8441,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -8340,7 +8486,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }
@@ -8384,7 +8531,8 @@
                     "isMetadataColumn": false
                   }
                 }
-              ]
+              ],
+              "pipe": null
             },
             "planId": null
           }

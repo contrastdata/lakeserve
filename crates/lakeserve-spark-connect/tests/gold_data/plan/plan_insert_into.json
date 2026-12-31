@@ -42,7 +42,8 @@
                                     }
                                   }
                                 }
-                              ]
+                              ],
+                              "pipe": null
                             },
                             "planId": null
                           },
@@ -137,7 +138,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -193,7 +195,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },

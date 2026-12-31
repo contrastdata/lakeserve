@@ -113,11 +113,18 @@ impl PlanResolver<'_> {
             aggregate: projections,
             having,
             with_grouping_expressions,
+            is_pipe,
         } = aggregate;
 
         let input = self
             .resolve_query_plan_with_hidden_fields(*input, state)
             .await?;
+        let key_count = grouping.len();
+        let (grouping, projections) = if is_pipe {
+            self.pipe_aggregate_keys(&input, grouping, projections, state)?
+        } else {
+            (grouping, projections)
+        };
         let schema = input.schema();
         let mut scope = state.enter_aggregate_subquery_scope();
         let state = scope.state();
@@ -211,6 +218,9 @@ impl PlanResolver<'_> {
         } else {
             (input, projections)
         };
+        if is_pipe {
+            Self::check_pipe_aggregates(projections.get(key_count..).unwrap_or_default())?;
+        }
         let grouping = if infer_grouping {
             grouping
         } else {
@@ -284,6 +294,92 @@ impl PlanResolver<'_> {
             with_grouping_expressions,
             state,
         )
+    }
+
+    /// The grouping expressions of a `|> AGGREGATE` and its columns, of which they are the first. A
+    /// number is the position of a column of the input.
+    fn pipe_aggregate_keys(
+        &self,
+        input: &LogicalPlan,
+        mut grouping: Vec<spec::Expr>,
+        mut projections: Vec<spec::Expr>,
+        state: &PlanResolverState,
+    ) -> PlanResult<(Vec<spec::Expr>, Vec<spec::Expr>)> {
+        let unsupported = |case: &str| {
+            PlanError::unsupported(format!(
+                "[UNSUPPORTED_FEATURE.PIPE_OPERATOR_AGGREGATE_UNSUPPORTED_CASE] The SQL pipe operator syntax with aggregation (using |> AGGREGATE) does not support {case}."
+            ))
+        };
+        let only_key = grouping.len() == 1;
+        let columns = input
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| state.get_field_info(field.name()))
+            .filter(|field| !field.as_ref().is_ok_and(|field| field.is_hidden()))
+            .map(|field| Ok(field?.name().to_string()))
+            .collect::<PlanResult<Vec<_>>>()?;
+        for (key, projection) in grouping.iter_mut().zip(&mut projections) {
+            match key {
+                spec::Expr::UnresolvedAttribute { name, .. }
+                    if only_key
+                        && matches!(name.parts(), [name] if name.as_ref().eq_ignore_ascii_case("all")) =>
+                {
+                    return Err(unsupported("GROUP BY ALL"));
+                }
+                spec::Expr::Rollup(_) => return Err(unsupported("GROUP BY ROLLUP")),
+                spec::Expr::Cube(_) => return Err(unsupported("GROUP BY CUBE")),
+                spec::Expr::GroupingSets(_) => return Err(unsupported("GROUPING SETS")),
+                spec::Expr::Literal(spec::Literal::Int32 {
+                    value: Some(position),
+                }) if self.config.group_by_ordinal => {
+                    let position = *position;
+                    let name = usize::try_from(position)
+                        .ok()
+                        .and_then(|position| columns.get(position.checked_sub(1)?))
+                        .ok_or_else(|| {
+                            PlanError::AnalysisError(format!(
+                                "[GROUP_BY_POS_OUT_OF_RANGE] GROUP BY position {position} is not in select list (valid range is [1, {}]).",
+                                columns.len()
+                            ))
+                        })?;
+                    let column = spec::Expr::UnresolvedAttribute {
+                        name: spec::ObjectName::bare(name.as_str()),
+                        plan_id: None,
+                        is_metadata_column: false,
+                    };
+                    *projection = match std::mem::replace(projection, column.clone()) {
+                        spec::Expr::Alias { name, metadata, .. } => spec::Expr::Alias {
+                            expr: Box::new(column.clone()),
+                            name,
+                            metadata,
+                        },
+                        _ => column.clone(),
+                    };
+                    *key = column;
+                }
+                _ => {}
+            }
+        }
+        Ok((grouping, projections))
+    }
+
+    /// Fails for an expression of `|> AGGREGATE` with no aggregate function, or with a window.
+    fn check_pipe_aggregates(projections: &[NamedExpr]) -> PlanResult<()> {
+        for NamedExpr { name, expr, .. } in projections {
+            let name = name.join(", ");
+            if expr.exists(|expr| Ok(matches!(expr, Expr::WindowFunction(_))))? {
+                return Err(PlanError::unsupported(format!(
+                    "[UNSUPPORTED_FEATURE.PIPE_OPERATOR_AGGREGATE_UNSUPPORTED_CASE] The SQL pipe operator syntax with aggregation (using |> AGGREGATE) does not support window functions; please update the query to move the window functions to a subsequent |> SELECT operator instead: {name}."
+                )));
+            }
+            if find_aggregate_exprs(std::slice::from_ref(expr)).is_empty() {
+                return Err(PlanError::AnalysisError(format!(
+                    "[PIPE_OPERATOR_AGGREGATE_EXPRESSION_CONTAINS_NO_AGGREGATE_FUNCTION] Non-grouping expression {name} is provided as an argument to the |> AGGREGATE pipe operator but does not contain any aggregate function; please update it to include an aggregate function and then retry the query again."
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `exprs` with each integer literal in place of a grouping expression, also one of a

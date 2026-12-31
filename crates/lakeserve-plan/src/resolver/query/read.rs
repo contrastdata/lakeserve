@@ -690,7 +690,8 @@ impl PlanResolver<'_> {
                 filter: None,
                 order_by: None,
             });
-            self.resolve_query_project(None, vec![expr], state).await
+            self.resolve_query_project(None, vec![expr], None, state)
+                .await
         } else if !named_arguments.is_empty() {
             Err(PlanError::analysis(format!(
                 "[NAMED_PARAMETERS_NOT_SUPPORTED] Named parameters are not supported for function `{function_name}`; please retry the query with positional arguments to the function call instead."

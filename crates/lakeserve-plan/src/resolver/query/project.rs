@@ -37,13 +37,16 @@ impl PlanResolver<'_> {
         &self,
         input: Option<spec::QueryPlan>,
         expr: Vec<spec::Expr>,
+        pipe: Option<spec::PipeClause>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let input = match input {
             Some(x) => self.resolve_query_plan_with_hidden_fields(x, state).await?,
             None => self.resolve_query_empty(true)?,
         };
-        let (input, expr) = self.resolve_projection_list(input, expr, state).await?;
+        let (input, expr) = self
+            .resolve_projection_list(input, expr, pipe, state)
+            .await?;
         let (input, expr) = self.rewrite_wildcard(input, expr, state)?;
         let (input, expr) = self.rewrite_projection::<MonotonicIdRewriter>(input, expr, state)?;
         let (input, expr) =
@@ -77,6 +80,7 @@ impl PlanResolver<'_> {
         &self,
         mut input: LogicalPlan,
         expressions: Vec<spec::Expr>,
+        pipe: Option<spec::PipeClause>,
         state: &mut PlanResolverState,
     ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
         let LateralExpressions {
@@ -90,15 +94,23 @@ impl PlanResolver<'_> {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| PlanError::internal("unexpected deferred projection"))?;
+        let aggregates = |expressions: &[NamedExpr]| {
+            let expressions = expressions.iter().map(|named| named.expr.clone());
+            datafusion_expr::utils::find_aggregate_exprs(&expressions.collect::<Vec<_>>())
+        };
+        if let Some(clause) = pipe
+            && let Some(Expr::AggregateFunction(aggregate)) = aggregates(&expressions).first()
+        {
+            return Err(PlanError::AnalysisError(format!(
+                "[PIPE_OPERATOR_CONTAINS_AGGREGATE_FUNCTION] The aggregate function {} is not allowed when using the pipe operator |> {} clause; please use the pipe operator |> AGGREGATE clause instead.",
+                aggregate.func.name(),
+                clause.name()
+            )));
+        }
         if columns.is_empty() {
             return Ok((input, expressions));
         }
-        let aggregates = datafusion_expr::utils::find_aggregate_exprs(
-            &expressions
-                .iter()
-                .map(|named| named.expr.clone())
-                .collect::<Vec<_>>(),
-        );
+        let aggregates = aggregates(&expressions);
         // Resolve once: resolving a scalar subquery again gives its fields new
         // identities, so its enclosing aggregate would no longer match here.
         if !aggregates.is_empty() {

@@ -1,9 +1,9 @@
-use chumsky::Parser;
 use chumsky::extra::ParserExtra;
 use chumsky::input::{Input, ValueInput};
 use chumsky::label::LabelError;
 use chumsky::pratt::{infix, left};
 use chumsky::prelude::choice;
+use chumsky::{IterParser, Parser};
 use either::Either;
 use lakeserve_sql_macro::{TreeParser, TreeSyntax, TreeText};
 
@@ -14,16 +14,18 @@ use crate::ast::identifier::{
     Ident, ObjectName, column_ident, object_name, table_ident, watermark_ident,
 };
 use crate::ast::keywords::{
-    All, Anti, As, Bernoulli, Bucket, By, Cluster, Cross, Cube, Delay, Distinct, Distribute,
-    Except, Exclude, For, Format, From, Full, Group, Grouping, Having, Identifier, In, Include,
+    Aggregate, All, Anti, As, Bernoulli, Bucket, By, Cluster, Cross, Cube, Delay, Distinct, Distribute,
+    Drop, Except, Exclude, Extend, For, Format, From, Full, Group, Grouping, Having, Identifier, In, Include,
     Inner, Intersect, Join, Lateral, Left, Level, Limit, Max, Minus, Name, Natural, Nulls, Of,
     Offset, On, Order, Out, Outer, Partition, Percent, Pivot, Recordreader, Recordwriter,
-    Recursion, Recursive, Repeatable, Right, Rollup, Row, Rows, Select, Semi, Sets, Sort, System,
+    Recursion, Recursive, Repeatable, Right, Rollup, Row, Rows, Select, Semi, Set, Sets, Sort, System,
     SystemTime, SystemVersion, Table, Tablesample, Timestamp, Transform, Union, Unpivot, Using,
     Values, Version, View, Watermark, Where, Window, With,
 };
 use crate::ast::literal::{IntegerLiteral, StringLiteral};
-use crate::ast::operator::{Comma, HintEnd, HintStart, LeftParenthesis, RightParenthesis};
+use crate::ast::operator::{
+    Comma, Equals, HintEnd, HintStart, LeftParenthesis, Pipe, RightParenthesis,
+};
 use crate::ast::statement::RowFormat;
 use crate::combinator::{boxed, compose, either_or, sequence, unit};
 use crate::common::Sequence;
@@ -39,8 +41,92 @@ pub struct Query {
     pub with: Option<WithClause>,
     #[parser(function = |(q, e, t), o| boxed(compose((q, e, t), o)))]
     pub body: Box<QueryBody>,
+    #[parser(function = |(q, e, t), o| unit(o).then(compose((q, e, t), o)).repeated().collect())]
+    pub pipes: Vec<(Pipe, PipeOperator)>,
     #[parser(function = |(_, e, _), o| compose(e, o))]
     pub modifiers: Vec<QueryModifier>,
+}
+
+/// What follows a `|>`: an operator on the rows of the query before it.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Query, Expr, TableWithJoins)")]
+pub enum PipeOperator {
+    Select(
+        #[parser(function = |(_, e, _), o| boxed(compose(e, o)))] Box<SelectClause>,
+        #[parser(function = |(_, e, _), o| compose(e, o).or_not())] Option<WindowClause>,
+    ),
+    Extend(
+        Extend,
+        #[parser(function = |(_, e, _), o| sequence(compose((e, column_ident(o)), o), unit(o)))]
+        Sequence<NamedExpr, Comma>,
+    ),
+    Set(
+        Set,
+        #[parser(function = |(_, e, _), o| sequence(compose(e, o), unit(o)))]
+        Sequence<PipeAssignment, Comma>,
+    ),
+    Drop(Drop, Sequence<Ident, Comma>),
+    As(As, Ident),
+    Where(#[parser(function = |(_, e, _), o| compose(e, o))] WhereClause),
+    Pivot(#[parser(function = |(_, e, _), o| boxed(compose(e, o)))] Box<PivotClause>),
+    Unpivot(#[parser(function = |_, o| boxed(unit(o)))] Box<UnpivotClause>),
+    Sample(#[parser(function = |(_, e, _), o| boxed(compose(e, o)))] Box<TableSampleClause>),
+    Join(#[parser(function = |(q, e, t), o| boxed(compose((q, e, t), o)))] Box<TableJoin>),
+    SetOperation(
+        SetOperator,
+        Option<SetQuantifier>,
+        #[parser(function = |(q, e, t), o| boxed(compose((q, e, t), o)))] Box<QueryTerm>,
+    ),
+    /// `AGGREGATE GROUP BY ...`
+    GroupBy(
+        Aggregate,
+        #[parser(function = |(_, e, _), o| compose(e, o))] PipeGroupByClause,
+    ),
+    Aggregate(
+        Aggregate,
+        #[parser(function = |(_, e, _), o| sequence(compose((e, column_ident(o)), o), unit(o)))]
+        Sequence<NamedExpr, Comma>,
+        #[parser(function = |(_, e, _), o| compose(e, o).or_not())] Option<PipeGroupByClause>,
+    ),
+    Modifiers(#[parser(function = |(_, e, _), o| boxed(compose(e, o)))] Box<PipeModifiers>),
+}
+
+/// `column = value` of `|> SET`.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "Expr")]
+pub struct PipeAssignment {
+    pub column: ObjectName,
+    pub equals: Equals,
+    #[parser(function = |e, _| e)]
+    pub value: Expr,
+}
+
+/// `GROUP BY`, whose expressions `|> AGGREGATE` can name.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "Expr")]
+pub struct PipeGroupByClause {
+    pub group_by: (Group, By),
+    #[parser(function = |e, o| sequence(compose((e, column_ident(o)), o), unit(o)))]
+    pub expressions: Sequence<NamedExpr, Comma>,
+}
+
+/// The clauses after a query that a `|>` can have, in Spark's order: another of the same after them
+/// is one of the whole query.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "Expr")]
+pub struct PipeModifiers {
+    #[parser(function = |e, o| compose(e, o).or_not())]
+    pub order_by: Option<OrderByClause>,
+    #[parser(function = |e, o| compose(e, o).or_not())]
+    pub cluster_by: Option<ClusterByClause>,
+    #[parser(function = |e, o| compose(e, o).or_not())]
+    pub distribute_by: Option<DistributeByClause>,
+    #[parser(function = |e, o| compose(e, o).or_not())]
+    pub sort_by: Option<SortByClause>,
+    #[parser(function = |e, o| compose(e, o).or_not())]
+    pub limit: Option<LimitClause>,
+    #[parser(function = |e, o| compose(e, o).or_not())]
+    pub offset: Option<OffsetClause>,
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
