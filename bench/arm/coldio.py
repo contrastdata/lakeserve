@@ -102,7 +102,16 @@ def main():
             server = Server(binary, os.path.abspath(f"layout{l}"), p, True)
             time.sleep(1)
             tries = []
+            tracer = None
+            if r == 0 and os.environ.get("TRACE"):
+                tracer = subprocess.Popen(["sudo", "bpftrace", "-e", "tracepoint:block:block_rq_issue { @kb[comm] = hist(args.bytes / 1024); @reads[comm] = count(); }"],
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                time.sleep(4)
             for _ in range(3):
+                if tracer and tries:
+                    sh("sudo pkill -INT bpftrace")
+                    print(f"trace {l} {p} {q}\n" + tracer.communicate()[0], flush=True)
+                    tracer = None
                 a, begun = disk(), time.perf_counter()
                 ask(lines[q].replace("SELECT *", "SELECT URL, EventTime"))
                 took, b = time.perf_counter() - begun, disk()
