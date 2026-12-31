@@ -152,8 +152,7 @@ impl CatalogManager {
         view: &str,
         options: CreateTemporaryViewOptions,
     ) -> CatalogResult<()> {
-        self.global_temporary_views
-            .create_view(view.to_string(), options)
+        self.global_temporary_views.create_view(view, options)
     }
 
     pub async fn create_temporary_view(
@@ -161,7 +160,7 @@ impl CatalogManager {
         view: &str,
         options: CreateTemporaryViewOptions,
     ) -> CatalogResult<()> {
-        self.temporary_views.create_view(view.to_string(), options)
+        self.temporary_views.create_view(view, options)
     }
 
     pub async fn get_global_temporary_view(&self, name: &str) -> CatalogResult<TableStatus> {

@@ -274,7 +274,14 @@ impl CatalogManagerState {
     pub fn is_global_temporary_view_database<T: AsRef<str>>(&self, reference: &[T]) -> bool {
         match reference {
             [] => false,
-            x => self.global_temporary_database == x,
+            x => {
+                let database = Vec::<String>::from(self.global_temporary_database.clone());
+                database.len() == x.len()
+                    && database
+                        .iter()
+                        .zip(x)
+                        .all(|(name, part)| name.eq_ignore_ascii_case(part.as_ref()))
+            }
         }
     }
 

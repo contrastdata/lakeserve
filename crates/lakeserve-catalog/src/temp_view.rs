@@ -41,6 +41,7 @@ impl TemporaryView {
 
 #[derive(Debug)]
 pub struct TemporaryViewManager {
+    /// The views by name in lower case, as Spark keeps them: names differ in more than case.
     views: RwLock<HashMap<String, Arc<TemporaryView>>>,
 }
 
@@ -71,9 +72,10 @@ impl TemporaryViewManager {
 
     pub fn create_view(
         &self,
-        name: String,
+        name: &str,
         options: CreateTemporaryViewOptions,
     ) -> CatalogResult<()> {
+        let name = name.to_lowercase();
         let CreateTemporaryViewOptions {
             input,
             columns,
@@ -90,7 +92,7 @@ impl TemporaryViewManager {
             } else if !replace {
                 return Err(CatalogError::AlreadyExists(
                     CatalogObject::TemporaryView,
-                    name.clone(),
+                    name,
                 ));
             }
         }
@@ -142,19 +144,18 @@ impl TemporaryViewManager {
 
     pub fn drop_view(&self, name: &str, if_exists: bool) -> CatalogResult<()> {
         let mut views = self.write()?;
-        if !views.contains_key(name) && !if_exists {
+        if views.remove(&name.to_lowercase()).is_none() && !if_exists {
             return Err(CatalogError::NotFound(
                 CatalogObject::TemporaryView,
                 name.to_string(),
             ));
         }
-        views.remove(name);
         Ok(())
     }
 
     pub fn get_view(&self, name: &str) -> CatalogResult<Arc<TemporaryView>> {
         let views = self.read()?;
-        let view = views.get(name).ok_or_else(|| {
+        let view = views.get(&name.to_lowercase()).ok_or_else(|| {
             CatalogError::NotFound(CatalogObject::TemporaryView, name.to_string())
         })?;
         Ok(Arc::clone(view))
