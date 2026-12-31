@@ -713,7 +713,7 @@ impl AdmittedGroups {
         if let Some(full) = self.full.get() {
             return Ok(Self::members(full, rows));
         }
-        let all = || BooleanArray::from(vec![true; rows.num_rows()]);
+        let all = || BooleanArray::from(BooleanBuffer::new_set(rows.num_rows()));
         if self.passes_all() {
             return Ok(all());
         }
@@ -727,6 +727,8 @@ impl AdmittedGroups {
         // Another partition may have admitted the last group, or let every row pass, while this
         // one waited.
         if let Some(full) = self.full.get() {
+            // The final set is immutable. Other partitions can look up their rows too.
+            drop(filling);
             return Ok(Self::members(full, rows));
         }
         if self.passes_all() {
@@ -740,26 +742,35 @@ impl AdmittedGroups {
             return Ok(all());
         }
         let packed = self.pack(columns)?;
-        let mut admitted = Vec::with_capacity(rows.num_rows());
-        let mut members = 0;
+        // Every row up to and including the last new group passes. Only the
+        // remaining rows need a membership test, and the set can no longer grow.
+        let mut prefix = rows.num_rows();
         for (index, row) in rows.iter().enumerate() {
             let key = row.as_ref();
-            let member = known.contains(key)
-                || filling.keys.contains(key)
-                || (filling.keys.len() < self.limit && {
-                    filling.keys.insert(key.into());
-                    if let Some(packed) = &packed {
-                        filling.packed.insert(packed[index]);
-                    }
-                    self.record_values(&mut filling, columns, index)?;
-                    true
-                });
-            if member && !known.contains(key) {
-                known.insert(key.into());
+            if known.contains(key) {
+                continue;
             }
-            members += usize::from(member);
-            admitted.push(member);
+            if !filling.keys.contains(key) {
+                self.record_values(&mut filling, columns, index)?;
+                filling.keys.insert(key.into());
+                if let Some(packed) = &packed {
+                    filling.packed.insert(packed[index]);
+                }
+                if filling.keys.len() == self.limit {
+                    prefix = index + 1;
+                    break;
+                }
+            }
+            known.insert(key.into());
         }
+        let admitted = if prefix == rows.num_rows() {
+            BooleanBuffer::new_set(prefix)
+        } else {
+            BooleanBuffer::collect_bool(rows.num_rows(), |index| {
+                index < prefix || filling.keys.contains(rows.row(index).as_ref())
+            })
+        };
+        let members = admitted.count_set_bits();
         let admitted_rows = self.admitted_rows.fetch_add(members, Ordering::Relaxed) + members;
         if filling.keys.len() == self.limit {
             let Filling {
@@ -1416,6 +1427,76 @@ mod tests {
         );
         let (none, _, converter) = admitted(0);
         assert_eq!(admit(&none, &converter, &first), [false; 5]);
+    }
+
+    #[test]
+    fn the_batch_that_fills_the_limit_keeps_every_occurrence_of_its_groups() {
+        let keys = [(1, Some("a")), (2, None), (1, Some("b")), (1, None)];
+        for last in [0, 1, 7, 8, 62, 63, 64, 65, 128] {
+            let (groups, _, converter) = admitted(3);
+            let mut known = HashSet::default();
+            let mut partition = |batch: &[(i64, Option<&str>)]| {
+                let columns = columns(batch);
+                let rows = converter.convert_columns(&columns).unwrap();
+                values(groups.admit(&rows, &columns, &mut known).unwrap())
+            };
+            assert_eq!(partition(&keys[..1]), [true]);
+            // A different partition admits the second key.
+            assert_eq!(admit(&groups, &converter, &keys[1..2]), [true]);
+            let mut batch = (0..last).map(|i| keys[i % 2]).collect::<Vec<_>>();
+            batch.push(keys[2]);
+            batch.extend((last + 1..129).map(|i| keys[i % 4]));
+            let expected = batch.iter().map(|key| *key != keys[3]).collect::<Vec<_>>();
+            assert_eq!(partition(&batch), expected);
+            assert_eq!(admit(&groups, &converter, &batch), expected);
+            assert_eq!(partition(&keys), [true, true, true, false]);
+        }
+    }
+
+    #[test]
+    fn partitions_racing_to_fill_the_limit_agree_on_whole_groups() {
+        let (groups, _, converter) = admitted(5);
+        let start = std::sync::Barrier::new(4);
+        let keys = (0..256)
+            .map(|i| (i % 8, (i % 3 == 0).then_some("a")))
+            .collect::<Vec<_>>();
+        let masks = std::thread::scope(|scope| {
+            let threads = (0..4)
+                .map(|offset| {
+                    let mut batch = keys.clone();
+                    batch.rotate_left(offset);
+                    let (start, groups, converter) = (&start, &groups, &converter);
+                    scope.spawn(move || {
+                        let columns = columns(&batch);
+                        let rows = converter.convert_columns(&columns).unwrap();
+                        start.wait();
+                        let mask = groups
+                            .admit(&rows, &columns, &mut HashSet::default())
+                            .unwrap();
+                        let mut mask = values(mask);
+                        mask.rotate_right(offset);
+                        mask
+                    })
+                })
+                .collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let accepted = keys
+            .iter()
+            .zip(&masks[0])
+            .filter_map(|(key, keep)| keep.then_some(*key))
+            .collect::<HashSet<_>>();
+        assert_eq!(accepted.len(), 5);
+        let expected = keys
+            .iter()
+            .map(|key| accepted.contains(key))
+            .collect::<Vec<_>>();
+        for mask in masks {
+            assert_eq!(mask, expected);
+        }
     }
 
     #[test]
