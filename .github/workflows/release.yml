@@ -27,4 +27,4 @@ jobs:
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install tpchgen-cli==4.0.0
           /tmp/venv/bin/tpchgen-cli parquet --scale-factor 0.1 --output-dir /tmp/tpch; ls -l /tmp/tpch
           mkdir one; curl -fsS --retry 5 -o one/hits_1.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet
-          python3 bench/arm/missing.py /tmp/link /tmp/tpch one > missing.txt; grep -v INFO missing.txt | head -400
+          python3 bench/arm/missing.py /tmp/link /tmp/tpch one 2>&1 | grep -v INFO | head -700
