@@ -6,6 +6,8 @@ use datafusion::arrow::array::StringArray;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::prelude::SessionContext;
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_catalog::session_variable::SessionVariables;
 use lakeserve_common::spec;
 use lakeserve_common::utils::datetime::get_system_timezone;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -14,6 +16,7 @@ use lakeserve_common_datafusion::options::{
 };
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, TARGET_PARTITIONS};
 use lakeserve_common_datafusion::utils::datetime::config_time_zone;
+use lakeserve_plan::error::PlanError;
 use lakeserve_plan::resolver::PlanResolver;
 use lakeserve_sql_analyzer::parser::parse_native_config_value;
 use log::warn;
@@ -108,6 +111,19 @@ pub(crate) async fn handle_sql_config(
     }
     if let spec::CommandNode::SetVariable { variable, .. } = &command.node {
         check_name_case(ctx, variable)?;
+        let parts: Vec<_> = variable.split('.').collect();
+        if let Ok(manager) = ctx.extension::<CatalogManager>()
+            && let Some(name) = SessionVariables::unqualified(&parts)
+            && manager
+                .session_variables()
+                .find(name)
+                .map_err(PlanError::from)?
+                .is_some()
+        {
+            return Err(SparkError::AnalysisError(format!(
+                "{variable} is a variable: set it with SET VARIABLE {variable} = ..."
+            )));
+        }
     }
     match &command.node {
         spec::CommandNode::SetVariable { variable, .. }

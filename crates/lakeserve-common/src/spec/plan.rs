@@ -387,6 +387,16 @@ pub enum QueryNode {
     },
 }
 
+/// What `SET VARIABLE` gives its variables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionVariableValues {
+    /// A value for each.
+    Expressions(Vec<Expr>),
+    /// The columns of the only row of a query, or nulls if it has none.
+    Query(Box<QueryPlan>),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum CommandNode {
@@ -611,6 +621,24 @@ pub enum CommandNode {
     SetVariable {
         variable: String,
         value: String,
+    },
+    /// `DECLARE VARIABLE`: variables of the session, each with the value and the default `default`.
+    DeclareSessionVariables {
+        names: Vec<ObjectName>,
+        replace: bool,
+        /// The type of the default, if it is not given.
+        data_type: Option<DataType>,
+        default: Option<Expr>,
+    },
+    /// `SET VARIABLE`
+    SetSessionVariables {
+        names: Vec<ObjectName>,
+        values: SessionVariableValues,
+    },
+    /// `DROP TEMPORARY VARIABLE`
+    DropSessionVariable {
+        name: ObjectName,
+        if_exists: bool,
     },
     /// `RESET <variable>`, or `RESET` for all variables when `variable` is `None`.
     ResetVariable {

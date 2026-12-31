@@ -14,13 +14,13 @@ use crate::ast::identifier::{
     Ident, ObjectName, column_ident, object_name, table_ident, watermark_ident,
 };
 use crate::ast::keywords::{
-    Aggregate, All, Anti, As, Bernoulli, Bucket, By, Cluster, Cross, Cube, Delay, Distinct, Distribute,
-    Drop, Except, Exclude, Extend, For, Format, From, Full, Group, Grouping, Having, Identifier, In, Include,
-    Inner, Intersect, Join, Lateral, Left, Level, Limit, Max, Minus, Name, Natural, Nulls, Of,
-    Offset, On, Order, Out, Outer, Partition, Percent, Pivot, Recordreader, Recordwriter,
-    Recursion, Recursive, Repeatable, Right, Rollup, Row, Rows, Select, Semi, Set, Sets, Sort, System,
-    SystemTime, SystemVersion, Table, Tablesample, Timestamp, Transform, Union, Unpivot, Using,
-    Values, Version, View, Watermark, Where, Window, With,
+    Aggregate, All, Anti, As, Bernoulli, Bucket, By, Cluster, Cross, Cube, Delay, Distinct,
+    Distribute, Drop, Except, Exclude, Extend, For, Format, From, Full, Group, Grouping, Having,
+    Identifier, In, Include, Inner, Intersect, Join, Lateral, Left, Level, Limit, Max, Minus, Name,
+    Natural, Nulls, Of, Offset, On, Order, Out, Outer, Partition, Percent, Pivot, Recordreader,
+    Recordwriter, Recursion, Recursive, Repeatable, Right, Rollup, Row, Rows, Select, Semi, Set,
+    Sets, Sort, System, SystemTime, SystemVersion, Table, Tablesample, Timestamp, Transform, Union,
+    Unpivot, Using, Values, Version, View, Watermark, Where, Window, With,
 };
 use crate::ast::literal::{IntegerLiteral, StringLiteral};
 use crate::ast::operator::{

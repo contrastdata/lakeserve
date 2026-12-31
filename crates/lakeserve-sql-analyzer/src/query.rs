@@ -9,10 +9,11 @@ use lakeserve_sql_parser::ast::literal::IntegerLiteral;
 use lakeserve_sql_parser::ast::operator::Comma;
 use lakeserve_sql_parser::ast::query::{
     AliasClause, ClusterByClause, DistributeByClause, FromClause, FromFirstBody, GroupByClause,
-    GroupByModifier, HavingClause, HintClause, IdentList, JoinCriteria, JoinOperator, LateralViewClause,
-    LimitClause, LimitValue, NamedExpr, NamedExprList, NamedQuery, NamedWindow, OffsetClause,
-    OrderByClause, PipeAssignment, PipeGroupByClause, PipeModifiers, PipeOperator, PivotClause, Query, QueryBody, QueryFromFirst, QueryModifier, QuerySelect,
-    QueryTerm, QueryTransform, SelectClause, SetOperator, SetQuantifier, SortByClause, TableFactor,
+    GroupByModifier, HavingClause, HintClause, IdentList, JoinCriteria, JoinOperator,
+    LateralViewClause, LimitClause, LimitValue, NamedExpr, NamedExprList, NamedQuery, NamedWindow,
+    OffsetClause, OrderByClause, PipeAssignment, PipeGroupByClause, PipeModifiers, PipeOperator,
+    PivotClause, Query, QueryBody, QueryFromFirst, QueryModifier, QuerySelect, QueryTerm,
+    QueryTransform, SelectClause, SetOperator, SetQuantifier, SortByClause, TableFactor,
     TableFunction, TableJoin, TableModifier, TableSampleClause, TableSampleKind, TableSampleMethod,
     TableSampleRepeatable, TableWithJoins, TemporalClause, UnpivotClause, UnpivotColumnSet,
     UnpivotColumns, UnpivotNulls, ValuesClause, WatermarkClause, WhereClause, WindowClause,
@@ -153,9 +154,9 @@ fn from_ast_nested_query(query: Query) -> SqlResult<spec::QueryPlan> {
     check_chain(pipes.len() + 1)?;
     let plan = below(pipes.len(), || {
         let plan = from_ast_query_body(*body)?;
-        pipes
-            .into_iter()
-            .try_fold(plan, |plan, (_, operator)| query_plan_with_pipe(plan, operator))
+        pipes.into_iter().try_fold(plan, |plan, (_, operator)| {
+            query_plan_with_pipe(plan, operator)
+        })
     })?;
 
     let plan = query_plan_with_modifiers(plan, modifiers.try_into()?)?;
@@ -617,8 +618,9 @@ fn query_plan_with_set_operation(
         Some(SetQuantifier::All(_)) => (true, false),
         Some(SetQuantifier::Distinct(_)) | None => (false, false),
         Some(SetQuantifier::AllByName(_, _, _)) => (true, true),
-        Some(SetQuantifier::ByName(_, _))
-        | Some(SetQuantifier::DistinctByName(_, _, _)) => (false, true),
+        Some(SetQuantifier::ByName(_, _)) | Some(SetQuantifier::DistinctByName(_, _, _)) => {
+            (false, true)
+        }
     };
     let set_op_type = match operator {
         SetOperator::Union(_) => spec::SetOpType::Union,
@@ -753,7 +755,9 @@ fn query_plan_with_pipe(
             let right = from_ast_query_term(*right)?;
             query_plan_with_set_operation(plan, operator, quantifier, right)
         }
-        PipeOperator::GroupBy(_, group_by) => query_plan_with_pipe_aggregate(plan, vec![], Some(group_by))?,
+        PipeOperator::GroupBy(_, group_by) => {
+            query_plan_with_pipe_aggregate(plan, vec![], Some(group_by))?
+        }
         PipeOperator::Aggregate(_, items, group_by) => {
             query_plan_with_pipe_aggregate(plan, named_expressions(items)?, group_by)?
         }

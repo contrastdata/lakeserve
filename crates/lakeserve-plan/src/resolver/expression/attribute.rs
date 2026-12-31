@@ -5,7 +5,10 @@ use datafusion_common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion_expr::expr::{LambdaVariable, ScalarFunction};
 use datafusion_expr::{ExprSchemable, ScalarUDF, col, expr, lit};
 use datafusion_functions::core::get_field;
+use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_catalog::session_variable::SessionVariables;
 use lakeserve_common::spec;
+use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_function::scalar::array_struct_field::ArrayStructField;
 
 use crate::error::{PlanError, PlanResult};
@@ -13,7 +16,8 @@ use crate::function::common::{FunctionContextInput, ScalarFunctionInput};
 use crate::function::get_built_in_function;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::state::{FieldInfo, PlanResolverState};
+use crate::resolver::state::{FieldInfo, PlanResolverState, SessionVariableUse};
+use crate::session_variable::{ReadSessionVariable, session_variable_value};
 
 /// Distinguish an absent root from a matching root whose extraction is not yet
 /// supported. The latter must still shadow deeper attributes.
@@ -204,6 +208,11 @@ impl PlanResolver<'_> {
             }
         }
         let Some(outer_schema) = state.get_outer_query_schema().cloned() else {
+            if plan_id.is_none()
+                && let Some(variable) = self.resolve_session_variable(&name, state)?
+            {
+                return Ok(variable);
+            }
             return Err(PlanError::AnalysisError(format!(
                 // Spark tests expect the error message to start with: "attribute {name:?} is missing"
                 "attribute {name:?} is missing from the schema: cannot resolve attribute"
@@ -219,10 +228,58 @@ impl PlanResolver<'_> {
                 return Ok(NamedExpr::new(vec![name], expr));
             }
         }
+        if plan_id.is_none()
+            && let Some(variable) = self.resolve_session_variable(&name, state)?
+        {
+            return Ok(variable);
+        }
         Err(PlanError::AnalysisError(format!(
             // Spark tests expect the error message to start with: "attribute {name:?} is missing"
             "attribute {name:?} is missing from the schema: cannot resolve attribute or outer attribute"
         )))
+    }
+
+    /// Resolves a name that no column has to a variable of the session or a field of its value.
+    fn resolve_session_variable(
+        &self,
+        name: &spec::ObjectName,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Option<NamedExpr>> {
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let variables = manager.session_variables();
+        let parts = name.parts();
+        // The name can have the namespace of variables in front and fields of the value behind.
+        for end in (1..=parts.len().min(3)).rev() {
+            let Some(variable) = SessionVariables::unqualified(&parts[..end]) else {
+                continue;
+            };
+            let Some(variable) = variables.find(variable)? else {
+                continue;
+            };
+            let value = match state.session_variables {
+                SessionVariableUse::Values => session_variable_value(&variable),
+                SessionVariableUse::References => {
+                    ScalarUDF::from(ReadSessionVariable::new(variables.clone(), &variable))
+                        .call(vec![])
+                }
+                SessionVariableUse::Refused => {
+                    return Err(PlanError::analysis(format!(
+                        "a persistent view cannot read the session variable {}",
+                        variable.name()
+                    )));
+                }
+            };
+            if let Some(inputs) = &mut state.inputs {
+                inputs.others = true;
+            }
+            let data_type = variable.field().data_type();
+            let value = self.resolve_potentially_nested_field(value, data_type, &parts[end..])?;
+            let display = parts.last().map(|x| x.as_ref().to_string());
+            return Ok(value
+                .zip(display)
+                .map(|(value, display)| NamedExpr::new(vec![display], value)));
+        }
+        Ok(None)
     }
 
     /// Spark ignores a failed resolution against an output that the operator can discard,
