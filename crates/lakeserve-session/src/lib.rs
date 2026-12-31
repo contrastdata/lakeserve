@@ -44,6 +44,7 @@ mod tests {
     mod copy_on_write;
     mod cte_names;
     mod date_arithmetic;
+    mod distinct_scans;
     mod empty_inputs;
     mod expire_snapshots;
     mod file_counts;

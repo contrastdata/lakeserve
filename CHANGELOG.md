@@ -797,6 +797,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- `SELECT DISTINCT` and `COUNT(DISTINCT ...)` of one column read each row group's distinct values
+  from the column's dictionary, where that holds them all, instead of reading and hashing the value
+  of every row. This applies to files that Lakeserve wrote, without a filter on the rows or deleted
+  rows. Turn it off with `lakeserve.optimizer.distinct_scans`.
+
 - On a cluster, groupings whose groups are many are finished by partitioning them first, so that each
   part is aggregated in the cache, as one process already does. On two workers of 4 cores ClickBench
   q32, which makes 35 million groups, takes 17% less time, and 74% less with 1.75 GiB a worker,
