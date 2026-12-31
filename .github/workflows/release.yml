@@ -16,6 +16,7 @@ jobs:
       matrix:
         include:
           - { part: H, kind: h, shape: 14x4 }
+          - { part: DS, kind: ds, shape: 10x3 }
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 340
     steps:
