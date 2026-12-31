@@ -780,7 +780,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   one's strings, such as `substr(i_item_desc, 1, 30)` or `regexp_extract(url, '^https?://([^/]+)',
   1)`, computes it once for each row of the small table rather than for each joined row. This
   holds for `substr`, `left`, `right`, `upper`, `lower`, `trim`, `replace` and the regular
-  expression functions with constant arguments that cannot fail.
+  expression functions with constant arguments that cannot fail. At scale 10, TPC-DS q23a and q23b
+  take 13% and 17% less time on one server, and a grouping by the first word of a description 93%
+  less.
 
 - A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux

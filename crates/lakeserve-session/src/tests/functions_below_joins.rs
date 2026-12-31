@@ -40,8 +40,8 @@ async fn tables() -> Result<Tables> {
     Ok(tables)
 }
 
-/// The rows of `sql`, and whether a scan in its plan computes the function `name`.
-async fn run(tables: &Tables, sql: &str, name: &str) -> Result<(Vec<String>, bool)> {
+/// The rows of `sql`, whether a scan in its plan computes the function `name`, and the plan.
+async fn run(tables: &Tables, sql: &str, name: &str) -> Result<(Vec<String>, bool, String)> {
     let frame = tables.dataframe(sql, PlanConfig::default()).await?;
     let plan = frame.create_physical_plan().await?;
     let shown = displayable(plan.as_ref()).indent(true).to_string();
@@ -50,7 +50,7 @@ async fn run(tables: &Tables, sql: &str, name: &str) -> Result<(Vec<String>, boo
         .any(|line| line.contains("DataSourceExec") && line.contains(&format!("{name}(")));
     let ctx = SessionContext::new_with_state(tables.session.state());
     let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
-    Ok((rows_of(&batches)?, scanned))
+    Ok((rows_of(&batches)?, scanned, shown))
 }
 
 #[tokio::test]
@@ -71,15 +71,15 @@ async fn functions_of_a_small_table_are_computed_as_it_is_read() -> Result<()> {
         ),
         // An aggregate reads the title itself.
         (
-            "SELECT upper(title), max(title), count(*) FROM sales JOIN item ON item = id \
-             WHERE id < 2 GROUP BY upper(title) ORDER BY 1",
+            "SELECT upper(substr(title, 1, 3)), max(title), count(*) FROM sales \
+             JOIN item ON item = id GROUP BY upper(substr(title, 1, 3)) ORDER BY 1",
             "upper",
-            vec!["BLUE ITEM 1|Blue item 1|200", "RED ITEM 0|Red item 0|200"],
+            vec!["||200", "BLU|Blue item 9|1000", "RED|Red item 8|800"],
         ),
     ] {
-        let (rows, scanned) = run(&tables, sql, name).await?;
+        let (rows, scanned, plan) = run(&tables, sql, name).await?;
         assert_eq!(rows, expected, "{sql}");
-        assert!(scanned, "{sql}");
+        assert!(scanned, "{sql}\n{plan}");
     }
     Ok(())
 }
@@ -88,7 +88,7 @@ async fn functions_of_a_small_table_are_computed_as_it_is_read() -> Result<()> {
 async fn functions_that_can_fail_are_computed_for_joined_rows_only() -> Result<()> {
     let tables = tables().await?;
     // The length is negative for the items above 9, which nothing sold.
-    let (rows, scanned) = run(
+    let (rows, scanned, plan) = run(
         &tables,
         "SELECT substr(title, 1, CAST(9 - id AS INT)) AS part, count(*) FROM sales \
          JOIN item ON item = id WHERE id > 7 GROUP BY substr(title, 1, CAST(9 - id AS INT)) \
@@ -97,6 +97,6 @@ async fn functions_that_can_fail_are_computed_for_joined_rows_only() -> Result<(
     )
     .await?;
     assert_eq!(rows, ["|200", "R|200"]);
-    assert!(!scanned);
+    assert!(!scanned, "{plan}");
     Ok(())
 }
