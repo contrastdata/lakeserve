@@ -163,7 +163,7 @@ pub(super) fn words(sentence: &str) -> Vec<&str> {
     let mut at = 0;
     while at < kinds.len() {
         let part = scan.part(at);
-        if scan.is_word(part.start) && !characters[part.start].1.is_other_number() {
+        if scan.is_word(part.start) && !is_other_number(characters[part.start].1) {
             let offset = |at: usize| characters.get(at).map_or(sentence.len(), |(at, _)| *at);
             words.push(&sentence[offset(part.start)..offset(part.end)]);
         }
@@ -172,20 +172,14 @@ pub(super) fn words(sentence: &str) -> Vec<&str> {
     words
 }
 
-trait OtherNumber {
-    fn is_other_number(self) -> bool;
-}
-
-impl OtherNumber for char {
-    /// Whether this is a number but not a decimal digit, such as `²` or `Ⅷ`, which is part of a word
-    /// but does not begin one.
-    fn is_other_number(self) -> bool {
-        self.is_numeric()
-            && !self.is_ascii_digit()
-            && (matches!(self, '\u{b2}' | '\u{b3}' | '\u{b9}' | '\u{bc}'..='\u{be}')
-                || matches!(self, '\u{2070}'..='\u{218b}' | '\u{2460}'..='\u{2793}')
-                || matches!(self, '\u{3007}'..='\u{33ff}'))
-    }
+/// Whether `c` is a number but not a decimal digit, such as `²` or `Ⅷ`, which is part of a word but
+/// does not begin one.
+fn is_other_number(c: char) -> bool {
+    c.is_numeric()
+        && !c.is_ascii_digit()
+        && (matches!(c, '\u{b2}' | '\u{b3}' | '\u{b9}' | '\u{bc}'..='\u{be}')
+            || matches!(c, '\u{2070}'..='\u{218b}' | '\u{2460}'..='\u{2793}')
+            || matches!(c, '\u{3007}'..='\u{33ff}'))
 }
 
 /// What a character is to a word.
