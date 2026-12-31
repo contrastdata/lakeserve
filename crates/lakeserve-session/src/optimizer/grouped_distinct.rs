@@ -332,9 +332,9 @@ fn scanned_rows(mut plan: &LogicalPlan) -> Option<usize> {
 }
 
 /// The groups of an aggregate are few when the Iceberg statistics count few distinct values of
-/// the columns that each of its grouping expressions reads. The distinct accumulators meet the values of a group in its one
-/// partition, so a few large or skewed groups leave most partitions idle, while deduplicating
-/// (group, value) pairs first spreads that work.
+/// the columns that each of its grouping expressions reads. The distinct accumulators meet the
+/// values of a group in its one partition, so a few large or skewed groups leave most
+/// partitions idle, while deduplicating (group, value) pairs first spreads that work.
 pub(super) fn has_few_groups(aggregate: &Aggregate) -> bool {
     few_groups(&grouping_distinct_counts(aggregate))
 }
