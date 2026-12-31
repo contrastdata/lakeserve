@@ -62,7 +62,7 @@ jobs:
             brew install protobuf
           else
             dnf install -y clang lld cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng binutils \
-              python3 python3-pip perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
+              python3 python3-pip python3.11 python3.11-pip perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,7 +79,7 @@ jobs:
       - name: Install cargo-about
         run: cargo install --locked --features cli cargo-about@0.9.3
       - name: Build
-        run: OUT=dist packaging/release.sh
+        run: OUT=dist PYTHON=${{ runner.os == 'Linux' && 'python3.11' || 'python3' }} packaging/release.sh
       - name: Test the lakeserve crate
         if: runner.os == 'macOS'
         run: cargo test --profile "$PROFILE" -p lakeserve

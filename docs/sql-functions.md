@@ -282,10 +282,10 @@ Geometry and geography values are WKB with an SRID.
 ## Generator and table-valued functions
 
 Generator functions return rows. Use them in `SELECT`, in `LATERAL VIEW`, or in `FROM`. `range`
-works only in `FROM`.
+and `sql_keywords` work only in `FROM`.
 
 `explode`, `explode_outer`, `inline`, `inline_outer`, `posexplode`, `posexplode_outer`, `range`,
-`stack`
+`sql_keywords`, `stack`
 
 ## Predicate functions and operators
 
