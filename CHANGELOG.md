@@ -273,6 +273,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   they now give it back when queries need it, and a later read fetches those blocks again. Servers
   that use 6 GiB or more do not change.
 
+- Workers take the footers of plain Parquet files from the coordinator too, as they do those of
+  Iceberg tables. The coordinator kept them as data, where workers did not find them, so that each
+  worker asked it in vain and then read them from storage again.
+
 - `GROUP BY 1` finds the column at that position under its own name too when it has an alias, in
   other expressions, `HAVING` and window functions: `SELECT a AS g, a + 1 FROM t GROUP BY 1` failed
   with `No field named`.
