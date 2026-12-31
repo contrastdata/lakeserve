@@ -60,7 +60,8 @@ over several starts per arm, and a difference counts when it is beyond what the 
 - a query whose second execution on a server takes twice its steady time and 50 ms more;
 - a query, steady in the release, a quarter of whose warm executions take one and a half times
   its fastest (and 50 ms more): something in it depends on the run, as when a server takes
-  memory back from an operator and it spills;
+  memory back from an operator and it spills. Second executions are compared with each other, and
+  later ones with each other: a query that settles in its third on every server is steady;
 - a query that fails in main and runs in the reference.
 
 The short queries take 1 to 8 ms each, and the same two binaries differ on them by up to 3 points
