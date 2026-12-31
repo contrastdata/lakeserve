@@ -3,10 +3,11 @@
 
 Usage: train.py BINARY DATA   (from the repository root, by a Python with duckdb)
 
-DATA is a directory of TPC-H tables as TABLE.parquet, as tpchgen-cli writes them. The workload is
-TPC-H, a few statements of every other kind, and the common operations on a column of every type,
-in files that the server wrote and in one of another program. It has no query of ClickBench, which
-releases are measured with.
+DATA is a directory of TPC-H tables as TABLE.parquet, as tpchgen-cli writes them, and of the larger
+large/lineitem and large/orders in several files each. The workload is TPC-H, a few statements of
+every other kind, and the common operations on a column of every type, in files that the server
+wrote and in one of another program. It has no query of ClickBench, which releases are measured
+with.
 """
 
 import json
@@ -117,17 +118,22 @@ def typed(table, kinds):
             yield f"SELECT CAST(c{i} AS DATE), CAST(c{i} AS TIMESTAMP), c{i} + INTERVAL 1 DAY FROM {table} WHERE c{i} BETWEEN '1994-01-01' AND '1995-01-01' LIMIT 500"
 
 
-def queries(data, tables):
+def queries(tables):
     for sql in GENERIC:
         yield sql.format(**tables) if "{" in sql else sql
     for i in range(1, 23):
         sql = (workloads.BENCH / "tpch" / "queries" / f"q{i}.sql").read_text()
-        yield workloads.qualify(sql, "parquet.`" + str(data) + "/{}.parquet`")
+        sql = workloads.qualify(sql, "@{}@")
+        for name, table in tables.items():
+            sql = sql.replace(f"@{name}@", table)
+        yield sql
 
 
 def in_memory(data, tables, files):
     """On a server whose catalog is in memory: writes the files of the typed table, and reads them."""
-    yield from queries(data, tables)
+    yield from queries(tables)
+    large = {name: f"parquet.`{data}/large/{name}/*.parquet`" for name in ("lineitem", "orders")}
+    yield from queries({**tables, **large})
     columns = ", ".join(
         f"CAST({value} AS {kind}) AS c{i}, CASE WHEN l_linenumber % 3 > 0 THEN CAST({value} AS {kind}) END AS n{i}"
         for i, (kind, value) in enumerate(TYPES.items())
@@ -162,7 +168,7 @@ def written_by_another(data, file):
     )
 
 
-def in_a_directory(data, tables, files):
+def in_a_directory(tables, files):
     """On a server that keeps its tables in its data directory."""
     yield f"CREATE TABLE made AS SELECT * FROM '{files}/*.parquet'"
     yield "SHOW TABLES"
@@ -171,7 +177,7 @@ def in_a_directory(data, tables, files):
     yield "DELETE FROM made WHERE k = 7"
     yield "UPDATE made SET c11 = 'other' WHERE k = 8"
     yield "SELECT c11, count(*) FROM made WHERE k BETWEEN 3 AND 20 GROUP BY c11 ORDER BY 2 DESC LIMIT 5"
-    yield from queries(data, tables)
+    yield from queries(tables)
     yield "DROP TABLE made"
 
 
@@ -225,11 +231,16 @@ def main():
     tables = {p.stem: f"parquet.`{p}`" for p in data.glob("*.parquet")}
     with tempfile.TemporaryDirectory() as shared:
         files = pathlib.Path(shared) / "typed"
-        settings = {"LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_PARQUET__BINARY_AS_STRING": "true"}
+        settings = {
+            "LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false",
+            "LAKESERVE_PARQUET__BINARY_AS_STRING": "true",
+            # Queries over lineitem run in the background, as those over more than 1 GiB do.
+            "LAKESERVE_ADMISSION__BACKGROUND_SCAN_BYTES": "10000000",
+        }
         arguments = ["coordinator", "--address", "127.0.0.1:25302"]
         failed = serve(binary, arguments, settings, in_memory(data, tables, files))
         arguments = ["start", "--data-dir", "{home}/data", "--address", "127.0.0.1:25302"]
-        failed += serve(binary, arguments, {}, in_a_directory(data, tables, files))
+        failed += serve(binary, arguments, {}, in_a_directory(tables, files))
     sys.exit(1 if failed else 0)
 
 

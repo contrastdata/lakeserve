@@ -47,6 +47,8 @@ if [[ $target = linux-* ]]; then
   python3 -m venv "$stage/venv"
   "$stage/venv/bin/pip" install --quiet duckdb==1.4.5 tpchgen-cli==4.0.0
   "$stage/venv/bin/tpchgen-cli" parquet --scale-factor 0.1 --output-dir "$stage/tpch"
+  "$stage/venv/bin/tpchgen-cli" parquet --scale-factor 1 --tables lineitem,orders --parts 10 \
+    --output-dir "$stage/tpch/large"
   LLD=$lld "$stage/venv/bin/python" packaging/order-code/order-code.py \
     "$stage/link" "$stage/tpch" "$stage/lakeserve"
 else

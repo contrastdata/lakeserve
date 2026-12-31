@@ -4,7 +4,7 @@
 Usage: order-code.py LINK DATA OUT   (from the repository root; LLD names the linker)
 
 LINK is the directory that the linker saved the inputs of a release in (`ld.lld --reproduce`,
-unpacked), DATA a directory of TPC-H tables as TABLE.parquet, and OUT the executable to write.
+unpacked), DATA the directory of TPC-H tables that train.py reads, and OUT the executable to write.
 
 Most of a release's code runs in no usual query: unused variants of generic functions, commands and
 formats that few use. After a reboot or a deployment, reading all of it from the disk is most of the
