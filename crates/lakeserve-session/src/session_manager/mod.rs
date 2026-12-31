@@ -187,37 +187,53 @@ impl SessionManager {
             let (_, lease) = leased(context.clone());
             (active_at, evicted, lease)
         };
-        // Sent from a task of its own, so that a request cancelled meanwhile, as when its client
-        // goes away, still has the evicted session closed and the new one recorded and probed.
-        let handle = self.handle.clone();
-        tokio::spawn(async move {
-            if let Some(Evicted {
+        let evicted = evicted.map(
+            |Evicted {
+                 session_id,
+                 context,
+                 forgotten,
+             }| SessionManagerMessage::SessionEvicted {
                 session_id,
                 context,
                 forgotten,
-            }) = evicted
-            {
-                handle
-                    .send(SessionManagerMessage::SessionEvicted {
-                        session_id,
-                        context,
-                        forgotten,
-                    })
-                    .await?;
-            }
-            handle
-                .send(SessionManagerMessage::SessionCreated {
-                    session_id,
-                    user_id,
-                    created_at,
-                    active_at,
-                })
-                .await?;
-            SessionResult::Ok(())
-        })
-        .await
-        .map_err(|e| SessionError::internal(format!("failed to record session: {e}")))??;
+            },
+        );
+        let created = SessionManagerMessage::SessionCreated {
+            session_id,
+            user_id,
+            created_at,
+            active_at,
+        };
+        self.deliver(evicted.into_iter().chain([created])).await?;
         Ok((context, lease))
+    }
+
+    /// Sends the actor `messages`, in turn, also if the request that sends them is cancelled
+    /// meanwhile, as when its client goes away: an evicted session still has to be closed, and a
+    /// new one recorded and probed. They are sent at once while the mailbox has room, as it has
+    /// but for a server that opens sessions faster than it records them, and from a task of
+    /// their own, which waits for room, if not.
+    async fn deliver(
+        &self,
+        messages: impl IntoIterator<Item = SessionManagerMessage>,
+    ) -> SessionResult<()> {
+        let mut messages = messages.into_iter();
+        while let Some(message) = messages.next() {
+            let Some(waiting) = self.handle.try_send(message)? else {
+                continue;
+            };
+            let handle = self.handle.clone();
+            let waiting = std::iter::once(waiting).chain(messages).collect::<Vec<_>>();
+            return tokio::spawn(async move {
+                for message in waiting {
+                    handle.send(message).await?;
+                }
+                SessionResult::Ok(())
+            })
+            .await
+            .map_err(|e| SessionError::internal(format!("failed to record session: {e}")))?;
+        }
+        Ok(())
     }
 
     /// Closes the session, whose ID the server then remembers, so that a later request that names
@@ -242,19 +258,11 @@ impl SessionManager {
         let Some(context) = self.sessions.lock()?.release(&session_id) else {
             return Ok(());
         };
-        // Sent from a task of its own, as a request cancelled meanwhile has taken the session out.
-        let handle = self.handle.clone();
-        tokio::spawn(async move {
-            handle
-                .send(SessionManagerMessage::SessionReleased {
-                    session_id,
-                    context,
-                })
-                .await
-        })
+        self.deliver([SessionManagerMessage::SessionReleased {
+            session_id,
+            context,
+        }])
         .await
-        .map_err(|e| SessionError::internal(format!("failed to release session: {e}")))??;
-        Ok(())
     }
 
     /// The contexts of the sessions that are running.

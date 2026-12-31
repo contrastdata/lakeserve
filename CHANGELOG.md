@@ -763,6 +763,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A request to `POST /v1/query` that names no `session` costs less: the server makes its session
+  from parts that all sessions share, rather than deriving Spark's defaults and building the
+  logical optimizer's rules for each, and records it without waiting for another task.
+
 - A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
   binaries are a quarter smaller and have the code that usual queries call in one place. The
