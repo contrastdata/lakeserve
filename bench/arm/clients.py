@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Queries a minute of 8 clients that ask random queries over one table, by server.
+"""Queries a minute of 8 clients that take a round's queries, the same for each server, from one queue.
 
-Usage: clients.py DATA_DIR ROUNDS SECONDS "NAME@BIN:KEY=value,...;NAME@BIN:..."    (from the repository root)
+Usage: clients.py DATA_DIR ROUNDS TIMES "NAME@BIN:KEY=value,...;NAME@BIN:..."    (from the repository root)
 """
 
 import collections
@@ -19,7 +19,7 @@ CLIENTS = 8
 
 
 def main():
-    data, rounds, seconds = os.path.abspath(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])
+    data, rounds, times = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
     arms = {}
     for arm in sys.argv[4].split(";"):
         name, _, pairs = arm.partition(":")
@@ -39,24 +39,24 @@ def main():
         for n in random.Random(r).sample(list(arms), len(arms)):
             coldio.sh("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches")
             server = coldio.Server(arms[n][0], home, "4", True, **arms[n][1])
-            counts, stop, lock = [0], time.time() + seconds, threading.Lock()
+            counts, lock = [0], threading.Lock()
+            left = [q for q in range(len(lines)) for _ in range(times)]
+            random.Random(f"order {r}").shuffle(left)
 
-            def client(c):
-                # Every client and arm of a round has the same sequence of queries.
-                order = random.Random(f"{r} {c}")
-                while time.time() < stop:
-                    q = order.randrange(len(lines))
+            def client():
+                while True:
+                    with lock:
+                        if not left:
+                            return
+                        q = left.pop()
                     try:
                         coldio.ask(lines[q])
-                        ok = 1
+                        with lock:
+                            counts[0] += 1
                     except Exception as e:
                         failed[f"{n}: Q{q}: {str(e)[:160]}"] += 1
-                        ok = 0
-                        time.sleep(.2)
-                    with lock:
-                        counts[0] += ok
 
-            threads = [threading.Thread(target=client, args=(c,)) for c in range(CLIENTS)]
+            threads = [threading.Thread(target=client) for _ in range(CLIENTS)]
             begun = time.time()
             for t in threads:
                 t.start()
