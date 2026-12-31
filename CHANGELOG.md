@@ -763,6 +763,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a single server, a query that ran before takes the plans kept of it whatever number of other
+  queries runs. The server used to plan it again, twice, for each number of cores that these left
+  it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some
+  distinct values are counted, are still kept for each.
+
 - A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
   binaries are a quarter smaller and have the code that usual queries call in one place. The

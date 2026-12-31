@@ -121,6 +121,7 @@ fn a_plan_too_large_is_not_kept() -> PlanResult<()> {
     let plans = KeptPlans::default();
     let key = |user: &str| Key {
         hash: 0,
+        cores: None,
         session: SessionKey {
             options: Arc::new(OptionsText::new(String::new())),
             automatic_distinct_rewrite: None,

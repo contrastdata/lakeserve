@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
 use datafusion::config::{ConfigOptions, ExtensionOptions};
-use lakeserve_common_datafusion::options::PlanResources;
+use lakeserve_common_datafusion::options::{PlanResources, without_load};
 use lakeserve_memory::detached;
 
 use super::LakeserveOptions;
@@ -37,8 +37,8 @@ impl<T> MadeOfOptions<T> {
 }
 
 impl<T: Clone> MadeOfOptions<T> {
-    /// What `make` makes of `options`, or made of the same options before. It must depend on
-    /// nothing else.
+    /// What `make` makes of `options`, [`without_load`], or made of the same options before. It
+    /// must depend on nothing else.
     pub fn get(&self, options: &ConfigOptions, make: impl FnOnce(&ConfigOptions) -> T) -> T {
         {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
@@ -54,17 +54,19 @@ impl<T: Clone> MadeOfOptions<T> {
         }
         // It outlives the query that it is first made for.
         detached(|| {
-            let made = make(options);
+            let options = without_load(options);
+            let made = make(&options);
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             kept.truncate(KEPT - 1);
-            kept.push_front((options.clone(), made.clone()));
+            kept.push_front((options.into_owned(), made.clone()));
             made
         })
     }
 }
 
-/// Whether every option, extensions' included, has the same value in `a` and `b`. Compares the
-/// values themselves, which takes about a microsecond.
+/// Whether every option, extensions' included, has the same value in `a` and `b`, but for the
+/// cores that a query has beside those that run (see [`without_load`]). Compares the values
+/// themselves, which takes about a microsecond.
 pub fn same_options(a: &ConfigOptions, b: &ConfigOptions) -> bool {
     a.catalog == b.catalog
         && a.execution == b.execution
@@ -91,7 +93,7 @@ fn same_extension(a: &dyn ExtensionOptions, b: &dyn ExtensionOptions) -> bool {
         a_any.downcast_ref::<PlanResources>(),
         b_any.downcast_ref::<PlanResources>(),
     ) {
-        return a.memory_per_partition == b.memory_per_partition && a.local_cores == b.local_cores;
+        return a.memory_per_partition == b.memory_per_partition;
     }
     // One of an embedding application, whose type has no comparison.
     let (a, b) = (a.entries(), b.entries());
@@ -195,8 +197,9 @@ mod tests {
             });
             assert!(changed.is_some(), "no other value for {}", entry.key);
             let changed = changed.unwrap();
-            assert!(!same_options(&options, &changed), "{}", entry.key);
-            assert!(!same_options(&changed, &options), "{}", entry.key);
+            let same = entry.key == "lakeserve_plan_resources.local_cores";
+            assert_eq!(same_options(&options, &changed), same, "{}", entry.key);
+            assert_eq!(same_options(&changed, &options), same, "{}", entry.key);
         }
         // An extension that only one of them has.
         assert!(!same_options(&default_session_options(), &options));
