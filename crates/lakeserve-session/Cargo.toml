@@ -49,6 +49,7 @@ chrono = { workspace = true }
 indexmap = { workspace = true }
 
 [dev-dependencies]
+regex = { workspace = true }
 lakeserve-function = { path = "../lakeserve-function" }
 lakeserve-maintenance = { path = "../lakeserve-maintenance" }
 datasketches = { workspace = true }

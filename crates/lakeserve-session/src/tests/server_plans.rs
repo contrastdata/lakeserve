@@ -11,7 +11,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::functions_aggregate::first_last::first_value_udaf;
 use datafusion::physical_optimizer::{PhysicalOptimizerContext, PhysicalOptimizerRule};
-use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, StatisticsContext};
+use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, StatisticsContext, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_expr::registry::FunctionRegistry;
@@ -28,7 +28,9 @@ use lakeserve_physical_optimizer::{
     join_shapes, statistics_registry_with_history,
 };
 use lakeserve_plan::config::PlanConfig;
-use lakeserve_plan::{plan_replannable, resolve_logical_plan};
+use lakeserve_plan::{
+    KeptPlans, plan_replannable, plan_statement, resolve_logical_plan, statement_plan,
+};
 use lakeserve_sql_analyzer::parser::parse_one_statement;
 use lakeserve_sql_analyzer::statement::from_ast_statement;
 use tempfile::TempDir;
@@ -566,6 +568,86 @@ async fn print_one_plan() -> Result<()> {
         }
     } else if let Some((_, plan)) = by_rule.last() {
         println!("{}", text(plan));
+    }
+    Ok(())
+}
+
+/// `sql` with other constants: years, and numbers of three or more that something is compared with,
+/// are `by` less.
+fn with_other_constants(sql: &str, by: i64) -> Result<String> {
+    let patterns = [
+        r"(?i)((?:[=<>]|\bbetween|\band|\bin\s*\()\s*)(\d+)\b(\s*(?:[,)+]|\band\b|\bor\b|\bgroup\b|$))",
+        r"(')(\d{4})(-\d\d-\d\d')",
+    ];
+    let mut sql = sql.to_string();
+    for pattern in patterns {
+        let less = |found: &regex::Captures<'_>| {
+            let number = found[2].parse::<i64>().unwrap_or_default();
+            let number = if number > 2 { number - by } else { number };
+            format!("{}{number}{}", &found[1], &found[3])
+        };
+        sql = regex::Regex::new(pattern)?
+            .replace_all(&sql, less)
+            .into_owned();
+    }
+    Ok(sql)
+}
+
+/// The queries of the benchmarks run with other constants each time, as their specifications have
+/// them drawn. The template that the first two make gives the third the plan that it is given by
+/// a server that keeps none.
+#[test]
+fn queries_with_other_constants_take_the_plans_they_would_be_given() -> Result<()> {
+    on_server_stack(check_templates)
+}
+
+async fn check_templates() -> Result<()> {
+    for (suite, least) in [(Suite::TpcDs, 70), (Suite::TpcH, 14)] {
+        let plans = ServerPlans::new(suite).await?;
+        let with = |kept: Option<Arc<KeptPlans>>| {
+            let mut state = plans.tables.session.state();
+            if let Some(kept) = kept {
+                state.config_mut().set_extension(kept);
+            }
+            SessionContext::new_with_state(state)
+        };
+        let (mut shared, mut apart, mut other) = (0, vec![], vec![]);
+        for (name, sql) in &suite.statements()? {
+            let kept = Arc::<KeptPlans>::default();
+            let plan = async |session: &SessionContext, by: i64| -> Result<String> {
+                let sql = with_other_constants(sql, by)?;
+                let plan = from_ast_statement(parse_one_statement(&sql)?)?;
+                let plan = statement_plan(session, Arc::default(), plan).await?;
+                let (plan, ..) = plan_statement(session, plan).await?;
+                Ok(displayable(plan.as_ref()).indent(true).to_string())
+            };
+            for by in 0..2 {
+                plan(&with(Some(Arc::clone(&kept))), by).await?;
+            }
+            let found = plan(&with(Some(Arc::clone(&kept))), 2).await?;
+            if kept.templates_filled() == 0 {
+                apart.push(name.clone());
+                continue;
+            }
+            shared += 1;
+            let expected = plan(&with(None), 2).await?;
+            // A scan has its filters in the order in which the rules found them.
+            let line = |line: &str| match line.split_once(", predicate=") {
+                Some((scan, _)) => scan.to_string(),
+                None => line.to_string(),
+            };
+            let lines = (found.lines().map(line).zip(expected.lines().map(line)))
+                .find(|(found, expected)| found != expected);
+            if lines.is_some() || found.lines().count() != expected.lines().count() {
+                other.push(format!("{name}: {lines:#?}"));
+            }
+        }
+        println!(
+            "{suite:?}: {shared} share, apart {apart:?}, other {}",
+            other.join("\n")
+        );
+        assert!(shared >= least, "{suite:?}: {shared}, not {apart:?}");
+        assert!(other.is_empty(), "{suite:?}:\n{}", other.join("\n"));
     }
     Ok(())
 }

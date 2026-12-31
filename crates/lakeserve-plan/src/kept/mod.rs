@@ -11,6 +11,9 @@
 //! How many other queries run is no part of that: few plans depend on it, and those are kept once
 //! for each number of cores that it leaves a query (see [`Key::cores`]).
 //!
+//! Queries that differ only in the constants that their conditions compare with share a plan too,
+//! the [`template`] of their [`shape`], into which each puts its own.
+//!
 //! With it, a server without workers keeps the physical plans that it was planned to (see
 //! [`physical`]). Each run lists the files, and asks the history and the load, and runs a copy of
 //! the plan that was made from the same answers, or else plans anew.
@@ -27,7 +30,7 @@ use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::prelude::SessionContext;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{Result, plan_err};
+use datafusion_common::{Result, ScalarValue, plan_err};
 use datafusion_expr::{Expr, LogicalPlan, ScalarUDF, Signature, Volatility};
 use futures::future::poll_fn;
 use lakeserve_catalog::manager::CatalogManager;
@@ -49,6 +52,8 @@ use moka::sync::Cache;
 
 pub(crate) use self::physical::KeptQuery;
 use self::physical::{KeptPhysical, PhysicalKey};
+use self::shape::Shape;
+use self::template::Template;
 use crate::config::PlanConfig;
 use crate::error::PlanResult;
 use crate::execute_logical_plan;
@@ -58,6 +63,8 @@ use crate::resolver::plan::NamedPlan;
 
 mod allowed;
 mod physical;
+mod shape;
+pub(crate) mod template;
 #[cfg(test)]
 mod tests;
 
@@ -85,14 +92,19 @@ const IDLE: Duration = Duration::from_secs(600);
 /// a session without it are planned anew each time.
 ///
 /// The plan of a query is kept from its second run on. Most queries of many servers never come
-/// again: the first run leaves only the hash of its key, and costs little more than without.
+/// again: the first run leaves only the hash of its key, and costs little more than without. So
+/// is the template of a shape, from the second query on that has it and did not run before.
 #[derive(Debug)]
 pub struct KeptPlans {
     plans: Cache<Arc<Key>, Arc<KeptPlan>>,
     seen: Cache<u64, ()>,
+    /// The hashes of the keys of shapes whose queries are planned one by one.
+    without_template: Cache<u64, ()>,
     physical: Cache<PhysicalKey, Arc<KeptPhysical>>,
     /// How many runs took a copy of a kept physical plan.
     copied: AtomicU64,
+    /// How many runs put their constants into the template of their shape.
+    filled: AtomicU64,
 }
 
 impl Default for KeptPlans {
@@ -108,18 +120,23 @@ impl KeptPlans {
             MemoryLimit::Finite(bytes) => (bytes as u64 / MEMORY_SHARE).clamp(MIN_BYTES, MAX_BYTES),
             MemoryLimit::Infinite | MemoryLimit::Unknown => MIN_BYTES,
         };
+        let hashes = || {
+            Cache::builder()
+                .max_capacity(MAX_SEEN)
+                .time_to_idle(IDLE)
+                .build()
+        };
         Self {
             plans: Cache::builder()
                 .max_capacity(max_bytes)
                 .weigher(|_, plan: &Arc<KeptPlan>| plan.bytes)
                 .time_to_idle(IDLE)
                 .build(),
-            seen: Cache::builder()
-                .max_capacity(MAX_SEEN)
-                .time_to_idle(IDLE)
-                .build(),
+            seen: hashes(),
+            without_template: hashes(),
             physical: physical::cache(max_bytes),
             copied: AtomicU64::new(0),
+            filled: AtomicU64::new(0),
         }
     }
 }
@@ -162,6 +179,36 @@ impl KeptPlans {
         self.copied.load(Ordering::Relaxed)
     }
 
+    /// How many queries so far put their constants into a template that was kept.
+    pub fn templates_filled(&self) -> u64 {
+        self.filled.load(Ordering::Relaxed)
+    }
+
+    /// The plan that is kept with `key`, or with it and the cores that `state` has, if what it
+    /// read is the same in the session of `ctx`, and whether any was kept. One that is not is let
+    /// go.
+    async fn current(
+        &self,
+        key: &mut Key,
+        ctx: &SessionContext,
+        state: &SessionState,
+    ) -> (Option<Arc<KeptPlan>>, bool) {
+        let cores = PlanResources::local_cores(state.config().options());
+        let mut had = false;
+        for cores in [None, Some(cores)] {
+            key.cores = cores;
+            let Some(plan) = self.get(key) else {
+                continue;
+            };
+            had = true;
+            if plan.inputs.are_current(ctx, &key.config).await {
+                return (Some(plan), had);
+            }
+            self.remove(key);
+        }
+        (None, had)
+    }
+
     /// How many plans are kept.
     #[cfg(test)]
     fn len(&self) -> u64 {
@@ -200,7 +247,14 @@ impl Key {
         config: Arc<PlanConfig>,
         state: &SessionState,
     ) -> PlanResult<Option<Self>> {
-        let session = SessionKey::try_new(state)?;
+        Ok(Self::of(query, config, SessionKey::try_new(state)?))
+    }
+
+    fn of(
+        query: Arc<spec::QueryPlan>,
+        config: Arc<PlanConfig>,
+        session: SessionKey,
+    ) -> Option<Self> {
         let mut writer = HashWriter {
             hasher: DefaultHasher::new(),
             left: MAX_QUERY_BYTES,
@@ -210,15 +264,15 @@ impl Key {
         // The text names every node and value, so queries that differ rarely hash alike, and it
         // is written without allocating.
         if write!(writer, "{query:?}").is_err() {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Self {
+        Some(Self {
             hash: writer.hasher.finish(),
             cores: None,
             session,
             config,
             query,
-        }))
+        })
     }
 
     /// A copy that shares nothing that the query it was made for allocated, to keep a plan with.
@@ -318,12 +372,14 @@ impl Write for HashWriter {
     }
 }
 
-/// The optimized logical plan of a query, and what it was made from.
+/// The optimized logical plan of a query or a shape, and what it was made from.
 #[derive(Debug)]
 pub(crate) struct KeptPlan {
     plan: LogicalPlan,
     fields: Option<Vec<String>>,
-    inputs: PlanInputs,
+    inputs: Arc<PlanInputs>,
+    /// How `plan`, if it is that of a shape, becomes the plan of a query.
+    template: Option<Template>,
     /// The number of the last alias that was made up for it.
     last_alias: usize,
     bytes: u32,
@@ -333,8 +389,8 @@ pub(crate) struct KeptPlan {
 impl KeptPlan {
     /// Fails if `plan`, made anew for a query that this plan was kept for, is another.
     fn verify(&self, plan: &LogicalPlan, fields: Option<&[String]>) -> Result<()> {
-        let kept = self.plan.display_indent_schema().to_string();
-        let planned = plan.display_indent_schema().to_string();
+        let kept = template::comparable(&self.plan)?;
+        let planned = template::comparable(plan)?;
         if kept != planned || self.fields.as_deref() != fields {
             return plan_err!(
                 "the plan kept for this query differs from the one made again; set \
@@ -356,6 +412,15 @@ pub(crate) enum Made {
         named: NamedPlan,
         /// What to keep the plan with once it is optimized, if it may be.
         keep: Option<Box<Keep>>,
+        /// What to make the template of its shape from once it is optimized, if it is to.
+        shaped: Option<Box<KeepShape>>,
+    },
+    /// The optimized plan that the template of the query's shape gave.
+    Filled {
+        plan: LogicalPlan,
+        fields: Option<Vec<String>>,
+        /// The state to plan it in, whose options the template was made with.
+        state: Box<SessionState>,
     },
     Before {
         kept: Arc<KeptPlan>,
@@ -371,7 +436,7 @@ impl StatementPlan {
     pub fn resolved(&self) -> Option<&LogicalPlan> {
         match &self.0 {
             Made::Now { named, .. } => Some(&named.plan),
-            Made::Before { .. } => None,
+            Made::Filled { .. } | Made::Before { .. } => None,
         }
     }
 
@@ -379,6 +444,7 @@ impl StatementPlan {
     pub(crate) fn logical(&self) -> &LogicalPlan {
         match &self.0 {
             Made::Now { named, .. } => &named.plan,
+            Made::Filled { plan, .. } => plan,
             Made::Before { kept, .. } => &kept.plan,
         }
     }
@@ -397,8 +463,31 @@ impl StatementPlan {
                     kept: Some(KeptQuery::new(plans, kept, false)),
                 })
             }
-            Made::Now { named, keep } => {
+            Made::Filled {
+                plan,
+                fields,
+                state,
+            } => Ok(Optimized {
+                state: *state,
+                plan,
+                fields,
+                kept: None,
+            }),
+            Made::Now {
+                named,
+                keep,
+                shaped,
+            } => {
                 let NamedPlan { plan, fields } = named;
+                if let Some(shaped) = shaped {
+                    let (state, plan) = shaped.optimize(&plan, &fields)?;
+                    return Ok(Optimized {
+                        state,
+                        plan,
+                        fields,
+                        kept: None,
+                    });
+                }
                 if let Some(keep) = keep {
                     let (state, plan, kept) = keep.optimize(&plan, &fields)?;
                     return Ok(Optimized {
@@ -436,7 +525,11 @@ pub(crate) struct Optimized {
 
 impl From<NamedPlan> for StatementPlan {
     fn from(named: NamedPlan) -> Self {
-        Self(Made::Now { named, keep: None })
+        Self(Made::Now {
+            named,
+            keep: None,
+            shaped: None,
+        })
     }
 }
 
@@ -473,14 +566,13 @@ impl Keep {
             }
             let mut query = None;
             if today_reads() == reads {
-                let aliases = &state.execution_props().alias_generator;
                 let kept = Arc::new(KeptPlan {
-                    last_alias: (aliases.next("").trim_start_matches('_').parse())
-                        .unwrap_or_default(),
+                    last_alias: last_alias(&state),
                     bytes: size(&plan)?,
                     plan: plan.clone(),
                     fields: fields.clone(),
-                    inputs: self.inputs,
+                    inputs: Arc::new(self.inputs),
+                    template: None,
                     physical: Default::default(),
                 });
                 self.plans.insert(key, Arc::clone(&kept));
@@ -489,6 +581,101 @@ impl Keep {
             Ok((state, plan, query))
         })
     }
+}
+
+/// The number of the last alias that was made up in `state`.
+fn last_alias(state: &SessionState) -> usize {
+    let alias = state.execution_props().alias_generator.next("");
+    alias.trim_start_matches('_').parse().unwrap_or_default()
+}
+
+/// What the template of a query's shape is made from.
+pub(crate) struct KeepShape {
+    plans: Arc<KeptPlans>,
+    /// The key of the shape.
+    key: Key,
+    /// The state to plan in, whose options are those of the key.
+    state: SessionState,
+    named: NamedPlan,
+    inputs: PlanInputs,
+    constants: Vec<ScalarValue>,
+}
+
+impl KeepShape {
+    /// Optimizes `plan`, that of the query, and keeps a template of its shape if that would have
+    /// given the same. Returns it with the state to plan it in.
+    fn optimize(
+        self,
+        plan: &LogicalPlan,
+        fields: &Option<Vec<String>>,
+    ) -> Result<(SessionState, LogicalPlan)> {
+        let state = template::first_query(&self.state);
+        let plan = state.optimize(plan)?;
+        // What is kept outlives the query, so it is allocated for none.
+        detached(|| {
+            let hash = self.key.hash;
+            let plans = Arc::clone(&self.plans);
+            let kept = match self.named.fields == *fields {
+                true => self.keep(&plan),
+                false => Ok(false),
+            };
+            if !kept.unwrap_or_else(|error| {
+                log::debug!("The queries of a shape are planned one by one: {error}");
+                false
+            }) {
+                plans.without_template.insert(hash, ());
+            }
+        });
+        Ok((state, plan))
+    }
+
+    /// Keeps the template of the shape if it gives `optimized`, and returns whether it does.
+    fn keep(self, optimized: &LogicalPlan) -> Result<bool> {
+        let state = template::first_query(&self.state);
+        let (reads, cores_reads) = (today_reads(), free_cores_reads());
+        let made = Template::try_new(self.named.plan, &self.constants, optimized, &state)?;
+        let Some((plan, template)) = made.filter(|_| today_reads() == reads) else {
+            return Ok(false);
+        };
+        let mut key = self.key;
+        key.cores = (free_cores_reads() != cores_reads)
+            .then(|| PlanResources::local_cores(state.config().options()));
+        let kept = Arc::new(KeptPlan {
+            last_alias: last_alias(&state),
+            bytes: size(&plan)?,
+            plan,
+            fields: self.named.fields,
+            inputs: Arc::new(self.inputs),
+            template: Some(template),
+            physical: Default::default(),
+        });
+        self.plans.insert(key, kept);
+        Ok(true)
+    }
+}
+
+/// The key and the constants of the shape of the query with `key`, if queries of its shape may
+/// share a template.
+fn shape_of(
+    key: &Key,
+    plans: &KeptPlans,
+    resolver: &PlanResolver<'_>,
+) -> Option<(Key, Vec<ScalarValue>)> {
+    let Shape { query, constants } = Shape::of(&key.query, resolver)?;
+    let key = Key::of(
+        Arc::new(query),
+        Arc::clone(&key.config),
+        key.session.clone(),
+    )?;
+    if detached(|| plans.without_template.contains_key(&key.hash)) {
+        return None;
+    }
+    let constants = constants
+        .into_iter()
+        .map(|constant| resolver.constant(constant))
+        .collect::<PlanResult<_>>()
+        .ok()?;
+    Some((key, constants))
 }
 
 /// The logical plan of `plan`: the one kept of the same query, if it still holds, or else as the
@@ -514,33 +701,74 @@ pub(crate) async fn statement_plan(
     let query = Arc::new(query);
     let state = planning_state(session.clone());
     let mut key = Key::try_new(Arc::clone(&query), Arc::clone(&config), &state)?;
-    let mut kept = None;
-    let mut keeps = false;
-    if let Some(key) = &mut key {
-        for cores in [
-            None,
-            Some(PlanResources::local_cores(state.config().options())),
-        ] {
-            key.cores = cores;
-            let Some(plan) = plans.get(key) else {
-                continue;
-            };
-            keeps = true;
-            if plan.inputs.are_current(ctx, &config).await {
-                kept = Some(plan);
-                break;
-            }
-            plans.remove(key);
-        }
-    }
-    let Some(key) = key.filter(|key| keeps || plans.ran_before(key)) else {
-        let query = spec::Plan::Query(Arc::unwrap_or_clone(query));
-        return Ok(resolver.resolve_named_plan(query).await?.into());
+    let (mut kept, had) = match &mut key {
+        Some(key) => plans.current(key, ctx, &state).await,
+        None => (None, false),
     };
     if let Some(kept) = kept.take_if(|_| !options.verify) {
         let state = Box::new(state);
         return Ok(StatementPlan(Made::Before { kept, plans, state }));
     }
+    let ran_before = had || key.as_ref().is_some_and(|key| plans.ran_before(key));
+    let mut shape = (key.as_ref())
+        .filter(|_| options.templates && !options.verify && !had)
+        .and_then(|key| shape_of(key, &plans, &resolver));
+    if let Some((shape, constants)) = &mut shape
+        && let (Some(kept), _) = plans.current(shape, ctx, &state).await
+        && let Some(template) = &kept.template
+    {
+        // What planning adds to the plan is named as if it had been optimized now.
+        let aliases = &state.execution_props().alias_generator;
+        aliases.update_min_id(kept.last_alias);
+        let fill = || template.fill(&kept.plan, constants, &state);
+        // If it cannot be computed what the constants are for, the query says so as it is planned.
+        if ran_before && let Some(key) = &key {
+            let filled = detached(|| {
+                let plan = fill().ok()?;
+                let filled = Arc::new(KeptPlan {
+                    last_alias: last_alias(&state),
+                    bytes: size(&plan).ok()?,
+                    plan,
+                    fields: kept.fields.clone(),
+                    inputs: Arc::clone(&kept.inputs),
+                    template: None,
+                    physical: Default::default(),
+                });
+                let mut key = key.copy();
+                key.cores = shape.cores;
+                plans.insert(key, Arc::clone(&filled));
+                Some(filled)
+            });
+            if let Some(kept) = filled {
+                plans.filled.fetch_add(1, Ordering::Relaxed);
+                let state = Box::new(state);
+                return Ok(StatementPlan(Made::Before { kept, plans, state }));
+            }
+        } else if let Ok(plan) = fill() {
+            plans.filled.fetch_add(1, Ordering::Relaxed);
+            return Ok(StatementPlan(Made::Filled {
+                plan,
+                fields: kept.fields.clone(),
+                state: Box::new(state),
+            }));
+        }
+    }
+    let Some(key) = key.filter(|_| ran_before) else {
+        let shape = shape.filter(|(key, _)| plans.ran_before(key));
+        let shaped = match shape {
+            Some((key, constants)) => {
+                resolve_shape(key, constants, &session, state, plans, &resolver).await?
+            }
+            None => None,
+        };
+        let query = spec::Plan::Query(Arc::unwrap_or_clone(query));
+        let named = resolver.resolve_named_plan(query).await?;
+        return Ok(StatementPlan(Made::Now {
+            named,
+            keep: None,
+            shaped,
+        }));
+    };
     // The plan may outlive the query, so it is allocated for none.
     let (resolved, today) = Tracked::detached(async {
         let query = spec::QueryPlan::clone(&query);
@@ -559,7 +787,44 @@ pub(crate) async fn statement_plan(
     } else {
         None
     };
-    Ok(StatementPlan(Made::Now { named, keep }))
+    Ok(StatementPlan(Made::Now {
+        named,
+        keep,
+        shaped: None,
+    }))
+}
+
+/// The resolved plan of the shape with `key`, to make a template from; none if no plan of it can
+/// be kept.
+async fn resolve_shape(
+    key: Key,
+    constants: Vec<ScalarValue>,
+    session: &SessionState,
+    state: SessionState,
+    plans: Arc<KeptPlans>,
+    resolver: &PlanResolver<'_>,
+) -> PlanResult<Option<Box<KeepShape>>> {
+    // The plan outlives the query, so it is allocated for none.
+    let (resolved, today) = Tracked::detached(async {
+        let query = spec::QueryPlan::clone(&key.query);
+        watching(today_reads, resolver.resolve_query_with_inputs(query)).await
+    })
+    .await;
+    if let Ok((named, inputs)) = resolved
+        && !today
+        && can_keep(session, &named.plan, &inputs)?
+    {
+        return Ok(Some(Box::new(KeepShape {
+            plans,
+            key: detached(|| key.copy()),
+            state,
+            named,
+            inputs,
+            constants,
+        })));
+    }
+    detached(|| plans.without_template.insert(key.hash, ()));
+    Ok(None)
 }
 
 /// Runs `planning`, and tells whether this changed the count `reads`, which each thread keeps of

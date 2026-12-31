@@ -4,6 +4,7 @@ use std::str::FromStr;
 use arrow::array::timezone::Tz;
 use arrow::datatypes::Date32Type;
 use chrono::{NaiveTime, Timelike};
+use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{self, FieldMetadata};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
@@ -13,6 +14,7 @@ use lakeserve_sql_analyzer::parser::{parse_date, parse_time, parse_timestamp};
 
 use crate::config::DefaultTimestampType;
 use crate::error::PlanResult;
+use crate::kept::template;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
@@ -49,11 +51,14 @@ impl PlanResolver<'_> {
         value: String,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let date = parse_date(&value)?;
-        let literal = spec::Literal::Date32 {
+        self.resolve_expression_literal(Self::date_literal(&value)?, state)
+    }
+
+    pub(crate) fn date_literal(value: &str) -> PlanResult<spec::Literal> {
+        let date = parse_date(value)?;
+        Ok(spec::Literal::Date32 {
             days: Some(Date32Type::from_naive_date(date.try_into()?)),
-        };
-        self.resolve_expression_literal(literal, state)
+        })
     }
 
     pub(super) fn resolve_expression_timestamp(
@@ -62,7 +67,15 @@ impl PlanResolver<'_> {
         timestamp_type: spec::TimestampType,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let (datetime, timezone) = parse_timestamp(&value).and_then(|x| x.into_naive())?;
+        self.resolve_expression_literal(self.timestamp_literal(&value, timestamp_type)?, state)
+    }
+
+    pub(crate) fn timestamp_literal(
+        &self,
+        value: &str,
+        timestamp_type: spec::TimestampType,
+    ) -> PlanResult<spec::Literal> {
+        let (datetime, timezone) = parse_timestamp(value).and_then(|x| x.into_naive())?;
         let timezone = if timezone.is_empty() {
             None
         } else {
@@ -91,11 +104,30 @@ impl PlanResolver<'_> {
         // The parser accepts up to 9 digits (nanoseconds) for compatibility with Spark SQL syntax,
         // but Spark stores timestamps with microsecond precision (6 digits).
         // Nanoseconds beyond microsecond precision are truncated to match Spark behavior.
-        let literal = spec::Literal::TimestampMicrosecond {
+        Ok(spec::Literal::TimestampMicrosecond {
             microseconds: Some(datetime.timestamp_micros()),
             timestamp_type,
-        };
-        self.resolve_expression_literal(literal, state)
+        })
+    }
+
+    /// The parameter of the number `index` that stands for any value of the type of `like`.
+    pub(super) fn resolve_expression_parameter(
+        &self,
+        index: usize,
+        like: spec::Literal,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<NamedExpr> {
+        let data_type = self.resolve_literal(like, state)?.data_type();
+        let parameter = template::parameter(index, data_type);
+        Ok(NamedExpr::new(
+            vec![parameter.id.clone()],
+            expr::Expr::Placeholder(parameter),
+        ))
+    }
+
+    /// The value of the constant `literal`.
+    pub(crate) fn constant(&self, literal: spec::Literal) -> PlanResult<ScalarValue> {
+        self.resolve_literal(literal, &mut PlanResolverState::new())
     }
 
     pub(super) fn resolve_expression_time(

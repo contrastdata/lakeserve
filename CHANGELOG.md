@@ -763,6 +763,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Queries that differ only in the constants of their conditions, such as lookups by key or the
+  queries of a dashboard with a filter, share one optimized plan from the third one on, into which
+  each puts its own constants. Set `lakeserve.optimizer.keep_plans.templates = false` to optimize
+  each query. See [Repeated queries](docs/performance-tuning.md#repeated-queries).
+
 - On a single server, a query that ran before takes the plans kept of it whatever number of other
   queries runs. The server used to plan it again, twice, for each number of cores that these left
   it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some

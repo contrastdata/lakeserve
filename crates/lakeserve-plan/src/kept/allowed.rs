@@ -209,6 +209,7 @@ fn expr(value: &Expr) -> bool {
         | Expr::UnresolvedRegex { .. }
         | Expr::UnresolvedNamedLambdaVariable(_)
         | Expr::Placeholder(_)
+        | Expr::Parameter { .. }
         | Expr::UnresolvedDate { .. }
         | Expr::UnresolvedTime { .. }
         | Expr::UnresolvedTimestamp { .. } => true,
