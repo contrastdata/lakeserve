@@ -278,7 +278,11 @@ fn read_ranges(path: &std::path::Path, ranges: &[Range<u64>], ahead: bool) -> Op
 
 /// Whether a read of `file` at `offset` would wait for the disk, as far as the file system tells.
 pub fn waits_for_disk(file: &File, offset: u64) -> bool {
-    matches!(cached_ranges(file, &[offset..offset + 1]), Cached::Waits)
+    let byte = offset..offset + 1;
+    matches!(
+        cached_ranges(file, std::slice::from_ref(&byte)),
+        Cached::Waits
+    )
 }
 
 /// Starts reading `ranges` of `file` into the page cache, which a read of them then waits for.

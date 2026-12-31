@@ -186,6 +186,7 @@ fn one_run(access: &RowGroupAccess) -> Option<Range<i64>> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::single_range_in_vec_init)]
 mod tests {
     use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
     use datafusion::parquet::arrow::ArrowWriter;
