@@ -285,11 +285,34 @@ pub fn waits_for_disk(file: &File, offset: u64) -> bool {
     )
 }
 
+/// Ranges with at most as many bytes between them are asked for as one: a request costs a volume
+/// that serves some thousands of them a second about as much as so many bytes.
+#[cfg(any(target_os = "linux", test))]
+const JOINED_GAP: u64 = 64 << 10;
+
+/// `ranges` with those joined that follow one another at most [`JOINED_GAP`] bytes apart.
+#[cfg(any(target_os = "linux", test))]
+fn joined(ranges: &[Range<u64>]) -> Vec<Range<u64>> {
+    let mut joined: Vec<Range<u64>> = vec![];
+    for range in ranges {
+        match joined.last_mut() {
+            Some(last)
+                if last.start <= range.start
+                    && range.start <= last.end.saturating_add(JOINED_GAP) =>
+            {
+                last.end = last.end.max(range.end);
+            }
+            _ => joined.push(range.clone()),
+        }
+    }
+    joined
+}
+
 /// Starts reading `ranges` of `file` into the page cache, which a read of them then waits for.
 #[cfg(target_os = "linux")]
 pub fn read_ahead(file: &File, ranges: &[Range<u64>]) {
     use std::os::fd::AsRawFd;
-    for range in ranges {
+    for range in joined(ranges) {
         let (Ok(offset), Ok(len)) = (
             libc::off_t::try_from(range.start),
             libc::off_t::try_from(range.end.saturating_sub(range.start)),
@@ -788,6 +811,22 @@ mod tests {
                 Cached::Held(_)
             ));
         }
+    }
+
+    #[test]
+    fn ranges_close_to_one_another_are_asked_for_as_one() {
+        let gap = JOINED_GAP;
+        assert_eq!(
+            joined(&[
+                0..10,
+                10..20,
+                20 + gap..30 + gap,
+                31 + 2 * gap..40 + 2 * gap
+            ]),
+            [0..30 + gap, 31 + 2 * gap..40 + 2 * gap]
+        );
+        assert_eq!(joined(&[50..60, 0..10, 5..7]), [50..60, 0..10]);
+        assert!(joined(&[]).is_empty());
     }
 
     #[cfg(target_os = "linux")]

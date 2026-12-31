@@ -111,19 +111,15 @@ fn around(
     rows: &ParquetAccessPlan,
     ranges: &[Range<u64>],
 ) -> Vec<Range<u64>> {
-    let Some(offsets) = metadata.offset_index() else {
-        return vec![];
-    };
     let mut blocks: Vec<Range<u64>> = vec![];
     for (group, access) in rows.inner().iter().enumerate() {
         let Some(rows) = one_run(access) else {
             continue;
         };
-        let Some((row_group, offsets)) = metadata.row_groups().get(group).zip(offsets.get(group))
-        else {
+        let Some(row_group) = metadata.row_groups().get(group) else {
             continue;
         };
-        for (column, offsets) in row_group.columns().iter().zip(offsets) {
+        for (index, column) in row_group.columns().iter().enumerate() {
             let (start, len) = column.byte_range();
             let chunk = start..start + len;
             let read = |within: &Range<u64>| {
@@ -136,6 +132,9 @@ fn around(
             if read(&chunk) == 0 {
                 continue;
             }
+            let Some(offsets) = metadata.offset_index(group, index) else {
+                continue;
+            };
             // The pages that hold any of the rows, one after another in the chunk.
             let pages = offsets.page_locations();
             let first = pages.partition_point(|page| page.first_row_index <= rows.start);
@@ -238,7 +237,10 @@ mod tests {
         column: usize,
         rows: Range<i64>,
     ) -> Vec<Range<u64>> {
-        let pages = metadata.offset_index().unwrap()[group][column].page_locations();
+        let pages = metadata
+            .offset_index(group, column)
+            .unwrap()
+            .page_locations();
         let ends = pages.iter().skip(1).map(|page| page.first_row_index);
         (pages.iter().zip(ends.chain([ROWS as i64])))
             .filter(|(page, end)| page.first_row_index < rows.end && rows.start < *end)
