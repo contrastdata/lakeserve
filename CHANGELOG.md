@@ -259,6 +259,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
+  refuses `DISTINCT`, as Spark does, which it ignored.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
@@ -376,13 +379,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   which of them to take memory back from, failing the query that asked. If the memory governor's
   own thread panicked, the server ran without it until it was restarted.
 
-- Queries with `ORDER BY` and `OFFSET` but no `LIMIT` keep their order when converting
-  columns after skipping rows. Batches could arrive out of order and leave gaps or
-  repeat rows when a client read the result a page at a time.
-
 - Arguments by name for the functions for which Spark has names, as in
   `mask(lowerChar => 'q', str => 'AbC-1')`. The names were ignored, so that arguments in another order
   than the function's took each other's place.
+
+- Queries with `ORDER BY` and `OFFSET` but no `LIMIT` keep their order when converting
+  columns after skipping rows. Batches could arrive out of order and leave gaps or
+  repeat rows when a client read the result a page at a time.
 
 - `from_json`, `from_csv` and `from_xml` read text as Spark does. A value of another type leaves
   its field NULL, where `from_csv` failed the query. CSV keeps the spaces around a value, reads
@@ -710,6 +713,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
   keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
   by that key. It is off by default.
+- The table function `sql_keywords()` lists the keywords of the SQL dialect.
+
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
   implements one append call. See
