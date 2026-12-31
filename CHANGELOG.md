@@ -448,6 +448,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `JOIN LATERAL explode(a) ON condition` and `LEFT JOIN LATERAL explode(a) ON true`. A condition was
   not implemented.
 
+- `stack` refuses values of different types in one column, as Spark does: `stack(2, 'x', 1)` gave a
+  row for each. The number of rows can be any constant `INT`, as in `stack(CAST(2 AS INT), 1, 2, 3)`.
+
 - `from_json`, `from_csv`, `from_xml`, `to_json`, `to_csv` and `to_xml` with a column in their
   options used the options of the first row for every row of a batch. They are refused when the
   query is planned, as in Spark.

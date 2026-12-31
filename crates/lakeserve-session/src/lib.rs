@@ -98,6 +98,8 @@ mod tests {
     mod star_arguments;
 
     mod sql_keywords;
+
+    mod stack_rows;
     mod statistics_on_write;
     mod storage_credentials;
     mod string_arguments;

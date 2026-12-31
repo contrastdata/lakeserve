@@ -2,14 +2,17 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::logical_expr::expr::NullTreatment;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams, WindowFunctionParams};
+use datafusion_expr::simplify::SimplifyContextBuilder;
 use datafusion_expr::{
     AggregateUDF, BinaryExpr, ExprSchemable, Operator, ScalarUDF, ScalarUDFImpl, WindowFrame,
     WindowFunctionDefinition, WindowUDF, cast, expr, lit,
 };
+use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::variant::spark_cast_to_variant::SparkCastToVariant;
 use lakeserve_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_ENTRIES};
@@ -487,6 +490,22 @@ pub(crate) fn require_constant(
         ))),
         _ => Ok(()),
     }
+}
+
+/// The value of `expression`, which has no columns.
+pub(crate) fn evaluate_constant(
+    expression: expr::Expr,
+    schema: &DFSchemaRef,
+) -> PlanResult<ScalarValue> {
+    if let expr::Expr::Literal(value, _) = expression {
+        return Ok(value);
+    }
+    // The operands may still need the casts that make their types the same.
+    let context = SimplifyContextBuilder::default()
+        .with_schema(Arc::clone(schema))
+        .build();
+    let expression = ExprSimplifier::new(context).coerce(expression, schema)?;
+    Ok(LiteralEvaluator::new().evaluate(&expression)?)
 }
 
 /// Returns `left` with each nested field nullable where it is nullable in `left` or `right`.

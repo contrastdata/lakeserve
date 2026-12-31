@@ -1,21 +1,18 @@
 use std::cmp::Ordering;
 
 use arrow::datatypes::{DataType, IntervalDayTime};
-use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_common::{DFSchemaRef, ScalarValue};
-use datafusion_expr::simplify::SimplifyContextBuilder;
 use datafusion_expr::{
     Expr, ExprSchemable, ScalarUDF, WindowFrame, WindowFrameBound, WindowFrameUnits, expr,
 };
 use lakeserve_common::spec::{self};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
-use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
 use crate::error::{PlanError, PlanResult};
-use crate::function::common::{FunctionContextInput, WinFunctionInput};
+use crate::function::common::{FunctionContextInput, WinFunctionInput, evaluate_constant};
 use crate::function::{
     filter_window_aggregate, get_built_in_aggregate_function, get_built_in_window_function,
 };
@@ -237,19 +234,7 @@ impl PlanResolver<'_> {
         if let datafusion_expr::Expr::Literal(scalar, _) = resolved {
             return Ok(scalar);
         }
-        // Apply type coercion so that expressions like `CAST(0 AS INTERVAL SECOND)`
-        // have compatible types before physical evaluation.
-        let context = SimplifyContextBuilder::default()
-            .with_schema(schema.clone())
-            .build();
-        let simplifier = ExprSimplifier::new(context);
-        let coerced = simplifier.coerce(resolved, schema).map_err(|e| {
-            PlanError::invalid(format!(
-                "window boundary must be a constant expression: {e}"
-            ))
-        })?;
-        let evaluator = LiteralEvaluator::new();
-        evaluator.evaluate(&coerced).map_err(|e| {
+        evaluate_constant(resolved, schema).map_err(|e| {
             PlanError::invalid(format!(
                 "window boundary must be a constant expression: {e}"
             ))

@@ -2,12 +2,14 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use datafusion_common::{Result, not_impl_err, plan_err};
 use lakeserve_common::spec::{
     IntervalFieldType, IntervalUnit as SparkIntervalUnit, SPARK_INTERVAL_METADATA_KEY,
     SparkIntervalMetadata,
 };
+
+use crate::variant::is_marked_variant_storage_type;
 
 /// Spark's name of the type of `field`, as `typeof` gives it. The field tells the units of an interval,
 /// which its data type does not.
@@ -43,6 +45,35 @@ pub fn spark_sql_type(field: &Field) -> String {
         other => spark_field_type_to_string(field)
             .unwrap_or_else(|_| other.to_string())
             .to_uppercase(),
+    }
+}
+
+/// Whether Spark's types of two fields are the same, apart from what in them can be NULL.
+pub fn is_same_spark_type(left: &Field, right: &Field) -> bool {
+    use DataType::*;
+    let all = |left: &Fields, right: &Fields, names: bool| {
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(left, right)| {
+                (!names || left.name() == right.name()) && is_same_spark_type(left, right)
+            })
+    };
+    match (left.data_type(), right.data_type()) {
+        (
+            List(left) | LargeList(left) | FixedSizeList(left, _),
+            List(right) | LargeList(right) | FixedSizeList(right, _),
+        ) => is_same_spark_type(left, right),
+        (Map(left, _), Map(right, _)) => match (left.data_type(), right.data_type()) {
+            // The names of a map's entries are not those of fields.
+            (Struct(left), Struct(right)) => all(left, right, false),
+            _ => false,
+        },
+        (left, right)
+            if is_marked_variant_storage_type(left) || is_marked_variant_storage_type(right) =>
+        {
+            is_marked_variant_storage_type(left) && is_marked_variant_storage_type(right)
+        }
+        (Struct(left), Struct(right)) => all(left, right, true),
+        _ => spark_sql_type(left) == spark_sql_type(right),
     }
 }
 
