@@ -664,6 +664,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- [Pipe syntax](docs/sql-reference.md#queries): `FROM t |> WHERE v > 10 |> AGGREGATE sum(v) AS s
+  GROUP BY k |> ORDER BY s DESC`, with the operators of Spark 4.1: `SELECT`, `EXTEND`, `SET`,
+  `DROP`, `AS`, `WHERE`, `AGGREGATE`, joins, set operations, `PIVOT`, `UNPIVOT`, `TABLESAMPLE`,
+  `ORDER BY`, `LIMIT` and the like.
+
 - On a cluster, a scan that an embedding server registers can take part in
   [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
   others to the keys of its build side. A filter of a small build now carries the keys

@@ -1410,6 +1410,24 @@
               }
             },
             {
+              "name": "Box(PipeModifiers)",
+              "node": {
+                "nonTerminal": "PipeModifiers"
+              }
+            },
+            {
+              "name": "Box(PivotClause)",
+              "node": {
+                "nonTerminal": "PivotClause"
+              }
+            },
+            {
+              "name": "Box(Query)",
+              "node": {
+                "nonTerminal": "Query"
+              }
+            },
+            {
               "name": "Box(QueryBody)",
               "node": {
                 "nonTerminal": "QueryBody"
@@ -1440,6 +1458,12 @@
               }
             },
             {
+              "name": "Box(SelectClause)",
+              "node": {
+                "nonTerminal": "SelectClause"
+              }
+            },
+            {
               "name": "Box(Statement)",
               "node": {
                 "nonTerminal": "Statement"
@@ -1455,6 +1479,12 @@
               "name": "Box(TableArgumentPartitioning)",
               "node": {
                 "nonTerminal": "TableArgumentPartitioning"
+              }
+            },
+            {
+              "name": "Box(TableJoin)",
+              "node": {
+                "nonTerminal": "TableJoin"
               }
             },
             {
@@ -1509,6 +1539,12 @@
               "name": "Box(Tuple(Keyword(Using), MergeSource))",
               "node": {
                 "nonTerminal": "Tuple(Keyword(Using), MergeSource)"
+              }
+            },
+            {
+              "name": "Box(UnpivotClause)",
+              "node": {
+                "nonTerminal": "UnpivotClause"
               }
             },
             {
@@ -3071,6 +3107,19 @@
               }
             },
             {
+              "name": "Either(Keyword(Default), Operator(Equals))",
+              "node": {
+                "choice": [
+                  {
+                    "nonTerminal": "Keyword(Default)"
+                  },
+                  {
+                    "nonTerminal": "Operator(Equals)"
+                  }
+                ]
+              }
+            },
+            {
               "name": "Either(Keyword(Desc), Keyword(Describe))",
               "node": {
                 "choice": [
@@ -3248,6 +3297,19 @@
                   },
                   {
                     "nonTerminal": "Keyword(Temporary)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Either(Keyword(Variable), Keyword(Var))",
+              "node": {
+                "choice": [
+                  {
+                    "nonTerminal": "Keyword(Variable)"
+                  },
+                  {
+                    "nonTerminal": "Keyword(Var)"
                   }
                 ]
               }
@@ -4690,6 +4752,14 @@
               }
             },
             {
+              "name": "Keyword(Aggregate)",
+              "node": {
+                "terminal": {
+                  "keyword": "AGGREGATE"
+                }
+              }
+            },
+            {
               "name": "Keyword(All)",
               "node": {
                 "terminal": {
@@ -5210,6 +5280,14 @@
               }
             },
             {
+              "name": "Keyword(Declare)",
+              "node": {
+                "terminal": {
+                  "keyword": "DECLARE"
+                }
+              }
+            },
+            {
               "name": "Keyword(Default)",
               "node": {
                 "terminal": {
@@ -5390,6 +5468,14 @@
               "node": {
                 "terminal": {
                   "keyword": "EXPLAIN"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Extend)",
+              "node": {
+                "terminal": {
+                  "keyword": "EXTEND"
                 }
               }
             },
@@ -7082,10 +7168,26 @@
               }
             },
             {
+              "name": "Keyword(Var)",
+              "node": {
+                "terminal": {
+                  "keyword": "VAR"
+                }
+              }
+            },
+            {
               "name": "Keyword(Varchar)",
               "node": {
                 "terminal": {
                   "keyword": "VARCHAR"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Variable)",
+              "node": {
+                "terminal": {
+                  "keyword": "VARIABLE"
                 }
               }
             },
@@ -7918,6 +8020,14 @@
               }
             },
             {
+              "name": "Operator(Pipe)",
+              "node": {
+                "terminal": {
+                  "operator": "|>"
+                }
+              }
+            },
+            {
               "name": "Operator(Plus)",
               "node": {
                 "terminal": {
@@ -8078,6 +8188,14 @@
               }
             },
             {
+              "name": "Option(ClusterByClause)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "ClusterByClause"
+                }
+              }
+            },
+            {
               "name": "Option(ColumnDefinitionList)",
               "node": {
                 "optional": {
@@ -8118,6 +8236,14 @@
               }
             },
             {
+              "name": "Option(DistributeByClause)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "DistributeByClause"
+                }
+              }
+            },
+            {
               "name": "Option(DuplicateTreatment)",
               "node": {
                 "optional": {
@@ -8146,6 +8272,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Either(Keyword(Temp), Keyword(Temporary))"
+                }
+              }
+            },
+            {
+              "name": "Option(Either(Keyword(Variable), Keyword(Var)))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Either(Keyword(Variable), Keyword(Var))"
                 }
               }
             },
@@ -8438,6 +8572,14 @@
               }
             },
             {
+              "name": "Option(LimitClause)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "LimitClause"
+                }
+              }
+            },
+            {
               "name": "Option(NullTreatment)",
               "node": {
                 "optional": {
@@ -8450,6 +8592,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "ObjectName"
+                }
+              }
+            },
+            {
+              "name": "Option(OffsetClause)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "OffsetClause"
                 }
               }
             },
@@ -8474,6 +8624,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Operator(Equals)"
+                }
+              }
+            },
+            {
+              "name": "Option(OrderByClause)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "OrderByClause"
                 }
               }
             },
@@ -8522,6 +8680,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "PatternQuantifier"
+                }
+              }
+            },
+            {
+              "name": "Option(PipeGroupByClause)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "PipeGroupByClause"
                 }
               }
             },
@@ -8598,6 +8764,14 @@
               }
             },
             {
+              "name": "Option(SortByClause)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "SortByClause"
+                }
+              }
+            },
+            {
               "name": "Option(SortColumnClause)",
               "node": {
                 "optional": {
@@ -8666,6 +8840,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "TransformOutput"
+                }
+              }
+            },
+            {
+              "name": "Option(Tuple(Either(Keyword(Default), Operator(Equals)), Expression))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Either(Keyword(Default), Operator(Equals)), Expression)"
                 }
               }
             },
@@ -9062,6 +9244,14 @@
               }
             },
             {
+              "name": "Option(WindowClause)",
+              "node": {
+                "optional": {
+                  "nonTerminal": "WindowClause"
+                }
+              }
+            },
+            {
               "name": "Option(WithClause)",
               "node": {
                 "optional": {
@@ -9301,6 +9491,195 @@
               }
             },
             {
+              "name": "PipeAssignment",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "ObjectName"
+                  },
+                  {
+                    "nonTerminal": "Operator(Equals)"
+                  },
+                  {
+                    "nonTerminal": "Expression"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "PipeGroupByClause",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Tuple(Keyword(Group), Keyword(By))"
+                  },
+                  {
+                    "nonTerminal": "Sequence(NamedExpr, Operator(Comma))"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "PipeModifiers",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Option(OrderByClause)"
+                  },
+                  {
+                    "nonTerminal": "Option(ClusterByClause)"
+                  },
+                  {
+                    "nonTerminal": "Option(DistributeByClause)"
+                  },
+                  {
+                    "nonTerminal": "Option(SortByClause)"
+                  },
+                  {
+                    "nonTerminal": "Option(LimitClause)"
+                  },
+                  {
+                    "nonTerminal": "Option(OffsetClause)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "PipeOperator",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Box(SelectClause)"
+                      },
+                      {
+                        "nonTerminal": "Option(WindowClause)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Extend)"
+                      },
+                      {
+                        "nonTerminal": "Sequence(NamedExpr, Operator(Comma))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Set)"
+                      },
+                      {
+                        "nonTerminal": "Sequence(PipeAssignment, Operator(Comma))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Drop)"
+                      },
+                      {
+                        "nonTerminal": "Sequence(Identifier, Operator(Comma))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(As)"
+                      },
+                      {
+                        "nonTerminal": "Identifier"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "WhereClause"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Box(PivotClause)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Box(UnpivotClause)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Box(TableSampleClause)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Box(TableJoin)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "SetOperator"
+                      },
+                      {
+                        "nonTerminal": "Option(SetQuantifier)"
+                      },
+                      {
+                        "nonTerminal": "Box(QueryTerm)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Aggregate)"
+                      },
+                      {
+                        "nonTerminal": "PipeGroupByClause"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Aggregate)"
+                      },
+                      {
+                        "nonTerminal": "Sequence(NamedExpr, Operator(Comma))"
+                      },
+                      {
+                        "nonTerminal": "Option(PipeGroupByClause)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Box(PipeModifiers)"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
               "name": "PivotClause",
               "node": {
                 "sequence": [
@@ -9437,6 +9816,9 @@
                   },
                   {
                     "nonTerminal": "Box(QueryBody)"
+                  },
+                  {
+                    "nonTerminal": "Vector(Tuple(Operator(Pipe), PipeOperator))"
                   },
                   {
                     "nonTerminal": "Vector(QueryModifier)"
@@ -10310,6 +10692,28 @@
               }
             },
             {
+              "name": "Sequence(PipeAssignment, Operator(Comma))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "PipeAssignment"
+                  },
+                  {
+                    "zeroOrMore": {
+                      "sequence": [
+                        {
+                          "nonTerminal": "Operator(Comma)"
+                        },
+                        {
+                          "nonTerminal": "PipeAssignment"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
               "name": "Sequence(PropertyKey, Operator(Comma))",
               "node": {
                 "sequence": [
@@ -10600,6 +11004,45 @@
                       },
                       {
                         "nonTerminal": "Keyword(Name)"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "SetVariablesClause",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Operator(LeftParenthesis)"
+                      },
+                      {
+                        "nonTerminal": "Sequence(ObjectName, Operator(Comma))"
+                      },
+                      {
+                        "nonTerminal": "Operator(RightParenthesis)"
+                      },
+                      {
+                        "nonTerminal": "Operator(Equals)"
+                      },
+                      {
+                        "nonTerminal": "Operator(LeftParenthesis)"
+                      },
+                      {
+                        "nonTerminal": "Box(Query)"
+                      },
+                      {
+                        "nonTerminal": "Operator(RightParenthesis)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Sequence(Assignment, Operator(Comma))"
                       }
                     ]
                   }
@@ -11632,6 +12075,60 @@
                   {
                     "sequence": [
                       {
+                        "nonTerminal": "Keyword(Declare)"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(Or), Keyword(Replace)))"
+                      },
+                      {
+                        "nonTerminal": "Option(Either(Keyword(Variable), Keyword(Var)))"
+                      },
+                      {
+                        "nonTerminal": "Sequence(ObjectName, Operator(Comma))"
+                      },
+                      {
+                        "nonTerminal": "Option(DataType)"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Either(Keyword(Default), Operator(Equals)), Expression))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Set)"
+                      },
+                      {
+                        "nonTerminal": "Either(Keyword(Variable), Keyword(Var))"
+                      },
+                      {
+                        "nonTerminal": "SetVariablesClause"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Drop)"
+                      },
+                      {
+                        "nonTerminal": "Either(Keyword(Temp), Keyword(Temporary))"
+                      },
+                      {
+                        "nonTerminal": "Either(Keyword(Variable), Keyword(Var))"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(If), Keyword(Exists)))"
+                      },
+                      {
+                        "nonTerminal": "ObjectName"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "Keyword(Set)"
                       },
                       {
@@ -12645,6 +13142,19 @@
               }
             },
             {
+              "name": "Tuple(Either(Keyword(Default), Operator(Equals)), Expression)",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Either(Keyword(Default), Operator(Equals))"
+                  },
+                  {
+                    "nonTerminal": "Expression"
+                  }
+                ]
+              }
+            },
+            {
               "name": "Tuple(Either(Keyword(From), Keyword(In)), ObjectName)",
               "node": {
                 "sequence": [
@@ -13614,6 +14124,19 @@
               }
             },
             {
+              "name": "Tuple(Operator(Pipe), PipeOperator)",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Operator(Pipe)"
+                  },
+                  {
+                    "nonTerminal": "PipeOperator"
+                  }
+                ]
+              }
+            },
+            {
               "name": "Tuple(Option(Keyword(As)), Either(Identifier, IdentList))",
               "node": {
                 "sequence": [
@@ -14040,6 +14563,14 @@
               "node": {
                 "zeroOrMore": {
                   "nonTerminal": "TableWriteSpec"
+                }
+              }
+            },
+            {
+              "name": "Vector(Tuple(Operator(Pipe), PipeOperator))",
+              "node": {
+                "zeroOrMore": {
+                  "nonTerminal": "Tuple(Operator(Pipe), PipeOperator)"
                 }
               }
             },
