@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What first runs read from the disk, over a table that many or few writers loaded.
 
-Usage: coldio.py OUT DATA_DIR BINARY LAYOUTS PLANS ROUNDS    (needs sudo and systemd; from the repository root)
+Usage: coldio.py OUT DATA_DIR NAME=BINARY,... LAYOUTS PLANS ROUNDS    (needs sudo and systemd; from the repository root)
 
 LAYOUTS and PLANS are comma-separated numbers of slots: those of the load, and those of the reads. The server that reads runs under a
 limit of 250 MB/s and 3,000 reads a second, as a 500 GB gp2 volume has. QUERIES are the numbers of the queries.
@@ -9,6 +9,7 @@ limit of 250 MB/s and 3,000 reads a second, as a 500 GB gp2 volume has. QUERIES 
 
 import http.client
 import json
+import math
 import os
 import pathlib
 import random
@@ -74,8 +75,10 @@ class Server:
 
 
 def main():
-    out, data, binary = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
+    out, data, binary = sys.argv[1], os.path.abspath(sys.argv[2]), None
     layouts, plans, rounds = sys.argv[4].split(","), sys.argv[5].split(","), int(sys.argv[6])
+    arms = {n: os.path.abspath(b) for n, b in (a.split("=") for a in sys.argv[3].split(","))}
+    binary = next(iter(arms.values()))
     lines = [q.strip().rstrip(";") for q in workloads.clickbench() if q.strip()]
     queries = [int(q) for q in os.environ["QUERIES"].split()]
     print("device", DEVICE, sh(f"cat /sys/block/{DEVICE}/queue/read_ahead_kb /sys/block/{DEVICE}/queue/max_sectors_kb").split(), flush=True)
@@ -96,10 +99,10 @@ def main():
     sh(f"rm -rf {data}; sync")
     seen = {}
     for r in range(rounds):
-        cases = [(l, p, q) for l in layouts for p in plans for q in queries]
-        for l, p, q in random.Random(r).sample(cases, len(cases)):
+        cases = [(l, p, q, n) for l in layouts for p in plans for q in queries for n in arms]
+        for l, p, q, n in random.Random(r).sample(cases, len(cases)):
             sh("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches")
-            server = Server(binary, os.path.abspath(f"layout{l}"), p, True)
+            server = Server(arms[n], os.path.abspath(f"layout{l}"), p, True)
             time.sleep(1)
             tries = []
             tracer = None
@@ -110,24 +113,33 @@ def main():
             for _ in range(3):
                 if tracer and tries:
                     sh("sudo pkill -INT bpftrace")
-                    print(f"trace {l} {p} {q}\n" + tracer.communicate()[0], flush=True)
+                    print(f"trace {l} {p} {q} {n}\n" + tracer.communicate()[0], flush=True)
                     tracer = None
                 a, begun = disk(), time.perf_counter()
                 ask(lines[q].replace("SELECT *", "SELECT URL, EventTime"))
                 took, b = time.perf_counter() - begun, disk()
                 tries.append([took, *(y - x for x, y in zip(a, b))])
-            seen.setdefault(f"{l} {p} {q}", []).append(tries)
+            seen.setdefault(f"{l} {p} {q} {n}", []).append(tries)
             server.stop()
         print(f"round {r + 1} done", flush=True)
         json.dump(seen, open(out, "w"))
-    print("\n| query | layout | plan | first s | reads | merged | MB | kB a read | second s | MB | third s | MB |\n|" + "---|" * 12)
+    print("\n| query | layout | plan | arm | first s | reads | merged | MB | kB a read | second s | MB | third s | MB |\n|" + "---|" * 13)
     for q in queries:
         for l in layouts:
             for p in plans:
-                t = seen[f"{l} {p} {q}"]
-                m = [[statistics.median(x[i][k] for x in t) for k in range(6)] for i in range(3)]
-                print(f"| {q} | {l} | {p} | {m[0][0]:.3f} | {m[0][1]:.0f} | {m[0][2]:.0f} | {m[0][3]:.0f} | {m[0][3] * 1024 / max(1, m[0][1]):.0f} "
-                      f"| {m[1][0]:.3f} | {m[1][3]:.1f} | {m[2][0]:.3f} | {m[2][3]:.1f} |")
+                for n in arms:
+                    t = seen[f"{l} {p} {q} {n}"]
+                    m = [[statistics.median(x[i][k] for x in t) for k in range(6)] for i in range(3)]
+                    print(f"| {q} | {l} | {p} | {n} | {m[0][0]:.3f} | {m[0][1]:.0f} | {m[0][2]:.0f} | {m[0][3]:.0f} | {m[0][3] * 1024 / max(1, m[0][1]):.0f} "
+                          f"| {m[1][0]:.3f} | {m[1][3]:.1f} | {m[2][0]:.3f} | {m[2][3]:.1f} |")
+    base = next(iter(arms))
+    for p in plans:
+        for l in layouts:
+            for n in list(arms)[1:]:
+                for i, what in ((0, "first"), (2, "third")):
+                    r = [math.log((.01 + statistics.median(x[i][0] for x in seen[f"{l} {p} {q} {n}"]))
+                                  / (.01 + statistics.median(x[i][0] for x in seen[f"{l} {p} {q} {base}"]))) for q in queries]
+                    print(f"layout {l}, plan {p}, {what} run: {n} / {base} = {math.exp(statistics.mean(r)):.3f}")
 
 
 if __name__ == "__main__":

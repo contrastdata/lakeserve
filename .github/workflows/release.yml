@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       runner: { required: true, default: ubuntu-24.04-arm }
-      run: { required: true }
+      runs: { required: true }
       layouts: { required: true, default: "192,16" }
       plans: { required: true, default: "192,16" }
       files: { required: true, default: "100" }
       rounds: { required: true, default: "2" }
+      trace: { required: false }
       queries: { required: true, default: "3 4 8 9 10 16 17 23 30 20" }
 permissions:
   contents: read
@@ -24,11 +25,15 @@ jobs:
       - name: Fetch the release
         env:
           GH_TOKEN: ${{ github.token }}
+          RUNS: ${{ inputs.runs }}
           NAME: lakeserve-linux-${{ inputs.runner == 'ubuntu-24.04' && 'x86_64' || 'aarch64' }}
         run: |
-          gh run download ${{ inputs.run }} -R "$GITHUB_REPOSITORY" -n "$NAME" -D got
-          (cd got && test "$(sha256sum < $NAME.tar.gz | cut -d' ' -f1)" = "$(cat $NAME.tar.gz.sha256)")
-          mkdir bin && tar -xzf got/$NAME.tar.gz -C bin lakeserve && bin/lakeserve --version
+          # RUNS: NAME=RUN of releases, the first of which is the baseline.
+          for a in $RUNS; do
+            gh run download ${a#*=} -R "$GITHUB_REPOSITORY" -n "$NAME" -D got/${a%%=*}
+            (cd got/${a%%=*} && test "$(sha256sum < $NAME.tar.gz | cut -d' ' -f1)" = "$(cat $NAME.tar.gz.sha256)")
+            mkdir -p bin/${a%%=*} && tar -xzf got/${a%%=*}/$NAME.tar.gz -C bin/${a%%=*} lakeserve && bin/${a%%=*}/lakeserve --version
+          done
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost; df -h . /mnt; free -m; lsblk
           sudo apt-get update -q; sudo apt-get install -yq bpftrace > /dev/null
       - name: Fetch the files
@@ -41,10 +46,10 @@ jobs:
         shell: bash
         env:
           QUERIES: ${{ inputs.queries }}
-          TRACE: '1'
+          TRACE: ${{ inputs.trace }}
         run: |
           set -o pipefail
-          python3 bench/arm/coldio.py out.json data bin/lakeserve ${{ inputs.layouts }} ${{ inputs.plans }} ${{ inputs.rounds }} | tee report.md
+          python3 bench/arm/coldio.py out.json data "$(for b in bin/*; do echo "$(basename $b)=$b/lakeserve"; done | paste -sd,)" ${{ inputs.layouts }} ${{ inputs.plans }} ${{ inputs.rounds }} | tee report.md
       - if: failure()
         run: tail -50 layout*/log; df -h .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
