@@ -17,19 +17,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ubuntu-24.04-LINK
+          name: ubuntu-24.04-SOON
           path: got
-          run-id: 52873952690
+          run-id: 52877305341
           github-token: ${{ github.token }}
       - shell: bash
         run: |
           ls -l got; ld.lld --version; mkdir /tmp/link; zstd -dc got/link.tar.zst | tar -xf - -C /tmp/link --strip-components=1; ls /tmp/link; tr '\n' ' ' < /tmp/link/response.txt | cut -c1-1500; echo; tail -c 1500 /tmp/link/response.txt
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install tpchgen-cli==4.0.0
           /tmp/venv/bin/tpchgen-cli parquet --scale-factor 0.1 --output-dir /tmp/tpch; ls -l /tmp/tpch
-          mkdir dist && time python3 packaging/order-code/order-code.py /tmp/link /tmp/tpch dist/lakeserve
-          mv dist/order-code/order dist/; rm -r dist/order-code; ls -l dist; dist/lakeserve --version; wc -l dist/order
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: ordered-main
-          path: dist
+          mkdir one; curl -fsS --retry 5 -o one/hits_1.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet
+          python3 bench/arm/missing.py /tmp/link /tmp/tpch one > missing.txt; grep -v INFO missing.txt | head -400

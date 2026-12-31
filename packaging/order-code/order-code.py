@@ -76,7 +76,8 @@ def main():
     link(inputs, image)
     known = functions(image)
     marks = [address for address, (names, _) in known.items() if BEGINS in names or ENDS in names]
-    print("marks:", len(marks))
+    if len(marks) != 2:
+        sys.exit(f"expected {BEGINS} and {ENDS} in the executable")
     first = [address for address in called(image, known, data, work) if address not in marks]
     size = sum(known[address][1] for address in first)
     total = sum(size for _, size in known.values())
