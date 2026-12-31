@@ -784,6 +784,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a cluster, workers spend less time on the strings they send each other. They check whether
+  a batch's strings are valid UTF-8 once for all of them rather than one by one, and with SIMD
+  instructions, which matters most for text that is not ASCII. On two workers, ClickBench queries
+  that group by such strings take 5% to 15% less time.
 - A request to `POST /v1/query` that names no `session` costs less: the server makes its session
   from parts that all sessions share, rather than deriving Spark's defaults and building the
   logical optimizer's rules for each, and records it without waiting for another task.
@@ -809,6 +813,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   expression functions with constant arguments that cannot fail. At scale 10, TPC-DS q23a and q23b
   take 13% and 17% less time on one server, and a grouping by the first word of a description 93%
   less.
+
+- A `GROUP BY` on two to four columns, at least one of them text, takes less time when few of the
+  combinations of values differ, such as service and severity in a table of logs. Rows of a batch
+  that repeat a combination are recognized without reading the strings, and each combination is
+  looked up once. Over ten million log rows this took 21% to 29% less time and about half the CPU.
+
+- Queries that keep some of the rows of a text column with few distinct values take a little less
+  time. The dictionary codes in a Parquet file are unpacked straight into the 16 bits they are
+  kept in. Searches of ten million log rows that count by such columns took 9% less time.
 
 - A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
@@ -926,6 +939,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   common read the positions of the words faster. The position reader added up the counts of up
   to 127 other rows for every row it checked.
 
+- Searches of a [text index](docs/iceberg.md#text-indexes) for a rare word and common ones take less
+  time and CPU. If few rows can still match, only those are looked for among the rows of the next
+  word, where all of its rows were decoded. A word in 1 of 5,000 rows with one in 29 of 100 takes
+  a quarter less time and 44% less CPU on one server, with 10 million rows and nothing decoded
+  in the cache.
 - Searches for common words of a [text index](docs/iceberg.md#text-indexes) take less time and
   CPU. The rows that hold a word are now marked 128 at a time, where they were marked one by one.
   A long list of rows is marked in a bitmap from the start, where it first grew ranges of rows.
