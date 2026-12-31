@@ -360,6 +360,29 @@ where
     }
 }
 
+impl<T> ActorHandle<T, BoundedMailbox>
+where
+    T: Actor,
+{
+    /// Sends `message` if the mailbox has room for it now, and returns it if not.
+    pub fn try_send(
+        &self,
+        message: T::Message,
+    ) -> Result<Option<T::Message>, ActorSendError<T::Message>> {
+        let permit = match self.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => return Ok(Some(message)),
+            Err(mpsc::error::TrySendError::Closed(())) => return Err(ActorSendError { message }),
+        };
+        let span = make_send_span::<T, BoundedMailbox>(&message);
+        permit.send(MessageEnvelope {
+            message,
+            context: SpanContext::from_span(&span),
+        });
+        Ok(None)
+    }
+}
+
 impl<T> ActorHandle<T, UnboundedMailbox>
 where
     T: Actor<UnboundedMailbox>,

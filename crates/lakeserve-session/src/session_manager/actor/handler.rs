@@ -30,6 +30,11 @@ impl SessionManagerActor {
         created_at: DateTime<Utc>,
         active_at: Option<Instant>,
     ) -> ActorAction {
+        // The record of a session waits for room in the mailbox when many are made at once, and the
+        // release of one whose client went away meanwhile may overtake it.
+        if !self.runs(&session_id) {
+            return ActorAction::Continue;
+        }
         info!("created session {session_id}");
         self.event_reporter.report(SystemEvent::SessionCreated {
             session_id: session_id.clone(),
@@ -41,6 +46,11 @@ impl SessionManagerActor {
             self.schedule_idle_session_probe(ctx, session_id, active_at);
         }
         ActorAction::Continue
+    }
+
+    /// Whether the session is running: no request released it, nor did anything close it.
+    fn runs(&self, session_id: &str) -> bool {
+        (self.sessions.lock()).is_ok_and(|sessions| sessions.get(session_id).is_some())
     }
 
     /// Probes the session once it has been idle for the session timeout since `active_at`. A session

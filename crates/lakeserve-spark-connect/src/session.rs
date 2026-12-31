@@ -89,10 +89,12 @@ impl SparkSession {
             options,
             state: Mutex::new(SparkSessionState::try_new()?),
         };
+        let time_zone = get_system_timezone().to_string();
         extension.set_config(vec![ConfigKeyValue {
             key: SparkConfigKey::SPARK_SQL_SESSION_TIME_ZONE.to_string(),
-            value: Some(get_system_timezone().to_string()),
+            value: Some(time_zone.clone()),
         }])?;
+        extension.derive_plan_config(|config| initial_plan_config(config, &time_zone))?;
         Ok(extension)
     }
 
@@ -132,11 +134,20 @@ impl SparkSession {
     }
 
     pub(crate) fn plan_config(&self) -> SparkResult<Arc<PlanConfig>> {
+        self.derive_plan_config(|config| PlanConfig::try_from(config))
+    }
+
+    /// The plan configuration of the session, from `derive` if its configuration changed since
+    /// it was derived last.
+    fn derive_plan_config(
+        &self,
+        derive: impl FnOnce(&SparkRuntimeConfig) -> SparkResult<PlanConfig>,
+    ) -> SparkResult<Arc<PlanConfig>> {
         let mut state = self.state.lock()?;
         if let Some(config) = &state.plan_config {
             return Ok(Arc::clone(config));
         }
-        let mut config = PlanConfig::try_from(&state.config)?;
+        let mut config = derive(&state.config)?;
         config.session_user_id = self.user_id().to_string();
         let config = Arc::new(config);
         state.plan_config = Some(Arc::clone(&config));
@@ -364,6 +375,22 @@ impl SparkSessionState {
     }
 }
 
+/// The plan configuration of a new session, whose `config` sets the system's `time_zone` alone:
+/// derived from Spark's defaults for the first session, and copied for those after it. A client
+/// that names no session makes one with every request.
+fn initial_plan_config(config: &SparkRuntimeConfig, time_zone: &str) -> SparkResult<PlanConfig> {
+    static INITIAL: Mutex<Option<PlanConfig>> = Mutex::new(None);
+    let mut initial = INITIAL.lock()?;
+    if let Some(initial) = &*initial
+        && *initial.session_timezone == *time_zone
+    {
+        return Ok(initial.clone());
+    }
+    let derived = PlanConfig::try_from(config)?;
+    *initial = Some(derived.clone());
+    Ok(derived)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,6 +495,17 @@ mod tests {
         }
         assert_eq!(session.take_parsed_query(&sql("SELECT 0"))?, None);
         assert_eq!(session.take_parsed_query(&sql("SELECT 1"))?, Some(query()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_session_plans_as_its_configuration_says() -> SparkResult<()> {
+        for _ in 0..2 {
+            let session = session()?;
+            let mut derived = PlanConfig::try_from(&session.state.lock()?.config)?;
+            derived.session_user_id = "user".to_string();
+            assert_eq!(*session.plan_config()?, derived);
+        }
         Ok(())
     }
 
