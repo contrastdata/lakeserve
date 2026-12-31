@@ -1,10 +1,10 @@
-use std::ops::{Div, Mul, Rem, Sub};
+use std::ops::{Div, Mul};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use async_recursion::async_recursion;
 use datafusion_common::{DFSchemaRef, ScalarValue};
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
+use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use lakeserve_common::spec;
 use lakeserve_common::stack::Deeper;
 use lakeserve_common::utils::datetime::time_unit_to_multiplier;
@@ -26,6 +26,7 @@ use lakeserve_function::scalar::variant::spark_variant_get::SparkVariantGet;
 use lakeserve_function::scalar::variant::spark_variant_to_json::SparkVariantToJsonUdf;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::datetime_utils::floor_divide;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::predicate::spark_interval_metadata_for_expression;
@@ -289,15 +290,7 @@ impl PlanResolver<'_> {
                 let per_second = time_unit_to_multiplier(&time_unit);
                 if to.is_integer() {
                     // Spark floors to whole seconds: one microsecond before the epoch is -1.
-                    let seconds = units.clone().div(lit(per_second));
-                    cast(
-                        when(
-                            units.rem(lit(per_second)).lt(lit(0_i64)),
-                            seconds.clone().sub(lit(1_i64)),
-                        )
-                        .otherwise(seconds)?,
-                        to,
-                    )
+                    cast(floor_divide(units, per_second)?, to)
                 } else {
                     cast(
                         cast(units, DataType::Float64).div(lit(per_second as f64)),

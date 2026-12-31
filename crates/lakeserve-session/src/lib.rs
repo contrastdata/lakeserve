@@ -84,6 +84,7 @@ mod tests {
     mod text_readers;
     mod time_travel;
     mod try_arithmetic;
+    mod unix_time;
     mod variant_writes;
     mod view_subquery;
     mod window_filters;
