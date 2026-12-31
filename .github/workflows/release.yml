@@ -1,4 +1,4 @@
-# Experiment on this branch only: how much of the program's code runs.
+# Experiment on this branch only: orders a saved link.
 name: Release
 on:
   workflow_dispatch:
@@ -6,38 +6,30 @@ permissions:
   contents: read
   actions: read
 jobs:
-  cover:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
+  order:
+    runs-on: ubuntu-24.04
+    container: 'amazonlinux:2023'
     timeout-minutes: 60
     steps:
+      - run: dnf install -y clang lld gcc git tar gzip which python3 python3-pip binutils time zstd procps-ng
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.runner }}-ICF1
-          path: got/ICF1
-          run-id: 52872352791
+          name: ubuntu-24.04-LINK
+          path: got
+          run-id: 52873952690
           github-token: ${{ github.token }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ matrix.runner }}-BASE
-          path: got/BASE
-          run-id: 52864549940
-          github-token: ${{ github.token }}
-      - run: |
-          chmod +x got/*/lakeserve; gcc -O2 -shared -fPIC -o codepages.so bench/arm/codepages.c
-          python3 -m venv venv && venv/bin/pip -q install duckdb==1.4.5
-          venv/bin/python bench/arm/generate.py h 0.1 tpch; mkdir tp one
-          for t in $(ls tpch); do ln -s "$(find $PWD/tpch/$t -type f | head -1)" tp/$t.parquet; done; ls -lL tp
-          curl -fsS --retry 5 -o one/hits_1.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet
-          for b in BASE ICF1; do echo "== $b"; python3 bench/arm/cover.py got/$b/lakeserve $b.json one tp; done
+      - shell: bash
+        run: |
+          ls -l got; ld.lld --version; mkdir /tmp/link; zstd -dc got/link.tar.zst | tar -xf - -C /tmp/link --strip-components=1; ls /tmp/link; tr '\n' ' ' < /tmp/link/response.txt | cut -c1-1500; echo; tail -c 1500 /tmp/link/response.txt
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install tpchgen-cli==4.0.0
+          /tmp/venv/bin/tpchgen-cli parquet --scale-factor 0.1 --output-dir /tmp/tpch; ls -l /tmp/tpch
+          mkdir dist && time python3 packaging/order-code/order-code.py /tmp/link /tmp/tpch dist/lakeserve
+          mv dist/order-code/order dist/; rm -r dist/order-code; ls -l dist; dist/lakeserve --version; wc -l dist/order
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: cover-${{ matrix.runner }}
-          path: '*.json'
+          name: ordered-main
+          path: dist
