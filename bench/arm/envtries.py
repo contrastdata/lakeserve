@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tries 1 to 4 after a restart and a dropped page cache, by settings of the server.
 
-Usage: envtries.py OUT DATA_DIR BINARY ROUNDS "NAME:KEY=value,...;NAME:..."    (QUERIES in the environment; from the repository root)
+Usage: envtries.py OUT DATA_DIR BINARY ROUNDS "NAME[@BIN]:KEY=value,...;NAME:..."    (QUERIES in the environment; from the repository root)
 
 The first arm is the baseline. All read one table of all columns under a limit of 250 MB/s and 3,000 reads a second.
 """
@@ -19,9 +19,11 @@ import coldio
 
 def main():
     out, data, binary, rounds = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3]), int(sys.argv[4])
-    arms = {}
+    arms, binaries = {}, {}
     for arm in sys.argv[5].split(";"):
         name, _, pairs = arm.partition(":")
+        name, _, of = name.partition("@")
+        binaries[name] = os.path.abspath(f"bin/{of}/lakeserve") if of else binary
         arms[name] = dict(p.split("=") for p in pairs.split(",") if p)
     lines = [q.strip().rstrip(";") for q in coldio.workloads.clickbench() if q.strip()]
     queries = [int(q) for q in os.environ["QUERIES"].split()]
@@ -39,7 +41,7 @@ def main():
         for q in random.Random(r).sample(queries, len(queries)):
             for n in random.Random(f"{r} {q}").sample(list(arms), len(arms)):
                 coldio.sh("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches")
-                server = coldio.Server(binary, home, "4", True, **arms[n])
+                server = coldio.Server(binaries[n], home, "4", True, **arms[n])
                 time.sleep(.5)
                 tries = []
                 for _ in range(4):
