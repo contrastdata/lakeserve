@@ -739,6 +739,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   without deletes. With 1% of the rows upserted in ten commits, TPC-H at scale 1 takes 0.7 seconds
   rather than 106. A server finds the rows that the deletes delete of a data file once, by reading
   its key columns, and after another commit looks up only the keys that the commit deletes.
+- Compaction, `DELETE`, `UPDATE` and `MERGE` read files with deletes as queries do. On a table at
+  scale 10 with 1% of the rows upserted in ten commits, compaction takes a quarter of the time and
+  the commands a sixth. With position deletes or deletion vectors, the commands take less than half.
 - Tables with merge-on-read deletes are read faster. With 1% of the rows deleted, TPC-H takes 40%
   less time at scale 1 and 33% less at scale 10 with position delete files, and 31% and 25% less
   with deletion vectors. The rows that deletes leave of a file are a mask that its columns are
