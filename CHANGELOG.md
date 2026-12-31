@@ -18,6 +18,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   those of whichever thread was fastest, so that every run read other rows from storage. Which
   groups it returns is still not defined.
 
+- A server that uses huge pages for all its memory, as one with 48 GiB or more does by default,
+  returns their free parts to the operating system too once it runs short, not only whole huge
+  pages. What was left could stay resident, and count against queries, until more was freed beside
+  it.
+
+- A query that lacks memory while the server returns freed memory for another is no longer refused
+  what is still on its way back, and no longer slows that return.
+
 - A query that frees much of its memory and allocates again, such as a large aggregation that
   makes room, is no longer refused memory for what its threads have freed but not yet handed back.
   Such queries used to spill although the memory was free.
@@ -789,15 +797,20 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
-- Queries that differ only in the constants of their conditions, such as lookups by key or the
-  queries of a dashboard with a filter, share one optimized plan from the third one on, into which
-  each puts its own constants. Set `lakeserve.optimizer.keep_plans.templates = false` to optimize
-  each query. See [Repeated queries](docs/performance-tuning.md#repeated-queries).
+- On a cluster, groupings whose groups are many are finished by partitioning them first, so that each
+  part is aggregated in the cache, as one process already does. On two workers of 4 cores ClickBench
+  q32, which makes 35 million groups, takes 17% less time, and 74% less with 1.75 GiB a worker,
+  where it no longer spills.
 
 - On a single server, a query that ran before takes the plans kept of it whatever number of other
   queries runs. The server used to plan it again, twice, for each number of cores that these left
   it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some
   distinct values are counted, are still kept for each.
+
+- Queries that differ only in the constants of their conditions, such as lookups by key or the
+  queries of a dashboard with a filter, share one optimized plan from the third one on, into which
+  each puts its own constants. Set `lakeserve.optimizer.keep_plans.templates = false` to optimize
+  each query. See [Repeated queries](docs/performance-tuning.md#repeated-queries).
 
 - The first query over a table on a local disk takes less time on a server with many cores. Its
   scan reads each row group in many small parts at once, and a volume that serves a limited number
@@ -826,6 +839,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Sorts of more than 256 MiB a partition in memory merge at most about 256 sorted parts at once.
   They made one of each MiB before, so that the merge waited for memory with thousands of them. On
   one server, `CREATE TABLE ... AS SELECT ... ORDER BY` over 28.8 million rows took 40% less time.
+
+- An aggregation that runs short of memory aggregates the rows it holds before it writes any to
+  disk, and writes only once the groups themselves outgrow the memory. Distinct counts per group
+  that spilled on a server with 3 GB take 2 seconds instead of 15. Rows that did go to disk are
+  read back whole where memory allows, instead of being split and written again. Aggregations with
+  string keys or string states spill as before.
+
+- `GROUP BY` on long strings takes 3% to 5% less time.
 
 - A `GROUP BY` on several columns can keep more groups in memory before spilling to disk.
   When all the values of a key and their null bits fit in four bytes, each slot in the

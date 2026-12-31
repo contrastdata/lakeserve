@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use lakeserve_memory::mimalloc::{self, MiMalloc, collect};
-use lakeserve_memory::{QueryMemory, in_scope};
+use lakeserve_memory::{Purge, QueryMemory, in_scope};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -28,7 +28,7 @@ fn a_query_thread_does_not_return_what_others_freed() -> Result<(), Box<dyn Erro
     mimalloc::set_transparent_huge_pages(false);
     mimalloc::set_purge_delay(500);
     mimalloc::leave_purging_to_collect();
-    collect(true);
+    collect(Purge::All);
     let before = anonymous_kib()?;
     drop(
         (0..256)
@@ -48,7 +48,7 @@ fn a_query_thread_does_not_return_what_others_freed() -> Result<(), Box<dyn Erro
         "of {freed} KiB, {kept} were left after a query's thread left its scope"
     );
     // The governor's thread does this on every tick.
-    collect(false);
+    collect(Purge::Due);
     let left = anonymous_kib()?.saturating_sub(before);
     assert!(
         left < freed / 4,
