@@ -35,6 +35,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displaya
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::{Stream, StreamExt};
 use lakeserve_common_datafusion::fingerprint::fingerprint_in;
+use lakeserve_common_datafusion::utils::plan::output_hash_keys;
 use tokio::time::Instant;
 
 use crate::optimizer::late_materialization::fetch_on_miss;
@@ -369,7 +370,8 @@ impl RowsReuse {
 
 /// Writes to `state` how `plan` lays out its rows, which the nodes above it may count on, and
 /// which its fingerprint does not cover: the partitions, the keys that tell the partition of a
-/// row, and the orders of the rows of a partition.
+/// row, and the orders of the rows of a partition. Rows hashed by a column that `plan` dropped are
+/// laid out anyhow to the nodes above it.
 pub(crate) fn write_layout(
     state: &mut Fingerprinter,
     plan: &dyn ExecutionPlan,
@@ -380,12 +382,18 @@ pub(crate) fn write_layout(
             state.write_str("any");
             state.write_usize(*partitions);
         }
-        Partitioning::Hash(keys, partitions) => {
-            state.write_str("hash");
-            state.write_usize(*partitions);
-            state.write_usize(keys.len());
-            keys.iter().try_for_each(|key| state.write_expr(key))?;
-        }
+        Partitioning::Hash(_, partitions) => match output_hash_keys(plan) {
+            Some(keys) => {
+                state.write_str("hash");
+                state.write_usize(*partitions);
+                state.write_usize(keys.len());
+                keys.iter().try_for_each(|key| state.write_expr(key))?;
+            }
+            None => {
+                state.write_str("any");
+                state.write_usize(*partitions);
+            }
+        },
         other => return Err(NoFingerprint::new(format!("rows laid out by {other}"))),
     }
     write_orders(state, plan)

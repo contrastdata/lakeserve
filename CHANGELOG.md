@@ -722,6 +722,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `NOT EXISTS`, `EXISTS`, `LEFT` and `FULL` joins whose build side is hashed mark the rows that
   matched without a lock. One that few rows matched took 0.35 s rather than 3 s on 192 cores.
 
+- A subquery or common table expression that a query reads in several places is also computed once
+  where its result leaves out a column that it groups by. Such copies were not recognized as the
+  same: on a cluster, each could run in full. TPC-DS q23a and q23b at scale 10 over plain Parquet
+  tables take 38% and 36% less time on two workers with 2 GiB, and 39% less CPU. Over Iceberg
+  tables they were fast already and take as long as before.
 - Tables with merge-on-read deletes are read faster. With 1% of the rows deleted, TPC-H takes 40%
   less time at scale 1 and 33% less at scale 10 with position delete files, and 31% and 25% less
   with deletion vectors. The rows that deletes leave of a file are a mask that its columns are

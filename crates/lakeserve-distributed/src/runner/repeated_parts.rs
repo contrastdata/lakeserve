@@ -57,7 +57,7 @@ use futures::StreamExt;
 use lakeserve_common_datafusion::scan::parquet_scan;
 use lakeserve_common_datafusion::session::topology::PlacementClass;
 use lakeserve_common_datafusion::statistics::Estimates;
-use lakeserve_common_datafusion::utils::plan::node_id;
+use lakeserve_common_datafusion::utils::plan::{node_id, output_hash_keys};
 use lakeserve_execution::kept_rows::reusing_rows;
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::shared_subplans::repeated_parts;
@@ -515,17 +515,17 @@ pub(super) fn substitute(
         if copies.contains(&node_id(node)) {
             // One scan for each copy, of the same rows: a node is in a plan once.
             let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(source.clone());
-            let laid_out: Arc<dyn ExecutionPlan> = match node.output_partitioning() {
-                partitioning @ Partitioning::Hash(_, _) => {
-                    Arc::new(RepartitionExec::try_new(scan, partitioning.clone())?)
-                }
-                partitioning if partitioning.partition_count() > 1 => {
-                    Arc::new(RepartitionExec::try_new(
-                        scan,
-                        Partitioning::RoundRobinBatch(partitioning.partition_count()),
-                    )?)
-                }
-                _ => scan,
+            let partitions = node.output_partitioning().partition_count();
+            let laid_out: Arc<dyn ExecutionPlan> = match output_hash_keys(node.as_ref()) {
+                Some(keys) => Arc::new(RepartitionExec::try_new(
+                    scan,
+                    Partitioning::Hash(keys.to_vec(), partitions),
+                )?),
+                None if partitions > 1 => Arc::new(RepartitionExec::try_new(
+                    scan,
+                    Partitioning::RoundRobinBatch(partitions),
+                )?),
+                None => scan,
             };
             return Ok(Some(laid_out));
         }

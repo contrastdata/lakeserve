@@ -1156,12 +1156,16 @@ mod tests {
     use datafusion::arrow::array::AsArray;
     use datafusion::arrow::datatypes::Int64Type;
     use datafusion::execution::TaskContext;
-    use datafusion::physical_expr::expressions::col;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, col, lit};
+    use datafusion::physical_expr::{Partitioning, PhysicalExpr};
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::common::collect;
     use datafusion::physical_plan::displayable;
+    use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::union::UnionExec;
     use datafusion::prelude::SessionConfig;
+    use lakeserve_common_datafusion::utils::plan::output_hash_keys;
 
     use super::*;
     use crate::options::default_session_options;
@@ -1252,6 +1256,30 @@ mod tests {
             .sum();
         assert!(told >= 1);
         drop(sources);
+    }
+
+    #[tokio::test]
+    async fn a_part_that_drops_the_keys_its_rows_are_hashed_by_is_shared() {
+        let options = options(&[]);
+        let v = || col("v", &schema()).unwrap();
+        // The groups hashed by `v`, of which each copy returns `v + 1` and not `v`.
+        let part = |keys: Vec<Arc<dyn PhysicalExpr>>| -> Arc<dyn ExecutionPlan> {
+            let hashed = Partitioning::Hash(keys, ROWS.len());
+            let groups = grouped(Arc::new(Source::laid_out(Some(1), ROWS, hashed, false)));
+            let next = Arc::new(BinaryExpr::new(v(), Operator::Plus, lit(1i64)));
+            let next: Vec<(Arc<dyn PhysicalExpr>, String)> = vec![(next, "next".into())];
+            Arc::new(ProjectionExec::try_new(next, groups).unwrap())
+        };
+        assert!(output_hash_keys(part(vec![v()]).as_ref()).is_none());
+        let plan = UnionExec::try_new(vec![part(vec![v()]), part(vec![v()])]).unwrap();
+        let expected = values(&plan, &context(options.clone())).await;
+        let shared = share_subplans(plan, &options, &none_remote).unwrap();
+        // The whole of each copy is shared, and not the groups below its projection.
+        for copy in shared.children() {
+            assert!(copy.is::<SharedSubplanExec>());
+        }
+        assert_eq!(shared_nodes(&shared), 2);
+        assert_eq!(values(&shared, &context(options)).await, expected);
     }
 
     #[tokio::test]
