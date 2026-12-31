@@ -51,9 +51,9 @@ jobs:
         run: |
           set -o pipefail
           python3 -m venv venv; venv/bin/pip install -q pyarrow
-          case "$ARMS" in WARM*) venv/bin/python -u bench/arm/warm.py out.json data ${{ inputs.rounds }} ${{ inputs.plans }} "${ARMS#WARM }" | tee report.md;; CLIENTS*) venv/bin/python -u bench/arm/clients.py data ${{ inputs.rounds }} ${{ inputs.plans }} "${ARMS#CLIENTS }" | tee report.md;; CALLS*) venv/bin/python -u bench/arm/calls.py data "${ARMS#CALLS }" | tee report.md;; ENV*) venv/bin/python -u bench/arm/envtries.py out.json data bin/A/lakeserve ${{ inputs.rounds }} "${ARMS#ENV }" | tee report.md;; MAPS*) venv/bin/python -u bench/arm/maps.py data bin/A/lakeserve ${{ inputs.plans }} | tee report.md;; *) venv/bin/python -u bench/arm/faults.py data bin/A/lakeserve ${{ inputs.plans }} ${{ inputs.rounds }} | tee report.md;; esac
+          case "$ARMS" in OWN*) venv/bin/python -u bench/arm/owntries.py out.json data bin/A/lakeserve ${{ inputs.rounds }} "${ARMS#OWN }" | tee report.md;; WARM*) venv/bin/python -u bench/arm/warm.py out.json data ${{ inputs.rounds }} ${{ inputs.plans }} "${ARMS#WARM }" | tee report.md;; CLIENTS*) venv/bin/python -u bench/arm/clients.py data ${{ inputs.rounds }} ${{ inputs.plans }} "${ARMS#CLIENTS }" | tee report.md;; CALLS*) venv/bin/python -u bench/arm/calls.py data "${ARMS#CALLS }" | tee report.md;; ENV*) venv/bin/python -u bench/arm/envtries.py out.json data bin/A/lakeserve ${{ inputs.rounds }} "${ARMS#ENV }" | tee report.md;; MAPS*) venv/bin/python -u bench/arm/maps.py data bin/A/lakeserve ${{ inputs.plans }} | tee report.md;; *) venv/bin/python -u bench/arm/faults.py data bin/A/lakeserve ${{ inputs.plans }} ${{ inputs.rounds }} | tee report.md;; esac
       - if: failure()
-        run: tail -50 table/log; df -h .
+        run: tail -50 table*/log; df -h .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
