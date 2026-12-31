@@ -1504,6 +1504,12 @@
               }
             },
             {
+              "name": "Box(TableModifier)",
+              "node": {
+                "nonTerminal": "TableModifier"
+              }
+            },
+            {
               "name": "Box(TableSampleClause)",
               "node": {
                 "nonTerminal": "TableSampleClause"
@@ -12604,6 +12610,30 @@
               }
             },
             {
+              "name": "TableExtension",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Box(TableJoin)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Box(TableModifier)"
+                      },
+                      {
+                        "nonTerminal": "Option(AliasClause)"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
               "name": "TableFactor",
               "node": {
                 "choice": [
@@ -12916,7 +12946,7 @@
                     "nonTerminal": "TableFactor"
                   },
                   {
-                    "nonTerminal": "Vector(TableJoin)"
+                    "nonTerminal": "Vector(TableExtension)"
                   }
                 ]
               }
@@ -14726,10 +14756,10 @@
               }
             },
             {
-              "name": "Vector(TableJoin)",
+              "name": "Vector(TableExtension)",
               "node": {
                 "zeroOrMore": {
-                  "nonTerminal": "TableJoin"
+                  "nonTerminal": "TableExtension"
                 }
               }
             },

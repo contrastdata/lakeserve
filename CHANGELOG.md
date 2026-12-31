@@ -787,6 +787,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
   and take less memory.
 
+- `PIVOT` and `UNPIVOT` after an alias, as in `FROM (SELECT ...) t PIVOT (...)`, and after a join,
+  which they then take as a whole. They were syntax errors.
+
 - [Pipe syntax](docs/sql-reference.md#queries): `FROM t |> WHERE v > 10 |> AGGREGATE sum(v) AS s
   GROUP BY k |> ORDER BY s DESC`, with the operators of Spark 4.1: `SELECT`, `EXTEND`, `SET`,
   `DROP`, `AS`, `WHERE`, `AGGREGATE`, joins, set operations, `PIVOT`, `UNPIVOT`, `TABLESAMPLE`,
