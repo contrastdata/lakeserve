@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, TableReference};
-use datafusion_expr::expr::{Alias, FieldMetadata, ScalarFunction};
+use datafusion_expr::expr::{Alias, FieldMetadata, PlannedReplaceSelectItem, ScalarFunction};
 use datafusion_expr::expr_rewriter::normalize_col;
 use datafusion_expr::utils::{columnize_expr, expand_qualified_wildcard, expand_wildcard};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Projection};
@@ -509,8 +509,12 @@ impl PlanResolver<'_> {
                     qualifier: None,
                     options,
                 } => {
+                    let first = projected.len();
                     for e in expand_wildcard(schema, &input, Some(&options))? {
                         projected.extend(to_named_expr(e, false, state)?)
+                    }
+                    if let Some(replace) = options.replace {
+                        self.replace_star_columns(&input, &mut projected[first..], replace)?;
                     }
                     expand_outer_wildcard(None, schema, state, &mut projected)?;
                 }
@@ -575,6 +579,27 @@ impl PlanResolver<'_> {
             }
         }
         Ok((input, projected))
+    }
+
+    /// Puts the expressions of `SELECT * REPLACE` in the place of the columns of the star. They get the
+    /// names as they are written there.
+    fn replace_star_columns(
+        &self,
+        input: &LogicalPlan,
+        columns: &mut [NamedExpr],
+        replace: PlannedReplaceSelectItem,
+    ) -> PlanResult<()> {
+        for (item, expr) in replace.items.into_iter().zip(replace.planned_expressions) {
+            let name = item.column_name.value;
+            let key = self.merge_name_key(&name);
+            let expr = columnize_expr(normalize_col(expr, input)?, input)?;
+            for column in columns.iter_mut() {
+                if matches!(column.name.as_slice(), [name] if self.merge_name_key(name) == key) {
+                    *column = NamedExpr::new(vec![name.clone()], expr.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Materialize metadata from this SELECT layer before lowering its windows.
