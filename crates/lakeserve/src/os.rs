@@ -89,8 +89,9 @@ impl Preload {
 /// which slows short queries on network block storage. The file is read rather than advised:
 /// Linux reads at most a readahead window for each `WILLNEED`.
 ///
-/// Most of a release's code runs for no usual query. `packaging/order-code/order-code.py` puts what does in
-/// one place, and only the rest of the file is read after the server has become ready.
+/// Most of a release's code runs for no usual query. `packaging/order-code/order-code.py` puts what
+/// does in one place. The rest of the code, and the tables that only a panic reads, are read after
+/// the server has become ready.
 #[cfg(target_os = "linux")]
 pub(crate) fn preload_executable() -> Preload {
     let (done, finished) = tokio::sync::oneshot::channel();
@@ -98,7 +99,11 @@ pub(crate) fn preload_executable() -> Preload {
         let file = std::fs::File::open("/proc/self/exe")?;
         let len = file.metadata()?.len();
         let maps = std::fs::read_to_string("/proc/self/maps")?;
-        let rest = rarely_run_code(&maps, ordered_code());
+        let mut rest = rarely_run_code(&maps, ordered_code());
+        if !rest.is_empty() {
+            rest.extend(unwind_tables(&file)?);
+            rest.sort_unstable_by_key(|part| part.start);
+        }
         for part in without(0..len, &rest) {
             read_range(&file, part)?;
         }
@@ -186,6 +191,46 @@ fn rarely_run_code(
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect()
+}
+
+/// Where the tables for unwinding the stack are in a 64-bit little-endian ELF file, one after the
+/// other.
+#[cfg(target_os = "linux")]
+fn unwind_tables(file: &std::fs::File) -> std::io::Result<Option<std::ops::Range<u64>>> {
+    use std::os::unix::fs::FileExt;
+    fn number(bytes: &[u8], at: usize, len: usize) -> u64 {
+        let bytes = bytes.iter().skip(at).take(len).rev();
+        bytes.fold(0, |number, byte| (number << 8) | u64::from(*byte))
+    }
+    let mut header = [0; 64];
+    file.read_exact_at(&mut header, 0)?;
+    let (size, count) = (number(&header, 58, 2), number(&header, 60, 2));
+    let mut sections = vec![0; (size * count) as usize];
+    file.read_exact_at(&mut sections, number(&header, 40, 8))?;
+    let sections: Vec<_> = sections.chunks_exact(size.max(64) as usize).collect();
+    let place = |section: &[u8]| {
+        let start = number(section, 24, 8);
+        start..start + number(section, 32, 8)
+    };
+    let Some(names) = sections.get(number(&header, 62, 2) as usize) else {
+        return Ok(None);
+    };
+    let names = place(names);
+    let mut text = vec![0; (names.end - names.start) as usize];
+    file.read_exact_at(&mut text, names.start)?;
+    let find = |name: &[u8]| {
+        let named = |section: &&&[u8]| {
+            let rest = text.get(number(section, 0, 4) as usize..);
+            rest.is_some_and(|rest| rest.starts_with(name))
+        };
+        sections.iter().find(named).map(|section| place(section))
+    };
+    let first = find(b".gcc_except_table\0");
+    let last = find(b".eh_frame\0");
+    Ok(first
+        .zip(last)
+        .map(|(first, last)| first.start..last.end)
+        .filter(|tables| tables.start < tables.end))
 }
 
 /// `whole` without `parts`, which are in order and do not overlap.
@@ -728,6 +773,16 @@ mod tests {
             lakeserve_ordered_code_begins(),
             lakeserve_ordered_code_ends()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_tables_for_unwinding_are_found() {
+        let file = std::fs::File::open("/proc/self/exe").unwrap();
+        let tables = unwind_tables(&file).unwrap().unwrap();
+        assert!(tables.end <= file.metadata().unwrap().len());
+        // A test has more than a function to unwind.
+        assert!(tables.end - tables.start > 10_000, "{tables:?}");
     }
 
     #[cfg(target_os = "linux")]
