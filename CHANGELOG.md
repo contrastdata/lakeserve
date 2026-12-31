@@ -715,6 +715,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Workers need the same registration. See
   [the server's extensions](docs/architecture.md#building-a-server-with-extensions).
 
+- `*` and `t.*` as arguments of any function and in `IN` lists, as in `coalesce(*)`,
+  `concat(t.*, 'x')`, `struct(* EXCEPT (b))` or `2 IN (*)`. They failed with "Physical plan does not
+  support logical expression Wildcard". `count(t.*)` is refused, as in Spark.
+
 - Servers embedding Lakeserve can [run custom scans and partition-local operators on
   workers](docs/cluster.md#extension-operators). A scan defines the units of work that
   the planner must keep together.

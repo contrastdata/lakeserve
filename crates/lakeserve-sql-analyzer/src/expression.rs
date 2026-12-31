@@ -9,8 +9,8 @@ use lakeserve_sql_parser::ast::expression::{
     GroupingElement, GroupingExpr, GroupingSet, LambdaFunctionParameters, NullTreatment,
     OrderByExpr, OrderDirection, OrderNulls, OverClause, PatternEscape, PatternQuantifier,
     TableArgumentExprs, TableArgumentOrder, TableArgumentPartitioning, TableArgumentPartitions,
-    TableArgumentSortItems, TableExpr, TrimExpr, UnaryOperator, WindowFrame, WindowFrameBound,
-    WindowModifier, WindowSpec, WithinGroupClause,
+    TableArgumentSortItems, TableExpr, TrimExpr, UnaryOperator, WildcardExcept, WindowFrame,
+    WindowFrameBound, WindowModifier, WindowSpec, WithinGroupClause,
 };
 use lakeserve_sql_parser::ast::identifier::{ObjectName, QualifiedWildcard};
 use lakeserve_sql_parser::ast::literal::{NumberLiteral, StringLiteral};
@@ -147,6 +147,16 @@ pub fn from_ast_object_name(name: ObjectName) -> SqlResult<spec::ObjectName> {
         .map(|i| i.value)
         .collect::<Vec<_>>()
         .into())
+}
+
+fn from_ast_wildcard_except(except: Option<WildcardExcept>) -> spec::WildcardOptions {
+    spec::WildcardOptions {
+        except_columns: except.map(|except| {
+            let names = except.columns.into_items();
+            names.map(|name| name.value.into()).collect()
+        }),
+        ..Default::default()
+    }
 }
 
 pub fn from_ast_qualified_wildcard(wildcard: QualifiedWildcard) -> SqlResult<spec::ObjectName> {
@@ -356,7 +366,7 @@ fn from_ast_nested_expression(expr: Expr) -> SqlResult<spec::Expr> {
                 order_by: None,
             }))
         }
-        Expr::Wildcard(expr, _, _) => {
+        Expr::Wildcard(expr, _, _, except) => {
             let expr = from_ast_expression(*expr)?;
             match expr {
                 spec::Expr::UnresolvedAttribute {
@@ -366,7 +376,7 @@ fn from_ast_nested_expression(expr: Expr) -> SqlResult<spec::Expr> {
                 } => Ok(spec::Expr::UnresolvedStar {
                     target: Some(name),
                     plan_id: None,
-                    wildcard_options: Default::default(),
+                    wildcard_options: from_ast_wildcard_except(except),
                 }),
                 _ => Err(SqlError::invalid("wildcard qualifier")),
             }
@@ -1144,12 +1154,7 @@ fn from_ast_atom_expression(atom: AtomExpr) -> SqlResult<spec::Expr> {
         AtomExpr::Wildcard(_, except) => Ok(spec::Expr::UnresolvedStar {
             target: None,
             plan_id: None,
-            wildcard_options: spec::WildcardOptions {
-                except_columns: except.map(|(_, _, names, _)| {
-                    names.into_items().map(|name| name.value.into()).collect()
-                }),
-                ..Default::default()
-            },
+            wildcard_options: from_ast_wildcard_except(except),
         }),
         AtomExpr::StringLiteral(head, tail) => from_ast_string_literal(head, tail),
         AtomExpr::NumberLiteral(value) => from_ast_number_literal(value),

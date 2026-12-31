@@ -104,7 +104,13 @@ impl PlanResolver<'_> {
                 }
                 let canonical_function_name = function_name.to_ascii_lowercase();
                 let (argument_display_names, arguments) = self
-                    .resolve_expressions_and_names(arguments, schema, state)
+                    .resolve_function_arguments(
+                        &canonical_function_name,
+                        is_distinct,
+                        arguments,
+                        schema,
+                        state,
+                    )
                     .await?;
                 let function = get_built_in_window_function(&canonical_function_name)?;
                 // As in Spark, a ranking or offset function rejects `DISTINCT` and `FILTER` as

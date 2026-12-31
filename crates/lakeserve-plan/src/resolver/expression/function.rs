@@ -4,8 +4,7 @@ use arrow::datatypes::DataType;
 use datafusion_common::DFSchemaRef;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::registry::FunctionRegistry;
-use datafusion_expr::utils::{expand_qualified_wildcard, expand_wildcard};
-use datafusion_expr::{EmptyRelation, Expr, ExprSchemable, LogicalPlan, and, cast, expr, or};
+use datafusion_expr::{Expr, ExprSchemable, and, cast, expr, or};
 use datafusion_functions::core::getfield::GetFieldFunc;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::spec;
@@ -30,6 +29,7 @@ use crate::resolver::expression::lambda::is_spec_lambda_argument;
 use crate::resolver::expression::predicate::{
     coerce_ansi_float_widening, coerce_comparison_predicate,
 };
+use crate::resolver::expression::wildcard::is_star;
 use crate::resolver::state::PlanResolverState;
 
 /// The most terms of a chain of `AND` or `OR` that nest from the left. What evaluates them may
@@ -109,7 +109,7 @@ impl PlanResolver<'_> {
 
         let has_spec_lambda_argument = arguments.iter().any(is_spec_lambda_argument);
 
-        let (argument_display_names, arguments) = if canonical_function_name == "struct" {
+        let (mut argument_display_names, arguments) = if canonical_function_name == "struct" {
             self.resolve_struct_expressions_and_names(arguments, schema, state)
                 .await?
         } else if has_spec_lambda_argument && is_higher_order_function(&canonical_function_name) {
@@ -121,8 +121,14 @@ impl PlanResolver<'_> {
             )
             .await?
         } else {
-            self.resolve_expressions_and_names(arguments, schema, state)
-                .await?
+            self.resolve_function_arguments(
+                &canonical_function_name,
+                is_distinct,
+                arguments,
+                schema,
+                state,
+            )
+            .await?
         };
 
         let has_lambda_argument = arguments.iter().any(|x| matches!(x, expr::Expr::Lambda(_)));
@@ -204,75 +210,46 @@ impl PlanResolver<'_> {
                         };
                         func(input)?
                     }
-                    _ => {
-                        match self.aggregate_function(&canonical_function_name) {
-                            Ok(func) => {
-                                let filter = match filter {
-                                    Some(x) => Some(Box::new(
-                                        self.resolve_aggregate_filter(*x, schema, state).await?,
-                                    )),
-                                    None => None,
-                                };
-                                let order_by = match order_by {
-                                    Some(x) => {
-                                        self.resolve_sort_orders(x, true, schema, state).await?
-                                    }
-                                    None => vec![],
-                                };
-                                // For DISTINCT aggregate functions with a wildcard argument (e.g., COUNT(DISTINCT *)),
-                                // expand the wildcard to visible column references here in the resolver where we have
-                                // access to `state` for hidden-column filtering. This ensures hidden columns (e.g.,
-                                // join keys) are excluded from the distinct count.
-                                #[expect(deprecated)]
-                                let arguments = if is_distinct
-                                    && matches!(
-                                        arguments.as_slice(),
-                                        [expr::Expr::Wildcard {
-                                            qualifier: None,
-                                            options: _
-                                        }]
-                                    ) {
-                                    schema
-                                        .columns()
-                                        .into_iter()
-                                        .filter(|c| {
-                                            state
-                                                .get_field_info(&c.name)
-                                                .is_ok_and(|info| !info.is_hidden())
-                                        })
-                                        .map(expr::Expr::Column)
-                                        .collect()
-                                } else {
-                                    self.cast_string_arguments(
-                                        &canonical_function_name,
-                                        arguments,
-                                        filter.as_deref(),
-                                        schema,
-                                    )?
-                                };
-                                let input = AggFunctionInput {
-                                    arguments,
-                                    distinct: is_distinct,
-                                    ignore_nulls,
-                                    filter,
-                                    order_by,
-                                    preserve_count_argument_columns: state
-                                        .config()
-                                        .preserve_count_argument_columns,
-                                    function_context: FunctionContextInput {
-                                        argument_display_names: &argument_display_names,
-                                        plan_config: &self.config,
-                                        session_context: self.ctx,
-                                        schema,
-                                    },
-                                };
-                                func(input)?
-                            }
-                            _ => {
-                                return Err(unknown_function_error(&function_name));
-                            }
+                    _ => match self.aggregate_function(&canonical_function_name) {
+                        Ok(func) => {
+                            let filter = match filter {
+                                Some(x) => Some(Box::new(
+                                    self.resolve_aggregate_filter(*x, schema, state).await?,
+                                )),
+                                None => None,
+                            };
+                            let order_by = match order_by {
+                                Some(x) => self.resolve_sort_orders(x, true, schema, state).await?,
+                                None => vec![],
+                            };
+                            let arguments = self.cast_string_arguments(
+                                &canonical_function_name,
+                                arguments,
+                                filter.as_deref(),
+                                schema,
+                            )?;
+                            let input = AggFunctionInput {
+                                arguments,
+                                distinct: is_distinct,
+                                ignore_nulls,
+                                filter,
+                                order_by,
+                                preserve_count_argument_columns: state
+                                    .config()
+                                    .preserve_count_argument_columns,
+                                function_context: FunctionContextInput {
+                                    argument_display_names: &argument_display_names,
+                                    plan_config: &self.config,
+                                    session_context: self.ctx,
+                                    schema,
+                                },
+                            };
+                            func(input)?
                         }
-                    }
+                        _ => {
+                            return Err(unknown_function_error(&function_name));
+                        }
+                    },
                 }
             }
         };
@@ -294,26 +271,6 @@ impl PlanResolver<'_> {
             func
         };
 
-        // When `COUNT(DISTINCT *)` is used, expand the wildcard display names
-        // to individual column names so the output header matches Spark JVM behavior
-        // (e.g., `count(DISTINCT a, b, c)` instead of `count(DISTINCT *)`).
-        let mut argument_display_names =
-            if is_distinct && argument_display_names.iter().any(|n| n == "*") {
-                schema
-                    .columns()
-                    .iter()
-                    .filter_map(|c| {
-                        let info = state.get_field_info(&c.name).ok()?;
-                        if info.is_hidden() {
-                            None
-                        } else {
-                            Some(info.name().to_string())
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                argument_display_names
-            };
         // Only the built-in norm displays its default degree, not same-named UDFs.
         if let Expr::ScalarFunction(function) = &func
             && function.func.inner().is::<VectorNorm>()
@@ -449,23 +406,55 @@ impl PlanResolver<'_> {
             .await
     }
 
+    /// The arguments of a function with their display names. The star of `count(*)` stays one, and
+    /// as in Spark, `count` does not take the star of one relation, which would count only the
+    /// rows without a NULL.
+    pub(super) async fn resolve_function_arguments(
+        &self,
+        function_name: &str,
+        is_distinct: bool,
+        arguments: Vec<spec::Expr>,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(Vec<String>, Vec<Expr>)> {
+        if function_name == "count"
+            && let [spec::Expr::UnresolvedStar { target, .. }] = arguments.as_slice()
+        {
+            if target.is_none() && !is_distinct {
+                return self
+                    .resolve_expressions_and_names(arguments, schema, state)
+                    .await;
+            }
+            let target = target.clone();
+            let star = self
+                .resolve_named_expression(arguments.one()?, schema, state)
+                .await?;
+            if let Some(target) = target
+                && is_star(&star.expr)
+            {
+                let target = <Vec<String>>::from(target).join(".");
+                return Err(PlanError::analysis(format!(
+                    "count({target}.*) is not allowed. Please use count(*) or expand the columns \
+                     manually, e.g. count(col1, col2)."
+                )));
+            }
+            let columns = self.expand_star(star, schema, state)?;
+            return Ok(columns
+                .into_iter()
+                .map(|column| Ok((column.name.one()?, column.expr)))
+                .collect::<PlanResult<Vec<_>>>()?
+                .into_iter()
+                .unzip());
+        }
+        self.resolve_expression_list(arguments, schema, state).await
+    }
+
     async fn resolve_struct_expressions_and_names(
         &self,
         expressions: Vec<spec::Expr>,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<(Vec<String>, Vec<expr::Expr>)> {
-        fn column_display_name(
-            column: &datafusion_common::Column,
-            state: &PlanResolverState,
-        ) -> PlanResult<Option<String>> {
-            let info = state.get_field_info(column.name())?;
-            if info.is_hidden() {
-                return Ok(None);
-            }
-            Ok(Some(info.name().to_string()))
-        }
-
         let mut names: Vec<String> = vec![];
         let mut exprs: Vec<expr::Expr> = vec![];
 
@@ -505,60 +494,21 @@ impl PlanResolver<'_> {
                 None
             };
 
+            let is_multi_expr = matches!(
+                &expr,
+                Expr::ScalarFunction(f) if f.func.inner().is::<MultiExpr>()
+            );
             match expr {
-                // Expand wildcard inside `struct(...)` only, to match Spark behavior:
-                // - struct(*) expands to all visible columns
-                // - struct(alias.*) expands to all visible columns from that qualifier
-                #[expect(deprecated)]
-                Expr::Wildcard { qualifier, options } => {
-                    let schema = &Self::local_schema(schema, state);
-                    let plan = LogicalPlan::EmptyRelation(EmptyRelation {
-                        produce_one_row: false,
-                        schema: schema.clone(),
-                    });
-
-                    let expanded = match qualifier {
-                        Some(q) => expand_qualified_wildcard(&q, schema, Some(&options))?,
-                        None => expand_wildcard(schema, &plan, Some(&options))?,
-                    };
-
-                    for e in expanded {
-                        let Expr::Column(column) = e else {
-                            return Err(PlanError::internal(format!(
-                                "column expected for expanded wildcard expression in struct, got: {e:?}"
-                            )));
-                        };
-                        if let Some(display_name) = column_display_name(&column, state)? {
-                            names.push(display_name);
-                            exprs.push(Expr::Column(column));
-                        }
+                expr if is_star(&expr) || is_multi_expr => {
+                    for field in self.expand_star(NamedExpr::new(name, expr), schema, state)? {
+                        let name = field.name.one()?;
+                        exprs.push(match field.expr {
+                            expr @ Expr::Column(_) => expr,
+                            expr => expr.alias(&name),
+                        });
+                        names.push(name);
                     }
                 }
-
-                // Nested-field wildcard expansion can produce a MultiExpr.
-                // Flatten it so `struct(a.*)` can become `struct(a.x, a.y, ...)`.
-                Expr::ScalarFunction(ScalarFunction { func, args })
-                    if func.inner().is::<MultiExpr>() =>
-                {
-                    if name.len() == args.len() {
-                        for (n, arg) in name.into_iter().zip(args) {
-                            let field_name = n;
-                            names.push(field_name.clone());
-                            exprs.push(Expr::Alias(expr::Alias::new(
-                                arg,
-                                None::<datafusion_common::TableReference>,
-                                field_name,
-                            )));
-                        }
-                    } else {
-                        return Err(PlanError::internal(format!(
-                            "MultiExpr in struct argument must provide one name per expression, got {} names for {} expressions",
-                            name.len(),
-                            args.len()
-                        )));
-                    }
-                }
-
                 other => {
                     names.push(name.one()?);
                     // A reference may resolve to an alias with different casing.
