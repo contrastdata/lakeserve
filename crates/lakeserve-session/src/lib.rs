@@ -61,6 +61,7 @@ mod tests {
     mod lateral_joins;
     mod listing_reads;
     mod local_drop;
+    mod map_fields;
     mod materialize_index;
     mod merge_on_read;
     mod metadata_cleanup;
