@@ -57,7 +57,7 @@ jobs:
           git -C ~/df checkout -q f6ddf3a53e9528f5f025613dced4693f2a2385bc -- datafusion/core/tests/tpc-ds
           sudo systemctl stop unattended-upgrades apt-daily.timer apt-daily-upgrade.timer || true
       - name: TPC-DS
-        if: matrix.m.shape == 'ds' || matrix.m.shape == 'prof'
+        if: matrix.m.shape != 'cyc'
         run: |
           gh run download 52849300897 -R "$GITHUB_REPOSITORY" -n data -D ~/dl; tar -xf ~/dl/data.tar -C ~/share; rm ~/dl/data.tar; df -h /
           if [ "$(uname -m)" = x86_64 ] && [ "$STORE" = s3 ]; then

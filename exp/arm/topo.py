@@ -15,8 +15,21 @@ OUT, TIMED = C / 'results/tp', int(os.environ.get('TIMED', 3))
 M = dict(pg='lakeserve_parquet_decompressed_pages_bytes', bt='lakeserve_parquet_decoded_batches_bytes', cancelled='lakeserve_memory_cancelled_queries_total',
          filled='lakeserve_block_cache_disk_write_bytes_total', hits='lakeserve_parquet_decompressed_pages_hits_total')
 mem = dict(local=mib, coordinator=3072, worker=mib)
-DB = 'tpcds_sf10' if shape == 'ds' else None
-qs = dict(agg=lambda: cb('q13', 'q16', 'q18', 'q28', 'q32', 'q33'), f2=lambda: cb('q5', 'q13', 'q18', 'q20', 'q22', 'q27', 'q28', 'q32'), cyc=cb,
+DB = 'tpcds_sf10' if shape in ('ds', 'sorts') else None
+T0 = 'tpcds_sf10.store_sales'
+SORTS = [
+    ('w_ints', f'SELECT max(s), count(*) FROM (SELECT sum(ss_quantity) OVER (PARTITION BY ss_customer_sk ORDER BY ss_sold_date_sk, ss_ticket_number ROWS UNBOUNDED PRECEDING) s FROM {T0}) t'),
+    ('w_item_date', f'SELECT max(d), count(d) FROM (SELECT ss_sold_date_sk - lag(ss_sold_date_sk) OVER (PARTITION BY ss_item_sk ORDER BY ss_sold_date_sk) d FROM {T0}) t'),
+    ('w_decimal', f'SELECT sum(r) FROM (SELECT dense_rank() OVER (PARTITION BY ss_store_sk, ss_sold_date_sk ORDER BY ss_net_paid DESC) r FROM {T0}) t'),
+    ('w_wide', f'SELECT max(a), max(b), max(c) FROM (SELECT lag(ss_net_profit) OVER w a, lead(ss_ext_sales_price) OVER w b, sum(ss_net_paid_inc_tax) OVER w c FROM {T0} WINDOW w AS (PARTITION BY ss_item_sk ORDER BY ss_ticket_number)) t'),
+    ('w_two', f'SELECT max(a), max(b) FROM (SELECT sum(ss_quantity) OVER (PARTITION BY ss_item_sk ORDER BY ss_sold_date_sk, ss_ticket_number) a, sum(ss_quantity) OVER (PARTITION BY ss_store_sk ORDER BY ss_sold_date_sk, ss_ticket_number, ss_item_sk) b FROM {T0} WHERE ss_sold_date_sk < 2451500) t'),
+    ('w_double', f'SELECT max(d) FROM (SELECT x - lag(x) OVER (PARTITION BY ss_store_sk ORDER BY x) d FROM (SELECT ss_store_sk, CAST(ss_net_profit AS DOUBLE) / 3 x FROM {T0}) u) t'),
+    ('w_string', f"SELECT max(l) FROM (SELECT length(lag(c_email_address) OVER (PARTITION BY c_last_name ORDER BY c_first_name, c_email_address)) l FROM tpcds_sf10.customer) t"),
+    ('w_unfit', f'SELECT max(s) FROM (SELECT sum(ss_quantity) OVER (PARTITION BY ss_customer_sk ORDER BY ss_ticket_number, ss_item_sk, ss_net_profit, ss_net_paid ROWS UNBOUNDED PRECEDING) s FROM {T0} WHERE ss_sold_date_sk < 2451500) t'),
+    ('o_limit', f'SELECT ss_item_sk, ss_ticket_number FROM {T0} ORDER BY ss_sold_date_sk, ss_ticket_number, ss_item_sk LIMIT 1000 OFFSET 3000000'),
+    ('w_dim', 'SELECT max(d) FROM (SELECT d_date_sk - lag(d_date_sk) OVER (PARTITION BY d_year ORDER BY d_moy, d_dom) d FROM tpcds_sf10.date_dim) t'),
+]
+qs = dict(sorts=lambda: SORTS, agg=lambda: cb('q13', 'q16', 'q18', 'q28', 'q32', 'q33'), f2=lambda: cb('q5', 'q13', 'q18', 'q20', 'q22', 'q27', 'q28', 'q32'), cyc=cb,
           ds=lambda: run.queries_of('tpcds', bench, os.environ['TPCDS_QUERIES'])[0])[shape]()
 if os.environ.get('ONLY'): qs = [q for q in qs if q[0] in os.environ['ONLY'].split()]
 if os.environ.get('ORDER'): qs = [dict((q[0], q) for q in qs)[n] for n in os.environ['ORDER'].split()]  # in this order; a query may come several times a pass
