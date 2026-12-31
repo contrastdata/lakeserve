@@ -927,6 +927,7 @@ pub struct MaintenanceConfig {
     pub enabled: bool,
     pub catalogs: Vec<String>,
     pub concurrency: usize,
+    pub startup_delay_secs: u64,
     pub shutdown_grace_secs: u64,
 }
 
@@ -1279,6 +1280,7 @@ mod tests {
         let config = AppConfig::load(None).unwrap();
         assert!(!config.maintenance.enabled);
         assert_eq!(config.maintenance.concurrency, 2);
+        assert_eq!(config.maintenance.startup_delay_secs, 60);
         assert!(config.maintenance.catalogs(&config.catalog).is_empty());
         let catalogs = r#"catalog.list = [
             { type = "iceberg_local", name = "local", warehouse = "/tmp/warehouse", table_defaults = { "lakeserve.maintenance.enabled" = "true" } },
