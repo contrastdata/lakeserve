@@ -19,7 +19,7 @@ async fn rows(tables: &Tables, ansi_mode: bool, query: &str) -> Result<Vec<Strin
 #[test]
 fn a_name_after_a_map_is_a_key() -> Result<()> {
     on_server_stack(|| async {
-        let tables = Tables::new()?;
+        let tables = Tables::with_server_rules()?;
         for (query, expected) in [
             (
                 "SELECT m.a, m.B, m.b, t.m.a FROM (SELECT map('a', 5, 'B', 6) AS m, map(1, 'x') AS n, named_struct('x', map('k', named_struct('z', 7))) AS s, array(map('a', 1)) AS l, map(DATE '2024-01-01', 2) AS d) t",
@@ -95,7 +95,7 @@ fn a_name_after_a_map_is_a_key() -> Result<()> {
 #[test]
 fn a_malformed_key_is_null_without_ansi_mode() -> Result<()> {
     on_server_stack(|| async {
-        let tables = Tables::new()?;
+        let tables = Tables::with_server_rules()?;
         for (query, expected) in [(
             "SELECT n.a, n.`1` FROM (SELECT map('a', 5, 'B', 6) AS m, map(1, 'x') AS n, named_struct('x', map('k', named_struct('z', 7))) AS s, array(map('a', 1)) AS l, map(DATE '2024-01-01', 2) AS d) t",
             vec!["{null, x}"],
@@ -109,7 +109,7 @@ fn a_malformed_key_is_null_without_ansi_mode() -> Result<()> {
 #[test]
 fn a_group_is_kept_by_a_field_of_an_alias() -> Result<()> {
     on_server_stack(|| async {
-        let tables = Tables::new()?;
+        let tables = Tables::with_server_rules()?;
         for (query, expected) in [
             (
                 "SELECT named_struct('x', max(a)) AS s FROM VALUES (1, 'x'), (2, 'y') t(a, b) HAVING s.x > 1",
