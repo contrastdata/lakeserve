@@ -763,6 +763,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
+  than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
+  binaries are a quarter smaller and have the code that usual queries call in one place. The
+  server is ready once it has read that code, and reads the rest ten seconds later.
+
 - Short queries that run again and again start sooner. The server keeps the scan it makes of a
   table's current snapshot until the next commit, instead of converting the table's schema again
   for every query, and looks for repeated parts only in plans where two parts read the same
