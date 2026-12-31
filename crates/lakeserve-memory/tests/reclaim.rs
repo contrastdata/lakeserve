@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use lakeserve_memory::mimalloc::{self, MiMalloc, collect};
-use lakeserve_memory::{QueryMemory, in_scope};
+use lakeserve_memory::{Purge, QueryMemory, in_scope};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -51,10 +51,10 @@ fn query_threads_return_pages_freed_by_other_threads() -> Result<(), Box<dyn Err
     let peak = anonymous_kib()?;
     // The governor can purge arenas. Only the owner can drain its heap.
     drop(blocks);
-    collect(true);
+    collect(Purge::All);
     resume.send(())?;
     assert!(recv.recv()?.is_none());
-    collect(true);
+    collect(Purge::All);
     let after = anonymous_kib()?;
     resume.send(())?;
     worker.join().map_err(|_| "worker panicked")?;

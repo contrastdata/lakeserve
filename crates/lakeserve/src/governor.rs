@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use lakeserve_execution::memory_pool::{Held, MemoryArbiter, ServerMemoryPool};
 use lakeserve_execution::reuse::ArtifactCache;
-use lakeserve_memory::{ScanGate, ServerMemory};
+use lakeserve_memory::{Purge, ScanGate, ServerMemory};
 use lakeserve_storage::BlockCache;
 use log::{info, warn};
 
@@ -107,9 +107,9 @@ type ReadMemory = Box<dyn Fn() -> Option<ProcessMemory> + Send + Sync>;
 /// The resident bytes of freed memory that allocations took for reuse, ever, wrapping around:
 /// [`reused_memory`] in a server.
 type ReusedMemory = Box<dyn Fn() -> usize + Send + Sync>;
-/// Returns freed memory to the OS, all of it if told to, else if it is time; returns whether it
-/// did: [`release_freed_memory`] in a server.
-type Release = fn(bool) -> bool;
+/// Returns freed memory to the OS; returns whether it did, which it does not while another thread
+/// does: [`release_freed_memory`] in a server.
+type Release = fn(Purge) -> bool;
 
 /// Memory the server holds for itself that it gives back to queries that need it: the
 /// decompressed Parquet pages, the blocks waiting to be written to the block cache's disk, and the
@@ -379,8 +379,20 @@ impl Shared {
             }
             *remeasured = Some(Instant::now());
         }
-        release(true);
-        self.measure_returned();
+        self.measure_after(release(Purge::All));
+    }
+
+    /// Measures the process, and as [`Self::measure_returned`] does if freed memory `returned` to
+    /// the OS.
+    ///
+    /// Returning gigabytes takes a while, during which others ask for the same and get nothing
+    /// back. The slack that they find is no slack that a return left.
+    fn measure_after(&self, returned: bool) -> Option<ProcessMemory> {
+        if returned {
+            self.measure_returned()
+        } else {
+            self.measure()
+        }
     }
 
     /// Measures the process, and from it the slack.
@@ -781,28 +793,25 @@ impl Watch {
     /// Measures the process once `release` returned freed memory to the OS: what has been free
     /// for the allocator's purge delay on every tick, or every [`RELEASE_WITH_ROOM_EVERY`] while
     /// the process has room, and all of it at once whenever the process is above its hard limit.
+    ///
+    /// Without room, the free parts of huge pages go too: queries lack them more than they lack
+    /// huge pages.
     fn sample(&mut self, now: Instant, release: Release) {
-        let every = if self.roomy {
-            self.release_with_room_every
+        let (every, purge) = if self.roomy {
+            (self.release_with_room_every, Purge::Due)
         } else {
-            RELEASE_EVERY
+            (RELEASE_EVERY, Purge::DueInParts)
         };
         let returned = now.duration_since(self.last_release) >= every && {
             self.last_release = now;
-            release(false)
+            release(purge)
         };
         let shared = &self.shared;
-        let measured = if returned {
-            shared.measure_returned()
-        } else {
-            shared.measure()
-        };
-        let Some(mut memory) = measured else {
+        let Some(mut memory) = shared.measure_after(returned) else {
             return;
         };
         if memory.charged() > shared.options.hard_limit {
-            release(true);
-            memory = shared.measure_returned().unwrap_or(memory);
+            memory = shared.measure_after(release(Purge::All)).unwrap_or(memory);
         }
         self.roomy = memory.charged() <= shared.options.budget / 4 * ROOMY_SHARE;
         self.tick(now, memory.charged(), release);
@@ -875,7 +884,7 @@ impl Watch {
             HugePageWatch::GivenUp => HugePageWatch::GivenUp,
             HugePageWatch::Kept(Some(after)) if now < after => self.huge_pages,
             HugePageWatch::Kept(_) if over => {
-                release(true);
+                release(Purge::All);
                 HugePageWatch::Checking(now)
             }
             HugePageWatch::Kept(after) => HugePageWatch::Kept(after),
@@ -967,7 +976,7 @@ fn give_up_huge_pages() {
         .name("huge-pages".to_string())
         .spawn(|| {
             crate::huge_pages::give_up();
-            release_freed_memory(true);
+            release_freed_memory(Purge::All);
         });
     if let Err(e) = spawned {
         warn!("cannot give huge pages up: {e}");
@@ -990,13 +999,14 @@ fn returning_freed<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Returns freed memory to the OS if it is time, and with `force` all of it now; returns whether
-/// it did.
-fn release_freed_memory(force: bool) -> bool {
+/// Returns the freed memory that `purge` names to the OS; returns whether it did.
+fn release_freed_memory(purge: Purge) -> bool {
     #[cfg(feature = "mimalloc")]
-    return lakeserve_memory::mimalloc::collect(force);
+    return lakeserve_memory::mimalloc::collect(purge);
     #[cfg(not(feature = "mimalloc"))]
-    force
+    {
+        purge == Purge::All
+    }
 }
 
 #[cfg(test)]
