@@ -279,13 +279,15 @@ pub(super) fn merges_dominate(aggregate: &Aggregate, options: &ConfigOptions) ->
     let groups = groups
         .into_iter()
         .try_fold(1usize, |most, ndv| Some(most.saturating_mul(ndv?)));
-    Some(merges_many(
-        rows,
-        pairs,
-        groups.unwrap_or(usize::MAX),
-        options.execution.target_partitions,
-        PlanResources::local_cores(options),
-    ))
+    let partitions = options.execution.target_partitions;
+    let merges_many =
+        |cores| merges_many(rows, pairs, groups.unwrap_or(usize::MAX), partitions, cores);
+    // More cores wait longer for the one that merges. Where one core would wait, or not even all
+    // of them would, the answer holds whatever else runs.
+    Some(
+        merges_many(1)
+            || merges_many(partitions) && merges_many(PlanResources::local_cores(options)),
+    )
 }
 
 fn merges_many(rows: usize, pairs: usize, groups: usize, partitions: usize, cores: usize) -> bool {

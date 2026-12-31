@@ -34,6 +34,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionConfig;
+use lakeserve_common_datafusion::options::count_free_cores_read;
 use lakeserve_common_datafusion::session::job::JobService;
 use lakeserve_common_datafusion::session::parallelism::{Parallelism, next_local_share};
 use lakeserve_common_datafusion::session::topology::Deployment;
@@ -63,6 +64,7 @@ pub fn local_parallelism(config: &SessionConfig) -> Option<LocalParallelism> {
 
 impl LocalParallelism {
     fn share(&self, maximum: usize) -> usize {
+        count_free_cores_read();
         let Some(jobs) = self.jobs.upgrade() else {
             return maximum;
         };
