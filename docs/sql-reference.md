@@ -113,7 +113,8 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `EXPLAIN` | Stable | Modes below. |
 | `SET key = value` | Stable | Sets a session setting. |
 | `SET TIME ZONE` | Stable | `LOCAL`, a zone name or an interval. |
-| `SET`, `SET key`, `SET -v` | Not implemented | Listing or showing settings. |
+| `SET`, `SET key` | Stable | The settings that the session changed, or the value of one. Values that may be secret are redacted. |
+| `SET -v` | Not implemented | Listing every setting with its meaning. |
 | `RESET`, `RESET key` | Stable | |
 | `USE database`, `USE DATABASE` | Stable | |
 | `USE CATALOG`, `SET CATALOG` | Experimental | |

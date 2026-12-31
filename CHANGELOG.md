@@ -935,6 +935,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `SHOW CREATE TABLE` for tables and views, `DESCRIBE QUERY`, and `DESCRIBE TABLE t column`. They were
   rejected as not implemented.
 
+- `SET` lists the settings that the session changed, and `SET key` shows the value of one. They were
+  rejected as not implemented.
+
 - `try_parse_json` returns NULL, and `parse_json` fails, for text that continues a number or a word,
   such as `1.2.3`, `1,2` or `truex`, as in Spark. It read the part before that.
 

@@ -1,11 +1,13 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
 
+use fancy_regex::Regex;
 use lakeserve_common_datafusion::utils::datetime::arrow_timezone_label;
 
-use crate::error::PlanResult;
+use crate::error::{PlanError, PlanResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
 pub enum DefaultTimestampType {
@@ -87,6 +89,27 @@ pub struct PlanConfig {
 impl PlanConfig {
     pub fn new() -> PlanResult<Self> {
         Ok(Self::default())
+    }
+
+    /// Hides the values of properties or settings that may be secret, as Spark's
+    /// `SQLConf.redactOptions`: both patterns apply to keys and to values.
+    pub fn redact(&self, properties: &mut BTreeMap<String, String>) -> PlanResult<()> {
+        for pattern in [&self.redaction_options_regex, &self.redaction_regex] {
+            let pattern = Regex::new(pattern).map_err(|error| {
+                PlanError::invalid(format!("invalid property redaction pattern: {error}"))
+            })?;
+            for (key, value) in properties.iter_mut() {
+                let is_match = |text: &str| {
+                    pattern.is_match(text).map_err(|error| {
+                        PlanError::invalid(format!("property redaction failed: {error}"))
+                    })
+                };
+                if is_match(key)? || is_match(value)? {
+                    *value = "*********(redacted)".to_string();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The time zone label of the TIMESTAMP values that Lakeserve creates in the session time zone.

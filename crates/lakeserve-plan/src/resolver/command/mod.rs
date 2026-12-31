@@ -411,6 +411,9 @@ impl PlanResolver<'_> {
             CommandNode::ResetVariable {
                 variable: Some(variable),
             } => Ok(self.resolve_command_reset_variable(variable)),
+            CommandNode::ShowVariables { .. } => Err(PlanError::unsupported(
+                "SET without a value requires a Spark session",
+            )),
             CommandNode::ResetVariable { variable: None } => {
                 Err(PlanError::unsupported("RESET requires a Spark session"))
             }
