@@ -7,10 +7,10 @@
 //! return and in which order they run are all decided as the physical plan is made, which each
 //! query has of its own.
 //!
-//! Some rules do more for constants than for parameters, such as to merge ranges of one column.
-//! The queries of such a shape are planned one by one. To tell, the constants of the query that a
-//! template is made from are put into it, and the result is compared with what the optimizer makes
-//! of that query itself.
+//! Some rules do more for constants than for parameters, such as to compute aggregates over
+//! different ranges of one table in one pass. The queries of such a shape are planned one by one.
+//! To tell, the constants of the query that a template is made from are put into it, and the result
+//! is compared with what the optimizer makes of that query itself.
 
 use std::sync::Arc;
 

@@ -218,7 +218,7 @@ impl PlanResolver<'_> {
             }
             Expr::DefaultColumnValue => self.resolve_expression_default_column_value(),
             Expr::Parameter { index, like } => {
-                self.resolve_expression_parameter(index, like, state)
+                self.resolve_expression_parameter(index, *like, state)
             }
             Expr::Placeholder(placeholder) => {
                 self.resolve_expression_placeholder(placeholder, state)

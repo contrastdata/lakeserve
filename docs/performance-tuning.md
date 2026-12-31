@@ -234,7 +234,8 @@ plan, and decides by them which files it reads and how it joins, as a query plan
 does. This holds for numbers, strings, dates and timestamps that a `WHERE`, `ON` or `HAVING`
 compares a value with by `=`, `<>`, `<`, `>`, `BETWEEN` or `IN`; an `IN` list of another length, a
 `LIKE` pattern or a `LIMIT` makes another query. Queries for which the optimizer makes more of the
-constants, such as one range of two conditions on a column, are planned one by one.
+constants, such as one pass over a table for aggregates of several ranges of it, are planned one by
+one.
 
 A single-process server also keeps the physical plan of a query that ran before, from which each further run
 takes a copy of its own (`lakeserve.optimizer.keep_plans.physical`, on by default). It holds as long

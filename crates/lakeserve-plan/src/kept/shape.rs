@@ -213,7 +213,7 @@ impl Shaper<'_> {
         {
             *expr = Expr::Parameter {
                 index: self.constants.len(),
-                like,
+                like: Box::new(like),
             };
             self.constants.push(constant);
         }

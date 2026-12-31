@@ -1257,8 +1257,10 @@ const SHAPES: &[(&str, bool)] = &[
          SELECT x.t, y.t FROM g x JOIN g y ON x.s = y.s ORDER BY x.t",
         true,
     ),
-    // The optimizer makes one range of the two.
-    ("SELECT a FROM $t WHERE a > $v AND a > 1 ORDER BY a", false),
+    // The optimizer makes one range of the two, once it knows them.
+    ("SELECT a FROM $t WHERE a > $v AND a > 1 ORDER BY a", true),
+    // It turns a short list into comparisons, and constants back into a list.
+    ("SELECT a FROM $t WHERE a NOT IN ($v, 9) ORDER BY a", false),
     // The constant is in the name of a column, or is no condition's.
     ("SELECT a + $v FROM $t ORDER BY a", false),
     ("SELECT a FROM $t ORDER BY a LIMIT $v", false),

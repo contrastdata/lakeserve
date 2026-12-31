@@ -79,7 +79,7 @@ pub enum Expr {
     /// constant in the plan that the queries that differ in it alone share.
     Parameter {
         index: usize,
-        like: Literal,
+        like: Box<Literal>,
     },
     Rollup(Vec<Expr>),
     Cube(Vec<Expr>),
