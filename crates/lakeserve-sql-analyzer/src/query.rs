@@ -543,6 +543,7 @@ fn is_hint_parameter(expr: &Expr) -> bool {
         Expr::Atom(_)
         | Expr::Field(..)
         | Expr::Subscript(..)
+        | Expr::VariantPath(..)
         | Expr::Cast(..)
         | Expr::Collate(..)
         | Expr::Wildcard(..) => true,

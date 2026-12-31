@@ -21,7 +21,6 @@ use lakeserve_function::scalar::spark_to_string::{SparkToLargeUtf8, SparkToUtf8,
 use lakeserve_function::scalar::string::make_valid_utf8::MakeValidUtf8;
 use lakeserve_function::scalar::variant::spark_cast_to_variant::SparkCastToVariant;
 use lakeserve_function::scalar::variant::spark_variant_get::SparkVariantGet;
-use lakeserve_function::scalar::variant::spark_variant_to_json::SparkVariantToJsonUdf;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
@@ -220,7 +219,17 @@ impl PlanResolver<'_> {
         let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
         // Spark renders TIMESTAMP in the session time zone, whatever zone labels the values.
         let session_timezone = self.config.session_timezone_label();
-        if !expr_is_variant && SparkCast::applies_to_fields(&expr_field, to) {
+        if expr_is_variant {
+            let safe = mode != SparkCastMode::Fail;
+            return Ok(SparkVariantGet::get(
+                expr,
+                lit("$"),
+                Some(&cast_to_type),
+                &session_timezone,
+                safe,
+            )?);
+        }
+        if SparkCast::applies_to_fields(&expr_field, to) {
             let local = in_zone(&expr_type, &session_timezone);
             return Ok(if expr_type.is_nested() && local != expr_type {
                 let from = expr_field.as_ref().clone().with_data_type(local.clone());
@@ -272,26 +281,6 @@ impl PlanResolver<'_> {
                 ),
                 DataType::Date32,
             ),
-            (_, DataType::Utf8, _) if expr_is_variant => cast(
-                ScalarUDF::new_from_impl(SparkVariantToJsonUdf::new()).call(vec![expr]),
-                DataType::Utf8,
-            ),
-            (_, DataType::LargeUtf8, _) if expr_is_variant => cast(
-                ScalarUDF::new_from_impl(SparkVariantToJsonUdf::new()).call(vec![expr]),
-                DataType::LargeUtf8,
-            ),
-            (_, DataType::Utf8View, _) if expr_is_variant => {
-                ScalarUDF::new_from_impl(SparkVariantToJsonUdf::new()).call(vec![expr])
-            }
-            (_, to, is_try) if expr_is_variant => {
-                let service = self.ctx.extension::<PlanService>()?;
-                let data_type_string = service.plan_formatter().data_type_to_simple_string(&to)?;
-                ScalarUDF::new_from_impl(SparkVariantGet::new(is_try)).call(vec![
-                    expr,
-                    lit("$"),
-                    lit(data_type_string),
-                ])
-            }
             // Spark keeps a BINARY's bytes as the string's, unchecked; an Arrow string holds valid
             // UTF-8, so invalid sequences become U+FFFD rather than an error.
             (

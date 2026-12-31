@@ -9,6 +9,8 @@ use lakeserve_common::spec::{
     SparkIntervalMetadata,
 };
 
+use crate::variant::is_marked_variant_storage_type;
+
 /// Spark's name of the type of `field`, as `typeof` gives it. The field tells the units of an interval,
 /// which its data type does not.
 pub fn spark_field_type_to_string(field: &Field) -> Result<String> {
@@ -22,6 +24,7 @@ pub fn spark_field_type_to_string(field: &Field) -> Result<String> {
 /// Spark's name of the type of `field` in an error message.
 pub fn spark_sql_type(field: &Field) -> String {
     match field.data_type() {
+        data_type if is_marked_variant_storage_type(data_type) => "VARIANT".to_string(),
         DataType::Struct(fields) => {
             let field = |field: &Arc<Field>| {
                 let null = if field.is_nullable() { "" } else { " NOT NULL" };
@@ -88,6 +91,7 @@ pub fn spark_interval_type(name: &str) -> Option<SparkIntervalMetadata> {
 /// Spark's name of a type, as `typeof` gives it.
 pub fn spark_type_to_string(data_type: &DataType) -> Result<String> {
     match data_type {
+        data_type if is_marked_variant_storage_type(data_type) => Ok("variant".to_string()),
         DataType::Null => Ok("void".to_string()),
         DataType::Binary
         | DataType::FixedSizeBinary(_)

@@ -66,7 +66,7 @@ pub fn variant_to_json_columnar(arg: &ColumnarValue) -> Result<ColumnarValue> {
 
 /// Formats a variant as JSON the way Spark does: floating-point numbers as Java prints them and
 /// decimals without the fraction's trailing zeros.
-fn spark_variant_json(variant: &Variant) -> Result<String> {
+pub(super) fn spark_variant_json(variant: &Variant) -> Result<String> {
     let mut json = String::new();
     write_spark_variant_json(variant, &mut json)?;
     Ok(json)

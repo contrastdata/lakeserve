@@ -9,8 +9,9 @@ use lakeserve_sql_parser::ast::expression::{
     GroupingElement, GroupingExpr, GroupingSet, LambdaFunctionParameters, NullTreatment,
     OrderByExpr, OrderDirection, OrderNulls, OverClause, PatternEscape, PatternQuantifier,
     TableArgumentExprs, TableArgumentOrder, TableArgumentPartitioning, TableArgumentPartitions,
-    TableArgumentSortItems, TableExpr, TrimExpr, UnaryOperator, WindowFrame, WindowFrameBound,
-    WindowModifier, WindowSpec, WithinGroupClause,
+    TableArgumentSortItems, TableExpr, TrimExpr, UnaryOperator, VariantPath, VariantPathElement,
+    VariantPathStart, VariantPathStep, WindowFrame, WindowFrameBound, WindowModifier, WindowSpec,
+    WithinGroupClause,
 };
 use lakeserve_sql_parser::ast::identifier::{ObjectName, QualifiedWildcard};
 use lakeserve_sql_parser::ast::literal::{NumberLiteral, StringLiteral};
@@ -98,6 +99,53 @@ impl TryFrom<Vec<WindowModifier>> for WindowModifiers {
 }
 fn negated(expr: spec::Expr) -> spec::Expr {
     function_call("not", vec![expr])
+}
+
+/// The path in the form of a JSON path, and its last name, which is that of the column.
+fn from_ast_variant_path(path: VariantPath) -> SqlResult<(String, Option<String>)> {
+    fn push_name(name: String, text: &mut String, last: &mut Option<String>) {
+        if name.contains(['.', '[', '\'', '"', '`', '\\']) || name.is_empty() {
+            let name = name.replace('\\', "\\\\").replace('\'', "\\'");
+            text.push_str(&format!("['{name}']"));
+        } else {
+            text.push('.');
+            text.push_str(&name);
+        }
+        *last = Some(name);
+    }
+
+    let mut text = "$".to_string();
+    let mut last = None;
+    let push_element = |element, text: &mut String, last: &mut Option<String>| {
+        match element {
+            VariantPathElement::Name(name) => push_name(from_ast_string(name)?, text, last),
+            VariantPathElement::Index(index) => {
+                if index.suffix.is_some() || !index.value.bytes().all(|c| c.is_ascii_digit()) {
+                    return Err(SqlError::invalid(format!(
+                        "position in a variant's array: {}",
+                        index.value
+                    )));
+                }
+                text.push_str(&format!("[{}]", index.value));
+            }
+        }
+        Ok(())
+    };
+    match path.first {
+        VariantPathStart::Field(name) => push_name(name.value, &mut text, &mut last),
+        VariantPathStart::Element(_, element, _) => {
+            push_element(element, &mut text, &mut last)?;
+        }
+    }
+    for step in path.steps {
+        match step {
+            VariantPathStep::Field(_, name) => push_name(name.value, &mut text, &mut last),
+            VariantPathStep::Element(_, element, _) => {
+                push_element(element, &mut text, &mut last)?;
+            }
+        }
+    }
+    Ok((text, last))
 }
 
 fn function_call(name: &str, arguments: Vec<spec::Expr>) -> spec::Expr {
@@ -396,6 +444,19 @@ fn from_ast_nested_expression(expr: Expr) -> SqlResult<spec::Expr> {
             Ok(spec::Expr::UnresolvedExtractValue {
                 child: Box::new(expr),
                 extraction: Box::new(from_ast_expression(*subscript)?),
+            })
+        }
+        Expr::VariantPath(expr, _, path) => {
+            let (path, name) = from_ast_variant_path(path)?;
+            let path = spec::Expr::Literal(spec::Literal::Utf8 { value: Some(path) });
+            let value = function_call("variant_get", vec![from_ast_expression(*expr)?, path]);
+            Ok(match name {
+                Some(name) => spec::Expr::Alias {
+                    expr: Box::new(value),
+                    name: vec![name.into()],
+                    metadata: None,
+                },
+                None => value,
             })
         }
         Expr::Collate(expr, _, collation) => {
