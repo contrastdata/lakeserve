@@ -25,6 +25,6 @@ jobs:
         run: |
           ls -l got; ld.lld --version; mkdir /tmp/link; zstd -dc got/link.tar.zst | tar -xf - -C /tmp/link --strip-components=1; ls /tmp/link; tr '\n' ' ' < /tmp/link/response.txt | cut -c1-1500; echo; tail -c 1500 /tmp/link/response.txt
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install tpchgen-cli==4.0.0 duckdb==1.4.5
-          /tmp/venv/bin/tpchgen-cli parquet --scale-factor 0.1 --output-dir /tmp/tpch; ls -l /tmp/tpch
+          /tmp/venv/bin/tpchgen-cli parquet --scale-factor 0.1 --output-dir /tmp/tpch; /tmp/venv/bin/tpchgen-cli parquet --scale-factor 1 --tables lineitem,orders --parts 10 --output-dir /tmp/tpch/large; ls -l /tmp/tpch
           mkdir one; for i in 0 1 2 3 4 5 6 7 8 9; do curl -fsS --retry 5 -o one/hits_$i.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet & done; wait; ls one | wc -l
           LLD=lld /tmp/venv/bin/python bench/arm/missing.py /tmp/link /tmp/tpch one 2>&1 | grep -v INFO | cut -c1-900 | head -900
