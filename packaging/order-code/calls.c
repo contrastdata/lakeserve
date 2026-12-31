@@ -4,7 +4,8 @@
 // CALLS_FUNCTIONS names a file of the functions' addresses in the ELF file, 64 bits each, in
 // ascending order. CALLS_SEEN names the file for the results: a 32-bit number for each function,
 // 0 if it was not called, otherwise its place among the first calls, from 1. Another run with the
-// same file goes on from there.
+// same file goes on from there. Processes that run at once, as the nodes of a cluster do, count on
+// from the same place, each on its own.
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <link.h>
