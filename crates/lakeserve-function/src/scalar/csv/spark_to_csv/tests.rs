@@ -11,6 +11,14 @@ fn make_struct_array(fields: Fields, columns: Vec<ArrayRef>, nulls: Option<Vec<b
     Arc::new(StructArray::new(fields, columns, nulls.map(Into::into))) as ArrayRef
 }
 
+/// The text of the first value of a column, before any quoting.
+fn first_value(array: ArrayRef, options: &SparkToCsvOptions) -> Result<String> {
+    let field = Field::new("value", array.data_type().clone(), true);
+    let mut output = String::new();
+    csv_writer(&array, &field, options, DEFAULT_SESSION_TIMEZONE)?.write(0, &mut output)?;
+    Ok(output)
+}
+
 // Basic correctness
 
 /// named_struct('a', 1, 'b', 2) → "1,2"  (matches the Spark docs example exactly)
@@ -105,7 +113,7 @@ fn test_to_csv_float_and_long() -> Result<()> {
 
     let output = result.as_any().downcast_ref::<StringArray>().unwrap();
     assert_eq!(output.value(0), "1.5,1000000");
-    assert_eq!(output.value(1), "0,0");
+    assert_eq!(output.value(1), "0.0,0");
     assert_eq!(output.value(2), ",-7"); // null float → empty string
     Ok(())
 }
@@ -132,15 +140,15 @@ fn test_to_csv_float32_uses_float_display() -> Result<()> {
 }
 
 #[test]
-fn test_to_csv_binary_display_string() {
-    assert_eq!(
-        scalar_to_display_string(&ScalarValue::Binary(Some(vec![0x61, 0x62, 0x63]))),
-        "[61 62 63]"
-    );
-    assert_eq!(
-        scalar_to_display_string(&ScalarValue::Binary(Some(vec![0x1a, 0xc0]))),
-        "[1A C0]"
-    );
+fn test_to_csv_binary_display_string() -> Result<()> {
+    for (value, expected) in [
+        (b"abc".as_slice(), "[61 62 63]"),
+        (&[0x1a, 0xc0], "[1A C0]"),
+    ] {
+        let array = Arc::new(BinaryArray::from(vec![value]));
+        assert_eq!(first_value(array, &SparkToCsvOptions::default())?, expected);
+    }
+    Ok(())
 }
 
 /// DECIMAL(5,2) values are formatted as fixed-point strings (e.g. 999 → "9.99").
@@ -293,20 +301,10 @@ fn test_to_csv_custom_separator() -> Result<()> {
     };
 
     let struct_arr = struct_array.as_any().downcast_ref::<StructArray>().unwrap();
-    let fields = struct_arr.fields();
-    let columns = struct_arr.columns();
-    let parts: Vec<String> = fields
+    let parts: Vec<String> = struct_arr
+        .columns()
         .iter()
-        .enumerate()
-        .map(|(i, f)| {
-            format_field_to_csv(
-                &columns[i],
-                0,
-                f.data_type(),
-                &options,
-                DEFAULT_SESSION_TIMEZONE,
-            )
-        })
+        .map(|column| first_value(Arc::clone(column), &options))
         .collect::<Result<_>>()?;
 
     assert_eq!(parts.join(&options.sep), "1|2");
@@ -378,16 +376,8 @@ fn test_to_csv_nested_null_value_matches_spark_spacing() -> Result<()> {
         ..SparkToCsvOptions::default()
     };
 
-    let values = Arc::new(Int32Array::from(vec![None, Some(1)])) as ArrayRef;
-    assert_eq!(
-        format_list_to_csv(
-            &values,
-            &DataType::Int32,
-            &options,
-            DEFAULT_SESSION_TIMEZONE,
-        )?,
-        "[ -, 1]"
-    );
+    let list = ListArray::from_iter_primitive::<Int32Type, _, _>([Some([None, Some(1)])]);
+    assert_eq!(first_value(Arc::new(list), &options)?, "[ -, 1]");
 
     let fields = Fields::from(vec![
         Arc::new(Field::new("a", DataType::Int32, true)),
@@ -396,10 +386,7 @@ fn test_to_csv_nested_null_value_matches_spark_spacing() -> Result<()> {
     let col_a = Arc::new(Int32Array::from(vec![None])) as ArrayRef;
     let col_b = Arc::new(Int32Array::from(vec![Some(1)])) as ArrayRef;
     let struct_array = StructArray::new(fields, vec![col_a, col_b], None);
-    assert_eq!(
-        format_struct_to_csv(&struct_array, 0, &options, DEFAULT_SESSION_TIMEZONE)?,
-        "{ -, 1}"
-    );
+    assert_eq!(first_value(Arc::new(struct_array), &options)?, "{ -, 1}");
     Ok(())
 }
 
@@ -556,7 +543,9 @@ fn test_to_csv_custom_timestamp_format() -> Result<()> {
 
     // Manually construct options with custom format
     let options = SparkToCsvOptions {
-        timestamp_format: DateTimeFormat::for_formatting("dd/MM/yyyy")?,
+        formats: DateTimeFormats::try_new(|name| {
+            (name == DateTimeFormats::TIMESTAMP_OPTION).then(|| "dd/MM/yyyy".to_string())
+        })?,
         ..SparkToCsvOptions::default()
     };
 
@@ -571,14 +560,7 @@ fn test_to_csv_custom_timestamp_format() -> Result<()> {
     let binding = make_struct_array(fields, vec![col_ts], None);
     let struct_arr = binding.as_any().downcast_ref::<StructArray>().unwrap();
 
-    let field = &struct_arr.fields()[0];
-    let result = format_field_to_csv(
-        &struct_arr.columns()[0],
-        0,
-        field.data_type(),
-        &options,
-        DEFAULT_SESSION_TIMEZONE,
-    )?;
+    let result = first_value(Arc::clone(struct_arr.column(0)), &options)?;
 
     assert_eq!(result, "26/08/2015");
     Ok(())

@@ -3,103 +3,80 @@ use std::sync::{Arc, OnceLock};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use chrono::{TimeZone, Utc};
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, BinaryViewArray, BooleanArray, Date32Array,
-    FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeListArray, LargeStringArray, ListArray, MapArray, StringArray, StringBuilder,
-    StringViewArray, StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, AsArray, MapArray, PrimitiveArray, StringArray, StringBuilder,
 };
-use datafusion::arrow::datatypes::DataType;
-use datafusion_common::{Result, ScalarValue};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::{
+    ArrowPrimitiveType, DataType, Date32Type, DurationMicrosecondType, Field, Float32Type,
+    Float64Type, IntervalUnit, IntervalYearMonthType, TimeUnit, TimestampMicrosecondType,
+};
+use datafusion_common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
-use serde_json::{Map, Value};
+use lakeserve_common_datafusion::display::{spark_f32_to_string, spark_f64_to_string};
 
 use crate::functions_nested_utils::opt_downcast_arg;
-use crate::functions_utils::make_scalar_function;
-use crate::scalar::datetime::format::DateTimeFormat;
-use crate::scalar::text_format::find_exact_option;
-
-/// Macro to simplify downcasting arrays and extracting values as JSON
-macro_rules! downcast_and_convert {
-    ($array:expr_2021, $index:expr_2021, $array_type:ty, $convert:expr_2021) => {{
-        let arr = $array
-            .as_any()
-            .downcast_ref::<$array_type>()
-            .ok_or_else(|| {
-                datafusion_common::DataFusionError::Internal(format!(
-                    "Failed to downcast to {}",
-                    stringify!($array_type)
-                ))
-            })?;
-        Ok($convert(arr.value($index)))
-    }};
-}
+use crate::scalar::text_format::find_option_ignore_case;
+use crate::scalar::value_text::{
+    ColumnWriter, DateTimeFormats, WriteValue, decoded, list_elements, map_elements,
+    required_plain_writer,
+};
+use crate::scalar::variant::spark_variant_to_json::variant_to_json_columnar;
+use crate::scalar::variant::utils::helper::try_field_as_variant_array;
 
 /// Options for to_json function
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct ToJsonOptions {
-    timestamp_format: DateTimeFormat,
-    date_format: DateTimeFormat,
+    formats: DateTimeFormats,
     sort_keys: bool,
+    ignore_null_fields: bool,
+    pretty: bool,
+    /// Writes characters outside ASCII as `\uXXXX`.
+    ascii: bool,
 }
 
 impl ToJsonOptions {
-    pub const TIMESTAMP_FORMAT_OPTION: &'static str = "timestampFormat";
-    pub const DATE_FORMAT_OPTION: &'static str = "dateFormat";
     pub const SORT_KEYS_OPTION: &'static str = "sortKeys";
-    // Default ISO 8601 format with timezone offset (not Z)
-    // Using Java DateTimeFormatter patterns
-    pub const TIMESTAMP_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX";
-    pub const DATE_FORMAT_DEFAULT: &'static str = "yyyy-MM-dd";
+    const IGNORE_NULL_FIELDS_OPTION: &'static str = "ignoreNullFields";
+    const PRETTY_OPTION: &'static str = "pretty";
+    const ASCII_OPTION: &'static str = "writeNonAsciiCharacterAsCodePoint";
 
     /// Build ToJsonOptions from a DataFusion MapArray of key-value pairs.
     fn from_map(map: &MapArray) -> Result<Self> {
-        // A NULL option value reads as an empty string.
-        let find_key_value = |key| find_exact_option(map, key).map(Option::unwrap_or_default);
-        let timestamp_format = find_key_value(Self::TIMESTAMP_FORMAT_OPTION)
-            .map(DateTimeFormat::for_formatting)
-            .transpose()?
-            .unwrap_or_else(|| {
-                #[expect(clippy::expect_used)]
-                DateTimeFormat::for_formatting(Self::TIMESTAMP_FORMAT_DEFAULT)
-                    .expect("default timestamp format should be valid")
-            });
-
-        let date_format = find_key_value(Self::DATE_FORMAT_OPTION)
-            .map(DateTimeFormat::for_formatting)
-            .transpose()?
-            .unwrap_or_else(|| {
-                #[expect(clippy::expect_used)]
-                DateTimeFormat::for_formatting(Self::DATE_FORMAT_DEFAULT)
-                    .expect("default date format should be valid")
-            });
-
-        let sort_keys = find_key_value(Self::SORT_KEYS_OPTION)
-            .map(parse_boolean_option)
-            .transpose()?
-            .unwrap_or(false);
-
+        let flag = |name, default| match find_option_ignore_case(map, name) {
+            Some(value) => parse_boolean_option(&value),
+            None => Ok(default),
+        };
         Ok(Self {
-            timestamp_format,
-            date_format,
-            sort_keys,
+            formats: DateTimeFormats::try_new(|name| find_option_ignore_case(map, name))?,
+            sort_keys: flag(Self::SORT_KEYS_OPTION, false)?,
+            // TODO: Honor spark.sql.jsonGenerator.ignoreNullFields.
+            ignore_null_fields: flag(Self::IGNORE_NULL_FIELDS_OPTION, true)?,
+            pretty: flag(Self::PRETTY_OPTION, false)?,
+            ascii: flag(Self::ASCII_OPTION, false)?,
         })
+    }
+
+    /// Starts a line for a member of an object at `depth`, or for its end.
+    fn start_line(&self, depth: usize, json: &mut String) {
+        if self.pretty {
+            json.push('\n');
+            json.extend(std::iter::repeat_n("  ", depth));
+        }
     }
 }
 
 impl Default for ToJsonOptions {
-    #[expect(clippy::expect_used)]
     fn default() -> Self {
         Self {
-            timestamp_format: DateTimeFormat::for_formatting(Self::TIMESTAMP_FORMAT_DEFAULT)
-                .expect("default timestamp format should be valid"),
-            date_format: DateTimeFormat::for_formatting(Self::DATE_FORMAT_DEFAULT)
-                .expect("default date format should be valid"),
+            formats: DateTimeFormats::default(),
             sort_keys: false,
+            ignore_null_fields: true,
+            pretty: false,
+            ascii: false,
         }
     }
 }
@@ -141,33 +118,73 @@ impl ScalarUDFImpl for SparkToJson {
         &self.signature
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        match arg_types.first() {
+            Some(
+                DataType::Null
+                | DataType::Struct(_)
+                | DataType::Map(_, _)
+                | DataType::List(_)
+                | DataType::LargeList(_)
+                | DataType::FixedSizeList(_, _),
+            )
+            | None => {}
+            Some(other) => {
+                return plan_err!(
+                    "[DATATYPE_MISMATCH.INVALID_JSON_SCHEMA] Input schema {other} must be a \
+                     struct, an array, a map or a variant."
+                );
+            }
+        }
+        if let Some(DataType::Map(entries, _)) = arg_types.get(1)
+            && let DataType::Struct(fields) = entries.data_type()
+            && fields.iter().any(|field| {
+                !matches!(
+                    field.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null
+                )
+            })
+        {
+            return plan_err!(
+                "[INVALID_OPTIONS.NON_STRING_TYPE] Invalid options: A type of keys and values \
+                 in `map()` must be string."
+            );
+        }
         Ok(DataType::Utf8)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        // If input is a Variant struct, use the shared variant-to-JSON conversion
-        // (Spark's to_json supports Variant input and ignores options for it)
-        if let Some(field) = args.arg_fields.first()
-            && matches!(field.data_type(), DataType::Struct(_))
-            && crate::scalar::variant::utils::helper::try_field_as_variant_array(field).is_ok()
-        {
-            let result = crate::scalar::variant::spark_variant_to_json::variant_to_json_columnar(
-                &args.args[0],
-            )?;
-            // variant_to_json_columnar returns Utf8View, but to_json promises Utf8
-            return match result {
-                ColumnarValue::Scalar(ScalarValue::Utf8View(v)) => {
-                    Ok(ColumnarValue::Scalar(ScalarValue::Utf8(v)))
-                }
-                ColumnarValue::Array(arr) => Ok(ColumnarValue::Array(arrow::compute::cast(
-                    &arr,
-                    &DataType::Utf8,
-                )?)),
-                other => Ok(other),
-            };
+        let (value, options) = match args.args.as_slice() {
+            [value] => (value, None),
+            [value, options] => (value, Some(options)),
+            _ => return plan_err!("to_json requires 1 or 2 arguments"),
+        };
+        let options = match options {
+            // The options are those of the first row, and one row of a constant has them all.
+            Some(options) => {
+                let options = options.to_array(1)?;
+                let Some(options) = opt_downcast_arg!(options, MapArray) else {
+                    return plan_err!(
+                        "[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the \
+                         `map()` function for options."
+                    );
+                };
+                ToJsonOptions::from_map(options)?
+            }
+            None => ToJsonOptions::default(),
+        };
+        let field = &args.arg_fields[0];
+        match value {
+            ColumnarValue::Array(array) => Ok(ColumnarValue::Array(Arc::new(column_to_json(
+                array, field, &options,
+            )?))),
+            ColumnarValue::Scalar(scalar) => {
+                let json = column_to_json(&scalar.to_array()?, field, &options)?;
+                Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                    &json, 0,
+                )?))
+            }
         }
-        make_scalar_function(to_json_inner, vec![])(&args.args)
     }
 }
 
@@ -178,316 +195,307 @@ pub fn to_json_udf() -> Arc<ScalarUDF> {
         .clone()
 }
 
-/// Core implementation of the `to_json` function logic.
-///
-/// # Parameters
-/// - `args`: An array of input arrays, where:
-///   - `args[0]` is the value to convert to JSON (struct, map, array, etc.)
-///   - `args[1]` (optional) is a `MapArray` of options like timestampFormat, dateFormat, etc.
-fn to_json_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
-    if args.is_empty() || args.len() > 2 {
-        return Err(datafusion_common::DataFusionError::Plan(
-            "to_json requires 1 or 2 arguments".to_string(),
-        ));
-    }
-
-    let options = if let Some(opts_array) = args.get(1) {
-        let map_array = opt_downcast_arg!(opts_array, MapArray).ok_or_else(|| {
-            datafusion_common::DataFusionError::Plan(
-                "[INVALID_OPTIONS.NON_MAP_FUNCTION] Invalid options: Must use the `map()` function for options.".to_string(),
-            )
-        })?;
-        ToJsonOptions::from_map(map_array)?
-    } else {
-        ToJsonOptions::default()
-    };
-
-    array_to_json_strings(&args[0], &options)
-}
-
-fn array_to_json_strings(array: &ArrayRef, options: &ToJsonOptions) -> Result<ArrayRef> {
-    let mut builder = StringBuilder::with_capacity(array.len(), array.get_buffer_memory_size());
-
-    for i in 0..array.len() {
-        if array.is_null(i) {
+/// The JSON of each value, which is NULL for a NULL.
+fn column_to_json(array: &ArrayRef, field: &Field, options: &ToJsonOptions) -> Result<StringArray> {
+    let writer = json_writer(array, field, options, 0)?;
+    let mut builder = StringBuilder::with_capacity(array.len(), 0);
+    let mut json = String::new();
+    for index in 0..array.len() {
+        if writer.is_null(index) {
             builder.append_null();
         } else {
-            let json_value = array_value_to_json(array, i, options)?;
-            let json_string = serde_json::to_string(&json_value)
-                .map_err(|e| datafusion_common::DataFusionError::External(Box::new(e)))?;
-            builder.append_value(&json_string);
+            json.clear();
+            writer.write(index, &mut json)?;
+            builder.append_value(&json);
         }
     }
-
-    Ok(Arc::new(builder.finish()))
+    Ok(builder.finish())
 }
 
-fn array_value_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<Value> {
-    if array.is_null(index) {
-        return Ok(Value::Null);
-    }
-
-    match array.data_type() {
-        DataType::Null => Ok(Value::Null),
-        DataType::Boolean => downcast_and_convert!(array, index, BooleanArray, Value::Bool),
-        DataType::Int8 => {
-            downcast_and_convert!(array, index, Int8Array, |v: i8| Value::Number(v.into()))
+/// Writes the values of a column as Spark's `JacksonGenerator` does. `depth` counts the objects
+/// around them.
+fn json_writer<'a>(
+    array: &ArrayRef,
+    field: &Field,
+    options: &'a ToJsonOptions,
+    depth: usize,
+) -> Result<ColumnWriter<'a>> {
+    let array = &decoded(array)?;
+    let ascii = options.ascii;
+    let write: WriteValue<'a> = match array.data_type() {
+        DataType::Null => Box::new(|_, json| {
+            json.push_str("null");
+            Ok(())
+        }),
+        DataType::Struct(_) if try_field_as_variant_array(field).is_ok() => {
+            let variants = variant_to_json_columnar(&ColumnarValue::Array(Arc::clone(array)))?;
+            let texts = cast(&variants.to_array(array.len())?, &DataType::Utf8View)?
+                .as_string_view()
+                .clone();
+            Box::new(move |index, json| {
+                json.push_str(texts.value(index));
+                Ok(())
+            })
         }
-        DataType::Int16 => {
-            downcast_and_convert!(array, index, Int16Array, |v: i16| Value::Number(v.into()))
-        }
-        DataType::Int32 => {
-            downcast_and_convert!(array, index, Int32Array, |v: i32| Value::Number(v.into()))
-        }
-        DataType::Int64 => {
-            downcast_and_convert!(array, index, Int64Array, |v: i64| Value::Number(v.into()))
-        }
-        DataType::UInt8 => {
-            downcast_and_convert!(array, index, UInt8Array, |v: u8| Value::Number(v.into()))
-        }
-        DataType::UInt16 => {
-            downcast_and_convert!(array, index, UInt16Array, |v: u16| Value::Number(v.into()))
-        }
-        DataType::UInt32 => {
-            downcast_and_convert!(array, index, UInt32Array, |v: u32| Value::Number(v.into()))
-        }
-        DataType::UInt64 => {
-            downcast_and_convert!(array, index, UInt64Array, |v: u64| Value::Number(v.into()))
-        }
+        DataType::Struct(_) => struct_writer(array, options, depth)?,
+        DataType::Map(_, _) => map_writer(array.as_map(), options, depth)?,
         DataType::Float32 => {
-            downcast_and_convert!(array, index, Float32Array, |v: f32| number_from_f64(
-                v as f64
-            ))
+            let values = array.as_primitive::<Float32Type>().clone();
+            Box::new(move |index, json| {
+                let value = values.value(index);
+                push_float(value.is_finite(), &spark_f32_to_string(value), json);
+                Ok(())
+            })
         }
         DataType::Float64 => {
-            downcast_and_convert!(array, index, Float64Array, |v: f64| number_from_f64(v))
+            let values = array.as_primitive::<Float64Type>().clone();
+            Box::new(move |index, json| {
+                let value = values.value(index);
+                push_float(value.is_finite(), &spark_f64_to_string(value), json);
+                Ok(())
+            })
         }
-        DataType::Utf8 => {
-            downcast_and_convert!(array, index, StringArray, |v: &str| Value::String(
-                v.to_string()
-            ))
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            let values = cast(array, &DataType::Utf8View)?.as_string_view().clone();
+            Box::new(move |index, json| {
+                push_json_string(values.value(index), ascii, json);
+                Ok(())
+            })
         }
-        DataType::LargeUtf8 => {
-            downcast_and_convert!(array, index, LargeStringArray, |v: &str| Value::String(
-                v.to_string()
-            ))
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => {
+            let values = cast(array, &DataType::BinaryView)?.as_binary_view().clone();
+            Box::new(move |index, json| {
+                json.push('"');
+                BASE64_STANDARD.encode_string(values.value(index), json);
+                json.push('"');
+                Ok(())
+            })
         }
-        DataType::Utf8View => {
-            downcast_and_convert!(array, index, StringViewArray, |v: &str| Value::String(
-                v.to_string()
-            ))
-        }
-        DataType::Date32 => {
-            let arr = array
-                .as_any()
-                .downcast_ref::<Date32Array>()
-                .ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "Failed to downcast to Date32Array".to_string(),
-                    )
-                })?;
-            let days = arr.value(index);
-            Ok(Value::String(format_date(days, &options.date_format)))
-        }
-        DataType::Decimal128(_, scale) => {
-            let arr = array.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>();
-            let value = arr.value(index);
-            Ok(decimal_to_json_number(value, *scale))
-        }
-        DataType::Timestamp(_, tz) => {
-            let arr =
-                array.as_primitive::<datafusion::arrow::datatypes::TimestampMicrosecondType>();
-            let value = arr.value(index);
-            let formatted = format_timestamp(
-                value,
-                tz.as_ref().map(|s| s.as_ref()),
-                &options.timestamp_format,
-            );
-            Ok(Value::String(formatted))
-        }
-        DataType::Struct(_) => {
-            let struct_array = array
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "Failed to downcast to StructArray".to_string(),
-                    )
-                })?;
-            struct_to_json(struct_array, index, options)
-        }
-        DataType::Binary => {
-            downcast_and_convert!(array, index, BinaryArray, |v: &[u8]| Value::String(
-                BASE64_STANDARD.encode(v)
-            ))
-        }
-        DataType::BinaryView => {
-            downcast_and_convert!(array, index, BinaryViewArray, |v: &[u8]| Value::String(
-                BASE64_STANDARD.encode(v)
-            ))
-        }
-        DataType::FixedSizeBinary(_) => {
-            downcast_and_convert!(
-                array,
-                index,
-                FixedSizeBinaryArray,
-                |v: &[u8]| Value::String(BASE64_STANDARD.encode(v))
-            )
-        }
-        DataType::List(_) => {
-            let list_array = array.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
-                datafusion_common::DataFusionError::Internal(
-                    "Failed to downcast to ListArray".to_string(),
-                )
-            })?;
-            list_to_json(list_array, index, options)
-        }
-        DataType::FixedSizeList(_, _) => {
-            let values = array
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::FixedSizeListArray>()
-                .ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "Failed to downcast to FixedSizeListArray".to_string(),
-                    )
-                })?
-                .value(index);
-            let mut json_values = Vec::with_capacity(values.len());
-            for i in 0..values.len() {
-                json_values.push(array_value_to_json(&values, i, options)?);
+        _ => match list_elements(array) {
+            Some(elements) => {
+                let (values, field) = elements.values;
+                let values = json_writer(&values, &field, options, depth)?;
+                let (start, comma, end) = match options.pretty {
+                    true => ("[ ", ", ", " ]"),
+                    false => ("[", ",", "]"),
+                };
+                Box::new(move |index, json| {
+                    let range = (elements.range)(index);
+                    if range.is_empty() && options.pretty {
+                        json.push_str("[ ]");
+                        return Ok(());
+                    }
+                    json.push_str(start);
+                    for (position, element) in range.enumerate() {
+                        if position > 0 {
+                            json.push_str(comma);
+                        }
+                        values.write_or(element, "null", json)?;
+                    }
+                    json.push_str(end);
+                    Ok(())
+                })
             }
-            Ok(Value::Array(json_values))
-        }
-        DataType::LargeList(_) => {
-            let list_array = array
-                .as_any()
-                .downcast_ref::<LargeListArray>()
-                .ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
-                        "Failed to downcast to LargeListArray".to_string(),
-                    )
-                })?;
-            let values = list_array.value(index);
-            let mut json_values = Vec::with_capacity(values.len());
-            for i in 0..values.len() {
-                json_values.push(array_value_to_json(&values, i, options)?);
+            None => {
+                let write = required_plain_writer("to_json", array, field, &options.formats, None)?;
+                if array.data_type() == &DataType::Boolean || array.data_type().is_numeric() {
+                    write
+                } else {
+                    Box::new(move |index, json| {
+                        let mut text = String::new();
+                        write(index, &mut text)?;
+                        push_json_string(&text, ascii, json);
+                        Ok(())
+                    })
+                }
             }
-            Ok(Value::Array(json_values))
-        }
-        DataType::Map(_, _) => {
-            let map_array = array.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
-                datafusion_common::DataFusionError::Internal(
-                    "Failed to downcast to MapArray".to_string(),
-                )
-            })?;
-            map_to_json(map_array, index, options)
-        }
-        dt => Err(datafusion_common::DataFusionError::NotImplemented(format!(
-            "to_json does not support data type: {:?}",
-            dt
-        ))),
-    }
-}
-
-fn struct_to_json(
-    struct_array: &StructArray,
-    row_index: usize,
-    options: &ToJsonOptions,
-) -> Result<Value> {
-    let fields = struct_array.fields();
-    let columns = struct_array.columns();
-    let sorted_indices = if options.sort_keys {
-        let mut indices = (0..fields.len()).collect::<Vec<_>>();
-        indices.sort_by(|left, right| {
-            compare_spark_json_keys(fields[*left].name(), fields[*right].name())
-        });
-        Some(indices)
-    } else {
-        None
+        },
     };
-
-    let mut map = Map::new();
-    for position in 0..fields.len() {
-        let field_index = sorted_indices
-            .as_ref()
-            .map_or(position, |indices| indices[position]);
-        let field = &fields[field_index];
-        let column = &columns[field_index];
-        // NullArray has no validity buffer, so is_null() alone misses untyped NULLs.
-        // TODO: Honor the ignoreNullFields option and spark.sql.jsonGenerator.ignoreNullFields.
-        if column.data_type() != &DataType::Null && !column.is_null(row_index) {
-            let value = array_value_to_json(column, row_index, options)?;
-            map.insert(field.name().clone(), value);
-        }
-    }
-
-    Ok(Value::Object(map))
+    Ok(ColumnWriter::new(array, write))
 }
 
-fn list_to_json(list_array: &ListArray, index: usize, options: &ToJsonOptions) -> Result<Value> {
-    let values = list_array.value(index);
-    let mut json_values = Vec::with_capacity(values.len());
-
-    for i in 0..values.len() {
-        let value = array_value_to_json(&values, i, options)?;
-        json_values.push(value);
-    }
-
-    Ok(Value::Array(json_values))
-}
-
-fn map_to_json(map_array: &MapArray, index: usize, options: &ToJsonOptions) -> Result<Value> {
-    let entries = map_array.value(index);
-    let struct_array = entries
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(
-                "Map entries should be StructArray".to_string(),
-            )
-        })?;
-
-    let keys = struct_array.column(0);
-    let values = struct_array.column(1);
-
-    let mut map = Map::new();
+fn struct_writer<'a>(
+    array: &ArrayRef,
+    options: &'a ToJsonOptions,
+    depth: usize,
+) -> Result<WriteValue<'a>> {
+    let mut members = array
+        .as_struct()
+        .fields()
+        .iter()
+        .zip(array.as_struct().columns())
+        .map(|(field, column)| {
+            Ok((
+                field.name(),
+                json_writer(column, field, options, depth + 1)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     if options.sort_keys {
-        let mut entries = (0..keys.len())
-            .map(|index| Ok((map_key_to_string(keys, index, options)?, index)))
+        members.sort_by(|(left, _), (right, _)| compare_spark_json_keys(left, right));
+    }
+    let members = members
+        .into_iter()
+        .map(|(name, column)| {
+            let mut key = String::new();
+            push_key(name, options, &mut key);
+            (key, column)
+        })
+        .collect::<Vec<_>>();
+    Ok(Box::new(move |index, json| {
+        let members = members
+            .iter()
+            .filter(|(_, column)| !options.ignore_null_fields || !column.is_null(index));
+        push_object(members, options, depth, json, |(key, column), json| {
+            json.push_str(key);
+            column.write_or(index, "null", json)
+        })
+    }))
+}
+
+fn map_writer<'a>(
+    map: &MapArray,
+    options: &'a ToJsonOptions,
+    depth: usize,
+) -> Result<WriteValue<'a>> {
+    let elements = map_elements(map);
+    let [(keys, key_field), (values, value_field)] = elements.values;
+    let keys = key_writer(&keys, &key_field, options)?;
+    let values = json_writer(&values, &value_field, options, depth + 1)?;
+    Ok(Box::new(move |index, json| {
+        let mut entries = (elements.range)(index)
+            .map(|entry| {
+                let mut key = String::new();
+                keys.write_or(entry, "null", &mut key)?;
+                Ok((key, entry))
+            })
             .collect::<Result<Vec<_>>>()?;
-        entries.sort_by(|(left, _), (right, _)| compare_spark_json_keys(left, right));
-        for (key, index) in entries {
-            insert_json_map_value(&mut map, key, values, index, options)?;
+        if options.sort_keys {
+            entries.sort_by(|(left, _), (right, _)| compare_spark_json_keys(left, right));
         }
-    } else {
-        for index in 0..keys.len() {
-            let key = map_key_to_string(keys, index, options)?;
-            insert_json_map_value(&mut map, key, values, index, options)?;
-        }
-    }
-
-    Ok(Value::Object(map))
+        push_object(
+            entries.iter(),
+            options,
+            depth,
+            json,
+            |(key, entry), json| {
+                push_key(key, options, json);
+                values.write_or(*entry, "null", json)
+            },
+        )
+    }))
 }
 
-fn map_key_to_string(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<String> {
-    // For map keys, Spark serializes structs as arrays of values (without field names)
-    // e.g., named_struct('a', 1) becomes [1] instead of {"a":1}
-    match map_key_to_json(array, index, options)? {
-        Value::String(value) => Ok(value),
-        value => serde_json::to_string(&value)
-            .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error))),
-    }
-}
-
-fn insert_json_map_value(
-    map: &mut Map<String, Value>,
-    key: String,
-    values: &ArrayRef,
-    index: usize,
+fn push_object<T>(
+    members: impl Iterator<Item = T>,
     options: &ToJsonOptions,
+    depth: usize,
+    json: &mut String,
+    push_member: impl Fn(T, &mut String) -> Result<()>,
 ) -> Result<()> {
-    let value = array_value_to_json(values, index, options)?;
-    map.insert(key, value);
+    json.push('{');
+    let mut empty = true;
+    for member in members {
+        if !empty {
+            json.push(',');
+        }
+        empty = false;
+        options.start_line(depth + 1, json);
+        push_member(member, json)?;
+    }
+    if !empty {
+        options.start_line(depth, json);
+    } else if options.pretty {
+        json.push(' ');
+    }
+    json.push('}');
+    Ok(())
+}
+
+/// Writes the keys of a map as Spark does, which is with `toString` of the values it keeps: a
+/// date is the number of its day, and a struct has its values without their names.
+fn key_writer<'a>(
+    array: &ArrayRef,
+    field: &Field,
+    options: &'a ToJsonOptions,
+) -> Result<ColumnWriter<'a>> {
+    fn number<'a, T>(array: &ArrayRef, data_type: DataType) -> Result<WriteValue<'a>>
+    where
+        T: ArrowPrimitiveType<Native: std::fmt::Display>,
+    {
+        let values: PrimitiveArray<T> = cast(array, &data_type)?.as_primitive::<T>().clone();
+        Ok(Box::new(move |index, text| {
+            text.push_str(&values.value(index).to_string());
+            Ok(())
+        }))
+    }
+
+    let array = &decoded(array)?;
+    let write: WriteValue<'a> = match array.data_type() {
+        DataType::Null => Box::new(|_, text| {
+            text.push_str("null");
+            Ok(())
+        }),
+        DataType::Date32 => number::<Date32Type>(array, DataType::Date32)?,
+        DataType::Timestamp(_, zone) => number::<TimestampMicrosecondType>(
+            array,
+            DataType::Timestamp(TimeUnit::Microsecond, zone.clone()),
+        )?,
+        DataType::Duration(TimeUnit::Microsecond) => {
+            number::<DurationMicrosecondType>(array, array.data_type().clone())?
+        }
+        DataType::Interval(IntervalUnit::YearMonth) => {
+            number::<IntervalYearMonthType>(array, array.data_type().clone())?
+        }
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_) => {
+            let values = cast(array, &DataType::BinaryView)?.as_binary_view().clone();
+            Box::new(move |index, text| {
+                BASE64_STANDARD.encode_string(values.value(index), text);
+                Ok(())
+            })
+        }
+        DataType::Struct(fields) => {
+            let columns = fields
+                .iter()
+                .zip(array.as_struct().columns())
+                .map(|(field, column)| key_writer(column, field, options))
+                .collect::<Result<Vec<_>>>()?;
+            Box::new(move |index, text| {
+                push_values(columns.iter().map(|column| (column, index)), text)
+            })
+        }
+        _ => match list_elements(array) {
+            Some(elements) => {
+                let (values, field) = elements.values;
+                let values = key_writer(&values, &field, options)?;
+                Box::new(move |index, text| {
+                    push_values((elements.range)(index).map(|index| (&values, index)), text)
+                })
+            }
+            None => required_plain_writer("to_json", array, field, &options.formats, None)?,
+        },
+    };
+    Ok(ColumnWriter::new(array, write))
+}
+
+fn push_values<'w, 'a: 'w>(
+    values: impl Iterator<Item = (&'w ColumnWriter<'a>, usize)>,
+    text: &mut String,
+) -> Result<()> {
+    text.push('[');
+    for (position, (column, index)) in values.enumerate() {
+        if position > 0 {
+            text.push(',');
+        }
+        column.write_or(index, "null", text)?;
+    }
+    text.push(']');
     Ok(())
 }
 
@@ -496,188 +504,75 @@ fn compare_spark_json_keys(left: &str, right: &str) -> Ordering {
     left.encode_utf16().cmp(right.encode_utf16())
 }
 
-/// Converts a map key to JSON. For struct keys, Spark serializes them as arrays
-/// of values (without field names) rather than as objects.
-fn map_key_to_json(array: &ArrayRef, index: usize, options: &ToJsonOptions) -> Result<Value> {
-    if array.is_null(index) {
-        return Ok(Value::Null);
-    }
-
-    // For struct keys, serialize as array of values (Spark behavior)
-    if let DataType::Struct(_) = array.data_type() {
-        let struct_array = array
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .ok_or_else(|| {
-                datafusion_common::DataFusionError::Internal(
-                    "Failed to downcast to StructArray".to_string(),
-                )
-            })?;
-        return struct_to_values_array(struct_array, index, options);
-    }
-
-    // For other types, use normal conversion
-    array_value_to_json(array, index, options)
+fn push_key(key: &str, options: &ToJsonOptions, json: &mut String) {
+    push_json_string(key, options.ascii, json);
+    json.push_str(if options.pretty { " : " } else { ":" });
 }
 
-/// Converts a struct to a JSON array of its values (without field names).
-/// This is used for map keys where Spark expects [value1, value2, ...] format.
-fn struct_to_values_array(
-    struct_array: &StructArray,
-    index: usize,
-    options: &ToJsonOptions,
-) -> Result<Value> {
-    let columns = struct_array.columns();
-    let mut json_values = Vec::with_capacity(columns.len());
-
-    for column in columns.iter() {
-        let value = array_value_to_json(column, index, options)?;
-        json_values.push(value);
-    }
-
-    Ok(Value::Array(json_values))
-}
-
-fn format_timestamp(value: i64, tz: Option<&str>, format: &DateTimeFormat) -> String {
-    use chrono::Offset;
-
-    use crate::scalar::datetime::format::{
-        DateTimeFormatInput, TimePrecision, TimeZoneDisplay, TimestampKind,
-    };
-
-    if let Some(dt_utc) = Utc.timestamp_micros(value).single() {
-        let (datetime, timezone) = if let Some(tz_str) = tz {
-            if let Ok(tz) = tz_str.parse::<chrono_tz::Tz>() {
-                let local_dt = dt_utc.with_timezone(&tz);
-                let offset = local_dt.offset().fix();
-                (
-                    local_dt.naive_local(),
-                    Some(TimeZoneDisplay {
-                        offset,
-                        name: Some(tz_str),
-                    }),
-                )
-            } else {
-                (dt_utc.naive_utc(), None)
-            }
-        } else {
-            (dt_utc.naive_utc(), None)
-        };
-
-        let input = DateTimeFormatInput {
-            datetime,
-            timezone,
-            zone_id: tz,
-            timestamp_kind: TimestampKind::Normal,
-            precision: TimePrecision::Microsecond,
-        };
-
-        format.format(input).unwrap_or_else(|_| value.to_string())
+/// JSON has no numbers for NaN and the infinities, which are strings.
+fn push_float(finite: bool, text: &str, json: &mut String) {
+    if finite {
+        json.push_str(text);
     } else {
-        value.to_string()
+        json.push('"');
+        json.push_str(text);
+        json.push('"');
     }
 }
 
-fn format_date(days: i32, format: &DateTimeFormat) -> String {
-    use crate::scalar::datetime::format::{DateTimeFormatInput, TimePrecision, TimestampKind};
-
-    chrono::DateTime::from_timestamp(days as i64 * 24 * 3600, 0)
-        .map(|date| {
-            let input = DateTimeFormatInput {
-                datetime: date.naive_utc(),
-                timezone: None,
-                zone_id: None,
-                timestamp_kind: TimestampKind::Normal,
-                precision: TimePrecision::Second,
-            };
-            format.format(input).unwrap_or_else(|_| days.to_string())
-        })
-        .unwrap_or_else(|| days.to_string())
-}
-
-fn format_decimal(value: i128, scale: i8) -> String {
-    if scale <= 0 {
-        let zeros = "0".repeat(usize::from(scale.unsigned_abs()));
-        return if value == 0 {
-            "0".to_string()
-        } else {
-            format!("{value}{zeros}")
-        };
+fn push_json_string(value: &str, ascii: bool, json: &mut String) {
+    let push_unit = |unit: u16, json: &mut String| {
+        json.push_str("\\u");
+        for shift in [12, 8, 4, 0] {
+            let digit = u32::from(unit >> shift & 0xF);
+            json.extend(char::from_digit(digit, 16).map(|digit| digit.to_ascii_uppercase()));
+        }
+    };
+    json.push('"');
+    // The start of the characters that are written as they are.
+    let mut start = 0;
+    for (index, c) in value.char_indices() {
+        if !(c < ' ' || c == '"' || c == '\\' || ascii && !c.is_ascii()) {
+            continue;
+        }
+        json.push_str(&value[start..index]);
+        start = index + c.len_utf8();
+        match c {
+            '"' => json.push_str("\\\""),
+            '\\' => json.push_str("\\\\"),
+            '\u{8}' => json.push_str("\\b"),
+            '\t' => json.push_str("\\t"),
+            '\n' => json.push_str("\\n"),
+            '\u{c}' => json.push_str("\\f"),
+            '\r' => json.push_str("\\r"),
+            c => c
+                .encode_utf16(&mut [0; 2])
+                .iter()
+                .for_each(|unit| push_unit(*unit, json)),
+        }
     }
-
-    let sign = if value < 0 { "-" } else { "" };
-    let magnitude = value.unsigned_abs();
-    let divisor = 10_u128.pow(u32::from(scale.unsigned_abs()));
-    format!(
-        "{sign}{}.{:0width$}",
-        magnitude / divisor,
-        magnitude % divisor,
-        width = scale as usize
-    )
-}
-
-fn decimal_to_json_number(value: i128, scale: i8) -> Value {
-    let decimal_str = format_decimal(value, scale);
-    // TODO: Spark writes the decimal's digits as they are (`0.10`, or all 38 digits). Without
-    //  serde_json's `arbitrary_precision` feature a JSON number holds an `f64`, so trailing zeros
-    //  and digits past about 17 significant ones are lost.
-    serde_json::from_str(&decimal_str).unwrap_or(Value::String(decimal_str))
-}
-
-fn number_from_f64(value: f64) -> Value {
-    if value.is_nan() {
-        return Value::String("NaN".to_string());
-    }
-    if value.is_infinite() {
-        return if value.is_sign_positive() {
-            Value::String("Infinity".to_string())
-        } else {
-            Value::String("-Infinity".to_string())
-        };
-    }
-    serde_json::Number::from_f64(value)
-        .map(Value::Number)
-        .unwrap_or_else(|| Value::String(value.to_string()))
+    json.push_str(&value[start..]);
+    json.push('"');
 }
 
 fn parse_boolean_option(value: &str) -> Result<bool> {
     match value.to_lowercase().as_str() {
         "true" => Ok(true),
         "false" => Ok(false),
-        _ => datafusion_common::exec_err!("For input string: \"{value}\""),
+        _ => exec_err!("For input string: \"{value}\""),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use datafusion::arrow::array::{ListArray, StructArray};
     use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
-    use datafusion::arrow::datatypes::{Field, Fields};
+    use datafusion::arrow::datatypes::Fields;
     use lakeserve_common::spec::{
         ARROW_MAP_FIELD_NAME, ARROW_MAP_KEY_FIELD_NAME, ARROW_MAP_VALUE_FIELD_NAME,
     };
 
     use super::*;
-
-    #[test]
-    fn format_decimal_keeps_the_sign_and_scale() {
-        for (value, scale, expected) in [
-            (-5, 1, "-0.5"),
-            (-12345, 2, "-123.45"),
-            (12345, 2, "123.45"),
-            (-1, 3, "-0.001"),
-            (0, 2, "0.00"),
-            (7, 0, "7"),
-            (-7, 0, "-7"),
-            (5, -2, "500"),
-            (0, -2, "0"),
-        ] {
-            assert_eq!(
-                format_decimal(value, scale),
-                expected,
-                "{value} scale {scale}"
-            );
-        }
-    }
 
     fn make_map_array(keys: ArrayRef, values: ArrayRef, offsets: Vec<i32>) -> Result<MapArray> {
         let fields = Fields::from(vec![
@@ -699,9 +594,13 @@ mod tests {
         )?)
     }
 
-    fn json_string(value: &Value) -> Result<String> {
-        serde_json::to_string(value)
-            .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error)))
+    /// The JSON of the first value.
+    fn json(array: impl Array + 'static, options: &ToJsonOptions) -> Result<String> {
+        let field = Field::new("value", array.data_type().clone(), true);
+        let array: ArrayRef = Arc::new(array);
+        Ok(column_to_json(&array, &field, options)?
+            .value(0)
+            .to_string())
     }
 
     #[test]
@@ -739,22 +638,21 @@ mod tests {
             None,
         )?;
 
-        let default_json = struct_to_json(&outer, 0, &ToJsonOptions::default())?;
+        let default_json = json(outer.clone(), &ToJsonOptions::default())?;
         assert_eq!(
-            json_string(&default_json)?,
+            default_json,
             r#"{"zeta":[{"zeta_inner":"z","alpha_inner":"a"}],"alpha":"a","mid":"m"}"#
         );
 
-        let sorted_json = struct_to_json(
-            &outer,
-            0,
+        let sorted_json = json(
+            outer,
             &ToJsonOptions {
                 sort_keys: true,
                 ..ToJsonOptions::default()
             },
         )?;
         assert_eq!(
-            json_string(&sorted_json)?,
+            sorted_json,
             r#"{"alpha":"a","mid":"m","zeta":[{"alpha_inner":"a","zeta_inner":"z"}]}"#
         );
         Ok(())
@@ -778,9 +676,9 @@ mod tests {
             vec![0, 2],
         )?;
 
-        let default_json = map_to_json(&outer, 0, &ToJsonOptions::default())?;
+        let default_json = json(outer.clone(), &ToJsonOptions::default())?;
         assert_eq!(
-            json_string(&default_json)?,
+            default_json,
             r#"{"zeta":{"zeta_inner":"z","alpha_inner":"a"},"alpha":{"zeta_inner":"Z","alpha_inner":"A"}}"#
         );
 
@@ -789,9 +687,9 @@ mod tests {
             Arc::new(StringArray::from(vec!["TRUE"])),
             vec![0, 1],
         )?;
-        let sorted_json = map_to_json(&outer, 0, &ToJsonOptions::from_map(&option_map)?)?;
+        let sorted_json = json(outer, &ToJsonOptions::from_map(&option_map)?)?;
         assert_eq!(
-            json_string(&sorted_json)?,
+            sorted_json,
             r#"{"alpha":{"alpha_inner":"A","zeta_inner":"Z"},"zeta":{"alpha_inner":"a","zeta_inner":"z"}}"#
         );
         Ok(())
@@ -803,5 +701,22 @@ mod tests {
             compare_spark_json_keys("\u{10000}", "\u{e000}"),
             Ordering::Less
         );
+    }
+
+    #[test]
+    fn strings_are_escaped_like_jackson() {
+        for (value, ascii, expected) in [
+            ("plain é", false, r#""plain é""#),
+            (
+                "a\"\\/\u{1}\u{1f}\n\u{7f}",
+                false,
+                "\"a\\\"\\\\/\\u0001\\u001F\\n\u{7f}\"",
+            ),
+            ("é😀", true, r#""\u00E9\uD83D\uDE00""#),
+        ] {
+            let mut json = String::new();
+            push_json_string(value, ascii, &mut json);
+            assert_eq!(json, expected);
+        }
     }
 }
