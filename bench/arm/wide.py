@@ -15,7 +15,7 @@ import time
 import coldio
 
 QUERIES = [int(q) for q in os.environ["QUERIES"].split()]
-ROUNDS = 5
+ROUNDS = 3
 
 
 def main():
