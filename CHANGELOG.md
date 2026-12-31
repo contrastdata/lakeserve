@@ -353,9 +353,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
 
+- A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
+  `CAST('0x1.8p1' AS DOUBLE)` is 3. Such a cast failed, or gave NULL.
+
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
+
+- `overlay` takes a position of 0 or less, as in `overlay('Spark SQL' PLACING '_' FROM -3)`, which
+  counts from the end as `substring` does, and ignores any negative length. It returned other text or
+  failed.
 
 - `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_mod` accept every pair of operands
   that Spark does and return its types. Except for DOUBLE in `try_divide` and DECIMAL in `try_mod`,
@@ -369,6 +376,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   and `'7' + 1.5` the DOUBLE 8.5. Without ANSI mode it is always a DOUBLE. `avg`, `ceil`, `pow`,
   `substr`, `repeat` and other functions of numbers take strings too. `+x`, `median` and `percentile`
   of a string are a DOUBLE and not the string.
+
+- `sentences` keeps together what Java keeps together: `3.14`, `1,000`, `e-mail`, `don't` and
+  `10%` are words, and a period ends a sentence only if what follows looks like the start of another,
+  so that `U.S.A. now` is in one sentence.
 
 - `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
   or another expression as their default.
