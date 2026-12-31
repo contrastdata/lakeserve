@@ -80,8 +80,10 @@ def main():
     queries = [int(q) for q in os.environ["QUERIES"].split()]
     print("device", DEVICE, sh(f"cat /sys/block/{DEVICE}/queue/read_ahead_kb /sys/block/{DEVICE}/queue/max_sectors_kb").split(), flush=True)
     sh(f"echo 128 | sudo tee /sys/block/{DEVICE}/queue/read_ahead_kb")
-    load = (f"CREATE TABLE hits USING iceberg AS SELECT * EXCEPT (EventTime, EventDate), timestamp_seconds(EventTime) AS EventTime, "
-            f"date_from_unix_date(CAST(EventDate AS INT)) AS EventDate FROM parquet.`{data}/*.parquet`")
+    # The columns that the queries read, as 192 writers of all 105 take more memory than the runner has.
+    columns = ("WatchID, Title, timestamp_seconds(EventTime) AS EventTime, CounterID, ClientIP, RegionID, UserID, URL, Referer, "
+               "IsRefresh, ResolutionWidth, AdvEngineID, SearchEngineID, SearchPhrase, MobilePhone, MobilePhoneModel")
+    load = f"CREATE TABLE hits USING iceberg AS SELECT {columns} FROM parquet.`{data}/*.parquet`"
     for slots in layouts:
         home = os.path.abspath(f"layout{slots}")
         os.makedirs(home)
@@ -102,7 +104,7 @@ def main():
             tries = []
             for _ in range(3):
                 a, begun = disk(), time.perf_counter()
-                ask(lines[q])
+                ask(lines[q].replace("SELECT *", "SELECT URL, EventTime"))
                 took, b = time.perf_counter() - begun, disk()
                 tries.append([took, *(y - x for x, y in zip(a, b))])
             seen.setdefault(f"{l} {p} {q}", []).append(tries)
