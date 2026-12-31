@@ -759,7 +759,8 @@ async fn matches_among_few_candidates_are_those_of_the_whole_list() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let rows = 60_000;
     // "common" is in two rows of three up to row 50,000, but not in a stretch before.
-    let holds = |row: usize| row % 3 > 0 && row < 50_000 && !(20_000..30_000).contains(&row);
+    let holds =
+        |row: usize| !row.is_multiple_of(3) && row < 50_000 && !(20_000..30_000).contains(&row);
     let values: Vec<_> = (0..rows)
         .map(|row| holds(row).then_some("common"))
         .collect();
