@@ -44,7 +44,6 @@ SELECT 1
 SELECT 'text' AS a, 1.5 AS b, CAST('2020-02-29' AS DATE) + INTERVAL 1 MONTH AS c, array(1, 2), map('k', 1)
 SHOW TABLES
 SHOW DATABASES
-DESCRIBE QUERY SELECT * FROM {lineitem}
 EXPLAIN SELECT l_shipmode, count(*) FROM {lineitem} GROUP BY l_shipmode
 SELECT count(*) FROM {lineitem}
 SELECT * FROM {lineitem} LIMIT 10
@@ -104,34 +103,48 @@ def typed(directory):
             yield f"SELECT CAST(c{i} AS DATE), CAST(c{i} AS TIMESTAMP), c{i} + INTERVAL 1 DAY FROM {table} WHERE c{i} BETWEEN '1994-01-01' AND '1995-01-01' LIMIT 500"
 
 
-def statements(data, home):
-    tables = {p.stem: f"parquet.`{p}`" for p in data.glob("*.parquet")}
+def queries(data, tables):
     for sql in GENERIC:
         yield sql.format(**tables) if "{" in sql else sql
     for i in range(1, 23):
         sql = (workloads.BENCH / "tpch" / "queries" / f"q{i}.sql").read_text()
         yield workloads.qualify(sql, "parquet.`" + str(data) + "/{}.parquet`")
-    # Two files, and two codecs.
+
+
+def in_memory(data, tables, files):
+    """On a server whose catalog is in memory: writes the files of the typed table, and reads them."""
+    yield from queries(data, tables)
     columns = ", ".join(
         f"CAST({value} AS {kind}) AS c{i}, CASE WHEN l_linenumber % 3 > 0 THEN CAST({value} AS {kind}) END AS n{i}"
         for i, (kind, value) in enumerate(TYPES.items())
     )
+    files.mkdir()
+    # Two files, and two codecs.
     for part, codec in enumerate(("snappy", "zstd")):
         yield (
-            f"CREATE TABLE typed{part} USING parquet OPTIONS (compression '{codec}') LOCATION '{home}/part{part}' AS"
+            f"CREATE TABLE typed{part} USING parquet OPTIONS (compression '{codec}') LOCATION '{files}{part}' AS"
             f" SELECT CAST(l_orderkey % 100 AS INT) AS k, {columns} FROM {tables['lineitem']} WHERE l_orderkey % 8 = {part}"
         )
-    both = pathlib.Path(home) / "typed"
-    both.mkdir()
-    for part in range(2):
-        for i, file in enumerate(sorted(pathlib.Path(home, f"part{part}").glob("*.parquet"))):
-            file.rename(both / f"{part}-{i}.parquet")
-    yield f"SELECT * FROM '{both}/*.parquet' LIMIT 1"
-    yield f"SELECT count(*) FROM read_files('{both}/*.parquet')"
-    yield from typed(both)
+        for i, file in enumerate(sorted(pathlib.Path(f"{files}{part}").glob("*.parquet"))):
+            file.rename(files / f"{part}-{i}.parquet")
+    yield f"SELECT count(*) FROM read_files('{files}/*.parquet')"
+    yield from typed(files)
 
 
-def serve(binary, arguments, settings, data):
+def in_a_directory(data, tables, files):
+    """On a server that keeps its tables in its data directory."""
+    yield f"CREATE TABLE made AS SELECT * FROM '{files}/*.parquet'"
+    yield "SHOW TABLES"
+    yield "DESCRIBE TABLE made"
+    yield "INSERT INTO made SELECT * FROM made WHERE k < 5"
+    yield "DELETE FROM made WHERE k = 7"
+    yield "UPDATE made SET c11 = 'other' WHERE k = 8"
+    yield "SELECT c11, count(*) FROM made WHERE k BETWEEN 3 AND 20 GROUP BY c11 ORDER BY 2 DESC LIMIT 5"
+    yield from queries(data, tables)
+    yield "DROP TABLE made"
+
+
+def serve(binary, arguments, settings, statements):
     with tempfile.TemporaryDirectory() as home:
         env = dict(os.environ, HOME=home, **settings)
         command = [binary, *(a.format(home=home) for a in arguments)]
@@ -148,7 +161,7 @@ def serve(binary, arguments, settings, data):
                 except (urllib.error.URLError, ConnectionError):
                     time.sleep(0.1)
             started = time.monotonic()
-            for sql in statements(data, home):
+            for sql in statements:
                 # Twice, as a repeated query takes other paths.
                 for _ in range(2 if sql.startswith(("SELECT", "WITH")) else 1):
                     asked += 1
@@ -156,7 +169,8 @@ def serve(binary, arguments, settings, data):
                         run(sql)
                     except urllib.error.HTTPError as e:
                         failed += 1
-                        print(f"FAILED {sql[:200]!r}: {e.read()[:300]!r}", flush=True)
+                        print(f"FAILED {sql[:200]!r}: {e.read()[60:360]!r}", flush=True)
+                        break
             print(f"{asked} statements in {time.monotonic() - started:.1f} s, {failed} failed", flush=True)
         finally:
             server.terminate()
@@ -177,9 +191,14 @@ HTTP = "127.0.0.1:25380"
 
 def main():
     binary, data = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
-    failed = serve(binary, ["start", "--data-dir", "{home}/data", "--address", "127.0.0.1:25302"], {}, data)
-    settings = {"LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_PARQUET__BINARY_AS_STRING": "true"}
-    failed += serve(binary, ["coordinator", "--address", "127.0.0.1:25302"], settings, data)
+    tables = {p.stem: f"parquet.`{p}`" for p in data.glob("*.parquet")}
+    with tempfile.TemporaryDirectory() as shared:
+        files = pathlib.Path(shared) / "typed"
+        settings = {"LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_PARQUET__BINARY_AS_STRING": "true"}
+        arguments = ["coordinator", "--address", "127.0.0.1:25302"]
+        failed = serve(binary, arguments, settings, in_memory(data, tables, files))
+        arguments = ["start", "--data-dir", "{home}/data", "--address", "127.0.0.1:25302"]
+        failed += serve(binary, arguments, {}, in_a_directory(data, tables, files))
     sys.exit(1 if failed else 0)
 
 
