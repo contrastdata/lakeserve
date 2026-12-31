@@ -29,7 +29,7 @@ static MIN_ALLOCATION: AtomicUsize = AtomicUsize::new(0);
 /// huge pages everywhere until their slack calls for `advised`; smaller ones start as `advised`.
 /// Small nodes run memory-bound queries faster as `advised`: huge pages everywhere leave too much
 /// slack in a small budget. Large nodes gain from huge pages everywhere.
-const AUTO_EVERYWHERE_FROM: u64 = 48 << 30;
+const AUTO_EVERYWHERE_FROM: u64 = 8 << 30;
 
 /// The `memory.huge_pages` setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
