@@ -944,6 +944,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   word, where all of its rows were decoded. A word in 1 of 5,000 rows with one in 29 of 100 takes
   a quarter less time and 44% less CPU on one server, with 10 million rows and nothing decoded
   in the cache.
+
 - Searches for common words of a [text index](docs/iceberg.md#text-indexes) take less time and
   CPU. The rows that hold a word are now marked 128 at a time, where they were marked one by one.
   A long list of rows is marked in a bitmap from the start, where it first grew ranges of rows.
