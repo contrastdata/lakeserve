@@ -806,6 +806,18 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   part is aggregated in the cache, as one process already does. On two workers of 4 cores ClickBench
   q32, which makes 35 million groups, takes 17% less time, and 74% less with 1.75 GiB a worker,
   where it no longer spills.
+- Repeated queries over local Parquet files are faster where the columns they read take more than a
+  few gigabytes: a single-process server keeps decoded columns in up to half of its memory, rather
+  than a quarter, while queries do not need it. `parquet.decoded_batches.size_limit` sets another
+  limit.
+
+- The first query over text in local Parquet files takes less CPU. A single-process server copies
+  the columns that it decodes into a cache, which cost more for text than decoding it, and now
+  takes 20% to 40% less time.
+
+- A repeated query that needs only a few rows of a column, such as one with a selective filter,
+  settles a run earlier. The cache of decoded columns kept such a column from its fourth read, and
+  now keeps it from its second while a quarter of the cache is free.
 
 - On a single server, a query that ran before takes the plans kept of it whatever number of other
   queries runs. The server used to plan it again, twice, for each number of cores that these left
@@ -815,6 +827,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A query of one small Iceberg table that neither groups nor sorts it, such as a lookup by key, is
   planned without running its filter first. Planning does that to estimate joins and groups, which
   such a query has none of. Nor does it read column values or statistics files for estimates.
+- Repeated queries near a server's memory budget fault in less memory. The server returned what
+  queries freed to the operating system every half second once it held three quarters of its
+  budget, and the next query took it back page by page. It no longer counts the decoded columns
+  and pages it keeps toward that, as they give way to queries. Near the budget itself, freed
+  memory is still returned at once.
 
 - The first query over a table on a local disk takes less time on a server with many cores. Its
   scan reads each row group in many small parts at once, and a volume that serves a limited number

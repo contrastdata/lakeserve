@@ -88,6 +88,8 @@ const TOLERATED_SHARE_OF_CORE: f64 = 0.05;
 /// How long the cache stays below a size that made the OS drop files, at first and at most.
 const FIRST_WAIT: Duration = Duration::from_secs(10);
 const LONGEST_WAIT: Duration = Duration::from_secs(600);
+/// How long the cache leaves alone what queries took back of its memory.
+const LEFT_TO_QUERIES: Duration = Duration::from_secs(30);
 
 /// How much of the memory beside the OS page cache decoded batches may take: all, until the OS
 /// drops files for it that are read again and cost more than the batches save.
@@ -95,6 +97,10 @@ const LONGEST_WAIT: Duration = Duration::from_secs(600);
 /// It then halves, and stays below the size where that began. It tries more after a while, and
 /// waits twice as long after each time that fails: files that it pushed out are slow to come
 /// back, and a scan between two tries should not pay for it every time.
+///
+/// The upper half of its limit is for memory that no query asks for. What queries take back of
+/// that, it leaves to them for a while: queries that run at once would take it again and again,
+/// and to fill it costs more each time than its batches save until then.
 #[derive(Debug)]
 pub(super) struct Ceiling {
     floor: u64,
@@ -106,6 +112,8 @@ pub(super) struct Ceiling {
     wait: Duration,
     /// How long rereads have cost little.
     quiet: Duration,
+    /// The most that queries have left it lately, and how long ago they last took memory back.
+    left: Option<(u64, Duration)>,
 }
 
 impl Ceiling {
@@ -117,16 +125,31 @@ impl Ceiling {
             too_much: None,
             wait: FIRST_WAIT,
             quiet: Duration::ZERO,
+            left: None,
         }
     }
 
     pub(super) fn capacity(&self) -> u64 {
-        self.capacity
+        match self.left {
+            Some((left, _)) => self.capacity.min(left),
+            None => self.capacity,
+        }
+    }
+
+    /// Takes note of queries that took memory back and left it `left` bytes.
+    pub(super) fn give(&mut self, left: u64) {
+        let least = self.left.map_or(self.limit, |(least, _)| least);
+        let left = left.max(self.limit / 2).min(least);
+        self.left = Some((left, Duration::ZERO));
     }
 
     /// Takes note of an interval in which hits saved `saved` nanoseconds and `refault_bytes` of
     /// files were read again, with `held` bytes held at its end.
     pub(super) fn update(&mut self, interval: Duration, saved: f64, refault_bytes: u64, held: u64) {
+        self.left = self
+            .left
+            .map(|(left, ago)| (left, ago + interval))
+            .filter(|(_, ago)| *ago < LEFT_TO_QUERIES);
         let tolerated = interval.as_nanos() as f64 * TOLERATED_SHARE_OF_CORE;
         let lost = refault_bytes as f64 * CLOUD_REREAD_NANOS_PER_BYTE;
         if lost > tolerated && lost > saved {
@@ -272,6 +295,29 @@ mod tests {
         assert_eq!(ceiling.capacity(), 4096 * MIB);
         assert_eq!(ceiling.wait, FIRST_WAIT);
         assert_eq!(ceiling.too_much, None);
+    }
+
+    #[test]
+    fn memory_that_queries_took_back_is_left_to_them_for_a_while() {
+        let mut ceiling = Ceiling::new(64 * MIB, 4096 * MIB);
+        let quiet = |ceiling: &mut Ceiling, seconds: u32| {
+            for _ in 0..seconds {
+                ceiling.update(SECOND, 0.0, 0, 3000 * MIB);
+            }
+        };
+        ceiling.give(3000 * MIB);
+        assert_eq!(ceiling.capacity(), 3000 * MIB);
+        quiet(&mut ceiling, 29);
+        assert_eq!(ceiling.capacity(), 3000 * MIB);
+        // More was left the next time, which starts the time anew.
+        ceiling.give(3500 * MIB);
+        quiet(&mut ceiling, 29);
+        assert_eq!(ceiling.capacity(), 3000 * MIB);
+        quiet(&mut ceiling, 1);
+        assert_eq!(ceiling.capacity(), 4096 * MIB);
+        // The lower half of the limit it fills again at once, as far as queries let it.
+        ceiling.give(100 * MIB);
+        assert_eq!(ceiling.capacity(), 2048 * MIB);
     }
 
     #[test]

@@ -1,13 +1,14 @@
 //! Decoded batches of the flat columns of local Parquet files kept in memory, so that a scan
 //! that reads them again neither reads, decompresses nor decodes them.
 //!
-//! While the cache is less than half full, a batch is kept at its first read, so that a new
+//! While the cache is less than a quarter full, a batch is kept at its first read, so that a new
 //! server's second run of a query need not decode it once more. From then on it is kept at its
 //! second recent read, so data read once takes no more memory. A read of part of a batch that is
-//! to be kept decodes all of it, unless it needs only few rows, and reads only their pages: that
-//! costs the query far more than it reads, so it waits for more reads. Once the cache is full, a batch is kept only in place of
-//! one that is worth less (see [`super::store`] and [`super::duel`]); if there is none, the query
-//! decodes just what it reads, as without the cache.
+//! to be kept decodes all of it. For one that needs only few rows, and reads only their pages,
+//! that costs far more than it reads: once the cache is three quarters full, it waits for more
+//! reads. When the cache is full, a batch is kept only in place of one that is worth less (see
+//! [`super::store`] and [`super::duel`]); if there is none, the query decodes just what it reads,
+//! as without the cache.
 //!
 //! The memory governor bounds what queries leave for batches ([`DecodedBatches::resize`]), and
 //! the batches give way while they cost the OS page cache more file rereads than they save
@@ -23,7 +24,9 @@
 //!
 //! Bytes that are strings are kept as strings, whichever a query reads them as.
 
+use std::cell::RefCell;
 use std::fmt;
+use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,7 +40,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, ToByteSlice, UInt8Type};
 use datafusion::parquet::file::page_cache::{ArrayCache, BatchKey};
-use datafusion_common::HashMap;
+use hashbrown::DefaultHashBuilder;
 use lakeserve_memory::{Shared, detached};
 
 use super::duel::{Duel, Read};
@@ -55,10 +58,11 @@ const FIRST_READ_ROWS: usize = 2;
 /// A batch read this often recently is kept, however much the others take.
 const KEEP_AT: u64 = 2;
 /// Likewise a batch of which each read needs less than a [`SPARSE`]th of the rows, as when a
-/// top-k picks single rows of every column, unless the file has no offset index: such a read has to
-/// fetch the column's whole chunk, at least once, next to which decoding the batch costs little. A scan that skips the parts of a file in
-/// which its filter matched no row reads at least 256 rows of a batch: it reads the same again
-/// next time.
+/// top-k picks single rows of every column. It is kept from its second read, too, while there is
+/// ample room (see [`Store::has_ample_room`]), as a query that is repeated needs the same rows
+/// again, or if the file has no offset index: such a read has to fetch the column's whole chunk,
+/// at least once, next to which decoding the batch costs little. A scan that skips the parts of a
+/// file in which its filter matched no row reads at least 256 rows of a batch.
 const KEEP_SPARSE_AT: u64 = 4;
 const SPARSE: usize = 64;
 /// The strings after which a batch is given up if less than one in [`SAMPLE_REPEATS`] of them
@@ -189,7 +193,12 @@ impl DecodedBatches {
         self.allowed
             .store(allowed.min(self.limit), Ordering::Relaxed);
         let before = self.batches.held();
-        self.apply_capacity(&lock(&self.ceiling));
+        let mut ceiling = lock(&self.ceiling);
+        if allowed < before {
+            ceiling.give(allowed);
+        }
+        self.apply_capacity(&ceiling);
+        drop(ceiling);
         before.saturating_sub(self.batches.held())
     }
 
@@ -298,9 +307,10 @@ impl FileBatches {
         let free = capacity / FREE_SHARE;
         capacity > 0
             && match batches.history.reads(hash, now) {
-                Some(reads) => {
-                    reads.count + 1 >= keep_at && batches.batches.has_room(free, reads, now)
-                }
+                Some(reads) => match reads.count + 1 {
+                    count if count >= keep_at => batches.batches.has_room(free, reads, now),
+                    count => count >= KEEP_AT && batches.batches.has_ample_room(free),
+                },
                 None => {
                     rows >= key.batch_size / FIRST_READ_ROWS
                         && batches.batches.has_room_for_first(free)
@@ -438,7 +448,7 @@ fn packed(batch: &dyn Array) -> Option<ArrayRef> {
         }
     }
     let mut views = distinct.views;
-    let strings = distinct_strings(&mut views, strings)?;
+    let strings = distinct_strings(&mut views, strings, Unless::Never)?;
     let length = views.len();
     let values = ArrayData::builder(data.data_type().clone())
         .len(length)
@@ -593,58 +603,137 @@ fn owned_views(data: &ArrayData) -> Option<Vec<Buffer>> {
             }
         }
     }
-    let strings = match repeated_strings(&mut views, strings) {
+    let strings = match distinct_strings(&mut views, strings, Unless::FewRepeat) {
         Some(copied) => copied,
         None => match adjacent_strings(&mut views, strings) {
             Some(copied) => copied,
-            None => distinct_strings(&mut views, strings)?,
+            None => distinct_strings(&mut views, strings, Unless::Never)?,
         },
     };
     Some(std::iter::once(owned(views)).chain(strings).collect())
 }
 
+/// When [`distinct_strings`] gives up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unless {
+    /// If few of the first strings repeat, or more than three in four of all are distinct: it takes
+    /// less to copy them as they lie. Queries look for repeated views by the same rule, and would
+    /// look through all rows of the latter in vain.
+    FewRepeat,
+    Never,
+}
+
+/// What a thread needs to find the strings that repeat. It is kept from batch to batch: memory that
+/// is in the CPU's caches takes far less time to write than what the allocator gives anew.
+#[derive(Default)]
+struct Finder {
+    /// The upper half of a string's hash and one more than its place in `distinct`, at the lower
+    /// half or the next free place.
+    table: Vec<(u32, u32)>,
+    /// The views of the distinct strings, where they lie in `copied`.
+    distinct: Vec<u128>,
+    copied: Vec<u8>,
+    /// The first views as they were.
+    before: Vec<u128>,
+    hasher: DefaultHashBuilder,
+}
+
+/// The most bytes of strings that a thread keeps room for.
+const KEPT_ROOM: usize = 4 << 20;
+
 /// Copies each string of `views` once, whether or not they share its bytes, and points `views`
 /// there, as strings lie anew in every row of a plain page. `None`, with `views` as they were, if
-/// more than three in four of the strings are distinct.
-fn repeated_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer>> {
-    let mut copied = Vec::new();
-    let mut offsets = HashMap::new();
-    let mut placed = Vec::new();
-    for raw in long(views) {
-        let read = placed.len();
-        if read == SAMPLE_STRINGS && (read - offsets.len()) * SAMPLE_REPEATS < read {
-            return None;
+/// they do not fit, or if it gives up.
+fn distinct_strings(views: &mut [u128], strings: &[Buffer], unless: Unless) -> Option<Vec<Buffer>> {
+    thread_local! {
+        static FINDER: RefCell<Finder> = RefCell::default();
+    }
+    FINDER.with_borrow_mut(|finder| {
+        let found = finder.place(views, strings, unless);
+        if found.is_none() {
+            for (view, &before) in long(views).zip(&finder.before) {
+                *view = before;
+            }
         }
-        let view = ByteView::from(*raw);
+        // A copy of its own, of just their size.
+        let copied = found.map(|()| vec![owned(finder.copied.as_slice().to_vec())]);
+        if finder.copied.capacity() > KEPT_ROOM {
+            *finder = Finder::default();
+        }
+        copied
+    })
+}
+
+impl Finder {
+    /// Fills `copied` with the distinct strings of `views` and points `views` there.
+    fn place(&mut self, views: &mut [u128], strings: &[Buffer], unless: Unless) -> Option<()> {
+        let places = (2 * views.len()).next_power_of_two();
+        self.table.clear();
+        self.table.resize(places, (0, 0));
+        self.distinct.clear();
+        self.copied.clear();
+        self.before.clear();
+        // Views of an entry of a dictionary often follow each other.
+        let mut last = (0, 0);
+        for (read, raw) in long(views).enumerate() {
+            if unless == Unless::FewRepeat
+                && read == SAMPLE_STRINGS
+                && (read - self.distinct.len()) * SAMPLE_REPEATS < read
+            {
+                return None;
+            }
+            self.before.push(*raw);
+            if *raw != last.0 {
+                last = (*raw, self.view(*raw, strings, places - 1)?);
+            }
+            *raw = last.1;
+        }
+        let few = 4 * self.distinct.len() > 3 * self.before.len();
+        (unless == Unless::Never || !few).then_some(())
+    }
+
+    /// The view of the string of `raw` in `copied`, where it is copied to if it is not there.
+    #[inline]
+    fn view(&mut self, raw: u128, strings: &[Buffer], mask: usize) -> Option<u128> {
+        let view = ByteView::from(raw);
         let start = view.offset as usize;
         let string = strings
             .get(view.buffer_index as usize)?
             .get(start..start + view.length as usize)?;
-        let offset = match offsets.get(string) {
-            Some(&offset) => offset,
-            None => {
-                // Offsets are signed in the format.
-                let offset = i32::try_from(copied.len()).ok()? as u32;
-                copied.extend_from_slice(string);
-                offsets.insert(string, offset);
-                offset
+        let hash = self.hasher.hash_one(string);
+        let tag = (hash >> 32) as u32;
+        let mut place = hash as usize & mask;
+        loop {
+            match self.table[place] {
+                (_, 0) => {
+                    // Offsets are signed in the format.
+                    let offset = i32::try_from(self.copied.len()).ok()? as u32;
+                    self.copied.extend_from_slice(string);
+                    let found = ByteView {
+                        buffer_index: 0,
+                        offset,
+                        ..view
+                    }
+                    .as_u128();
+                    self.distinct.push(found);
+                    self.table[place] = (tag, self.distinct.len() as u32);
+                    return Some(found);
+                }
+                (found, number) if found == tag => {
+                    let found = self.distinct[number as usize - 1];
+                    // Their lengths and first bytes are in the views.
+                    let at = ByteView::from(found).offset as usize;
+                    if found as u64 == raw as u64
+                        && self.copied.get(at..at + string.len()) == Some(string)
+                    {
+                        return Some(found);
+                    }
+                }
+                _ => {}
             }
-        };
-        placed.push(offset);
-    }
-    if offsets.len() * 4 > placed.len() * 3 {
-        return None;
-    }
-    for (raw, offset) in long(views).zip(placed) {
-        *raw = ByteView {
-            buffer_index: 0,
-            offset,
-            ..ByteView::from(*raw)
+            place = (place + 1) & mask;
         }
-        .as_u128();
     }
-    copied.shrink_to_fit();
-    Some(vec![owned(copied)])
 }
 
 /// The part of a buffer that a run of views points into.
@@ -708,40 +797,6 @@ fn adjacent_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer
         .as_u128();
     }
     Some(copied)
-}
-
-/// Copies the strings of `views` to one buffer, and points `views` there. Views of the same bytes,
-/// as of an entry of a dictionary, share them there too. `None` if they do not fit.
-fn distinct_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer>> {
-    let mut copied = Vec::new();
-    let mut offsets = HashMap::new();
-    for raw in long(views) {
-        let view = ByteView::from(*raw);
-        let key = (view.buffer_index, view.offset, view.length);
-        let offset = match offsets.get(&key) {
-            Some(&offset) => offset,
-            None => {
-                let start = view.offset as usize;
-                let string = strings
-                    .get(view.buffer_index as usize)?
-                    .get(start..start + view.length as usize)?;
-                let offset = u32::try_from(copied.len()).ok()?;
-                copied.extend_from_slice(string);
-                offsets.insert(key, offset);
-                offset
-            }
-        };
-        *raw = ByteView {
-            buffer_index: 0,
-            offset,
-            ..view
-        }
-        .as_u128();
-    }
-    // Offsets are signed in the format.
-    i32::try_from(copied.len()).ok()?;
-    copied.shrink_to_fit();
-    Some(vec![owned(copied)])
 }
 
 /// The views whose strings are not in them.
@@ -865,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn first_reads_are_kept_in_half_of_the_capacity() {
+    fn first_reads_are_kept_in_a_quarter_of_the_capacity() {
         // Room for some 64 batches of 64 KiB.
         let batches = DecodedBatches::new(4 << 20).unwrap();
         let file = batches.file(1);
@@ -876,9 +931,9 @@ mod tests {
         }
         let kept = (0..100).filter(|&index| file.get(&key(index)).is_some());
         let kept = kept.collect::<Vec<_>>();
-        assert!((25..=32).contains(&kept.len()), "{kept:?}");
+        assert!((12..=16).contains(&kept.len()), "{kept:?}");
         assert!(kept.iter().copied().eq(0..kept.len()), "{kept:?}");
-        assert!(batches.memory_used() <= 2 << 20);
+        assert!(batches.memory_used() <= 1 << 20);
         // Others are kept at their second read, and not decoded whole before.
         assert!(!file.wants(&key(200), 8192, false));
         file.offer(&key(99), &batch);
@@ -933,7 +988,7 @@ mod tests {
     #[test]
     fn strings_that_lie_together_are_copied_as_they_lie() {
         // Two plain pages, each string after its length, as one batch can span.
-        let strings = (0..1000)
+        let strings = (0..3000)
             .map(|i| match i % 7 {
                 0 => String::new(),
                 1 => "short".to_string(),
@@ -942,7 +997,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut pages = [vec![b'x'; 5000], vec![b'y'; 70]];
         let views = strings.iter().enumerate().map(|(row, string)| {
-            let index = row / 600;
+            let index = row / 1800;
             let page = &mut pages[index];
             page.extend_from_slice(&(string.len() as u32).to_le_bytes());
             let offset = page.len() as u32;
@@ -1003,14 +1058,38 @@ mod tests {
         let bytes = kept.data_buffers().iter().map(Buffer::len).sum::<usize>();
         assert!(bytes <= 420 * 32, "{bytes}");
 
-        // Repeats of a string that lies elsewhere, but too few of them.
-        let few = StringViewArray::from_iter_values(
-            (0..8192).map(|row| format!("{} is too long to be inlined", row % 7000)),
-        );
-        let kept = server_owned(&few).unwrap();
-        assert_eq!(kept.as_string_view(), &few);
-        let distinct = kept.as_string_view().views().iter().collect::<HashSet<_>>();
-        assert_eq!(distinct.len(), 8192);
+        // Repeats of strings that lie elsewhere, but too few of them: none in the first rows, and
+        // one in five throughout.
+        for of in [|row| row % 7000, |row| row - usize::from(row % 5 == 1)] {
+            let few = StringViewArray::from_iter_values(
+                (0..8192).map(|row| format!("{} is too long to be inlined", of(row))),
+            );
+            let kept = server_owned(&few).unwrap();
+            assert_eq!(kept.as_string_view(), &few);
+            let distinct = kept.as_string_view().views().iter().collect::<HashSet<_>>();
+            assert_eq!(distinct.len(), 8192);
+        }
+    }
+
+    #[test]
+    fn a_copy_has_nothing_of_the_batches_copied_before() {
+        let long = |row: usize| format!("{row} is too long to be inlined");
+        let batches = [
+            StringViewArray::from_iter_values((0..8192).map(|row| long(row % 100))),
+            // More bytes than a thread keeps room for.
+            StringViewArray::from_iter_values((0..100).map(|row| long(row % 50).repeat(10_000))),
+            StringViewArray::from_iter_values((0..5000).map(long)),
+            StringViewArray::from_iter_values((0..3000).map(|row| long(row % 1000 + 50))),
+            StringViewArray::from_iter_values(["short"; 10]),
+        ];
+        for array in &batches {
+            let kept = server_owned(array).unwrap();
+            kept.to_data().validate_full().unwrap();
+            assert_eq!(kept.as_string_view(), array);
+            let of_long = kept.as_string_view().data_buffers();
+            let bytes = of_long.iter().map(Buffer::len).sum::<usize>();
+            assert!(bytes <= array.total_buffer_bytes_used(), "{bytes}");
+        }
     }
 
     #[test]
@@ -1210,9 +1289,9 @@ mod tests {
         let batches = DecodedBatches::new(4 << 20).unwrap();
         let file = batches.file(1);
         assert_eq!(scan(file.as_ref(), 0..300), 0);
-        // Half of the room went to first reads, and the second ones fill the rest.
+        // A quarter of the room went to first reads, and the second ones fill the rest.
         let first = scan(file.as_ref(), 0..300);
-        assert!((25..=32).contains(&first), "{first}");
+        assert!((12..=16).contains(&first), "{first}");
         let admitted = batches.stats().admitted;
         assert!((50..=64).contains(&admitted), "{admitted}");
         for _ in 0..5 {
@@ -1282,23 +1361,36 @@ mod tests {
 
     #[test]
     fn a_batch_read_for_few_rows_waits_for_more_reads() {
-        let file = DecodedBatches::new(64 << 20).unwrap().file(1);
-        let wanted = (0..KEEP_SPARSE_AT).map(|_| file.wants(&key(0), 1, false));
-        assert_eq!(wanted.collect::<Vec<_>>(), [false, false, false, true]);
+        // Room for some 64 batches of 64 KiB.
+        let batches = DecodedBatches::new(4 << 20).unwrap();
+        let file = batches.file(1);
+        let few_rows = |index, reads| {
+            (0..reads)
+                .map(|_| file.wants(&key(index), 1, false))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(few_rows(200, 2), [false, true], "there is ample room");
+        let batch: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
+        for index in (0..52).chain(0..52) {
+            file.offer(&key(index), &batch);
+        }
+        assert!((3 << 20..15 << 18).contains(&batches.memory_used()));
+        let waits = [vec![false; KEEP_SPARSE_AT as usize - 1], vec![true]].concat();
+        assert_eq!(few_rows(201, KEEP_SPARSE_AT), waits);
         // The file has no offset index. To ask ahead does not count as a read.
         let wanted = (0..KEEP_AT).map(|_| {
-            let ahead = [(); 3].map(|()| file.will_want(&key(2), 1, true));
-            let wanted = file.wants(&key(2), 1, true);
+            let ahead = [(); 3].map(|()| file.will_want(&key(202), 1, true));
+            let wanted = file.wants(&key(202), 1, true);
             assert_eq!(ahead, [wanted; 3]);
             wanted
         });
         assert_eq!(wanted.collect::<Vec<_>>(), [false, true]);
-        let batch: ArrayRef = Arc::new(UInt8Array::from(vec![7; key(2).batch_size]));
-        file.offer(&key(2), &batch);
-        assert!(file.get(&key(2)).is_some());
-        assert!(!file.will_want(&key(2), 1, true), "it is kept already");
+        let batch: ArrayRef = Arc::new(UInt8Array::from(vec![7; key(202).batch_size]));
+        file.offer(&key(202), &batch);
+        assert!(file.get(&key(202)).is_some());
+        assert!(!file.will_want(&key(202), 1, true), "it is kept already");
         // The least that a scan reads of a batch by a filter whose matches it knows.
-        let wanted = (0..KEEP_AT).map(|_| file.wants(&key(1), PART_ROWS, false));
+        let wanted = (0..KEEP_AT).map(|_| file.wants(&key(203), PART_ROWS, false));
         assert_eq!(wanted.collect::<Vec<_>>(), [false, true]);
     }
 
