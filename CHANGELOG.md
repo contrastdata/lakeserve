@@ -729,6 +729,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
 
+- A value in place of a lambda, as in `transform(array(1, 2), 0)` or `filter(a, b > 1)`, which is the
+  result for every element. It was refused.
+
 - New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
   columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of
   1,024 rows. Counts of matches by such a column read and decode fewer, larger pages. Rewrite
