@@ -69,48 +69,96 @@ pub(crate) fn read_hidden(prompt: &str) -> Result<String, Box<dyn std::error::Er
     Ok(line.trim_end_matches(['\n', '\r']).to_string())
 }
 
-/// The executable on its way into the page cache ([`preload_executable`]).
-pub(crate) struct Preload(Option<tokio::sync::oneshot::Receiver<()>>);
+/// The executable on its way into the page cache ([`preload_executable`]): the channel, on which
+/// nothing is sent, closes once no thread reads.
+pub(crate) struct Preload(Option<tokio::sync::mpsc::Receiver<()>>);
 
 impl Preload {
     /// Waits until the executable is read, or cannot be, but for `at_most` that long.
     pub(crate) async fn finished(self, at_most: Duration) {
-        let Some(finished) = self.0 else {
+        let Some(mut finished) = self.0 else {
             return;
         };
-        if tokio::time::timeout(at_most, finished).await.is_err() {
+        if tokio::time::timeout(at_most, finished.recv())
+            .await
+            .is_err()
+        {
             log::info!("the executable is still being read, which can slow the first queries");
         }
     }
 }
 
-/// Reads the server's executable into the page cache, on a thread of its own: after a reboot,
+/// The threads that read the executable. Network block storage serves each request within about
+/// a millisecond whatever else it reads, so that one reader gets a fraction of its throughput.
+#[cfg(target_os = "linux")]
+const PRELOAD_THREADS: u64 = 16;
+/// The bytes a thread reads at a time.
+#[cfg(target_os = "linux")]
+const PRELOAD_BLOCK: u64 = 1 << 20;
+
+/// Reads the server's executable into the page cache, on threads of its own: after a reboot,
 /// the code of the first queries would otherwise be read from the disk one page fault at a time,
 /// which slows short queries on network block storage. The file is read rather than advised:
 /// Linux reads at most a readahead window for each `WILLNEED`.
 #[cfg(target_os = "linux")]
 pub(crate) fn preload_executable() -> Preload {
-    let preload = || {
-        use std::io::Read;
-        let mut file = std::fs::File::open("/proc/self/exe")?;
-        let mut buffer = vec![0; 1 << 20];
-        while file.read(&mut buffer)? > 0 {}
-        Ok::<_, std::io::Error>(())
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    let file = std::fs::File::open("/proc/self/exe").and_then(|file| {
+        let blocks = file.metadata()?.len().div_ceil(PRELOAD_BLOCK);
+        Ok((Arc::new(file), blocks))
+    });
+    let (file, blocks) = match file {
+        Ok(file) => file,
+        Err(e) => {
+            log::debug!("cannot preload the executable: {e}");
+            return Preload(None);
+        }
     };
-    let (done, finished) = tokio::sync::oneshot::channel();
-    let spawned = std::thread::Builder::new()
-        .name("preload".to_string())
-        .spawn(move || {
-            if let Err(e) = preload() {
-                log::debug!("cannot preload the executable: {e}");
-            }
-            // Nobody may be waiting.
-            let _ = done.send(());
-        });
-    if let Err(e) = spawned {
-        log::debug!("cannot preload the executable: {e}");
+    let next = Arc::new(AtomicU64::new(0));
+    // Each thread holds a sender, so that the channel closes when the last one ends.
+    let (reading, finished) = tokio::sync::mpsc::channel(1);
+    for _ in 0..PRELOAD_THREADS.min(blocks) {
+        let (file, next, reading) = (Arc::clone(&file), Arc::clone(&next), reading.clone());
+        let spawned = std::thread::Builder::new()
+            .name("preload".to_string())
+            .spawn(move || {
+                let _reading = reading;
+                if let Err(e) = read_blocks(&file, &next, blocks) {
+                    log::debug!("cannot preload the executable: {e}");
+                }
+            });
+        if let Err(e) = spawned {
+            log::debug!("cannot preload the executable: {e}");
+        }
     }
     Preload(Some(finished))
+}
+
+/// Reads the blocks of `file` that no other thread has taken from `next`, up to `blocks`.
+#[cfg(target_os = "linux")]
+fn read_blocks(
+    file: &std::fs::File,
+    next: &std::sync::atomic::AtomicU64,
+    blocks: u64,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let mut buffer = vec![0; PRELOAD_BLOCK as usize];
+    loop {
+        let block = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if block >= blocks {
+            return Ok(());
+        }
+        let (mut at, end) = (block * PRELOAD_BLOCK, (block + 1) * PRELOAD_BLOCK);
+        while at < end {
+            match file.read_at(&mut buffer[..(end - at) as usize], at)? {
+                0 => break,
+                read => at += read as u64,
+            }
+        }
+    }
 }
 
 /// Does nothing: macOS keeps executables in its unified buffer cache as it maps them.
@@ -567,25 +615,37 @@ mod tests {
     async fn waiting_for_the_executable_ends_when_it_is_read_and_has_a_limit() {
         let limit = Duration::from_secs(2);
         let started = tokio::time::Instant::now();
-        let (done, finished) = tokio::sync::oneshot::channel();
-        done.send(()).unwrap();
-        Preload(Some(finished)).finished(limit).await;
-        // A thread that could not start drops its end.
-        let (done, finished) = tokio::sync::oneshot::channel::<()>();
-        drop(done);
+        // Every reader drops its end when it is done, or could not start.
+        let (reading, finished) = tokio::sync::mpsc::channel(1);
+        drop(reading);
         Preload(Some(finished)).finished(limit).await;
         Preload(None).finished(limit).await;
         assert_eq!(started.elapsed(), Duration::ZERO);
-        let (_reading, finished) = tokio::sync::oneshot::channel();
+        let (_reading, finished) = tokio::sync::mpsc::channel(1);
         Preload(Some(finished)).finished(limit).await;
         assert!(started.elapsed() >= limit);
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn readers_share_the_blocks_of_a_file_and_stop_at_its_end() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(2 * PRELOAD_BLOCK + 5).unwrap();
+        let next = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| read_blocks(&file, &next, 3).unwrap());
+            }
+        });
+        // Each of the 3 blocks is taken once, and each reader then finds none left.
+        assert_eq!(next.into_inner(), 3 + 4);
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_executable_is_read_once_the_preload_finishes() {
-        let finished = preload_executable().0.unwrap();
-        assert_eq!(finished.await, Ok(()));
+        let mut finished = preload_executable().0.unwrap();
+        assert_eq!(finished.recv().await, None);
     }
 
     #[cfg(target_os = "linux")]

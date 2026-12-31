@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- The server reads its executable with 16 threads as it starts, rather than one, which network
+  block storage serves several times faster. After a reboot it answered up to 0.7 s later than
+  it does now on a general-purpose EBS volume.
+
 - On a single server, queries are planned as if [table maintenance](docs/maintenance.md) did not
   run beside them: its threads run at a lower priority and give way. A compaction used to count
   as another query, so that a `count(DISTINCT)` over a whole table was merged on one core, and
