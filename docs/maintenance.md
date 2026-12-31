@@ -66,6 +66,10 @@ the previous count and copies only the changed partitions and their paths throug
 If overlapping catalog reads return different versions, the late reader
 checks the head again before changing the cache.
 
+A server that has just started waits `maintenance.startup_delay_secs` (60) before its first look,
+so that a compaction does not compete with the first queries, which read their data from storage.
+A server that never runs that long compacts only the tables that inserts put under pressure.
+
 When an insert sees enough small files to slow or refuse writes, it also schedules a check
 of that table on the next maintenance tick (every 500 ms). A newly created table can get
 this check before the next catalog listing. Only maintained tables in the configured catalogs

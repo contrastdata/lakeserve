@@ -328,8 +328,10 @@ mod tests {
         Classification, ProcessResources, Topology,
     };
     use lakeserve_telemetry::events::SystemEventReporter;
-    use opentelemetry::logs::LoggerProvider;
-    use opentelemetry_sdk::logs::SdkLoggerProvider;
+    use opentelemetry::InstrumentationScope;
+    use opentelemetry::logs::{AnyValue, LoggerProvider};
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::logs::{LogProcessor, SdkLogRecord, SdkLoggerProvider};
     use tokio::runtime::Handle;
 
     use super::*;
@@ -413,6 +415,22 @@ mod tests {
         async fn stop(&self) {}
     }
 
+    /// Keeps the events that a session manager reports.
+    #[derive(Debug, Default, Clone)]
+    struct Events(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl LogProcessor for Events {
+        fn emit(&self, record: &mut SdkLogRecord, _: &InstrumentationScope) {
+            if let Some(AnyValue::String(body)) = record.body() {
+                self.0.lock().unwrap().push(body.to_string());
+            }
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
     fn manager(system: &mut ActorSystem) -> SessionManager {
         manager_with(system, Box::new(Sessions), usize::MAX)
     }
@@ -422,6 +440,15 @@ mod tests {
         session_factory: Box<dyn SessionFactory<ServerSessionInfo>>,
         max_sessions: usize,
     ) -> SessionManager {
+        manager_that_reports(system, session_factory, max_sessions, Events::default())
+    }
+
+    fn manager_that_reports(
+        system: &mut ActorSystem,
+        session_factory: Box<dyn SessionFactory<ServerSessionInfo>>,
+        max_sessions: usize,
+        events: Events,
+    ) -> SessionManager {
         let runtime = RuntimeHandle::new(Handle::current(), Handle::current());
         let options = SessionManagerOptions::new(runtime)
             .with_session_timeout(TIMEOUT)
@@ -430,7 +457,10 @@ mod tests {
             session_factory,
             job_runner_factory: Box::new(Runners),
             event_reporter: SystemEventReporter::new(
-                SdkLoggerProvider::builder().build().logger("test"),
+                (SdkLoggerProvider::builder()
+                    .with_log_processor(events)
+                    .build())
+                .logger("test"),
             ),
         };
         SessionManager::try_new(options, components, system).unwrap()
@@ -690,6 +720,41 @@ mod tests {
             assert!(session(&manager).now_or_never().unwrap().is_ok());
             let released = manager.release_session("session".to_string());
             assert!(released.now_or_never().unwrap().is_ok());
+        }
+    }
+
+    /// Clients that go away while the mailbox is full release their sessions before those are
+    /// recorded.
+    #[tokio::test]
+    async fn a_session_released_before_its_record_is_not_recorded_as_running() {
+        let mut system = ActorSystem::new();
+        let events = Events::default();
+        let manager =
+            manager_that_reports(&mut system, Box::new(Sessions), usize::MAX, events.clone());
+        for (session_id, running) in [("kept", true), ("released", false)] {
+            named(&manager, session_id).await.unwrap();
+            if !running {
+                let released = manager.release_session(session_id.to_string());
+                released.await.unwrap();
+            }
+            // A message that is answered comes after those before it.
+            let _ = manager.delete_session("none".to_string()).await;
+            events.0.lock().unwrap().clear();
+            let created = SessionManagerMessage::SessionCreated {
+                session_id: session_id.to_string(),
+                user_id: "user".to_string(),
+                created_at: Utc::now(),
+                active_at: None,
+            };
+            manager.handle.send(created).await.unwrap();
+            let _ = manager.delete_session("none".to_string()).await;
+            let recorded = events
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.contains("RUNNING"));
+            assert_eq!(recorded, running, "{session_id}");
         }
     }
 
