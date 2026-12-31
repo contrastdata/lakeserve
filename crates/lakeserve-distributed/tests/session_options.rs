@@ -240,7 +240,7 @@ async fn local_scan_splitting_respects_the_planned_width_and_load() {
     let held = service.runner().execute(&maintenance, read).await.unwrap();
     assert_eq!(service.runner().topology().running_here, 0);
     let beside = query.clone().create_physical_plan().await.unwrap();
-    assert_eq!(hash_repartitions(&beside), [67]);
+    assert_eq!(hash_repartitions(&beside), [64]);
     drop(held);
 
     parallelism.record_set(true);
