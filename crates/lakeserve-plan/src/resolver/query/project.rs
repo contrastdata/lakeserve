@@ -45,30 +45,68 @@ impl PlanResolver<'_> {
         };
         let (input, expr) = self.resolve_projection_list(input, expr, state).await?;
         let (input, expr) = self.rewrite_wildcard(input, expr, state)?;
+        let aggregates = datafusion_expr::utils::find_aggregate_exprs(expr.iter().map(|e| &e.expr));
+        if !aggregates.is_empty() {
+            // The arguments of an aggregate function are computed from the input, and everything
+            // around it, such as a generator, from the one group.
+            let expr = self.rewrite_multi_expr(expr)?;
+            let (input, expr) = self.rewrite_aggregate_arguments(input, expr, aggregates, state)?;
+            return self.rewrite_aggregate(input, expr, vec![], None, false, state);
+        }
+        let (input, expr) = self.rewrite_row_functions(input, expr, state)?;
+        let expr = self.rewrite_multi_expr(expr)?;
+        let (input, expr) = self.rewrite_projection::<ExistsRewriter>(input, expr, state)?;
+        let expr = self.rewrite_named_expressions(expr, state)?;
+        Ok(LogicalPlan::Projection(Projection::try_new(
+            expr,
+            Arc::new(input),
+        )?))
+    }
+
+    /// Adds to `input` what the expressions need of operators: IDs of rows and partitions, the
+    /// rows of generators, and windows.
+    fn rewrite_row_functions(
+        &self,
+        input: LogicalPlan,
+        expr: Vec<NamedExpr>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
         let (input, expr) = self.rewrite_projection::<MonotonicIdRewriter>(input, expr, state)?;
         let (input, expr) =
             self.rewrite_projection::<SparkPartitionIdRewriter>(input, expr, state)?;
         let (input, expr) = self.rewrite_projection::<ExplodeRewriter>(input, expr, state)?;
-        let (input, expr) = self.rewrite_window_projection(input, expr, state)?;
-        let expr = self.rewrite_multi_expr(expr)?;
-        let has_aggregate = expr.iter().any(|e| {
-            e.expr
-                .exists(|e| match e {
-                    Expr::AggregateFunction(_) => Ok(true),
-                    _ => Ok(false),
+        self.rewrite_window_projection(input, expr, state)
+    }
+
+    /// [`Self::rewrite_row_functions`] for the `aggregates` in the expressions only.
+    fn rewrite_aggregate_arguments(
+        &self,
+        input: LogicalPlan,
+        expr: Vec<NamedExpr>,
+        aggregates: Vec<Expr>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
+        let arguments = aggregates
+            .iter()
+            .map(|aggregate| NamedExpr::new(vec![String::new()], aggregate.clone()))
+            .collect();
+        let (input, rewritten) = self.rewrite_row_functions(input, arguments, state)?;
+        let replacements = aggregates
+            .into_iter()
+            .zip(rewritten)
+            .map(|(aggregate, rewritten)| (aggregate, rewritten.expr))
+            .filter(|(aggregate, rewritten)| aggregate != rewritten)
+            .collect::<Vec<_>>();
+        let expr = expr
+            .into_iter()
+            .map(|named| {
+                Ok(NamedExpr {
+                    expr: Self::replace_grouping_expressions(named.expr, &replacements)?,
+                    ..named
                 })
-                .unwrap_or(false)
-        });
-        if has_aggregate {
-            self.rewrite_aggregate(input, expr, vec![], None, false, state)
-        } else {
-            let (input, expr) = self.rewrite_projection::<ExistsRewriter>(input, expr, state)?;
-            let expr = self.rewrite_named_expressions(expr, state)?;
-            Ok(LogicalPlan::Projection(Projection::try_new(
-                expr,
-                Arc::new(input),
-            )?))
-        }
+            })
+            .collect::<PlanResult<_>>()?;
+        Ok((input, expr))
     }
 
     /// Resolve aliases left to right, with input attributes taking precedence.

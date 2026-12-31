@@ -259,6 +259,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A generator takes the result of an aggregate function without `GROUP BY` as well, as in
+  `SELECT explode(collect_list(x)) FROM t`. Generators with several columns, such as `posexplode`
+  and `inline`, also work over groups.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
