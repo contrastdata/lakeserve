@@ -259,6 +259,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
+  refuses `DISTINCT`, as Spark does, which it ignored.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
@@ -351,6 +354,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
 
+- `overlay` takes a position of 0 or less, as in `overlay('Spark SQL' PLACING '_' FROM -3)`, which
+  counts from the end as `substring` does, and ignores any negative length. It returned other text or
+  failed.
+
 - `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_mod` accept every pair of operands
   that Spark does and return its types. Except for DOUBLE in `try_divide` and DECIMAL in `try_mod`,
   they failed for both types, for most pairs of different types and for strings. They return NULL
@@ -363,6 +370,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   and `'7' + 1.5` the DOUBLE 8.5. Without ANSI mode it is always a DOUBLE. `avg`, `ceil`, `pow`,
   `substr`, `repeat` and other functions of numbers take strings too. `+x`, `median` and `percentile`
   of a string are a DOUBLE and not the string.
+
+- `sentences` keeps together what Java keeps together: `3.14`, `1,000`, `e-mail`, `don't` and
+  `10%` are words, and a period ends a sentence only if what follows looks like the start of another,
+  so that `U.S.A. now` is in one sentence.
 
 - `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
   or another expression as their default.
@@ -672,9 +683,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
-- `CACHE TABLE`, `UNCACHE TABLE` and `CLEAR CACHE` run, and so do the methods `cacheTable`,
-  `uncacheTable`, `clearCache` and `isCached` of `spark.catalog`. They have no effect on reads, as the
-  server decides what it holds in memory. `CACHE TABLE name AS query` creates a temporary view.
+- `INSERT INTO t BY NAME REPLACE WHERE ...` matches the columns of the query by name, as in Spark.
+  Without `BY NAME` it still matches them by position.
 
 - On a cluster, a scan that an embedding server registers can take part in
   [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
@@ -707,6 +717,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
   keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
   by that key. It is off by default.
+- The table function `sql_keywords()` lists the keywords of the SQL dialect.
+
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
   implements one append call. See
@@ -786,6 +798,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `iceberg_local` catalogs. Table properties `lakeserve.maintenance.*` override the policy.
   `GET /v1/maintenance` and `lakeserve_maintenance_*` metrics report it. See
   [background table maintenance](docs/maintenance.md).
+- `CACHE TABLE`, `UNCACHE TABLE` and `CLEAR CACHE` run, and so do the methods `cacheTable`,
+  `uncacheTable`, `clearCache` and `isCached` of `spark.catalog`. They have no effect on reads, as the
+  server decides what it holds in memory. `CACHE TABLE name AS query` creates a temporary view.
+
 - `rewrite_data_files` takes `files`, a list of data file paths to rewrite exactly.
 - The Iceberg procedure `rewrite_data_files` (Experimental) compacts data files as Iceberg's
   Spark procedure selects and groups them: `binpack` or `sort`, a `where` filter on partition
@@ -892,6 +908,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
   binaries are a quarter smaller and have the code that usual queries call in one place. The
   server is ready once it has read that code, and reads the rest ten seconds later.
+
+- The first queries on a host that has just booted are faster on a cluster and for PostgreSQL and
+  Spark clients: on hosts with four cores, short queries on a cluster take a quarter less time
+  and the cluster is ready a tenth sooner. The code that these use is now among the code that a
+  server reads before it is ready, which takes a single server about 10 ms longer.
 
 - Short queries that run again and again start sooner. The server keeps the scan it makes of a
   table's current snapshot until the next commit, instead of converting the table's schema again

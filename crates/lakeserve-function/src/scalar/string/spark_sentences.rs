@@ -8,6 +8,7 @@ use datafusion_expr::{ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::signature::{Signature, TypeSignature, Volatility};
 
+use super::java_break;
 use crate::error::generic_internal_err;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -56,7 +57,7 @@ impl ScalarUDFImpl for SparkSentences {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let ScalarFunctionArgs { args, .. } = args;
-        // TODO: Support locale-aware sentence splitting using the lang and country parameters.
+        // Java breaks most languages alike, whatever the language and country arguments say.
         let arr = match &args[0] {
             ColumnarValue::Array(arr) => arr.clone(),
             ColumnarValue::Scalar(scalar) => scalar.to_array()?,
@@ -91,12 +92,10 @@ fn sentences_inner(arr: &ArrayRef) -> Result<ArrayRef> {
             builder.append_null();
         } else {
             let text = string_arr.value(i);
-            let sentences = split_into_sentences(text);
             let inner = builder.values();
-            for sentence_words in &sentences {
-                let word_builder = inner.values();
-                for word in sentence_words {
-                    word_builder.append_value(word);
+            for sentence in java_break::sentences(text) {
+                for word in java_break::words(sentence) {
+                    inner.values().append_value(word);
                 }
                 inner.append(true);
             }
@@ -105,62 +104,4 @@ fn sentences_inner(arr: &ArrayRef) -> Result<ArrayRef> {
     }
     let array: ListArray = builder.finish();
     Ok(Arc::new(array))
-}
-
-/// Split text into sentences, then each sentence into words.
-/// Approximates Java's BreakIterator behavior:
-/// - Sentences are split immediately after `.`, `!`, `?`; any following whitespace is skipped
-/// - Words are sequences of Unicode letters or digits
-fn split_into_sentences(text: &str) -> Vec<Vec<String>> {
-    if text.is_empty() {
-        return vec![];
-    }
-
-    let mut sentences = Vec::new();
-    let mut current_pos = 0;
-    let chars: Vec<char> = text.chars().collect();
-
-    while current_pos < chars.len() {
-        let mut end = current_pos;
-        while end < chars.len() {
-            if matches!(chars[end], '.' | '!' | '?') {
-                end += 1;
-                break;
-            }
-            end += 1;
-        }
-
-        let sentence: String = chars[current_pos..end].iter().collect();
-        let words = extract_words(&sentence);
-        if !words.is_empty() {
-            sentences.push(words);
-        }
-
-        while end < chars.len() && chars[end].is_whitespace() {
-            end += 1;
-        }
-        current_pos = end;
-    }
-
-    sentences
-}
-
-/// Extract words from a sentence.
-/// Words are sequences of Unicode letters or digits.
-fn extract_words(text: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current_word = String::new();
-
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            current_word.push(ch);
-        } else if !current_word.is_empty() {
-            words.push(std::mem::take(&mut current_word));
-        }
-    }
-    if !current_word.is_empty() {
-        words.push(current_word);
-    }
-
-    words
 }
