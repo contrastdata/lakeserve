@@ -173,6 +173,116 @@ async fn nested_values_convert_without_ansi_as_others_do() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_string_converts_as_in_spark_with_ansi() -> Result<()> {
+    let tables = Tables::new()?;
+    for (value, to, expected) in [
+        ("' 7 '", "INT", Some("7")),
+        (r"'\u00017\t'", "TINYINT", Some("7")),
+        ("'+3000000000'", "BIGINT", Some("3000000000")),
+        ("'1.0'", "INT", None),
+        ("'300'", "TINYINT", None),
+        ("'1e1'", "BIGINT", None),
+        ("'4d'", "DOUBLE", Some("4.0")),
+        ("'1.5F'", "FLOAT", Some("1.5")),
+        ("'-infinity'", "DOUBLE", Some("-Infinity")),
+        ("'d'", "DOUBLE", None),
+        ("' Yes'", "BOOLEAN", Some("true")),
+        ("'n'", "BOOLEAN", Some("false")),
+        ("'on'", "BOOLEAN", None),
+        ("'off'", "BOOLEAN", None),
+        ("'tru'", "BOOLEAN", None),
+        (
+            "array('t', 'no', NULL)",
+            "ARRAY<BOOLEAN>",
+            Some("[true, false, null]"),
+        ),
+        (
+            "array(array('19', '2'), NULL, array())",
+            "ARRAY<ARRAY<INT>>",
+            Some("[[19, 2], null, []]"),
+        ),
+        ("array('4d')", "ARRAY<DOUBLE>", Some("[4.0]")),
+        (
+            "array('2024-02-29 10:11:12')",
+            "ARRAY<TIMESTAMP>",
+            Some("[2024-02-29 10:11:12]"),
+        ),
+        (
+            "array(1.96, 2.5)",
+            "ARRAY<DECIMAL(3,1)>",
+            Some("[2.0, 2.5]"),
+        ),
+        ("map('1', '7')", "MAP<INT, INT>", Some("{1 -> 7}")),
+        (
+            "named_struct('a', array('3'), 'b', map('k', '2.5f'))",
+            "STRUCT<m: ARRAY<BIGINT>, n: MAP<STRING, DOUBLE>>",
+            Some("{[3], {k -> 2.5}}"),
+        ),
+        ("array('on')", "ARRAY<BOOLEAN>", None),
+        ("array('1.9')", "ARRAY<INT>", None),
+        ("array('x')", "ARRAY<DATE>", None),
+        ("array(300)", "ARRAY<TINYINT>", None),
+        ("map('k', '7')", "MAP<INT, INT>", None),
+    ] {
+        for source in [
+            format!("(SELECT {value} AS x)"),
+            // A column, which the planner does not evaluate.
+            format!("(SELECT if(id = 0, {value}, NULL) AS x FROM range(1))"),
+        ] {
+            let sql = format!("SELECT string(CAST(x AS {to})) FROM {source}");
+            let rows = tables.sql(&sql).await;
+            match expected {
+                Some(expected) => assert_eq!(rows_of(&rows?)?, [expected], "{sql}"),
+                None => assert!(
+                    rows.is_err_and(|error| error.to_string().contains("[CAST_")),
+                    "{sql}"
+                ),
+            }
+        }
+    }
+    // Rows that a condition excludes are not cast.
+    for (sql, expected) in [
+        (
+            "SELECT CASE WHEN id = 0 THEN -1 ELSE CAST(if(id = 0, 'x', '7') AS INT) END FROM range(2)",
+            vec!["-1", "7"],
+        ),
+        (
+            "SELECT CAST(s AS INT) FROM VALUES ('x'), ('7') AS t(s) WHERE s RLIKE '^[0-9]+$'",
+            vec!["7"],
+        ),
+    ] {
+        assert_eq!(rows_of(&tables.sql(sql).await?)?, expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn try_cast_gives_null_for_what_does_not_convert() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT try_cast(s AS INT) AS i, try_cast(s AS DOUBLE) AS d, \
+               try_cast(s AS BOOLEAN) AS b, string(try_cast(array(s) AS ARRAY<BIGINT>)) AS a, \
+               string(try_cast(map(1, s) AS MAP<BIGINT, BOOLEAN>)) AS m \
+               FROM VALUES ('1.5'), ('on'), ('4d'), ('1') AS t(s)";
+    let expected = [
+        "|1.5||[null]|{1 -> null}",
+        "|||[null]|{1 -> null}",
+        "|4.0||[null]|{1 -> null}",
+        "1|1.0|true|[1]|{1 -> true}",
+    ];
+    for ansi_mode in [true, false] {
+        let config = PlanConfig {
+            ansi_mode,
+            ..Default::default()
+        };
+        let rows = rows_of(&tables.sql_with_config(sql, config).await?)?;
+        assert_eq!(rows, expected, "{ansi_mode}");
+    }
+    let sql = "SELECT string(try_cast(array(1.9D, 3e10D) AS ARRAY<INT>))";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["[1, null]"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_legacy_insert_policy_writes_null_for_what_does_not_convert() -> Result<()> {
     let tables = Tables::new()?;
     let columns = "a INT, b DOUBLE, c BOOLEAN, d ARRAY<INT>";
@@ -259,6 +369,21 @@ async fn a_cast_function_names_its_column_after_the_argument() -> Result<()> {
     let schema = batches[0].schema();
     let names = schema.fields().iter().map(|field| field.name().as_str());
     assert_eq!(names.collect::<Vec<_>>(), ["x", "(x + 1)", "sum(x)"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cast_of_a_string_keeps_the_column_name_and_the_type_of_nan() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT s FROM (SELECT CAST(CAST(s AS INT) AS BIGINT) FROM VALUES ('7') AS t(s)) \
+               UNION ALL SELECT s FROM (SELECT CAST(CAST(s AS ARRAY<INT>)[0] AS BIGINT) AS s \
+               FROM VALUES (array('8')) AS t(s))";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["7", "8"]);
+    let sql = "SELECT typeof(a), a FROM VALUES (CAST('NaN' AS FLOAT)), (1.5) AS t(a)";
+    assert_eq!(
+        rows_of(&tables.sql(sql).await?)?,
+        ["double|NaN", "double|1.5"]
+    );
     Ok(())
 }
 

@@ -14,6 +14,7 @@ use datafusion::prelude::{col, lit};
 use datasketches::frequencies::{ErrorType, FrequentItemsSketch};
 use lakeserve_common_datafusion::scan::{ColumnFrequencies, FileRows, ValueFrequencies};
 use lakeserve_function::aggregate::iceberg_frequent_items::{ValueBytes, decode};
+use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
 use url::Url;
 
 use super::IcebergScan;
@@ -638,7 +639,7 @@ fn column_name(expr: &Expr) -> Option<&str> {
         Expr::Column(column) => Some(&column.name),
         Expr::Cast(cast) => column_name(&cast.expr),
         Expr::TryCast(cast) => column_name(&cast.expr),
-        _ => None,
+        expr => column_name(SparkStringCast::input_of(expr)?),
     }
 }
 

@@ -18,8 +18,9 @@ use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
 };
-use lakeserve_function::scalar::spark_legacy_nested_cast::SparkLegacyNestedCast;
-use lakeserve_function::scalar::spark_numeric_cast::{NumericCastMode, SparkNumericCast};
+use lakeserve_function::scalar::spark_cast_mode::SparkCastMode;
+use lakeserve_function::scalar::spark_nested_cast::SparkNestedCast;
+use lakeserve_function::scalar::spark_numeric_cast::SparkNumericCast;
 use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
 use lakeserve_function::scalar::spark_string_to_decimal::SparkStringToDecimal;
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
@@ -183,14 +184,21 @@ impl PlanResolver<'_> {
         let expr_field = expr.to_field(schema)?.1;
         let expr_type = expr_field.data_type().clone();
         let expr_is_variant = is_variant_storage_field(expr_field.as_ref());
-        let (expr, expr_type) = if !ansi && !is_try && !expr_is_variant && expr_type.is_nested() {
+        let mode = if is_try {
+            SparkCastMode::Null
+        } else if ansi {
+            SparkCastMode::Fail
+        } else {
+            SparkCastMode::Legacy
+        };
+        let (expr, expr_type) = if !expr_is_variant && expr_type.is_nested() {
             // First the values that Arrow would cast otherwise, then the rest.
-            let first = legacy_nested_cast_type(&expr_type, &cast_to_type);
+            let first = nested_cast_type(&expr_type, &cast_to_type, mode);
             if first == expr_type {
                 (expr, expr_type)
             } else {
                 let arguments = vec![expr, lit(ScalarValue::try_from(&first)?)];
-                let cast = ScalarUDF::new_from_impl(SparkLegacyNestedCast::new());
+                let cast = ScalarUDF::new_from_impl(SparkNestedCast::new(mode));
                 (cast.call(arguments), first)
             }
         } else {
@@ -261,8 +269,8 @@ impl PlanResolver<'_> {
                     lit(data_type_string),
                 ])
             }
-            (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, to, false)
-                if !ansi && let Some(cast) = SparkStringCast::try_new(&to) =>
+            (DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View, to, _)
+                if let Some(cast) = SparkStringCast::try_new(&to, mode) =>
             {
                 ScalarUDF::new_from_impl(cast).call(vec![expr])
             }
@@ -440,22 +448,14 @@ impl PlanResolver<'_> {
             (from, to, _) if decimal_float_needs_exact_rounding(&from, &to) => {
                 decimal_float_cast(expr, &to)
             }
-            (from, to, is_try) if spark_numeric_cast_differs(&from, &to) => {
-                let mode = if is_try {
-                    NumericCastMode::Null
-                } else if ansi {
-                    NumericCastMode::Fail
-                } else {
-                    NumericCastMode::Legacy
-                };
-                SparkNumericCast::udf().call(vec![
+            (from, to, _) if spark_numeric_cast_differs(&from, &to) => SparkNumericCast::udf()
+                .call(vec![
                     expr,
                     lit(ScalarValue::try_from(&to)?),
                     lit(self.sql_type(&from)?),
                     lit(self.sql_type(&to)?),
                     lit(mode.name()),
-                ])
-            }
+                ]),
             (
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
                 DataType::Decimal128(..) | DataType::Decimal256(..),
@@ -499,7 +499,7 @@ pub(super) fn decimal_float_cast(expr: expr::Expr, to: &DataType) -> expr::Expr 
         lit(target),
         lit("DECIMAL"),
         lit(name),
-        lit(NumericCastMode::Fail.name()),
+        lit(SparkCastMode::Fail.name()),
     ])
 }
 
@@ -592,11 +592,11 @@ fn decimal_cast_can_overflow(from: &DataType, precision: u8, scale: i8) -> bool 
 }
 
 /// The nested type `from` with the element, map value and field types of `to` that Spark casts to
-/// otherwise than Arrow without ANSI mode. Fields correspond by position. Map keys keep their type:
-/// Spark refuses a cast that could make one NULL.
-fn legacy_nested_cast_type(from: &DataType, to: &DataType) -> DataType {
+/// otherwise than Arrow in `mode`. Fields correspond by position. Map keys keep their type where a
+/// cast could make one NULL, which Spark refuses.
+fn nested_cast_type(from: &DataType, to: &DataType, mode: SparkCastMode) -> DataType {
     let cast_field = |from: &Arc<Field>, to: &Arc<Field>| {
-        let data_type = legacy_nested_cast_type(from.data_type(), to.data_type());
+        let data_type = nested_cast_type(from.data_type(), to.data_type(), mode);
         if data_type == *from.data_type() {
             return Arc::clone(from);
         }
@@ -623,9 +623,15 @@ fn legacy_nested_cast_type(from: &DataType, to: &DataType) -> DataType {
         (DataType::Map(from, sorted), DataType::Map(to, _)) => {
             let entries = match (from.data_type(), to.data_type()) {
                 (DataType::Struct(from), DataType::Struct(to))
-                    if let ([key, from], [_, to]) = (from.as_ref(), to.as_ref()) =>
+                    if let ([key, from], [key_to, to]) = (from.as_ref(), to.as_ref()) =>
                 {
-                    DataType::Struct(vec![Arc::clone(key), cast_field(from, to)].into())
+                    let key = if mode == SparkCastMode::Fail {
+                        let to = nested_cast_type(key.data_type(), key_to.data_type(), mode);
+                        Arc::new(key.as_ref().clone().with_data_type(to))
+                    } else {
+                        Arc::clone(key)
+                    };
+                    DataType::Struct(vec![key, cast_field(from, to)].into())
                 }
                 (from, _) => from.clone(),
             };
@@ -639,7 +645,7 @@ fn legacy_nested_cast_type(from: &DataType, to: &DataType) -> DataType {
             | DataType::Date32
             | DataType::Timestamp(TimeUnit::Microsecond, _),
         ) if string => to.clone(),
-        (_, to) if string && SparkStringCast::try_new(to).is_some() => to.clone(),
+        (_, to) if string && SparkStringCast::try_new(to, mode).is_some() => to.clone(),
         (from, to) if spark_numeric_cast_differs(from, to) => to.clone(),
         (from, _) => from.clone(),
     }
@@ -770,6 +776,8 @@ fn need_rename_cast(expr: &expr::Expr) -> bool {
         }
         expr::Expr::Cast(cast) => need_rename_cast(cast.expr.as_ref()),
         expr::Expr::TryCast(try_cast) => need_rename_cast(try_cast.expr.as_ref()),
-        _ => true,
+        expr => SparkStringCast::input_of(expr)
+            .or_else(|| SparkNestedCast::input_of(expr))
+            .is_none_or(need_rename_cast),
     }
 }

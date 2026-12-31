@@ -57,6 +57,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   struct as `CAST` writes them. `date` of a number is refused. The column is named after the argument,
   `x` and not `int(x)`, so that a query which refers to the old name needs an alias.
 
+- `CAST` and `try_cast` take the strings that Spark takes. `CAST('on' AS BOOLEAN)`, `'off'` and
+  `'tru'` fail, where they were a BOOLEAN before, and `try_cast` returns NULL for them. `'4d'` and
+  `'1.5f'` are a FLOAT or DOUBLE. The same holds in arrays, maps and structs. A string that does not
+  convert fails with Spark's `CAST_INVALID_INPUT` error, which names the string and the type.
+
 - An interval of days, hours or minutes that is cast to an integer or a DECIMAL is a number of those,
   as in Spark. `CAST(INTERVAL '26' HOUR AS INT)` is 26, and was 93600, the seconds.
 
@@ -178,7 +183,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
     longer for each halving of its need below a heavy query's floor, and an interactive one 10
     seconds more, at most a minute in all. How long a query waits now grows smoothly with its
     need. Before, one that needed at most an eighth of the floor started as soon as it fit and
-    any larger one waited for every query ahead of it: beside ClickBench on 8 connections, a
+    any larger one waited for every query ahead of it: beside analytical queries on 8 connections, a
     query needing 587 MiB took 8.9 s where one needing 559 MiB took 1.3 s.
   - Queries waiting for memory hold no `background_max_running` place, and keep their place in
     the memory queue while they wait for one. A query that runs again alone after running out of
@@ -205,7 +210,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   NULL, as in Spark: `CAST('x' AS BIGINT)` failed the query. An integer type takes `'1.9'` as 1, and a
   BOOLEAN no longer takes `'on'` or `'tru'`. The same holds in arrays, maps and structs, where dates,
   timestamps and numbers that do not fit now convert as elsewhere too, and for an `INSERT` with
-  `spark.sql.storeAssignmentPolicy = LEGACY`. ANSI mode, the default, has not changed.
+  `spark.sql.storeAssignmentPolicy = LEGACY`.
 
 - `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
   comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
@@ -706,6 +711,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Tables with merge-on-read deletes are read faster. With 1% of the rows deleted, TPC-H takes 40%
+  less time at scale 1 and 33% less at scale 10 with position delete files, and 31% and 25% less
+  with deletion vectors. The rows that deletes leave of a file are a mask that its columns are
+  decoded with, rather than runs of rows that each start the decoders again, filters are evaluated
+  on the rows as decoded where few are deleted, and top-N queries and joins skip the row groups of
+  such files as they do those of others.
 - A query that grows after another one freed memory gets that memory at once. On a server at its memory
   budget, its first operator to grow could return all of it to the operating system first, while
   the query waited: about 0.4 seconds on a server with 20 GiB, for queries that take 0.15.
@@ -724,7 +735,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
     and pass an exact bitmap of the keys to the scan of the other side in place of a Bloom filter.
 
 - Grouping by integers, dates and timestamps can use less CPU. When sending rows straight to
-  partitions, the engine can hash the keys as it packs them. Five such ClickBench queries on
+  partitions, the engine can hash the keys as it packs them. Five such queries on
   six million rows used 3% less CPU on four cores.
 - Aggregates over windows take a fraction of the CPU time that they took: running totals, moving
   sums, averages, counts, minimums, maximums, deviations and percentiles, `collect_list`,
@@ -734,7 +745,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   square of the rows.
 
 - Shuffling rows between workers uses smaller row indices when the rows come from one batch.
-  Twelve grouping queries on six million ClickBench rows took 3% less time on two workers.
+  Twelve grouping queries on six million rows took 3% less time on two workers.
 
 - Short queries that shuffle rows between many partitions start and end sooner. A shuffle between
   192 partitions on each side costs 1.2 ms where it cost 7.6 ms (x86-64, 4 cores).
@@ -806,14 +817,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A repeated filter that few rows pass reads fewer rows. The query condition cache recorded
   which granules of 8192 rows of a Parquet file hold no match, and now also which parts of 256
   rows. Scans skip the parts where that leaves at most an eighth of the rows that skipping
-  granules does. In ClickBench, `URL LIKE '%google%'` matches in one granule in five but in one
-  part in a hundred.
+  granules does. In one table of page views, a search for a substring of a URL matches in one
+  granule in five but in one part in a hundred.
 
 - `COUNT(DISTINCT s)` looks up a string that rows of a batch share once per batch, as
   `COUNT(*)` grouped by one string column already does.
 
 - `COUNT(DISTINCT s)` of a string column no longer copies every distinct string only to count it
-  on a single server. ClickBench's query of that kind takes 9% to 16% less time.
+  on a single server. Over 100 million rows such a count takes 9% to 16% less time.
 
 - Comparisons of integer, timestamp and double columns with a constant or with each other take a
   tenth to a third of the time on x86-64 servers that have AVX2, and up to two thirds on older ones.
@@ -933,7 +944,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Planning a query over unchanged local Parquet files whose footers are cached reuses what
   it derived from each footer, the schema it inferred, the statistics it merged and each
   file's row-group statistics, instead of deriving them for every query. With the changes
-  below, warm ClickBench queries over its 105-column table on a 192-core server took 24%
+  below, warm queries over a 105-column table on a 192-core server took 24%
   less time by geometric mean, and the shortest about a third less.
 
 - On a single server reading local Parquet files, a scan leaves out file ranges whose row
@@ -993,7 +1004,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A single-process server also keeps the physical plan of such a query, and runs a copy of it while
   the files, their statistics and the query history say the same. This saves milliseconds of
   each run, the more the more cores and files there are. Repeated TPC-DS queries over Iceberg tables
-  take 26% less time at scale 1 and 8% less at scale 10, and repeated ClickBench queries 14% less. Set
+  take 26% less time at scale 1 and 8% less at scale 10, and repeated queries over one wide table 14% less. Set
   `lakeserve.optimizer.keep_plans.physical = false` to plan every run anew.
 
 - More repeated queries run a copy of their physical plan: also those with a scalar subquery or a
@@ -1184,16 +1195,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   cache and passes its other rows on as they are, and each output partition builds its table once.
   It hands over to the final aggregation, which spills, when the query's memory runs out. Plans and
   `EXPLAIN` do not change; `EXPLAIN ANALYZE` shows its `fused_*` metrics on the final aggregation.
-  On a 16-core c6a.4xlarge, ClickBench's hot run took 6% less time in total (Q33 1.15 s instead of
-  1.96 s, Q16 0.22 s instead of 0.34 s), its 10-connection test ran 8% more queries a second, and
-  the memory those queries take at their peak fell (Q33 3.3 GB instead of 10.7 GB); TPC-H and TPC-DS
+  On 16 cores and 100 million rows, a grouping by two integers with nearly a group per row took
+  1.15 s instead of 1.96 s and 3.3 GB at its peak instead of 10.7 GB, a grouping by one integer
+  0.22 s instead of 0.34 s, and ten connections ran 8% more queries a second; TPC-H and TPC-DS
   at SF10, on one node and on two workers, did not change. Keys with two or more strings are not fused. Turn
   it off with `datafusion.execution.fused_aggregation = false`.
 - A fused `GROUP BY` may also have one string among its keys. A string of up to 12 bytes is held
   in the group's row and compared as two words; a longer one is copied once per core and compared
-  by its length and first bytes before the rest. On ClickBench (100M rows, c6a.4xlarge) the hot
-  run took 6.6% less time in total (Q34 2.30 s instead of 2.86 s, Q13 0.42 s instead of 0.50 s)
-  and the 10-connection test ran 8% more queries a second, with no spill. `min` and `max` of
+  by its length and first bytes before the rest. On 16 cores and 100 million rows, a grouping
+  by long strings took 2.30 s instead of 2.86 s and one by short strings 0.42 s instead of 0.50 s,
+  and ten connections ran 8% more queries a second, with no spill. `min` and `max` of
   strings are still not fused.
 - A fused `GROUP BY` may hold more than its query's share of memory while memory is free: when
   other queries need it, the pool makes the run hand over to the final aggregation, as it takes
@@ -1233,8 +1244,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   top-N queries over joins with wide columns took 0.3 to 0.5 times as long warm on a cluster of
   four workers and in one process (`lineitem` joined with `orders`, top 100: 1.6 s instead of
   3.6 s on the cluster, 0.44 s instead of 1.35 s in one process); the plans of the TPC-H and
-  TPC-DS suites, and of ClickBench but for the late materialization it already did, are
-  unchanged. `lakeserve.optimizer.late_materialization_max_rows` (now 1000, was 100) caps the
+  TPC-DS suites are unchanged. `lakeserve.optimizer.late_materialization_max_rows` (now 1000, was 100) caps the
   rows, and `lakeserve.optimizer.late_materialization_min_bytes` (16 MiB) the bytes a scan must
   save.
 - On a cluster, a worker that turns slow while a query runs no longer sets the end of its stages
@@ -1245,7 +1255,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   to the workers' cores, memory and load when the stage starts
   (`lakeserve.distributed.weighted_shuffle_ownership`). On clusters of four 16- and 8-vCPU
   workers with a CPU hog switched on and off on one of them, long queries in concurrent mixes ran
-  13-26% faster on average; steady mixes and the TPC-H and ClickBench suites stayed within 2.4%,
+  13-26% faster on average; steady mixes, the TPC-H suite and queries over one wide table stayed within 2.4%,
   and the TPC-DS suite ran 2-3% slower, as a steered scan ends about 1 ms later. A worker given a
   range that another worker owns reads it from the owner's cache when workers read their peers'
   caches (`peer_cache_reads`): a range of its own task's plan as any range a plan places, and a
@@ -1253,7 +1263,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   not fetch it for another worker; without `peer_cache_reads`, from the store. Under mixed
   concurrent load on both clusters, together with the fix to peer reads of Iceberg files below,
   the cluster read 7-22% fewer bytes from the store in all but one mix, which moved no ranges, with
-  mean latencies from 6% lower to 3% higher, but 3-9% higher for long ClickBench queries on the
+  mean latencies from 6% lower to 3% higher, but 3-9% higher for long queries over one table on the
   8-vCPU cluster, whose workers now serve each other more reads. Turn `dynamic_scans` off where
   store reads cost more than tail latency.
 - Hash joins prune their probe side's files, row groups and pages at run time by summaries of
@@ -1352,8 +1362,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   (Spark reading the rows as one partition), instead of the highest one, or the lowest string.
 - With adaptive compression (`write.parquet.adaptive-compression.enabled`, on by default), a text
   column whose first batch holds few distinct values keeps the table's codec. It could be written
-  uncompressed, and when later rows filled its dictionary, its plain values were too: ClickBench's
-  `Title` came out up to 49% larger in some writes. Text that the codec barely shrinks even
+  uncompressed, and when later rows filled its dictionary, its plain values were too: a column
+  of page titles came out up to 49% larger in some writes. Text that the codec barely shrinks even
   plain, such as random tokens, is still written uncompressed.
 - A filter on a floating-point column no longer returns NaN rows that it rejects when every other
   value of the file passes it, such as `x < 5` over a file of 1.0, NaN and 2.0. With
@@ -1420,8 +1430,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On one node, a `GROUP BY` over millions of keys whose partial aggregation's table outgrows a
   core's cache, while a fifth or more of a partition's first million rows still start groups,
   passes the rest of its rows on to the final aggregation, whose table holds only its partition's
-  share of the groups. On a 16-core c6a.4xlarge, ClickBench's `COUNT(DISTINCT UserID)` (Q5) ran 18%
-  faster, Q9 14%, Q16 13% and Q36 12%, and its hot score improved 1.7%; TPC-H and TPC-DS at SF100
+  share of the groups. On 16 cores and 100 million rows, a `COUNT(DISTINCT)` of an integer ran
+  18% faster, and groupings by integers 12% to 14%; TPC-H and TPC-DS at SF100
   did not change. Stages that run on workers keep aggregating before their shuffles, which would
   carry the unreduced rows. Turn it off with
   `datafusion.execution.skip_partial_aggregation_uncached_ratio_threshold = 1.0`.
@@ -1435,11 +1445,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   faster, q47 31%, q57 20% and q14b 19%. Turn it off with
   `lakeserve.distributed.repeated_parts`.
 - Lakeserve runs on DataFusion 56.0.0 and arrow-rs 60.1.0. Against 0.2.0 on 8 cores, TPC-DS at
-  SF=10 runs 8-10% faster, TPC-H 4-6% and ClickBench 1-2%, on one node and on a cluster.
+  SF=10 runs 8-10% faster, TPC-H 4-6% and queries over one wide table 1-2%, on one node and on a cluster.
 - On a node that runs its queries itself, queries that run in the background (their scans read
   more than `admission.background_scan_bytes`) start once the memory budget has room for what
-  their plan held when it last ran, instead of all at once, spilling together. ClickBench's 43
-  queries over 10 connections on 16 cores and 32 GiB (`lakeserve start`, half the memory) ran
+  their plan held when it last ran, instead of all at once, spilling together. A mix of 43
+  analytical queries over 10 connections on 16 cores and 32 GiB (`lakeserve start`, half the memory) ran
   1.88 queries/s instead of 0.36, as fast as one at a time (1.81): they wrote 0.7 GB of spill
   files instead of 80 GB, and the slowest tenth of the queries took 15 s instead of 134 s. A
   query whose plan holds little starts at once. See [capacity](docs/capacity.md#background-queries).
@@ -1534,8 +1544,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Bloom filter, as a collected build side would, where it checked them in an IN list of up to 150
   keys for each partition: TPC-DS q59 runs a quarter faster at SF=100.
 - A filter that a join or a `LIMIT` pushes into a scan while it runs no longer reads Bloom filters
-  from object storage for the row groups whose column chunks the block cache holds. ClickBench's
-  `GROUP BY UserID, SearchPhrase LIMIT 10` on S3 ran 64 to 81% faster in a first pass, with about
+  from object storage for the row groups whose column chunks the block cache holds. A
+  `GROUP BY` of an integer and a string with `LIMIT 10` on S3 ran 64 to 81% faster in a first pass, with about
   a tenth of the requests, and about 70% faster warm. Bloom filters that are read whole are fetched
   together rather than one row group after another.
 - A query that reads one Iceberg table whose manifests are not cached reads its data files while

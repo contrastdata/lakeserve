@@ -190,9 +190,10 @@ them:
   counts it as holding its grant, so that a query that starts does not take the memory that those
   that run are still growing into: a hash table can reach its peak many seconds after its query
   starts. Once it held its grant, the server counts what it holds. Queries hold their peaks for a
-  small part of their runs and rarely together: charging each its grant until it ends kept
-  ClickBench's ten connections waiting for memory that went unused, and charging it only for its
-  first two seconds, as before, let queries start into memory that others then took, and spill.
+  small part of their runs and rarely together: charging each its grant until it ends kept ten
+  connections of analytical queries waiting for memory that went unused, and charging it only for
+  its first two seconds, as before, let queries start into memory that others then took, and
+  spill.
   The grant still counts until the query ends when the governor chooses a query to cancel.
 - Needs and grants are bytes as the allocator counts them. What the process holds beyond that,
   such as freed memory the allocator keeps, counts as used in what the budget leaves, and it

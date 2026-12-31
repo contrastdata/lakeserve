@@ -12,7 +12,8 @@ use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_function::aggregate::tuple_sketch::{TupleAggregate, TupleSketchAggregate};
 use lakeserve_function::scalar::misc::tuple_sketch::{TupleOperation, TupleSketchFunction};
-use lakeserve_function::scalar::spark_numeric_cast::{NumericCastMode, SparkNumericCast};
+use lakeserve_function::scalar::spark_cast_mode::SparkCastMode;
+use lakeserve_function::scalar::spark_numeric_cast::SparkNumericCast;
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_function::sketch::{
     DEFAULT_THETA_LG_NOM_ENTRIES, TupleSummaryKind as Kind, TupleSummaryMode,
@@ -355,9 +356,9 @@ fn integer_summary(summary: expr::Expr, context: &FunctionContextInput) -> PlanR
         Ok(format!("\"{}\"", name.to_ascii_uppercase()))
     };
     let mode = if context.plan_config.ansi_mode {
-        NumericCastMode::Fail
+        SparkCastMode::Fail
     } else {
-        NumericCastMode::Legacy
+        SparkCastMode::Legacy
     };
     Ok(ScalarUDF::from(SparkNumericCast::new()).call(vec![
         summary,
