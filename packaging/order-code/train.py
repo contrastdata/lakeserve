@@ -45,7 +45,7 @@ OTHER_TYPES = {
     "UTINYINT": ("l_linenumber", "SMALLINT"),
     "USMALLINT": ("l_suppkey", "INT"),
     "UINTEGER": ("l_partkey", "BIGINT"),
-    "UBIGINT": ("l_orderkey * 1000003", "DECIMAL(20, 0)"),
+    "UBIGINT": ("l_orderkey", "DECIMAL(20, 0)"),
     "SMALLINT": ("l_suppkey", "SMALLINT"),
     "BIGINT": ("epoch(l_receiptdate)", "BIGINT"),
     "BLOB": ("encode(l_comment)", "STRING"),
@@ -80,7 +80,7 @@ SELECT regexp_replace(o_comment, '(?<=e) (?=[a-m])', '_'), regexp_extract(o_comm
 SELECT upper(o_comment), lower(o_clerk), trim(o_comment), substring(o_comment, 3, 5), concat(o_clerk, '-', o_comment), replace(o_comment, 'e', 'E'), split(o_comment, ' ')[0], instr(o_comment, 'q'), lpad(o_clerk, 20, '.'), reverse(o_clerk), md5(o_clerk) FROM {orders} LIMIT 500
 SELECT count(*) FROM {orders} WHERE o_comment LIKE 'a%' OR o_comment LIKE '%s' OR o_comment LIKE '%a_e%i' OR o_comment ILIKE '%QUICK%' OR o_comment NOT LIKE '%the%'
 SELECT year(l_shipdate), month(l_shipdate), dayofweek(l_shipdate), extract(DAY FROM l_shipdate), date_format(l_shipdate, 'yyyy-MM'), datediff(l_receiptdate, l_shipdate), date_add(l_shipdate, 3) FROM {lineitem} LIMIT 500
-SELECT coalesce(NULL, l_tax), abs(l_tax - 1), round(l_tax, 1), floor(l_extendedprice), ceil(l_extendedprice), sqrt(l_quantity), power(l_quantity, 2), l_orderkey % 7, l_extendedprice / l_quantity, greatest(l_tax, l_discount), if(l_tax > 0.05, 1, 0) FROM {lineitem} LIMIT 500
+SELECT coalesce(NULL, l_tax), -l_tax, -l_linenumber, abs(l_tax - 1), round(l_tax, 1), floor(l_extendedprice), ceil(l_extendedprice), sqrt(l_quantity), power(l_quantity, 2), l_orderkey % 7, l_extendedprice / l_quantity, greatest(l_tax, l_discount), if(l_tax > 0.05, 1, 0) FROM {lineitem} LIMIT 500
 SELECT o_custkey, o_orderdate, sum(o_totalprice) AS s, count(*) AS n FROM {orders} WHERE o_orderdate >= '1993-07-01' AND o_orderdate <= '1994-07-31' AND o_shippriority = 0 AND o_clerk <> '' GROUP BY o_custkey, o_orderdate ORDER BY n DESC, s LIMIT 100 OFFSET 5000
 SELECT CASE WHEN o_shippriority = 0 AND o_custkey = 7 THEN o_clerk ELSE '' END AS a, date_trunc('minute', CAST(o_orderdate AS TIMESTAMP)) AS b, count(*) FROM {orders} GROUP BY a, b HAVING count(*) > 1 ORDER BY date_trunc('minute', b), a LIMIT 10 OFFSET 20
 SELECT explode(split('a b c', ' '))
@@ -111,7 +111,7 @@ def typed(table, kinds):
         if kind.startswith(NUMBERS):
             yield f"SELECT sum(c{i}), avg(c{i}), sum(n{i} + 1), avg(n{i}), sum(c{i} * 2), count(*) FROM {table}"
             yield f"SELECT k, sum(c{i}), avg(n{i}), min(c{i}), max(n{i}), count(*) FROM {table} GROUP BY k ORDER BY 2 DESC LIMIT 10"
-            yield f"SELECT c{i} + 1, c{i} - k, -c{i}, c{i} * 1.5, c{i} / 3, CAST(c{i} AS DOUBLE), CAST(c{i} AS BIGINT) FROM {table} LIMIT 500"
+            yield f"SELECT c{i} + 1, c{i} - k, c{i} * 1.5, c{i} / 3, CAST(c{i} AS DOUBLE), CAST(c{i} AS BIGINT) FROM {table} LIMIT 500"
         if kind in ("DATE", "TIMESTAMP"):
             yield f"SELECT date_trunc('hour', c{i}), extract(minute FROM c{i}), extract(year FROM n{i}), count(*) FROM {table} GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 10"
             yield f"SELECT CAST(c{i} AS DATE), CAST(c{i} AS TIMESTAMP), c{i} + INTERVAL 1 DAY FROM {table} WHERE c{i} BETWEEN '1994-01-01' AND '1995-01-01' LIMIT 500"
