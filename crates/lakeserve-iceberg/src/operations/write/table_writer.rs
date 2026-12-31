@@ -154,6 +154,8 @@ pub struct IcebergTableWriter {
     lookup_dictionary: Vec<String>,
     narrow_column_pages: bool,
     writes: u64,
+    /// Rows consumed by this writer across partitions and rolled files.
+    rows_written: u64,
     stats: WriterStats,
     /// The spec's non-void fields with the input columns of their values, once seen.
     partition_columns: Option<Vec<(usize, usize)>>,
@@ -184,6 +186,7 @@ impl IcebergTableWriter {
             lookup_dictionary: Vec::new(),
             narrow_column_pages: false,
             writes: 0,
+            rows_written: 0,
             stats: WriterStats::default(),
             partition_columns: None,
             converter: None,
@@ -530,6 +533,8 @@ impl IcebergTableWriter {
                 },
             )
         };
+        let rows = batch.num_rows() as u64;
+        self.rows_written = self.rows_written.saturating_add(rows);
         self.writes += 1;
         partition.last_used = self.writes;
         partition.state = self
@@ -554,7 +559,16 @@ impl IcebergTableWriter {
             }
             _ => false,
         };
-        if full {
+        // A sorted merge can end a batch just a few rows short of the end
+        // of the input. Avoid a new file for those rows when even the upper
+        // bound on what remains is at most a tenth of this batch. Partition
+        // changes and memory pressure can still close the file immediately.
+        if full
+            && !self
+                .config
+                .max_rows
+                .is_some_and(|max| max > self.rows_written && max - self.rows_written <= rows / 10)
+        {
             self.flush_partition(partition)
                 .await
                 .map_err(DataFusionError::Execution)?;

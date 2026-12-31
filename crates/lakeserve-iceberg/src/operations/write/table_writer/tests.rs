@@ -619,6 +619,22 @@ async fn files_roll_after_whole_batches() {
 }
 
 #[tokio::test]
+async fn a_known_short_tail_stays_in_the_last_file() {
+    for (limit, expected) in [
+        (Some(10001), vec![(None, 5000), (None, 5001)]),
+        (Some(11000), vec![(None, 1), (None, 5000), (None, 5000)]),
+        (None, vec![(None, 1), (None, 5000), (None, 5000)]),
+    ] {
+        let mut writer = writer(1, false, true);
+        writer.config.max_rows = limit;
+        for rows in [0..5000, 5000..10000, 10000..10001] {
+            writer.write(&batch(rows, |_| 0)).await.unwrap();
+        }
+        assert_eq!(files(&writer.close().await.unwrap().0), expected);
+    }
+}
+
+#[tokio::test]
 async fn small_files_of_values_that_compress_well_reach_their_target_size() {
     const TARGET: u64 = 256 << 10;
     let properties = WriterProperties::builder()
