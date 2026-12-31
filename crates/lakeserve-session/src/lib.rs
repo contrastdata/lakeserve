@@ -56,6 +56,7 @@ mod tests {
     mod grouping_sets;
     mod insert;
     mod insert_partition;
+    mod interval_units;
     mod joined_ranges;
     mod kept_plans;
     mod lateral_joins;

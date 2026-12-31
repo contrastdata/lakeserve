@@ -45,7 +45,8 @@ use lakeserve_function::scalar::spark_to_string::{SparkToLargeUtf8, SparkToUtf8,
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 use crate::function::datetime_utils::{
-    coerce_timestamp_ntz_values, date_interval_arithmetic, session_timestamp_interval_arithmetic,
+    coerce_timestamp_ntz_values, date_interval_arithmetic, date_subtraction,
+    datetime_subtraction_operand, session_timestamp_interval_arithmetic,
     session_timestamp_subtraction,
 };
 use crate::resolver::{Unified, with_interval_units};
@@ -338,6 +339,21 @@ pub(super) fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             left.get_type(function_context.schema),
             right.get_type(function_context.schema),
         );
+        let timezone = function_context.plan_config.session_timezone_label();
+        let (left, right) = match (&left_type, &right_type) {
+            (Ok(left_type), Ok(right_type)) => {
+                let mode = SparkCastMode::new(function_context.plan_config.ansi_mode);
+                (
+                    datetime_subtraction_operand(left, left_type, right_type, &timezone, mode)?,
+                    datetime_subtraction_operand(right, right_type, left_type, &timezone, mode)?,
+                )
+            }
+            _ => (left, right),
+        };
+        let (left_type, right_type) = (
+            left.get_type(function_context.schema),
+            right.get_type(function_context.schema),
+        );
         if let (Ok(left_type), Ok(right_type)) = (&left_type, &right_type)
             && let Some(expr) = session_timestamp_interval_arithmetic(
                 &left,
@@ -372,6 +388,9 @@ pub(super) fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
             return Ok(expr);
         }
         Ok(match (left_type, right_type) {
+            (Ok(DataType::Date32), Ok(DataType::Date32)) => {
+                date_subtraction(left, right, function_context.schema.as_ref())?
+            }
             (Ok(DataType::Date32), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
                 date_interval_arithmetic(
                     left,
