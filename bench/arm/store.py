@@ -29,6 +29,7 @@ def main():
     lines = [q.strip().rstrip(";") for q in coldio.workloads.clickbench() if q.strip()]
     queries = [int(q) for q in os.environ["QUERIES"].split()]
     coldio.sh(f"echo 128 | sudo tee /sys/block/{coldio.DEVICE}/queue/read_ahead_kb")
+    coldio.sh(f"echo 256 | sudo tee /sys/block/{coldio.DEVICE}/queue/max_sectors_kb")  # as EBS volumes
     home = os.path.abspath("names")
     os.makedirs(home)
     server = coldio.Server(binary, home, "4", False)
