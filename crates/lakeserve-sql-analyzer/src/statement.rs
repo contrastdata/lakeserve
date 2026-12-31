@@ -1438,14 +1438,13 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::SetProperty { set: _, property } => {
-            let Some(property) = property else {
-                return Err(SqlError::todo("list all properties"));
+            let node = match property.map(from_ast_set_property).transpose()? {
+                None => spec::CommandNode::ShowVariables { variable: None },
+                Some((variable, None)) => spec::CommandNode::ShowVariables {
+                    variable: Some(variable),
+                },
+                Some((variable, Some(value))) => spec::CommandNode::SetVariable { variable, value },
             };
-            let (variable, value) = from_ast_set_property(property)?;
-            let Some(value) = value else {
-                return Err(SqlError::todo("show property"));
-            };
-            let node = spec::CommandNode::SetVariable { variable, value };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::ResetProperty {

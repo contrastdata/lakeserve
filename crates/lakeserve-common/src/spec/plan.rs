@@ -625,6 +625,10 @@ pub enum CommandNode {
         value: String,
     },
     /// `RESET <variable>`, or `RESET` for all variables when `variable` is `None`.
+    /// The value of a setting, or all settings that the session changed.
+    ShowVariables {
+        variable: Option<String>,
+    },
     ResetVariable {
         variable: Option<String>,
     },

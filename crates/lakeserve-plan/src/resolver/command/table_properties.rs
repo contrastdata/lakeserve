@@ -7,7 +7,6 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion_expr::LogicalPlan;
-use fancy_regex::Regex;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{LakehouseOperation, TableKind, TableStatus};
@@ -237,25 +236,7 @@ impl PlanResolver<'_> {
                 )
             })
             .collect();
-        // Spark's SQLConf.redactOptions applies both patterns to keys and values.
-        for pattern in [
-            &self.config.redaction_options_regex,
-            &self.config.redaction_regex,
-        ] {
-            let pattern = Regex::new(pattern).map_err(|error| {
-                PlanError::invalid(format!("invalid property redaction pattern: {error}"))
-            })?;
-            for (key, value) in &mut properties {
-                let is_match = |text: &str| {
-                    pattern.is_match(text).map_err(|error| {
-                        PlanError::invalid(format!("property redaction failed: {error}"))
-                    })
-                };
-                if is_match(key)? || is_match(value)? {
-                    *value = "*********(redacted)".to_string();
-                }
-            }
-        }
+        self.config.redact(&mut properties)?;
         Ok(TableProperties {
             status,
             properties,

@@ -1257,6 +1257,7 @@ impl Shape {
             | C::IsCached { .. }
             | C::DescribeQuery { .. }
             | C::ShowCreateTable { .. }
+            | C::ShowVariables { .. }
             | C::DescribeFunction { .. }
             | C::DescribeCatalog { .. }
             | C::DescribeDatabase { .. }
