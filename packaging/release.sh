@@ -8,6 +8,10 @@
 #        OUT names another directory than `dist`, and
 #        PROFILE another Cargo profile than `release`, such as `fast-release`, whose thin LTO fits
 #        hosts with less memory.
+#
+# Linux binaries are linked by lld, which keeps one copy of functions with the same code, and
+# fast-release has one codegen unit per crate, as release has: most of the time that a server takes
+# to start after a reboot goes into reading its executable from the disk.
 set -euo pipefail
 
 case "$(uname -s)-$(uname -m)" in
@@ -25,6 +29,13 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 # Before the build, so that a host without cargo-about fails at once.
 packaging/licenses.sh "$stage"
+if [[ $target = linux-* ]]; then
+  export CARGO_PROFILE_FAST_RELEASE_CODEGEN_UNITS=1
+  RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,--icf=all"
+  # On x86-64 lld is Rust's default.
+  [ "$target" != linux-aarch64 ] || RUSTFLAGS+=" -C linker=clang -C link-arg=-fuse-ld=lld"
+  export RUSTFLAGS
+fi
 cargo build --profile "$profile" -p lakeserve
 cp "${CARGO_TARGET_DIR:-target}/$profile/lakeserve" "$stage/"
 mkdir -p "$out"
