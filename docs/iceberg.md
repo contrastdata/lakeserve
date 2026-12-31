@@ -559,7 +559,8 @@ CALL system.materialize_index(
   conditions such as `(a AND b) OR (a AND c)`. Overlapping rows count once.
   A positive token match also proves the value is non-null, so
   `has_token(message, 'error') AND NOT has_token(message, 'retry')`
-  can subtract matches on that column. A standalone negation stays in SQL.
+  can subtract matches on that column. An excluded `has_phrase` is subtracted
+  too, in files whose index stores positions. A standalone negation stays in SQL.
 - An unsupported disjunction stays in SQL. A separate indexed
   conjunct can still narrow the scan. For instance, older files that
   cover only `message` can use it for `message AND team` filters after

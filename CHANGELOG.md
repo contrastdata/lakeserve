@@ -966,6 +966,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   in 1 of 5,000 rows takes a third of the time on one server, with 10 million rows and nothing
   decoded in the cache.
 
+- Searches for a word without a phrase, such as `has_token(message, 'error') AND NOT
+  has_phrase(message, 'timed out')`, find the rows to leave out in the
+  [text index](docs/iceberg.md#text-indexes), as they already did for a word. They read and
+  checked the text of every row with the first word.
+
 - Searches for common words of a [text index](docs/iceberg.md#text-indexes) take less time and
   CPU. The rows that hold a word are now marked 128 at a time, where they were marked one by one.
   A long list of rows is marked in a bitmap from the start, where it first grew ranges of rows.

@@ -11,7 +11,9 @@ use parquet::arrow::arrow_reader::RowSelector;
 use super::super::equality::{ProbeBudget, probe_deadline};
 use super::super::read_files::IcebergReadFilesExec;
 use super::*;
-use crate::equality_index::{Analyzer, IndexConfig, sidecar_path, test_inverted_index};
+use crate::equality_index::{
+    Analyzer, IndexConfig, sidecar_path, test_index_without_positions, test_inverted_index,
+};
 use crate::spec::manifest::DataContentType;
 
 // Both values have the same tokens. A candidate still has
@@ -1189,6 +1191,12 @@ async fn combinations_of_tokens_count_each_row_once_without_parquet() -> Result<
         (token("a").or(token("b")).and(!token("c")), 6),
         ((!token("c")).and(token("a")).and(!token("b")), 2),
         (token("d").and(!(token("a").or(token("b")))), 2),
+        (token("a").and(!phrase("a c")), 6),
+        (token("a").and(!phrase("c a")), 8),
+        (phrase("a c").and(!token("d")), 1),
+        (phrase("a c").and(!phrase("c d")), 1),
+        (token("d").and(!(phrase("a b").or(token("c")))), 3),
+        (token("a").and(!(phrase("a b").and(token("c")))), 6),
     ] {
         let plan = scan
             .create_physical_plan(&state, Some(&vec![]), &[filter], None, None)
@@ -1199,6 +1207,66 @@ async fn combinations_of_tokens_count_each_row_once_without_parquet() -> Result<
             expected
         );
     }
+    Ok(())
+}
+
+/// Without positions the index only knows which rows may hold a phrase.
+#[tokio::test]
+async fn an_excluded_phrase_without_positions_is_checked_in_sql() -> Result<()> {
+    use datafusion::logical_expr::ScalarUDF;
+    use lakeserve_function::scalar::string::has_token::HasToken;
+
+    let mut scan = traces()?;
+    let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
+    let values = [
+        Some("a"),
+        Some("a b"),
+        Some("b a"),
+        Some("b"),
+        None,
+        Some("a b c"),
+        Some("a c b"),
+    ];
+    let (file, data) = trace_file(&scan, &name(1), &values, 0)?;
+    let store = commit_data_files(
+        &mut scan,
+        &context,
+        PartitionSpec::unpartitioned_spec(),
+        vec![file.clone()],
+    )
+    .await?;
+    let path = store.resolve_to_absolute_path(file.file_path())?;
+    let sidecar = sidecar_path(&path)
+        .ok_or_else(|| datafusion_common::plan_datafusion_err!("bad test path"))?;
+    let object = crate::utils::immutable_object_meta(path, file.file_size_in_bytes());
+    let index = test_index_without_positions(&object, 2, &values);
+    store.base.put(&sidecar, index.into()).await?;
+    store
+        .prefixed
+        .put(&Path::from(file.file_path()), data.into())
+        .await?;
+    let state = context.state();
+    let token =
+        |s: &str| ScalarUDF::from(HasToken::new()).call(vec![col("trace_id"), lit(s.to_owned())]);
+    let phrase = |s: &str| {
+        ScalarUDF::from(HasToken::phrase()).call(vec![col("trace_id"), lit(s.to_owned())])
+    };
+    for (filter, expected) in [
+        (token("a").and(!phrase("a b")), vec![0, 2, 6]),
+        (token("b").and(!phrase("b a")), vec![1, 3, 5, 6]),
+        (token("a").and(!(phrase("a b").or(token("c")))), vec![0, 2]),
+        (phrase("a b").and(!token("c")), vec![1]),
+    ] {
+        assert_eq!(
+            scanned_ids(&scan, &state, std::slice::from_ref(&filter)).await?,
+            expected,
+            "{filter}"
+        );
+    }
+    // The index alone does not answer it.
+    store.prefixed.delete(&Path::from(file.file_path())).await?;
+    let filter = token("a").and(!phrase("a b"));
+    assert!(scanned_ids(&scan, &state, &[filter]).await.is_err());
     Ok(())
 }
 
