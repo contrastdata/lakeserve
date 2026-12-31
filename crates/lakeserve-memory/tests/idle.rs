@@ -7,8 +7,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Barrier, mpsc};
 use std::time::Duration;
 
-use lakeserve_memory::before_idle;
 use lakeserve_memory::mimalloc::{MiMalloc, collect, set_purge_delay, set_transparent_huge_pages};
+use lakeserve_memory::{Purge, before_idle};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -49,12 +49,12 @@ fn a_thread_gives_back_its_empty_pages_before_it_waits() -> Result<(), Box<dyn E
     // The governor asks as memory runs short, and each time it returns what has been free for
     // the purge delay.
     given_back_after(|| {
-        collect(true);
+        collect(Purge::All);
     })?;
     set_purge_delay(1);
     given_back_after(|| {
         std::thread::sleep(Duration::from_millis(2));
-        collect(false);
+        collect(Purge::Due);
     })
 }
 
