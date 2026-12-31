@@ -613,7 +613,9 @@ fn owned_views(data: &ArrayData) -> Option<Vec<Buffer>> {
 /// When [`distinct_strings`] gives up.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Unless {
-    /// If few of the first strings repeat: it takes less to copy them as they lie.
+    /// If few of the first strings repeat, or more than three in four of all are distinct: it takes
+    /// less to copy them as they lie. Queries look for repeated views by the same rule, and would
+    /// look through all rows of the latter in vain.
     FewRepeat,
     Never,
 }
@@ -683,7 +685,8 @@ impl Finder {
             }
             *raw = last.1;
         }
-        Some(())
+        let few = 4 * self.distinct.len() > 3 * self.before.len();
+        (unless == Unless::Never || !few).then_some(())
     }
 
     /// The view of the string of `raw` in `copied`, where it is copied to if it is not there.
@@ -1052,14 +1055,17 @@ mod tests {
         let bytes = kept.data_buffers().iter().map(Buffer::len).sum::<usize>();
         assert!(bytes <= 420 * 32, "{bytes}");
 
-        // Repeats of a string that lies elsewhere, but too few of them.
-        let few = StringViewArray::from_iter_values(
-            (0..8192).map(|row| format!("{} is too long to be inlined", row % 7000)),
-        );
-        let kept = server_owned(&few).unwrap();
-        assert_eq!(kept.as_string_view(), &few);
-        let distinct = kept.as_string_view().views().iter().collect::<HashSet<_>>();
-        assert_eq!(distinct.len(), 8192);
+        // Repeats of strings that lie elsewhere, but too few of them: none in the first rows, and
+        // one in five throughout.
+        for of in [|row| row % 7000, |row| row - usize::from(row % 5 == 1)] {
+            let few = StringViewArray::from_iter_values(
+                (0..8192).map(|row| format!("{} is too long to be inlined", of(row))),
+            );
+            let kept = server_owned(&few).unwrap();
+            assert_eq!(kept.as_string_view(), &few);
+            let distinct = kept.as_string_view().views().iter().collect::<HashSet<_>>();
+            assert_eq!(distinct.len(), 8192);
+        }
     }
 
     #[test]
