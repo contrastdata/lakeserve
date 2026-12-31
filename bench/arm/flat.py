@@ -24,6 +24,11 @@ for turn in range(3):
             out = subprocess.run(["timeout", "120", "perf", "report", "-i", f"{home}/p", "--stdio", "--no-inline", "-F", "sample,sym", "-g", "none"], capture_output=True, text=True).stdout
             for l in out.splitlines():
                 if f := re.match(r"\s*(\d+)\s+\[.\] (.*\S)", l): got[name][re.sub(r"::h[0-9a-f]{16}$", "", f[2])] += int(f[1])
+            if turn == 2:
+                top = max(got[name], key=got[name].get)
+                hot = collections.Counter()
+                for l in subprocess.run(["timeout", "60", "perf", "script", "-i", f"{home}/p", "-F", "ip", "--no-inline"], capture_output=True, text=True).stdout.split(): hot[l] += 1
+                print(name, "hottest addresses:", " ".join(f"{a}:{n}" for a, n in hot.most_common(24)))
             print(name, f"{time.time() - t:.0f} s of perf report", sum(got[name].values()), flush=True)
             s.process.terminate(); s.process.wait(60)
 names = list(arms); ms = lambda n, f: got[n][f] / 2.999 / (3 * runs)

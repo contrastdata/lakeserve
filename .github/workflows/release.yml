@@ -30,7 +30,7 @@ jobs:
           sudo apt-get update -q; sudo apt-get install -yq lld linux-tools-common "linux-tools-$(uname -r)"; sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           for a in BASE ICF1; do
             mkdir -p link/$a bin; zstd -dc got/$a/link.tar.zst | tar -xf - -C link/$a --strip-components=1
-            grep -v -- '--strip-all' link/$a/response.txt > link/$a/r.txt; (cd link/$a && ld.lld @r.txt -o $PWD/../../bin/$a); rm -r link/$a got/$a; ls -l bin/$a
+            sed 's/^--strip-all$/--strip-debug/' link/$a/response.txt > link/$a/r.txt; (cd link/$a && ld.lld @r.txt -o $PWD/../../bin/$a); rm -r link/$a got/$a; ls -l bin/$a
           done
           mkdir data; seq 0 9 | xargs -P 5 -I{} curl -fsS --retry 5 -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
-          lscpu | grep Model; for q in 9 1 7; do python3 bench/arm/flat.py $q 60 data BASE=bin/BASE ICF1=bin/ICF1; done
+          lscpu | grep Model; for q in 1 9; do python3 bench/arm/flat.py $q 40 data BASE=bin/BASE ICF1=bin/ICF1; done
