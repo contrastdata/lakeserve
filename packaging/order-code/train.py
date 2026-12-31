@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Runs the usual kinds of query on a lakeserve, for order-code.py to see which functions they call.
 
-Usage: train.py BINARY DATA   (from the repository root)
+Usage: train.py BINARY DATA   (from the repository root, by a Python with duckdb)
 
 DATA is a directory of TPC-H tables as TABLE.parquet, as tpchgen-cli writes them. The workload is
-TPC-H, a few statements of every other kind, and the common operations on a column of every type.
-It has no query of ClickBench, which releases are measured with.
+TPC-H, a few statements of every other kind, and the common operations on a column of every type,
+in files that the server wrote and in one of another program. It has no query of ClickBench, which
+releases are measured with.
 """
 
 import json
@@ -17,6 +18,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+import duckdb
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent / "bench"))
 import workloads  # noqa: E402
@@ -37,7 +40,17 @@ TYPES = {
     "STRING": "l_comment",
     "BINARY": "l_shipmode",
 }
-NUMBERS = [t for t in TYPES if t.startswith("DECIMAL")] + ["TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE"]
+# The same for the file of another program: DuckDB's types, which Spark reads as those on the right.
+OTHER_TYPES = {
+    "UTINYINT": ("l_linenumber", "SMALLINT"),
+    "USMALLINT": ("l_suppkey", "INT"),
+    "UINTEGER": ("l_partkey", "BIGINT"),
+    "UBIGINT": ("l_orderkey * 1000003", "DECIMAL(20, 0)"),
+    "SMALLINT": ("l_suppkey", "SMALLINT"),
+    "BIGINT": ("epoch(l_receiptdate)", "BIGINT"),
+    "BLOB": ("encode(l_comment)", "STRING"),
+}
+NUMBERS = ("DECIMAL", "TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE")
 
 GENERIC = """
 SELECT 1
@@ -68,15 +81,16 @@ SELECT upper(o_comment), lower(o_clerk), trim(o_comment), substring(o_comment, 3
 SELECT count(*) FROM {orders} WHERE o_comment LIKE 'a%' OR o_comment LIKE '%s' OR o_comment LIKE '%a_e%i' OR o_comment ILIKE '%QUICK%' OR o_comment NOT LIKE '%the%'
 SELECT year(l_shipdate), month(l_shipdate), dayofweek(l_shipdate), extract(DAY FROM l_shipdate), date_format(l_shipdate, 'yyyy-MM'), datediff(l_receiptdate, l_shipdate), date_add(l_shipdate, 3) FROM {lineitem} LIMIT 500
 SELECT coalesce(NULL, l_tax), abs(l_tax - 1), round(l_tax, 1), floor(l_extendedprice), ceil(l_extendedprice), sqrt(l_quantity), power(l_quantity, 2), l_orderkey % 7, l_extendedprice / l_quantity, greatest(l_tax, l_discount), if(l_tax > 0.05, 1, 0) FROM {lineitem} LIMIT 500
+SELECT o_custkey, o_orderdate, sum(o_totalprice) AS s, count(*) AS n FROM {orders} WHERE o_orderdate >= '1993-07-01' AND o_orderdate <= '1994-07-31' AND o_shippriority = 0 AND o_clerk <> '' GROUP BY o_custkey, o_orderdate ORDER BY n DESC, s LIMIT 100 OFFSET 5000
+SELECT CASE WHEN o_shippriority = 0 AND o_custkey = 7 THEN o_clerk ELSE '' END AS a, date_trunc('minute', CAST(o_orderdate AS TIMESTAMP)) AS b, count(*) FROM {orders} GROUP BY a, b HAVING count(*) > 1 ORDER BY date_trunc('minute', b), a LIMIT 10 OFFSET 20
 SELECT explode(split('a b c', ' '))
 SELECT * FROM VALUES (1, 'a'), (2, 'b') AS t(x, y) JOIN range(3) AS r ON t.x = r.id
 """.strip().splitlines()
 
 
-def typed(directory):
-    """The common operations on a column of every type, with and without nulls."""
-    table = f"parquet.`{directory}/*.parquet`"
-    for i, kind in enumerate(TYPES):
+def typed(table, kinds):
+    """The common operations on a column of each of `kinds`, with and without nulls."""
+    for i, kind in enumerate(kinds):
         for column in (f"c{i}", f"n{i}"):
             some = f"(SELECT max({column}) FROM {table})"
             yield f"SELECT min({column}), max({column}), count({column}), count(DISTINCT {column}) FROM {table}"
@@ -94,7 +108,7 @@ def typed(directory):
         yield f"SELECT n{i}, k FROM {table} WHERE n{i} <> {literal} AND k > 5 ORDER BY k LIMIT 10"
         yield f"SELECT count(*) FROM {table} WHERE c{i} IN ({literal}, {some}) OR c{i} NOT IN ({literal})"
         yield f"SELECT CAST(CAST(c{i} AS STRING) AS {kind}) FROM {table} LIMIT 500"
-        if kind in NUMBERS:
+        if kind.startswith(NUMBERS):
             yield f"SELECT sum(c{i}), avg(c{i}), sum(n{i} + 1), avg(n{i}), sum(c{i} * 2), count(*) FROM {table}"
             yield f"SELECT k, sum(c{i}), avg(n{i}), min(c{i}), max(n{i}), count(*) FROM {table} GROUP BY k ORDER BY 2 DESC LIMIT 10"
             yield f"SELECT c{i} + 1, c{i} - k, -c{i}, c{i} * 1.5, c{i} / 3, CAST(c{i} AS DOUBLE), CAST(c{i} AS BIGINT) FROM {table} LIMIT 500"
@@ -128,7 +142,24 @@ def in_memory(data, tables, files):
         for i, file in enumerate(sorted(pathlib.Path(f"{files}{part}").glob("*.parquet"))):
             file.rename(files / f"{part}-{i}.parquet")
     yield f"SELECT count(*) FROM read_files('{files}/*.parquet')"
-    yield from typed(files)
+    yield from typed(f"parquet.`{files}/*.parquet`", TYPES)
+    other = files.with_name("other.parquet")
+    written_by_another(data, other)
+    yield f"SELECT * FROM parquet.`{other}` LIMIT 10"
+    yield f"SELECT min(date_from_unix_date(CAST(c1 AS INT))), max(CAST(c5 AS TIMESTAMP)), count(*) FROM parquet.`{other}`"
+    yield from typed(f"parquet.`{other}`", [kind for _, kind in OTHER_TYPES.values()])
+
+
+def written_by_another(data, file):
+    """Writes types that Spark has not, in larger row groups and without a page index."""
+    columns = ", ".join(
+        f"CAST({value} AS {kind}) AS c{i}, CASE WHEN l_linenumber % 3 > 0 THEN CAST({value} AS {kind}) END AS n{i}"
+        for i, (kind, (value, _)) in enumerate(OTHER_TYPES.items())
+    )
+    duckdb.sql(
+        f"COPY (SELECT CAST(l_orderkey % 100 AS INTEGER) AS k, {columns}, encode(l_shipmode) AS c11"
+        f" FROM '{data}/lineitem.parquet' WHERE l_orderkey % 4 = 0) TO '{file}' (FORMAT parquet)"
+    )
 
 
 def in_a_directory(data, tables, files):

@@ -24,7 +24,7 @@ jobs:
       - shell: bash
         run: |
           ls -l got; ld.lld --version; mkdir /tmp/link; zstd -dc got/link.tar.zst | tar -xf - -C /tmp/link --strip-components=1; ls /tmp/link; tr '\n' ' ' < /tmp/link/response.txt | cut -c1-1500; echo; tail -c 1500 /tmp/link/response.txt
-          python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install tpchgen-cli==4.0.0
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install tpchgen-cli==4.0.0 duckdb==1.4.5
           /tmp/venv/bin/tpchgen-cli parquet --scale-factor 0.1 --output-dir /tmp/tpch; ls -l /tmp/tpch
           mkdir one; curl -fsS --retry 5 -o one/hits_1.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet
-          LLD=lld python3 bench/arm/outside.py /tmp/link /tmp/tpch one 2>&1 | grep -v INFO | cut -c1-900 | head -900
+          LLD=lld /tmp/venv/bin/python bench/arm/outside.py /tmp/link /tmp/tpch one 2>&1 | grep -v INFO | cut -c1-900 | head -900
