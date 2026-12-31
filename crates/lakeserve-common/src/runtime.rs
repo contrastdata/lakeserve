@@ -1,4 +1,6 @@
 use std::cell::Cell;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::runtime::{Builder, Handle, Runtime};
 
@@ -68,6 +70,42 @@ pub fn runtime_builder(worker_slice_us: u64) -> Builder {
         });
     }
     builder
+}
+
+/// How long the workers that [`wake_idle_workers`] woke wait for each other.
+const MEETING: Duration = Duration::from_millis(2);
+
+/// Wakes the workers of `runtime` that wait for work, so that they give back the memory the
+/// governor asked for since they began to wait.
+///
+/// Only a thread itself can give back the empty pages that the allocator keeps for it, and a
+/// runtime of [`runtime_builder`] has it do so before it waits. What others free later of the
+/// memory it allocated stays with it: after a scan on all workers, that is most of what a sort of
+/// its rows on one of them frees.
+///
+/// One worker could run all the tasks sent to wake them. So each task keeps its worker until as
+/// many came as there are workers, or for [`MEETING`] if others are at work: those give memory
+/// back once they next wait.
+pub fn wake_idle_workers(runtime: &Handle) {
+    let workers = runtime.metrics().num_workers();
+    let until = Instant::now() + MEETING;
+    let meeting = Arc::new((Mutex::new(0), Condvar::new()));
+    for _ in 0..workers {
+        let meeting = Arc::clone(&meeting);
+        runtime.spawn(async move {
+            let (come, all) = &*meeting;
+            let mut come = come.lock().unwrap_or_else(|e| e.into_inner());
+            *come += 1;
+            if *come == workers {
+                all.notify_all();
+                return;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            let _come = all
+                .wait_timeout_while(come, left, |come| *come < workers)
+                .unwrap_or_else(|e| e.into_inner());
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +291,56 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn every_idle_worker_wakes_and_waits_again() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread::ThreadId;
+
+        const WORKERS: usize = 4;
+        let waited: Arc<Mutex<HashSet<ThreadId>>> = Arc::default();
+        let waits = Arc::clone(&waited);
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(WORKERS)
+            .on_thread_park(move || {
+                waits.lock().unwrap().insert(std::thread::current().id());
+            })
+            .build()
+            .unwrap();
+        let settle = || std::thread::sleep(Duration::from_millis(100));
+        settle();
+        waited.lock().unwrap().clear();
+        settle();
+        assert_eq!(waited.lock().unwrap().len(), 0, "a worker woke by itself");
+        // The meeting may end before the last worker comes on a busy machine.
+        for _ in 0..20 {
+            wake_idle_workers(runtime.handle());
+            settle();
+            if waited.lock().unwrap().len() == WORKERS {
+                break;
+            }
+            waited.lock().unwrap().clear();
+        }
+        assert_eq!(waited.lock().unwrap().len(), WORKERS);
+
+        // Workers that are busy are not waited for, and find nothing to wait for later.
+        let stop = Arc::new(AtomicBool::new(false));
+        for _ in 0..WORKERS - 1 {
+            let stop = Arc::clone(&stop);
+            runtime.spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+        settle();
+        wake_idle_workers(runtime.handle());
+        let (send, done) = std::sync::mpsc::channel();
+        runtime.spawn(async move { send.send(()) });
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        stop.store(true, Ordering::Relaxed);
     }
 
     #[test]

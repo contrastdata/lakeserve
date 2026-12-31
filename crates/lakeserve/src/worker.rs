@@ -58,7 +58,7 @@ pub(crate) fn run(
             Deployment::Mesh,
             &budget,
             spill,
-            &runtimes.handle(),
+            &runtimes,
             args.metrics_address,
             None,
         )?;

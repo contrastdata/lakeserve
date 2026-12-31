@@ -67,6 +67,12 @@ const READS_BLOCKED: Duration = Duration::from_secs(1);
 /// The governor takes memory back from operators that can spill at most this often: the bytes a
 /// reclaim frees leave the count only once written.
 const RECLAIM_EVERY: Duration = Duration::from_millis(200);
+/// Idle threads are woken to give memory back once the slack that a return of freed memory left is
+/// this share of the budget, at most this often; each time it frees less than a quarter of that
+/// slack, half as often as before, down to the least.
+const WAKE_SLACK_DIVISOR: usize = 8;
+const WAKE_EVERY: Duration = Duration::from_millis(500);
+const WAKE_AT_LEAST_EVERY: Duration = Duration::from_secs(16);
 /// An operator that cannot spill leaves this share of the budget free below the hard limit, and
 /// at least [`MIN_MARGIN`].
 const MARGIN_DIVISOR: usize = 16;
@@ -105,6 +111,9 @@ type ReusedMemory = Box<dyn Fn() -> usize + Send + Sync>;
 /// Returns freed memory to the OS, all of it if told to, else if it is time; returns whether it
 /// did: [`release_freed_memory`] in a server.
 type Release = fn(bool) -> bool;
+/// Wakes the threads that wait for work, which give back what the allocator keeps for them if
+/// memory was released since they began to wait.
+type WakeIdle = Box<dyn Fn() + Send>;
 
 /// Memory the server holds for itself that it gives back to queries that need it: the
 /// decompressed Parquet pages, and the artifacts kept for later queries.
@@ -616,10 +625,16 @@ impl MemoryGovernor {
 
     /// Starts the governor's thread for the queries in `pool`, on a thread of its own, so that
     /// busy query threads never delay it. It stops when the handle is dropped.
-    pub(crate) fn start(self, pool: Arc<ServerMemoryPool>) -> std::io::Result<GovernorHandle> {
+    /// `wake_idle` wakes the server's threads that wait for work.
+    pub(crate) fn start(
+        self,
+        pool: Arc<ServerMemoryPool>,
+        wake_idle: WakeIdle,
+    ) -> std::io::Result<GovernorHandle> {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let mut watch = Watch::new(self.0, pool, Instant::now());
+        watch.wake_idle = wake_idle;
         let thread = std::thread::Builder::new()
             .name("memory-governor".to_string())
             .spawn(move || {
@@ -680,6 +695,28 @@ struct Watch {
     /// What the process holds in transparent huge pages, if known.
     huge_page_bytes: fn() -> Option<usize>,
     huge_pages: HugePageWatch,
+    wake_idle: WakeIdle,
+    idle: IdleWatch,
+}
+
+/// When idle threads were last woken to give memory back.
+#[derive(Debug, Clone, Copy)]
+struct IdleWatch {
+    /// The slack that was left as they were woken, until it is measured again.
+    woken_at: Option<usize>,
+    /// Not to wake them before.
+    after: Option<Instant>,
+    every: Duration,
+}
+
+impl Default for IdleWatch {
+    fn default() -> Self {
+        Self {
+            woken_at: None,
+            after: None,
+            every: WAKE_EVERY,
+        }
+    }
 }
 
 /// What the governor knows of the huge pages of `memory.huge_pages = "auto"`.
@@ -711,7 +748,44 @@ impl Watch {
             give_up_huge_pages,
             huge_page_bytes: crate::os::anonymous_huge_page_bytes,
             huge_pages: HugePageWatch::Kept(None),
+            wake_idle: Box::new(|| {}),
+            idle: IdleWatch::default(),
         }
+    }
+
+    /// Wakes idle threads if a return of freed memory left much slack while the process is near
+    /// its budget: pages that they own and others emptied, which only they can give back. The next
+    /// sample returns what they gave.
+    ///
+    /// Slack of another kind stays, so each time that it does, they sleep for longer, until the
+    /// process has had room again.
+    fn wake_idle_threads(&mut self, now: Instant, release: Release) {
+        if self.roomy {
+            self.idle = IdleWatch::default();
+            return;
+        }
+        let shared = &self.shared;
+        let slack = shared.kept_slack.load(Ordering::Relaxed);
+        if slack < shared.options.budget / WAKE_SLACK_DIVISOR
+            || self.idle.after.is_some_and(|after| now < after)
+        {
+            return;
+        }
+        // They give back only what was asked for since they began to wait.
+        release(true);
+        (self.wake_idle)();
+        self.idle.woken_at = Some(slack);
+        self.idle.after = Some(now + self.idle.every);
+    }
+
+    /// Notes how much of the slack that was left as idle threads were woken went since.
+    fn note_woken(&mut self, before: usize) {
+        let left = self.shared.kept_slack.load(Ordering::Relaxed);
+        self.idle.every = if left <= before / 4 * 3 {
+            WAKE_EVERY
+        } else {
+            (self.idle.every * 2).min(WAKE_AT_LEAST_EVERY)
+        };
     }
 
     /// Takes memory back from operators that can spill once the process is within the margin of
@@ -742,9 +816,12 @@ impl Watch {
         } else {
             RELEASE_EVERY
         };
-        let returned = now.duration_since(self.last_release) >= every && {
+        let woken_at = self.idle.woken_at.take();
+        let due = now.duration_since(self.last_release) >= every;
+        let returned = (due || woken_at.is_some()) && {
             self.last_release = now;
-            release(false)
+            // What woken threads gave back returns at once.
+            release(woken_at.is_some())
         };
         let shared = &self.shared;
         let measured = if returned {
@@ -760,6 +837,10 @@ impl Watch {
             memory = shared.measure_returned().unwrap_or(memory);
         }
         self.roomy = memory.charged() <= shared.options.budget / 4 * ROOMY_SHARE;
+        if let Some(before) = woken_at {
+            self.note_woken(before);
+        }
+        self.wake_idle_threads(now, release);
         self.tick(now, memory.charged(), release);
     }
 

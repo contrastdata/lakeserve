@@ -12,7 +12,9 @@ use datafusion::execution::cache::condition_cache::ConditionCache;
 use datafusion::execution::memory_pool::MemoryLimit;
 use lakeserve_catalog_glue::GlueCatalogFactory;
 use lakeserve_common::config::AppConfig;
-use lakeserve_common::runtime::{RuntimeHandle, RuntimeManager, runtime_builder};
+use lakeserve_common::runtime::{
+    RuntimeHandle, RuntimeManager, runtime_builder, wake_idle_workers,
+};
 use lakeserve_common_datafusion::history::{CardinalityHistory, HistoryOptions};
 use lakeserve_common_datafusion::scan::{
     CreateParquetReaderFactory, ParquetReaderFactoryProvider, ProbeCache,
@@ -130,6 +132,24 @@ impl Runtimes {
         self.background.handle()
     }
 
+    /// Wakes the threads of all these runtimes that wait for work, to give back memory: see
+    /// [`wake_idle_workers`].
+    fn wake_idle(&self) -> impl Fn() + Send + use<> {
+        let queries = self.queries.handle();
+        let runtimes: Vec<Handle> = [
+            queries.primary(),
+            queries.io(),
+            self.operators(),
+            self.mesh(),
+            self.background(),
+        ]
+        .into_iter()
+        .chain(self.serving())
+        .cloned()
+        .collect();
+        move || runtimes.iter().for_each(wake_idle_workers)
+    }
+
     /// Runs `future` to completion on the queries' primary runtime.
     pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.queries.handle().primary().block_on(future)
@@ -207,8 +227,8 @@ impl Node {
     /// Preloads the executable, raises the limit of open files, and starts the block cache, the
     /// memory pool of queries and its governor, the cache of artifacts for later queries, the
     /// tuner of decompressed Parquet pages if the node keeps them, and the metrics endpoint if `metrics_address` is set; a coordinator's
-    /// metrics report its `queries`. The block cache fetches and writes on `runtime`'s IO
-    /// runtime.
+    /// metrics report its `queries`. The block cache fetches and writes on the IO runtime of
+    /// `runtimes`.
     #[expect(
         clippy::disallowed_methods,
         reason = "the node's own cores, when its configuration sets none"
@@ -219,7 +239,7 @@ impl Node {
         deployment: Deployment,
         budget: &MemoryBudget,
         mut spill: SpillPlacement,
-        runtime: &RuntimeHandle,
+        runtimes: &Runtimes,
         metrics_address: Option<SocketAddr>,
         served: Option<Served>,
     ) -> Result<Self, Box<dyn Error>> {
@@ -305,7 +325,7 @@ impl Node {
             BlockCache::try_new_with_read_budget(
                 block_cache,
                 open_file_limit,
-                runtime.io().clone(),
+                runtimes.handle().io().clone(),
                 Some(budget.reads() as u64),
             )
             .map_err(|e| format!("cannot open the block cache: {e}"))?
@@ -333,7 +353,7 @@ impl Node {
         let pool = Self::memory_pool(budget.execution, budget.query_floor, governor.arbiter());
         let slack = governor.slack();
         let scan_gate = governor.scan_gate();
-        let governor = governor.start(Arc::clone(&pool))?;
+        let governor = governor.start(Arc::clone(&pool), Box::new(runtimes.wake_idle()))?;
         let page_tuner = metadata
             .pages
             .as_ref()

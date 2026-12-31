@@ -275,7 +275,7 @@ pub(crate) fn run_engine(
             },
             &budget,
             spill,
-            &runtimes.handle(),
+            &runtimes,
             metrics_address,
             Some(Served {
                 queries: Arc::clone(&queries),

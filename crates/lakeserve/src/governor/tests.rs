@@ -136,6 +136,60 @@ fn auto_huge_pages_are_given_up_once_their_slack_outlasts_its_share_near_the_bud
 }
 
 #[test]
+fn idle_threads_are_woken_for_slack_that_a_return_leaves_near_the_budget() {
+    // 1000 MiB beyond the allocations, a quarter of the budget, with room left: nobody lacks it.
+    let process = Process::new(1000 * MIB, 2000 * MIB);
+    let shared = process.shared(options(), Box::new(|| 0));
+    let mut watch = Watch::new(Arc::clone(&shared), pool(), Instant::now());
+    let woken = Arc::new(AtomicUsize::new(0));
+    let wakes = Arc::clone(&woken);
+    watch.wake_idle = Box::new(move || {
+        wakes.fetch_add(1, Ordering::Relaxed);
+    });
+    let count = || woken.load(Ordering::Relaxed);
+    let start = Instant::now();
+    watch.sample(start, |_| true);
+    assert_eq!(count(), 0);
+
+    // Near the budget they are woken, and again after a while, as what they give back falls the
+    // slack by more than a quarter.
+    process.allocate((1500 * MIB).cast_signed());
+    watch.sample(start, |_| true);
+    assert_eq!(count(), 1);
+    process.anonymous.fetch_sub(400 * MIB, Ordering::Relaxed);
+    watch.sample(start + TICK, |_| true);
+    assert_eq!(count(), 1);
+    assert_eq!(watch.idle.every, WAKE_EVERY);
+    let second = start + WAKE_EVERY;
+    watch.sample(second, |_| true);
+    assert_eq!(count(), 2);
+
+    // Slack that stays has them sleep longer each time.
+    watch.sample(second + TICK, |_| true);
+    assert_eq!(watch.idle.every, 2 * WAKE_EVERY);
+    let third = second + WAKE_EVERY;
+    watch.sample(third, |_| true);
+    assert_eq!(count(), 3);
+    watch.sample(third + TICK, |_| true);
+    watch.sample(third + WAKE_EVERY, |_| true);
+    assert_eq!(count(), 3);
+    watch.sample(third + 2 * WAKE_EVERY, |_| true);
+    assert_eq!(count(), 4);
+
+    // Until the process has had room.
+    process.allocate(-(500 * MIB).cast_signed());
+    watch.sample(third + 3 * WAKE_EVERY, |_| true);
+    assert_eq!(watch.idle.every, WAKE_EVERY);
+
+    // Little slack wakes nobody, however near the budget is.
+    let little = Process::new(3800 * MIB, 4000 * MIB);
+    let shared = little.shared(options(), Box::new(|| 0));
+    watch.shared = shared;
+    watch.sample(third + 60 * WAKE_EVERY, |_| true);
+    assert_eq!(count(), 4);
+}
+
+#[test]
 fn slack_that_huge_pages_do_not_hold_keeps_them() {
     let options = GovernorOptions {
         huge_page_slack: Some(1024 * MIB),
@@ -1159,7 +1213,7 @@ fn artifacts_give_the_memory_they_hold_back_to_a_query_that_needs_it() {
         room / 4,
         Some(governor.arbiter()),
     ));
-    let _governor = governor.start(Arc::clone(&pool)).unwrap();
+    let _governor = governor.start(Arc::clone(&pool), Box::new(|| {})).unwrap();
     let report = |what: &str, process: usize| {
         eprintln!(
             "{what}: process {} MiB of {} beyond its first {}, artifacts {} MiB (may hold {} \
