@@ -810,6 +810,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   take 13% and 17% less time on one server, and a grouping by the first word of a description 93%
   less.
 
+- A `GROUP BY` on two to four columns, at least one of them text, takes less time when few of the
+  combinations of values differ, such as service and severity in a table of logs. Rows of a batch
+  that repeat a combination are recognized without reading the strings, and each combination is
+  looked up once. Over ten million log rows this took 21% to 29% less time and about half the CPU.
+
+- Queries that keep some of the rows of a text column with few distinct values take a little less
+  time. The dictionary codes in a Parquet file are unpacked straight into the 16 bits they are
+  kept in. Searches of ten million log rows that count by such columns took 9% less time.
+
 - A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
   binaries are a quarter smaller and have the code that usual queries call in one place. The
