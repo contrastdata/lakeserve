@@ -62,6 +62,10 @@ fn nested_values_convert_as_other_values_do() -> Result<()> {
                 vec!["{{{1} -> {2}}, {a -> [1970-01-01 00:00:01.5]}}"],
             ),
             (
+                "SELECT CAST(array(TIMESTAMP '2024-07-01 12:00:00') AS ARRAY<TIMESTAMP_NTZ>), CAST(array(TIMESTAMP_NTZ '2024-07-01 12:00:00') AS ARRAY<TIMESTAMP>)",
+                vec!["{[2024-07-01 12:00:00], [2024-07-01 12:00:00]}"],
+            ),
+            (
                 "SELECT typeof(CAST(array(1) AS ARRAY<INTERVAL DAY>)), typeof(CAST(NULL AS STRUCT<a: ARRAY<TIMESTAMP_NTZ>>))",
                 vec!["{array<interval day>, struct<a:array<timestamp_ntz>>}"],
             ),
