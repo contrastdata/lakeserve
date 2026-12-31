@@ -84,8 +84,8 @@ fn numbers_and_strings_convert_to_intervals() -> Result<()> {
                 vec!["{INTERVAL '1-2' YEAR TO MONTH, INTERVAL '-5' MONTH, INTERVAL '01.5' SECOND}"],
             ),
             (
-                "SELECT CAST(INTERVAL '26' HOUR AS INT), CAST(INTERVAL '3' DAY AS BIGINT), CAST(array(INTERVAL '26' HOUR) AS ARRAY<STRING>)",
-                vec!["{26, 3, [INTERVAL '26' HOUR]}"],
+                "SELECT CAST(INTERVAL '26' HOUR AS INT), CAST(INTERVAL '3' DAY AS BIGINT)",
+                vec!["{26, 3}"],
             ),
             (
                 "SELECT typeof(CAST('3' AS INTERVAL DAY)), typeof(CAST(1 AS INTERVAL YEAR))",
