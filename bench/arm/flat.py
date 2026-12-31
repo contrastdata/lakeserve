@@ -20,10 +20,11 @@ for turn in range(3):
             time.sleep(1)
             for _ in range(runs): times[name].append(s.ask(sql)[0])
             perf.send_signal(signal.SIGINT); perf.wait()
-            out = subprocess.run(["perf", "script", "-i", f"{home}/p", "-F", "ip,sym"], capture_output=True, text=True).stdout
+            t = time.time()
+            out = subprocess.run(["timeout", "120", "perf", "report", "-i", f"{home}/p", "--stdio", "--no-inline", "-F", "sample,sym", "-g", "none"], capture_output=True, text=True).stdout
             for l in out.splitlines():
-                f = l.split(maxsplit=1)
-                got[name][re.sub(r"::h[0-9a-f]{16}$", "", f[1]) if len(f) > 1 else "?"] += 1
+                if f := re.match(r"\s*(\d+)\s+\[.\] (.*\S)", l): got[name][re.sub(r"::h[0-9a-f]{16}$", "", f[2])] += int(f[1])
+            print(name, f"{time.time() - t:.0f} s of perf report", sum(got[name].values()), flush=True)
             s.process.terminate(); s.process.wait(60)
 names = list(arms); ms = lambda n, f: got[n][f] / 2.999 / (3 * runs)
 print(f"q{q}: " + ", ".join(f"{n} {1e3*statistics.median(times[n]):.1f} ms, CPU {sum(got[n].values())/2.999/(3*runs):.0f}" for n in names))
