@@ -66,6 +66,8 @@ variable `LAKESERVE_REGION` (default `us-east-1`).
 
 To run `packaging/release.sh` on your own host, install `cargo-about`
 (`cargo install --locked --features cli cargo-about@0.9.3`). On Linux it also needs `lld`, a C
-compiler, `readelf` and Python with `venv`: the script links the binary twice, the second time with
-the functions that usual queries call in one place, so that a server on a host that just booted is
-ready before it has read the rest of its code. `packaging/order-code/train.py` has those queries.
+compiler, `readelf` and Python 3.10 or later with `venv` (`PYTHON` names another than `python3`): the
+script links the binary twice, the second time with the functions that usual queries call in one
+place, so that a server on a host that just booted is ready before it has read the rest of its code.
+`packaging/order-code/train.py` has those queries, and asks them of one server and of a cluster, as
+the HTTP endpoint's, Spark's and PostgreSQL's clients do.

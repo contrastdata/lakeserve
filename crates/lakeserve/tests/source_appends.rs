@@ -199,6 +199,10 @@ impl AppendTable for LogTable {
             Ok(snapshot_id)
         })
     }
+
+    fn commits_empty(&self) -> bool {
+        self.location.ends_with("ledger")
+    }
 }
 
 fn server(logs: &Logs) -> Server {
@@ -338,6 +342,17 @@ async fn a_server_buffers_inserts_into_a_sources_tables() {
         client.batch_execute(sql).await.unwrap();
     }
     assert_eq!(logs.commits("t"), [7, 1]);
+
+    // A table can commit a write without rows too.
+    for sql in [
+        "CREATE TABLE custom.demo.ledger (id BIGINT, name STRING) USING log \
+         LOCATION 'file:///ledger'",
+        "INSERT INTO custom.demo.ledger SELECT id, name FROM custom.demo.together WHERE id > 9",
+        "INSERT INTO custom.demo.ledger SELECT id, name FROM custom.demo.together",
+    ] {
+        client.batch_execute(sql).await.unwrap();
+    }
+    assert_eq!(logs.commits("ledger"), [0, 7]);
 
     // A producer's retry gets the first answer, and a gap in its sequence is refused.
     let (producer, table) = (Uuid::new_v4(), "table=custom.demo.t");

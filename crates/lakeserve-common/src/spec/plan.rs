@@ -1311,6 +1311,8 @@ pub enum InsertMode {
     },
     Replace {
         condition: Box<ExprWithSource>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        by_name: bool,
     },
 }
 
