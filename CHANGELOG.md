@@ -798,6 +798,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   a batch's strings are valid UTF-8 once for all of them rather than one by one, and with SIMD
   instructions, which matters most for text that is not ASCII. On two workers, ClickBench queries
   that group by such strings take 5% to 15% less time.
+- Repeated queries over local Parquet files are faster where the columns they read take more than a
+  few gigabytes: a single-process server keeps decoded columns in up to half of its memory, rather
+  than a quarter, while queries do not need it. `parquet.decoded_batches.size_limit` sets another
+  limit.
+
+- The first query over text in local Parquet files takes less CPU. A single-process server copies
+  the columns that it decodes into a cache, which cost more for text than decoding it, and now
+  takes a quarter to 45% less time.
+
 - A request to `POST /v1/query` that names no `session` costs less: the server makes its session
   from parts that all sessions share, rather than deriving Spark's defaults and building the
   logical optimizer's rules for each, and records it without waiting for another task.

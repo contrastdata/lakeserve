@@ -25,8 +25,9 @@ const SHARDS: usize = 64;
 /// How many batches a victim is chosen from, and how many of one shard.
 const SAMPLE: usize = 16;
 const SAMPLE_OF_SHARD: usize = 4;
-/// Batches read for the first time are kept while all take less than this share of the capacity.
-const FIRST_READS_SHARE: u64 = 2;
+/// Batches read for the first time are kept while all take less than this share of the capacity:
+/// a copy costs about as much as decoding again, and those of data read once never pay.
+const FIRST_READS_SHARE: u64 = 4;
 /// Batches read about equally often do not replace each other: the later one's reads must count
 /// for this many times those of the other.
 const CLEARLY_MORE: f32 = 1.5;
