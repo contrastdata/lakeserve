@@ -76,9 +76,10 @@ class Server:
 
 
 def copied(layout):
-    """A copy of a loaded table that maintenance may change: data files are linked, the rest copied."""
-    home = os.path.abspath("run")
-    sh(f"rm -rf {home}; cp -al {os.path.abspath(layout)} {home}")
+    """A fresh copy of a loaded table, which maintenance may change, where it was loaded, as its metadata holds paths:
+    data files are linked, the rest copied."""
+    home = os.path.abspath(layout)
+    sh(f"[ -e {home}.loaded ] || mv {home} {home}.loaded; rm -rf {home}; cp -al {home}.loaded {home}")
     sh(f"cd {home} && find . -type f ! -name '*.parquet' -print0 | xargs -0 -I@ sh -c 'cp -p \"$1\" \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\"' _ @")
     return home
 
