@@ -27,6 +27,17 @@ const SAMPLE: usize = 16;
 const SAMPLE_OF_SHARD: usize = 4;
 /// Batches read for the first time are kept while all take less than this share of the capacity.
 const FIRST_READS_SHARE: u64 = 2;
+
+/// Experiment on this branch only: that share by the environment.
+fn first_reads_share() -> u64 {
+    static SHARE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        std::env::var("LAKESERVE_EXPERIMENT_FIRST")
+            .ok()
+            .and_then(|share| share.parse().ok())
+            .unwrap_or(FIRST_READS_SHARE)
+    });
+    *SHARE
+}
 /// Batches read about equally often do not replace each other: the later one's reads must count
 /// for this many times those of the other.
 const CLEARLY_MORE: f32 = 1.5;
@@ -153,7 +164,7 @@ impl<K: Copy + Eq + Hash, V: Clone> Store<K, V> {
 
     /// Whether `bytes` more of batches read for the first time may be kept.
     pub(super) fn has_room_for_first(&self, bytes: u64) -> bool {
-        self.held().saturating_add(bytes) <= self.capacity() / FIRST_READS_SHARE
+        self.held().saturating_add(bytes) <= self.capacity() / first_reads_share()
     }
 
     /// Whether `bytes` more fit, or a batch with `reads` may take the place of another.
