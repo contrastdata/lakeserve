@@ -6,12 +6,41 @@ permissions:
   contents: read
   actions: read
 jobs:
-  bench:
+  build:
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04-arm, ubuntu-24.04]
-        part: [H, DS, HL, DSL, H64, DSC, S192, S0a, S0b]
+        arm: [NEW]
+        include:
+          - { arm: NEW, commit: 50bbfff020900a1e32d0ececbc9bc148862e62fa }
+    runs-on: ${{ matrix.runner }}
+    container: 'amazonlinux:2023'
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - run: dnf install -y clang cmake make gcc gcc-c++ git tar gzip xz findutils which procps-ng python3 perl openssl-devel pkgconf-pkg-config protobuf-compiler protobuf-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.commit }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
+        with:
+          toolchain: '1.99.0'
+      - run: cargo build --locked --profile fast-release -p lakeserve
+      - run: mkdir dist && cp target/fast-release/lakeserve dist/ && ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.runner }}-${{ matrix.arm }}
+          path: dist
+  bench:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+        part: [H, DS, HL, DSL, H64, DSC, S192, S0a, S0b, S10]
         include:
           - { part: H, kind: h, shape: 8x4 }
           - { part: DS, kind: ds, shape: 6x3 }
@@ -22,6 +51,7 @@ jobs:
           - { part: S192, slots: 192 }
           - { part: S0a, slots: 0 }
           - { part: S0b, slots: 0 }
+          - { part: S10, slots: 0, files: 10 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 340
     steps:
@@ -30,8 +60,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: ${{ matrix.runner }}-*
-          path: got
+          name: ${{ matrix.runner }}-NEW
+          path: got/${{ matrix.runner }}-NEW
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.runner }}-BASE
+          path: got/${{ matrix.runner }}-BASE
           run-id: 52864549940
           github-token: ${{ github.token }}
       - name: Set up the arms
@@ -46,11 +80,13 @@ jobs:
           lscpu; free -m; sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc; df -h .
       - name: Fetch the files of hits
         if: startsWith(matrix.part, 'S')
+        env:
+          FILES: ${{ matrix.files || 20 }}
         run: |
-          for i in $(seq 0 19); do
+          for i in $(seq 0 $((FILES - 1))); do
             curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
           done
-          wait; [ "$(ls data | wc -l)" = 20 ]
+          wait; [ "$(ls data | wc -l)" = $FILES ]
       - name: Generate the tables and fetch the queries
         if: "!startsWith(matrix.part, 'S')"
         run: |
