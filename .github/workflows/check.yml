@@ -31,7 +31,7 @@ jobs:
             echo CARGO_PROFILE_DEV_DEBUG=0
             # GNU ld needs close to 4 GB to link one test binary, and Cargo links one per core at
             # once: more memory than the runner has. lld maps its inputs from disk instead.
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=all"
           } >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 (master); the toolchain input selects Rust
         with:
