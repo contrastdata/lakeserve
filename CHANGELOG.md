@@ -789,6 +789,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a cluster, groupings whose groups are many are finished by partitioning them first, so that each
+  part is aggregated in the cache, as one process already does. On two workers of 4 cores ClickBench
+  q32, which makes 35 million groups, takes 17% less time, and 74% less with 1.75 GiB a worker,
+  where it no longer spills.
+
 - On a single server, a query that ran before takes the plans kept of it whatever number of other
   queries runs. The server used to plan it again, twice, for each number of cores that these left
   it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some
