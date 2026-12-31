@@ -1075,7 +1075,8 @@ async fn footers_have_the_page_index_of_the_columns_that_the_scan_reads() {
             .unwrap();
         (0..4)
             .filter(|&column| {
-                let bounds = footers[0].column_index(0, column).is_some();
+                let page_index = footers[0].page_index().unwrap();
+                let bounds = page_index.column_index(0, column).is_some();
                 assert_eq!(bounds, footers[0].offset_index(0, column).is_some());
                 bounds
             })
