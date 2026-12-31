@@ -92,9 +92,12 @@ impl PlanResolver<'_> {
             ));
         }
 
-        // Only INSERT BY NAME matches the query's column names. The other modes match columns by
+        // Only BY NAME matches the query's column names. The other modes match columns by
         // position, which allows a query with duplicate column names.
-        let input = if matches!(mode, InsertMode::InsertByName { .. }) {
+        let input = if matches!(
+            mode,
+            InsertMode::InsertByName { .. } | InsertMode::Replace { by_name: true, .. }
+        ) {
             self.resolve_write_input(input, state).await?
         } else {
             self.resolve_query_plan(input, state).await?
@@ -112,9 +115,12 @@ impl PlanResolver<'_> {
                 Self::insert_write_mode(overwrite),
                 WriteColumnMatch::ByColumns { columns },
             ),
-            InsertMode::Replace { condition } => (
+            InsertMode::Replace { condition, by_name } => (
                 WriteMode::TruncateIf { condition },
-                WriteColumnMatch::ByPosition,
+                match by_name {
+                    true => WriteColumnMatch::ByName,
+                    false => WriteColumnMatch::ByPosition,
+                },
             ),
         };
 

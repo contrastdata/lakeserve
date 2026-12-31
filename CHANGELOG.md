@@ -259,8 +259,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
-- A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
-  `CAST('0x1.8p1' AS DOUBLE)` is 3. Such a cast failed, or gave NULL.
+- `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
+  refuses `DISTINCT`, as Spark does, which it ignored.
 
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
@@ -349,6 +349,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   1 GB.
 
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
+
+- A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
+  `CAST('0x1.8p1' AS DOUBLE)` is 3. Such a cast failed, or gave NULL.
 
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
 
@@ -675,6 +678,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- `INSERT INTO t BY NAME REPLACE WHERE ...` matches the columns of the query by name, as in Spark.
+  Without `BY NAME` it still matches them by position.
+
 - On a cluster, a scan that an embedding server registers can take part in
   [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
   others to the keys of its build side. A filter of a small build now carries the keys
@@ -706,6 +712,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
   keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
   by that key. It is off by default.
+- The table function `sql_keywords()` lists the keywords of the SQL dialect.
+
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
   implements one append call. See
@@ -891,6 +899,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
   binaries are a quarter smaller and have the code that usual queries call in one place. The
   server is ready once it has read that code, and reads the rest ten seconds later.
+
+- The first queries on a host that has just booted are faster on a cluster and for PostgreSQL and
+  Spark clients: on hosts with four cores, short queries on a cluster take a quarter less time
+  and the cluster is ready a tenth sooner. The code that these use is now among the code that a
+  server reads before it is ready, which takes a single server about 10 ms longer.
 
 - Short queries that run again and again start sooner. The server keeps the scan it makes of a
   table's current snapshot until the next commit, instead of converting the table's schema again
