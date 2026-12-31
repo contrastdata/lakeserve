@@ -14,6 +14,7 @@ pub mod file_listing_cache;
 pub mod file_metadata_cache;
 pub mod file_statistics_cache;
 mod parquet;
+mod part_reads;
 pub mod remote_checkpoint;
 
 use std::sync::Arc;
