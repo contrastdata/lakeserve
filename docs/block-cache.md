@@ -88,6 +88,10 @@ the size from the plan can read a block from a peer on its first request. Local 
 require the same size and compare entity tags when both are known. Size alone cannot distinguish
 two versions of the same length.
 
+A footer that a worker takes from a worker or coordinator that read the file before comes with the
+entity tag of its version, which the worker's reads of the store then require. Without a tag the
+worker reads the footer from the store.
+
 A listing or HEAD that reveals a change, or a write through the server, drops the object's cached
 blocks. A read that detects a change fails to avoid mixing versions.
 

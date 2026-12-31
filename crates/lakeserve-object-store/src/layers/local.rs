@@ -10,15 +10,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use bytes::Bytes;
-use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use futures::stream::BoxStream;
+use futures::stream::{self, BoxStream};
+use futures::{FutureExt, StreamExt};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
-    UploadPart,
+    CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
+    ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    RenameOptions, Result, UploadPart,
 };
 
 /// The most bytes that one call reads in place rather than on a blocking thread: a read that
@@ -27,7 +27,7 @@ const READ_IN_PLACE: u64 = 1 << 20;
 
 /// Local files, read in place by calls that read at most [`READ_IN_PLACE`] bytes of ranges, or
 /// more that the page cache holds. A read in place that fails is made again by the local file
-/// system, for its error.
+/// system, for its error. So is a request for one small range that the page cache does not hold.
 ///
 /// A write is durable when it returns: a put syncs its bytes before they take the object's name
 /// and then the directory that names it, and a multipart upload syncs its file and directory when
@@ -128,46 +128,109 @@ impl LocalFiles {
         )
     }
 
-    /// The bytes of `ranges` of the file at `location` if the page cache holds them all, read
-    /// without waiting for the disk; `None` if any is not cached, or cannot be read so.
-    #[cfg(target_os = "linux")]
+    /// The bytes of `ranges` of the file at `location` if the page cache holds them all.
     fn read_cached(&self, location: &Path, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
-        use std::os::fd::AsRawFd;
         let file = File::open(self.inner.path_to_filesystem(location).ok()?).ok()?;
-        let fd = file.as_raw_fd();
-        ranges
-            .iter()
-            .map(|range| {
-                let len = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
-                let mut bytes = Vec::<u8>::with_capacity(len);
-                let mut read = 0;
-                while read < len {
-                    let iov = libc::iovec {
-                        // SAFETY: `read < len`, within the capacity of `bytes`.
-                        iov_base: unsafe { bytes.as_mut_ptr().add(read) }.cast(),
-                        iov_len: len - read,
-                    };
-                    let offset = libc::off_t::try_from(range.start + read as u64).ok()?;
-                    // SAFETY: `iov` addresses the spare capacity of `bytes`, which outlives the
-                    // call. `RWF_NOWAIT` fails with `EAGAIN` rather than wait for the disk.
-                    let n = unsafe { libc::preadv2(fd, &iov, 1, offset, libc::RWF_NOWAIT) };
-                    // Not cached, the end of the file, or an error: the caller reads again.
-                    if n <= 0 {
-                        return None;
-                    }
-                    read += usize::try_from(n).ok()?;
-                }
-                // SAFETY: the reads above initialized all `len` bytes.
-                unsafe { bytes.set_len(len) };
-                Some(Bytes::from(bytes))
-            })
-            .collect()
+        cached_ranges(&file, ranges)
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn read_cached(&self, _location: &Path, _ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
-        None
+    /// What `options` ask of the file at `location`, if that is at most [`READ_IN_PLACE`] bytes
+    /// of a range that the page cache holds. The local file system hands such a read to another
+    /// thread twice, once to open the file and once to read it.
+    fn get_cached(&self, location: &Path, options: &GetOptions) -> Option<GetResult> {
+        let GetOptions {
+            if_match: None,
+            if_none_match: None,
+            if_modified_since: None,
+            if_unmodified_since: None,
+            range: Some(range),
+            version: None,
+            head: false,
+            ..
+        } = options
+        else {
+            return None;
+        };
+        let large = |range: &Range<u64>| range.end.saturating_sub(range.start) > READ_IN_PLACE;
+        if matches!(range, GetRange::Bounded(range) if large(range)) {
+            return None;
+        }
+        let file = File::open(self.inner.path_to_filesystem(location).ok()?).ok()?;
+        let metadata = file.metadata().ok().filter(|metadata| metadata.is_file())?;
+        let range = range.as_range(metadata.len()).ok()?;
+        if large(&range) {
+            return None;
+        }
+        let bytes = cached_ranges(&file, std::slice::from_ref(&range))?.pop()?;
+        Some(GetResult {
+            payload: GetResultPayload::Stream(stream::once(async { Ok(bytes) }).boxed()),
+            meta: object_meta(&metadata, location.clone())?,
+            range,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        })
     }
+}
+
+/// The bytes of `ranges` of `file` if the page cache holds them all, read without waiting for the
+/// disk; `None` if any is not cached, or cannot be read so.
+#[cfg(target_os = "linux")]
+fn cached_ranges(file: &File, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    ranges
+        .iter()
+        .map(|range| {
+            let len = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
+            let mut bytes = Vec::<u8>::with_capacity(len);
+            let mut read = 0;
+            while read < len {
+                let iov = libc::iovec {
+                    // SAFETY: `read < len`, within the capacity of `bytes`.
+                    iov_base: unsafe { bytes.as_mut_ptr().add(read) }.cast(),
+                    iov_len: len - read,
+                };
+                let offset = libc::off_t::try_from(range.start + read as u64).ok()?;
+                // SAFETY: `iov` addresses the spare capacity of `bytes`, which outlives the
+                // call. `RWF_NOWAIT` fails with `EAGAIN` rather than wait for the disk.
+                let n = unsafe { libc::preadv2(fd, &iov, 1, offset, libc::RWF_NOWAIT) };
+                // Not cached, the end of the file, or an error: the caller reads again.
+                if n <= 0 {
+                    return None;
+                }
+                read += usize::try_from(n).ok()?;
+            }
+            // SAFETY: the reads above initialized all `len` bytes.
+            unsafe { bytes.set_len(len) };
+            Some(Bytes::from(bytes))
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cached_ranges(_file: &File, _ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
+    None
+}
+
+/// What the local file system says of a file with `metadata` at `location`.
+fn object_meta(metadata: &std::fs::Metadata, location: Path) -> Option<ObjectMeta> {
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(metadata);
+    #[cfg(not(unix))]
+    let inode = 0;
+    let size = metadata.len();
+    let modified = metadata.modified().ok()?;
+    let micros = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros();
+    Some(ObjectMeta {
+        location,
+        last_modified: modified.into(),
+        size,
+        e_tag: Some(format!("\"{inode:x}-{micros:x}-{size:x}\"")),
+        version: None,
+    })
 }
 
 /// The bytes of `ranges` of the file at `path`, or `None` if they could not all be read. With
@@ -253,6 +316,9 @@ impl ObjectStore for LocalFiles {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        if let Some(result) = self.get_cached(location, &options) {
+            return Ok(result);
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -531,6 +597,58 @@ mod tests {
         let path = dir.join("data.bin");
         std::fs::write(&path, content).unwrap();
         Path::from_filesystem_path(&path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn one_small_range_is_what_the_local_file_system_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let content: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
+        let location = file(dir.path(), &content);
+        let files = LocalFiles::new();
+        let size = content.len() as u64;
+        let in_place = |result: &GetResult| matches!(result.payload, GetResultPayload::Stream(_));
+        for (range, small) in [
+            (GetRange::Bounded(5..5000), true),
+            (GetRange::Bounded(size - 10..size + 10), true),
+            (GetRange::Suffix(32 << 10), true),
+            (GetRange::Offset(size - 7), true),
+            (GetRange::Bounded(0..READ_IN_PLACE + 1), false),
+            (GetRange::Offset(1), false),
+            (GetRange::Suffix(size), false),
+        ] {
+            let options = GetOptions::new().with_range(Some(range.clone()));
+            let got = files.get_opts(&location, options.clone()).await.unwrap();
+            let expected = files.inner.get_opts(&location, options).await.unwrap();
+            // A file system may not support reads that never wait.
+            #[cfg(target_os = "linux")]
+            if files.read_cached(&location, &[0..1]).is_some() {
+                assert_eq!(in_place(&got), small, "{range:?}");
+            }
+            assert!(small || !in_place(&got), "{range:?}");
+            assert_eq!(got.meta, expected.meta);
+            assert_eq!(got.range, expected.range);
+            let (got, expected) = (got.bytes().await.unwrap(), expected.bytes().await.unwrap());
+            assert_eq!(got, expected, "{range:?}");
+        }
+
+        // Errors and conditions are the local file system's.
+        let past = GetOptions::new().with_range(Some(GetRange::Bounded(size..size + 1)));
+        assert!(files.get_opts(&location, past).await.is_err());
+        let missing = Path::parse(format!("{location}-missing")).unwrap();
+        let range = GetOptions::new().with_range(Some(GetRange::Bounded(0..1)));
+        for (location, options) in [
+            (&missing, range.clone()),
+            (
+                &Path::from_filesystem_path(dir.path()).unwrap(),
+                range.clone(),
+            ),
+        ] {
+            let error = files.get_opts(location, options).await.unwrap_err();
+            assert!(matches!(error, object_store::Error::NotFound { .. }));
+        }
+        let changed = range.with_if_match(Some("other"));
+        let error = files.get_opts(&location, changed).await.unwrap_err();
+        assert!(matches!(error, object_store::Error::Precondition { .. }));
     }
 
     #[tokio::test]

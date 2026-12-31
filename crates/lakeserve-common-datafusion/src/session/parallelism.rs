@@ -94,20 +94,20 @@ pub fn planning_state(mut state: SessionState) -> SessionState {
         state.config_mut().options_mut().execution.target_partitions =
             sizing.plan_partitions(sizing.default_class());
     }
-    if let Some(memory) = topology
-        .as_ref()
-        .and_then(|topology| topology.least_memory(topology.default_class()))
-    {
+    if let Some(topology) = &topology {
+        let memory = topology.least_memory(topology.default_class());
         let options = state.config_mut().options_mut();
-        let partitions = options.execution.target_partitions.max(1) as u64;
+        let partitions = options.execution.target_partitions.max(1);
         options.extensions.insert(PlanResources {
-            memory_per_partition: Some(memory / partitions),
+            memory_per_partition: memory.map(|memory| memory / partitions as u64),
+            local_cores: (topology.deployment() == Deployment::SingleProcess)
+                .then(|| next_local_share(topology, partitions)),
         });
     }
-    // Take the load and memory decision once on the query's planning state. Later queries in this
-    // session can use the parallel distinct merge again when the local executor is idle.
-    // scope: the distinct merge's guard weighs this process's load and memory, which run the
-    // query only without a mesh.
+    // Take the memory decision once on the query's planning state. Later queries in this session
+    // can use the parallel distinct merge again when memory is free.
+    // scope: the distinct merge's guard weighs this process's memory, which runs the query only
+    // without a mesh.
     if state
         .config()
         .get_extension::<AutoDistinctRewrite>()
@@ -115,10 +115,7 @@ pub fn planning_state(mut state: SessionState) -> SessionState {
         && topology
             .as_ref()
             .is_none_or(|topology| topology.deployment() == Deployment::SingleProcess)
-        && (topology
-            .as_ref()
-            .is_some_and(|topology| topology.running_here > 0)
-            || distinct_merge_may_spill(&state))
+        && distinct_merge_may_spill(&state)
     {
         state
             .config_mut()
@@ -238,25 +235,39 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_local_executor_keeps_scalar_distinct_states_only_in_automatic_mode() {
-        let scope = Arc::new(AutoDistinctRewrite::new(Deployment::SingleProcess));
-        let config = SessionConfig::new()
-            .with_extension(Arc::clone(&scope))
-            .with_extension(Arc::new(JobService::new(Box::new(Runner {
-                workers: vec![],
-                busy: true,
-            }))));
-        let state = SessionStateBuilder::new().with_config(config).build();
+    fn short_memory_keeps_scalar_distinct_states_only_in_automatic_mode() -> Result<()> {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
         let enabled = |state: &SessionState| {
             state
                 .config_options()
                 .optimizer
                 .enable_single_distinct_to_group_by
         };
-        assert!(!enabled(&planning_state(state.clone())));
-        assert!(enabled(&state));
-        scope.record_set(true);
-        assert!(enabled(&planning_state(state)));
+        for (memory, fits) in [(1 << 30, true), (64 << 20, false)] {
+            let scope = Arc::new(AutoDistinctRewrite::new(Deployment::SingleProcess));
+            // A query that runs beside this one leaves the decision to the memory.
+            let config = SessionConfig::new()
+                .with_target_partitions(4)
+                .with_extension(Arc::clone(&scope))
+                .with_extension(Arc::new(JobService::new(Box::new(Runner {
+                    workers: vec![],
+                    busy: true,
+                }))));
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(memory)))
+                .build_arc()?;
+            let state = SessionStateBuilder::new()
+                .with_config(config)
+                .with_runtime_env(runtime)
+                .build();
+            assert_eq!(enabled(&planning_state(state.clone())), fits);
+            assert!(enabled(&state));
+            scope.record_set(true);
+            assert!(enabled(&planning_state(state)));
+        }
+        Ok(())
     }
 
     #[test]

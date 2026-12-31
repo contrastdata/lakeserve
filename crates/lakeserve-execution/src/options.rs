@@ -129,7 +129,8 @@ config_namespace! {
         pub spread_by_cost: bool, default = true
         /// Whether workers read the blocks of file ranges that other workers own from those
         /// workers' block caches rather than from object storage, so that each range is fetched
-        /// and cached once in the cluster, on its owner.
+        /// and cached once in the cluster, on its owner. Whether they read the footers of files
+        /// they have not read from the coordinator that planned with them, as well.
         pub peer_cache_reads: bool, default = true
         /// The most bytes a stage may decode in scans that every worker of it reads whole.
         pub replicated_scan_max_size: u64, default = 2 << 30

@@ -619,6 +619,52 @@ async fn files_roll_after_whole_batches() {
 }
 
 #[tokio::test]
+async fn a_known_short_tail_stays_in_the_last_file() {
+    for (limit, expected) in [
+        (Some(10001), vec![(None, 5000), (None, 5001)]),
+        (Some(11000), vec![(None, 1), (None, 5000), (None, 5000)]),
+        (None, vec![(None, 1), (None, 5000), (None, 5000)]),
+    ] {
+        let mut writer = writer(1, false, true);
+        writer.config.max_rows = limit;
+        for rows in [0..5000, 5000..10000, 10000..10001] {
+            writer.write(&batch(rows, |_| 0)).await.unwrap();
+        }
+        let store = Arc::clone(&writer.store);
+        let (written, _) = writer.close().await.unwrap();
+        assert_eq!(files(&written), expected);
+        for file in &written {
+            assert_eq!(row_groups(&store, file).await.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_short_tail_still_respects_partition_and_row_group_limits() {
+    let mut clustered = writer(1, true, false);
+    clustered.config.max_rows = Some(5001);
+    clustered.write(&batch(0..5000, |_| 1)).await.unwrap();
+    clustered.write(&batch(5000..5001, |_| 2)).await.unwrap();
+    assert_eq!(
+        files(&clustered.close().await.unwrap().0),
+        [(Some(1), 5000), (Some(2), 1)]
+    );
+
+    let mut writer = writer(1, false, true);
+    writer.config.max_rows = Some(5001);
+    writer.config.writer_properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(5000))
+        .build();
+    let store = Arc::clone(&writer.store);
+    writer.write(&batch(0..5000, |_| 0)).await.unwrap();
+    writer.write(&batch(5000..5001, |_| 0)).await.unwrap();
+    let (written, _) = writer.close().await.unwrap();
+    assert_eq!(files(&written), [(None, 5001)]);
+    let groups = row_groups(&store, &written[0]).await;
+    assert_eq!(groups.iter().map(|g| g.0).collect::<Vec<_>>(), [5000, 1]);
+}
+
+#[tokio::test]
 async fn small_files_of_values_that_compress_well_reach_their_target_size() {
     const TARGET: u64 = 256 << 10;
     let properties = WriterProperties::builder()

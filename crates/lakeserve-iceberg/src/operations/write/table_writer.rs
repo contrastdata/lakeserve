@@ -154,6 +154,8 @@ pub struct IcebergTableWriter {
     lookup_dictionary: Vec<String>,
     narrow_column_pages: bool,
     writes: u64,
+    /// Rows consumed by this writer across partitions and rolled files.
+    rows_written: u64,
     stats: WriterStats,
     /// The spec's non-void fields with the input columns of their values, once seen.
     partition_columns: Option<Vec<(usize, usize)>>,
@@ -184,6 +186,7 @@ impl IcebergTableWriter {
             lookup_dictionary: Vec::new(),
             narrow_column_pages: false,
             writes: 0,
+            rows_written: 0,
             stats: WriterStats::default(),
             partition_columns: None,
             converter: None,
@@ -530,6 +533,8 @@ impl IcebergTableWriter {
                 },
             )
         };
+        let rows = batch.num_rows() as u64;
+        self.rows_written = self.rows_written.saturating_add(rows);
         self.writes += 1;
         partition.last_used = self.writes;
         partition.state = self
@@ -537,10 +542,20 @@ impl IcebergTableWriter {
             .await
             .map_err(DataFusionError::Execution)?;
         let target = self.config.target_file_size_bytes;
+        // A sorted merge can end a batch a few rows short of the end of
+        // the input. Avoid rolling the file or its last row group just for
+        // those rows. Row group limits, partition changes and memory pressure
+        // still close them as usual.
+        let short_tail = self
+            .config
+            .max_rows
+            .is_some_and(|max| max > self.rows_written && max - self.rows_written <= rows / 10);
         let full = match &mut partition.state {
             PartitionWriterState::Open { writer, .. }
-                if writer.expected_size() >= target
-                    || writer.in_progress_size() as u64 >= target.max(MIN_CALIBRATED_ROW_GROUP) =>
+                if !short_tail
+                    && (writer.expected_size() >= target
+                        || writer.in_progress_size() as u64
+                            >= target.max(MIN_CALIBRATED_ROW_GROUP)) =>
             {
                 // The row group in progress is written once it seems to fill the file, or once
                 // its estimate is too large to say how it compresses, its pages being compressed

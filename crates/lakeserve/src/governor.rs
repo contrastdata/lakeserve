@@ -51,6 +51,9 @@ const ROOMY_SHARE: usize = 3;
 /// A refusal measures the slack again at most this often: measuring returns freed memory to the
 /// OS first, which takes the allocator's locks.
 const REMEASURE_EVERY: Duration = Duration::from_millis(50);
+/// How long threads may take to hand over the empty pages of their heaps once a return of freed
+/// memory asks for them: they do between two polls of their tasks. The next return takes these.
+const HAND_OVER_WITHIN: Duration = Duration::from_millis(250);
 /// Refusals of operators that cannot spill are logged at most this often.
 const REPORT_EVERY: Duration = Duration::from_secs(1);
 /// The slack falls only by what the process freed within this long: how far its anonymous
@@ -181,9 +184,12 @@ struct Shared {
     /// What the process holds beyond what the allocator counts, as last measured.
     slack: AtomicUsize,
     /// The least slack measured since freed memory last went back to the OS, or since the first
-    /// measurement. What the slack has beyond it was freed since, and waits for allocations to
-    /// reuse it or for the next return.
+    /// measurement, and no more than returns shortly before left. What the slack has beyond it
+    /// was freed since, and waits for allocations to reuse it or for the next return.
     kept_slack: AtomicUsize,
+    /// The slack that returns of freed memory left, oldest first: those within
+    /// [`HAND_OVER_WITHIN`] and the last one before.
+    returned: Mutex<VecDeque<(Instant, usize)>>,
     /// The process's anonymous memory as measured within [`SLACK_MEMORY`], oldest first.
     recent: Mutex<VecDeque<(Instant, usize)>>,
     /// The room queries leave decoded metadata, as last measured.
@@ -221,6 +227,7 @@ impl Shared {
             resizing: Mutex::new(()),
             slack: AtomicUsize::new(0),
             kept_slack: AtomicUsize::new(usize::MAX),
+            returned: Mutex::new(VecDeque::new()),
             recent: Mutex::new(VecDeque::new()),
             metadata_room: AtomicUsize::new(metadata_room),
             pressure: AtomicBool::new(false),
@@ -416,12 +423,27 @@ impl Shared {
         Some(memory)
     }
 
-    /// Measures the process once freed memory went back to the OS: the slack left is none that
-    /// was freed.
+    /// Measures the process once freed memory went back to the OS.
+    ///
+    /// The slack left is none that was freed, except what lies in the heaps of other threads. A
+    /// query that frees gigabytes on all its threads and allocates again would be refused for
+    /// what it just gave back, and spill. So the slack counts as kept only once a later return
+    /// finds it too.
     fn measure_returned(&self) -> Option<ProcessMemory> {
         let memory = self.measure();
+        let slack = self.slack.load(Ordering::Relaxed);
+        let now = Instant::now();
+        let mut returned = self.returned.lock().unwrap_or_else(|e| e.into_inner());
+        while returned
+            .get(1)
+            .is_some_and(|(at, _)| now.duration_since(*at) >= HAND_OVER_WITHIN)
+        {
+            returned.pop_front();
+        }
+        returned.push_back((now, slack));
+        let kept = returned.iter().map(|(_, slack)| *slack).min();
         self.kept_slack
-            .store(self.slack.load(Ordering::Relaxed), Ordering::Relaxed);
+            .store(kept.unwrap_or(slack), Ordering::Relaxed);
         memory
     }
 

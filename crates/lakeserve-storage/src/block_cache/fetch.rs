@@ -14,6 +14,7 @@
 //! the blocks it covers, and of the block after them, come in the requests for those blocks.
 
 use std::collections::hash_map::Entry;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -235,14 +236,17 @@ impl BlockCacheObjectStore {
         let permits = (bytes.div_ceil(SLICE_SIZE) as usize)
             .min(self.cache.fetch_concurrency * PERMITS_PER_BLOCK) as u32;
         let mut tier = Tier::Store;
-        if let Some(read) = self.peer_read(location, object, &run, bytes) {
-            let start = run[0].start();
+        let start = run[0].start();
+        let slices = (run.iter()).any(|claimed| claimed.unit == Unit::Slice);
+        if let Some(read) = self.peer_read(location, object, start..start + bytes, slices) {
             let keep = read.keep;
             match self
-                .fetch_from_peer(location, object, start, bytes, permits, read.answer)
+                .fetch_from_peer(location, object, start, bytes, permits, read.answer, slices)
                 .await
             {
-                Ok(fetched) => return self.deliver(files, object, run, fetched, keep),
+                Ok((fetched, tier, _)) => {
+                    return self.deliver(files, object, run, (fetched, tier), keep);
+                }
                 Err(reason) if !keep => tier = reason,
                 Err(_) => {}
             }
@@ -252,7 +256,6 @@ impl BlockCacheObjectStore {
             Err(e) => return fail(run, cache_error(e)),
         };
         let begun = Instant::now();
-        let start = run[0].start();
         let options = GetOptions {
             range: Some(GetRange::Bounded(start..start + bytes)),
             if_match: object.meta.e_tag.clone(),
@@ -299,23 +302,22 @@ impl BlockCacheObjectStore {
         self.cache.io.delivered(bytes, Instant::now());
     }
 
-    /// The read of the units of `run`, `bytes` from the first, from the server that owns them, if
-    /// reads through this store may take blocks from peers and another server is known to own
-    /// them. Metadata can also come from a previous reader on a cache hit.
-    fn peer_read(
+    /// The read of the units of `range` from the server that owns them, if reads through this
+    /// store may take blocks from peers and another server is known to own them; of `slices`, of
+    /// metadata, from one that read the file before, on a cache hit.
+    pub(super) fn peer_read(
         &self,
         location: &Path,
         object: &Object,
-        run: &[Claimed],
-        bytes: u64,
+        range: Range<u64>,
+        slices: bool,
     ) -> Option<PeerReply> {
         if !self.peers {
             return None;
         }
         let peers = self.cache.peers.get()?;
         let size = object.meta.size;
-        let start = run.first()?.start();
-        let end = (start + bytes).min(size);
+        let (start, end) = (range.start, range.end.min(size));
         if start >= end {
             return None;
         }
@@ -329,20 +331,21 @@ impl BlockCacheObjectStore {
             range: start..end,
             budget: Some(budget),
         };
-        if run.iter().any(|claimed| claimed.unit == Unit::Slice) {
+        if slices {
             peers.read_slice(read)
         } else {
             peers.read(read)
         }
     }
 
-    /// The `bytes` from `start` of `object` that `read` takes from a peer, holding `permits` of
-    /// the reads from peers in flight. A read the peer is late with also asks the store, and takes
-    /// whichever answers first: late to answer at all past a store request's first byte; late with
-    /// bytes it holds past a store request's time; and with bytes it fetches from the store itself
-    /// past two such requests' time. The fallback tier if both failed, or the peer failed first, for the run
-    /// to be fetched from the store.
-    async fn fetch_from_peer(
+    /// The `bytes` from `start` of `object`, of `slices` of small reads or of data, that `read`
+    /// takes from a peer, holding `permits` of the reads from peers in flight, and the entity tag
+    /// that whichever answered gave of them. A read the peer is late with also asks the store, and
+    /// takes whichever answers first: late to answer at all past a store request's first byte; late
+    /// with bytes it holds past a store request's time; and with bytes it fetches from the store
+    /// itself past two such requests' time. The fallback tier if both failed, or the peer failed
+    /// first, for the run to be fetched from the store.
+    pub(super) async fn fetch_from_peer(
         &self,
         location: &Path,
         object: &Arc<Object>,
@@ -350,7 +353,8 @@ impl BlockCacheObjectStore {
         bytes: u64,
         permits: u32,
         mut read: BoxFuture<'static, Result<peers::PeerAnswer, PeerReadError>>,
-    ) -> Result<(Bytes, Tier), Tier> {
+        slices: bool,
+    ) -> Result<(Bytes, Tier, Option<String>), Tier> {
         let counters = &self.cache.peer;
         let _permits = self
             .cache
@@ -359,10 +363,12 @@ impl BlockCacheObjectStore {
             .await
             .map_err(|_| Tier::Store)?;
         PeerCounters::add(&counters.reads, 1);
+        PeerCounters::add(&counters.slice_reads, u64::from(slices));
         let expected = (start + bytes).min(object.meta.size) - start;
         let begun = tokio::time::Instant::now();
-        let answered = |result: Result<(Bytes, Tier), PeerReadError>| match result {
-            Ok((fetched, tier)) if fetched.len() as u64 == expected => {
+        type Answered = (Bytes, Tier, Option<String>);
+        let answered = |result: Result<Answered, PeerReadError>| match result {
+            Ok((fetched, tier, e_tag)) if fetched.len() as u64 == expected => {
                 PeerCounters::add(&counters.read_bytes, expected);
                 if matches!(tier, Tier::PeerFetching) {
                     PeerCounters::add(&counters.fetching_reads, 1);
@@ -372,9 +378,9 @@ impl BlockCacheObjectStore {
                         begun.elapsed().as_micros() as u64,
                     );
                 }
-                Ok((fetched, tier))
+                Ok((fetched, tier, e_tag))
             }
-            Ok((fetched, _)) => {
+            Ok((fetched, ..)) => {
                 log::debug!(
                     "a peer answered {} bytes of {location} from {start}, not {expected}",
                     fetched.len()
@@ -410,7 +416,7 @@ impl BlockCacheObjectStore {
             } else {
                 Tier::PeerFetching
             };
-            answer.bytes.await.map(|bytes| (bytes, tier))
+            answer.bytes.await.map(|bytes| (bytes, tier, answer.e_tag))
         };
         let (mut body, wait, held) =
             match tokio::time::timeout(peers::store_first_byte(median), &mut read).await {
@@ -428,7 +434,11 @@ impl BlockCacheObjectStore {
         if let Ok(result) = tokio::time::timeout_at(deadline, &mut body).await {
             let fetched = answered(result);
             // The time of reads the owner held, which a peer read takes from its cache alone.
-            if held && fetched.is_ok() {
+            // Placement prices reads of data by it, which small reads of slices would make look
+            // slow: they are counted apart.
+            if held && fetched.is_ok() && slices {
+                PeerCounters::add(&counters.slice_held_reads, 1);
+            } else if held && fetched.is_ok() {
                 PeerCounters::add(&counters.held_reads, 1);
                 PeerCounters::add(&counters.held_read_bytes, expected);
                 PeerCounters::add(
@@ -443,12 +453,12 @@ impl BlockCacheObjectStore {
         tokio::select! {
             result = &mut body => match answered(result) {
                 Ok(fetched) => Ok(fetched),
-                Err(tier) => store.await.map(|bytes|(bytes,tier)).map_err(|_|tier),
+                Err(tier) => store.await.map(|(bytes, e_tag)| (bytes, tier, e_tag)).map_err(|_| tier),
             },
             result = &mut store => match result {
-                Ok(fetched) => {
+                Ok((fetched, e_tag)) => {
                     PeerCounters::add(&counters.store_won, 1);
-                    Ok((fetched,Tier::Store))
+                    Ok((fetched, Tier::Store, e_tag))
                 }
                 // The owner has as long again as it had, then the read is left to the store.
                 Err(_) => match tokio::time::timeout(wait.max(store_time), body).await {
@@ -459,14 +469,15 @@ impl BlockCacheObjectStore {
         }
     }
 
-    /// The `bytes` from `start` of `object` in one request to the store, whole.
+    /// The `bytes` from `start` of `object` in one request to the store, whole, and the entity
+    /// tag it gave.
     async fn fetch_whole(
         &self,
         location: &Path,
         object: &Arc<Object>,
         start: u64,
         bytes: u64,
-    ) -> Result<Bytes, object_store::Error> {
+    ) -> Result<(Bytes, Option<String>), object_store::Error> {
         let permits = (bytes.div_ceil(SLICE_SIZE) as usize)
             .min(self.cache.fetch_concurrency * PERMITS_PER_BLOCK) as u32;
         let _permits = (self.cache.fetches.acquire_many(permits).await).map_err(cache_error)?;
@@ -485,9 +496,10 @@ impl BlockCacheObjectStore {
         };
         self.cache.io.latency(begun.elapsed(), Instant::now());
         self.checked(location, Some(object), &result.meta)?;
+        let e_tag = result.meta.e_tag.clone();
         let fetched = result.bytes().await?;
         self.cache.io.delivered(bytes, Instant::now());
-        Ok(fetched)
+        Ok((fetched, e_tag))
     }
 
     /// Hands the units of `run` their parts of `fetched`, which starts where the run does and

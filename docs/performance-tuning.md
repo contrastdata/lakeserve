@@ -183,6 +183,12 @@ worker opened the file. When an owner first scans a file whose columns it served
 can ask that reader for cached slices such as the footer. The reader declines a miss
 immediately, so the owner can fetch it directly.
 
+A worker that opens a file for the first time, which no worker is known to have read, asks the
+coordinator that planned the scan for the footer, over connections of their own to its mesh port.
+The coordinator answers with what planning left in its disk block cache and never fetches for a
+worker: what it does not hold, or does not send in time, comes from object storage. It is not
+asked for files of a store that the query reads with credentials of its own.
+
 An owner that would make a read wait, because it neither holds the bytes nor can start fetching
 them at once, or because it serves as many peers' reads as it may, declines it, and the worker
 fetches the bytes from object storage itself without waiting. Otherwise a read is due as soon as

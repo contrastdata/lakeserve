@@ -265,6 +265,15 @@ impl IcebergScan {
             })
             .collect::<Result<_>>()?;
         if limit.is_none() {
+            if snapshot_files
+                .overlap
+                .observe(self, &predicates, &planned.tasks)
+            {
+                cache.overlapping.insert(
+                    crate::io::absolute_location(&table_url, snapshot.manifest_list()),
+                    Arc::downgrade(&snapshot_files),
+                );
+            }
             self.keep_planned_value_rows(
                 filters,
                 &pruning_filters,

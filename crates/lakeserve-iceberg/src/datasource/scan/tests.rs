@@ -261,7 +261,7 @@ async fn commit_files(
             Some(1),
             None,
             ManifestMetadata::new(
-                Arc::new(scan.schema.clone()),
+                Arc::clone(&scan.schema),
                 0,
                 spec.clone(),
                 FormatVersion::V2,

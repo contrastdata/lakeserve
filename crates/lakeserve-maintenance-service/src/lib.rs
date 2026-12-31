@@ -32,7 +32,7 @@ use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_iceberg::OrphanSweepStats;
 use lakeserve_iceberg::catalog_tables::{MaintenanceTarget, list_iceberg_tables};
-use lakeserve_iceberg::file_counts::FileCounts;
+use lakeserve_iceberg::file_counts::{FileCounts, recluster};
 use lakeserve_iceberg::utils::snapshot_id::GeneratedSnapshotIds;
 use lakeserve_maintenance::{
     Action, Backlog, InsertPressure, LastRuns, Policy, PressureLevel, TableFileCounts, plan,
@@ -133,6 +133,13 @@ pub struct Counters {
 }
 
 impl Counters {
+    fn compacted(&self, files: usize, bytes: u64) {
+        self.compacted_files
+            .fetch_add(files as u64, Ordering::Relaxed);
+        self.compacted_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.compactions.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The counters as `(name, help, value)`.
     pub fn described(&self) -> Vec<(&'static str, &'static str, u64)> {
         let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
@@ -641,7 +648,12 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
             .iter()
             .take_while(|snapshot| Some(snapshot.id) != last_seen)
             .any(|snapshot| !own.contains(snapshot.id));
-    let planned = plan(&counts, &policy, now, &last_runs);
+    let mut planned = plan(&counts, &policy, now, &last_runs);
+    if planned.actions.is_empty()
+        && let Some(action) = recluster(&ctx, &counts, &policy, now)
+    {
+        planned.actions.push(action);
+    }
     {
         let mut tables = shared.lock();
         if let Some(state) = tables.get_mut(name) {
@@ -653,8 +665,8 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
     let Some(action) = planned.actions.into_iter().next() else {
         return Outcome::Idle { changed };
     };
-    // Do not let an orphan check take a maintenance slot while another table needs compaction.
-    if matches!(action, Action::RemoveOrphanFiles) {
+    // Do not let optional work take a maintenance slot while another table needs compaction.
+    if matches!(action, Action::RemoveOrphanFiles | Action::Recluster { .. }) {
         let compaction_waiting = shared.lock().iter().any(|(other_name, other)| {
             other_name.as_slice() != name
                 && !other.busy
@@ -713,7 +725,7 @@ fn finish(
             Action::ExpireSnapshots { .. } => state.last_runs.expire_ms = Some(finished),
             Action::ComputeStats => state.last_runs.stats_ms = Some(finished),
             Action::RemoveDeletes { .. } => state.last_runs.deletes_ms = Some(finished),
-            Action::Compact { .. } => {}
+            Action::Compact { .. } | Action::Recluster { .. } => {}
         }
     }
     let rows = match result {
@@ -724,13 +736,15 @@ fn finish(
     let counters = &shared.counters;
     let (counter, count) = match action {
         Action::Compact { runs } => {
-            let files: usize = runs.iter().map(|run| run.paths.len()).sum();
-            let bytes: u64 = runs.iter().map(|run| run.bytes).sum();
-            counters
-                .compacted_files
-                .fetch_add(files as u64, Ordering::Relaxed);
-            counters.compacted_bytes.fetch_add(bytes, Ordering::Relaxed);
-            (&counters.compactions, 1)
+            counters.compacted(
+                runs.iter().map(|run| run.paths.len()).sum(),
+                runs.iter().map(|run| run.bytes).sum(),
+            );
+            return Outcome::Acted;
+        }
+        Action::Recluster { paths, bytes } => {
+            counters.compacted(paths.len(), bytes);
+            return Outcome::Acted;
         }
         Action::RemoveDeletes { .. } => (&counters.delete_rewrites, 1),
         Action::ExpireSnapshots { .. } => (&counters.expiries, 1),

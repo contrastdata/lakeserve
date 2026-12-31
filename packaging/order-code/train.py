@@ -6,8 +6,7 @@ Usage: train.py BINARY DATA   (from the repository root, by a Python with duckdb
 DATA is a directory of TPC-H tables as TABLE.parquet, as tpchgen-cli writes them, and of the larger
 large/lineitem and large/orders in several files each. The workload is TPC-H, a few statements of
 every other kind, and the common operations on a column of every type, in files that the server
-wrote and in one of another program. It has no query of ClickBench, which releases are measured
-with.
+wrote and in one of another program.
 """
 
 import json

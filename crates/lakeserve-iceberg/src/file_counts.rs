@@ -17,14 +17,15 @@ use std::time::Instant;
 use datafusion::prelude::SessionContext;
 use datafusion_common::Result;
 use lakeserve_maintenance::{
-    DataFileInfo, PartitionId, Policy, SnapshotInfo, StatisticsState, TableFileCounts,
-    is_maintained,
+    DataFileInfo, PartitionId, Policy, SnapshotInfo, SortedSnapshot, StatisticsState,
+    TableFileCounts, is_maintained,
 };
 use moka::sync::Cache;
 use uuid::Uuid;
 
 use crate::cache::IcebergMetadataCacheOptions;
 use crate::catalog_tables::load_iceberg_table;
+pub use crate::datasource::scan::clustering::recluster;
 use crate::io::{StoreContext, load_manifest, load_manifest_list_with_version};
 use crate::operations::statistics_file::{statistics_entry, unreflected_rows};
 use crate::spec::delete_index::PartitionKeys;
@@ -245,6 +246,22 @@ async fn count(
         }
     }
     describe(&mut counts, metadata, name, uuid, &policy);
+    if counts.maintained
+        && policy.recluster
+        && let Some(snapshot) = metadata.current_snapshot()
+        && let Some(order_id) = metadata.default_sort_order_id
+        && let Some(field_id) = crate::datasource::scan::clustering::leading_field(metadata)
+    {
+        counts.clustering = Some(SortedSnapshot {
+            manifest_list: crate::io::absolute_location(
+                table.table_url(),
+                snapshot.manifest_list(),
+            ),
+            order_id,
+            field_id,
+            spec_id: metadata.default_spec_id,
+        });
+    }
     Ok(counts)
 }
 

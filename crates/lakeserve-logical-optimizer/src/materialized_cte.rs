@@ -33,12 +33,12 @@
 //!
 //! [`shared_subplans`]: https://github.com/contrastdata/lakeserve/blob/main/crates/lakeserve-execution/src/shared_subplans.rs
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, Result};
+use datafusion::common::{Column, HashMap, Result};
 use datafusion::logical_expr::expr_rewriter::replace_col;
 use datafusion::logical_expr::utils::{conjunction, disjunction, split_conjunction};
 use datafusion::logical_expr::{

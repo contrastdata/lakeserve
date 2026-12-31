@@ -19,12 +19,13 @@ mod policy;
 mod pressure;
 
 pub use counts::{
-    DataFileInfo, PartitionFiles, PartitionId, SnapshotInfo, StatisticsState, TableFileCounts,
+    DataFileInfo, PartitionFiles, PartitionId, SnapshotInfo, SortedSnapshot, StatisticsState,
+    TableFileCounts,
 };
 pub use plan::{Action, Backlog, LastRuns, Plan, plan};
 pub use policy::{
     GC_ENABLED, MAINTAINED_PROPERTY, MAX_SNAPSHOT_AGE_MS, MIN_SNAPSHOTS_TO_KEEP, Policy,
-    TARGET_FILE_SIZE, is_maintained,
+    RECLUSTER_PROPERTY, TARGET_FILE_SIZE, is_maintained,
 };
 pub use pressure::{InsertPressure, PressureLevel, insert_pressure, partition_pressure};
 

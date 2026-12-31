@@ -1026,14 +1026,17 @@ impl Matches {
             return None;
         }
         let mut ranges: Vec<Range<usize>> = Vec::new();
-        let mut mask: Option<RowBits> = None;
         // Two runs (skip and select) per isolated position. Amortize the
         // bitmap allocation on small files and cap sparse run growth.
         let threshold = (self.rows / (16 * size_of::<parquet::arrow::arrow_reader::RowSelector>()))
             .clamp(32, 4096);
+        // A long list most likely ends as a bitmap, which takes its rows
+        // faster than runs do. Count its runs once it is complete.
+        let long = info.doc_freq as usize >= 4 * threshold;
+        let mut mask = long.then(|| RowBits::new(self.rows));
         let decode = visit_postings(&self.reader.reader, &info, self.rows, |docs| {
             if let Some(bits) = &mut mask {
-                bits.set(docs);
+                bits.append(docs);
                 return;
             }
             for (i, &doc) in docs.iter().enumerate() {
@@ -1047,7 +1050,7 @@ impl Matches {
                     for run in std::mem::take(&mut ranges) {
                         bits.set_run(run);
                     }
-                    bits.set(&docs[i..]);
+                    bits.append(&docs[i..]);
                     mask = Some(bits);
                     return;
                 } else {
@@ -1059,6 +1062,11 @@ impl Matches {
             .with_postings(info.postings_range.clone(), None, decode)
             .await?;
         Some(match mask {
+            Some(bits) if long && bits.runs() <= threshold => {
+                let runs = bits.finish();
+                let runs = runs.set_slices().map(|(start, end)| start..end);
+                RowSelection::from_consecutive_ranges(runs, self.rows)
+            }
             Some(bits) => RowSelection::from_boolean_buffer(bits.finish()),
             None => RowSelection::from_consecutive_ranges(ranges.into_iter(), self.rows),
         })
@@ -1139,6 +1147,43 @@ impl RowBits {
         }
     }
 
+    /// As [`Self::set`], for `docs` after every row set before.
+    fn append(&mut self, docs: &[u32]) {
+        let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {
+            return;
+        };
+        if (last - first) as usize == docs.len() - 1 {
+            return self.set_run(first as usize..last as usize + 1);
+        }
+        let base = (first / 64) as usize;
+        let words = &mut self.words[base..=(last / 64) as usize];
+        // The words after the current one are still zero, so none has to be read. Adding to a
+        // word in memory would wait for the write of the row before, often to the same word.
+        let mut word = words[0];
+        let mut at = 0;
+        for &doc in docs {
+            let next = (doc / 64) as usize - base;
+            // Without a branch, as rows share a word unpredictably.
+            word &= u64::from(next == at).wrapping_neg();
+            word |= 1 << (doc % 64);
+            at = next;
+            if let Some(slot) = words.get_mut(next) {
+                *slot = word;
+            }
+        }
+    }
+
+    /// The number of runs of consecutive rows.
+    fn runs(&self) -> usize {
+        let mut before = 0;
+        let starts = self.words.iter().map(|&word| {
+            let starts = word & !(word << 1 | before);
+            before = word >> 63;
+            starts.count_ones() as usize
+        });
+        starts.sum()
+    }
+
     fn finish(self) -> BooleanBuffer {
         BooleanBuffer::new(Buffer::from_vec(self.words), 0, self.rows)
     }
@@ -1215,6 +1260,33 @@ mod tests {
             let bits = bits.finish();
             assert_eq!(bits.len(), rows);
             assert_eq!(bits.set_indices_u32().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn appended_blocks_set_the_same_bits() {
+        let mut state = 7u32;
+        for gap in [1, 2, 3, 20, 63, 64, 65, 400] {
+            let mut row = 0;
+            let docs: Vec<u32> = std::iter::from_fn(|| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                row += 1 + (state >> 16) % gap;
+                (row < 10_000).then_some(row)
+            })
+            .collect();
+            // Blocks that end within a word, and a last one of any length.
+            for block in [1, 5, 128] {
+                let (mut set, mut appended) = (RowBits::new(10_000), RowBits::new(10_000));
+                for docs in docs.chunks(block) {
+                    set.set(docs);
+                    appended.append(docs);
+                }
+                let runs = appended.runs();
+                let appended = appended.finish();
+                assert_eq!(runs, appended.set_slices().count());
+                assert_eq!(appended, set.finish(), "gap {gap}, block {block}");
+                assert_eq!(appended.set_indices_u32().collect::<Vec<_>>(), docs);
+            }
         }
     }
 

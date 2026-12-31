@@ -779,6 +779,7 @@ mod tests {
         let mut planned = ConfigOptions::new();
         planned.extensions.insert(PlanResources {
             memory_per_partition: Some(1),
+            local_cores: Some(1),
         });
         assert_eq!(fingerprint_salt(&planned), expected);
     }

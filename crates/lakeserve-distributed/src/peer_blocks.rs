@@ -8,8 +8,15 @@
 //! their owners rather than from object storage. An owner reads them through its own cache,
 //! fetching what it does not hold once, so each block is fetched and cached once in the cluster.
 //! The directory forgets everything when the workers change, as ranges then change owners.
+//!
+//! The coordinator that planned a scan read the footers of its files, and holds them in slices of
+//! its own block cache. The directory also keeps which coordinator planned the scans of a file, and
+//! the worker's first read of a footer asks that coordinator for it, over connections apart from
+//! the one it is registered on, unless a worker is known to have read the file. A coordinator says
+//! whether it serves slices when a worker registers. It answers with what it holds of them alone:
+//! it owns no ranges, and fetches nothing for a worker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::ops::Range;
@@ -18,12 +25,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::datasource::listing::PartitionedFile;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::physical_plan::ExecutionPlan;
 use futures::FutureExt;
 use lakeserve_common::storage_credentials::store_scope;
+use lakeserve_common_datafusion::scan::{is_scoped_store_url, parquet_scan};
 use lakeserve_mesh::proto::{BlockRead, ErrorMessage, OwnedRange, Peer};
-use lakeserve_mesh::{Frame, FrameKind, MeshResult, SendMeter, StreamSender};
+use lakeserve_mesh::{BlockReadSink, Frame, FrameKind, MeshResult, SendMeter, StreamSender};
 use lakeserve_storage::{
     BlockCache, BlockCacheObjectStore, PeerAnswer, PeerDeclined, PeerNotHeld, PeerRead,
     PeerReadError, PeerReads, PeerReply, PeerStatus,
@@ -33,6 +44,7 @@ use prost::Message;
 use tokio::runtime::Handle;
 
 use crate::peers::Peers;
+use crate::planner::peer_readable;
 
 /// The most ranges the directory keeps: past it, it forgets the older half (two generations, as
 /// [`crate::locality::ReadLocality`] keeps its readers).
@@ -72,12 +84,23 @@ struct Directory {
     workers: u64,
     /// Where each worker is reached, by id.
     addresses: HashMap<Arc<str>, Arc<str>>,
-    /// The owned ranges of each object, by its store's scope and location, as the block cache
-    /// keys objects, in two generations.
-    current: HashMap<String, Vec<Owned>>,
-    previous: HashMap<String, Vec<Owned>>,
-    /// The workers not to ask until a time, after their reads failed, with the backoff they are at.
+    /// The coordinators this worker is registered with that serve the slices they hold, by address.
+    coordinators: HashSet<Arc<str>>,
+    /// What is known of each object, by its store's scope and location, as the block cache keys
+    /// objects, in two generations.
+    current: HashMap<String, Known>,
+    previous: HashMap<String, Known>,
+    /// The workers and coordinators not to ask until a time, after their reads failed, with the
+    /// backoff they are at.
     backoff: HashMap<Arc<str>, (Instant, Duration)>,
+}
+
+/// Whom the reads of an object may ask.
+#[derive(Debug, Default)]
+struct Known {
+    ranges: Vec<Owned>,
+    /// The address of the coordinator that last planned a scan of it, of those that serve slices.
+    planner: Option<Arc<str>>,
 }
 
 /// A range of an object and its owner, asked, `held_only`, only for what it holds; or, `keep`, a
@@ -104,7 +127,7 @@ impl Directory {
     /// The owner of `range` of the object of `key`: of the range that holds its start, and the
     /// owner of the range that holds its end too; and how it is asked.
     fn owner(&self, key: &str, range: &Range<u64>) -> Option<Asked> {
-        let ranges = self.current.get(key).or_else(|| self.previous.get(key))?;
+        let ranges = &self.known(key)?.ranges;
         let holding = |at: u64| ranges.iter().find(|owned| owned.range.contains(&at));
         let first = holding(range.start)?;
         let last = holding(range.end.checked_sub(1)?)?;
@@ -115,30 +138,62 @@ impl Directory {
         })
     }
 
+    /// Whom the slices of small reads of the object of `key` are asked of, and where: a worker that
+    /// read a range of it before, which opened the file and may still have its footer, even if the
+    /// footer lies outside that range; or else the coordinator that planned its scan.
+    fn holder(&self, key: &str) -> Option<(Arc<str>, Arc<str>)> {
+        let known = self.known(key)?;
+        let reader = (known.ranges.iter().find(|range| range.keep))
+            .map(|reader| &reader.owner)
+            .filter(|reader| self.is_asked(reader))
+            .and_then(|reader| Some((reader, self.addresses.get(reader)?)));
+        let planner = || {
+            let planner = (known.planner.as_ref())
+                .filter(|planner| self.coordinators.contains(*planner) && self.is_asked(planner))?;
+            Some((planner, planner))
+        };
+        let (holder, address) = reader.or_else(planner)?;
+        Some((Arc::clone(holder), Arc::clone(address)))
+    }
+
+    /// Whether `owner` is not left alone after its reads failed.
+    fn is_asked(&self, owner: &Arc<str>) -> bool {
+        (self.backoff.get(owner)).is_none_or(|&(until, _)| Instant::now() >= until)
+    }
+
+    fn known(&self, key: &str) -> Option<&Known> {
+        self.current.get(key).or_else(|| self.previous.get(key))
+    }
+
+    /// What is known of the object of `key`, to add to.
+    fn known_mut(&mut self, key: &str) -> &mut Known {
+        if !self.current.contains_key(key) {
+            if self.current.len() >= GENERATION {
+                self.previous = std::mem::take(&mut self.current);
+            }
+            let known = self.previous.remove(key).unwrap_or_default();
+            self.current.insert(key.to_string(), known);
+        }
+        self.current.entry(key.to_string()).or_default()
+    }
+
     /// Forgets the workers named as holding the parts of `range` of the object of `key` that this
     /// worker owns: one that declined to serve them holds them no longer, or never kept them.
     fn forget_holders(&mut self, key: &str, range: &Range<u64>) {
         let overlaps =
             |owned: &Owned| owned.range.start < range.end && range.start < owned.range.end;
-        for ranges in [self.current.get_mut(key), self.previous.get_mut(key)]
+        for known in [self.current.get_mut(key), self.previous.get_mut(key)]
             .into_iter()
             .flatten()
         {
-            ranges.retain(|owned| !(owned.keep && overlaps(owned)));
+            known
+                .ranges
+                .retain(|owned| !(owned.keep && overlaps(owned)));
         }
     }
 
-    fn insert(&mut self, key: String, owned: Owned) {
-        if !self.current.contains_key(&key) && self.current.len() >= GENERATION {
-            self.previous = std::mem::take(&mut self.current);
-        }
-        let ranges = match self.current.get_mut(&key) {
-            Some(ranges) => ranges,
-            None => {
-                let known = self.previous.remove(&key).unwrap_or_default();
-                self.current.entry(key).or_insert(known)
-            }
-        };
+    fn insert(&mut self, key: &str, owned: Owned) {
+        let ranges = &mut self.known_mut(key).ranges;
         ranges.retain(|known| {
             known.range.end <= owned.range.start || owned.range.end <= known.range.start
         });
@@ -217,7 +272,7 @@ impl PeerBlocks {
             };
             let owner = Arc::clone(owner);
             directory.insert(
-                key,
+                &key,
                 Owned {
                     range: range.start..range.end,
                     owner,
@@ -225,6 +280,62 @@ impl PeerBlocks {
                     keep: range.keep,
                 },
             );
+        }
+    }
+
+    /// Learns whether the coordinator at `address` serves the slices it holds: as it said when
+    /// this worker registered, and not once the connection is lost.
+    pub(crate) fn learn_coordinator(&self, address: &str, serves_slices: bool) {
+        let mut directory = self.inner.directory();
+        match serves_slices {
+            true => directory.coordinators.insert(Arc::from(address)),
+            false => directory.coordinators.remove(address),
+        };
+    }
+
+    /// Learns from the scans of `plan`, a stage of a task, that the coordinator at `address`
+    /// planned those of their files.
+    pub(crate) fn learn_planner(&self, address: &str, plan: &Arc<dyn ExecutionPlan>) {
+        let _ = plan.apply(|node| {
+            if let Some((config, _)) = parquet_scan(node) {
+                let files = config.file_groups.iter().flat_map(|group| group.iter());
+                self.learn_planned(address, &config.object_store_url, files);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+    }
+
+    /// Learns that the coordinator at `address` planned the scan of `files` of the store at `url`,
+    /// if it serves slices and workers read the store's files from one another's caches: not those
+    /// of a store that a read registered with credentials of its own, which no cache shares.
+    ///
+    /// Every task does so for each file it scans, once its cache is warm as well: a lookup of the
+    /// file, and no allocation, unless the file or its planner is new.
+    pub(crate) fn learn_planned<'a>(
+        &self,
+        address: &str,
+        url: &ObjectStoreUrl,
+        files: impl IntoIterator<Item = &'a PartitionedFile>,
+    ) {
+        if is_scoped_store_url(url) || !peer_readable(url.as_str()) {
+            return;
+        }
+        let Some(mut key) = store_scope_of(url.as_str()) else {
+            return;
+        };
+        key.push('/');
+        let scope = key.len();
+        let mut directory = self.inner.directory();
+        let Some(planner) = directory.coordinators.get(address).cloned() else {
+            return;
+        };
+        for file in files {
+            key.truncate(scope);
+            key.push_str(file.object_meta.location.as_ref());
+            let known = (directory.current.get(&key)).and_then(|known| known.planner.as_ref());
+            if known != Some(&planner) {
+                directory.known_mut(&key).planner = Some(Arc::clone(&planner));
+            }
         }
     }
 }
@@ -290,14 +401,15 @@ impl Inner {
         .await?;
         // The reader takes all it asked for: the owner sends it without waiting for credit.
         stream.expect(1 + read.range.end - read.range.start).await?;
-        let held = match stream.next().await {
-            Some(status) => match status?.first() {
-                Some(&HELD) => true,
-                Some(&FETCHING) => false,
-                Some(&NOT_HELD) => return Err(Box::new(PeerNotHeld)),
+        let (held, e_tag) = match stream.next().await {
+            Some(status) => match *status? {
+                // Then the entity tag, if the owner knows one that the request did not name.
+                [HELD, ref e_tag @ ..] => (true, String::from_utf8(e_tag.to_vec()).ok()),
+                [FETCHING, ..] => (false, None),
+                [NOT_HELD, ..] => return Err(Box::new(PeerNotHeld)),
                 _ => return Err(Box::new(PeerDeclined)),
             },
-            None => return Err(format!("worker {owner} answered nothing").into()),
+            None => return Err(format!("{owner} answered nothing").into()),
         };
         let bytes = async move {
             // The owner sends its bytes as one message.
@@ -312,6 +424,7 @@ impl Inner {
         };
         Ok(PeerAnswer {
             held,
+            e_tag: e_tag.filter(|e_tag| !e_tag.is_empty()),
             bytes: bytes.boxed(),
         })
     }
@@ -339,31 +452,22 @@ impl PeerBlocks {
             address,
         ) = {
             let directory = self.inner.directory();
-            let asked = if slice {
-                // A previous reader opened this file and may still have its
-                // footer, even if the footer lies outside the assigned range.
-                let ranges = directory
-                    .current
-                    .get(&key)
-                    .or_else(|| directory.previous.get(&key))?;
-                let reader = ranges.iter().find(|range| range.keep)?;
-                Asked {
-                    owner: Arc::clone(&reader.owner),
+            if slice {
+                let (owner, address) = directory.holder(&key)?;
+                let asked = Asked {
+                    owner,
                     held_only: true,
                     keep: true,
-                }
+                };
+                (asked, address)
             } else {
-                directory.owner(&key, &read.range)?
-            };
-            if directory
-                .backoff
-                .get(&asked.owner)
-                .is_some_and(|&(until, _)| Instant::now() < until)
-            {
-                return None;
+                let asked = directory.owner(&key, &read.range)?;
+                if !directory.is_asked(&asked.owner) {
+                    return None;
+                }
+                let address = Arc::clone(directory.addresses.get(&asked.owner)?);
+                (asked, address)
             }
-            let address = Arc::clone(directory.addresses.get(&asked.owner)?);
-            (asked, address)
         };
         let inner = Arc::clone(&self.inner);
         let range = read.range.clone();
@@ -373,7 +477,7 @@ impl PeerBlocks {
             answer: async move {
                 let answer = inner.read_from(&owner, &address, read, held_only).await;
                 match answer {
-                    Ok(PeerAnswer { held, bytes }) => {
+                    Ok(PeerAnswer { held, e_tag, bytes }) => {
                         // A read given up on, as when the store answered first, counts as failed:
                         // an owner slower than the store is not asked for a while.
                         let mut outcome = Outcome {
@@ -389,6 +493,7 @@ impl PeerBlocks {
                         };
                         Ok(PeerAnswer {
                             held,
+                            e_tag,
                             bytes: bytes.boxed(),
                         })
                     }
@@ -432,11 +537,13 @@ const NOT_HELD: u8 = 3;
 
 /// What serves peers' reads of the blocks of ranges this worker owns: its block cache, over the
 /// stores of its runtime, on the cache's own runtime, which neither query operators nor the
-/// mesh's connections wait on.
+/// mesh's connections wait on. On a coordinator, which owns none, it serves the slices of small
+/// reads that the cache holds, and nothing it would have to fetch.
 #[derive(Clone)]
 pub(crate) struct BlockServer {
     cache: Arc<BlockCache>,
-    env: Arc<RuntimeEnv>,
+    /// Where the stores that the cache does not serve yet are opened; none on a coordinator.
+    env: Option<Arc<RuntimeEnv>>,
     runtime: Handle,
     /// What it sends each reader, by the reader's address.
     links: Arc<Mutex<HashMap<IpAddr, Arc<Link>>>>,
@@ -512,6 +619,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl BlockServer {
     pub(crate) fn new(cache: Arc<BlockCache>, env: Arc<RuntimeEnv>) -> Self {
+        Self::serving(cache, Some(env))
+    }
+
+    fn serving(cache: Arc<BlockCache>, env: Option<Arc<RuntimeEnv>>) -> Self {
         let runtime = cache.runtime().clone();
         Self {
             cache,
@@ -545,12 +656,12 @@ impl BlockServer {
         if let Some(store) = self.cache.served_scope(scope) {
             return Ok(store);
         }
+        let unserved = || format!("no cache serves the store {scope}");
+        let env = self.env.as_ref().ok_or_else(unserved)?;
         let store = ObjectStoreUrl::parse(scope)
-            .and_then(|url| self.env.object_store(url))
+            .and_then(|url| env.object_store(url))
             .map_err(|e| e.to_string())?;
-        self.cache
-            .served(&store)
-            .ok_or_else(|| format!("no cache serves the store {scope}"))
+        self.cache.served(&store).ok_or_else(unserved)
     }
 
     async fn serve_read(&self, read: BlockRead, mut stream: StreamSender) {
@@ -571,8 +682,13 @@ impl BlockServer {
             }
         };
         let range = read.start..read.end;
+        let slices_only = self.env.is_none();
+        let read_named_no_tag = read.e_tag.is_none();
         // The read holds its serving room until its bytes are sent.
-        let (status, serving) = store.peer_status(&location, &range);
+        let (status, serving) = match slices_only {
+            true => store.slice_status(&location, read.size, read.e_tag.as_deref(), &range),
+            false => store.peer_status(&location, &range),
+        };
         let link = self.link(stream.peer().ip());
         stream.meter(&link.meter);
         let mut byte = match (status, &serving) {
@@ -580,12 +696,12 @@ impl BlockServer {
             // A read of only what this worker holds, as of a piece steering moved off it or of a
             // range it held before it changed owners: the reader fetches the rest from the store
             // itself, at once, rather than wait for this worker to fetch it first.
-            (PeerStatus::Fetching, Some(_)) if read.held_only => NOT_HELD,
+            (PeerStatus::Fetching, Some(_)) if read.held_only || slices_only => NOT_HELD,
             (PeerStatus::Fetching, Some(_)) => FETCHING,
             (PeerStatus::Busy, _) => BUSY,
             // Unable to serve: the reader leaves this worker alone for a while.
             _ => {
-                let message = format!("this worker cannot serve blocks of {}", read.location);
+                let message = format!("this server cannot serve blocks of {}", read.location);
                 let _ = stream.fail(fail(message)).await;
                 return;
             }
@@ -607,7 +723,13 @@ impl BlockServer {
         // the reader waits for of other reads: it asks the store at once.
         let declined = byte == BUSY || byte == NOT_HELD;
         let serving = serving.filter(|_| !declined);
-        let answer = Bytes::copy_from_slice(&[byte]);
+        // The version of what it holds, if the plan gave the reader only the size.
+        let e_tag = match read.e_tag {
+            None if byte == HELD => store.known_e_tag(&location),
+            e_tag => e_tag,
+        };
+        let told = (e_tag.as_deref()).filter(|_| byte == HELD && read_named_no_tag);
+        let answer = Bytes::from([&[byte], told.unwrap_or_default().as_bytes()].concat());
         let answered = match declined {
             true => stream.send_ahead(answer).await,
             false => stream.send(answer).await,
@@ -623,7 +745,7 @@ impl BlockServer {
             (Ok(()), Some(serving)) if byte == FETCHING => {
                 self.runtime.spawn(async move {
                     let fetched = store
-                        .read_for_peer(&location, read.size, read.e_tag.as_deref(), range, &serving)
+                        .read_for_peer(&location, read.size, e_tag.as_deref(), range, &serving)
                         .await;
                     if let Err(e) = send_bytes(fetched, stream).await {
                         log::debug!("cannot send blocks of {} to a peer: {e}", read.location);
@@ -632,14 +754,14 @@ impl BlockServer {
                 return;
             }
             (Ok(()), Some(serving)) => {
-                let held = store.read_for_peer(
-                    &location,
-                    read.size,
-                    read.e_tag.as_deref(),
-                    range,
-                    &serving,
-                );
-                let sent = send_bytes(held.await, stream).await;
+                let (size, e_tag) = (read.size, e_tag.as_deref());
+                let held = match slices_only {
+                    true => {
+                        (store.read_slices_for_peer(&location, size, e_tag, range, &serving)).await
+                    }
+                    false => (store.read_for_peer(&location, size, e_tag, range, &serving)).await,
+                };
+                let sent = send_bytes(held, stream).await;
                 drop(reserved);
                 sent
             }
@@ -648,6 +770,26 @@ impl BlockServer {
             log::debug!("cannot send blocks of {} to a peer: {e}", read.location);
         }
     }
+}
+
+/// What a coordinator answers its workers' reads of `cache` with, for
+/// [`lakeserve_mesh::Coordinator::bind_serving`]: the slices of small reads that it holds, such as
+/// the footers it planned with. None if the cache keeps nothing on disk, and so holds no slices.
+pub fn serve_slices(cache: Arc<BlockCache>) -> Option<BlockReadSink> {
+    cache.disk_capacity()?;
+    let server = BlockServer::serving(cache, None);
+    Some(Arc::new(move |frame, stream| {
+        match frame.decode_message::<BlockRead>() {
+            Ok(read) => server.serve(read, stream),
+            Err(e) => {
+                let error = ErrorMessage {
+                    message: e.to_string(),
+                    ..Default::default()
+                };
+                server.runtime.spawn(stream.fail(error));
+            }
+        }
+    }))
 }
 
 /// Sends the bytes of a read, or why it failed, and ends the stream.
@@ -668,6 +810,7 @@ async fn send_bytes(read: object_store::Result<Bytes>, mut stream: StreamSender)
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -786,8 +929,101 @@ mod tests {
         assert_eq!(owner_of(&blocks, "t/0", 0..100).as_deref(), Some("c"));
         let directory = blocks.inner.directory();
         assert_eq!(
-            directory.current.get("s3://bucket/t/0").map(Vec::len),
+            (directory.current.get("s3://bucket/t/0")).map(|known| known.ranges.len()),
             Some(1)
+        );
+    }
+
+    fn file(location: &str) -> PartitionedFile {
+        PartitionedFile::new(location, 100)
+    }
+
+    /// Whom the first read of a footer of the object at `location` in `scope` asks, and where.
+    fn asked(blocks: &PeerBlocks, scope: &str, location: &str) -> Option<(String, String)> {
+        let holder = (blocks.inner.directory()).holder(&format!("{scope}/{location}"));
+        holder.map(|(holder, address)| (holder.to_string(), address.to_string()))
+    }
+
+    #[tokio::test]
+    async fn a_footer_is_asked_of_the_coordinator_that_last_planned_a_scan_of_the_file() {
+        let blocks = blocks();
+        let url = ObjectStoreUrl::parse("s3://bucket").unwrap();
+        let (x, y) = ("x:1", "y:1");
+        // `x` serves slices; `y`, of an older version, does not.
+        blocks.learn_coordinator(x, true);
+        blocks.learn_coordinator(y, false);
+        blocks.learn_planned(x, &url, &[file("t/0"), file("t/1")]);
+        blocks.learn_planned(y, &url, &[file("t/1"), file("t/2")]);
+        let of = |address: &str| Some((address.to_string(), address.to_string()));
+        assert_eq!(asked(&blocks, "s3://bucket", "t/0"), of(x));
+        assert_eq!(asked(&blocks, "s3://bucket", "t/1"), of(x));
+        assert_eq!(asked(&blocks, "s3://bucket", "t/2"), None);
+        // `y` is upgraded: each file is asked of its last planner.
+        blocks.learn_coordinator(y, true);
+        blocks.learn_planned(y, &url, &[file("t/1")]);
+        assert_eq!(asked(&blocks, "s3://bucket", "t/0"), of(x));
+        assert_eq!(asked(&blocks, "s3://bucket", "t/1"), of(y));
+        // One that fails is left alone for a while, and one that is lost is not asked.
+        blocks.inner.answered(&Arc::from(y), false);
+        assert_eq!(asked(&blocks, "s3://bucket", "t/1"), None);
+        blocks.learn_coordinator(x, false);
+        assert_eq!(asked(&blocks, "s3://bucket", "t/0"), None);
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_read_the_file_is_asked_before_its_planner() {
+        let blocks = blocks();
+        let url = ObjectStoreUrl::parse("s3://bucket").unwrap();
+        let read_before = OwnedRange {
+            keep: true,
+            held_only: true,
+            ..owned("t/0", 0..100, "b")
+        };
+        // The owner of a range did not necessarily open the file.
+        let ranges = [read_before, owned("t/1", 0..100, "b")];
+        blocks.learn(&[peer("a"), peer("b")], &ranges);
+        blocks.learn_coordinator("x:1", true);
+        blocks.learn_planned("x:1", &url, &[file("t/0"), file("t/1")]);
+        let of = |holder: &str| Some((holder.to_string(), "b:1".to_string()));
+        assert_eq!(asked(&blocks, "s3://bucket", "t/0"), of("b"));
+        let planner = Some(("x:1".to_string(), "x:1".to_string()));
+        assert_eq!(asked(&blocks, "s3://bucket", "t/1"), planner);
+        // The planner serves the footer while the worker is left alone.
+        blocks.inner.answered(&Arc::from("b"), false);
+        assert_eq!(asked(&blocks, "s3://bucket", "t/0"), planner);
+    }
+
+    #[tokio::test]
+    async fn no_coordinator_is_asked_for_files_that_no_cache_shares() {
+        let blocks = blocks();
+        blocks.learn_coordinator("x:1", true);
+        let scoped = lakeserve_common::storage_credentials::scoped_scheme("s3", 1);
+        for url in [&format!("{scoped}://bucket"), "gs://bucket", "file://"] {
+            let url = ObjectStoreUrl::parse(url).unwrap();
+            blocks.learn_planned("x:1", &url, &[file("t/0")]);
+        }
+        assert!(blocks.inner.directory().current.is_empty());
+    }
+
+    #[tokio::test]
+    async fn planners_are_kept_for_two_generations_of_files() {
+        let blocks = blocks();
+        let url = ObjectStoreUrl::parse("s3://bucket").unwrap();
+        blocks.learn_coordinator("x:1", true);
+        let files = |from: usize| -> Vec<_> {
+            (from..from + GENERATION)
+                .map(|n| file(&n.to_string()))
+                .collect()
+        };
+        for generation in 0..3 {
+            blocks.learn_planned("x:1", &url, &files(generation * GENERATION));
+        }
+        assert_eq!(asked(&blocks, "s3://bucket", "0"), None);
+        assert!(asked(&blocks, "s3://bucket", &GENERATION.to_string()).is_some());
+        let directory = blocks.inner.directory();
+        assert_eq!(
+            directory.current.len() + directory.previous.len(),
+            2 * GENERATION
         );
     }
 

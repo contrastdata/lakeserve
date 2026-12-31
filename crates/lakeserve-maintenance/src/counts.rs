@@ -17,8 +17,7 @@ pub struct PartitionId {
     pub key: Vec<u8>,
 }
 
-/// A data file that is not done yet: smaller than the size from which a file is never compacted
-/// again.
+/// An unfinished data file tracked for size-based compaction and insert pressure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DataFileInfo {
     pub path: String,
@@ -109,6 +108,15 @@ pub struct StatisticsState {
     pub appends_only_since: bool,
 }
 
+/// The cached snapshot and leading sort field to consult for selective reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortedSnapshot {
+    pub manifest_list: String,
+    pub spec_id: i32,
+    pub order_id: i32,
+    pub field_id: i32,
+}
+
 /// What Iceberg metadata tells of a table at one snapshot, for planning its maintenance and for
 /// pushing back on inserts into it. A reader keeps one per table and updates it from the
 /// manifests that the snapshots after it added.
@@ -130,6 +138,9 @@ pub struct TableFileCounts {
     pub min_file_size: u64,
     /// Whether the table has a sort order, which a compaction sorts the rows it writes by.
     pub sorted: bool,
+    /// Present for a supported sort order on a maintained table with a snapshot.
+    #[serde(skip)]
+    pub clustering: Option<SortedSnapshot>,
     pub partitions: BTreeMap<PartitionId, PartitionFiles>,
     /// All snapshots of the table, its references' and those no reference reaches.
     pub snapshots: Vec<SnapshotInfo>,

@@ -56,6 +56,7 @@ pub use extension::{
     DistributedScan, ExecutionCodec, ExecutionCodecs, ExecutionPlacement, RowCost, ScanUnit,
 };
 pub use options::CLUSTERED_SESSION_DEFAULTS;
+pub use peer_blocks::serve_slices;
 pub use placements::{PlacementCounts, Placements, Unplaced};
 pub use planner::join_distribution::CostedJoinDistribution;
 pub use runner::{

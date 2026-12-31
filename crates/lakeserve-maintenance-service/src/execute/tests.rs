@@ -91,6 +91,14 @@ fn a_compaction_names_exactly_its_files_and_the_strategy_of_the_sort_order() {
     let sorted = statement(&table(), &action, &Policy::default(), true).unwrap();
     assert!(sorted.contains("strategy => 'sort'"), "{sorted}");
     plans(&sorted);
+    let action = Action::Recluster {
+        paths: vec!["s3://b/it's.parquet".into(), "s3://b/y".into()],
+        bytes: 10,
+    };
+    let sql = statement(&table(), &action, &Policy::default(), true).unwrap();
+    assert!(sql.contains("strategy => 'sort'"));
+    assert!(sql.contains("'max-concurrent-file-group-rewrites', '1'"));
+    plans(&sql);
 }
 
 #[test]

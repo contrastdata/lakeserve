@@ -386,6 +386,7 @@ pub(crate) async fn cached_manifest_list(
 
 /// The files of one snapshot.
 pub(crate) struct SnapshotFiles {
+    pub(super) overlap: super::clustering::Overlap,
     manifest_list: Arc<ManifestList>,
     table_url: Url,
     data: OnceLock<Arc<[CachedManifest]>>,
@@ -451,6 +452,7 @@ impl SnapshotFiles {
                 )
                 .await?;
                 Ok::<_, DataFusionError>(Arc::new(Self {
+                    overlap: Default::default(),
                     manifest_list: Arc::new(manifest_list),
                     table_url,
                     data: OnceLock::new(),
