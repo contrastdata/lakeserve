@@ -195,6 +195,7 @@ def in_a_directory(tables, files):
 
 def on_a_cluster(data):
     """On a coordinator with two workers: Iceberg tables, which are read on the workers."""
+    yield "CREATE DATABASE default"
     yield "CREATE DATABASE tpch"
     for file in sorted(data.glob("*.parquet")):
         yield f"CREATE TABLE tpch.{file.stem} USING iceberg AS SELECT * FROM parquet.`{file}`"
@@ -319,7 +320,7 @@ def by_spark(tables, files):
     for sql in [*short_queries(tables), *(tpch(i, tables) for i in (1, 3, 5, 13, 18))]:
         yield functools.partial(lambda sql: spark.sql(sql).collect(), sql)
     orders = spark.sql(f"SELECT * FROM {tables['orders']}")
-    yield lambda: orders.printSchema()
+    yield lambda: orders.schema
     yield lambda: orders.show(5)
     yield lambda: orders.count()
     yield lambda: orders.limit(1000).toPandas()
