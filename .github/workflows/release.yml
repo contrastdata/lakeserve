@@ -51,9 +51,9 @@ jobs:
           THREADS: ${{ inputs.threads }}
         run: |
           set -o pipefail
-          python3 bench/arm/coldio.py out.json data "$(for b in bin/*; do echo "$(basename $b)=$b/lakeserve"; done | paste -sd,)" ${{ inputs.layouts }} ${{ inputs.plans }} ${{ inputs.rounds }} | tee report.md
+          python3 bench/arm/wide.py data bin/BASE/lakeserve ${{ inputs.plans }} | tee report.md
       - if: failure()
-        run: tail -50 layout*/log; df -h .
+        run: tail -50 wide/log; df -h .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
