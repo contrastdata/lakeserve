@@ -40,6 +40,13 @@ impl RuntimeManager {
     }
 }
 
+/// How long a thread of a runtime's blocking pool waits for work before it ends.
+///
+/// Nothing runs on such a thread as it begins to wait, so it cannot give back the pages that the
+/// allocator keeps for it, up to 4 MiB for each size of block it allocated, until it works again or
+/// ends. Hundreds of them can hold most of a small server's memory.
+pub const BLOCKING_THREAD_IDLE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Build a Tokio runtime whose async workers request a short scheduling slice when they
 /// first park, and which give back memory the governor asked for whenever they do. The blocking
 /// pool can grow later, from a worker already using that slice.
@@ -47,6 +54,7 @@ impl RuntimeManager {
 /// The builder holds one `on_thread_park`: a caller that sets its own replaces both.
 pub fn runtime_builder(worker_slice_us: u64) -> Builder {
     let mut builder = Builder::new_multi_thread();
+    builder.thread_keep_alive(BLOCKING_THREAD_IDLE);
     builder.on_thread_park(lakeserve_memory::before_idle);
     if worker_slice_us != 0 {
         // Linux can copy a custom slice into a new thread. Give new threads the runtime

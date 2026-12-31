@@ -24,6 +24,7 @@ pub(crate) fn background_runtime(stack_size: usize) -> std::io::Result<Runtime> 
         .enable_all()
         .on_thread_start(lower_priority)
         .on_thread_park(lakeserve_memory::before_idle)
+        .thread_keep_alive(lakeserve_common::runtime::BLOCKING_THREAD_IDLE)
         .build()
 }
 
