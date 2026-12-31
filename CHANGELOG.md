@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- A `LIMIT` without `ORDER BY` over groups, such as `SELECT k, count(*) FROM t GROUP BY k LIMIT 10`,
+  mostly returns the same groups when it runs again on a server with more than 16 cores. It took
+  those of whichever thread was fastest, so that every run read other rows from storage. Which
+  groups it returns is still not defined.
+
 - A query that frees much of its memory and allocates again, such as a large aggregation that
   makes room, is no longer refused memory for what its threads have freed but not yet handed back.
   Such queries used to spill although the memory was free.
