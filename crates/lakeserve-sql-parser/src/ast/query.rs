@@ -440,7 +440,18 @@ pub struct TableWithJoins {
     #[parser(function = |(q, e, t), o| compose((q, e, t), o))]
     pub table: TableFactor,
     #[parser(function = |(q, e, t), o| compose((q, e, t), o))]
-    pub joins: Vec<TableJoin>,
+    pub extensions: Vec<TableExtension>,
+}
+
+/// What follows a table and its alias, and reads all of the `FROM` item before it.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Query, Expr, TableWithJoins)")]
+pub enum TableExtension {
+    Join(#[parser(function = |(q, e, t), o| boxed(compose((q, e, t), o)))] Box<TableJoin>),
+    Modifier(
+        #[parser(function = |(_, e, _), o| boxed(compose(e, o)))] Box<TableModifier>,
+        Option<AliasClause>,
+    ),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

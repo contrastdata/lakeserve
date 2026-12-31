@@ -98,6 +98,7 @@ mod tests {
 
     mod modes;
     mod pivoting;
+    mod pivots_after_aliases;
     mod plan_approval;
     mod pruning;
     mod qualifying_groups;
