@@ -555,10 +555,7 @@ impl PlanResolver<'_> {
 
         let (lower_bound, upper_bound) = match method {
             spec::TableSampleMethod::Percent { value } => {
-                (0.0, self.resolve_sample_percent(value, state).await?)
-            }
-            spec::TableSampleMethod::Rows { value: _ } => {
-                return Err(PlanError::todo("TABLESAMPLE with ROWS"));
+                (0.0, self.resolve_sample_percent(*value, state).await?)
             }
             spec::TableSampleMethod::Bucket {
                 numerator,
@@ -595,7 +592,7 @@ impl PlanResolver<'_> {
                 "TABLESAMPLE SYSTEM expects a percentage",
             ));
         };
-        let fraction = self.resolve_sample_percent(value, state).await?;
+        let fraction = self.resolve_sample_percent(*value, state).await?;
         Ok(FileSample::new(fraction.clamp(0.0, 1.0), rng().random()))
     }
 

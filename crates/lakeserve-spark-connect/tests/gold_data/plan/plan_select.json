@@ -6844,30 +6844,29 @@
           "query": {
             "project": {
               "input": {
-                "read": {
-                  "namedTable": {
-                    "name": [
-                      "t"
-                    ],
-                    "temporal": null,
-                    "sample": {
-                      "method": {
-                        "rows": {
-                          "value": {
-                            "literal": {
-                              "int32": {
-                                "value": 100
-                              }
-                            }
-                          }
-                        }
+                "limit": {
+                  "input": {
+                    "read": {
+                      "namedTable": {
+                        "name": [
+                          "t"
+                        ],
+                        "temporal": null,
+                        "sample": null,
+                        "options": []
                       },
-                      "seed": null,
-                      "system": false
+                      "isStreaming": false
                     },
-                    "options": []
+                    "planId": null
                   },
-                  "isStreaming": false
+                  "skip": null,
+                  "limit": {
+                    "literal": {
+                      "int32": {
+                        "value": 100
+                      }
+                    }
+                  }
                 },
                 "planId": null
               },
