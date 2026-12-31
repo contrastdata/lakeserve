@@ -1,7 +1,7 @@
 //! Decoded batches of the flat columns of local Parquet files kept in memory, so that a scan
 //! that reads them again neither reads, decompresses nor decodes them.
 //!
-//! While the cache is less than half full, a batch is kept at its first read, so that a new
+//! While the cache is less than a quarter full, a batch is kept at its first read, so that a new
 //! server's second run of a query need not decode it once more. From then on it is kept at its
 //! second recent read, so data read once takes no more memory. A read of part of a batch that is
 //! to be kept decodes all of it, unless it needs only few rows, and reads only their pages: that
@@ -917,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn first_reads_are_kept_in_half_of_the_capacity() {
+    fn first_reads_are_kept_in_a_quarter_of_the_capacity() {
         // Room for some 64 batches of 64 KiB.
         let batches = DecodedBatches::new(4 << 20).unwrap();
         let file = batches.file(1);
@@ -928,9 +928,9 @@ mod tests {
         }
         let kept = (0..100).filter(|&index| file.get(&key(index)).is_some());
         let kept = kept.collect::<Vec<_>>();
-        assert!((25..=32).contains(&kept.len()), "{kept:?}");
+        assert!((12..=16).contains(&kept.len()), "{kept:?}");
         assert!(kept.iter().copied().eq(0..kept.len()), "{kept:?}");
-        assert!(batches.memory_used() <= 2 << 20);
+        assert!(batches.memory_used() <= 1 << 20);
         // Others are kept at their second read, and not decoded whole before.
         assert!(!file.wants(&key(200), 8192, false));
         file.offer(&key(99), &batch);
@@ -1286,9 +1286,9 @@ mod tests {
         let batches = DecodedBatches::new(4 << 20).unwrap();
         let file = batches.file(1);
         assert_eq!(scan(file.as_ref(), 0..300), 0);
-        // Half of the room went to first reads, and the second ones fill the rest.
+        // A quarter of the room went to first reads, and the second ones fill the rest.
         let first = scan(file.as_ref(), 0..300);
-        assert!((25..=32).contains(&first), "{first}");
+        assert!((12..=16).contains(&first), "{first}");
         let admitted = batches.stats().admitted;
         assert!((50..=64).contains(&admitted), "{admitted}");
         for _ in 0..5 {
