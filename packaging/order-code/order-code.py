@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Links a release again, with the functions that usual queries call next to each other.
 
-Usage: order-code.py LINK DATA OUT   (from the repository root)
+Usage: order-code.py LINK DATA OUT   (from the repository root; LLD names the linker)
 
-LINK is the directory that the linker saved the inputs of a release in (`ld.lld --reproduce`, unpacked),
-DATA a directory of TPC-H tables as TABLE.parquet, and OUT the executable to write.
+LINK is the directory that the linker saved the inputs of a release in (`ld.lld --reproduce`,
+unpacked), DATA a directory of TPC-H tables as TABLE.parquet, and OUT the executable to write.
 
 Most of a release's code runs in no usual query: unused variants of generic functions, commands and
 formats that few use. After a reboot or a deployment, reading all of it from the disk is most of the
@@ -36,7 +36,8 @@ def link(inputs, out, order=None):
     path = inputs / "order-code.txt"
     path.write_text("\n".join(response) + "\n")
     # The last output wins over the one in the response file.
-    subprocess.run(["ld.lld", f"@{path.name}", "-o", out.resolve()], cwd=inputs, check=True)
+    lld = [os.environ.get("LLD", "lld"), "-flavor", "gnu"]
+    subprocess.run([*lld, f"@{path.name}", "-o", out.resolve()], cwd=inputs, check=True)
 
 
 def functions(image):
@@ -71,7 +72,7 @@ def called(image, known, data, work):
 
 def main():
     inputs, data, out = (pathlib.Path(p).resolve() for p in sys.argv[1:4])
-    work = out.parent / "order-code"
+    work = inputs.parent / "order-code"
     work.mkdir(exist_ok=True)
     image = work / "lakeserve"
     link(inputs, image)
