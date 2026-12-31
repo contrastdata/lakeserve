@@ -786,7 +786,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - The first query over text in local Parquet files takes less CPU. A single-process server copies
   the columns that it decodes into a cache, which cost more for text than decoding it, and now
-  takes a quarter to 45% less time.
+  takes 20% to 40% less time.
 
 - A request to `POST /v1/query` that names no `session` costs less: the server makes its session
   from parts that all sessions share, rather than deriving Spark's defaults and building the
