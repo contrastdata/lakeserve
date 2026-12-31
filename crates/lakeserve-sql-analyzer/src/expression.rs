@@ -24,7 +24,7 @@ use lakeserve_sql_parser::tree::TreeText;
 use crate::data_type::from_ast_data_type;
 use crate::error::{SqlError, SqlResult};
 use crate::literal::interval::{IntervalValue, from_ast_signed_interval};
-use crate::literal::utils::Signed;
+use crate::literal::utils::{Signed, trim_all};
 use crate::parse_checks::is_resolved_literal;
 use crate::parser::{parse_date, parse_time, parse_timestamp};
 use crate::query::{from_ast_named_expression, from_ast_query};
@@ -1540,7 +1540,7 @@ pub(crate) fn from_ast_window(window: WindowSpec) -> SqlResult<spec::Window> {
 
 /// The value of a typed literal, which must parse as its type, as Spark checks it while parsing.
 fn typed_literal(value: StringLiteral, type_name: &str) -> SqlResult<String> {
-    let value = from_ast_string(value)?;
+    let value = trim_all(&from_ast_string(value)?).to_string();
     let valid = match type_name {
         "DATE" => parse_date(&value).and_then(NaiveDate::try_from).is_ok(),
         "TIME" => parse_time(&value).and_then(NaiveTime::try_from).is_ok(),

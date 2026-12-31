@@ -388,15 +388,25 @@ fn dateadd(input: ScalarFunctionInput, function_name: &str) -> PlanResult<Expr> 
     }
 }
 
-fn make_date(year: Expr, month: Expr, day: Expr) -> Expr {
-    match (&year, &month, &day) {
-        (Expr::Literal(ScalarValue::Null, metadata), _, _)
-        | (_, Expr::Literal(ScalarValue::Null, metadata), _)
-        | (_, _, Expr::Literal(ScalarValue::Null, metadata)) => {
-            Expr::Literal(ScalarValue::Date32(None), metadata.clone())
-        }
-        _ => expr_fn::make_date(year, month, day),
+/// Spark's `make_date`. A date that does not exist is an error, or NULL without ANSI mode.
+fn make_date(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    let (year, month, day) = input.arguments.three()?;
+    if let Some(Expr::Literal(_, metadata)) = [&year, &month, &day]
+        .into_iter()
+        .find(|argument| matches!(argument, Expr::Literal(ScalarValue::Null, _)))
+    {
+        return Ok(Expr::Literal(ScalarValue::Date32(None), metadata.clone()));
     }
+    let [year, month, day] = [year, month, day].map(|part| cast(part, DataType::Int32));
+    if input.function_context.plan_config.ansi_mode {
+        return Ok(expr_fn::make_date(year, month, day));
+    }
+    let midnight = [lit(0), lit(0), lit(0)];
+    let parts = [year, month, day].into_iter().chain(midnight).collect();
+    Ok(cast(
+        ScalarUDF::from(SparkMakeTimestampNtz::new(true)).call(parts),
+        DataType::Date32,
+    ))
 }
 
 /// Days between two dates, an INT as Spark's `DateDiff` gives.
@@ -678,7 +688,12 @@ fn parse_date(input: ScalarFunctionInput, null_on_error: bool) -> PlanResult<Exp
         // If format is not supplied, the function is a synonym for cast(expr AS DATE).
         let expr = input.arguments[0].clone();
         let data_type = expr.get_type(input.function_context.schema)?;
-        if data_type.is_string() {
+        if data_type.is_string() || data_type.is_numeric() || data_type == DataType::Boolean {
+            let expr = if data_type.is_string() {
+                expr
+            } else {
+                cast(expr, DataType::Utf8)
+            };
             Ok(ScalarUDF::from(SparkDate::new(null_on_error)).call(vec![expr]))
         } else {
             Ok(cast(expr, DataType::Date32))
@@ -871,8 +886,19 @@ fn timestamp_with_try(
         Some(input.function_context.plan_config.session_timezone.clone())
     };
     if input.arguments.len() == 1 {
+        let expr_type = input.arguments[0].get_type(input.function_context.schema)?;
+        // Spark counts the seconds of a number for a TIMESTAMP, and reads another number or a
+        // BOOLEAN as a string.
+        if expr_type.is_numeric() && !timestamp_ntz {
+            return Ok(cast(timestamp_seconds(input)?, data_type));
+        }
         let expr = input.arguments.one()?;
-        let expr_type = expr.get_type(input.function_context.schema)?;
+        let is_text = expr_type.is_numeric() || expr_type == DataType::Boolean;
+        let (expr, expr_type) = if is_text {
+            (cast(expr, DataType::Utf8), DataType::Utf8)
+        } else {
+            (expr, expr_type)
+        };
         if matches!(
             expr_type,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -1374,6 +1400,7 @@ fn make_timestamp_ntz(args: Vec<Expr>, is_try: bool) -> PlanResult<Expr> {
 
 fn make_timestamp(input: ScalarFunctionInput, is_try: bool) -> PlanResult<Expr> {
     let session_tz = &input.function_context.plan_config.session_timezone;
+    let is_try = is_try || !input.function_context.plan_config.ansi_mode;
     let mut args = input.arguments;
     if args.len() == 1 {
         args.push(lit(ScalarValue::Time64Microsecond(Some(0))));
@@ -1763,14 +1790,18 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
                     // Spark formats a TIMESTAMP: a TIMESTAMP_NTZ is one in the session time zone,
                     // so a local time that the zone skips moves past the gap.
                     let mut arguments = input.arguments;
-                    if let Ok(DataType::Timestamp(_, None)) =
-                        arguments[0].get_type(input.function_context.schema)
-                    {
-                        arguments[0] = cast_timestamp_ntz_to_ltz(
-                            arguments[0].clone(),
-                            &input.function_context.plan_config.session_timezone_label(),
-                            false,
-                        );
+                    match arguments[0].get_type(input.function_context.schema) {
+                        Ok(DataType::Timestamp(_, None)) => {
+                            arguments[0] = cast_timestamp_ntz_to_ltz(
+                                arguments[0].clone(),
+                                &input.function_context.plan_config.session_timezone_label(),
+                                false,
+                            );
+                        }
+                        Ok(DataType::Null) => {
+                            arguments[0] = cast(arguments[0].clone(), DataType::Date32);
+                        }
+                        _ => {}
                     }
                     Ok(date_format_with_args(arguments, timezone.to_string()))
                 }
@@ -1801,7 +1832,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
             "localtimestamp",
             F::custom(current_localtimestamp_microseconds),
         ),
-        ("make_date", F::ternary(make_date)),
+        ("make_date", F::custom(make_date)),
         ("make_dt_interval", F::udf(SparkMakeDtInterval::new())),
         ("make_interval", F::udf(SparkMakeInterval::new())),
         ("make_time", F::udf(SparkMakeTime::new())),
@@ -1815,13 +1846,18 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
                 make_timestamp_ltz(
                     input.arguments,
                     &input.function_context.plan_config.session_timezone,
-                    false,
+                    !input.function_context.plan_config.ansi_mode,
                 )
             }),
         ),
         (
             "make_timestamp_ntz",
-            F::custom(|input| make_timestamp_ntz(input.arguments, false)),
+            F::custom(|input| {
+                make_timestamp_ntz(
+                    input.arguments,
+                    !input.function_context.plan_config.ansi_mode,
+                )
+            }),
         ),
         ("make_ym_interval", F::udf(SparkMakeYmInterval::new())),
         ("minute", F::unary(|arg| integer_part(arg, "MINUTE"))),
@@ -1930,6 +1966,7 @@ pub(super) fn list_built_in_datetime_functions() -> Vec<(&'static str, ScalarFun
                 try_to_timestamp(input, timestamp_ntz)
             }),
         ),
+        ("timediff", F::custom(datediff)),
         ("time_diff", F::udf(SparkTimeDiff::new())),
         ("time_trunc", F::udf(SparkTimeTrunc::new())),
         (

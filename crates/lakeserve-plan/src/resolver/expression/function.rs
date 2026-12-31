@@ -579,6 +579,7 @@ impl PlanResolver<'_> {
             "date_diff",
             "timestampadd",
             "timestamp_add",
+            "timediff",
             "timestampdiff",
             "timestamp_diff",
         ];

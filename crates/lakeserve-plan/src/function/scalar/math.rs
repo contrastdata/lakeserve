@@ -455,19 +455,12 @@ fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
         return Ok(expr);
     }
     Ok(match (left_type, right_type) {
-        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(_)) => {
-            // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                cast(left, DataType::Int64) * right,
-                DataType::Duration(TimeUnit::Microsecond),
-            )
+        // Spark's day-time interval is a Duration.
+        (Ok(DataType::Duration(TimeUnit::Microsecond)), Ok(factor)) => {
+            multiply_day_time_interval(left, right, &factor)
         }
-        (Ok(_), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
-            // Match duration because we cast Spark's DayTime interval to Duration.
-            cast(
-                left * cast(right, DataType::Int64),
-                DataType::Duration(TimeUnit::Microsecond),
-            )
+        (Ok(factor), Ok(DataType::Duration(TimeUnit::Microsecond))) => {
+            multiply_day_time_interval(right, left, &factor)
         }
         (left_type, right_type @ Ok(_)) => spark_arithmetic(
             left,
@@ -481,6 +474,17 @@ fn spark_multiply(input: ScalarFunctionInput) -> PlanResult<Expr> {
         // query. TODO: An operator such as `Operator::SparkMultiply` would keep Spark's semantics.
         (_, Err(_)) => left * right,
     })
+}
+
+/// A day-time interval times a number, with half a microsecond rounded away from zero.
+fn multiply_day_time_interval(interval: Expr, factor: Expr, factor_type: &DataType) -> Expr {
+    let product = cast(interval, DataType::Int64) * factor;
+    let product = if factor_type.is_integer() {
+        product
+    } else {
+        expr_fn::round(vec![product])
+    };
+    cast(product, DataType::Duration(TimeUnit::Microsecond))
 }
 
 /// Check if an expression represents a zero literal value.

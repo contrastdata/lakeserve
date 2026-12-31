@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field};
-use datafusion::functions::expr_fn::{coalesce, isnan};
+use arrow::datatypes::{DataType, Field, TimeUnit};
+use datafusion::functions::expr_fn::{coalesce, isnan, round};
 use datafusion::functions_aggregate::{
     approx_distinct, array_agg, bit_and_or_xor, bool_and_or, correlation, count, covariance,
     first_last, grouping, min_max, percentile_cont, stddev, sum, variance,
@@ -599,25 +599,33 @@ fn skewness(input: AggFunctionInput) -> PlanResult<expr::Expr> {
 }
 
 fn try_sum(input: AggFunctionInput) -> PlanResult<expr::Expr> {
-    let args = input.arguments;
-
-    Ok(expr::Expr::AggregateFunction(AggregateFunction {
-        func: Arc::new(AggregateUDF::from(SparkTrySum::new())),
-        params: AggregateFunctionParams {
-            args,
-            distinct: input.distinct,
-            filter: input.filter,
-            order_by: input.order_by,
-            null_treatment: get_null_treatment(input.ignore_nulls),
-        },
-    }))
+    aggregate_microseconds(input, Arc::new(AggregateUDF::from(SparkTrySum::new())))
 }
 
 fn try_avg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
-    let args = input.arguments;
+    aggregate_microseconds(input, Arc::new(AggregateUDF::from(TryAvgFunction::new())))
+}
 
-    Ok(expr::Expr::AggregateFunction(AggregateFunction {
-        func: Arc::new(AggregateUDF::from(TryAvgFunction::new())),
+/// An aggregation of numbers by `func`, which aggregates the microseconds of day-time intervals.
+fn aggregate_microseconds(
+    input: AggFunctionInput,
+    func: Arc<AggregateUDF>,
+) -> PlanResult<expr::Expr> {
+    let interval = DataType::Duration(TimeUnit::Microsecond);
+    let schema = input.function_context.schema;
+    let is_interval = match input.arguments.as_slice() {
+        [argument] => argument.get_type(schema)? == interval,
+        _ => false,
+    };
+    let has_fraction = is_interval && func.return_type(&[DataType::Int64])?.is_floating();
+    let args = if is_interval {
+        let microseconds = |argument| cast(argument, DataType::Int64);
+        input.arguments.into_iter().map(microseconds).collect()
+    } else {
+        input.arguments
+    };
+    let aggregate = expr::Expr::AggregateFunction(AggregateFunction {
+        func,
         params: AggregateFunctionParams {
             args,
             distinct: input.distinct,
@@ -625,7 +633,17 @@ fn try_avg(input: AggFunctionInput) -> PlanResult<expr::Expr> {
             order_by: input.order_by,
             null_treatment: get_null_treatment(input.ignore_nulls),
         },
-    }))
+    });
+    let aggregate = if has_fraction {
+        round(vec![aggregate])
+    } else {
+        aggregate
+    };
+    Ok(if is_interval {
+        cast(aggregate, interval)
+    } else {
+        aggregate
+    })
 }
 
 fn count(input: AggFunctionInput) -> PlanResult<expr::Expr> {
