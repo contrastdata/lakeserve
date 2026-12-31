@@ -776,6 +776,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   When all the values of a key and their null bits fit in four bytes, each slot in the
   group table takes eight bytes instead of sixteen.
 
+- A query that joins a large table with a small one, and groups by or returns a part of the small
+  one's strings, such as `substr(i_item_desc, 1, 30)` or `regexp_extract(url, '^https?://([^/]+)',
+  1)`, computes it once for each row of the small table rather than for each joined row. This
+  holds for `substr`, `left`, `right`, `upper`, `lower`, `trim`, `replace` and the regular
+  expression functions with constant arguments that cannot fail.
+
 - A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
   binaries are a quarter smaller and have the code that usual queries call in one place. The
