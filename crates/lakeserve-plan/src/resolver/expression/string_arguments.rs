@@ -2,9 +2,10 @@
 //! numbers.
 //! <https://github.com/apache/spark/blob/v4.1.1/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/AnsiStringPromotionTypeCoercion.scala>
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field};
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, expr, lit, when};
+use lakeserve_function::scalar::spark_cast::SparkCastMode;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
@@ -157,7 +158,10 @@ impl PlanResolver<'_> {
                         }
                         _ => argument,
                     };
-                    self.cast_value(argument, to, None, false, ansi, schema)
+                    {
+                        let to = Field::new("value", to, true);
+                        self.cast_value(argument, &to, SparkCastMode::new(ansi), schema)
+                    }
                 }
                 _ => Ok(argument),
             })

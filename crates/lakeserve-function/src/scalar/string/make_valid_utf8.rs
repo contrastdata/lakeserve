@@ -86,7 +86,7 @@ impl ScalarUDFImpl for MakeValidUtf8 {
     }
 }
 
-fn make_valid_utf8_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
+pub(crate) fn make_valid_utf8_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
     match args.first() {
         Some(array) => match array.data_type() {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Ok(array.clone()),
