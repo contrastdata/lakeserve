@@ -380,6 +380,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   columns after skipping rows. Batches could arrive out of order and leave gaps or
   repeat rows when a client read the result a page at a time.
 
+- Arguments by name for the functions for which Spark has names, as in
+  `mask(lowerChar => 'q', str => 'AbC-1')`. The names were ignored, so that arguments in another order
+  than the function's took each other's place.
+
 - `from_json`, `from_csv` and `from_xml` read text as Spark does. A value of another type leaves
   its field NULL, where `from_csv` failed the query. CSV keeps the spaces around a value, reads
   quotes and escapes, and no longer ignores the options `quote`, `escape`, `comment`, `nullValue`,
