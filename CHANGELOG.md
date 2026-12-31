@@ -229,6 +229,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A query that waits for memory gives up, or has the largest query make room, once queries have
+  freed none for a second. Small queries that came and went counted as memory being freed, so a
+  steady stream of them could keep a large query waiting for ever.
+
 - A server with little memory no longer pauses its scans for seconds while the block cache writes to
   disk. Up to 512 MiB of fetched blocks can wait to be written, whatever the server's memory, and
   queries had to wait until the disk took them. Beyond a twelfth of the memory the server uses,
