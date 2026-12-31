@@ -122,7 +122,7 @@ impl Reads {
                     let read = move || {
                         let file = open(&path).ok()?;
                         read_ahead(&file, &around);
-                        read_ahead(&file, &ranges);
+                        start_ahead(&file, &ranges);
                         read_ranges(file, &ranges, buffers?)
                     };
                     tokio::task::spawn_blocking(read)
@@ -364,7 +364,7 @@ fn joined(ranges: &[Range<u64>]) -> Vec<Range<u64>> {
 #[cfg(target_os = "linux")]
 const ASKED_AT_ONCE: u64 = 256 << 10;
 
-/// Starts reading `ranges` of `file` into the page cache, which a read of them then waits for.
+/// Starts reading all of `ranges` of `file` into the page cache, where other reads find them.
 #[cfg(target_os = "linux")]
 fn read_ahead(file: &File, ranges: &[Range<u64>]) {
     for range in joined(ranges) {
@@ -382,8 +382,21 @@ fn read_ahead(file: &File, ranges: &[Range<u64>]) {
     }
 }
 
+/// Starts reading the first of each of `ranges` of `file`, one of the disk's largest requests. The
+/// read of them asks for the rest as it goes, so that scans at once keep the disk busy in turns:
+/// if each asked for all it reads, they would all wait for the disk, and then the disk for them.
+#[cfg(target_os = "linux")]
+fn start_ahead(file: &File, ranges: &[Range<u64>]) {
+    for range in joined(ranges) {
+        advise(file, &range, libc::POSIX_FADV_WILLNEED);
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 fn read_ahead(_file: &File, _ranges: &[Range<u64>]) {}
+
+#[cfg(not(target_os = "linux"))]
+fn start_ahead(_file: &File, _ranges: &[Range<u64>]) {}
 
 impl fmt::Display for LocalFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
