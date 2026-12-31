@@ -10,25 +10,25 @@ use lakeserve_common::utils::datetime::{
 };
 use lakeserve_sql_parser::ast::expression::{BooleanLiteral, Expr, IntervalExpr, OrderDirection};
 use lakeserve_sql_parser::ast::identifier::{Ident, ObjectName};
-use lakeserve_sql_parser::ast::keywords::{Cascade, Overwrite};
+use lakeserve_sql_parser::ast::keywords::{By, Cascade, Exists, If, Into, Name, Not, Overwrite};
 use lakeserve_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use lakeserve_sql_parser::ast::operator::{Minus, Plus};
-use lakeserve_sql_parser::ast::query::{IdentList, WhereClause};
+use lakeserve_sql_parser::ast::query::{IdentList, Query, QueryBody, QueryTerm, WhereClause};
 use lakeserve_sql_parser::ast::statement::{
     AlterColumnOperation, AlterTableOperation, AlterViewOperation, AnalyzeTableModifier,
     AsQueryClause, Assignment, AssignmentList, ColumnAlteration, ColumnAlterationList,
     ColumnAlterationOption, ColumnDefinition, ColumnDefinitionList, ColumnDefinitionOption,
     ColumnDropList, ColumnPosition, ColumnTypeDefinition, CommentValue, CreateDatabaseClause,
     CreateTableClause, CreateViewClause, CreateViewDefinition, DeleteTableAlias,
-    DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertDirectoryDestination,
-    MergeMatchClause, MergeMatchedAction, MergeNotMatchedBySourceAction,
-    MergeNotMatchedByTargetAction, MergeSource, PartitionByItem, PartitionByList, PartitionClause,
-    PartitionValue, PartitionValueList, PropertyKey, PropertyKeyList, PropertyKeyValue,
-    PropertyList, PropertyValue, RowFormat, RowFormatDelimitedClause, SetClause,
-    SetPropertyKeyValue, ShowFunctionScope, ShowFunctionsClause, ShowFunctionsPattern, SortColumn,
-    SortColumnClause, SortColumnList, Statement, TableColumnIdentityOption,
-    TableColumnIdentityOptions, TimeZoneValue, UpdateTableAlias, ViewColumn, ViewColumnList,
-    ViewUsingClause,
+    DescribeFunctionName, DescribeItem, ExplainFormat, FileFormat, InsertBranch,
+    InsertDirectoryDestination, MergeMatchClause, MergeMatchedAction,
+    MergeNotMatchedBySourceAction, MergeNotMatchedByTargetAction, MergeSource, PartitionByItem,
+    PartitionByList, PartitionClause, PartitionValue, PartitionValueList, PropertyKey,
+    PropertyKeyList, PropertyKeyValue, PropertyList, PropertyValue, RowFormat,
+    RowFormatDelimitedClause, SetClause, SetPropertyKeyValue, ShowFunctionScope,
+    ShowFunctionsClause, ShowFunctionsPattern, SortColumn, SortColumnClause, SortColumnList,
+    Statement, TableColumnIdentityOption, TableColumnIdentityOptions, TimeZoneValue,
+    UpdateTableAlias, ViewColumn, ViewColumnList, ViewUsingClause,
 };
 use lakeserve_sql_parser::tree::TreeText;
 
@@ -113,15 +113,113 @@ fn from_ast_describe_function_name(name: DescribeFunctionName) -> SqlResult<spec
 }
 
 /// Converts a parsed SQL AST statement into a spec plan (either a query or a command).
+/// Where an insert puts its rows.
+struct InsertTarget {
+    into_or_overwrite: Either<Into, Overwrite>,
+    name: ObjectName,
+    partition: Option<PartitionClause>,
+    if_not_exists: Option<(If, Not, Exists)>,
+    columns: Option<Either<(By, Name), IdentList>>,
+}
+
+fn from_ast_insert(target: InsertTarget, query: spec::QueryPlan) -> SqlResult<spec::CommandNode> {
+    let InsertTarget {
+        into_or_overwrite,
+        name,
+        partition,
+        if_not_exists,
+        columns,
+    } = target;
+    let overwrite = matches!(into_or_overwrite, Either::Right(Overwrite { .. }));
+    if !overwrite && if_not_exists.is_some() {
+        return Err(SqlError::invalid(
+            "[INVALID_STATEMENT_OR_CLAUSE] The statement or clause: INSERT INTO ... IF NOT EXISTS is not valid.",
+        ));
+    }
+    let partition = if let Some(partition) = partition {
+        from_ast_partition(partition)?
+    } else {
+        vec![]
+    };
+    if if_not_exists.is_some() {
+        let dynamic = partition
+            .iter()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.as_ref())
+            .collect::<Vec<&str>>();
+        if !dynamic.is_empty() {
+            return Err(SqlError::invalid(format!(
+                "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: IF NOT EXISTS with dynamic partitions: {}.",
+                dynamic.join(", ")
+            )));
+        }
+    }
+    let mode = match columns {
+        Some(Either::Left((_, _))) => spec::InsertMode::InsertByName { overwrite },
+        Some(Either::Right(columns)) => spec::InsertMode::InsertByColumns {
+            columns: from_ast_identifier_list(columns)?,
+            overwrite,
+        },
+        None => spec::InsertMode::InsertByPosition { overwrite },
+    };
+    Ok(spec::CommandNode::InsertInto {
+        input: Box::new(query),
+        table: from_ast_object_name(name)?,
+        mode,
+        partition,
+        if_not_exists: if_not_exists.is_some(),
+    })
+}
+
+/// One of the inserts after `query`, which must be only a FROM.
+fn from_ast_insert_branch(query: &Query, insert: InsertBranch) -> SqlResult<spec::CommandNode> {
+    let InsertBranch {
+        insert: _,
+        into_or_overwrite,
+        table: _,
+        name,
+        partition,
+        if_not_exists,
+        columns,
+        body,
+        modifiers,
+    } = insert;
+    let target = InsertTarget {
+        into_or_overwrite,
+        name,
+        partition,
+        if_not_exists,
+        columns,
+    };
+    let mut query = query.clone();
+    match query.body.as_mut() {
+        QueryBody::Term(term) if query.modifiers.is_empty() => match term.as_mut() {
+            QueryTerm::FromFirst(from) if from.body.is_none() => from.body = Some(body),
+            _ => return Err(SqlError::invalid("INSERT after a query with a SELECT")),
+        },
+        _ => return Err(SqlError::invalid("INSERT after a query with a SELECT")),
+    }
+    query.modifiers = modifiers;
+    from_ast_insert(target, from_ast_query(query)?)
+}
+
 pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
     deeper(|| from_ast_nested_statement(statement))
 }
 
 fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
     match statement {
-        Statement::Query(query) => {
+        Statement::Query(query, inserts) if inserts.is_empty() => {
             let plan = from_ast_query(query)?;
             Ok(spec::Plan::Query(plan))
+        }
+        Statement::Query(query, inserts) => {
+            let inserts = inserts
+                .into_iter()
+                .map(|insert| from_ast_insert_branch(&query, insert))
+                .collect::<SqlResult<Vec<_>>>()?;
+            let node = spec::CommandNode::MultiInsert { inserts };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::CallProcedure {
             call: _,
@@ -917,46 +1015,15 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             columns,
             query,
         } => {
-            let overwrite = matches!(into_or_overwrite, Either::Right(Overwrite { .. }));
-            if !overwrite && if_not_exists.is_some() {
-                return Err(SqlError::invalid(
-                    "[INVALID_STATEMENT_OR_CLAUSE] The statement or clause: INSERT INTO ... IF NOT EXISTS is not valid.",
-                ));
-            }
-            let partition = if let Some(partition) = partition {
-                from_ast_partition(partition)?
-            } else {
-                vec![]
-            };
-            if if_not_exists.is_some() {
-                let dynamic = partition
-                    .iter()
-                    .filter(|(_, value)| value.is_none())
-                    .map(|(name, _)| name.as_ref())
-                    .collect::<Vec<&str>>();
-                if !dynamic.is_empty() {
-                    return Err(SqlError::invalid(format!(
-                        "[_LEGACY_ERROR_TEMP_0035] Operation not allowed: IF NOT EXISTS with dynamic partitions: {}.",
-                        dynamic.join(", ")
-                    )));
-                }
-            }
-            let mode = match columns {
-                Some(Either::Left((_, _))) => spec::InsertMode::InsertByName { overwrite },
-                Some(Either::Right(columns)) => spec::InsertMode::InsertByColumns {
-                    columns: from_ast_identifier_list(columns)?,
-                    overwrite,
-                },
-                None => spec::InsertMode::InsertByPosition { overwrite },
+            let target = InsertTarget {
+                into_or_overwrite,
+                name,
+                partition,
+                if_not_exists,
+                columns,
             };
             let query = from_ast_with_clause(from_ast_query(query)?, with)?;
-            let node = spec::CommandNode::InsertInto {
-                input: Box::new(query),
-                table: from_ast_object_name(name)?,
-                mode,
-                partition,
-                if_not_exists: if_not_exists.is_some(),
-            };
+            let node = from_ast_insert(target, query)?;
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::MergeInto {

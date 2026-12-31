@@ -1280,7 +1280,7 @@ impl Shape {
             {
                 Shape::Write(WriteKind::MaterializeIndex)
             }
-            C::InsertInto { .. } => Shape::Write(WriteKind::Insert),
+            C::InsertInto { .. } | C::MultiInsert { .. } => Shape::Write(WriteKind::Insert),
             C::Update { .. } => Shape::Write(WriteKind::Update),
             C::Delete { .. } => Shape::Write(WriteKind::Delete),
             C::MergeInto { .. } => Shape::Write(WriteKind::Merge),

@@ -36,13 +36,33 @@ use crate::ast::operator::{
     LessThan, LessThanEquals, LessThanGreaterThan, Minus, NotEquals, Percent, Plus,
     RightParenthesis, Semicolon, Slash, Spaceship, Tilde, TripleGreaterThan, VerticalBar,
 };
-use crate::ast::query::{AliasClause, IdentList, Query, WhereClause, WithClause};
+use crate::ast::query::{
+    AliasClause, FromFirstBody, IdentList, Query, QueryModifier, WhereClause, WithClause,
+};
 use crate::combinator::{boxed, compose, sequence, unit};
 use crate::common::Sequence;
 use crate::options::ParserOptions;
 use crate::span::TokenSpan;
 use crate::token::{Token, TokenLabel};
 use crate::tree::TreeParser;
+
+/// One of the inserts after a FROM, which selects from it.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "Expr")]
+pub struct InsertBranch {
+    pub insert: Insert,
+    pub into_or_overwrite: Either<Into, Overwrite>,
+    pub table: Option<Table>,
+    pub name: ObjectName,
+    #[parser(function = |e, o| compose(e, o))]
+    pub partition: Option<PartitionClause>,
+    pub if_not_exists: Option<(If, Not, Exists)>,
+    pub columns: Option<Either<(By, Name), IdentList>>,
+    #[parser(function = |e, o| compose(e, o))]
+    pub body: FromFirstBody,
+    #[parser(function = |e, o| compose(e, o))]
+    pub modifiers: Vec<QueryModifier>,
+}
 
 /// Parse a statement terminator: a semicolon or the end of input.
 pub(crate) fn statement_end<'a, I, E>(
@@ -60,7 +80,12 @@ where
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
 #[parser(dependency = "(Statement, Query, Expr, DataType)", label = TokenLabel::Statement)]
 pub enum Statement {
-    Query(#[parser(function = |(_, q, _, _), _| q)] Query),
+    /// A query, or the inserts that follow it if it is only a FROM, as in Hive's
+    /// `FROM t INSERT INTO a SELECT ... INSERT INTO b SELECT ...`.
+    Query(
+        #[parser(function = |(_, q, _, _), _| q)] Query,
+        #[parser(function = |(_, _, e, _), o| compose(e, o))] Vec<InsertBranch>,
+    ),
     CallProcedure {
         call: Call,
         name: ObjectName,

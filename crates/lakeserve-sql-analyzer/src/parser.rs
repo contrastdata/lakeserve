@@ -385,8 +385,8 @@ mod tests {
         assert!(matches!(
             tree.as_slice(),
             [
-                Statement::Query(Query { .. }),
-                Statement::Query(Query { .. }),
+                Statement::Query(Query { .. }, _),
+                Statement::Query(Query { .. }, _),
             ]
         ));
         Ok(())
@@ -611,7 +611,7 @@ mod tests {
                     ..
                 },
                 Statement::Explain { .. },
-                Statement::Query(_),
+                Statement::Query(..),
             ]
         ));
         assert!(matches!(

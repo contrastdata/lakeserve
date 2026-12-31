@@ -136,6 +136,7 @@ impl CommandPlan {
         matches!(
             self.node,
             CommandNode::InsertInto { .. }
+                | CommandNode::MultiInsert { .. }
                 | CommandNode::MergeInto(_)
                 | CommandNode::Update { .. }
                 | CommandNode::Delete { .. }
@@ -592,6 +593,10 @@ pub enum CommandNode {
         mode: InsertMode,
         partition: Vec<(Identifier, Option<Expr>)>,
         if_not_exists: bool,
+    },
+    /// The inserts of `FROM t INSERT INTO a SELECT ... INSERT INTO b SELECT ...`, in order.
+    MultiInsert {
+        inserts: Vec<CommandNode>,
     },
     InsertOverwriteDirectory {
         input: Box<QueryPlan>,

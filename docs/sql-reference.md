@@ -57,6 +57,7 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `INSERT INTO` | Stable | `TABLE` keyword, `PARTITION (...)` (Iceberg tables only), a column list or `BY NAME`, and a `WITH` clause before `INSERT` work. An insert of `VALUES` into an Iceberg table is buffered and committed with other inserts into the table (see [inserting rows](ingest.md)). |
 | `INSERT OVERWRITE` | Stable | As `INSERT INTO`. Static or dynamic partition overwrite (`spark.sql.sources.partitionOverwriteMode`). `IF NOT EXISTS` is rejected. |
 | `INSERT INTO ... REPLACE WHERE` | Stable | Replaces the rows that match the condition. |
+| `FROM ... INSERT ... INSERT ...` | Stable | Several inserts into tables, each with its own `SELECT` of the shared `FROM`. They run one after another; if one fails, those before it stay. |
 | `INSERT OVERWRITE [LOCAL] DIRECTORY` | Experimental | `USING` a format with `OPTIONS`, or `STORED AS` a format. `ROW FORMAT` and `STORED AS INPUTFORMAT` are rejected. |
 | `DELETE FROM` | Stable | Iceberg tables. |
 | `UPDATE` | Stable | Iceberg tables. |
@@ -143,7 +144,6 @@ These Spark statements fail with a syntax error:
 - `ADD`/`LIST FILE`, `JAR` and `ARCHIVE`.
 - `MSCK REPAIR TABLE`, `SHOW PARTITIONS`, `SHOW CURRENT NAMESPACE`, and `REFRESH` of a path.
 - `DECLARE VARIABLE` and `EXECUTE IMMEDIATE`.
-- Multi-insert queries (`FROM t INSERT ... INSERT ...`).
 - `INSERT WITH SCHEMA EVOLUTION`, `INSERT ... REPLACE ON` and `REPLACE USING`.
 - Change queries (`CHANGES FROM VERSION ...`).
 

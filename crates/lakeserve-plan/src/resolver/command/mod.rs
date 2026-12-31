@@ -378,6 +378,9 @@ impl PlanResolver<'_> {
                 )
                 .await
             }
+            CommandNode::MultiInsert { inserts } => {
+                self.resolve_command_multi_insert(inserts, state).await
+            }
             CommandNode::MergeInto(merge) => self.resolve_command_merge_into(merge, state).await,
             CommandNode::SetVariable { variable, value } => {
                 self.resolve_command_set_variable(variable, value).await

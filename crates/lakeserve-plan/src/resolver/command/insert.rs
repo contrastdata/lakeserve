@@ -5,7 +5,7 @@ use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::{
-    BinaryExpr, Expr, LogicalPlan, LogicalPlanBuilder, Operator, UNNAMED_TABLE, col, lit,
+    BinaryExpr, Expr, Extension, LogicalPlan, LogicalPlanBuilder, Operator, UNNAMED_TABLE, col, lit,
 };
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
@@ -16,6 +16,7 @@ use lakeserve_common_datafusion::catalog::{
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
+use lakeserve_logical_plan::barrier::BarrierNode;
 use lakeserve_source::append::ProducerCheckpoint;
 use lakeserve_source::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use lakeserve_source::lakesource::LakeSource;
@@ -29,6 +30,30 @@ use crate::resolver::state::PlanResolverState;
 use crate::resolver::{AppendSchema, PlanResolver};
 
 impl PlanResolver<'_> {
+    /// Resolves inserts that run one after the other. Each reads its source as it was before the
+    /// first.
+    pub(super) async fn resolve_command_multi_insert(
+        &self,
+        inserts: Vec<spec::CommandNode>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let mut plans = vec![];
+        for insert in inserts {
+            let insert = self.resolve_command_plan(spec::CommandPlan::new(insert), state);
+            plans.push(Box::pin(insert).await?);
+        }
+        // The first is the outermost, so that no insert starts before the one ahead of it is done.
+        plans
+            .into_iter()
+            .rev()
+            .reduce(|later, insert| {
+                LogicalPlan::Extension(Extension {
+                    node: Arc::new(BarrierNode::new(vec![Arc::new(insert)], Arc::new(later))),
+                })
+            })
+            .ok_or_else(|| PlanError::internal("multi-insert without an insert"))
+    }
+
     pub(super) async fn resolve_command_insert_overwrite_directory(
         &self,
         input: spec::QueryPlan,
