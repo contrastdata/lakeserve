@@ -11,9 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-24.04-arm, part: H64, kind: h, shape: 10x4, parallelism: 64 }
-          - { runner: ubuntu-24.04, part: H64, kind: h, shape: 10x4, parallelism: 64 }
-          - { runner: ubuntu-24.04-arm, part: HL, kind: h, shape: 10x4, limit: '3221225472' }
+          - { runner: ubuntu-24.04, part: H, kind: h, shape: 10x4 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 340
     steps:
