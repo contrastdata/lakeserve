@@ -163,6 +163,10 @@ pub enum CatalogCommand {
         is_global: bool,
         options: DropTemporaryViewOptions,
     },
+    DropSessionVariable {
+        name: String,
+        if_exists: bool,
+    },
     DropView {
         view: Vec<String>,
         options: DropViewOptions,
@@ -249,6 +253,7 @@ impl CatalogCommand {
             CatalogCommand::RegisterTableFunction { .. } => "RegisterTableFunction",
             CatalogCommand::DropFunction { .. } => "DropFunction",
             CatalogCommand::DropTemporaryView { .. } => "DropTemporaryView",
+            CatalogCommand::DropSessionVariable { .. } => "DropSessionVariable",
             CatalogCommand::DropView { .. } => "DropView",
             CatalogCommand::CreateTemporaryView { .. } => "CreateTemporaryView",
             CatalogCommand::CreateView { .. } => "CreateView",
@@ -288,7 +293,8 @@ impl CatalogCommand {
             CatalogCommand::SetCurrentCatalog { .. }
             | CatalogCommand::SetCurrentDatabase { .. }
             | CatalogCommand::RegisterFunction { .. }
-            | CatalogCommand::RegisterTableFunction { .. } => display.empty().schema()?,
+            | CatalogCommand::RegisterTableFunction { .. }
+            | CatalogCommand::DropSessionVariable { .. } => display.empty().schema()?,
             CatalogCommand::CurrentCatalog | CatalogCommand::CurrentDatabase => {
                 display.strings().schema()?
             }
@@ -910,6 +916,10 @@ impl CatalogCommand {
                     manager.drop_temporary_view(&view, options).await?;
                 }
                 display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::DropSessionVariable { name, if_exists } => {
+                manager.session_variables().remove(&name, if_exists)?;
+                display.empty().to_record_batch(vec![])?
             }
             CatalogCommand::DropView { view, options } => {
                 manager.forget_cached_table(&view).await?;

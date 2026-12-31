@@ -66,6 +66,18 @@ pub(super) struct PlanResolverStateConfig {
     pub preserve_count_argument_columns: bool,
 }
 
+/// What the names of the session's variables stand for in a statement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SessionVariableUse {
+    /// Their values as the statement is resolved.
+    #[default]
+    Values,
+    /// The values that they have as the plan is run, for a plan that is kept: a temporary view.
+    References,
+    /// Nothing: other sessions, which do not have the variables, can read the persistent view.
+    Refused,
+}
+
 #[derive(Debug, Default)]
 pub(super) enum AggregateState {
     Lateral {
@@ -131,6 +143,8 @@ pub(super) struct PlanResolverState {
     /// Unresolved subquery references from a WithRelations node, keyed by plan_id.
     subquery_references: HashMap<i64, spec::QueryPlan>,
     config: PlanResolverStateConfig,
+    /// What a name of a session variable stands for.
+    pub(super) session_variables: SessionVariableUse,
     /// Named parameter values available while resolving a `WithParameters` query node.
     /// These provide placeholder types and support early `IDENTIFIER` evaluation.
     param_values: std::collections::HashMap<String, ScalarValue>,
@@ -215,6 +229,7 @@ impl PlanResolverState {
             parameter_view_origins: HashSet::new(),
             subquery_references: HashMap::new(),
             config: PlanResolverStateConfig::default(),
+            session_variables: SessionVariableUse::default(),
             param_values: std::collections::HashMap::new(),
             positional_param_values: Vec::new(),
             lambda_param_scopes: Vec::new(),

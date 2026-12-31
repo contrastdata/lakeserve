@@ -107,6 +107,7 @@ mod tests {
 
     mod row_samples;
     mod server_plans;
+    mod session_variables;
     mod sf100;
     mod sliding_aggregates;
     mod star_arguments;

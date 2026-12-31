@@ -63,10 +63,12 @@ use lakeserve_physical_plan::remote_checkpoint::{
 };
 use lakeserve_physical_plan::repartition::ExplicitRepartitionExec;
 use lakeserve_physical_plan::schema_pivot::SchemaPivotExec;
+use lakeserve_physical_plan::session_variable::SessionVariableExec;
 use lakeserve_physical_plan::show_string::ShowStringExec;
 use lakeserve_physical_plan::spark_partition_id::SparkPartitionIdExec;
 use lakeserve_plan::catalog::CatalogCommandNode;
 use lakeserve_plan::procedure::LakeProcedureNode;
+use lakeserve_plan::session_variable::SessionVariableNode;
 use lakeserve_storage::remote_checkpoint::RemoteCheckpointRegistry;
 
 pub struct ExtensionQueryPlanner {
@@ -479,6 +481,14 @@ impl ExtensionPlanner for ExtensionPhysicalPlanner {
         } else if let Some(node) = node.as_any().downcast_ref::<CatalogCommandNode>() {
             let schema = node.schema().inner().clone();
             Arc::new(CatalogCommandExec::new(node.command().clone(), schema))
+        } else if let Some(node) = node.as_any().downcast_ref::<SessionVariableNode>() {
+            let [input] = physical_inputs else {
+                return internal_err!("SessionVariable requires exactly one physical input");
+            };
+            Arc::new(SessionVariableExec::new(
+                input.clone(),
+                node.action().clone(),
+            ))
         } else if let Some(node) = node.as_any().downcast_ref::<LakeProcedureNode>() {
             let [input] = physical_inputs else {
                 return internal_err!("LakeProcedure requires exactly one physical input");

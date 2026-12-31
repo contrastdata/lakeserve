@@ -318,6 +318,7 @@ pub(crate) static OPERATORS: &[Entry] = &[
     immediate(&["NoopSinkExec"]),
     immediate(&["RemoteCheckpointCommitExec"]),
     immediate(&["RemoteCheckpointWriteExec"]),
+    immediate(&["SessionVariableExec"]),
     // A materialized CTE's scans read the rows that its node keeps in the process that runs it,
     // which runs them all: on a cluster, the runner computes the CTE first and puts its rows in
     // place of its scans. `CteScanExec` is a scan with the CTE's body.

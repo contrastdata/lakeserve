@@ -16,6 +16,7 @@ pub enum CatalogObject {
     View,
     Function,
     TemporaryView,
+    SessionVariable,
     LogicalPlan,
 }
 
@@ -30,6 +31,7 @@ impl fmt::Display for CatalogObject {
             CatalogObject::View => "View",
             CatalogObject::Function => "Function",
             CatalogObject::TemporaryView => "Temporary View",
+            CatalogObject::SessionVariable => "Variable",
             CatalogObject::LogicalPlan => "Logical Plan",
         };
         write!(f, "{name}")

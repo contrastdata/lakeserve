@@ -758,6 +758,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   others to the keys of its build side. A filter of a small build now carries the keys
   themselves, as in one process, so that such a scan can look them up in an index.
 
+- `DECLARE VARIABLE`, `SET VAR` and `DROP TEMPORARY VARIABLE`. A query reads a variable by its name,
+  or as `session.name` if a column has that name.
+
 - Recursive common table expressions: `WITH RECURSIVE r AS (anchor UNION ALL recursive term)`, on
   one node and on a cluster. `MAX RECURSION LEVEL n`, `spark.sql.cteRecursionLevelLimit` (100) and
   `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects

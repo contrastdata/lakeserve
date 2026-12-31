@@ -18,7 +18,7 @@ use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::state::{PlanResolverState, SessionVariableUse};
 
 impl PlanResolver<'_> {
     pub(in super::super) async fn resolve_catalog_create_view(
@@ -37,6 +37,7 @@ impl PlanResolver<'_> {
             properties,
         } = definition;
         // Resolve the query plan to register fields in state and extract column types.
+        state.session_variables = SessionVariableUse::Refused;
         let resolved_input = self.resolve_query_plan(*input, state).await?;
         let schema = resolved_input.schema();
         let columns = if let Some(columns) = columns {
@@ -194,6 +195,7 @@ impl PlanResolver<'_> {
             }
             _ => None,
         };
+        state.session_variables = SessionVariableUse::References;
         let input = self.resolve_query_plan(*input, state).await?;
         let input = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
             Arc::new(input),

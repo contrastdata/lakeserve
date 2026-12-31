@@ -17,17 +17,17 @@ use crate::ast::keywords::{
     Add, After, All, Alter, Always, Analyze, And, As, Buckets, By, Cache, Call, Cascade, Catalog,
     Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collation, Collection, Column,
     Columns, Comment, Compute, Constraint, Cost, Create, Data, Database, Databases, Dbproperties,
-    Default, Defined, Delete, Delimited, Desc, Describe, Directory, Distributed, Drop, Escaped,
-    Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First, For, Format,
-    Formatted, From, Function, Functions, Generated, Global, Identity, If, In, Increment, Index,
-    Indexes, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like, Limit,
-    Lines, Load, Local, Location, Map, Matched, Materialize, Merge, Name, Namespace, Namespaces,
-    Noscan, Not, Null, On, Options, Or, Outputformat, Overwrite, Partition, Partitioned,
-    Partitions, Properties, Purge, Recover, Refresh, Rename, Replace, Reset, Restrict, Row, Schema,
-    Schemas, Serde, Serdeproperties, Set, Show, Sorted, Source, Start, Statistics, Stored, System,
-    Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time, To, Truncate,
-    Type, Uncache, Unset, Update, Use, User, Using, Values, Verbose, Verify, View, Views, When,
-    With, Zone,
+    Declare, Default, Defined, Delete, Delimited, Desc, Describe, Directory, Distributed, Drop,
+    Escaped, Evolution, Exists, Explain, Extended, External, Fields, Fileformat, First, For,
+    Format, Formatted, From, Function, Functions, Generated, Global, Identity, If, In, Increment,
+    Index, Indexes, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy, Like,
+    Limit, Lines, Load, Local, Location, Map, Matched, Materialize, Merge, Name, Namespace,
+    Namespaces, Noscan, Not, Null, On, Options, Or, Outputformat, Overwrite, Partition,
+    Partitioned, Partitions, Properties, Purge, Recover, Refresh, Rename, Replace, Reset, Restrict,
+    Row, Schema, Schemas, Serde, Serdeproperties, Set, Show, Sorted, Source, Start, Statistics,
+    Stored, System, Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time,
+    To, Truncate, Type, Uncache, Unset, Update, Use, User, Using, Values, Var, Variable, Verbose,
+    Verify, View, Views, When, With, Zone,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -420,6 +420,31 @@ pub enum Statement {
         set: (Set, Time, Zone),
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
         timezone: TimeZoneValue,
+    },
+    /// `DECLARE [OR REPLACE] [VARIABLE] a, b [type] [DEFAULT value]`
+    DeclareVariables {
+        declare: Declare,
+        or_replace: Option<(Or, Replace)>,
+        variable: Option<Either<Variable, Var>>,
+        names: Sequence<ObjectName, Comma>,
+        #[parser(function = |(_, _, _, d), o| compose(d, o))]
+        data_type: Option<DataType>,
+        #[parser(function = |(_, _, e, _), o| unit(o).then(e).or_not())]
+        default: Option<(Either<Default, Equals>, Expr)>,
+    },
+    // Before the properties, which can have a key named `VARIABLE`.
+    SetVariables {
+        set: Set,
+        variable: Either<Variable, Var>,
+        #[parser(function = |(_, q, e, _), o| compose((q, e), o))]
+        values: SetVariablesClause,
+    },
+    DropVariable {
+        drop: Drop,
+        temporary: Either<Temp, Temporary>,
+        variable: Either<Variable, Var>,
+        if_exists: Option<(If, Exists)>,
+        name: ObjectName,
     },
     SetProperty {
         set: Set,
@@ -1360,6 +1385,27 @@ pub struct Assignment {
     pub equals: Equals,
     #[parser(function = |e, _| e)]
     pub value: Expr,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+#[parser(dependency = "(Query, Expr)")]
+pub enum SetVariablesClause {
+    /// `(a, b) = (SELECT ...)`
+    Query {
+        left: LeftParenthesis,
+        names: Sequence<ObjectName, Comma>,
+        right: RightParenthesis,
+        equals: Equals,
+        query_left: LeftParenthesis,
+        #[parser(function = |(q, _), _| boxed(q))]
+        query: Box<Query>,
+        query_right: RightParenthesis,
+    },
+    /// `a = 1, b = 2`
+    Assignments(
+        #[parser(function = |(_, e), o| sequence(compose(e, o), unit(o)))]
+        Sequence<Assignment, Comma>,
+    ),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]

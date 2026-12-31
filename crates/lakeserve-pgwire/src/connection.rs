@@ -1266,6 +1266,9 @@ impl Shape {
             | C::SetCurrentCatalog { .. }
             | C::SetVariable { .. }
             | C::ResetVariable { .. }
+            | C::DeclareSessionVariables { .. }
+            | C::SetSessionVariables { .. }
+            | C::DropSessionVariable { .. }
             | C::CacheTable { .. }
             | C::UncacheTable { .. }
             | C::ClearCache
