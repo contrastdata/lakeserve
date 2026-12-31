@@ -83,7 +83,7 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | Lateral joins (`LATERAL` subquery or table function) | Experimental | A subquery may refer to the outer row in any condition and in its select list, also beneath an aggregate, `DISTINCT`, a window function, a `LIMIT` or a set operation, but not beneath `GROUPING SETS`, `ROLLUP` or `CUBE`. The outer relation is read twice for such a subquery, and may not call a function such as `rand()`. `USING` in a lateral join, and an `ON` condition on a lateral table function, are rejected. |
 | `TABLESAMPLE (n PERCENT)`, `TABLESAMPLE (BUCKET x OUT OF y)`, `TABLESAMPLE BERNOULLI` | Stable | A row sample. `REPEATABLE (seed)` gives the same rows for the same seed. |
 | `TABLESAMPLE SYSTEM (n PERCENT)` | Experimental | Keeps whole data files, each with the sample's probability. Only on a direct table reference. Not with `REPEATABLE`, `ROWS` or `BUCKET`. |
-| `TABLESAMPLE (n ROWS)` | Not implemented | |
+| `TABLESAMPLE (n ROWS)` | Stable | As in Spark, a limit: any `n` rows of the table. `REPEATABLE` has no effect on it. |
 | `VERSION AS OF`, `FOR SYSTEM_VERSION AS OF` | Stable | Iceberg tables: a snapshot ID, or a branch or tag name. |
 | `TIMESTAMP AS OF`, `FOR SYSTEM_TIME AS OF` | Experimental | Iceberg tables. The value is a constant expression. |
 | Table-valued functions | Stable | `range` and the generator functions (`explode`, `inline`, `stack`, ...) in `FROM`. Named arguments are rejected except for generator functions. |

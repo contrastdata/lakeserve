@@ -103,6 +103,8 @@ mod tests {
     mod rewrite_data_files;
     mod rewrite_memory;
     mod sentences;
+
+    mod row_samples;
     mod server_plans;
     mod sf100;
     mod sliding_aggregates;

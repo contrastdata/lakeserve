@@ -733,10 +733,7 @@ fn query_plan_with_pipe(
         PipeOperator::Unpivot(unpivot) => {
             query_plan_with_table_modifier(plan, TableModifier::Unpivot(*unpivot))?
         }
-        PipeOperator::Sample(sample) => spec::QueryPlan::new(spec::QueryNode::TableSample {
-            input: Box::new(plan),
-            sample: from_ast_table_sample(*sample)?,
-        }),
+        PipeOperator::Sample(sample) => query_plan_with_table_sample(plan, *sample)?,
         PipeOperator::Join(join) => query_plan_with_join(plan, *join)?,
         PipeOperator::SetOperation(operator, quantifier, right) => {
             let right = from_ast_query_term(*right)?;
@@ -927,6 +924,11 @@ fn from_ast_nested_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan
         } => {
             let temporal = temporal.map(|t| from_ast_temporal(*t)).transpose()?;
             let sample = sample.map(|s| from_ast_table_sample(*s)).transpose()?;
+            let (sample, rows) = match sample {
+                Some(TableSampling::Fraction(sample)) => (Some(sample), None),
+                Some(TableSampling::Rows(rows)) => (None, Some(rows)),
+                None => (None, None),
+            };
             let plan = spec::QueryPlan::new(spec::QueryNode::Read {
                 is_streaming: false,
                 read_type: spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
@@ -936,6 +938,10 @@ fn from_ast_nested_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan
                     options: Default::default(),
                 })),
             });
+            let plan = match rows {
+                Some(rows) => query_plan_with_row_sample(plan, rows),
+                None => plan,
+            };
             let plan = query_plan_with_table_modifiers(plan, modifiers)?;
             query_plan_with_table_alias(plan, alias)
         }
@@ -949,11 +955,7 @@ fn from_ast_nested_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan
         } => {
             let plan = from_ast_query(query)?;
             let plan = if let Some(sample) = sample {
-                let sample = from_ast_table_sample(*sample)?;
-                spec::QueryPlan::new(spec::QueryNode::TableSample {
-                    input: Box::new(plan),
-                    sample,
-                })
+                query_plan_with_table_sample(plan, *sample)?
             } else {
                 plan
             };
@@ -1095,7 +1097,37 @@ fn literal_percent(value: &Expr) -> Option<f64> {
     }
 }
 
-fn from_ast_table_sample(sample: TableSampleClause) -> SqlResult<spec::TableSample> {
+/// What `TABLESAMPLE` keeps of a table.
+enum TableSampling {
+    /// A fraction of the rows, or of the files.
+    Fraction(spec::TableSample),
+    /// `TABLESAMPLE (n ROWS)`: the first `n` rows, whichever they are.
+    Rows(spec::Expr),
+}
+
+fn query_plan_with_table_sample(
+    plan: spec::QueryPlan,
+    sample: TableSampleClause,
+) -> SqlResult<spec::QueryPlan> {
+    Ok(match from_ast_table_sample(sample)? {
+        TableSampling::Fraction(sample) => spec::QueryPlan::new(spec::QueryNode::TableSample {
+            input: Box::new(plan),
+            sample,
+        }),
+        TableSampling::Rows(rows) => query_plan_with_row_sample(plan, rows),
+    })
+}
+
+/// Spark plans a sample of a number of rows as a limit too.
+fn query_plan_with_row_sample(plan: spec::QueryPlan, rows: spec::Expr) -> spec::QueryPlan {
+    spec::QueryPlan::new(spec::QueryNode::Limit {
+        input: Box::new(plan),
+        skip: None,
+        limit: Some(rows),
+    })
+}
+
+fn from_ast_table_sample(sample: TableSampleClause) -> SqlResult<TableSampling> {
     let TableSampleClause {
         sample: _,
         kind,
@@ -1135,12 +1167,12 @@ fn from_ast_table_sample(sample: TableSampleClause) -> SqlResult<spec::TableSamp
                 }
             }
             spec::TableSampleMethod::Percent {
-                value: from_ast_expression(value)?,
+                value: Box::new(from_ast_expression(value)?),
             }
         }
-        TableSampleMethod::Rows { value, rows: _ } => spec::TableSampleMethod::Rows {
-            value: from_ast_expression(value)?,
-        },
+        TableSampleMethod::Rows { value, rows: _ } => {
+            return Ok(TableSampling::Rows(from_ast_expression(value)?));
+        }
         TableSampleMethod::Buckets {
             bucket: _,
             numerator,
@@ -1170,11 +1202,11 @@ fn from_ast_table_sample(sample: TableSampleClause) -> SqlResult<spec::TableSamp
         } = x;
         value
     });
-    Ok(spec::TableSample {
+    Ok(TableSampling::Fraction(spec::TableSample {
         method,
         seed,
         system,
-    })
+    }))
 }
 
 fn from_ast_column_name(name: ObjectName) -> SqlResult<spec::Expr> {

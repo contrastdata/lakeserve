@@ -842,10 +842,7 @@ pub struct TableSample {
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum TableSampleMethod {
     Percent {
-        value: Expr,
-    },
-    Rows {
-        value: Expr,
+        value: Box<Expr>,
     },
     Bucket {
         numerator: usize,
