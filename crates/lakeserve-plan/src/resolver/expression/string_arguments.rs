@@ -2,7 +2,9 @@
 //! numbers or dates, and to BINARY arguments of functions that take strings.
 //! <https://github.com/apache/spark/blob/v4.1.1/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/analysis/AnsiStringPromotionTypeCoercion.scala>
 
-use arrow::datatypes::{DataType, Field};
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::{ExprSchemable, expr, lit, when};
 use lakeserve_function::scalar::spark_cast::SparkCastMode;
@@ -15,6 +17,7 @@ use crate::resolver::expression::ordering::check_argument_types;
 #[derive(Clone, Copy)]
 enum Parameter {
     Date,
+    Timestamp,
     Double,
     Int,
     BigInt,
@@ -24,9 +27,12 @@ enum Parameter {
 }
 
 impl Parameter {
-    fn data_type(self) -> DataType {
+    fn data_type(self, session_timezone: &Arc<str>) -> DataType {
         match self {
             Self::Date => DataType::Date32,
+            Self::Timestamp => {
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(session_timezone)))
+            }
             Self::Double => DataType::Float64,
             Self::Int => DataType::Int32,
             Self::BigInt => DataType::Int64,
@@ -44,7 +50,12 @@ fn function_argument(name: &str, index: usize, count: usize) -> Option<Parameter
             "day" | "dayname" | "dayofmonth" | "dayofweek" | "dayofyear" | "last_day" | "month"
             | "monthname" | "quarter" | "unix_date" | "weekday" | "weekofyear" | "year",
             0,
-        ) => Some(Date),
+        )
+        | ("add_months" | "next_day" | "trunc", 0) => Some(Date),
+        ("date_add" | "date_sub", 0) | ("date_diff" | "datediff", _) if count == 2 => Some(Date),
+        ("date_format" | "hour" | "minute" | "second", 0)
+        | ("date_trunc", 1)
+        | ("months_between", 0..=1) => Some(Timestamp),
         ("ceil" | "ceiling" | "floor", 0) if count == 2 => Some(Decimal),
         ("date_add" | "date_sub", 1) if count == 2 => Some(Int),
         (
@@ -193,7 +204,7 @@ impl PlanResolver<'_> {
                     // The functions that take numbers take a NULL without a type themselves.
                     let is_cast = from.is_string()
                         || (from.is_null() && matches!(parameter, Parameter::Date));
-                    is_cast.then(|| parameter.data_type())
+                    is_cast.then(|| parameter.data_type(&self.config.session_timezone))
                 };
                 types.iter().enumerate().map(target).collect()
             }

@@ -1092,6 +1092,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `ALTER VIEW` with `AS` a query, `RENAME TO`, `SET TBLPROPERTIES` and `UNSET TBLPROPERTIES`. It was
   rejected as not implemented.
 
+- The words `epoch`, `now`, `today`, `tomorrow` and `yesterday` stand for a date or a time where a
+  constant string is cast to one, written after `DATE` or `TIMESTAMP`, or compared with one, as in
+  `WHERE d >= 'yesterday'`. They failed as malformed.
+
 - `round` and `bround` of `-0.0` return `0.0`, as in Spark.
 
 ### Faster

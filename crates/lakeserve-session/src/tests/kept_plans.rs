@@ -471,6 +471,10 @@ async fn queries_that_may_mean_something_else_next_time_are_not_kept() -> Result
         "SELECT count(*) FROM $t WHERE to_timestamp('12:30:00') > to_timestamp('2020-01-01')",
         "SELECT count(*) FROM (SELECT '12:30' AS c, a FROM $t) \
          WHERE to_timestamp(c) > to_timestamp('2020-01-01')",
+        "SELECT count(*) FROM $t WHERE DATE'today' > DATE'2020-01-01'",
+        "SELECT count(*) FROM $t WHERE CAST('now' AS TIMESTAMP) > to_timestamp('2020-01-01')",
+        "SELECT count(*) FROM (SELECT 'today' AS c, a FROM $t) \
+         WHERE CAST(c AS DATE) > DATE'2020-01-01'",
         "SELECT count(*) >= 0 FROM $t TABLESAMPLE (50 PERCENT)",
         "SELECT count(*) FROM temporary",
         "SELECT count(*) FROM $t x JOIN temporary y ON x.a = y.a",

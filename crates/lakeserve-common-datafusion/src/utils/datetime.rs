@@ -1,11 +1,16 @@
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Days, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, Days, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta,
+    TimeZone, Utc,
+};
 use datafusion::arrow::array::timezone::Tz;
+use datafusion::arrow::datatypes::{DataType, Date32Type, TimeUnit};
 use datafusion_common::config::ConfigTimeZone;
-use datafusion_common::{Result, exec_datafusion_err, exec_err};
-use lakeserve_common::utils::datetime::timezone_alias_to_timezone;
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use lakeserve_common::utils::datetime::{SpecialDatetime, timezone_alias_to_timezone};
 
 /// Localize the naive datetime to the time zone.
 /// 1. If the datatime is mapped to exactly one datetime in the time zone, the local datetime
@@ -33,8 +38,8 @@ thread_local! {
     static TODAY_READS: Cell<u64> = const { Cell::new(0) };
 }
 
-/// How often this thread has read today's date by [`SparkZone::current_date`]: a value computed
-/// while the count changed, such as a constant that the optimizer folded, may hold for the day
+/// How often this thread has read today's date by [`SparkZone::current_date`] or
+/// [`special_datetime`]: a value computed while the count changed, such as a constant that the optimizer folded, may hold for the day
 /// only.
 pub fn today_reads() -> u64 {
     TODAY_READS.get()
@@ -92,13 +97,25 @@ impl SparkZone {
     }
 
     pub fn current_date(&self) -> (i64, u32, u32) {
+        let date = self.now().date();
+        (i64::from(date.year()), date.month(), date.day())
+    }
+
+    /// The wall-clock time, which counts as a read of today's date.
+    fn now(&self) -> NaiveDateTime {
         TODAY_READS.set(TODAY_READS.get().wrapping_add(1));
         let now = Utc::now();
-        let date = match self {
-            Self::Fixed(zone) => now.with_timezone(zone).date_naive(),
-            Self::Named(zone) => now.with_timezone(zone).date_naive(),
-        };
-        (i64::from(date.year()), date.month(), date.day())
+        match self {
+            Self::Fixed(zone) => now.with_timezone(zone).naive_local(),
+            Self::Named(zone) => now.with_timezone(zone).naive_local(),
+        }
+    }
+
+    fn localize(&self, datetime: &NaiveDateTime) -> Result<DateTime<Utc>> {
+        match self {
+            Self::Fixed(zone) => localize_with_fallback(zone, datetime),
+            Self::Named(zone) => localize_with_fallback(zone, datetime),
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -142,6 +159,56 @@ impl SparkZone {
         i64::try_from(local_micros - offset_micros)
             .map_err(|_| exec_datafusion_err!("timestamp is outside the microsecond range"))
     }
+}
+
+/// The value of type `to`, a DATE or a timestamp in microseconds, that the constant string `text`
+/// stands for if it is a [`SpecialDatetime`]. Spark reads these words in constants only, not in the
+/// values of a column.
+pub fn special_datetime(
+    text: &str,
+    to: &DataType,
+    session_timezone: &str,
+) -> Result<Option<ScalarValue>> {
+    let Some((special, zone)) = SpecialDatetime::parse(text) else {
+        return Ok(None);
+    };
+    if !zone.is_empty() && SparkZone::parse(zone).is_err() {
+        return Ok(None);
+    }
+    let zone = SparkZone::parse(session_timezone)?;
+    let midnight = |days: i64| {
+        let date = zone.now().date() + TimeDelta::days(days);
+        date.and_time(NaiveTime::MIN)
+    };
+    let local = match special {
+        SpecialDatetime::Epoch => DateTime::UNIX_EPOCH.naive_utc(),
+        SpecialDatetime::Now => zone.now(),
+        SpecialDatetime::Today => midnight(0),
+        SpecialDatetime::Tomorrow => midnight(1),
+        SpecialDatetime::Yesterday => midnight(-1),
+    };
+    let micros = |time: DateTime<Utc>| Some(time.timestamp_micros());
+    Ok(match to {
+        DataType::Date32 => Some(ScalarValue::Date32(Some(Date32Type::from_naive_date(
+            local.date(),
+        )))),
+        DataType::Timestamp(TimeUnit::Microsecond, None) => Some(
+            ScalarValue::TimestampMicrosecond(micros(local.and_utc()), None),
+        ),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(label)) => {
+            let time = match special {
+                SpecialDatetime::Epoch => DateTime::UNIX_EPOCH,
+                // Its wall-clock time may occur twice.
+                SpecialDatetime::Now => Utc::now(),
+                _ => zone.localize(&local)?,
+            };
+            Some(ScalarValue::TimestampMicrosecond(
+                micros(time),
+                Some(Arc::clone(label)),
+            ))
+        }
+        _ => None,
+    })
 }
 
 fn parse_digits(value: &str, min: usize, max: usize) -> Option<u32> {

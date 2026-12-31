@@ -3,6 +3,7 @@ use std::iter::once;
 use chrono::{NaiveDate, NaiveTime};
 use lakeserve_common::spec::{self};
 use lakeserve_common::stack::{check_chain, deeper};
+use lakeserve_common::utils::datetime::SpecialDatetime;
 use lakeserve_sql_parser::ast::expression::{
     AtomExpr, BinaryOperator, CaseElse, CaseWhen, DuplicateTreatment, Expr, FilterClause,
     FunctionArgument, FunctionArgumentList, FunctionExpr, GroupingAnalytics, GroupingColumns,
@@ -1543,7 +1544,9 @@ pub(crate) fn from_ast_window(window: WindowSpec) -> SqlResult<spec::Window> {
 /// The value of a typed literal, which must parse as its type, as Spark checks it while parsing.
 fn typed_literal(value: StringLiteral, type_name: &str) -> SqlResult<String> {
     let value = trim_all(&from_ast_string(value)?).to_string();
+    let special = type_name != "TIME" && SpecialDatetime::parse(&value).is_some();
     let valid = match type_name {
+        _ if special => true,
         "DATE" => parse_date(&value).and_then(NaiveDate::try_from).is_ok(),
         "TIME" => parse_time(&value).and_then(NaiveTime::try_from).is_ok(),
         _ => parse_timestamp(&value).and_then(|x| x.into_naive()).is_ok(),

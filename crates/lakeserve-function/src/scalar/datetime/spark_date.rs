@@ -12,7 +12,7 @@ use lakeserve_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::datetime::format::DateTimeFormat;
 use crate::scalar::datetime::timestamp_parser::plain_date;
-use crate::scalar::datetime::utils::string_array_iter;
+use crate::scalar::datetime::utils::{special_constant, string_array_iter};
 use crate::scalar::spark_string_cast::invalid_input;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -75,7 +75,16 @@ impl ScalarUDFImpl for SparkDate {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
+        let ScalarFunctionArgs {
+            args,
+            config_options,
+            ..
+        } = args;
+        if let [value] = args.as_slice()
+            && let Some(special) = special_constant(value, &DataType::Date32, &config_options)?
+        {
+            return Ok(special);
+        }
         let (arg, format) = match args.len() {
             1 => (args.one()?, None),
             2 => {

@@ -37,7 +37,7 @@ use lakeserve_common_datafusion::type_name::{spark_field_type_to_string, spark_i
 use crate::scalar::datetime::convert_tz::ConvertTz;
 use crate::scalar::datetime::spark_date::SparkDate;
 use crate::scalar::datetime::spark_timestamp::SparkTimestamp;
-use crate::scalar::datetime::utils::string_array_iter;
+use crate::scalar::datetime::utils::{special_constant, string_array_iter};
 use crate::scalar::spark_numeric_cast::{self, overflow_error};
 use crate::scalar::spark_string_cast::cast_strings;
 use crate::scalar::spark_string_to_decimal::convert_strings;
@@ -405,6 +405,10 @@ impl ScalarUDFImpl for SparkCast {
         let Some(value) = args.args.first() else {
             return exec_err!("{} takes three or four arguments", self.name());
         };
+        let special = special_constant(value, args.return_field.data_type(), &args.config_options)?;
+        if let Some(special) = special {
+            return Ok(special);
+        }
         let is_scalar = matches!(value, ColumnarValue::Scalar(_));
         let input = value.to_array(if is_scalar { 1 } else { args.number_rows })?;
         let named = |position: usize, data_type: &DataType| {

@@ -14,7 +14,7 @@ use lakeserve_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::datetime::format::DateTimeFormat;
 use crate::scalar::datetime::timestamp_parser::{ParsedTimestamp, parse_timestamp_string};
-use crate::scalar::datetime::utils::string_array_iter;
+use crate::scalar::datetime::utils::{special_constant, string_array_iter};
 use crate::scalar::spark_string_cast::invalid_input;
 
 /// Truncates a DateTime's nanoseconds to microseconds.
@@ -330,7 +330,17 @@ impl ScalarUDFImpl for SparkTimestamp {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ScalarFunctionArgs { args, .. } = args;
+        let ScalarFunctionArgs {
+            args,
+            config_options,
+            ..
+        } = args;
+        if let [value] = args.as_slice() {
+            let to = DataType::Timestamp(TimeUnit::Microsecond, self.timezone.clone());
+            if let Some(special) = special_constant(value, &to, &config_options)? {
+                return Ok(special);
+            }
+        }
         let (arg, format) = match args.len() {
             1 => (args.one()?, None),
             2 => {

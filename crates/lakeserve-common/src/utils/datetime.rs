@@ -32,6 +32,40 @@ pub fn get_system_timezone() -> &'static str {
     })
 }
 
+/// A word that Spark reads as a date or a time where a query has it as a constant string, as in
+/// `DATE 'today'`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecialDatetime {
+    Epoch,
+    Now,
+    Today,
+    Tomorrow,
+    Yesterday,
+}
+
+impl SpecialDatetime {
+    /// Splits `text` into such a word, in any case, and the name of a time zone, which may follow it
+    /// except after `now`. The zone has no effect on the value, but must exist.
+    pub fn parse(text: &str) -> Option<(Self, &str)> {
+        let text = text.trim_matches(|c| c <= ' ');
+        let end = text
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(text.len());
+        let (word, zone) = text.split_at(end);
+        let special = [
+            ("epoch", Self::Epoch),
+            ("now", Self::Now),
+            ("today", Self::Today),
+            ("tomorrow", Self::Tomorrow),
+            ("yesterday", Self::Yesterday),
+        ]
+        .into_iter()
+        .find_map(|(name, special)| word.eq_ignore_ascii_case(name).then_some(special))?;
+        let zone = zone.trim_start_matches([' ', '\t']);
+        (zone.is_empty() || special != Self::Now).then_some((special, zone))
+    }
+}
+
 pub const fn time_unit_to_multiplier(time_unit: &TimeUnit) -> i64 {
     match time_unit {
         TimeUnit::Second => 1i64,

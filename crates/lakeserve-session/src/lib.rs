@@ -140,6 +140,7 @@ mod tests {
 
     mod stack_rows;
 
+    mod special_datetimes;
     mod statistics_on_write;
     mod storage_credentials;
     mod stored_binary;

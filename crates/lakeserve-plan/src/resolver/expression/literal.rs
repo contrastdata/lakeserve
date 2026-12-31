@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use arrow::array::timezone::Tz;
-use arrow::datatypes::Date32Type;
+use arrow::datatypes::{DataType, Date32Type, TimeUnit};
 use chrono::{NaiveTime, Timelike};
+use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{self, FieldMetadata};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::plan::PlanService;
-use lakeserve_common_datafusion::utils::datetime::localize_with_fallback;
+use lakeserve_common_datafusion::utils::datetime::{localize_with_fallback, special_datetime};
 use lakeserve_sql_analyzer::parser::{parse_date, parse_time, parse_timestamp};
 
 use crate::config::DefaultTimestampType;
@@ -49,10 +51,12 @@ impl PlanResolver<'_> {
         value: String,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let date = parse_date(&value)?;
-        let literal = spec::Literal::Date32 {
-            days: Some(Date32Type::from_naive_date(date.try_into()?)),
+        let timezone = &self.config.session_timezone;
+        let days = match special_datetime(&value, &DataType::Date32, timezone)? {
+            Some(ScalarValue::Date32(days)) => days,
+            _ => Some(Date32Type::from_naive_date(parse_date(&value)?.try_into()?)),
         };
+        let literal = spec::Literal::Date32 { days };
         self.resolve_expression_literal(literal, state)
     }
 
@@ -62,6 +66,9 @@ impl PlanResolver<'_> {
         timestamp_type: spec::TimestampType,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
+        if let Some(literal) = self.special_timestamp(&value, timestamp_type.clone())? {
+            return self.resolve_expression_literal(literal, state);
+        }
         let (datetime, timezone) = parse_timestamp(&value).and_then(|x| x.into_naive())?;
         let timezone = if timezone.is_empty() {
             None
@@ -96,6 +103,36 @@ impl PlanResolver<'_> {
             timestamp_type,
         };
         self.resolve_expression_literal(literal, state)
+    }
+
+    /// The timestamp that a word such as `today` stands for.
+    fn special_timestamp(
+        &self,
+        value: &str,
+        timestamp_type: spec::TimestampType,
+    ) -> PlanResult<Option<spec::Literal>> {
+        let timestamp_type = match (timestamp_type, self.config.default_timestamp_type) {
+            (spec::TimestampType::Configured, DefaultTimestampType::TimestampLtz) => {
+                spec::TimestampType::WithLocalTimeZone
+            }
+            (spec::TimestampType::Configured, DefaultTimestampType::TimestampNtz) => {
+                spec::TimestampType::WithoutTimeZone
+            }
+            (timestamp_type, _) => timestamp_type,
+        };
+        let timezone = &self.config.session_timezone;
+        let label = (timestamp_type == spec::TimestampType::WithLocalTimeZone)
+            .then(|| Arc::clone(timezone));
+        let to = DataType::Timestamp(TimeUnit::Microsecond, label);
+        Ok(match special_datetime(value, &to, timezone)? {
+            Some(ScalarValue::TimestampMicrosecond(microseconds, _)) => {
+                Some(spec::Literal::TimestampMicrosecond {
+                    microseconds,
+                    timestamp_type,
+                })
+            }
+            _ => None,
+        })
     }
 
     pub(super) fn resolve_expression_time(

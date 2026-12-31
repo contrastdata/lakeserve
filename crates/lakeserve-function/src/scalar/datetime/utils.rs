@@ -1,24 +1,42 @@
 use datafusion::arrow::array::types::{Decimal128Type, Int32Type, Time64MicrosecondType};
 use datafusion::arrow::array::{Array, AsArray, Int32Array, PrimitiveArray};
+use datafusion::arrow::datatypes::DataType;
 use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
+use datafusion_common::config::{ConfigOptions, ConfigTimeZone};
 use datafusion_common::{Result, ScalarValue, exec_err};
 use datafusion_expr::ColumnarValue;
+use lakeserve_common_datafusion::utils::datetime::special_datetime;
 
 pub(crate) fn string_array_iter(
     array: &dyn Array,
 ) -> Result<Box<dyn Iterator<Item = Option<&str>> + '_>> {
     match array.data_type() {
-        datafusion::arrow::datatypes::DataType::Utf8 => {
-            Ok(Box::new(as_string_array(array)?.iter()))
-        }
-        datafusion::arrow::datatypes::DataType::LargeUtf8 => {
-            Ok(Box::new(as_large_string_array(array)?.iter()))
-        }
-        datafusion::arrow::datatypes::DataType::Utf8View => {
-            Ok(Box::new(as_string_view_array(array)?.iter()))
-        }
+        DataType::Utf8 => Ok(Box::new(as_string_array(array)?.iter())),
+        DataType::LargeUtf8 => Ok(Box::new(as_large_string_array(array)?.iter())),
+        DataType::Utf8View => Ok(Box::new(as_string_view_array(array)?.iter())),
         data_type => exec_err!("expected string array, got {data_type}"),
     }
+}
+
+/// The value of type `to` of a constant string such as `today`, which Spark reads as a date or a
+/// time in constants but not in columns. None for all other values.
+pub(crate) fn special_constant(
+    value: &ColumnarValue,
+    to: &DataType,
+    config: &ConfigOptions,
+) -> Result<Option<ColumnarValue>> {
+    let ColumnarValue::Scalar(value) = value else {
+        return Ok(None);
+    };
+    let Some(text) = value.try_as_str().flatten() else {
+        return Ok(None);
+    };
+    let session = config.execution.time_zone.as_ref();
+    let timezone = match to {
+        DataType::Timestamp(_, Some(timezone)) => timezone.as_ref(),
+        _ => session.map_or("UTC", ConfigTimeZone::as_str),
+    };
+    Ok(special_datetime(text, to, timezone)?.map(ColumnarValue::Scalar))
 }
 
 // Shared array conversion helpers for make_timestamp functions
