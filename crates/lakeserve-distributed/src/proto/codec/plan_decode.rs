@@ -303,6 +303,7 @@ impl RemoteExecutionCodec {
                 row_selections,
                 statistics_bounds,
                 steered,
+                distinct_values,
             }) => {
                 let mut base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
@@ -363,7 +364,8 @@ impl RemoteExecutionCodec {
                 let mut source = ParquetSource::new(table_schema)
                     .with_parquet_file_reader_factory(reader_factory)
                     .with_table_parquet_options(options)
-                    .with_statistics_bounds(statistics_bounds);
+                    .with_statistics_bounds(statistics_bounds)
+                    .with_distinct_values(distinct_values);
                 // Files are sent without the size of their footer that planning learned. Without
                 // a hint, a reader asks for the footer's length, the footer and each part of the
                 // page index in turn.

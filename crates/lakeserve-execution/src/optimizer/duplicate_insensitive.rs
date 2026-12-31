@@ -130,12 +130,9 @@ struct Context<'a> {
     finished_above: bool,
 }
 
-/// `aggregate` with the joins of its input reduced, if its result does not depend on how many
-/// times a row of its input repeats.
-fn reduce_aggregate_input(
-    aggregate: &AggregateExec,
-    statistics: &SessionStatistics<'_>,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+/// Whether the result of `aggregate`, which reads rows, does not depend on how many times a row of
+/// its input repeats.
+pub(super) fn ignores_duplicates(aggregate: &AggregateExec) -> bool {
     // A final aggregation merges states: its input is the partial aggregation, reduced already.
     if !matches!(
         aggregate.mode(),
@@ -148,21 +145,29 @@ fn reduce_aggregate_input(
                     "min" | "max" | "bool_and" | "bool_or"
                 ))
     }) {
-        return Ok(None);
+        return false;
     }
     // A function that returns another value on each call returns as many values as it is
     // called: how many times a row repeats then counts.
-    let volatile = aggregate
+    !aggregate
         .group_expr()
         .expr()
         .iter()
         .any(|(expr, _)| is_volatile(expr))
-        || aggregate
+        && !aggregate
             .aggr_expr()
             .iter()
             .any(|aggregate| aggregate.expressions().iter().any(is_volatile))
-        || aggregate.filter_expr().iter().flatten().any(is_volatile);
-    if volatile {
+        && !aggregate.filter_expr().iter().flatten().any(is_volatile)
+}
+
+/// `aggregate` with the joins of its input reduced, if its result does not depend on how many
+/// times a row of its input repeats.
+fn reduce_aggregate_input(
+    aggregate: &AggregateExec,
+    statistics: &SessionStatistics<'_>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if !ignores_duplicates(aggregate) {
         return Ok(None);
     }
     let input = aggregate.input();

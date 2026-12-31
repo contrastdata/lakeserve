@@ -1672,6 +1672,34 @@ fn test_round_trip_parquet_key_set_predicate() -> Result<()> {
     Ok(())
 }
 
+/// Workers read the dictionaries of a scan's column in place of its rows only when nothing above
+/// the scan counts how often a row repeats.
+#[test]
+fn test_round_trip_parquet_distinct_values() -> Result<()> {
+    use datafusion::execution::object_store::ObjectStoreUrl;
+
+    for distinct in [false, true] {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let source = ParquetSource::new(schema).with_distinct_values(distinct);
+        let config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+                .build();
+        let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
+        let codec = RemoteExecutionCodec;
+        let bytes = crate::proto::encode_remote_physical_plan(&codec, plan)?;
+        let decoded =
+            crate::proto::decode_remote_physical_plan(&TaskContext::default(), &codec, &bytes)?;
+        let (_, source) = lakeserve_common_datafusion::scan::parquet_scan(&decoded)
+            .ok_or_else(|| plan_datafusion_err!("decoded plan is not a Parquet scan"))?;
+        assert_eq!(source.distinct_values(), distinct);
+    }
+    Ok(())
+}
+
 /// Workers prune the files of a scan by their statistics as bounds when the scan declares
 /// them so (Iceberg's), and only then.
 #[test]

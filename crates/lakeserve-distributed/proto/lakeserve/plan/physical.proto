@@ -665,6 +665,9 @@ message ParquetExecNode {
   // scan of the query it is and which of its tasks this one; every file of the scan is marked.
   SteeredScanTag steered = 10;
   ParquetRowSelections row_selections = 11;
+  // Whether nothing above the scan counts how often a row repeats, so that it may read the
+  // dictionaries of its column instead of the rows.
+  bool distinct_values = 12;
 }
 
 // Separate from position deletes. When a predicate was resolved by the index,

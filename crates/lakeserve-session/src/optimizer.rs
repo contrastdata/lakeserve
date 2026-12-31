@@ -9,6 +9,7 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use lakeserve_common_datafusion::options::AutoDistinctRewrite;
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_execution::optimizer::bucket_aware::BucketAwarePartitioning;
+use lakeserve_execution::optimizer::distinct_scans::DistinctScans;
 use lakeserve_execution::optimizer::duplicate_insensitive::DuplicateInsensitiveJoins;
 use lakeserve_execution::optimizer::eager_aggregation::EagerAggregation;
 use lakeserve_execution::optimizer::group_limit::GroupLimit;
@@ -69,6 +70,8 @@ pub fn server_physical_optimizer_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + 
         Arc::new(LateMaterialization),
         Arc::new(GroupLimit),
         Arc::new(WindowGroupLimit),
+        // After the rules before it, which estimate the rows of scans and leave filters in them.
+        Arc::new(DistinctScans),
     ]
 }
 

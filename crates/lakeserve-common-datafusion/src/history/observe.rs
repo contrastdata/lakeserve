@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{JoinSide, JoinType, NullEquality, ScalarValue};
-use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::physical_plan::{FileScanConfig, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, Literal};
 use datafusion::physical_expr::{PhysicalExpr, split_conjunction};
@@ -1058,6 +1058,11 @@ fn walk(
             }
         }
     }
+    // A scan that an aggregation does not need every row of returns values of dictionaries, each
+    // once: it and the operators up to the aggregation count fewer rows than their keys name.
+    if plan.is::<AggregateExec>() {
+        distinct_scans_below(plan, &mut inputs.nodes);
+    }
     // The operators that apply the filter of a top-k sort or an aggregation, wherever it was
     // pushed.
     inputs.nodes.extend(filters.covered_by(plan));
@@ -1070,6 +1075,23 @@ fn walk(
             context,
             observations,
         );
+    }
+}
+
+/// Adds the scans below `plan`, by address, that may leave out rows that repeat others (see
+/// `ParquetSource::with_distinct_values`).
+fn distinct_scans_below(plan: &dyn ExecutionPlan, nodes: &mut Vec<*const ()>) {
+    let mut pending = vec![unwrapped(plan)];
+    while let Some(node) = pending.pop() {
+        if let Some(scan) = node.downcast_ref::<DataSourceExec>()
+            && let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>()
+            && let Some(source) = config.file_source().downcast_ref::<ParquetSource>()
+            && source.distinct_values()
+        {
+            nodes.push(address(node));
+        }
+        let children = node.children();
+        pending.extend(children.into_iter().map(|child| unwrapped(child.as_ref())));
     }
 }
 

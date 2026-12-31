@@ -480,6 +480,11 @@ config_namespace! {
         /// that side once, as a semi join, and the filtering side of a semi or anti join loses
         /// its duplicate keys in each partition before it is shuffled or broadcast.
         pub duplicate_insensitive_joins: bool, default = true
+        /// Whether a Parquet scan of one column whose duplicate rows nothing above counts (the
+        /// input of `SELECT DISTINCT`, of `COUNT(DISTINCT ...)` or of a `GROUP BY` with only
+        /// `MIN`, `MAX` or `DISTINCT` aggregates) reads the distinct values of a row group from
+        /// the column's dictionary, where that holds them all, instead of every row.
+        pub distinct_scans: bool, default = true
         /// Whether repeated string labels can travel through joins and grouping as integer IDs.
         pub dictionary_encoding: bool, default = true
         /// The most rows of a top-N, or of a page of one past an offset, for which the Parquet

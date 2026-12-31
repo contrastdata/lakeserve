@@ -366,6 +366,7 @@ impl RemoteExecutionCodec {
                         position_deletes,
                         row_selections,
                         statistics_bounds: parquet_source.statistics_bounds(),
+                        distinct_values: parquet_source.distinct_values(),
                         steered: lakeserve_common_datafusion::scan::steered(file_scan).map(
                             |steered| r#gen::SteeredScanTag {
                                 scan: steered.scan,
