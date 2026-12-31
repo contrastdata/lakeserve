@@ -259,10 +259,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
-- `unix_seconds` and `unix_millis` round down before 1970 as well, as `CAST(ts AS BIGINT)` does:
-  `unix_seconds(TIMESTAMP '1969-12-31 23:59:59.5')` is -1, not 0. `date_trunc` with a unit that it
-  does not know is NULL instead of an error, and so are `hour(NULL)` and its kin.
-
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
@@ -304,6 +300,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A sort of string columns that spills could take minutes on a server short of memory. It counted
   the rows it read back from disk many times over, so that it merged few files at a time, or took
   the rows as too wide to merge and wrote them again one at a time.
+
+- `unix_seconds` and `unix_millis` round down before 1970 as well, as `CAST(ts AS BIGINT)` does:
+  `unix_seconds(TIMESTAMP '1969-12-31 23:59:59.5')` is -1, not 0. `date_trunc` with a unit that it
+  does not know is NULL instead of an error, and so are `hour(NULL)` and its kin.
 
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
@@ -676,6 +676,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- `INSERT INTO t BY NAME REPLACE WHERE ...` matches the columns of the query by name, as in Spark.
+  Without `BY NAME` it still matches them by position.
+
 - On a cluster, a scan that an embedding server registers can take part in
   [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
   others to the keys of its build side. A filter of a small build now carries the keys
@@ -892,6 +895,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
   binaries are a quarter smaller and have the code that usual queries call in one place. The
   server is ready once it has read that code, and reads the rest ten seconds later.
+
+- The first queries on a host that has just booted are faster on a cluster and for PostgreSQL and
+  Spark clients: on hosts with four cores, short queries on a cluster take a quarter less time
+  and the cluster is ready a tenth sooner. The code that these use is now among the code that a
+  server reads before it is ready, which takes a single server about 10 ms longer.
 
 - Short queries that run again and again start sooner. The server keeps the scan it makes of a
   table's current snapshot until the next commit, instead of converting the table's schema again

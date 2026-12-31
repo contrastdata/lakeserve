@@ -652,12 +652,18 @@ mod tests {
                 "{sql}"
             );
         }
-        assert!(matches!(
-            parse_one_statement(
-                "WITH s AS (SELECT 1 AS x) INSERT INTO t REPLACE WHERE x = 1 SELECT x FROM s"
-            )?,
-            Statement::InsertIntoAndReplace { with: Some(_), .. }
-        ));
+        for sql in [
+            "WITH s AS (SELECT 1 AS x) INSERT INTO t REPLACE WHERE x = 1 SELECT x FROM s",
+            "WITH s AS (SELECT 1 AS x) INSERT INTO t BY NAME REPLACE WHERE x = 1 SELECT x FROM s",
+        ] {
+            assert!(
+                matches!(
+                    parse_one_statement(sql)?,
+                    Statement::InsertIntoAndReplace { with: Some(_), .. }
+                ),
+                "{sql}"
+            );
+        }
         assert!(matches!(
             parse_one_statement(
                 "WITH s AS (SELECT 1 AS x) INSERT OVERWRITE DIRECTORY '/tmp/t' USING parquet SELECT x FROM s"
