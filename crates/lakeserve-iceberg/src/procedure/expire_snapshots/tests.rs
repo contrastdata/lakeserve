@@ -307,6 +307,22 @@ fn references_go_when_their_snapshot_is_older_than_their_age_limit() -> Result<(
     Ok(())
 }
 
+/// Commits within a millisecond of each other are stamped ahead of the system's clock. A call
+/// after them must not take them for snapshots of the future.
+#[test]
+fn a_call_is_later_than_the_snapshots_before_it() -> Result<()> {
+    let newest = (0..1000).map(|_| monotonic_timestamp_ms()).max();
+    let invocation = LakeProcedureInvocation {
+        procedure: crate::procedure::descriptor::IcebergProcedureType::ExpireSnapshots
+            .descriptor()
+            .ok_or_else(|| DataFusionError::Internal("missing descriptor".into()))?,
+        arguments: vec![LakeProcedureValue::Utf8("t".into())],
+    };
+    let call = ExpireSnapshots::from_invocation(&invocation)?;
+    assert!(Some(call.now_ms) > newest);
+    Ok(())
+}
+
 #[test]
 fn the_table_properties_set_the_retention_that_the_arguments_leave_open() -> Result<()> {
     let mut metadata = metadata(&[
