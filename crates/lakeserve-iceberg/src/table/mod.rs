@@ -537,7 +537,14 @@ mod tests {
             let runtime = &runtime;
             async move { Table::load_with_metadata_location(runtime, cache, table?, location).await }
         };
-        let current = IcebergReadOptions::default();
+        let read = |snapshot_id| IcebergReadOptions {
+            use_ref: None,
+            snapshot_id,
+            timestamp_as_of: None,
+            metadata_as_data_read: false,
+            as_of_timestamp: None,
+        };
+        let current = read(None);
         let first = load(&cache, "file:///t/")
             .await?
             .cached_scan(&cache, &current, false)?;
@@ -551,11 +558,7 @@ mod tests {
         assert!(!same(&first, &made));
         assert_eq!(format!("{second:?}"), format!("{made:?}"));
 
-        let earlier = IcebergReadOptions {
-            snapshot_id: Some(1),
-            ..Default::default()
-        };
-        let earlier = table.cached_scan(&cache, &earlier, false)?;
+        let earlier = table.cached_scan(&cache, &read(Some(1)), false)?;
         assert!(!earlier.plans_as(&second));
         assert!(format!("{earlier:?}").contains("snap-1.avro"));
         assert!(!format!("{second:?}").contains("snap-1.avro"));
