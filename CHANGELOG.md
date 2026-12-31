@@ -735,6 +735,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   same: on a cluster, each could run in full. TPC-DS q23a and q23b at scale 10 over plain Parquet
   tables take 38% and 36% less time on two workers with 2 GiB, and 39% less CPU. Over Iceberg
   tables they were fast already and take as long as before.
+- Tables with equality deletes, which streaming upserts write, are read nearly as fast as tables
+  without deletes. With 1% of the rows upserted in ten commits, TPC-H at scale 1 takes 0.7 seconds
+  rather than 106. A server finds the rows that the deletes delete of a data file once, by reading
+  its key columns, and after another commit looks up only the keys that the commit deletes.
 - Tables with merge-on-read deletes are read faster. With 1% of the rows deleted, TPC-H takes 40%
   less time at scale 1 and 33% less at scale 10 with position delete files, and 31% and 25% less
   with deletion vectors. The rows that deletes leave of a file are a mask that its columns are
