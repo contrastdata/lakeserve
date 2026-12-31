@@ -13,7 +13,6 @@ use datafusion_spark::function::string::expr_fn as string_fn;
 use datafusion_spark::function::string::format_string::FormatStringFunc;
 use datafusion_spark::function::string::length::SparkLengthFunc;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_function::scalar::collection::spark_concat::SparkConcat;
 use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_function::scalar::string::format_number::FormatNumber;
