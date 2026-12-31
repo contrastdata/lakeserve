@@ -1,31 +1,25 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::functions_window::row_number::row_number_udwf;
 use datafusion::logical_expr::expr::NullTreatment;
 use datafusion::optimizer::AnalyzerRule;
 use datafusion_common::{Column, DFSchema, JoinType, NullEquality, ScalarValue};
 use datafusion_expr::builder::project;
-use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable, WindowFunctionParams};
+use datafusion_expr::expr::WindowFunctionParams;
 use datafusion_expr::{
-    Expr, ExprSchemable, HigherOrderUDF, LogicalPlan, LogicalPlanBuilder, ScalarUDF, Union,
-    WindowFrame, WindowFunctionDefinition, cast, expr, lit, when,
+    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Union, WindowFrame,
+    WindowFunctionDefinition, expr,
 };
-use datafusion_functions::core::get_field;
 use lakeserve_common::spec;
 use lakeserve_common::stack::check_depth;
 use lakeserve_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
-use lakeserve_function::scalar::array::spark_array_transform::SparkArrayTransform;
-use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
-use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
-use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
-use lakeserve_function::scalar::struct_function::StructFunction;
 use lakeserve_logical_optimizer::type_coercion::TypeCoercion;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::datetime_utils::{cast_to_common_timestamp_type, session_timestamp_targets};
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::cast_implicitly;
 use crate::resolver::state::PlanResolverState;
 
 /// What a set operation does with its inputs.
@@ -404,10 +398,8 @@ impl PlanResolver<'_> {
             .map(|(column, data_type)| {
                 let value = Expr::Column(column.clone());
                 let source_type = value.get_type(plan.schema())?;
-                let value = self
-                    .rewrite_set_operation_temporal_cast(&value, &source_type, data_type, 0)?
-                    .unwrap_or(value)
-                    .cast_to(data_type, plan.schema())?;
+                let schema = plan.schema();
+                let value = cast_implicitly(value, &source_type, data_type, schema, &self.config)?;
                 Ok(value.alias_qualified(column.relation, column.name))
             })
             .collect::<PlanResult<Vec<_>>>()?;
@@ -463,115 +455,6 @@ impl PlanResolver<'_> {
             1 => Ok(Arc::unwrap_or_clone(open.remove(0))),
             _ => Ok(union(open)?),
         }
-    }
-
-    /// Rewrite only the temporal conversions that differ from Arrow's cast.
-    /// Numeric widening and unchanged subtrees stay in the final generic cast.
-    fn rewrite_set_operation_temporal_cast(
-        &self,
-        value: &Expr,
-        source_type: &DataType,
-        target_type: &DataType,
-        list_depth: usize,
-    ) -> PlanResult<Option<Expr>> {
-        if source_type == target_type {
-            return Ok(None);
-        }
-        let rewritten = match (source_type, target_type) {
-            (
-                DataType::List(source)
-                | DataType::LargeList(source)
-                | DataType::FixedSizeList(source, _),
-                DataType::List(target)
-                | DataType::LargeList(target)
-                | DataType::FixedSizeList(target, _),
-            ) => {
-                let parameter = format!("__lakeserve_set_operation_element_{list_depth}");
-                let variable = Expr::LambdaVariable(LambdaVariable::new(
-                    parameter.clone(),
-                    Some(Arc::clone(source)),
-                ));
-                let Some(body) = self.rewrite_set_operation_temporal_cast(
-                    &variable,
-                    source.data_type(),
-                    target.data_type(),
-                    list_depth + 1,
-                )?
-                else {
-                    return Ok(None);
-                };
-                // transform accepts variable-size lists; the final cast restores
-                // the common list representation and element field metadata.
-                let value = if matches!(source_type, DataType::FixedSizeList(_, _)) {
-                    cast(value.clone(), DataType::List(Arc::clone(source)))
-                } else {
-                    value.clone()
-                };
-                Expr::HigherOrderFunction(HigherOrderFunction::new(
-                    Arc::new(HigherOrderUDF::new_from_impl(SparkArrayTransform::new())),
-                    vec![value, Expr::Lambda(Lambda::new(vec![parameter], body))],
-                ))
-            }
-            (DataType::Struct(source), DataType::Struct(target)) => {
-                // Match the final Arrow cast by name without scanning the target
-                // schema for each source field.
-                let mut targets = HashMap::with_capacity(target.len());
-                for field in target {
-                    targets.entry(field.name()).or_insert(field);
-                }
-                let mut changed = false;
-                let mut children = Vec::with_capacity(source.len());
-                for field in source {
-                    let child = get_field().call(vec![value.clone(), lit(field.name().clone())]);
-                    let rewritten = match targets.get(field.name()) {
-                        Some(target) => self.rewrite_set_operation_temporal_cast(
-                            &child,
-                            field.data_type(),
-                            target.data_type(),
-                            list_depth,
-                        )?,
-                        None => None,
-                    };
-                    changed |= rewritten.is_some();
-                    children.push(rewritten.unwrap_or(child));
-                }
-                if !changed {
-                    return Ok(None);
-                }
-                // Build all converted fields together. A chain of field updates
-                // would copy the whole struct once per converted field.
-                let names = source.iter().map(|field| field.name().clone()).collect();
-                let rebuilt = ScalarUDF::from(StructFunction::new(names)).call(children);
-                when(value.clone().is_null(), lit(ScalarValue::Null)).otherwise(rebuilt)?
-            }
-            (
-                DataType::Date32 | DataType::Date64,
-                DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)),
-            ) => cast_timestamp_ntz_to_ltz(
-                cast(
-                    value.clone(),
-                    DataType::Timestamp(TimeUnit::Microsecond, None),
-                ),
-                timezone,
-                false,
-            ),
-            (
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-                DataType::Timestamp(TimeUnit::Microsecond, timezone),
-            ) => ScalarUDF::from(SparkTimestamp::try_new(
-                timezone.clone(),
-                self.config.ansi_mode,
-                false,
-            )?)
-            .call(vec![value.clone()]),
-            (
-                DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _),
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-            ) => SparkToUtf8::udf(Some(self.config.session_timezone_label()))
-                .call(vec![value.clone()]),
-            _ => return Ok(None),
-        };
-        Ok(Some(rewritten))
     }
 
     /// Spark's common type for TIMESTAMP_NTZ and TIMESTAMP columns of a set operation.

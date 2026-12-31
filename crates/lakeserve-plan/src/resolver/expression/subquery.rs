@@ -3,14 +3,15 @@ use std::sync::Arc;
 use datafusion_common::DFSchemaRef;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_expr::logical_plan::{Filter, Projection};
-use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, expr_fn};
+use datafusion_expr::{Expr, LogicalPlan, expr_fn};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
+use lakeserve_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
-use crate::resolver::expression::predicate::coerce_in_subquery_pair;
+use crate::resolver::expression::coercion::{Compared, ComparedBy, Comparison};
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -46,7 +47,7 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let mut expr = self.resolve_expression(expr, schema, state).await?;
+        let expr = self.resolve_expression(expr, schema, state).await?;
         let mut subquery = {
             let plan = self.resolve_subquery_plan(subquery, schema, state).await?;
             // Wrap in a Projection so that DataFusion's head_output_expr() works
@@ -73,34 +74,22 @@ impl PlanResolver<'_> {
                 "IN subquery must return exactly one column",
             ));
         }
-        {
-            let left_type = expr.get_type(schema.as_ref())?;
-            let right_type = subquery.schema().field(0).data_type().clone();
-            let right_column = subquery
-                .schema()
-                .columns()
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    PlanError::internal("IN subquery should expose one output column")
-                })?;
-            let (coerced_left, coerced_right, _, right_changed) = coerce_in_subquery_pair(
-                expr,
-                &left_type,
-                schema,
-                Expr::Column(right_column.clone()),
-                &right_type,
-                subquery.schema(),
-                &self.config,
-            )?;
-            expr = coerced_left;
-            if right_changed {
-                subquery = LogicalPlan::Projection(Projection::try_new(
-                    vec![coerced_right.alias(right_column.name)],
-                    Arc::new(subquery),
-                )?);
-            }
+        let column = subquery.schema().columns().one()?;
+        let mut pair = [
+            Compared::new(expr, schema)?,
+            Compared::new(Expr::Column(column.clone()), subquery.schema())?,
+        ];
+        let right_type = pair[1].data_type.clone();
+        Comparison::new(ComparedBy::List, &self.config)
+            .coerce(&mut pair, &[schema, subquery.schema()])?;
+        let [expr, right] = pair;
+        if right.data_type != right_type {
+            subquery = LogicalPlan::Projection(Projection::try_new(
+                vec![right.value.alias(column.name)],
+                Arc::new(subquery),
+            )?);
         }
+        let expr = expr.value;
         let in_subquery = if !negated {
             expr_fn::in_subquery(expr, Arc::new(subquery))
         } else {
@@ -365,20 +354,14 @@ impl PlanResolver<'_> {
             .into_iter()
             .zip(subquery_cols)
             .map(|(outer, inner_col)| -> PlanResult<Expr> {
-                let outer_type = outer.get_type(schema.as_ref())?;
-                let (_, inner_field) = subquery_plan
-                    .schema()
-                    .qualified_field_from_column(&inner_col)?;
-                let inner_type = inner_field.data_type().clone();
-                let (outer, inner, _, _) = coerce_in_subquery_pair(
-                    outer,
-                    &outer_type,
-                    schema,
-                    Expr::Column(inner_col),
-                    &inner_type,
-                    subquery_plan.schema(),
-                    &self.config,
-                )?;
+                let inner_schema = subquery_plan.schema();
+                let mut pair = [
+                    Compared::new(outer, schema)?,
+                    Compared::new(Expr::Column(inner_col), inner_schema)?,
+                ];
+                Comparison::new(ComparedBy::List, &self.config)
+                    .coerce(&mut pair, &[schema, inner_schema])?;
+                let [outer, inner] = pair.map(|value| value.value);
                 let equal = Expr::eq(inner, outer);
                 Ok(if negated {
                     equal.clone().or(equal.is_null())

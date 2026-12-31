@@ -161,28 +161,21 @@ fn nullif(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = function_context.schema;
     let left_type = left.get_type(schema)?;
     let right_type = right.get_type(schema)?;
-    // The first argument is evaluated twice, so a volatile one keeps the native function.
-    // TODO: The native function returns the common type rather than the first argument's type.
-    let condition = if left.is_volatile() {
+    // The native function compares other types than Spark does, and returns their common type. The
+    // expression evaluates the first argument twice, so a volatile one keeps the native function.
+    if left.is_volatile() || left_type == right_type && !left_type.is_nested() {
         return Ok(expr_fn::nullif(left, right));
-    } else if is_timestamp_ntz_mix(&[left_type.clone(), right_type.clone()]) {
+    }
+    let types = [left_type, right_type];
+    let condition = if is_timestamp_ntz_mix(&types) {
         let timezone = &function_context.plan_config.session_timezone_label();
-        cast_to_session_timestamp(left.clone(), &left_type, timezone).eq(cast_to_session_timestamp(
-            right,
-            &right_type,
-            timezone,
-        ))
-    } else if left_type.is_nested() {
-        // The native function matches the fields of structs by name, `=` by position.
-        left.clone().eq(right)
-    } else if !function_context.plan_config.ansi_mode
-        && is_string_type(&left_type) != is_string_type(&right_type)
-    {
-        // The native function would refuse a string that does not convert.
-        coerce_comparison_predicate(left.clone().eq(right), schema, function_context.plan_config)?
+        let [left, right] = [(left.clone(), &types[0]), (right, &types[1])]
+            .map(|(value, from)| cast_to_session_timestamp(value, from, timezone));
+        left.eq(right)
     } else {
-        return Ok(expr_fn::nullif(left, right));
+        coerce_comparison_predicate(left.clone().eq(right), schema, function_context.plan_config)?
     };
+    let [left_type, _] = types;
     Ok(when(condition, lit(ScalarValue::try_from(&left_type)?)).otherwise(left)?)
 }
 

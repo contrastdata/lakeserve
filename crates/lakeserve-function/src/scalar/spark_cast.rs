@@ -22,18 +22,23 @@ use datafusion::arrow::datatypes::{
 use datafusion::physical_expr::expressions::{CastExpr, TryCastExpr};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err};
+use datafusion_expr::interval_arithmetic::Interval;
+use datafusion_expr::preimage::PreimageResult;
+use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
-    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
-    Volatility, cast, lit, try_cast,
+    ColumnarValue, Expr, ExprSchemable, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility, cast, lit, try_cast,
 };
 use lakeserve_common_datafusion::type_name::spark_type_to_string;
 
+use crate::scalar::datetime::convert_tz::ConvertTz;
 use crate::scalar::datetime::spark_date::SparkDate;
 use crate::scalar::datetime::spark_timestamp::SparkTimestamp;
 use crate::scalar::datetime::utils::string_array_iter;
 use crate::scalar::spark_numeric_cast::{self, overflow_error};
 use crate::scalar::spark_string_cast::cast_strings;
 use crate::scalar::spark_string_to_decimal::convert_strings;
+use crate::scalar::spark_to_string::to_utf8;
 
 /// What a cast does with a value that does not convert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,7 +94,11 @@ impl SparkCast {
     /// Whether this function casts `from` to `to`: if Spark's cast differs from Arrow's, for the type
     /// or for one in it.
     pub fn applies(from: &DataType, to: &DataType) -> bool {
+        if !from.is_nested() {
+            return differs(from, to);
+        }
         let mut leaves = Leaves::default();
+        let differs = |from, to| differs(from, to) || differs_in_nested(from, to);
         leaves.add(from, to)
             && (leaves.renamed || leaves.types.iter().any(|(from, to)| differs(from, to)))
             && leaves
@@ -181,6 +190,20 @@ fn differs(from: &DataType, to: &DataType) -> bool {
     }
 }
 
+/// [`differs`] for more types in arrays, maps and structs. Outside them, the planner casts these with
+/// functions of their own, which can use the statistics of a column: [`ConvertTz`] and
+/// [`SparkToUtf8`].
+///
+/// [`SparkToUtf8`]: crate::scalar::spark_to_string::SparkToUtf8
+fn differs_in_nested(from: &DataType, to: &DataType) -> bool {
+    use DataType::*;
+    match (from, to) {
+        (Date32 | Date64 | Timestamp(_, None), Timestamp(TimeUnit::Microsecond, Some(_))) => true,
+        (from, Utf8) => !from.is_string() && !from.is_binary() && !from.is_null(),
+        _ => false,
+    }
+}
+
 /// The types that are not nested in two types of the same shape, by position.
 #[derive(Default)]
 struct Leaves<'a> {
@@ -226,6 +249,36 @@ impl<'a> Leaves<'a> {
     }
 }
 
+/// The DECIMALs of `precision` and `scale` whose cast to a floating-point type `to` is `value`, from
+/// the first to before the second. Both are the first of a greater cast if there is none. `None` if
+/// one of the two is not of the type.
+fn decimals_of(value: f64, to: &DataType, precision: u8, scale: i8) -> Option<(i128, i128)> {
+    let cast = |unscaled: i128| {
+        let text = format!("{unscaled}e{}", -i32::from(scale));
+        // The nearest value, as Spark's cast.
+        match to {
+            DataType::Float32 => text.parse::<f32>().ok().map(f64::from),
+            _ => text.parse::<f64>().ok(),
+        }
+    };
+    let end = 10_i128.checked_pow(u32::from(precision))?;
+    // The first of the type for which `is` holds. It holds for all that follow.
+    let first = |is: &dyn Fn(f64) -> bool| {
+        let (mut low, mut high) = (1 - end, end);
+        while low < high {
+            // Their mean rounded down. Neither their sum nor their difference fits 128 bits.
+            let middle = (low >> 1) + (high >> 1) + (low & high & 1);
+            if is(cast(middle)?) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        (low < end).then_some(low)
+    };
+    Some((first(&|cast| cast >= value)?, first(&|cast| cast > value)?))
+}
+
 impl ScalarUDFImpl for SparkCast {
     fn name(&self) -> &str {
         match (self.mode, self.reads_timestamps) {
@@ -264,6 +317,40 @@ impl ScalarUDFImpl for SparkCast {
         )))
     }
 
+    /// A comparison of a DECIMAL as a floating-point number with a constant is one of DECIMALs, which
+    /// can use the statistics of a column.
+    fn preimage(
+        &self,
+        args: &[Expr],
+        constant: &Expr,
+        info: &SimplifyContext,
+    ) -> Result<PreimageResult> {
+        let [value, _, _] = args else {
+            return Ok(PreimageResult::None);
+        };
+        let (number, to) = match constant {
+            Expr::Literal(ScalarValue::Float64(Some(number)), _) => (*number, DataType::Float64),
+            Expr::Literal(ScalarValue::Float32(Some(number)), _) => {
+                (f64::from(*number), DataType::Float32)
+            }
+            _ => return Ok(PreimageResult::None),
+        };
+        let DataType::Decimal128(precision, scale) = value.get_type(info.schema())? else {
+            return Ok(PreimageResult::None);
+        };
+        let Some((start, end)) = (!number.is_nan())
+            .then(|| decimals_of(number, &to, precision, scale))
+            .flatten()
+        else {
+            return Ok(PreimageResult::None);
+        };
+        let decimal = |unscaled| ScalarValue::Decimal128(Some(unscaled), precision, scale);
+        Ok(PreimageResult::Range {
+            expr: value.clone(),
+            interval: Box::new(Interval::try_new(decimal(start), decimal(end))?),
+        })
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let Some(value) = args.args.first() else {
             return exec_err!("{} takes three arguments", self.name());
@@ -271,17 +358,18 @@ impl ScalarUDFImpl for SparkCast {
         let is_scalar = matches!(value, ColumnarValue::Scalar(_));
         let input = value.to_array(if is_scalar { 1 } else { args.number_rows })?;
         let to = args.return_field.data_type();
+        let from = &Field::new("value", input.data_type().clone(), true);
         let output = match self.mode {
             // Nested values may hold some that no row shows, which must not fail.
             SparkCastMode::Fail if to.is_nested() => {
-                let output = cast_array(&input, to, SparkCastMode::Null);
+                let output = cast_array(&input, from, to, SparkCastMode::Null);
                 // It fails for a map key, which cannot be NULL.
                 if output.as_ref().map_or(true, |output| output.refused) {
-                    require(&input, to)?;
+                    require(&input, from, to)?;
                 }
                 output?.array
             }
-            mode => cast_array(&input, to, mode)?.array,
+            mode => cast_array(&input, from, to, mode)?.array,
         };
         Ok(if is_scalar {
             ColumnarValue::Scalar(ScalarValue::try_from_array(&output, 0)?)
@@ -297,7 +385,8 @@ struct Cast {
     refused: bool,
 }
 
-fn cast_array(array: &ArrayRef, to: &DataType, mode: SparkCastMode) -> Result<Cast> {
+/// Casts `array`, the values of the field `from`, whose metadata tells the units of an interval.
+fn cast_array(array: &ArrayRef, from: &Field, to: &DataType, mode: SparkCastMode) -> Result<Cast> {
     use DataType::*;
     if array.data_type() == to {
         return Ok(Cast {
@@ -306,35 +395,35 @@ fn cast_array(array: &ArrayRef, to: &DataType, mode: SparkCastMode) -> Result<Ca
         });
     }
     let mut refused = false;
-    let mut cast = |array: &ArrayRef, to: &DataType| {
-        let output = cast_array(array, to, mode)?;
+    let mut cast = |array: &ArrayRef, from: &Field, to: &DataType| {
+        let output = cast_array(array, from, to, mode)?;
         refused |= output.refused;
         Ok::<_, DataFusionError>(output.array)
     };
     let array: ArrayRef = match (array.data_type(), to) {
-        (Struct(_), Struct(fields)) => {
+        (Struct(from), Struct(fields)) => {
             let array = array.as_struct();
-            let columns = array.columns().iter().zip(fields);
-            let columns = columns.map(|(column, field)| cast(column, field.data_type()));
+            let columns = array.columns().iter().zip(from.iter().zip(fields));
+            let columns = columns.map(|(column, (from, to))| cast(column, from, to.data_type()));
             Arc::new(StructArray::try_new(
                 fields.clone(),
                 columns.collect::<Result<_>>()?,
                 array.nulls().cloned(),
             )?)
         }
-        (List(_), List(field)) => {
+        (List(from), List(field)) => {
             let array = array.as_list::<i32>();
-            let values = cast(array.values(), field.data_type())?;
+            let values = cast(array.values(), from, field.data_type())?;
             list(array, field, values)?
         }
-        (LargeList(_), LargeList(field)) => {
+        (LargeList(from), LargeList(field)) => {
             let array = array.as_list::<i64>();
-            let values = cast(array.values(), field.data_type())?;
+            let values = cast(array.values(), from, field.data_type())?;
             list(array, field, values)?
         }
-        (FixedSizeList(..), FixedSizeList(field, size)) => {
+        (FixedSizeList(from, _), FixedSizeList(field, size)) => {
             let array = array.as_fixed_size_list();
-            let values = cast(array.values(), field.data_type())?;
+            let values = cast(array.values(), from, field.data_type())?;
             let nulls = array.nulls().cloned();
             Arc::new(FixedSizeListArray::try_new(
                 Arc::clone(field),
@@ -343,19 +432,19 @@ fn cast_array(array: &ArrayRef, to: &DataType, mode: SparkCastMode) -> Result<Ca
                 nulls,
             )?)
         }
-        (Map(..), Map(field, sorted)) => {
+        (Map(from, _), Map(field, sorted)) => {
             let array = array.as_map();
             let entries: ArrayRef = Arc::new(array.entries().clone());
             Arc::new(MapArray::try_new(
                 Arc::clone(field),
                 array.offsets().clone(),
-                cast(&entries, field.data_type())?.as_struct().clone(),
+                cast(&entries, from, field.data_type())?.as_struct().clone(),
                 array.nulls().cloned(),
                 *sorted,
             )?)
         }
         _ => {
-            let output = cast_leaf(array, to, mode)?;
+            let output = cast_leaf(array, from, to, mode)?;
             refused = output.null_count() > array.null_count();
             output
         }
@@ -376,7 +465,12 @@ fn list<O: OffsetSizeTrait>(
     )?))
 }
 
-fn cast_leaf(array: &ArrayRef, to: &DataType, mode: SparkCastMode) -> Result<ArrayRef> {
+fn cast_leaf(
+    array: &ArrayRef,
+    from: &Field,
+    to: &DataType,
+    mode: SparkCastMode,
+) -> Result<ArrayRef> {
     use DataType::*;
     let fail = mode == SparkCastMode::Fail;
     match (array.data_type(), to) {
@@ -406,6 +500,18 @@ fn cast_leaf(array: &ArrayRef, to: &DataType, mode: SparkCastMode) -> Result<Arr
                 _ => Ok(output),
             }
         }
+        (
+            Date32 | Date64 | Timestamp(_, None),
+            Timestamp(TimeUnit::Microsecond, Some(timezone)),
+        ) => {
+            let local = cast_with_options(
+                array,
+                &Timestamp(TimeUnit::Microsecond, None),
+                &CastOptions::default(),
+            )?;
+            ConvertTz::cast(!fail).cast_to_timestamp(&local, timezone)
+        }
+        (data_type, Utf8) if differs_in_nested(data_type, to) => to_utf8(array, from),
         (_, to) => {
             let options = CastOptions {
                 safe: !fail,
@@ -418,39 +524,39 @@ fn cast_leaf(array: &ArrayRef, to: &DataType, mode: SparkCastMode) -> Result<Arr
 
 /// Fails with Spark's error for the first value of `array` that does not convert to `to`. Only the
 /// values of rows count: an array may hold others, as under a NULL list.
-fn require(array: &ArrayRef, to: &DataType) -> Result<()> {
+fn require(array: &ArrayRef, from: &Field, to: &DataType) -> Result<()> {
     use DataType::*;
     if array.data_type() == to {
         return Ok(());
     }
     let mut rows = (0..array.len()).filter(|&row| array.is_valid(row));
     match (array.data_type(), to) {
-        (Struct(_), Struct(fields)) => rows.try_for_each(|row| {
-            let columns = array.as_struct().columns().iter().zip(fields);
-            columns
-                .into_iter()
-                .try_for_each(|(column, field)| require(&column.slice(row, 1), field.data_type()))
+        (Struct(from), Struct(to)) => rows.try_for_each(|row| {
+            let mut columns = array.as_struct().columns().iter().zip(from.iter().zip(to));
+            columns.try_for_each(|(column, (from, to))| {
+                require(&column.slice(row, 1), from, to.data_type())
+            })
         }),
-        (List(_), List(field)) => {
+        (List(from), List(field)) => {
             let array = array.as_list::<i32>();
-            rows.try_for_each(|row| require(&array.value(row), field.data_type()))
+            rows.try_for_each(|row| require(&array.value(row), from, field.data_type()))
         }
-        (LargeList(_), LargeList(field)) => {
+        (LargeList(from), LargeList(field)) => {
             let array = array.as_list::<i64>();
-            rows.try_for_each(|row| require(&array.value(row), field.data_type()))
+            rows.try_for_each(|row| require(&array.value(row), from, field.data_type()))
         }
-        (FixedSizeList(..), FixedSizeList(field, _)) => {
+        (FixedSizeList(from, _), FixedSizeList(field, _)) => {
             let array = array.as_fixed_size_list();
-            rows.try_for_each(|row| require(&array.value(row), field.data_type()))
+            rows.try_for_each(|row| require(&array.value(row), from, field.data_type()))
         }
-        (Map(..), Map(field, _)) => {
+        (Map(from, _), Map(field, _)) => {
             let array = array.as_map();
             rows.try_for_each(|row| {
                 let entries: ArrayRef = Arc::new(array.value(row));
-                require(&entries, field.data_type())
+                require(&entries, from, field.data_type())
             })
         }
-        _ => cast_leaf(array, to, SparkCastMode::Fail).map(|_| ()),
+        _ => cast_leaf(array, from, to, SparkCastMode::Fail).map(|_| ()),
     }
 }
 
@@ -458,12 +564,16 @@ fn require(array: &ArrayRef, to: &DataType) -> Result<()> {
 mod tests {
     use datafusion::arrow::array::{Int32Array, StringArray};
     use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-    use datafusion::arrow::datatypes::{Int32Type, Int64Type};
+    use datafusion::arrow::datatypes::{Int32Type, Int64Type, TimestampMicrosecondType};
 
     use super::*;
 
     fn list(value: DataType) -> DataType {
         DataType::List(Arc::new(Field::new("item", value, true)))
+    }
+
+    fn field(array: &ArrayRef) -> Field {
+        Field::new("value", array.data_type().clone(), true)
     }
 
     #[test]
@@ -477,6 +587,7 @@ mod tests {
         )?);
         let output = cast_array(
             &array.slice(1, 3),
+            &field(&array),
             &list(DataType::Int64),
             SparkCastMode::Legacy,
         )?
@@ -495,22 +606,36 @@ mod tests {
 
     #[test]
     fn a_struct_keeps_the_fields_that_do_not_change() -> Result<()> {
-        let field = |name, data_type| Arc::new(Field::new(name, data_type, true));
+        let named = |name, data_type| Arc::new(Field::new(name, data_type, true));
         let array: ArrayRef = Arc::new(StructArray::try_new(
-            vec![field("a", DataType::Utf8), field("b", DataType::Int32)].into(),
+            vec![named("a", DataType::Utf8), named("b", DataType::Int32)].into(),
             vec![
                 Arc::new(StringArray::from(vec!["x", "3"])),
                 Arc::new(Int32Array::from(vec![300, 4])),
             ],
             None,
         )?);
-        let to = vec![field("a", DataType::Int64), field("b", DataType::Int32)];
-        let output = cast_array(&array, &DataType::Struct(to.into()), SparkCastMode::Legacy)?.array;
+        let to = vec![named("a", DataType::Int64), named("b", DataType::Int32)];
+        let output = cast_array(
+            &array,
+            &field(&array),
+            &DataType::Struct(to.into()),
+            SparkCastMode::Legacy,
+        )?
+        .array;
         let output = output.as_struct();
         assert!(output.column(0).is_null(0));
         assert_eq!(output.column(0).as_primitive::<Int64Type>().value(1), 3);
         assert_eq!(output.column(1), array.as_struct().column(1));
-        assert!(cast_array(&array, &list(DataType::Int64), SparkCastMode::Legacy).is_err());
+        assert!(
+            cast_array(
+                &array,
+                &field(&array),
+                &list(DataType::Int64),
+                SparkCastMode::Legacy
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -624,6 +749,46 @@ mod tests {
         let decimal = DataType::Decimal128(5, 2);
         assert!(nullable(DataType::Float64, false, decimal.clone(), Fail)?);
         assert!(!nullable(DataType::Int64, false, decimal, Fail)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_decimal_compares_with_a_double_as_a_decimal() {
+        let decimals = |value| decimals_of(value, &DataType::Float64, 5, 2);
+        assert_eq!(decimals(2.5), Some((250, 251)));
+        assert_eq!(decimals(-2.51), Some((-251, -250)));
+        assert_eq!(decimals(0.0), Some((0, 1)));
+        // No DECIMAL(5,2) is 2.505.
+        assert_eq!(decimals(2.505), Some((251, 251)));
+        // None is greater.
+        assert_eq!(decimals(999.99), None);
+        assert_eq!(decimals(f64::INFINITY), None);
+        assert_eq!(decimals(f64::NEG_INFINITY), Some((-99999, -99999)));
+        // Several DECIMALs are the same FLOAT or DOUBLE.
+        let many = decimals_of(16777216.0, &DataType::Float32, 10, 0);
+        assert_eq!(many, Some((16777216, 16777218)));
+        let (start, end) = decimals_of(1e20, &DataType::Float64, 38, 2).unwrap_or_default();
+        assert!(start < 10_i128.pow(22) && 10_i128.pow(22) < end);
+    }
+
+    #[test]
+    fn nested_dates_and_numbers_become_text_and_timestamps() -> Result<()> {
+        let dates: ArrayRef = Arc::new(Date32Array::from(vec![Some(19905), None]));
+        let zone = |name: &str| DataType::Timestamp(TimeUnit::Microsecond, Some(name.into()));
+        let mode = SparkCastMode::Fail;
+        // Midnight in New York, in summer.
+        let output = cast_leaf(&dates, &field(&dates), &zone("America/New_York"), mode)?;
+        let output = output.as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(output.value(0), (19905 * 24 + 4) * 3_600_000_000);
+        assert!(output.is_null(1));
+        let output = cast_leaf(&dates, &field(&dates), &DataType::Utf8, mode)?;
+        assert_eq!(output.as_string::<i32>().value(0), "2024-07-01");
+        // Alone, such a value is cast by another function.
+        assert!(!SparkCast::applies(&DataType::Date32, &DataType::Utf8));
+        assert!(SparkCast::applies(
+            &list(DataType::Date32),
+            &list(DataType::Utf8)
+        ));
         Ok(())
     }
 }

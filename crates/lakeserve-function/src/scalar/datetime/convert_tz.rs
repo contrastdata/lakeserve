@@ -391,6 +391,19 @@ impl ScalarUDFImpl for ConvertTz {
 }
 
 impl ConvertTz {
+    /// Casts TIMESTAMP_NTZ values, read as wall-clock times in `timezone`, to TIMESTAMP.
+    pub(crate) fn cast_to_timestamp(
+        self,
+        local: &ArrayRef,
+        timezone: &Arc<str>,
+    ) -> Result<ArrayRef> {
+        let zone = |name: &str| ColumnarValue::Scalar(ScalarValue::from(name));
+        let value = ColumnarValue::Array(Arc::clone(local));
+        self.with_output_timezone(Some(Arc::clone(timezone)))
+            .invoke_cast(&[zone(timezone), zone("UTC"), value])?
+            .to_array(local.len())
+    }
+
     fn invoke_cast(&self, args: &[ColumnarValue]) -> Result<ColumnarValue> {
         let [from, to, value] = args else {
             return exec_err!("`convert_tz` takes 3 arguments: from, to, timestamp");

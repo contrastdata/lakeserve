@@ -77,6 +77,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - An interval of days, hours or minutes that is cast to an integer or a DECIMAL is a number of those,
   as in Spark. `CAST(INTERVAL '26' HOUR AS INT)` is 26, and was 93600, the seconds.
 
+- A string that is compared with a number takes the widest type of its kind, as in Spark: BIGINT with
+  an integer, and DOUBLE with a DECIMAL, a FLOAT or a DOUBLE. `'3000000000' = 2Y` is false, and
+  failed before. `'2.505'` is not equal to the DECIMAL(5,2) 2.51, and `'0.1'` not to the FLOAT 0.1. A
+  NULL string next to a BOOLEAN gives NULL. This holds for `IN`, `CASE`, `BETWEEN`,
+  `nullif` and `JOIN .. USING` too. Without ANSI mode, the key of a `FULL JOIN .. USING` of a string
+  and another type is a string.
+
+- Files are skipped by the statistics of a DECIMAL column of more than 15 digits that is compared
+  with a DOUBLE or FLOAT constant, or, without ANSI mode, with a string. Every file was read before.
+
 - [Adaptive inserts](docs/ingest.md#writing-files-before-publishing) are on by
   default. Repeated bursts can commit sooner. Two full writers can share a
   snapshot when observed file sizes and publication costs justify it. This can
