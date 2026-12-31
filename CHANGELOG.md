@@ -696,6 +696,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
   and take less memory.
 
+- Correlated subqueries of more forms: `(SELECT a WHERE a > 1)` that reads only the outer row,
+  `EXISTS` and `IN` with an aggregate, `HAVING`, `LIMIT` or a set operation, subqueries with a CTE, a
+  window or nested aggregates, and those in `HAVING`. They failed with "Physical plan does not
+  support logical expression".
+
 - `POST /v1/traces` takes traces from OpenTelemetry's SDKs and Collector (OTLP over HTTP) and
   writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The
   first request creates `otel_traces`. Table formats can supply rows of their own. See
