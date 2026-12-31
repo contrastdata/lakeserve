@@ -27,7 +27,7 @@ use datafusion::datasource::physical_plan::parquet::{
 use datafusion::datasource::physical_plan::{
     FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
 };
-use datafusion::datasource::source::DataSourceExec;
+use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
@@ -188,7 +188,7 @@ async fn kept_or_planned(
     let groups = &config.file_groups;
     let kept = place.and_then(|place| place.get(groups, made_for));
     if let Some(parts) = kept.filter(|parts| !recorded_since(source, parts)) {
-        return in_groups(config, source, parts);
+        return in_groups(scan, parts);
     }
     // Which rows are kept is only known of files whose footers are.
     let place = place.filter(|_| {
@@ -214,7 +214,7 @@ async fn kept_or_planned(
         // What is kept outlives the query, so it is allocated for none.
         detached(|| place.put(groups, made_for, &parts));
     }
-    in_groups(config, source, parts)
+    in_groups(scan, parts)
 }
 
 /// Whether the condition cache now knows the filter of the scan of `source` on the file that it
@@ -235,11 +235,12 @@ async fn kept_or_planned_top_n(
     top_n: &TopNScan,
     made_for: PartsFor,
 ) -> Option<Arc<dyn ExecutionPlan>> {
-    let (config, source) = parquet_scan(top_n.scan())?;
+    let planned = top_n.scan();
+    let (config, _) = parquet_scan(planned)?;
     let place = KeptParts::of(config);
     let groups = &config.file_groups;
     if let Some(parts) = place.and_then(|place| place.get(groups, made_for)) {
-        return in_groups(config, source, parts);
+        return in_groups(planned, parts);
     }
     // The top-N's files first, then the parts of those it reads.
     let selected = top_n.select_files();
@@ -274,23 +275,30 @@ async fn kept_or_planned_top_n(
         // What is kept outlives the query, so it is allocated for none.
         detached(|| place.put(groups, made_for, &parts));
     }
-    in_groups(config, source, parts)
+    in_groups(planned, parts)
 }
 
-/// The scan of `config` and `source` of the file groups of `parts`; `None` if it has none.
-fn in_groups(
-    config: &FileScanConfig,
-    source: &ParquetSource,
-    parts: Parts,
-) -> Option<Arc<dyn ExecutionPlan>> {
+/// `scan`, a Parquet scan, of the file groups of `parts`; `None` if it has none.
+fn in_groups(scan: &Arc<dyn ExecutionPlan>, parts: Parts) -> Option<Arc<dyn ExecutionPlan>> {
+    let groups = parts.groups?;
+    let (config, source) = parquet_scan(scan)?;
     let mut builder = FileScanConfigBuilder::from(config.clone());
     if parts.pruned {
         // The parts' plans hold only the pages the files keep: they do not prune them again.
         builder = builder.with_source(Arc::new(source.clone().with_enable_page_index(false)));
     }
-    Some(DataSourceExec::from_data_source(
-        builder.with_file_groups(parts.groups?).build(),
-    ))
+    let config = builder.with_file_groups(groups).build();
+    let planned = scan.downcast_ref::<DataSourceExec>()?;
+    if !config.output_ordering.is_empty() {
+        // The groups may not keep the order.
+        return Some(DataSourceExec::from_data_source(config));
+    }
+    // The rows are the same, only in other partitions.
+    let partitioning = config.output_partitioning();
+    let scan = planned
+        .clone()
+        .with_equivalent_data_source(Arc::new(config));
+    Some(Arc::new(scan.with_partitioning(partitioning)))
 }
 
 /// The Parquet scans of `plan` whose output may have any number of partitions.
