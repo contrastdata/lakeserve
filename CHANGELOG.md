@@ -783,6 +783,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   bandwidth was. A part now asks the disk for the megabyte around its pages, which the other parts
   read next, and small reads that wait for the disk are asked for together.
 
+- The first query over files on a local disk on Linux reads only what it needs. The kernel took a
+  long read for the start of a sequential one and read on past its end, about half a megabyte for
+  each range on a disk that serves 256 KiB at once, and more on one that serves larger requests.
+  Of a long range that a query asked for ahead, the kernel also took only the first such request.
+
 - A `GROUP BY` on several columns can keep more groups in memory before spilling to disk.
   When all the values of a key and their null bits fit in four bytes, each slot in the
   group table takes eight bytes instead of sixteen.

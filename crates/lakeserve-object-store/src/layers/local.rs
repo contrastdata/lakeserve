@@ -120,7 +120,7 @@ impl Reads {
                     // while, would stay with them when it is freed.
                     let buffers = buffers(&ranges);
                     let read = move || {
-                        let file = File::open(path).ok()?;
+                        let file = open(&path).ok()?;
                         read_ahead(&file, &around);
                         read_ahead(&file, &ranges);
                         read_ranges(file, &ranges, buffers?)
@@ -150,14 +150,14 @@ impl LocalFiles {
 
     /// The bytes of `ranges` of the file at `location`, or `None` if they could not all be read.
     fn read_in_place(&self, location: &Path, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
-        let file = File::open(self.inner.path_to_filesystem(location).ok()?).ok()?;
+        let file = open(&self.inner.path_to_filesystem(location).ok()?).ok()?;
         read_ranges(file, ranges, buffers(ranges)?)
     }
 
     /// The bytes of `ranges` of the file at `location` if the page cache holds them all.
     fn read_cached(&self, location: &Path, ranges: &[Range<u64>]) -> Cached {
         let path = self.inner.path_to_filesystem(location).ok();
-        match path.and_then(|path| File::open(path).ok()) {
+        match path.and_then(|path| open(&path).ok()) {
             Some(file) => cached_ranges(&file, ranges),
             None => Cached::Unknown,
         }
@@ -184,7 +184,7 @@ impl LocalFiles {
         if matches!(range, GetRange::Bounded(range) if large(range)) {
             return None;
         }
-        let file = File::open(self.inner.path_to_filesystem(location).ok()?).ok()?;
+        let file = open(&self.inner.path_to_filesystem(location).ok()?).ok()?;
         let metadata = file.metadata().ok().filter(|metadata| metadata.is_file())?;
         let range = range.as_range(metadata.len()).ok()?;
         if large(&range) {
@@ -202,6 +202,31 @@ impl LocalFiles {
             extensions: Default::default(),
         })
     }
+}
+
+/// Opens the file at `path` for reads of ranges, of which the kernel reads no more than is asked for.
+/// It takes a long read for the start of a sequential one, and would read as much as two of the
+/// disk's largest requests past its end: into the next column, which a query may not read.
+fn open(path: &std::path::Path) -> std::io::Result<File> {
+    let file = File::open(path)?;
+    #[cfg(target_os = "linux")]
+    advise(&file, &(0..0), libc::POSIX_FADV_RANDOM);
+    Ok(file)
+}
+
+/// Tells the kernel how `range` of `file` will be read, or all of it if that is empty.
+#[cfg(target_os = "linux")]
+fn advise(file: &File, range: &Range<u64>, advice: libc::c_int) {
+    use std::os::fd::AsRawFd;
+    let (Ok(offset), Ok(len)) = (
+        libc::off_t::try_from(range.start),
+        libc::off_t::try_from(range.end.saturating_sub(range.start)),
+    ) else {
+        return;
+    };
+    // SAFETY: `posix_fadvise` reads only the descriptor, which `file` keeps open. Advice is a
+    // hint: a failure leaves the reads that follow to read as they would have.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), offset, len, advice) };
 }
 
 /// Ranges of a file as the page cache has them.
@@ -334,20 +359,26 @@ fn joined(ranges: &[Range<u64>]) -> Vec<Range<u64>> {
     joined
 }
 
+/// The most that the kernel is asked for ahead at once. It takes one of the disk's largest requests
+/// from each call and drops the rest: 256 KiB on many network volumes.
+#[cfg(target_os = "linux")]
+const ASKED_AT_ONCE: u64 = 256 << 10;
+
 /// Starts reading `ranges` of `file` into the page cache, which a read of them then waits for.
 #[cfg(target_os = "linux")]
 fn read_ahead(file: &File, ranges: &[Range<u64>]) {
-    use std::os::fd::AsRawFd;
     for range in joined(ranges) {
-        let (Ok(offset), Ok(len)) = (
-            libc::off_t::try_from(range.start),
-            libc::off_t::try_from(range.end.saturating_sub(range.start)),
-        ) else {
-            continue;
-        };
-        // SAFETY: `posix_fadvise` reads only the descriptor, which `file` keeps open. Advice is
-        // a hint: a failure leaves the read that follows to read as it would have.
-        unsafe { libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_WILLNEED) };
+        let mut start = range.start;
+        while start < range.end {
+            let end = range.end.min(start + ASKED_AT_ONCE);
+            advise(file, &(start..end), libc::POSIX_FADV_WILLNEED);
+            // Where the largest request is half as long, the second half is still to ask for.
+            let half = start + ASKED_AT_ONCE / 2;
+            if half < end {
+                advise(file, &(half..end), libc::POSIX_FADV_WILLNEED);
+            }
+            start = end;
+        }
     }
 }
 
@@ -678,6 +709,9 @@ fn etag(metadata: &std::fs::Metadata) -> String {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, clippy::single_range_in_vec_init)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::time::Duration;
+
     use object_store::ObjectStoreExt;
 
     use super::*;
@@ -859,6 +893,67 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    /// The pages of `file` that the page cache holds, or is reading.
+    #[cfg(target_os = "linux")]
+    fn pages_held(file: &File) -> Vec<bool> {
+        use std::os::fd::AsRawFd;
+        let len = usize::try_from(file.metadata().unwrap().len()).unwrap();
+        let mut held = vec![0; len.div_ceil(4096)];
+        // SAFETY: the mapping of the open file is only passed on to `mincore`, which writes a byte
+        // for each of its pages to `held`, and then unmapped.
+        unsafe {
+            let (fd, shared) = (file.as_raw_fd(), libc::MAP_SHARED);
+            let map = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, shared, fd, 0);
+            assert_ne!(map, libc::MAP_FAILED);
+            assert_eq!(libc::mincore(map, len, held.as_mut_ptr()), 0);
+            assert_eq!(libc::munmap(map, len), 0);
+        }
+        held.iter().map(|page| page & 1 == 1).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_kernel_reads_all_that_is_asked_for_and_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = (0..=255).cycle().take(24 << 20).collect::<Vec<u8>>();
+        let location = file(dir.path(), &content);
+        let files = LocalFiles::new();
+        let written = File::open(files.inner.path_to_filesystem(&location).unwrap()).unwrap();
+        written.sync_all().unwrap();
+        advise(&written, &(0..0), libc::POSIX_FADV_DONTNEED);
+        if pages_held(&written).contains(&true) {
+            // A file system in memory, or one that keeps its pages.
+            return;
+        }
+        let range = (4 << 20)..(9 << 20);
+        let pages = (range.start / 4096) as usize..(range.end / 4096) as usize;
+
+        // Ahead of a read, also more than the disk's largest request.
+        read_ahead(&written, std::slice::from_ref(&range));
+        let mut held = pages_held(&written);
+        for _ in 0..500 {
+            if held[pages.clone()].iter().all(|held| *held) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            held = pages_held(&written);
+        }
+        assert!(held[pages.clone()].iter().all(|held| *held));
+
+        // A read takes nothing from behind its end, whether or not it asks ahead.
+        let ranges = std::slice::from_ref(&range);
+        for ahead in [true, false] {
+            advise(&written, &(0..0), libc::POSIX_FADV_DONTNEED);
+            let read = match ahead {
+                true => files.get_ranges(&location, ranges).await.unwrap(),
+                false => files.read_in_place(&location, ranges).unwrap(),
+            };
+            assert_eq!(read[0].as_ref(), &content[4 << 20..9 << 20]);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!pages_held(&written)[pages.end..].contains(&true));
+        }
+    }
+
     #[tokio::test]
     async fn small_ranges_that_the_page_cache_lacks_are_read_from_the_disk() {
         use std::os::fd::AsRawFd;
