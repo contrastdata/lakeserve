@@ -935,8 +935,7 @@ async fn scan_in_parts(
     }
     // Each part says which it is of those of its range, which follow one another: the parts of
     // a range read all of what the scan keeps of it, and a scan with all of them reads the range.
-    // Only a top-N has its scan take row groups in an order.
-    let together = source.sort_order_for_reorder().is_none();
+    let together = !filters_as_it_runs(source);
     let mut places = Vec::with_capacity(planned.len());
     while places.len() < planned.len() {
         let file = planned[places.len()].0;
@@ -998,12 +997,19 @@ async fn scan_in_parts(
 /// as the file's reader adapts it. Then the parts' plans hold only pages that the reader would
 /// keep of each file, and the parts do not prune them again.
 fn files_prune_as_planned(source: &ParquetSource, layouts: &[PageLayout]) -> bool {
-    let Some(predicate) = source.filter() else {
-        return false;
-    };
-    let dynamic =
-        predicate.exists(|expr| Ok(expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some()));
-    matches!(dynamic, Ok(false)) && layouts.iter().all(|layout| layout.adapted)
+    source.filter().is_some()
+        && !filters_as_it_runs(source)
+        && layouts.iter().all(|layout| layout.adapted)
+}
+
+/// Whether the scan by `source` has a dynamic filter, such as a top-N's, which may rule out more
+/// of its files the longer the query runs.
+fn filters_as_it_runs(source: &ParquetSource) -> bool {
+    source.filter().is_some_and(|predicate| {
+        predicate
+            .exists(|expr| Ok(expr.is::<DynamicFilterPhysicalExpr>()))
+            .unwrap_or(true)
+    })
 }
 
 /// The footers of the objects of `files` of `config`'s scan, and the index among them of each

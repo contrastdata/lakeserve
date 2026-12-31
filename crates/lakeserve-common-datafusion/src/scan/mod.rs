@@ -108,7 +108,8 @@ pub struct ScanPart {
     /// The number of parts of the range.
     pub of: usize,
     /// Whether the scan is sure to read the others too, so that this one may read ahead for them:
-    /// not below a top-N, whose filter rules out more of them the longer it runs.
+    /// not with a dynamic filter, such as a top-N's, which rules out more of them the longer the
+    /// query runs.
     pub together: bool,
 }
 
