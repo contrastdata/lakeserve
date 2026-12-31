@@ -54,6 +54,7 @@ mod tests {
     mod functions;
     mod functions_below_joins;
     mod grouping_sets;
+    mod hexadecimal_numbers;
     mod insert;
     mod insert_partition;
     mod joined_ranges;
