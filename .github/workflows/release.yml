@@ -2,6 +2,8 @@
 name: Release
 on:
   workflow_dispatch:
+    inputs:
+      runner: { required: true, default: ubuntu-24.04-arm }
 permissions:
   contents: read
   actions: read
@@ -11,8 +13,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-24.04, part: H, kind: h, shape: 10x4 }
-    runs-on: ${{ matrix.runner }}
+          - { part: COLD, files: 10 }
+          - { part: S10, files: 10 }
+          - { part: H, kind: h, shape: 8x4 }
+          - { part: DS, kind: ds, shape: 6x3 }
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 340
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -20,37 +25,32 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.runner }}-NEW
-          path: got/${{ matrix.runner }}-NEW
-          run-id: 52867551882
+          name: ${{ inputs.runner }}-ICF1
+          path: got/${{ inputs.runner }}-ICF1
+          run-id: 52872352791
           github-token: ${{ github.token }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.runner }}-BASE
-          path: got/${{ matrix.runner }}-BASE
+          name: ${{ inputs.runner }}-BASE
+          path: got/${{ inputs.runner }}-BASE
           run-id: 52864549940
           github-token: ${{ github.token }}
       - name: Set up the arms
         run: |
-          mkdir -p data bin/BASE bin/BASE2 bin/NEW bin/B16
-          cp got/${{ matrix.runner }}-BASE/lakeserve bin/BASE/; cp got/${{ matrix.runner }}-NEW/lakeserve bin/NEW/; mkdir raw; mv bin/BASE bin/NEW raw/; mkdir bin/BASE; rm -r got
-          for n in BASE:8:BASE BASE2:8:BASE B16:16:NEW; do
-            IFS=: read -r arm k from <<< "$n"
-            printf '#!/bin/sh\nLAKESERVE_EXECUTION__BATCH_SIZE=%s exec %s "$@"\n' $((k * 1024)) "$PWD/raw/$from/lakeserve" > bin/$arm/lakeserve
-          done
-          chmod +x bin/*/lakeserve raw/*/lakeserve; tail -n1 bin/BASE*/lakeserve bin/B16/lakeserve
+          mkdir -p data bin/BASE bin/ICF1; cp got/*-BASE/lakeserve bin/BASE/; cp got/*-ICF1/lakeserve bin/ICF1/; rm -r got
+          chmod +x bin/*/lakeserve; ls -l bin/*; bin/BASE/lakeserve --version; bin/ICF1/lakeserve --version
           lscpu; free -m; sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc; df -h .
       - name: Fetch the files of hits
-        if: startsWith(matrix.part, 'S')
+        if: matrix.files
         env:
-          FILES: ${{ matrix.files || 20 }}
+          FILES: ${{ matrix.files }}
         run: |
           for i in $(seq 0 $((FILES - 1))); do
             curl -fsS --retry 5 -o "data/hits_$i.parquet" "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_$i.parquet" &
           done
           wait; [ "$(ls data | wc -l)" = $FILES ]
       - name: Generate the tables and fetch the queries
-        if: "!startsWith(matrix.part, 'S')"
+        if: "!matrix.files"
         run: |
           python3 -m venv venv && venv/bin/pip -q install duckdb==1.4.5
           for sf in 1 10; do venv/bin/python bench/arm/generate.py ${{ matrix.kind }} $sf data$sf; done
@@ -61,25 +61,20 @@ jobs:
         shell: bash
         env:
           TPCDS: df/datafusion/core/tests/tpc-ds
-          LIMIT: ${{ matrix.limit }}
-          SLOTS: ${{ matrix.slots }}
-          PARALLEL: ${{ matrix.parallelism }}
-          WORKERS: ${{ matrix.workers || 0 }}
+          PART: ${{ matrix.part }}
         run: |
           set -o pipefail
-          ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE2/lakeserve B16=bin/B16/lakeserve"
-          if [ -n "$SLOTS" ]; then
-            TRIES=3 ALONE=1 LAKESERVE_EXECUTION__DEFAULT_PARALLELISM=$SLOTS python3 bench/arm/paired.py 12x3 times.json data $ARMS | tee report.md
-            exit
-          fi
+          ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE/lakeserve ICF1=bin/ICF1/lakeserve"
+          case $PART in
+            COLD) python3 bench/arm/cold.py 4 times.json data $ARMS | tee report.md; exit;;
+            S10) TRIES=3 ALONE=1 python3 bench/arm/paired.py 12x3 times.json data $ARMS | tee report.md; exit;;
+          esac
           SCALE=1 python3 bench/arm/tpc.py ${{ matrix.kind }} 1x1 smoke.json data1 $ARMS | tail -130 | cut -c1-400
-          if [ -n "$PARALLEL" ]; then export LAKESERVE_EXECUTION__DEFAULT_PARALLELISM=$PARALLEL; fi
-          if [ -n "$LIMIT" ]; then export LAKESERVE_MEMORY__LIMIT=$LIMIT; fi
           python3 bench/arm/tpc.py ${{ matrix.kind }} ${{ matrix.shape }} times.json data10 $ARMS | tee report.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: times-${{ matrix.part }}-${{ matrix.runner }}
+          name: times-${{ matrix.part }}-${{ inputs.runner }}
           path: |
             report.md
             times.json
