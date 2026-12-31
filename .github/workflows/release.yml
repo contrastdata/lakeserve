@@ -1,4 +1,4 @@
-# Experiment on this branch only: orders a saved link.
+# Experiment on this branch only: where Q9's time goes with 16 and with 1 codegen units.
 name: Release
 on:
   workflow_dispatch:
@@ -6,30 +6,31 @@ permissions:
   contents: read
   actions: read
 jobs:
-  order:
+  flat:
     runs-on: ubuntu-24.04
-    container: 'amazonlinux:2023'
     timeout-minutes: 60
     steps:
-      - run: dnf install -y clang lld gcc git tar gzip which python3 python3-pip binutils time zstd procps-ng
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ubuntu-24.04-LINK
-          path: got
+          path: got/BASE
           run-id: 52873952690
           github-token: ${{ github.token }}
-      - shell: bash
-        run: |
-          ls -l got; ld.lld --version; mkdir /tmp/link; zstd -dc got/link.tar.zst | tar -xf - -C /tmp/link --strip-components=1; ls /tmp/link; tr '\n' ' ' < /tmp/link/response.txt | cut -c1-1500; echo; tail -c 1500 /tmp/link/response.txt
-          python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install tpchgen-cli==4.0.0
-          /tmp/venv/bin/tpchgen-cli parquet --scale-factor 0.1 --output-dir /tmp/tpch; ls -l /tmp/tpch
-          mkdir dist && time python3 packaging/order-code/order-code.py /tmp/link /tmp/tpch dist/lakeserve
-          mv dist/order-code/order dist/; rm -r dist/order-code; ls -l dist; dist/lakeserve --version; wc -l dist/order
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ordered-main
-          path: dist
+          name: ubuntu-24.04-SOON
+          path: got/ICF1
+          run-id: 52877305341
+          github-token: ${{ github.token }}
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update -q; sudo apt-get install -yq lld linux-tools-common "linux-tools-$(uname -r)"; sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          for a in BASE ICF1; do
+            mkdir -p link/$a bin; zstd -dc got/$a/link.tar.zst | tar -xf - -C link/$a --strip-components=1
+            grep -v -- '--strip-all' link/$a/response.txt > link/$a/r.txt; (cd link/$a && ld.lld @r.txt -o $PWD/../../bin/$a); rm -r link/$a got/$a; ls -l bin/$a
+          done
+          mkdir data; seq 0 9 | xargs -P 5 -I{} curl -fsS --retry 5 -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
+          lscpu | grep Model; for q in 9 1 7; do python3 bench/arm/flat.py $q 60 data BASE=bin/BASE ICF1=bin/ICF1; done
