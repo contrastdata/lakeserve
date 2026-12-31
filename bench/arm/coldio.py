@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""What first runs read from the disk, over a table that many or few writers loaded.
+
+Usage: coldio.py OUT DATA_DIR BINARY LAYOUTS PLANS ROUNDS    (needs sudo and systemd; from the repository root)
+
+LAYOUTS and PLANS are comma-separated numbers of slots: those of the load, and those of the reads. The server that reads runs under a
+limit of 250 MB/s and 3,000 reads a second, as a 500 GB gp2 volume has. QUERIES are the numbers of the queries.
+"""
+
+import http.client
+import json
+import os
+import pathlib
+import random
+import statistics
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+import workloads  # noqa: E402
+
+HTTP = 15080
+
+
+def sh(command):
+    return subprocess.run(command, shell=True, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def ask(sql, timeout=1800):
+    connection = http.client.HTTPConnection("127.0.0.1", HTTP, timeout=timeout)
+    connection.request("POST", "/v1/query", json.dumps({"sql": sql}))
+    answer = json.loads(connection.getresponse().read())
+    if "error" in answer:
+        raise RuntimeError(str(answer["error"])[:600])
+    return answer
+
+
+DEVICE = sh("lsblk -no PKNAME $(findmnt -no SOURCE -T .) | head -1") or os.path.basename(sh("findmnt -no SOURCE -T ."))
+
+
+def disk():
+    for line in open("/proc/diskstats"):
+        f = line.split()
+        if f[2] == DEVICE:
+            return [int(f[3]), int(f[4]), int(f[5]) / 2048, int(f[6]), int(f[12])]
+    raise SystemExit(f"no device {DEVICE}")
+
+
+class Server:
+    def __init__(self, binary, home, slots, limited, **more):
+        self.log = f"{home}/log"
+        env = {"HOME": home, "LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_PARQUET__BINARY_AS_STRING": "true",
+               "LAKESERVE_EXECUTION__DEFAULT_PARALLELISM": slots, "LAKESERVE_MAINTENANCE__ENABLED": "false", **more}
+        limits = ["-p", f"IOReadBandwidthMax=/dev/{DEVICE} 250M", "-p", f"IOReadIOPSMax=/dev/{DEVICE} 3000"] if limited else []
+        subprocess.run(["sudo", "systemd-run", "-q", "--unit=ls", "--collect", f"--uid={os.getuid()}", "-p", "LimitNOFILE=1000000",
+                        "-p", f"StandardOutput=append:{self.log}", "-p", f"StandardError=append:{self.log}", *limits,
+                        *(x for k, v in env.items() for x in ("-E", f"{k}={v}")), binary, "start", "--data-dir", f"{home}/data"], check=True)
+        begun = time.time()
+        while True:
+            try:
+                ask("SELECT 1")
+                break
+            except OSError:
+                if time.time() - begun > 90:
+                    raise SystemExit("no answer: " + open(self.log).read()[-3000:])
+                time.sleep(.02)
+        self.pid = sh("systemctl show -p MainPID --value ls")
+
+    def stop(self):
+        subprocess.run(["sudo", "systemctl", "stop", "ls"], check=False)
+        while sh("systemctl is-active ls || true") not in ("inactive", "failed"):
+            time.sleep(.05)
+
+
+def main():
+    out, data, binary = sys.argv[1], os.path.abspath(sys.argv[2]), os.path.abspath(sys.argv[3])
+    layouts, plans, rounds = sys.argv[4].split(","), sys.argv[5].split(","), int(sys.argv[6])
+    lines = [q.strip().rstrip(";") for q in workloads.clickbench() if q.strip()]
+    queries = [int(q) for q in os.environ["QUERIES"].split()]
+    print("device", DEVICE, sh(f"cat /sys/block/{DEVICE}/queue/read_ahead_kb /sys/block/{DEVICE}/queue/max_sectors_kb").split(), flush=True)
+    sh(f"echo 128 | sudo tee /sys/block/{DEVICE}/queue/read_ahead_kb")
+    load = (f"CREATE TABLE hits USING iceberg AS SELECT * EXCEPT (EventTime, EventDate), timestamp_seconds(EventTime) AS EventTime, "
+            f"date_from_unix_date(CAST(EventDate AS INT)) AS EventDate FROM parquet.`{data}/*.parquet`")
+    for slots in layouts:
+        home = os.path.abspath(f"layout{slots}")
+        os.makedirs(home)
+        server, begun = Server(binary, home, slots, False), time.time()
+        ask(load)
+        print(f"layout {slots}: loaded in {time.time() - begun:.0f} s", flush=True)
+        server.stop()
+        sizes = sorted(p.stat().st_size for p in pathlib.Path(home).rglob("*.parquet"))
+        print(f"  {len(sizes)} files, {sum(sizes) / 1e9:.2f} GB, smallest {sizes[0]}, median {sizes[len(sizes) // 2]}, largest {sizes[-1]}", flush=True)
+    sh(f"rm -rf {data}; sync")
+    seen = {}
+    for r in range(rounds):
+        cases = [(l, p, q) for l in layouts for p in plans for q in queries]
+        for l, p, q in random.Random(r).sample(cases, len(cases)):
+            sh("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches")
+            server = Server(binary, os.path.abspath(f"layout{l}"), p, True)
+            time.sleep(1)
+            tries = []
+            for _ in range(3):
+                a, begun = disk(), time.perf_counter()
+                ask(lines[q])
+                took, b = time.perf_counter() - begun, disk()
+                tries.append([took, *(y - x for x, y in zip(a, b))])
+            seen.setdefault(f"{l} {p} {q}", []).append(tries)
+            server.stop()
+        print(f"round {r + 1} done", flush=True)
+        json.dump(seen, open(out, "w"))
+    print("\n| query | layout | plan | first s | reads | merged | MB | kB a read | second s | MB | third s | MB |\n|" + "---|" * 12)
+    for q in queries:
+        for l in layouts:
+            for p in plans:
+                t = seen[f"{l} {p} {q}"]
+                m = [[statistics.median(x[i][k] for x in t) for k in range(6)] for i in range(3)]
+                print(f"| {q} | {l} | {p} | {m[0][0]:.3f} | {m[0][1]:.0f} | {m[0][2]:.0f} | {m[0][3]:.0f} | {m[0][3] * 1024 / max(1, m[0][1]):.0f} "
+                      f"| {m[1][0]:.3f} | {m[1][3]:.1f} | {m[2][0]:.3f} | {m[2][3]:.1f} |")
+
+
+if __name__ == "__main__":
+    main()
