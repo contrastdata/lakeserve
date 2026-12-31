@@ -41,6 +41,7 @@ mod tests {
     mod cast_functions;
     mod column_groups;
     mod computed_nans;
+    mod constant_lambdas;
     mod copy_on_write;
     mod cte_names;
     mod date_arithmetic;
