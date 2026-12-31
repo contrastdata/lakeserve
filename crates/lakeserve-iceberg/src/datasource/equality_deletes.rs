@@ -48,7 +48,7 @@ use crate::datasource::position_deletes::FilePositions;
 use crate::datasource::scan::iceberg_schema_evolution_adapter;
 use crate::datasource::type_converter::{apply_name_mapping, iceberg_schema_to_spark_arrow};
 use crate::io::StoreContext;
-use crate::physical_plan::delete_apply_exec::{
+use crate::io::delete_files::{
     EqualityKeyField, project_equality_key_columns, read_equality_delete_keys,
     resolve_equality_key_fields,
 };

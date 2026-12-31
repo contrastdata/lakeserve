@@ -30,8 +30,8 @@ use crate::cache::IcebergMetadataCache;
 use crate::datasource::equality_deletes::{
     AppliedDeletes, DeletedKeys, EqualityDeleteSet, FileEqualityDeletes, KeyReader,
 };
+use crate::io::delete_files::read_position_deletes;
 use crate::io::{StoreContext, absolute_location};
-use crate::physical_plan::delete_apply_exec::read_position_deletes;
 use crate::shared_load::SharedLoadCache;
 use crate::spec::delete_index::PositionDeleteFile;
 use crate::utils::{external_error, parse_table_uri};

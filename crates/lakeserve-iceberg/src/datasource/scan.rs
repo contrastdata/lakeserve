@@ -72,7 +72,6 @@ use crate::datasource::position_deletes::{PositionDeleteReader, PositionDeletes,
 use crate::datasource::predicate::Predicate;
 use crate::datasource::type_converter::{iceberg_field_id, iceberg_schema_to_spark_arrow};
 use crate::io::StoreContext;
-use crate::physical_plan::delete_apply_exec::IcebergDeleteApplyExec;
 use crate::physical_plan::merge_metadata_exec::IcebergMergeMetadataExec;
 use crate::physical_plan::metadata_scan_exec::IcebergMetadataScanExec;
 use crate::row_level_metadata::{

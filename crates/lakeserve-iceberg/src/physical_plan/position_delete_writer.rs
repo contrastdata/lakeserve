@@ -234,7 +234,7 @@ impl PositionDeleteAccumulator {
                     )
                 })?;
                 let mut combined = positions;
-                let previous = super::delete_apply_exec::load_deleted_positions(
+                let previous = crate::io::delete_files::load_deleted_positions(
                     table_store,
                     &target.positional_deletes,
                     &path,
@@ -327,7 +327,7 @@ impl PositionDeleteAccumulator {
                 && !replaced.positional_deletes.is_empty()
                 && self.carried.insert(path.clone())
             {
-                let earlier = super::delete_apply_exec::load_deleted_positions(
+                let earlier = crate::io::delete_files::load_deleted_positions(
                     table_store,
                     &replaced.positional_deletes,
                     path,
@@ -668,7 +668,7 @@ mod tests {
                 .expect("DV without manifests");
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].partition, partition);
-            let positions = super::super::delete_apply_exec::load_deleted_positions(
+            let positions = crate::io::delete_files::load_deleted_positions(
                 &store,
                 &[PositionDeleteFile::try_from(&files[0]).expect("descriptor")],
                 path,
@@ -779,10 +779,9 @@ mod tests {
             .map(|file| PositionDeleteFile::try_from(file).expect("descriptor"))
             .collect::<Vec<_>>();
         for (path, expected) in &positions {
-            let read =
-                super::super::delete_apply_exec::load_deleted_positions(&store, &files, path)
-                    .await
-                    .expect("read deletes");
+            let read = crate::io::delete_files::load_deleted_positions(&store, &files, path)
+                .await
+                .expect("read deletes");
             assert_eq!(&read, expected);
         }
     }
@@ -883,13 +882,10 @@ mod tests {
                 .iter()
                 .all(|file| file.referenced_data_file.as_deref() == Some(path))
         );
-        let read = super::super::delete_apply_exec::load_deleted_positions(
-            &store,
-            &descriptors(&written),
-            path,
-        )
-        .await
-        .expect("read deletes");
+        let read =
+            crate::io::delete_files::load_deleted_positions(&store, &descriptors(&written), path)
+                .await
+                .expect("read deletes");
         assert_eq!(read, RoaringTreemap::from_iter([1, 2, 5, 6, 8, 9]));
     }
 }

@@ -950,47 +950,6 @@ impl RemoteExecutionCodec {
                     try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
                 Ok(Arc::new(IcebergMetadataScanExec::new(input)))
             }
-            NodeKind::IcebergDeleteApply(r#gen::IcebergDeleteApplyExecNode {
-                input,
-                data_file_path,
-                positional_deletes_json,
-                equality_deletes_json,
-                table_url,
-                iceberg_schema_json,
-                input_file_projection,
-            }) => {
-                let input =
-                    try_decode_physical_plan_with_converter(ctx, self, proto_converter, &input)?;
-                let positional_deletes: Vec<lakeserve_iceberg::spec::delete_index::DeleteFileRef> =
-                    serde_json::from_str(&positional_deletes_json).map_err(|e| {
-                        plan_datafusion_err!("failed to decode positional delete refs: {e}")
-                    })?;
-                let equality_deletes: Vec<lakeserve_iceberg::spec::delete_index::DeleteFileRef> =
-                    serde_json::from_str(&equality_deletes_json).map_err(|e| {
-                        plan_datafusion_err!("failed to decode equality delete refs: {e}")
-                    })?;
-                let iceberg_schema: lakeserve_iceberg::spec::Schema =
-                    serde_json::from_str(&iceberg_schema_json).map_err(|e| {
-                        plan_datafusion_err!("failed to decode Iceberg schema: {e}")
-                    })?;
-                let input_file_projection = self.try_decode_physical_projection_exprs(
-                    &input_file_projection,
-                    input.schema().as_ref(),
-                    ctx,
-                    proto_converter,
-                )?;
-                Ok(Arc::new(
-                    IcebergDeleteApplyExec::new(
-                        input,
-                        data_file_path,
-                        positional_deletes,
-                        equality_deletes,
-                        table_url,
-                        iceberg_schema,
-                    )
-                    .with_input_file_projection(input_file_projection)?,
-                ))
-            }
             NodeKind::IcebergMergeMetadata(r#gen::IcebergMergeMetadataExecNode {
                 input,
                 data_file_path,

@@ -648,33 +648,6 @@ impl RemoteExecutionCodec {
                 Arc::clone(metadata_scan.input()),
             )?;
             NodeKind::IcebergMetadataScan(r#gen::IcebergMetadataScanExecNode { input })
-        } else if let Some(delete_apply) = node.downcast_ref::<IcebergDeleteApplyExec>() {
-            let input = try_encode_physical_plan_with_converter(
-                self,
-                proto_converter,
-                delete_apply.input().clone(),
-            )?;
-            let positional_deletes_json = serde_json::to_string(delete_apply.positional_deletes())
-                .map_err(|e| {
-                    plan_datafusion_err!("failed to encode positional delete refs: {e}")
-                })?;
-            let equality_deletes_json = serde_json::to_string(delete_apply.equality_deletes())
-                .map_err(|e| plan_datafusion_err!("failed to encode equality delete refs: {e}"))?;
-            let iceberg_schema_json = serde_json::to_string(delete_apply.iceberg_schema())
-                .map_err(|e| plan_datafusion_err!("failed to encode Iceberg schema: {e}"))?;
-            let input_file_projection = self.try_encode_physical_projection_exprs(
-                delete_apply.input_file_projection(),
-                proto_converter,
-            )?;
-            NodeKind::IcebergDeleteApply(r#gen::IcebergDeleteApplyExecNode {
-                input,
-                data_file_path: delete_apply.data_file_path().to_string(),
-                positional_deletes_json,
-                equality_deletes_json,
-                table_url: delete_apply.table_url().to_string(),
-                iceberg_schema_json,
-                input_file_projection,
-            })
         } else if let Some(merge_metadata) = node.downcast_ref::<IcebergMergeMetadataExec>() {
             let input = try_encode_physical_plan_with_converter(
                 self,

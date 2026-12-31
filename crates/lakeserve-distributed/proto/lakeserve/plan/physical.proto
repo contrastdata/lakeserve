@@ -12,6 +12,8 @@ package lakeserve.plan;
 message ExtendedPhysicalPlanNode {
   // The nodes of the streaming manifest scan that the files relation's listing replaced.
   reserved 17, 18, 19, 20;
+  // The node that applied deletes to the rows of one data file, which its scan does now.
+  reserved 21;
   oneof NodeKind {
     RangeExecNode range = 1;
     ShowStringExecNode show_string = 2;
@@ -31,7 +33,6 @@ message ExtendedPhysicalPlanNode {
     BinarySourceExecNode binary_source = 14;
     IcebergWriterExecNode iceberg_writer = 15;
     IcebergCommitExecNode iceberg_commit = 16;
-    IcebergDeleteApplyExecNode iceberg_delete_apply = 21;
     MergeCardinalityCheckExecNode merge_cardinality_check = 22;
     MonotonicIdExecNode monotonic_id = 23;
     CatalogCommandExecNode catalog_command = 24;
@@ -956,16 +957,6 @@ message IcebergCommitExecNode {
 
 message IcebergMetadataScanExecNode {
   bytes input = 1;
-}
-
-message IcebergDeleteApplyExecNode {
-  bytes input = 1;
-  string data_file_path = 2;
-  string positional_deletes_json = 3;
-  string equality_deletes_json = 4;
-  string table_url = 5;
-  string iceberg_schema_json = 6;
-  repeated PhysicalProjectionExpr input_file_projection = 7;
 }
 
 message IcebergRowLineage {

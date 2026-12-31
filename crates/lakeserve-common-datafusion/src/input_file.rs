@@ -20,10 +20,7 @@ use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_expr::projection::{ProjectionExprs, Projector};
 use datafusion::physical_expr_adapter::rewrite::expr_references_scalar_udf;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{
-    DisplayFormatType, PhysicalExpr, SendableRecordBatchStream, apply_expression_roots,
-};
+use datafusion::physical_plan::{DisplayFormatType, PhysicalExpr, apply_expression_roots};
 use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer};
 use futures::future::FutureExt;
@@ -263,21 +260,6 @@ pub fn rewrite_input_file_metadata_projection(
         })
         .map(|result| result.data)
     })
-}
-
-pub fn project_input_file_metadata_stream(
-    input: SendableRecordBatchStream,
-    projection: &ProjectionExprs,
-    metadata: &InputFileMetadata,
-) -> Result<SendableRecordBatchStream> {
-    let projection = rewrite_input_file_metadata_projection(projection.clone(), metadata)?;
-    let projector = projection.make_projector(input.schema().as_ref())?;
-    let output_schema = Arc::clone(projector.output_schema());
-    let stream = input.map(move |batch| projector.project_batch(&batch?));
-    Ok(Box::pin(RecordBatchStreamAdapter::new(
-        output_schema,
-        stream,
-    )))
 }
 
 #[derive(Clone)]
