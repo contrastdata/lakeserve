@@ -273,6 +273,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   they now give it back when queries need it, and a later read fetches those blocks again. Servers
   that use 6 GiB or more do not change.
 
+- On a server without a disk for its block cache, a join could hang when it read several hundred
+  small pieces of its files at a time. Reads that waited for the other side of the join kept that
+  side from reading.
+
 - `GROUP BY 1` finds the column at that position under its own name too when it has an alias, in
   other expressions, `HAVING` and window functions: `SELECT a AS g, a + 1 FROM t GROUP BY 1` failed
   with `No field named`.

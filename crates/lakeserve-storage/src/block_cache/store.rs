@@ -20,6 +20,7 @@ use object_store::{
     PutResult, RenameOptions, Result, UploadPart,
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit};
+use tokio::task::JoinSet;
 
 use super::completion::Partial;
 use super::fetch::{FetchFor, Started};
@@ -1807,7 +1808,31 @@ impl BlockCacheObjectStore {
 
     /// Exactly `range` of the object under `location`, at the version of `known` if the cache
     /// knows it, and the object as the cache then knows it.
+    ///
+    /// Read by a task of its own, as it holds permits that other reads wait for. The reader may not
+    /// be polled for as long as its rows find no room, which may be until those others have
+    /// finished: the two inputs of a join can wait for each other so. The task ends with the reader.
     async fn fetch_tiny(
+        &self,
+        location: &Path,
+        known: Option<&Arc<Object>>,
+        range: &Range<u64>,
+    ) -> Result<(Arc<Object>, Bytes)> {
+        let (store, location) = (self.clone(), location.clone());
+        let (known, range) = (known.cloned(), range.clone());
+        let mut task = JoinSet::new();
+        task.spawn_on(
+            async move { store.request_tiny(&location, known.as_ref(), &range).await },
+            &self.cache.runtime,
+        );
+        match task.join_next().await {
+            Some(read) => read.map_err(cache_error)?,
+            None => Err(cache_error(std::io::Error::other("the read did not start"))),
+        }
+    }
+
+    /// Makes the request of [`Self::fetch_tiny`], within those that may be in flight.
+    async fn request_tiny(
         &self,
         location: &Path,
         known: Option<&Arc<Object>>,
