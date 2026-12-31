@@ -1026,11 +1026,14 @@ impl Matches {
             return None;
         }
         let mut ranges: Vec<Range<usize>> = Vec::new();
-        let mut mask: Option<RowBits> = None;
         // Two runs (skip and select) per isolated position. Amortize the
         // bitmap allocation on small files and cap sparse run growth.
         let threshold = (self.rows / (16 * size_of::<parquet::arrow::arrow_reader::RowSelector>()))
             .clamp(32, 4096);
+        // A long list most likely ends as a bitmap, which takes its rows
+        // faster than runs do. Count its runs once it is complete.
+        let long = info.doc_freq as usize >= 4 * threshold;
+        let mut mask = long.then(|| RowBits::new(self.rows));
         let decode = visit_postings(&self.reader.reader, &info, self.rows, |docs| {
             if let Some(bits) = &mut mask {
                 bits.append(docs);
@@ -1059,6 +1062,11 @@ impl Matches {
             .with_postings(info.postings_range.clone(), None, decode)
             .await?;
         Some(match mask {
+            Some(bits) if long && bits.runs() <= threshold => {
+                let runs = bits.finish();
+                let runs = runs.set_slices().map(|(start, end)| start..end);
+                RowSelection::from_consecutive_ranges(runs, self.rows)
+            }
             Some(bits) => RowSelection::from_boolean_buffer(bits.finish()),
             None => RowSelection::from_consecutive_ranges(ranges.into_iter(), self.rows),
         })
@@ -1165,6 +1173,17 @@ impl RowBits {
         }
     }
 
+    /// The number of runs of consecutive rows.
+    fn runs(&self) -> usize {
+        let mut before = 0;
+        let starts = self.words.iter().map(|&word| {
+            let starts = word & !(word << 1 | before);
+            before = word >> 63;
+            starts.count_ones() as usize
+        });
+        starts.sum()
+    }
+
     fn finish(self) -> BooleanBuffer {
         BooleanBuffer::new(Buffer::from_vec(self.words), 0, self.rows)
     }
@@ -1262,7 +1281,9 @@ mod tests {
                     set.set(docs);
                     appended.append(docs);
                 }
+                let runs = appended.runs();
                 let appended = appended.finish();
+                assert_eq!(runs, appended.set_slices().count());
                 assert_eq!(appended, set.finish(), "gap {gap}, block {block}");
                 assert_eq!(appended.set_indices_u32().collect::<Vec<_>>(), docs);
             }

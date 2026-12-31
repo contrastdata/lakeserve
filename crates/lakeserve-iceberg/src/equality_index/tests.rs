@@ -705,6 +705,55 @@ async fn a_phrase_opens_distinct_words_together_but_keeps_repeated_offsets() {
 }
 
 #[tokio::test]
+async fn long_lists_are_ranges_if_their_rows_are_clustered_and_bitmaps_if_not() {
+    let meta = inverted_object();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let rows = 65_536;
+    // "block" is in 8 runs of 4,096 rows, and "even" in every second row.
+    let values: Vec<_> = (0..rows)
+        .map(|i| match (i / 4096 % 2, i % 2) {
+            (0, 0) => Some("block even"),
+            (0, _) => Some("block"),
+            (_, 0) => Some("even"),
+            _ => None,
+        })
+        .collect();
+    let bytes = inverted_index(&meta, 2, Analyzer::Text, &values);
+    let path = sidecar_path(&meta.location).unwrap();
+    store.put(&path, bytes.into()).await.unwrap();
+    for (word, runs) in [("block", Some(8)), ("even", None)] {
+        let hits = probe(
+            &store,
+            &ObjectStoreUrl::local_filesystem(),
+            &meta,
+            rows as u64,
+            2,
+            &inverted::Lookup::phrase(word, 16).unwrap(),
+            &index_cache(0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.count(), Some(rows / 2));
+        let selection = hits.selection().await.unwrap();
+        assert_eq!(selection.total_row_count(), rows);
+        assert_eq!(selection.as_mask().is_some(), runs.is_none(), "{word}");
+        if let Some(runs) = runs {
+            assert_eq!(selection.iter().filter(|run| !run.skip).count(), runs);
+        }
+        let mut selected = vec![];
+        let mut at = 0;
+        for run in selection.iter() {
+            if !run.skip {
+                selected.extend(at..at + run.row_count);
+            }
+            at += run.row_count;
+        }
+        let expected = (0..rows).filter(|&i| values[i].is_some_and(|text| text.contains(word)));
+        assert!(selected.into_iter().eq(expected), "{word}");
+    }
+}
+
+#[tokio::test]
 async fn cached_phrase_masks_preserve_word_order_and_repetitions() {
     use super::inverted::Lookup;
     use super::reader::Block;
