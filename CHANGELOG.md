@@ -873,6 +873,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   binaries are a quarter smaller and have the code that usual queries call in one place. The
   server is ready once it has read that code, and reads the rest ten seconds later.
 
+- The first queries on a host that has just booted are faster on a cluster and for PostgreSQL and
+  Spark clients: on hosts with four cores, short queries on a cluster take a quarter less time
+  and the cluster is ready a tenth sooner. The code that these use is now among the code that a
+  server reads before it is ready, which takes a single server up to 12 ms longer.
+
 - Short queries that run again and again start sooner. The server keeps the scan it makes of a
   table's current snapshot until the next commit, instead of converting the table's schema again
   for every query, and looks for repeated parts only in plans where two parts read the same
