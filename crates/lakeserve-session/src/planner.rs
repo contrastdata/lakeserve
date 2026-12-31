@@ -35,6 +35,7 @@ use datafusion_physical_expr::{
 use lakeserve_catalog_system::planner::SystemTablePhysicalPlanner;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::logical_rewriter::{LogicalRewriter, rewrite_plan};
+use lakeserve_common_datafusion::statistics::estimating_for;
 use lakeserve_data_source::formats::noop::NoopPhysicalPlanner;
 use lakeserve_data_source::listing::planner::ListingPhysicalPlanner;
 use lakeserve_iceberg::IcebergPhysicalPlanner;
@@ -94,10 +95,8 @@ impl QueryPlanner for ExtensionQueryPlanner {
         let session = without_registry
             .as_ref()
             .map_or(session, |state| state as &dyn Session);
-        let plan = self
-            .physical
-            .create_physical_plan(&logical_plan, session)
-            .await?;
+        let planning = self.physical.create_physical_plan(&logical_plan, session);
+        let plan = estimating_for(&logical_plan, planning).await?;
         ensure_scalar_subquery_nullability(plan)
     }
 }

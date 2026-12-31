@@ -763,6 +763,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A query of one small Iceberg table that neither groups nor sorts it, such as a lookup by key, is
+  planned without running its filter first. Planning does that to estimate joins and groups, which
+  such a query has none of. Nor does it read column values or statistics files for estimates.
+
 - A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
   binaries are a quarter smaller and have the code that usual queries call in one place. The

@@ -8,7 +8,9 @@ use datafusion::physical_plan::operator_statistics::{ExtendedStatistics, Statist
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::prelude::SessionConfig;
 use datafusion_common::stats::{ColumnStatistics, Precision, Statistics};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue};
+use datafusion_expr::{Expr, LogicalPlan};
 
 /// The statistics registry that a session's optimizer rules plan with, if they use one:
 /// `datafusion.optimizer.use_statistics_registry` is set and the session has a registry.
@@ -19,6 +21,68 @@ pub fn planning_statistics_registry(
         context.statistics_registry()
     } else {
         None
+    }
+}
+
+tokio::task_local! {
+    static UNREAD: bool;
+}
+
+/// `planning` of the logical `plan`, or of what reads its files, run where [`estimates_unread`]
+/// tells whether any decision about the plan reads estimates of its rows.
+pub async fn estimating_for<F: Future>(plan: &LogicalPlan, planning: F) -> F::Output {
+    UNREAD.scope(!reads_estimates(plan), planning).await
+}
+
+/// Whether nothing reads the estimates of the plan in progress, so that a scan need not look at
+/// data for them: not at the rows that a filter keeps, the values a column has, nor how often it
+/// has one. What rules files and rows out does not count as estimates.
+pub fn estimates_unread() -> bool {
+    UNREAD.try_with(|unread| *unread).unwrap_or(false)
+}
+
+/// Whether a decision about `plan` may read estimates of its rows. There is nothing to decide
+/// about the rows of one table that are filtered, projected, limited or reduced to one row:
+/// no order of joins, no partitions of groups, and no state that grows with the rows but that of
+/// distinct aggregates and of those that sort their input.
+fn reads_estimates(plan: &LogicalPlan) -> bool {
+    let mut node = plan;
+    loop {
+        let mut reads = false;
+        // The closure does not fail.
+        let _ = node.apply_expressions(|expr| {
+            reads = reads || expr.exists(|expr| Ok(is_estimated(expr)))?;
+            Ok(TreeNodeRecursion::Continue)
+        });
+        if reads {
+            return true;
+        }
+        node = match node {
+            LogicalPlan::TableScan(_) => return false,
+            LogicalPlan::Projection(projection) => &projection.input,
+            LogicalPlan::Filter(filter) => &filter.input,
+            LogicalPlan::SubqueryAlias(alias) => &alias.input,
+            LogicalPlan::Limit(limit) => &limit.input,
+            LogicalPlan::Aggregate(aggregate) if aggregate.group_expr.is_empty() => {
+                &aggregate.input
+            }
+            _ => return true,
+        };
+    }
+}
+
+/// Whether how `expr` is computed may depend on estimates: a plan of its own, or an aggregate
+/// that keeps many of its values.
+fn is_estimated(expr: &Expr) -> bool {
+    match expr {
+        Expr::ScalarSubquery(_)
+        | Expr::Exists(_)
+        | Expr::InSubquery(_)
+        | Expr::SetComparison(_) => true,
+        Expr::AggregateFunction(function) => {
+            function.params.distinct || !function.params.order_by.is_empty()
+        }
+        _ => false,
     }
 }
 

@@ -3,8 +3,12 @@
 
 use std::sync::Arc;
 
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use datafusion::physical_plan::{collect, displayable};
+use lakeserve_common_datafusion::scan::{parquet_scan, scan_filter_sample};
 use lakeserve_execution::options::LakeserveOptions;
+use lakeserve_execution::reuse::ArtifactCache;
 use lakeserve_iceberg::cache::{IcebergMetadataCache, IcebergMetadataCacheOptions};
 use lakeserve_plan::config::PlanConfig;
 
@@ -250,5 +254,54 @@ async fn a_range_is_of_the_schema_that_the_query_reads() -> Result<()> {
         .sql("ALTER TABLE narrow ALTER COLUMN week TYPE BIGINT")
         .await?;
     unchanged(&tables, &year).await?;
+    Ok(())
+}
+
+/// Whether each scan of the plan of `sql` has the rows that its filter keeps, by planning.
+async fn sampled(tables: &Tables, sql: &str) -> Result<Vec<bool>> {
+    let frame = tables.dataframe(sql, PlanConfig::default()).await?;
+    let plan = frame.create_physical_plan().await?;
+    let mut scans = vec![];
+    plan.apply(|node| {
+        if let Some((config, _)) = parquet_scan(node) {
+            scans.push(scan_filter_sample(config).is_some());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(scans)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn planning_filters_a_table_only_if_it_reads_estimates() -> Result<()> {
+    const LOOKUP: &str = "SELECT d, week, year FROM dates WHERE year = 3";
+    let tables = tables().await?;
+    let artifacts = ArtifactCache::new(64 << 20).ok_or("no cache")?;
+    tables
+        .session
+        .state_ref()
+        .write()
+        .config_mut()
+        .set_extension(Arc::new(PlanReuse(artifacts as Arc<dyn PlanArtifacts>)));
+    for sql in [
+        LOOKUP,
+        "SELECT count(*), sum(week), max(d) FROM dates WHERE year = 3",
+        "SELECT x + 1 FROM (SELECT week AS x FROM dates WHERE year = 3) WHERE x > 160 LIMIT 5",
+    ] {
+        assert_eq!(sampled(&tables, sql).await?, [false], "{sql}");
+    }
+    for sql in [
+        "SELECT week, count(*) FROM dates WHERE year = 3 GROUP BY week",
+        "SELECT count(DISTINCT week) FROM dates WHERE year = 3",
+        "SELECT d, week FROM dates WHERE year = 3 ORDER BY week LIMIT 5",
+    ] {
+        assert_eq!(sampled(&tables, sql).await?, [true], "{sql}");
+    }
+    // Queries take the files that others with the same scan planned, but not their estimates.
+    let joined = format!("SELECT a.*, n FROM ({LOOKUP}) a JOIN sales ON a.d = sales.d");
+    for _ in 0..2 {
+        // The sales are read in the range of the dates that the lookup keeps.
+        assert_eq!(sampled(&tables, &joined).await?, [true, true]);
+        assert_eq!(sampled(&tables, LOOKUP).await?, [false]);
+    }
     Ok(())
 }
