@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- [Table maintenance](docs/maintenance.md#when-it-looks-at-a-table) first looks at its tables 60
+  seconds after a server starts, so that a compaction does not compete with the first queries. A
+  table whose small files slow or refuse inserts is still looked at sooner. Set
+  `maintenance.startup_delay_secs` to `0` for the old behaviour.
+
 - A query that frees much of its memory and allocates again, such as a large aggregation that
   makes room, is no longer refused memory for what its threads have freed but not yet handed back.
   Such queries used to spill although the memory was free.

@@ -1188,6 +1188,15 @@
     The maintenance actions that run at once over all tables. A table runs one at a time.
   experimental: true
 
+- key: maintenance.startup_delay_secs
+  type: number
+  default: "60"
+  description: |
+    How long a started server waits before it first looks at the maintained tables, in seconds,
+    so that maintenance does not compete with the first queries after a start. A table whose
+    small files slow or refuse inserts is looked at sooner. 0 looks at every table at once.
+  experimental: true
+
 - key: maintenance.shutdown_grace_secs
   type: number
   default: "5"

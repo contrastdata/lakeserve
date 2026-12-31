@@ -35,6 +35,7 @@ pub(crate) fn start(
     let options = MaintenanceOptions {
         catalogs: config.maintenance.catalogs(&config.catalog),
         concurrency: config.maintenance.concurrency,
+        startup_delay: std::time::Duration::from_secs(config.maintenance.startup_delay_secs),
         shutdown_grace: std::time::Duration::from_secs(config.maintenance.shutdown_grace_secs),
     };
     Some(MaintenanceService::start(
