@@ -314,6 +314,9 @@ scalar sinh
 scalar soundex
 scalar spark_abs
 scalar spark_aes_decrypt
+scalar spark_ansi_cast_string_to_float32
+scalar spark_ansi_cast_string_to_float64
+scalar spark_ansi_cast_string_to_int32
 scalar spark_array
 scalar spark_array_compact
 scalar spark_array_contains

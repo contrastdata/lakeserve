@@ -11,6 +11,7 @@ use lakeserve_common::spec;
 use lakeserve_function::scalar::array::spark_array_transform::SparkArrayTransform;
 use lakeserve_function::scalar::datetime::spark_date::SparkDate;
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
+use lakeserve_function::scalar::spark_cast_mode::SparkCastMode;
 use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
@@ -837,7 +838,7 @@ fn legacy_string_comparison(
     } else {
         (other_type, other)
     };
-    let string = if let Some(cast) = SparkStringCast::try_new(string_type) {
+    let string = if let Some(cast) = SparkStringCast::try_new(string_type, SparkCastMode::Legacy) {
         ScalarUDF::from(cast).call(vec![string])
     } else if string_type == &DataType::Date32 {
         ScalarUDF::from(SparkDate::new(true)).call(vec![string])

@@ -5,13 +5,14 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use datafusion::arrow::array::{Array, Date32Array, new_null_array};
 use datafusion::arrow::datatypes::{DataType, Date32Type};
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err};
+use datafusion_common::{Result, ScalarValue, exec_err};
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 use lakeserve_common::utils::string::spark_trim_all;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 
 use crate::scalar::datetime::format::DateTimeFormat;
 use crate::scalar::datetime::utils::string_array_iter;
+use crate::scalar::spark_string_cast::invalid_input;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkDate {
@@ -39,12 +40,7 @@ impl SparkDate {
         match parse_date_text(value) {
             Some(date) => Ok(Some(Date32Type::from_naive_date(date))),
             None if is_try => Ok(None),
-            None => {
-                let sql_value = value.replace('\\', "\\\\").replace('\'', "\\'");
-                Err(exec_datafusion_err!(
-                    "[CAST_INVALID_INPUT] The value '{sql_value}' of the type \"STRING\" cannot be cast to \"DATE\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
-                ))
-            }
+            None => Err(invalid_input(value, "DATE")),
         }
     }
 

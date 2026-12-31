@@ -11,6 +11,7 @@ use datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprE
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion_proto::protobuf::PhysicalExprNode;
 use lakeserve_function::scalar::math::spark_try_arithmetic::TryOperation;
+use lakeserve_function::scalar::spark_cast_mode::SparkCastMode;
 
 use super::*;
 
@@ -1948,6 +1949,11 @@ fn test_round_trip_normalize_float_keys_udf() -> Result<()> {
 
 #[test]
 fn test_round_trip_spark_string_cast_udfs() -> Result<()> {
+    let modes = [
+        SparkCastMode::Legacy,
+        SparkCastMode::Fail,
+        SparkCastMode::Null,
+    ];
     for target in [
         DataType::Boolean,
         DataType::Int8,
@@ -1957,15 +1963,23 @@ fn test_round_trip_spark_string_cast_udfs() -> Result<()> {
         DataType::Float32,
         DataType::Float64,
     ] {
-        let cast = SparkStringCast::try_new(&target);
-        let decoded = round_trip_udf(ScalarUDF::from(cast.ok_or_else(|| {
-            datafusion::common::internal_datafusion_err!("no cast to {target}")
-        })?))?;
-        downcast_udf::<SparkStringCast>(&decoded, "SparkStringCast")?;
-        assert_eq!(decoded.return_type(&[DataType::Utf8])?, target);
+        for mode in modes {
+            let cast = SparkStringCast::try_new(&target, mode).ok_or_else(|| {
+                datafusion::common::internal_datafusion_err!("no cast to {target}")
+            })?;
+            let decoded = round_trip_udf(ScalarUDF::from(cast))?;
+            let decoded = downcast_udf::<SparkStringCast>(&decoded, "SparkStringCast")?;
+            assert_eq!(
+                Some(decoded),
+                SparkStringCast::try_new(&target, mode).as_ref()
+            );
+        }
     }
-    let decoded = round_trip_udf(ScalarUDF::from(SparkLegacyNestedCast::new()))?;
-    downcast_udf::<SparkLegacyNestedCast>(&decoded, "SparkLegacyNestedCast")?;
+    for mode in modes {
+        let decoded = round_trip_udf(ScalarUDF::from(SparkNestedCast::new(mode)))?;
+        let decoded = downcast_udf::<SparkNestedCast>(&decoded, "SparkNestedCast")?;
+        assert_eq!(decoded, &SparkNestedCast::new(mode));
+    }
     Ok(())
 }
 

@@ -7,6 +7,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal, TryCastExpr};
 use datafusion::physical_expr::intervals::utils::is_datatype_supported;
 use datafusion::physical_expr::utils::collect_columns;
+use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
 
 /// The fraction of the value pairs within the overlap of two columns' ranges that an inequality
 /// between them keeps, as in Trino's `ComparisonStatsCalculator`.
@@ -81,6 +82,9 @@ pub(super) fn column_of(expr: &Arc<dyn PhysicalExpr>) -> Option<&Column> {
     }
     if let Some(cast) = expr.downcast_ref::<TryCastExpr>() {
         return column_of(cast.expr());
+    }
+    if let Some(string) = SparkStringCast::physical_input_of(expr) {
+        return column_of(string);
     }
     expr.downcast_ref::<Column>()
 }
@@ -224,6 +228,9 @@ impl ColumnEstimate {
         }
         if let Some(cast) = expr.downcast_ref::<TryCastExpr>() {
             return Self::of(cast.expr(), input, rows);
+        }
+        if let Some(string) = SparkStringCast::physical_input_of(expr) {
+            return Self::of(string, input, rows);
         }
         if let Some(column) = expr.downcast_ref::<Column>() {
             return Some(Self::new(

@@ -1306,7 +1306,7 @@ mod tests {
     fn the_first_reads_of_a_wide_table_do_not_look_like_second_ones() {
         let batches = DecodedBatches::new(6 << 30).unwrap();
         let file = batches.file(1);
-        // 105 columns of 10 million rows, as of the ClickBench table.
+        // 105 columns of 10 million rows.
         let mut wanted = 0;
         for column in 0..105 {
             for batch in 0..1221 {
