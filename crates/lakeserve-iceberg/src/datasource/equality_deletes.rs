@@ -188,17 +188,19 @@ impl EqualityDeleteSet {
         size_of::<Self>() + self.files.len() * file
     }
 
-    /// The files whose keys are loaded to apply those at `indices`: the newest files up to the
-    /// oldest of them, and others up to a power of two.
-    ///
-    /// The data files of a table that takes upserts were added between the delete files, so that
-    /// each needs those after it. Few tables of keys, of twice the keys of the largest in all,
-    /// then serve all of the data files, and a small one those added last. The files that a data
-    /// file does not need are no newer than it, or have none of its keys.
+    /// The files whose keys are loaded to apply those at `indices`. The files among them that a
+    /// data file does not need are no newer than it, or have none of its keys, so that one table of
+    /// all keys serves the data files that are read for the first time. If a few of the newest
+    /// files are enough, as for the data files known before a commit, a table of a power of two of
+    /// them does, which the data files added shortly before the commit share.
     fn covering(&self, indices: &[usize]) -> &[usize] {
         let oldest = (self.newest.iter()).rposition(|index| indices.contains(index));
-        let count = oldest.map_or(0, |oldest| (oldest + 1).next_power_of_two());
-        &self.newest[..count.min(self.newest.len())]
+        let few = oldest.map_or(0, |oldest| (oldest + 1).next_power_of_two());
+        if few * 4 <= self.newest.len() {
+            &self.newest[..few]
+        } else {
+            &self.newest
+        }
     }
 
     /// The fingerprints of the files at `indices`, in order.
@@ -854,13 +856,14 @@ mod tests {
     }
 
     #[test]
-    fn data_files_share_the_keys_of_the_newest_delete_files() {
-        let files = [30, 10, 50, 20, 40].map(|data_sequence_number| EqualityDeleteFile {
-            path: data_sequence_number.to_string(),
-            size: 10,
-            data_sequence_number,
-            equality_ids: vec![1],
-        });
+    fn few_new_deletes_are_applied_without_the_keys_of_the_others() {
+        let files =
+            [30, 10, 90, 50, 20, 70, 40, 80, 60].map(|data_sequence_number| EqualityDeleteFile {
+                path: data_sequence_number.to_string(),
+                size: 10,
+                data_sequence_number,
+                equality_ids: vec![1],
+            });
         let set = EqualityDeleteSet::try_new(
             schema(),
             None,
@@ -874,11 +877,14 @@ mod tests {
                 .map(|&index| files[index].data_sequence_number)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(covering(&[2]), [50]);
-        assert_eq!(covering(&[4]), [50, 40]);
-        assert_eq!(covering(&[2, 0]), [50, 40, 30, 20]);
-        assert_eq!(covering(&[0, 1, 2, 3, 4]), [50, 40, 30, 20, 10]);
         assert!(covering(&[]).is_empty());
+        assert_eq!(covering(&[2]), [90]);
+        assert_eq!(covering(&[7]), [90, 80]);
+        assert_eq!(covering(&[7, 2]), [90, 80]);
+        // Most of the files: all of them.
+        let all = [90, 80, 70, 60, 50, 40, 30, 20, 10];
+        assert_eq!(covering(&[5, 2]), all);
+        assert_eq!(covering(&[1]), all);
     }
 
     #[test]

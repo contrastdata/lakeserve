@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::BooleanBufferBuilder;
@@ -17,9 +18,7 @@ use datafusion::datasource::physical_plan::parquet::{
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter, NoFingerprint};
 use datafusion::prelude::SessionConfig;
-use datafusion_common::{
-    DataFusionError, Result, internal_datafusion_err, internal_err, plan_datafusion_err,
-};
+use datafusion_common::{DataFusionError, Result, internal_datafusion_err, plan_datafusion_err};
 use moka::future::Cache;
 use moka::policy::EvictionPolicy;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
@@ -49,17 +48,13 @@ pub(crate) enum DeletesKey {
     /// The rows of a data file, by its table and location, that equality deletes of a fingerprint
     /// delete.
     Equality(String, Fingerprint),
-    /// The keys of equality delete files of a fingerprint, of the table at a location.
-    Keys(String, Fingerprint),
 }
 
 impl DeletesKey {
     fn size(&self) -> usize {
         size_of::<Self>()
             + match self {
-                Self::Positions(location, _)
-                | Self::Equality(location, _)
-                | Self::Keys(location, _) => location.len(),
+                Self::Positions(location, _) | Self::Equality(location, _) => location.len(),
             }
     }
 }
@@ -78,6 +73,41 @@ pub(crate) fn position_delete_cache(size_limit: u64) -> PositionDeleteCache {
         .into()
 }
 
+/// The keys of equality delete files, by their table and fingerprint, while the data files of a scan
+/// are looked up in them. They are of no use once the rows they delete are known, so they do not
+/// take the place of those.
+pub(crate) type DeletedKeysCache = SharedLoadCache<(String, Fingerprint), Arc<DeletedKeys>>;
+
+/// How long the keys are kept from one data file to the next.
+const KEYS_IDLE: Duration = Duration::from_secs(30);
+
+/// A cache of keys of about `size_limit` bytes in all.
+pub(crate) fn deleted_keys_cache(size_limit: u64) -> DeletedKeysCache {
+    Cache::builder()
+        .name("iceberg-deleted-keys")
+        .weigher(
+            |(table, _): &(String, Fingerprint), keys: &Arc<DeletedKeys>| {
+                u32::try_from(table.len() + keys.size()).unwrap_or(u32::MAX)
+            },
+        )
+        .max_capacity(size_limit)
+        .eviction_policy(EvictionPolicy::lru())
+        .time_to_idle(KEYS_IDLE)
+        .build()
+        .into()
+}
+
+/// Frees the keys that `cache` holds once they are idle: it does so itself only when it is used.
+async fn drop_idle_keys(cache: DeletedKeysCache) {
+    loop {
+        tokio::time::sleep(KEYS_IDLE).await;
+        cache.run_pending_tasks().await;
+        if cache.entry_count() == 0 {
+            return;
+        }
+    }
+}
+
 /// What a cached delete file, or several, deletes.
 #[derive(Debug)]
 pub(crate) enum DeletedPositions {
@@ -87,8 +117,6 @@ pub(crate) enum DeletedPositions {
     File(HashMap<String, FilePositions>),
     /// Those of the rows of one data file that equality deletes delete.
     Equality(Arc<AppliedDeletes>),
-    /// The keys that equality delete files delete.
-    Keys(Arc<DeletedKeys>),
 }
 
 impl DeletedPositions {
@@ -97,7 +125,6 @@ impl DeletedPositions {
             Self::Vector(positions) => Some(positions),
             Self::File(files) => files.get(data_file_path),
             Self::Equality(applied) => Some(&applied.positions),
-            Self::Keys(_) => None,
         }
     }
 
@@ -110,7 +137,6 @@ impl DeletedPositions {
                 .map(|(path, positions)| path.len() + positions.size())
                 .sum(),
             Self::Equality(applied) => applied.size(),
-            Self::Keys(keys) => keys.size(),
         }
     }
 }
@@ -280,24 +306,17 @@ impl PositionDeleteReader {
         set: Arc<EqualityDeleteSet>,
         files: Vec<usize>,
     ) -> Result<Arc<DeletedKeys>> {
-        let key = DeletesKey::Keys(self.table_url.to_string(), set.fingerprint(&files));
+        let key = (self.table_url.to_string(), set.fingerprint(&files));
+        let cache = &self.cache.deleted_keys;
         let load = || {
-            let store = self.store.clone();
+            let (store, cache) = (self.store.clone(), cache.clone());
             async move {
                 let keys = DeletedKeys::load(&store, &set, &files).await?;
-                Ok(Arc::new(DeletedPositions::Keys(Arc::new(keys))))
+                tokio::spawn(drop_idle_keys(cache));
+                Ok(Arc::new(keys))
             }
         };
-        let keys = self
-            .cache
-            .position_deletes
-            .get_or_load(&key, load)
-            .await
-            .map_err(DataFusionError::Shared)?;
-        match keys.as_ref() {
-            DeletedPositions::Keys(keys) => Ok(Arc::clone(keys)),
-            _ => internal_err!("the cache of deletes holds other than keys"),
-        }
+        (cache.get_or_load(&key, load).await).map_err(DataFusionError::Shared)
     }
 }
 
