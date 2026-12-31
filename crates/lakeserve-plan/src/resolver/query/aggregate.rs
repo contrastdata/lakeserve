@@ -221,7 +221,7 @@ impl PlanResolver<'_> {
         if is_pipe {
             Self::check_pipe_aggregates(projections.get(key_count..).unwrap_or_default())?;
         }
-        let grouping = if infer_grouping {
+        let grouping = if infer_grouping || is_pipe {
             grouping
         } else {
             self.resolve_grouping_positions(grouping, &projections)?
@@ -297,7 +297,7 @@ impl PlanResolver<'_> {
     }
 
     /// The grouping expressions of a `|> AGGREGATE` and its columns, of which they are the first. A
-    /// number is the position of a column of the input.
+    /// number is the position of a column of the input, unless it has an alias.
     fn pipe_aggregate_keys(
         &self,
         input: &LogicalPlan,
@@ -332,7 +332,9 @@ impl PlanResolver<'_> {
                 spec::Expr::GroupingSets(_) => return Err(unsupported("GROUPING SETS")),
                 spec::Expr::Literal(spec::Literal::Int32 {
                     value: Some(position),
-                }) if self.config.group_by_ordinal => {
+                }) if self.config.group_by_ordinal
+                    && !matches!(projection, spec::Expr::Alias { .. }) =>
+                {
                     let position = *position;
                     let name = usize::try_from(position)
                         .ok()
@@ -348,14 +350,7 @@ impl PlanResolver<'_> {
                         plan_id: None,
                         is_metadata_column: false,
                     };
-                    *projection = match std::mem::replace(projection, column.clone()) {
-                        spec::Expr::Alias { name, metadata, .. } => spec::Expr::Alias {
-                            expr: Box::new(column.clone()),
-                            name,
-                            metadata,
-                        },
-                        _ => column.clone(),
-                    };
+                    *projection = column.clone();
                     *key = column;
                 }
                 _ => {}
