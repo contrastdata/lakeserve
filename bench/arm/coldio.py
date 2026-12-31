@@ -48,18 +48,13 @@ def disk():
     raise SystemExit(f"no device {DEVICE}")
 
 
-GAUGES = ("lakeserve_process_anonymous_resident_bytes", "lakeserve_memory_allocated_bytes", "lakeserve_memory_slack_bytes",
-          "lakeserve_parquet_decompressed_pages_bytes", "lakeserve_parquet_decompressed_pages_capacity_bytes",
-          "lakeserve_parquet_decoded_batches_bytes", "lakeserve_parquet_decoded_batches_capacity_bytes",
-          "lakeserve_parquet_decoded_batches_hits_total", "lakeserve_parquet_decoded_batches_misses_total",
-          "lakeserve_parquet_decoded_batches_admitted_total")
+GAUGES = ("RssAnon", "RssFile", "VmHWM", "minor faults", "user ms", "system ms")
 
 
-def gauges():
-    connection = http.client.HTTPConnection("127.0.0.1", HTTP, timeout=60)
-    connection.request("GET", "/metrics")
-    found = dict(x.rsplit(" ", 1) for x in connection.getresponse().read().decode().splitlines() if x and x[0] != "#")
-    return [float(found.get(g, "nan")) for g in GAUGES]
+def gauges(pid):
+    status = dict(x.split(":", 1) for x in open(f"/proc/{pid}/status").read().splitlines() if ":" in x)
+    stat = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+    return [*(int(status[g].split()[0]) / 1024 for g in GAUGES[:3]), int(stat[7]), 10 * int(stat[11]), 10 * int(stat[12])]
 
 
 class Server:
@@ -151,7 +146,7 @@ def main():
                 took, b = time.perf_counter() - begun, disk()
                 tries.append([took, *(y - x for x, y in zip(a, b))])
                 if os.environ.get("GAUGES"):
-                    held.setdefault(f"{l} {p} {q} {n}", [[], [], []])[len(tries) - 1].append(gauges())
+                    held.setdefault(f"{l} {p} {q} {n}", [[], [], []])[len(tries) - 1].append(gauges(server.pid))
             seen.setdefault(f"{l} {p} {q} {n}", []).append(tries)
             server.stop()
             written.setdefault(n, []).append(data_files(home) - before)
@@ -177,7 +172,7 @@ def main():
         print(f"{n} left alone, data files every 25 s: {counts}", flush=True)
     for case, runs in held.items():
         for i, values in enumerate(runs):
-            print(f"{case} after run {i + 1}:", ", ".join(f"{g.split('_', 2)[-1]} {statistics.median(v) / (1 if g.endswith('total') else 1e6):.0f}" for g, v in zip(GAUGES, zip(*values))))
+            print(f"{case} after run {i + 1}:", ", ".join(f"{g} {statistics.median(v):.0f}" for g, v in zip(GAUGES, zip(*values))))
     base = next(iter(arms))
     for p in plans:
         for l in layouts:
