@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- A query that frees much of its memory and allocates again, such as a large aggregation that
+  makes room, is no longer refused memory for what its threads have freed but not yet handed back.
+  Such queries used to spill although the memory was free.
+
 - The server reads its executable with 16 threads as it starts, rather than one, which network
   block storage serves several times faster. After a reboot it answered up to 0.7 s later than
   it does now on a general-purpose EBS volume.
