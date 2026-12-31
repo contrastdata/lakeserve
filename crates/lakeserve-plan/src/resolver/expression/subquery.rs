@@ -139,6 +139,7 @@ impl PlanResolver<'_> {
     ) -> PlanResult<Expr> {
         use datafusion::functions_aggregate::expr_fn::{count, first_value};
         use datafusion_common::Column;
+        use datafusion_expr::logical_plan::check_subquery_expr;
         use datafusion_expr::{LogicalPlanBuilder, ScalarUDF, lit};
         use lakeserve_common_datafusion::literal::{LiteralEvaluator, LiteralValue};
         use lakeserve_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
@@ -147,7 +148,13 @@ impl PlanResolver<'_> {
             return Ok(expr_fn::scalar_subquery(Arc::new(query)));
         }
         if query.exists(|plan| Ok(matches!(plan, LogicalPlan::Aggregate(_))))? {
-            return Ok(expr_fn::scalar_subquery(Arc::new(query)));
+            // An aggregate has one row at most, unless it groups by a column that the outer row
+            // does not determine.
+            let outer = LogicalPlanBuilder::empty(true).project([lit(1)])?.build()?;
+            let scalar = expr_fn::scalar_subquery(Arc::new(query.clone()));
+            if check_subquery_expr(&outer, &query, &scalar).is_ok() {
+                return Ok(scalar);
+            }
         }
         let mut limited = false;
         if let LogicalPlan::Limit(limit) = &query {

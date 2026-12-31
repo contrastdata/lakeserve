@@ -36,6 +36,7 @@ mod scalar_subquery_window;
 mod session_timestamp;
 mod simplify_expressions;
 mod subquery_aliases;
+mod subquery_domain;
 pub mod type_coercion;
 mod window_subquery;
 
@@ -85,6 +86,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     use datafusion::optimizer::decorrelate_lateral_join::DecorrelateLateralJoin;
     use datafusion::optimizer::decorrelate_predicate_subquery::DecorrelatePredicateSubquery;
     use lateral_domain::DecorrelateLateralDomain;
+    use subquery_domain::DecorrelateSubqueryDomain;
 
     let Optimizer { rules } = Optimizer::default();
     // Custom rules are prepended so they run before DataFusion's built-in rules.
@@ -117,6 +119,7 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         if rule.name() == DecorrelatePredicateSubquery::new().name() {
             // The IN predicate still identifies the key of the qualifying groups.
             custom.push(Arc::new(qualifying_groups::ReuseQualifyingGroups));
+            custom.push(Arc::new(DecorrelateSubqueryDomain::Misread));
         }
         if rule.name() == ScalarSubqueryToJoin::new().name() {
             // SimplifyExpressions must first fold LIMIT/OFFSET casts into
@@ -129,6 +132,9 @@ pub fn default_optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
                 scalar_subquery_domain::NormalizeScalarSubqueryDomain,
             ));
             custom.push(Arc::new(NormalizeScalarSubqueryKeys));
+            custom.push(rule);
+            custom.push(Arc::new(DecorrelateSubqueryDomain::Remaining));
+            continue;
         }
         if rule.name() == SingleDistinctToGroupBy::new().name() {
             // With `avg` beside an integer distinct count, the two aggregates of merged

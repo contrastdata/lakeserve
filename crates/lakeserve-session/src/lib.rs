@@ -59,6 +59,7 @@ mod tests {
     mod interval_units;
     mod joined_ranges;
     mod kept_plans;
+    mod correlated_subqueries;
     mod lateral_joins;
     mod listing_reads;
     mod local_drop;
