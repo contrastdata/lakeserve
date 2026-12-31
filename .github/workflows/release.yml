@@ -36,7 +36,7 @@ jobs:
             mkdir -p bin/${a%%=*} && tar -xzf got/${a%%=*}/$NAME.tar.gz -C bin/${a%%=*} lakeserve && bin/${a%%=*}/lakeserve --version
           done
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost; df -h . /mnt; free -m; lsblk
-          sudo apt-get update -q; sudo apt-get install -yq bpftrace > /dev/null
+          sudo apt-get update -q; sudo apt-get install -yq strace > /dev/null
       - name: Fetch the files
         env:
           FILES: ${{ inputs.files }}
@@ -60,4 +60,4 @@ jobs:
           name: coldio-${{ inputs.runner }}
           path: |
             report.md
-            out.json
+            trace*
