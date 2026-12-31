@@ -35,6 +35,7 @@ use crate::file_ordering::{
 };
 use crate::filter_pushdown::PostFilterPushdown;
 pub use crate::filter_pushdown::prune_extrema;
+use crate::functions_below_joins::FunctionsBelowJoins;
 pub use crate::grouping_locality::{GroupingLocality, grouping_locality};
 use crate::input_file_name::{
     PushDownInputFileMetadata, PushDownStreamedJoinInputFileMetadata,
@@ -61,6 +62,7 @@ mod empty_inputs;
 mod explicit_repartition;
 mod file_ordering;
 mod filter_pushdown;
+mod functions_below_joins;
 mod grouping_locality;
 mod input_file_name;
 mod join_reorder;
@@ -140,6 +142,9 @@ pub fn get_physical_optimizers(
     if let Some(join_reorder) = join_reorder {
         rules.push(Arc::new(JoinReorder::new(join_reorder)));
     }
+    // Where the joins have their order, which a projection between them would hide, and before the
+    // rules that aggregate below joins, which take the columns it computes there.
+    rules.push(Arc::new(FunctionsBelowJoins));
     rules.push(Arc::new(AggregateResultJoinKeys));
     rules.push(Arc::new(LimitedDistinctAggregation::new()));
     rules.push(Arc::new(correlation_cast::OptimizeCorrelationCasts));

@@ -22,7 +22,7 @@ mod tests;
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -89,6 +89,9 @@ pub struct MaintenanceOptions {
     pub catalogs: Vec<String>,
     /// The actions that run at once over all tables. A table runs one at a time.
     pub concurrency: usize,
+    /// How long a started service leaves the tables it finds alone, so that the first queries
+    /// after a start have the machine to themselves. Inserts under pressure don't wait for it.
+    pub startup_delay: Duration,
     /// How long a stopping service waits for running actions before it cancels them.
     pub shutdown_grace: Duration,
 }
@@ -277,6 +280,8 @@ struct Shared {
     wake: Notify,
     /// Set to list the catalogs again at once.
     rediscover: AtomicBool,
+    /// When a table that a listing finds may be looked at first.
+    first_check_ms: AtomicI64,
     stopping: CancellationToken,
     cancel: CancellationToken,
 }
@@ -306,6 +311,7 @@ impl MaintenanceService {
         counts: Arc<FileCounts>,
         clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
+        let first_check_ms = clock.now_ms().saturating_add(millis(options.startup_delay));
         let shared = Arc::new(Shared {
             options,
             sessions,
@@ -315,6 +321,7 @@ impl MaintenanceService {
             counters: Counters::default(),
             wake: Notify::new(),
             rediscover: AtomicBool::new(false),
+            first_check_ms: AtomicI64::new(first_check_ms),
             stopping: CancellationToken::new(),
             cancel: CancellationToken::new(),
         });
@@ -350,8 +357,10 @@ impl MaintenanceService {
         self.shared.cancel.cancel();
     }
 
-    /// Asks for an immediate listing of the catalogs and look at every table.
+    /// Asks for an immediate listing of the catalogs and look at every table, also within the
+    /// startup delay.
     pub fn wake(&self) {
+        self.shared.first_check_ms.store(0, Ordering::Release);
         self.shared.rediscover.store(true, Ordering::Release);
         for state in self.shared.lock().values_mut() {
             state.next_check_ms = 0;
@@ -522,6 +531,8 @@ async fn discover(shared: &Shared) {
         }
     }
     let mut tables = shared.lock();
+    // Read under the lock, so that `wake` changes it before or finds the tables added here.
+    let next_check_ms = shared.first_check_ms.load(Ordering::Acquire);
     tables.retain(|name, state| {
         state.busy
             || state.pressure_hint.is_some()
@@ -532,6 +543,7 @@ async fn discover(shared: &Shared) {
     });
     for name in found {
         tables.entry(name).or_insert_with(|| TableState {
+            next_check_ms,
             idle_wait: FAST_CHECK,
             ..TableState::default()
         });

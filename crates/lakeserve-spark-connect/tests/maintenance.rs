@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime};
 
@@ -18,7 +19,7 @@ use lakeserve_maintenance::{
     InsertPressure, MAINTAINED_PROPERTY, Policy, PressureLevel, TableFileCounts, insert_pressure,
 };
 use lakeserve_maintenance_service::{
-    MaintenanceOptions, MaintenanceService, ServiceStatus, SystemClock,
+    Clock, MaintenanceOptions, MaintenanceService, ServiceStatus, SystemClock,
 };
 use lakeserve_session::error::SessionResult;
 use lakeserve_session::runtime::ServerResources;
@@ -684,18 +685,24 @@ impl Server {
 
     /// A maintenance service of the catalog `local`, with counts of its own.
     fn service(&self) -> Arc<MaintenanceService> {
-        let service = MaintenanceService::start(
+        let service = self.started(Duration::ZERO, Arc::new(SystemClock));
+        service.wake();
+        service
+    }
+
+    /// The same service as a server starts it, which first looks after `startup_delay`.
+    fn started(&self, startup_delay: Duration, clock: Arc<dyn Clock>) -> Arc<MaintenanceService> {
+        MaintenanceService::start(
             MaintenanceOptions {
                 catalogs: vec!["local".to_string()],
                 concurrency: 2,
+                startup_delay,
                 shutdown_grace: Duration::from_secs(5),
             },
             Arc::new(ServerSessions::new(self.sessions.clone())),
             Arc::new(FileCounts::new()),
-            Arc::new(SystemClock),
-        );
-        service.wake();
-        service
+            clock,
+        )
     }
 
     async fn sql(&self, statement: &str) -> Vec<Vec<Value>> {
@@ -967,6 +974,35 @@ async fn maintenance_targets_a_namespace_named_after_a_catalog() {
     )
     .unwrap();
     server.sql(&sql).await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_started_server_leaves_its_tables_alone_for_the_startup_delay() {
+    struct Set(AtomicI64);
+    impl Clock for Set {
+        fn now_ms(&self) -> i64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+    let server = Server::new(false).await;
+    server
+        .sql("CREATE TABLE local.default.s USING iceberg AS SELECT 1 AS id")
+        .await;
+    let clock = Arc::new(Set(AtomicI64::new(1_000_000)));
+    let service = server.started(Duration::from_secs(60), clock.clone());
+    assert!(eventually(|| async { !service.status().tables.is_empty() }).await);
+    clock.0.store(1_059_999, Ordering::Relaxed);
+    // Longer than the scheduler sleeps between two rounds.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(counter(&service, "checks_total"), 0);
+    clock.0.store(1_060_000, Ordering::Relaxed);
+    assert!(
+        eventually(|| async { counter(&service, "statistics_total") == 1 }).await,
+        "{:?}",
+        service.status()
+    );
+    service.shutdown().await;
     server.stop().await;
 }
 

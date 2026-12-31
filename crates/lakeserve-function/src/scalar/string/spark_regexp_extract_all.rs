@@ -370,13 +370,7 @@ impl<T: StringArrayLike + ?Sized> StringArrayLike for &T {
 /// patterns to the same engine, so the matches are the same.
 fn plain_regex(pattern: &str) -> Option<regex::Regex> {
     let translated = java_regex::translate(pattern).ok()?;
-    // `\G` and Java possessive quantifiers (`x++`, `x*+`, `x?+`, `x{n}+`) need fancy-regex;
-    // plain `regex` would read the latter as nested greedy repetition. Over-rejecting is safe.
-    if translated.contains(r"\G")
-        || ["++", "*+", "?+", "}+"]
-            .iter()
-            .any(|p| translated.contains(p))
-    {
+    if !java_regex::runs_on_plain_regex(&translated) {
         return None;
     }
     let hir = regex_syntax::parse(&translated).ok()?;
