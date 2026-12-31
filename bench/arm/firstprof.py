@@ -15,7 +15,7 @@ import time
 
 import coldio
 
-RUNS = 15
+RUNS = 5
 
 
 class Names:
@@ -54,7 +54,7 @@ def main():
     for q in sys.argv[4:]:
         for kind, before in (("first", 0), ("fifth", 4)):
             total, own, threads, starts, took = collections.Counter(), collections.Counter(), collections.Counter(), collections.defaultdict(list), []
-            kernel = 0
+            keeping = collections.Counter()
             for i in range(RUNS):
                 coldio.sh(f"find {home} -type f -print0 | xargs -0 cat > /dev/null; cat {binary} > /dev/null")
                 server = coldio.Server(binary, home, slots, False)
@@ -86,6 +86,11 @@ def main():
                     threads[m[1]] += 1
                     if frames:
                         own[frames[0]] += 1
+                    # What keeping a batch costs, by the function at work and the first of ours above it.
+                    at = next((i for i, f in enumerate(frames) if "as ArrayCache>::offer" in f or "FileBatches" in f and "offer" in f), None)
+                    if at is not None:
+                        ours = next((f for f in frames[:at + 1] if "decompressed_pages" in f), "?")
+                        keeping[("kernel" if frames[0].startswith("[k]") else frames[0][:90]) + "  <-  " + ours[:120]] += 1
                     for f in set(frames):
                         total[f] += 1
                         seen.setdefault(f, 1000 * (float(m[3]) - begun))
@@ -101,6 +106,9 @@ def main():
             print("-- own ms a run")
             for f, n in own.most_common(45):
                 print(f"  {n * ms:7.2f} {f[:180]}")
+            print(f"-- keeping batches, {sum(keeping.values()) * ms:.1f} ms a run")
+            for f, n in keeping.most_common(40):
+                print(f"  {n * ms:7.2f} {f}")
             sys.stdout.flush()
 
 
