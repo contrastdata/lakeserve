@@ -18,46 +18,31 @@ permissions:
 jobs:
   bench:
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 240
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUNS: ${{ inputs.runs }}
-          NAME: lakeserve-linux-${{ inputs.runner == 'ubuntu-24.04' && 'x86_64' || 'aarch64' }}
-        run: |
-          # RUNS: NAME=RUN of releases, the first of which is the baseline.
-          for a in $RUNS; do
-            gh run download ${a#*=} -R "$GITHUB_REPOSITORY" -n "$NAME" -D got/${a%%=*}
-            (cd got/${a%%=*} && test "$(sha256sum < $NAME.tar.gz | cut -d' ' -f1)" = "$(cat $NAME.tar.gz.sha256)")
-            mkdir -p bin/${a%%=*} && tar -xzf got/${a%%=*}/$NAME.tar.gz -C bin/${a%%=*} lakeserve && bin/${a%%=*}/lakeserve --version
-          done
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost; df -h . /mnt; free -m; lsblk
-          sudo apt-get update -q; sudo apt-get install -yq strace > /dev/null
-      - name: Fetch the files
-        env:
-          FILES: ${{ inputs.files }}
-        run: |
-          mkdir data; seq 0 $((FILES - 1)) | xargs -P 8 -I{} curl -fsS --retry 5 -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
-          [ "$(ls data | wc -l)" = $FILES ]; df -h .
-      - name: Measure
-        shell: bash
-        env:
-          QUERIES: ${{ inputs.queries }}
-          TRACE: ${{ inputs.trace }}
-          THREADS: ${{ inputs.threads }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.runner }}-SOON
+          path: got
+          run-id: ${{ inputs.runs }}
+          github-token: ${{ github.token }}
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update -q; sudo apt-get install -yq lld linux-tools-common "linux-tools-$(uname -r)"; sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          mkdir -p link bin; zstd -dc got/link.tar.zst | tar -xf - -C link --strip-components=1
+          sed 's/^--strip-all$/--strip-debug/' link/response.txt > link/r.txt; (cd link && ld.lld @r.txt -o $PWD/../bin/lakeserve); rm -r link got; ls -l bin
+          mkdir data; seq 0 $((${{ inputs.files }} - 1)) | xargs -P 5 -I{} curl -fsS --retry 5 -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
+      - shell: bash
         run: |
           set -o pipefail
-          python3 bench/arm/wide.py data bin/BASE/lakeserve ${{ inputs.plans }} | tee report.md
+          python3 bench/arm/firstprof.py data bin/lakeserve ${{ inputs.plans }} ${{ inputs.queries }} | tee report.md
       - if: failure()
         run: tail -50 wide/log; df -h .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: coldio-${{ inputs.runner }}
-          path: |
-            report.md
-            trace*
+          name: firstprof
+          path: report.md
