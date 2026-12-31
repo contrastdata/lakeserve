@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { part: Sq, files: 10 }
+          - { part: H, kind: h, shape: 14x4 }
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 340
     steps:
