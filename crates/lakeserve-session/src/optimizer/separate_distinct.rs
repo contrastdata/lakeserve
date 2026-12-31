@@ -32,13 +32,20 @@ use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::expr_fn::max;
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Projection, TableScan, Union, lit};
+use lakeserve_common_datafusion::options::PlanResources;
+use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_execution::optimizer::eager_aggregation::estimated_rows;
 use lakeserve_iceberg::logical::IcebergTableSource;
 
 use super::grouped_distinct;
 
-/// Fewer rows than this are not worth reading some of their columns again. A cost threshold.
-const MIN_ROWS: u64 = 1 << 22;
+/// Fewer rows than this are not worth reading some of their columns again: a million broke even. A
+/// cost threshold.
+const MIN_ROWS: u64 = 1 << 21;
+/// The fewest cores of a cluster that computes one grouped count apart. Its workers send each
+/// other the pairs, which took six cores longer than merging the values of the largest group took
+/// one. A cost threshold.
+const MIN_CLUSTER_CORES: usize = 16;
 /// The most counts computed apart, each of which reads the grouping columns again. A cost
 /// threshold.
 const MAX_COUNTS: usize = 4;
@@ -158,7 +165,11 @@ fn passes_through(expr: &Expr, data_type: &DataType, nullable: bool) -> bool {
 /// faster computed apart from the rest. There are none where the accumulators have little to
 /// merge, where the rows cannot be read again cheaply, or where one count has nothing beside it
 /// but the number of rows: finding the pairs first then does as well in one pass.
-pub(super) fn separate_counts(aggregate: &Aggregate, options: &ConfigOptions) -> Vec<usize> {
+pub(super) fn separate_counts(
+    aggregate: &Aggregate,
+    deployment: Deployment,
+    options: &ConfigOptions,
+) -> Vec<usize> {
     let input = &aggregate.input;
     if aggregate.aggr_expr.len() < 2
         || !aggregate
@@ -232,10 +243,23 @@ pub(super) fn separate_counts(aggregate: &Aggregate, options: &ConfigOptions) ->
         .iter()
         .enumerate()
         .all(|(i, expr)| counts.contains(&i) || counts_rows(expr));
-    if counts.len() == 1 && only_rows_beside {
+    let spreads = spreads_enough(
+        deployment,
+        groups > 0,
+        counts.len(),
+        PlanResources::local_cores(options),
+    );
+    if !spreads || counts.len() == 1 && only_rows_beside {
         return vec![];
     }
     counts
+}
+
+/// Whether there are cores enough to find the pairs of `counts` counts. Without groups, all the
+/// values would meet on one core, and the values of several counts take their accumulators as many
+/// times longer to merge.
+fn spreads_enough(deployment: Deployment, grouped: bool, counts: usize, cores: usize) -> bool {
+    deployment == Deployment::SingleProcess || !grouped || counts > 1 || cores >= MIN_CLUSTER_CORES
 }
 
 /// Computes the aggregates at `counts` apart from the others, and from each other.
@@ -441,5 +465,16 @@ mod tests {
         assert!(!passes_through(&value, &list, true));
         let count = count_distinct(col("w")).alias("c");
         assert!(passes_through(&count, &DataType::Int64, false));
+    }
+
+    #[test]
+    fn a_small_cluster_does_not_exchange_the_pairs_of_one_grouped_count() {
+        use Deployment::{Mesh, SingleProcess};
+
+        assert!(spreads_enough(SingleProcess, true, 1, 2));
+        assert!(!spreads_enough(Mesh, true, 1, 6));
+        assert!(spreads_enough(Mesh, true, 1, 64));
+        assert!(spreads_enough(Mesh, true, 2, 6));
+        assert!(spreads_enough(Mesh, false, 1, 6));
     }
 }

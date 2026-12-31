@@ -42,6 +42,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   each are split beside other aggregates too, also on a cluster, so that they spill. Set
   `optimizer.enable_single_distinct_to_group_by = false` to disable the rewrite.
 
+- A `count(DISTINCT x)` of many values beside sums, averages and other aggregates of one Iceberg
+  table is computed in a pass of its own over the columns it needs, and so are several such counts
+  in one query, with or without `GROUP BY`. One core used to merge all the values of a group. It
+  applies to at least two million rows by the table's statistics, few groups, and filters that read
+  no strings. The setting above disables this too.
+
 - On a single server, queries are planned as if [table maintenance](docs/maintenance.md) did not
   run beside them: its threads run at a lower priority and give way. A compaction used to count
   as another query, so that a `count(DISTINCT)` over a whole table was merged on one core, and

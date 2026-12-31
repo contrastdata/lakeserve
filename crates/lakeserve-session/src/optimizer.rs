@@ -126,7 +126,8 @@ impl OptimizerRule for AutoDistinctCount {
         if options.optimizer.enable_single_distinct_to_group_by
             && options.execution.target_partitions > 1
         {
-            let counts = separate_distinct::separate_counts(aggregate, &options);
+            let counts =
+                separate_distinct::separate_counts(aggregate, self.scope.deployment, &options);
             if !counts.is_empty() {
                 let separated = separate_distinct::separate(aggregate, &counts)?;
                 return Ok(Transformed::yes(separated));

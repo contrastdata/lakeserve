@@ -864,6 +864,11 @@
     fewer than 65,536 distinct values of each grouping column. A grouped count also needs
     statistics that bound its pairs to those that fit in memory, and any count at least 96 MiB
     of available execution memory per target partition.
+    Counts of many distinct numbers, dates or times beside other aggregates of one Iceberg table
+    are each computed in a pass of their own instead, also on a cluster, where the statistics tell
+    that the merging would dominate, that at least two million rows pass the filters, and that
+    the groups are few. No filter may read strings, which are slow to read twice, and one
+    grouped count takes a cluster of at least 16 cores, whose workers send each other the values.
     Counts of distinct strings or binary values by group deduplicate whatever memory is
     available, also beside `count`, `sum`, `min`, `max`, `avg` and the like, unless Iceberg
     statistics count at least a million distinct values of a grouping column: their accumulators
