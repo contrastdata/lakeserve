@@ -25,7 +25,6 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::UnboundedMemoryPool;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
-use datafusion::functions_aggregate::min_max::{max_batch, min_batch};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
 use datafusion::physical_expr::{PhysicalExpr, conjunction_opt};
@@ -35,6 +34,7 @@ use datafusion::prelude::SessionConfig;
 use datafusion_common::{
     Result, ScalarValue, internal_datafusion_err, internal_err, plan_datafusion_err,
 };
+use datafusion_functions_aggregate_common::min_max::{max_batch, min_batch};
 use futures::{StreamExt, TryStreamExt};
 use hashbrown::HashTable;
 use lakeserve_common_datafusion::scan::{parquet_reader_factory, uncached_parquet_reader_factory};

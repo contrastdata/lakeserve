@@ -4362,6 +4362,7 @@ dependencies = [
  "datafusion-common",
  "datafusion-datasource",
  "datafusion-expr",
+ "datafusion-functions-aggregate-common",
  "datafusion-pruning",
  "datasketches",
  "educe",
