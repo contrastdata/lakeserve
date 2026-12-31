@@ -723,6 +723,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- A query on a server short of memory spills less where it groups by several columns and the
+  values of a text column repeat, such as a product's name in a report by product, store and day.
+  Once its memory runs out, equal texts of the groups are held once. TPC-DS q67 at scale 10 takes
+  26% less time on two workers with 2 GiB and writes a fifth as much to disk. With 1.5 GiB it
+  takes as long as before.
+
+- Grouping by one integer column whose values lie close together takes less time with thousands
+  of groups or more: 37% to 47% less for 10,000 and 100,000 groups.
+
+- A `GROUP BY` of many distinct numeric keys that runs short of memory writes its rows to disk
+  rather than run out and start again. On six million rows, one such query takes about 40% less
+  time with 320 to 384 MiB.
+
 - On nodes with many cores, exchanges between the stages of a query no longer make their inputs
   wait for each other. A grouping by many keys that spent most of its time there took 1.1 s
   rather than 5.7 s on 192 cores.
