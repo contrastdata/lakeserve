@@ -72,6 +72,7 @@ mod tests {
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_memory;
+    mod sentences;
     mod server_plans;
     mod sf100;
     mod sliding_aggregates;

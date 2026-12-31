@@ -259,6 +259,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `sentences` keeps together what Java keeps together: `3.14`, `1,000`, `e-mail`, `don't` and
+  `10%` are words, and a period ends a sentence only if what follows looks like the start of another,
+  so that `U.S.A. now` is in one sentence.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
