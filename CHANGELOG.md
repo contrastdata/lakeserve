@@ -13,6 +13,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   table whose small files slow or refuse inserts is still looked at sooner. Set
   `maintenance.startup_delay_secs` to `0` for the old behaviour.
 
+- A `LIMIT` without `ORDER BY` over groups, such as `SELECT k, count(*) FROM t GROUP BY k LIMIT 10`,
+  mostly returns the same groups when it runs again on a server with 32 or more cores. It took
+  those of whichever thread was fastest, so that every run read other rows from storage. Which
+  groups it returns is still not defined.
+
 - A query that frees much of its memory and allocates again, such as a large aggregation that
   makes room, is no longer refused memory for what its threads have freed but not yet handed back.
   Such queries used to spill although the memory was free.
@@ -245,6 +250,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
     metrics.
 
 ### Fixed
+
+- A query that waits for memory gives up, or has the largest query make room, once queries have
+  freed none for a second. Small queries that came and went counted as memory being freed, so a
+  steady stream of them could keep a large query waiting for ever.
 
 - A server with little memory no longer pauses its scans for seconds while the block cache writes to
   disk. Up to 512 MiB of fetched blocks can wait to be written, whatever the server's memory, and
@@ -767,6 +776,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `round` and `bround` of `-0.0` return `0.0`, as in Spark.
 
 ### Faster
+
+- A `GROUP BY` on several columns can keep more groups in memory before spilling to disk.
+  When all the values of a key and their null bits fit in four bytes, each slot in the
+  group table takes eight bytes instead of sixteen.
 
 - A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
