@@ -960,6 +960,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   a quarter less time and 44% less CPU on one server, with 10 million rows and nothing decoded
   in the cache.
 
+- Searches of a [text index](docs/iceberg.md#text-indexes) for a phrase and a rarer word read the
+  positions of the phrase's words only in rows that hold the other word, where they read them in
+  every row that holds all of the phrase's words. A common phrase of two words with a word
+  in 1 of 5,000 rows takes a third of the time on one server, with 10 million rows and nothing
+  decoded in the cache.
+
 - Searches for common words of a [text index](docs/iceberg.md#text-indexes) take less time and
   CPU. The rows that hold a word are now marked 128 at a time, where they were marked one by one.
   A long list of rows is marked in a bitmap from the start, where it first grew ranges of rows.
