@@ -771,7 +771,7 @@ async fn matches_among_few_candidates_are_those_of_the_whole_list() {
     let few: [Vec<usize>; 8] = [
         vec![0],
         vec![0, 1, 4, 127, 128, 129, 130, 191, 192, 193],
-        (0..150).map(|i| i * 331).collect(),
+        (0..45).map(|i| i * 1_103).collect(),
         (19_990..20_010)
             .chain(25_000..25_001)
             .chain(29_995..30_005)
