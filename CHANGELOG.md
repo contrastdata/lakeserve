@@ -760,6 +760,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   for every query, and looks for repeated parts only in plans where two parts read the same
   tables.
 
+- Planning a query takes about 6% less time. The planner hashes columns and expressions with a
+  faster hash, and keeps what it knows of filters, joins and schemas that a rule leaves as they
+  are.
+
 - A query on a server short of memory spills less where it groups by several columns and the
   values of a text column repeat, such as a product's name in a report by product, store and day.
   Once its memory runs out, equal texts of the groups are held once. TPC-DS q67 at scale 10 takes
