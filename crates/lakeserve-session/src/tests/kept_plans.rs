@@ -19,6 +19,7 @@ use datafusion::physical_plan::{ExecutionPlan, Partitioning, collect, displayabl
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::TryStreamExt;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::history::timed;
 use lakeserve_common_datafusion::session::job::{JobRunner, JobService};
@@ -37,6 +38,21 @@ use lakeserve_sql_analyzer::statement::from_ast_statement;
 
 use super::tables::{Result, Tables, rows_of};
 use crate::optimizer::{default_analyzer_rules, default_optimizer_rules};
+
+/// The plan of the statement `sql` as it comes from a client: a query in a node for the parameters
+/// that it may bind.
+pub(super) fn sent(sql: &str) -> Result<spec::Plan> {
+    Ok(match from_ast_statement(parse_one_statement(sql)?)? {
+        spec::Plan::Query(query) => {
+            spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::WithParameters {
+                input: Box::new(query),
+                positional_arguments: vec![],
+                named_arguments: vec![],
+            }))
+        }
+        command => command,
+    })
+}
 
 /// A session of a server that keeps plans, and a directory `files` with one file of the columns
 /// `a`, 1 to 3, and `s`.
@@ -108,7 +124,7 @@ impl Fixture {
         config: PlanConfig,
         sql: &str,
     ) -> Result<(bool, Vec<String>)> {
-        let plan = from_ast_statement(parse_one_statement(&self.sql(sql))?)?;
+        let plan = sent(&self.sql(sql))?;
         // Resolving it is enough to be remembered; an error is that of the run below.
         let _ = statement_plan(session, Arc::new(config.clone()), plan).await;
         self.run_once(session, config, sql).await
@@ -122,7 +138,7 @@ impl Fixture {
         sql: &str,
     ) -> Result<(bool, Vec<String>)> {
         let sql = self.sql(sql);
-        let plan = from_ast_statement(parse_one_statement(&sql)?)?;
+        let plan = sent(&sql)?;
         let plan = statement_plan(session, Arc::new(config), plan)
             .await
             .map_err(|e| format!("{sql}: {e}"))?;
@@ -266,7 +282,7 @@ async fn queries_run_one_kept_plan_at_once() -> Result<()> {
     const TASKS: usize = 8;
     let fixture = Arc::new(Fixture::new()?);
     assert!(fixture.is_kept(PARTS).await?);
-    let plan = from_ast_statement(parse_one_statement(&fixture.sql(PARTS))?)?;
+    let plan = sent(&fixture.sql(PARTS))?;
     let session = &fixture.tables.session;
     let plan = statement_plan(session, Arc::default(), plan).await?;
     let (plan, ..) = plan_statement(session, plan).await?;
@@ -854,7 +870,7 @@ async fn a_repeated_grouping_is_planned_for_the_cores_it_has() -> Result<()> {
     let sql = fixture.sql("SELECT a, count(*) FROM $t GROUP BY a");
     for (queries, partitions) in [(0, 64), (5, 32), (5, 32), (2, 64), (5, 32), (2, 64)] {
         running.store(queries, Ordering::Relaxed);
-        let plan = from_ast_statement(parse_one_statement(&sql)?)?;
+        let plan = sent(&sql)?;
         let plan = statement_plan(&session, Arc::default(), plan).await?;
         let (plan, ..) = plan_statement(&session, plan).await?;
         assert_eq!(exchanged(&plan)?, partitions, "beside {queries}");
@@ -870,7 +886,7 @@ async fn a_repeated_grouping_runs_in_the_partitions_that_took_less_time() -> Res
     let session = with_many_cores(&fixture.tables.session, &parallelism);
     // The partitions of the next run of `sql`, which ends after `wait` in that many.
     let run = async |sql: &str, wait: fn(usize) -> u64| -> Result<usize> {
-        let plan = from_ast_statement(parse_one_statement(&fixture.sql(sql))?)?;
+        let plan = sent(&fixture.sql(sql))?;
         let plan = statement_plan(&session, Arc::default(), plan).await?;
         let (plan, _, _, timing) = plan_statement(&session, plan).await?;
         let partitions = exchanged(&plan)?;

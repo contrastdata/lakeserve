@@ -107,6 +107,12 @@ impl Shaper<'_> {
             | QueryNode::ToDf { input, .. }
             | QueryNode::WithColumnsRenamed { input, .. }
             | QueryNode::NamedWindows { input, .. } => self.query(input),
+            // Every statement of a client comes in one of these.
+            QueryNode::WithParameters {
+                input,
+                positional_arguments,
+                named_arguments,
+            } if positional_arguments.is_empty() && named_arguments.is_empty() => self.query(input),
             QueryNode::WithParameters { .. } => self.binds = true,
             _ => {}
         }

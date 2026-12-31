@@ -35,6 +35,7 @@ use lakeserve_sql_analyzer::parser::parse_one_statement;
 use lakeserve_sql_analyzer::statement::from_ast_statement;
 use tempfile::TempDir;
 
+use super::kept_plans::sent;
 use super::plan_approval::ApprovedPlans;
 use super::tables::{Result, Tables, on_server_stack};
 use super::{catalog_manager, memory_catalog, plan_service, sf100};
@@ -617,7 +618,7 @@ async fn check_templates() -> Result<()> {
             let kept = Arc::<KeptPlans>::default();
             let plan = async |session: &SessionContext, by: i64| -> Result<String> {
                 let sql = with_other_constants(sql, by)?;
-                let plan = from_ast_statement(parse_one_statement(&sql)?)?;
+                let plan = sent(&sql)?;
                 let plan = statement_plan(session, Arc::default(), plan).await?;
                 let (plan, ..) = plan_statement(session, plan).await?;
                 Ok(displayable(plan.as_ref()).indent(true).to_string())
