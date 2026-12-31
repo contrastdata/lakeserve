@@ -157,6 +157,11 @@ impl<K: Copy + Eq + Hash, V: Clone> Store<K, V> {
         self.held().saturating_add(bytes) <= self.capacity() / FIRST_READS_SHARE
     }
 
+    /// Whether `bytes` more leave a quarter of the capacity free.
+    pub(super) fn has_ample_room(&self, bytes: u64) -> bool {
+        self.held().saturating_add(bytes) <= self.capacity() / 4 * 3
+    }
+
     /// Whether `bytes` more fit, or a batch with `reads` may take the place of another.
     pub(super) fn has_room(&self, bytes: u64, reads: Reads, now: u64) -> bool {
         self.held().saturating_add(bytes) <= self.capacity() || self.replaces(reads, now)

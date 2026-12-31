@@ -4,10 +4,11 @@
 //! While the cache is less than a quarter full, a batch is kept at its first read, so that a new
 //! server's second run of a query need not decode it once more. From then on it is kept at its
 //! second recent read, so data read once takes no more memory. A read of part of a batch that is
-//! to be kept decodes all of it, unless it needs only few rows, and reads only their pages: that
-//! costs the query far more than it reads, so it waits for more reads. Once the cache is full, a batch is kept only in place of
-//! one that is worth less (see [`super::store`] and [`super::duel`]); if there is none, the query
-//! decodes just what it reads, as without the cache.
+//! to be kept decodes all of it. For one that needs only few rows, and reads only their pages,
+//! that costs far more than it reads: once the cache is three quarters full, it waits for more
+//! reads. When the cache is full, a batch is kept only in place of one that is worth less (see
+//! [`super::store`] and [`super::duel`]); if there is none, the query decodes just what it reads,
+//! as without the cache.
 //!
 //! The memory governor bounds what queries leave for batches ([`DecodedBatches::resize`]), and
 //! the batches give way while they cost the OS page cache more file rereads than they save
@@ -57,10 +58,11 @@ const FIRST_READ_ROWS: usize = 2;
 /// A batch read this often recently is kept, however much the others take.
 const KEEP_AT: u64 = 2;
 /// Likewise a batch of which each read needs less than a [`SPARSE`]th of the rows, as when a
-/// top-k picks single rows of every column, unless the file has no offset index: such a read has to
-/// fetch the column's whole chunk, at least once, next to which decoding the batch costs little. A scan that skips the parts of a file in
-/// which its filter matched no row reads at least 256 rows of a batch: it reads the same again
-/// next time.
+/// top-k picks single rows of every column. It is kept from its second read, too, while there is
+/// ample room (see [`Store::has_ample_room`]), as a query that is repeated needs the same rows
+/// again, or if the file has no offset index: such a read has to fetch the column's whole chunk,
+/// at least once, next to which decoding the batch costs little. A scan that skips the parts of a
+/// file in which its filter matched no row reads at least 256 rows of a batch.
 const KEEP_SPARSE_AT: u64 = 4;
 const SPARSE: usize = 64;
 /// The strings after which a batch is given up if less than one in [`SAMPLE_REPEATS`] of them
@@ -305,9 +307,10 @@ impl FileBatches {
         let free = capacity / FREE_SHARE;
         capacity > 0
             && match batches.history.reads(hash, now) {
-                Some(reads) => {
-                    reads.count + 1 >= keep_at && batches.batches.has_room(free, reads, now)
-                }
+                Some(reads) => match reads.count + 1 {
+                    count if count >= keep_at => batches.batches.has_room(free, reads, now),
+                    count => count >= KEEP_AT && batches.batches.has_ample_room(free),
+                },
                 None => {
                     rows >= key.batch_size / FIRST_READ_ROWS
                         && batches.batches.has_room_for_first(free)
@@ -1358,9 +1361,22 @@ mod tests {
 
     #[test]
     fn a_batch_read_for_few_rows_waits_for_more_reads() {
-        let file = DecodedBatches::new(64 << 20).unwrap().file(1);
-        let wanted = (0..KEEP_SPARSE_AT).map(|_| file.wants(&key(0), 1, false));
-        assert_eq!(wanted.collect::<Vec<_>>(), [false, false, false, true]);
+        // Room for some 64 batches of 64 KiB.
+        let batches = DecodedBatches::new(4 << 20).unwrap();
+        let file = batches.file(1);
+        let few_rows = |index, reads| {
+            (0..reads)
+                .map(|_| file.wants(&key(index), 1, false))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(few_rows(200, 2), [false, true], "there is ample room");
+        let batch: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
+        for index in (0..52).chain(0..52) {
+            file.offer(&key(index), &batch);
+        }
+        assert!((3 << 20..15 << 18).contains(&batches.memory_used()));
+        let waits = [vec![false; KEEP_SPARSE_AT as usize - 1], vec![true]].concat();
+        assert_eq!(few_rows(201, KEEP_SPARSE_AT), waits);
         // The file has no offset index. To ask ahead does not count as a read.
         let wanted = (0..KEEP_AT).map(|_| {
             let ahead = [(); 3].map(|()| file.will_want(&key(2), 1, true));
