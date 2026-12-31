@@ -112,7 +112,6 @@ fn from_ast_describe_function_name(name: DescribeFunctionName) -> SqlResult<spec
     Ok(spec::ObjectName::bare(name))
 }
 
-/// Converts a parsed SQL AST statement into a spec plan (either a query or a command).
 /// Where an insert puts its rows.
 struct InsertTarget {
     into_or_overwrite: Either<Into, Overwrite>,
@@ -203,6 +202,7 @@ fn from_ast_insert_branch(query: &Query, insert: InsertBranch) -> SqlResult<spec
     from_ast_insert(target, from_ast_query(query)?)
 }
 
+/// Converts a parsed SQL AST statement into a spec plan (either a query or a command).
 pub fn from_ast_statement(statement: Statement) -> SqlResult<spec::Plan> {
     deeper(|| from_ast_nested_statement(statement))
 }
