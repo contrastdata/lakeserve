@@ -20,6 +20,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::common::{
     AggFunction, AggFunctionBuilder, AggFunctionInput, FunctionContextInput, ScalarFunctionInput,
 };
+use crate::function::signature::arrange_named_arguments;
 use crate::function::{
     cast_function_type, get_built_in_aggregate_function, get_built_in_function,
     is_higher_order_function, unknown_function_error,
@@ -69,22 +70,27 @@ impl PlanResolver<'_> {
         let Ok(function_name) = <Vec<String>>::from(function_name).one() else {
             return Err(PlanError::unsupported("qualified function name"));
         };
-        // Extract any NamedArgument entries embedded in arguments (Spark Connect inline path).
-        // PySpark encodes kwargs as NamedArgumentExpression inside the arguments[] repeated field,
-        // which are converted to spec::Expr::NamedArgument. extract_kwargs peels those out before
-        // resolve_expressions_and_names, which would otherwise reject them as standalone expressions.
-        let (mut arguments, mut kwarg_names) = Self::extract_kwargs(arguments);
-        // Also merge named_arguments from spec::UnresolvedFunction (SQL analyzer path).
-        // PySpark sends registered-UDF kwargs here rather than as embedded NamedArgument entries.
-        for (key, value) in named_arguments {
-            kwarg_names.push(Some(key.into()));
-            arguments.push(value);
+        // The DataFrame API has named arguments among the others, and SQL and PySpark's registered
+        // functions have them apart.
+        let (arguments, names) = Self::extract_kwargs(arguments);
+        let mut positional = Vec::with_capacity(arguments.len());
+        let mut named: Vec<(String, spec::Expr)> = vec![];
+        for (argument, name) in arguments.into_iter().zip(names) {
+            match name {
+                Some(name) => named.push((name, argument)),
+                None => positional.push(argument),
+            }
         }
+        named.extend(
+            named_arguments
+                .into_iter()
+                .map(|(name, argument)| (name.into(), argument)),
+        );
 
         // A name assigned twice is Spark's DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT analysis error.
         {
             let mut seen_kwarg_names = std::collections::HashSet::new();
-            for name in kwarg_names.iter().flatten() {
+            for (name, _) in &named {
                 if !seen_kwarg_names.insert(name.as_str()) {
                     return Err(PlanError::AnalysisError(format!(
                         "[DUPLICATE_ROUTINE_PARAMETER_ASSIGNMENT.DOUBLE_NAMED_ARGUMENT_REFERENCE] \
@@ -95,6 +101,7 @@ impl PlanResolver<'_> {
         }
 
         let canonical_function_name = function_name.to_ascii_lowercase();
+        let arguments = arrange_named_arguments(&canonical_function_name, positional, named)?;
         let catalog_manager = self.ctx.extension::<CatalogManager>()?;
         // For functions that accept a date-part keyword as the first argument
         // (e.g., DATEDIFF(DAY, start, end)), convert the unresolved attribute
