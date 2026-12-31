@@ -4725,6 +4725,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "readonly",
+ "regex",
  "secrecy",
  "serde",
  "serde_json",

@@ -588,6 +588,11 @@ config_namespace! {
         /// asks the history and the load, and makes the plan anew if any of them changed.
         pub physical: bool, default = true
 
+        /// Whether queries that differ only in the constants that their conditions compare with
+        /// share an optimized logical plan, into which each puts its own constants: from the
+        /// third such query on, if the optimizer makes the same plan of them one by one.
+        pub templates: bool, default = true
+
         /// Whether a query whose plan is kept is planned all the same, and fails
         /// if that gives another plan: for tests of the kept plans, as it saves no time.
         pub verify: bool, default = false

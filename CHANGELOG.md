@@ -811,6 +811,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some
   distinct values are counted, are still kept for each.
 
+- Queries that differ only in the constants of their conditions, such as lookups by key or the
+  queries of a dashboard with a filter, share one optimized plan from the third one on, into which
+  each puts its own constants. Set `lakeserve.optimizer.keep_plans.templates = false` to optimize
+  each query. See [Repeated queries](docs/performance-tuning.md#repeated-queries).
+
 - A query of one small Iceberg table that neither groups nor sorts it, such as a lookup by key, is
   planned without running its filter first. Planning does that to estimate joins and groups, which
   such a query has none of. Nor does it read column values or statistics files for estimates.

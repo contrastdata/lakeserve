@@ -448,6 +448,7 @@ fn expr_has_subquery(expr: &Expr) -> bool {
         | Expr::UnresolvedNamedLambdaVariable(_)
         | Expr::DefaultColumnValue
         | Expr::Placeholder(_)
+        | Expr::Parameter { .. }
         | Expr::UnresolvedDate { .. }
         | Expr::UnresolvedTime { .. }
         | Expr::UnresolvedTimestamp { .. } => false,

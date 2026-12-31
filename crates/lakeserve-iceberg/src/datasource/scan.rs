@@ -10,13 +10,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::sync::{Arc, Weak};
 
 use datafusion::arrow::array::{Array, BooleanArray};
-use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::Session;
 use datafusion::common::metadata::FieldMetadata;
@@ -35,6 +35,7 @@ use datafusion::datasource::physical_plan::{
 };
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::logical_expr::expr::Placeholder;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::PhysicalExpr;
@@ -2750,6 +2751,7 @@ impl IcebergScan {
         if higher_order {
             return TableProviderFilterPushDown::Unsupported;
         }
+        let expr = &*with_any_values(expr);
         if Predicate::new(&self.schema, expr).supported() || self.has_pattern_lookup(expr) {
             TableProviderFilterPushDown::Exact
         } else {
@@ -2769,6 +2771,57 @@ impl IcebergScan {
                 .collect(),
         )
     }
+}
+
+/// `expr` with some value in place of each parameter whose type alone tells whether the scan
+/// evaluates a comparison with it: all values of these types convert to that of a column, or none
+/// does. A filter with any other parameter stays above the scan.
+fn with_any_values(expr: &Expr) -> Cow<'_, Expr> {
+    let value = |expr: &Expr| {
+        let Expr::Placeholder(Placeholder {
+            field: Some(field), ..
+        }) = expr
+        else {
+            return None;
+        };
+        if field.is_nullable() {
+            return None;
+        }
+        match field.data_type() {
+            data_type @ (DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Date32
+            | DataType::Timestamp(TimeUnit::Microsecond, _)
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View) => ScalarValue::new_default(data_type).ok(),
+            _ => None,
+        }
+    };
+    if !expr
+        .exists(|expr| Ok(value(expr).is_some()))
+        .unwrap_or(false)
+    {
+        return Cow::Borrowed(expr);
+    }
+    let replaced = expr.clone().transform(|expr| {
+        Ok(match value(&expr) {
+            Some(value) => Transformed::yes(Expr::Literal(value, None)),
+            None => Transformed::no(expr),
+        })
+    });
+    replaced.map_or(Cow::Borrowed(expr), |replaced| Cow::Owned(replaced.data))
 }
 
 /// `plan` with `extension` attached to every file of its Parquet scans.

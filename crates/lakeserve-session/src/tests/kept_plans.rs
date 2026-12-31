@@ -19,6 +19,7 @@ use datafusion::physical_plan::{ExecutionPlan, Partitioning, collect, displayabl
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::TryStreamExt;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::history::timed;
 use lakeserve_common_datafusion::session::job::{JobRunner, JobService};
@@ -37,6 +38,21 @@ use lakeserve_sql_analyzer::statement::from_ast_statement;
 
 use super::tables::{Result, Tables, rows_of};
 use crate::optimizer::{default_analyzer_rules, default_optimizer_rules};
+
+/// The plan of the statement `sql` as it comes from a client: a query in a node for the parameters
+/// that it may bind.
+pub(super) fn sent(sql: &str) -> Result<spec::Plan> {
+    Ok(match from_ast_statement(parse_one_statement(sql)?)? {
+        spec::Plan::Query(query) => {
+            spec::Plan::Query(spec::QueryPlan::new(spec::QueryNode::WithParameters {
+                input: Box::new(query),
+                positional_arguments: vec![],
+                named_arguments: vec![],
+            }))
+        }
+        command => command,
+    })
+}
 
 /// A session of a server that keeps plans, and a directory `files` with one file of the columns
 /// `a`, 1 to 3, and `s`.
@@ -108,7 +124,7 @@ impl Fixture {
         config: PlanConfig,
         sql: &str,
     ) -> Result<(bool, Vec<String>)> {
-        let plan = from_ast_statement(parse_one_statement(&self.sql(sql))?)?;
+        let plan = sent(&self.sql(sql))?;
         // Resolving it is enough to be remembered; an error is that of the run below.
         let _ = statement_plan(session, Arc::new(config.clone()), plan).await;
         self.run_once(session, config, sql).await
@@ -122,7 +138,7 @@ impl Fixture {
         sql: &str,
     ) -> Result<(bool, Vec<String>)> {
         let sql = self.sql(sql);
-        let plan = from_ast_statement(parse_one_statement(&sql)?)?;
+        let plan = sent(&sql)?;
         let plan = statement_plan(session, Arc::new(config), plan)
             .await
             .map_err(|e| format!("{sql}: {e}"))?;
@@ -197,9 +213,10 @@ async fn a_plan_is_kept_from_the_second_run_on() -> Result<()> {
     for taken in [false, false, true, true] {
         assert_eq!(run(SUM).await?, (taken, rows.clone()));
     }
-    // Another query starts anew, also between the runs of the first.
+    // Another query starts anew, also between the runs of the first. The second run has the
+    // plan of their shape.
     let other = SUM.replace("a > 1", "a > 2");
-    for taken in [false, false, true] {
+    for taken in [false, true, true] {
         assert_eq!(run(&other).await?.0, taken);
         assert!(run(SUM).await?.0);
     }
@@ -265,7 +282,7 @@ async fn queries_run_one_kept_plan_at_once() -> Result<()> {
     const TASKS: usize = 8;
     let fixture = Arc::new(Fixture::new()?);
     assert!(fixture.is_kept(PARTS).await?);
-    let plan = from_ast_statement(parse_one_statement(&fixture.sql(PARTS))?)?;
+    let plan = sent(&fixture.sql(PARTS))?;
     let session = &fixture.tables.session;
     let plan = statement_plan(session, Arc::default(), plan).await?;
     let (plan, ..) = plan_statement(session, plan).await?;
@@ -853,7 +870,7 @@ async fn a_repeated_grouping_is_planned_for_the_cores_it_has() -> Result<()> {
     let sql = fixture.sql("SELECT a, count(*) FROM $t GROUP BY a");
     for (queries, partitions) in [(0, 64), (5, 32), (5, 32), (2, 64), (5, 32), (2, 64)] {
         running.store(queries, Ordering::Relaxed);
-        let plan = from_ast_statement(parse_one_statement(&sql)?)?;
+        let plan = sent(&sql)?;
         let plan = statement_plan(&session, Arc::default(), plan).await?;
         let (plan, ..) = plan_statement(&session, plan).await?;
         assert_eq!(exchanged(&plan)?, partitions, "beside {queries}");
@@ -869,7 +886,7 @@ async fn a_repeated_grouping_runs_in_the_partitions_that_took_less_time() -> Res
     let session = with_many_cores(&fixture.tables.session, &parallelism);
     // The partitions of the next run of `sql`, which ends after `wait` in that many.
     let run = async |sql: &str, wait: fn(usize) -> u64| -> Result<usize> {
-        let plan = from_ast_statement(parse_one_statement(&fixture.sql(sql))?)?;
+        let plan = sent(&fixture.sql(sql))?;
         let plan = statement_plan(&session, Arc::default(), plan).await?;
         let (plan, _, _, timing) = plan_statement(&session, plan).await?;
         let partitions = exchanged(&plan)?;
@@ -1212,6 +1229,151 @@ async fn kept_plans_of_tables_are_those_made_anew() -> Result<()> {
                 assert_eq!(run(sql).await?.1, expected(rows), "{sql}");
             }
         }
+    }
+    Ok(())
+}
+
+/// Queries with `$v` for a constant, and whether those of its shape share a plan.
+const SHAPES: &[(&str, bool)] = &[
+    ("SELECT s FROM $t WHERE a = $v ORDER BY s", true),
+    ("SELECT a FROM $t WHERE s = 's$v' ORDER BY a", true),
+    ("SELECT a FROM $t WHERE a > '$v' ORDER BY a", true),
+    ("SELECT a FROM $t WHERE a * 10 > 1$v.5 ORDER BY a", true),
+    (
+        "SELECT a FROM $t WHERE a BETWEEN $v AND $v + 1 ORDER BY a",
+        true,
+    ),
+    (
+        "SELECT a FROM $t WHERE a IN ($v, 9) OR s = 's0' ORDER BY a",
+        true,
+    ),
+    (
+        "SELECT a FROM $t WHERE a NOT IN ($v, 7, 8, 9) ORDER BY a",
+        true,
+    ),
+    (
+        "SELECT a FROM $t WHERE make_date(2020, 1, CAST(a + 10 AS INT)) < \
+         DATE '2020-01-1$v' + INTERVAL '1' DAY ORDER BY a",
+        true,
+    ),
+    (
+        "SELECT s, sum(a) AS t FROM $t GROUP BY s HAVING sum(a) >= $v ORDER BY s",
+        true,
+    ),
+    (
+        "SELECT x.a FROM $t x JOIN $t y ON x.a = y.a AND y.a > $v ORDER BY x.a",
+        true,
+    ),
+    (
+        "SELECT a FROM $t WHERE a = (SELECT max(a) FROM $t WHERE a <= $v)",
+        true,
+    ),
+    (
+        "WITH g AS (SELECT s, sum(a) AS t FROM $t WHERE a >= $v GROUP BY s) \
+         SELECT x.t, y.t FROM g x JOIN g y ON x.s = y.s ORDER BY x.t",
+        true,
+    ),
+    // The optimizer makes one range of the two, once it knows them.
+    ("SELECT a FROM $t WHERE a > $v AND a > 1 ORDER BY a", true),
+    // It turns a short list into comparisons, and constants back into a list.
+    ("SELECT a FROM $t WHERE a NOT IN ($v, 9) ORDER BY a", false),
+    // The constant is in the name of a column, or is no condition's.
+    ("SELECT a + $v FROM $t ORDER BY a", false),
+    ("SELECT a FROM $t ORDER BY a LIMIT $v", false),
+    ("SELECT a FROM $t WHERE s LIKE '%$v' ORDER BY a", false),
+];
+
+#[tokio::test]
+async fn queries_of_one_shape_share_a_plan() -> Result<()> {
+    for (sql, shares) in SHAPES {
+        let fixture = Fixture::new()?;
+        let anew = server_session(&fixture.tables.session)?;
+        fixture.share_plans(&anew);
+        (anew.state_ref().write().config_mut().options_mut())
+            .set("lakeserve.optimizer.keep_plans.enabled", "false")?;
+        for (run, value) in [2, 1, 3, 4, 0, 5].into_iter().enumerate() {
+            let sql = sql.replace("$v", &value.to_string());
+            let before = fixture.plans.templates_filled();
+            let session = &fixture.tables.session;
+            let (taken, rows) = fixture
+                .run_once(session, PlanConfig::default(), &sql)
+                .await?;
+            let expected = fixture
+                .run_once(&anew, PlanConfig::default(), &sql)
+                .await?
+                .1;
+            assert_eq!(rows, expected, "{sql}");
+            assert_eq!(taken, *shares && run > 1, "{sql}");
+            let filled = fixture.plans.templates_filled() - before;
+            assert_eq!(filled, u64::from(taken), "{sql}");
+        }
+        // One that comes again has a plan of its own, made from the same template.
+        let again = sql.replace("$v", "4");
+        for run in 0..3 {
+            let before = fixture.plans.templates_filled();
+            fixture
+                .run_once(&fixture.tables.session, PlanConfig::default(), &again)
+                .await?;
+            let filled = fixture.plans.templates_filled() - before;
+            assert_eq!(filled, u64::from(*shares && run == 0), "{again}, run {run}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_constant_that_fails_does_so_with_a_shared_plan() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let session = &fixture.tables.session;
+    let run = async |value: &str| {
+        let sql = format!("SELECT a FROM $t WHERE a > CAST('{value}' AS BIGINT) ORDER BY a");
+        fixture.run_once(session, PlanConfig::default(), &sql).await
+    };
+    for value in ["0", "1"] {
+        run(value).await?;
+    }
+    assert_eq!(run("2").await?, (true, strings(&["3"])));
+    let error = run("two").await.err().ok_or("no error")?.to_string();
+    assert!(error.contains("two"), "{error}");
+    assert_eq!(run("1").await?.1, strings(&["2", "3"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shared_plan_is_made_again_once_the_schema_changes() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let session = &fixture.tables.session;
+    let run = async |value: i64| {
+        let sql = format!("SELECT * FROM $t WHERE a > {value} ORDER BY a");
+        fixture.run_once(session, PlanConfig::default(), &sql).await
+    };
+    for value in [0, 1] {
+        assert!(!run(value).await?.0);
+    }
+    assert_eq!(run(2).await?, (true, strings(&["3|s2"])));
+    fixture.write(
+        "one",
+        vec![("a", ints(1..4)), ("s", text(3)), ("b", ints(7..10))],
+    )?;
+    let rows = strings(&["1|s0|7", "2|s1|8", "3|s2|9"]);
+    for (value, taken) in [(-1, false), (-2, true), (-3, true)] {
+        assert_eq!(run(value).await?, (taken, rows.clone()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn templates_can_be_turned_off() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let session = &fixture.tables.session;
+    (session.state_ref().write().config_mut().options_mut())
+        .set("lakeserve.optimizer.keep_plans.templates", "false")?;
+    for value in 0..5 {
+        let sql = format!("SELECT a FROM $t WHERE a > {value}");
+        let run = fixture
+            .run_once(session, PlanConfig::default(), &sql)
+            .await?;
+        assert!(!run.0);
     }
     Ok(())
 }

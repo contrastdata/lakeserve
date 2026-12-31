@@ -75,6 +75,12 @@ pub enum Expr {
     // extensions
     DefaultColumnValue,
     Placeholder(String),
+    /// Any value of the type of `like`, which is a zero or an empty string: what stands for a
+    /// constant in the plan that the queries that differ in it alone share.
+    Parameter {
+        index: usize,
+        like: Box<Literal>,
+    },
     Rollup(Vec<Expr>),
     Cube(Vec<Expr>),
     GroupingSets(Vec<Vec<Expr>>),

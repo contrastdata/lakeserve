@@ -227,7 +227,17 @@ ten minutes are dropped, and so are the least used past 1/64 of the server's mem
 and at most 256 MiB. Physical plans, below, may take as much again. A very large query, such as one
 with thousands of literals, is planned each time.
 
-A single-process server also keeps the physical plan of such a query, from which each further run
+Queries that differ only in the constants of their conditions, as those of an application or of a
+dashboard with a filter do, share an optimized plan from the third one on
+(`lakeserve.optimizer.keep_plans.templates`, on by default). Each puts its own constants into the
+plan, and decides by them which files it reads and how it joins, as a query planned from the start
+does. This holds for numbers, strings, dates and timestamps that a `WHERE`, `ON` or `HAVING`
+compares a value with by `=`, `<>`, `<`, `>`, `BETWEEN` or `IN`; an `IN` list of another length, a
+`LIKE` pattern or a `LIMIT` makes another query. Queries for which the optimizer makes more of the
+constants, such as one pass over a table for aggregates of several ranges of it, are planned one by
+one.
+
+A single-process server also keeps the physical plan of a query that ran before, from which each further run
 takes a copy of its own (`lakeserve.optimizer.keep_plans.physical`, on by default). It holds as long
 as the files, their statistics and the [query history](configuration.md) say the same: when a file is
 added, replaced or removed, or a run taught the server more about the data, the query is planned
