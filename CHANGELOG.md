@@ -993,7 +993,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A single-process server also keeps the physical plan of such a query, and runs a copy of it while
   the files, their statistics and the query history say the same. This saves milliseconds of
   each run, the more the more cores and files there are. Repeated TPC-DS queries over Iceberg tables
-  take 26% less time at scale 1 and 8% less at scale 10, and repeated scans of one wide table 14% less. Set
+  take 26% less time at scale 1 and 8% less at scale 10, and repeated queries over one wide table 14% less. Set
   `lakeserve.optimizer.keep_plans.physical = false` to plan every run anew.
 
 - More repeated queries run a copy of their physical plan: also those with a scalar subquery or a
@@ -1244,7 +1244,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   to the workers' cores, memory and load when the stage starts
   (`lakeserve.distributed.weighted_shuffle_ownership`). On clusters of four 16- and 8-vCPU
   workers with a CPU hog switched on and off on one of them, long queries in concurrent mixes ran
-  13-26% faster on average; steady mixes, the TPC-H suite and scans of one wide table stayed within 2.4%,
+  13-26% faster on average; steady mixes, the TPC-H suite and queries over one wide table stayed within 2.4%,
   and the TPC-DS suite ran 2-3% slower, as a steered scan ends about 1 ms later. A worker given a
   range that another worker owns reads it from the owner's cache when workers read their peers'
   caches (`peer_cache_reads`): a range of its own task's plan as any range a plan places, and a
@@ -1252,7 +1252,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   not fetch it for another worker; without `peer_cache_reads`, from the store. Under mixed
   concurrent load on both clusters, together with the fix to peer reads of Iceberg files below,
   the cluster read 7-22% fewer bytes from the store in all but one mix, which moved no ranges, with
-  mean latencies from 6% lower to 3% higher, but 3-9% higher for long scans of one table on the
+  mean latencies from 6% lower to 3% higher, but 3-9% higher for long queries over one table on the
   8-vCPU cluster, whose workers now serve each other more reads. Turn `dynamic_scans` off where
   store reads cost more than tail latency.
 - Hash joins prune their probe side's files, row groups and pages at run time by summaries of
@@ -1434,7 +1434,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   faster, q47 31%, q57 20% and q14b 19%. Turn it off with
   `lakeserve.distributed.repeated_parts`.
 - Lakeserve runs on DataFusion 56.0.0 and arrow-rs 60.1.0. Against 0.2.0 on 8 cores, TPC-DS at
-  SF=10 runs 8-10% faster, TPC-H 4-6% and scans of one wide table 1-2%, on one node and on a cluster.
+  SF=10 runs 8-10% faster, TPC-H 4-6% and queries over one wide table 1-2%, on one node and on a cluster.
 - On a node that runs its queries itself, queries that run in the background (their scans read
   more than `admission.background_scan_bytes`) start once the memory budget has room for what
   their plan held when it last ran, instead of all at once, spilling together. A mix of 43
