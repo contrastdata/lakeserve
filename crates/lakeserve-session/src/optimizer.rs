@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use datafusion::common::Result;
 use datafusion::common::tree_node::Transformed;
-use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::optimizer::single_distinct_to_groupby::SingleDistinctToGroupBy;
 use datafusion::optimizer::{AnalyzerRule, ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -116,62 +116,60 @@ impl OptimizerRule for AutoDistinctCount {
         if !self.scope.is_automatic() {
             return self.rule.rewrite(plan, config);
         }
+        let LogicalPlan::Aggregate(aggregate) = &plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let global = aggregate.group_expr.is_empty();
+        // The states of `avg` and the like cost each pair more than they cost the accumulators,
+        // which pays without groups: all the values would meet in one partition.
+        let rule = match global {
+            true => &self.merged_states,
+            false => &self.rule,
+        };
         // A cluster deduplicates by value on all its workers: with the accumulators, the values
         // of a group meet in its one partition, and a few groups leave most workers idle. Many
         // groups already spread over the partitions, so their accumulators stay.
         // scope: the deployment's, until the planned placement reaches logical rules.
         if self.scope.deployment == Deployment::Mesh {
-            if let LogicalPlan::Aggregate(aggregate) = &plan
-                && grouped_distinct::has_many_groups(aggregate)
-            {
+            if grouped_distinct::has_many_groups(aggregate) {
                 return Ok(Transformed::no(plan));
             }
-            return self.rule.rewrite(plan, config);
+            return rule.rewrite(plan, config);
+        }
+        let lone = grouped_distinct::is_lone_count(aggregate);
+        if config.options().execution.target_partitions < 2 && !(lone && global) {
+            return Ok(Transformed::no(plan));
         }
         // The accumulators of distinct strings keep every value of a partition once for each
         // partition it occurs in, emit them all as one state and intern them again in the
         // partition of their group, none of which spills. Grouping (group, value) pairs first
-        // spreads the values over the partitions and spills as any aggregation does, also
-        // under load, when the accumulators would take the most memory.
-        if let LogicalPlan::Aggregate(aggregate) = &plan
-            && !aggregate.group_expr.is_empty()
-            && config.options().execution.target_partitions > 1
-            && grouped_distinct::counts_distinct_bytes(aggregate)
+        // spreads the values over the partitions and spills as any aggregation does, also when
+        // the planning state turned the rewrite off because memory is short: the accumulators
+        // would take the most of it.
+        if grouped_distinct::counts_distinct_bytes(aggregate)
             && !grouped_distinct::has_many_groups(aggregate)
         {
             return self
                 .merged_states
                 .rewrite(plan, &grouped_distinct::GroupedConfig::new(config));
         }
-        if let LogicalPlan::Aggregate(aggregate) = &plan
-            && let [Expr::AggregateFunction(count)] = aggregate.aggr_expr.as_slice()
-            && count.func.name() == "count"
-            && count.params.distinct
-        {
-            if aggregate.group_expr.is_empty() {
-                return self.rule.rewrite(plan, config);
-            }
-            if let [arg] = count.params.args.as_slice()
-                && count
-                    .func
-                    .inner()
-                    .is::<datafusion::functions_aggregate::count::Count>()
-                && count.params.filter.is_none()
-                && count.params.order_by.is_empty()
-                && config.options().execution.target_partitions > 1
-            {
-                if grouped_distinct::eligible(aggregate, arg) {
-                    return self
-                        .rule
-                        .rewrite(plan, &grouped_distinct::GroupedConfig::new(config));
-                }
-                // Few groups leave most partitions idle with the accumulators, as on a cluster.
-                // The planning state turns the rewrite off when another query runs or memory is
-                // short, and then the accumulators stay.
-                if grouped_distinct::has_few_groups(aggregate) {
-                    return self.rule.rewrite(plan, config);
-                }
-            }
+        // The pairs of large, sparse domains are most of the state of the accumulators too.
+        if grouped_distinct::is_sparse(aggregate) {
+            return self
+                .rule
+                .rewrite(plan, &grouped_distinct::GroupedConfig::new(config));
+        }
+        // The pairs of a lone count carry nothing else, and are found first unless the statistics
+        // tell that the accumulators have little to merge. Those of other aggregates carry their
+        // states, which pays only where the statistics tell of much. The pairs of groups pay
+        // while they fit in memory.
+        let options = config.options();
+        let pays = grouped_distinct::merges_dominate(aggregate, &options).unwrap_or(lone)
+            && (global
+                || (lone || grouped_distinct::has_few_groups(aggregate))
+                    && grouped_distinct::pairs_fit(aggregate, &options));
+        if pays {
+            return rule.rewrite(plan, config);
         }
         Ok(Transformed::no(plan))
     }
@@ -200,10 +198,13 @@ pub(crate) fn optimizer_rules_for(
 
 #[cfg(test)]
 mod tests {
+    use datafusion::logical_expr::Expr;
+
     use super::*;
 
     #[test]
-    fn automatic_distinct_rewrite_is_scoped_to_clusters_and_the_local_global_count() -> Result<()> {
+    fn automatic_distinct_rewrite_splits_lone_counts_and_on_clusters_all() -> Result<()> {
+        use datafusion::functions_aggregate::average::avg;
         use datafusion::functions_aggregate::count::{count, count_distinct};
         use datafusion::logical_expr::{LogicalPlanBuilder, col, lit};
         use datafusion::optimizer::OptimizerContext;
@@ -218,10 +219,20 @@ mod tests {
             .clone()
             .aggregate([col("column1")], [distinct.clone()])?
             .build()?;
-        let mixed = input
-            .aggregate(Vec::<Expr>::new(), [count(lit(1i64)), distinct])?
+        let global = input
+            .clone()
+            .aggregate(Vec::<Expr>::new(), [count(lit(1i64)), distinct.clone()])?
             .build()?;
-        let config = OptimizerContext::new();
+        let averaged = input
+            .clone()
+            .aggregate(Vec::<Expr>::new(), [avg(col("column1")), distinct.clone()])?
+            .build()?;
+        let mixed = input
+            .aggregate([col("column1")], [count(lit(1i64)), distinct])?
+            .build()?;
+        let mut options = datafusion::common::config::ConfigOptions::new();
+        options.execution.target_partitions = 4;
+        let config = OptimizerContext::new_with_config_options(Arc::new(options));
         for runs_locally in [false, true] {
             let scope = Arc::new(AutoDistinctRewrite::new(match runs_locally {
                 true => Deployment::SingleProcess,
@@ -234,8 +245,17 @@ mod tests {
                     datafusion::common::internal_datafusion_err!("missing distinct rewrite")
                 })?;
             assert!(rule.rewrite(lone.clone(), &config)?.transformed);
+            // No statistics count the values or the groups of these.
             assert_eq!(
                 rule.rewrite(grouped.clone(), &config)?.transformed,
+                !runs_locally
+            );
+            assert_eq!(
+                rule.rewrite(global.clone(), &config)?.transformed,
+                !runs_locally
+            );
+            assert_eq!(
+                rule.rewrite(averaged.clone(), &config)?.transformed,
                 !runs_locally
             );
             assert_eq!(
@@ -272,9 +292,10 @@ mod tests {
                 )?
                 .build()
         };
-        // A query running beside this one turns the rewrite off in the planning state.
+        // Short memory turns the rewrite off in the planning state.
         let mut options = datafusion::common::config::ConfigOptions::new();
         options.optimizer.enable_single_distinct_to_group_by = false;
+        options.execution.target_partitions = 4;
         let config = OptimizerContext::new_with_config_options(Arc::new(options));
         let rule = optimizer_rules_for(Some(Arc::new(AutoDistinctRewrite::new(
             Deployment::SingleProcess,

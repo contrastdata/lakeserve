@@ -54,6 +54,9 @@ extensions_options! {
         /// The query memory of the smallest process for each partition it runs; `None` if it is
         /// unlimited or unknown.
         pub memory_per_partition: Option<u64>, default = None
+        /// The cores that the query has beside those that run, where this process runs it alone;
+        /// `None` if others do too or it is unknown.
+        pub local_cores: Option<usize>, default = None
     }
 }
 
@@ -62,6 +65,16 @@ impl ConfigExtension for PlanResources {
 }
 
 impl PlanResources {
+    /// The cores that the query planned with `options` has where one process runs it alone, and
+    /// otherwise its partitions.
+    pub fn local_cores(options: &ConfigOptions) -> usize {
+        options
+            .extensions
+            .get::<Self>()
+            .and_then(|resources| resources.local_cores)
+            .unwrap_or(options.execution.target_partitions)
+    }
+
     /// Whether the processes that run a query planned with `options` have at least `bytes` of
     /// memory for each of its partitions, as far as is known.
     pub fn have_memory_per_partition(options: &ConfigOptions, bytes: u64) -> bool {

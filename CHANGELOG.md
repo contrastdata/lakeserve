@@ -20,6 +20,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   when the files have reached their target size. Set `lakeserve.maintenance.recluster`
   to `false` to disable these rewrites.
 
+- On a single server, a `count(DISTINCT x)` is split into two aggregations where merging the values
+  would take longer than reading the rows, by Iceberg statistics and the cores that the query has
+  beside others. It is split also while other queries run, for any number of groups whose pairs
+  with the values fit in memory, and beside other aggregates if the groups are few. A count of few
+  values in many rows is no longer split, which took several times the CPU. Set
+  `optimizer.enable_single_distinct_to_group_by = false` to disable the rewrite.
+
 - On a single server, queries are planned as if [table maintenance](docs/maintenance.md) did not
   run beside them: its threads run at a lower priority and give way. A compaction used to count
   as another query, so that a `count(DISTINCT)` over a whole table was merged on one core, and
