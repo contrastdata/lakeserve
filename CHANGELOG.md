@@ -23,6 +23,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   pages. What was left could stay resident, and count against queries, until more was freed beside
   it.
 
+- Values of different types that a function, `CASE`, an array, a map or a set operation puts together
+  get the type that Spark gives them. With ANSI mode a string beside a number is read as that number:
+  `array(1, '2')` is an `array<bigint>` and was an `array<string>`, and `SELECT 1 UNION ALL SELECT '2'`
+  has a `BIGINT`. `greatest(1, '2')`, `array_contains(array(1), '1')` and others that Spark refuses
+  are refused.
+
 - A query that lacks memory while the server returns freed memory for another is no longer refused
   what is still on its way back, and no longer slows that return.
 

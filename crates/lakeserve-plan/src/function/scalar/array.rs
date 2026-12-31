@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, Field, Fields, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion::functions::expr_fn::{btrim, nvl};
 use datafusion::functions_nested::expr_fn;
-use datafusion_common::{DFSchema, ScalarValue};
+use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{HigherOrderFunction, Lambda, LambdaVariable};
 use datafusion_expr::{
     ExprSchemable, HigherOrderUDF, Operator, ScalarUDF, ScalarUDFImpl, binary_expr, cast, expr,
@@ -13,6 +13,8 @@ use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
 use datafusion_spark::function::array::expr_fn as array_fn;
 use lakeserve_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
+use lakeserve_common_datafusion::type_coercion::common_type::CommonType;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::array::array_intersect::ArrayIntersect;
 use lakeserve_function::scalar::array::array_position::SparkArrayPosition;
@@ -26,15 +28,12 @@ use lakeserve_function::scalar::datetime::convert_tz::ConvertTz;
 use lakeserve_function::scalar::datetime::spark_date::SparkDate;
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
-use lakeserve_logical_optimizer::type_coercion::{cast_by_name, with_names_of_first};
 
 use super::lambda::lambda_with_fresh_parameter;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunction, ScalarFunctionInput};
-use crate::function::datetime_utils::{
-    coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_arrays, with_timestamp_ntz_coercion,
-};
 use crate::function::is_spark_compatible_arrow_fixed_offset;
+use crate::resolver::{Unified, Widening, cast_implicitly, common_type, with_units_of};
 
 fn array_repeat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
@@ -139,7 +138,8 @@ fn sort_array(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, element) = input.arguments.two()?;
-    let (array, element) = coerce_array_element(array, element, &input.function_context)?;
+    let (array, element) =
+        coerce_array_element("array_append", array, element, &input.function_context)?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let appended = expr_fn::array_append(array_input, element);
     let output_type = with_list_value_nullability(&appended.get_type(schema.as_ref())?, true);
@@ -150,7 +150,8 @@ fn array_append(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 fn array_prepend(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, element) = input.arguments.two()?;
-    let (array, element) = coerce_array_element(array, element, &input.function_context)?;
+    let (array, element) =
+        coerce_array_element("array_prepend", array, element, &input.function_context)?;
     let array = cast_list_value_nullability(array, schema, true)?;
     Ok(when(
         array.clone().is_not_null(),
@@ -170,7 +171,8 @@ fn array_contains(array: expr::Expr, element: expr::Expr) -> PlanResult<expr::Ex
 fn array_remove(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, element) = input.arguments.two()?;
-    let (array, element) = coerce_array_element(array, element, &input.function_context)?;
+    let (array, element) =
+        coerce_array_element("array_remove", array, element, &input.function_context)?;
     let field = match array.get_type(schema)? {
         DataType::List(field) if matches!(field.data_type(), DataType::Struct(_)) => field,
         _ => return Ok(expr_fn::array_remove_all(array, element)),
@@ -196,7 +198,8 @@ fn array_contains_all(array: expr::Expr, element: expr::Expr) -> expr::Expr {
 fn array_insert(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let schema = input.function_context.schema;
     let (array, position, value) = input.arguments.three()?;
-    let (array, value) = coerce_array_element(array, value, &input.function_context)?;
+    let (array, value) =
+        coerce_array_element("array_insert", array, value, &input.function_context)?;
     let array_input = cast_list_value_nullability(array.clone(), schema, true)?;
     let output_type = array_update_output_type(&array_input, &value, schema)?;
     let array_input = cast(array_input, output_type.clone());
@@ -281,8 +284,8 @@ fn arrays_overlap(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context,
     } = input;
 
-    let (left, right) = arguments.two()?;
-    let (left, right) = coerce_arrays(left, right, &function_context)?;
+    let Unified { values, .. } = function_context.unify_arrays("arrays_overlap", arguments)?;
+    let (left, right) = values.two()?;
 
     let nullable_array_type =
         with_list_value_nullability(&left.get_type(function_context.schema.as_ref())?, true);
@@ -508,8 +511,9 @@ fn make_nullable_array_type(data_type: &DataType) -> DataType {
     }
 }
 
-/// A function of an array and an element, as [`coerce_array_element`] prepares them.
+/// A function of an array and an element, which have one type.
 fn with_array_element_coercion<F>(
+    name: &'static str,
     f: F,
 ) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
 where
@@ -517,215 +521,125 @@ where
 {
     move |input| {
         let (array, element) = input.arguments.two()?;
-        let (array, element) = coerce_array_element(array, element, &input.function_context)?;
+        let (array, element) = coerce_array_element(name, array, element, &input.function_context)?;
         f(array, element)
     }
 }
 
-/// Prepares an array and an element to be compared with those of the array or put among them: they
-/// are cast to their common type when they mix TIMESTAMP_NTZ and TIMESTAMP values, and the element
-/// takes the names of the array's structs.
-fn coerce_array_element(
+/// Casts an array and an element, to be compared with those of the array or put among them, to
+/// their common type, which Spark finds alike in either mode. The element takes the names of the
+/// array's structs.
+pub(super) fn coerce_array_element(
+    function: &str,
     array: expr::Expr,
     element: expr::Expr,
-    context: &FunctionContextInput<'_>,
-) -> PlanResult<(expr::Expr, expr::Expr)> {
-    let (array, element) = coerce_nested_element(array, element, context.schema)?;
-    coerce_timestamp_ntz_array_element(
-        array,
-        element,
-        context.schema,
-        &context.plan_config.session_timezone_label(),
-    )
-}
-
-/// The element with the names of the array's structs, and both with a common type if they have
-/// structs or arrays that differ in more than names.
-fn coerce_nested_element(
-    array: expr::Expr,
-    element: expr::Expr,
-    schema: &DFSchema,
-) -> PlanResult<(expr::Expr, expr::Expr)> {
-    let array_type = array.get_type(schema)?;
-    let DataType::List(field) = &array_type else {
-        return Ok((array, element));
-    };
-    let element = cast_by_name(element, field.data_type(), schema)?;
-    let element_type = element.get_type(schema)?;
-    if !element_type.is_nested() || element_type == *field.data_type() {
-        return Ok((array, element));
-    }
-    let Some(common) = common_element_type(field.data_type(), &element_type) else {
-        return Ok((array, element));
-    };
-    let field = field.as_ref().clone().with_data_type(common.clone());
-    Ok((
-        cast_unless_same(array, DataType::List(Arc::new(field)), schema)?,
-        cast_unless_same(element, common, schema)?,
-    ))
-}
-
-/// Prepares arrays to be joined into one: arrays of structs or arrays take the names of the first
-/// and are cast to their common type, if they have one.
-pub(super) fn coerce_arrays_of_nested(
-    arrays: Vec<expr::Expr>,
-    schema: &DFSchema,
-) -> PlanResult<Vec<expr::Expr>> {
-    let arrays = with_names_of_first(arrays, schema)?;
-    let types = arrays
-        .iter()
-        .map(|array| array.get_type(schema))
-        .collect::<Result<Vec<_>, _>>()?;
-    let is_nested =
-        |data_type: &DataType| matches!(data_type, DataType::List(x) if x.data_type().is_nested());
-    let Some((first, others)) = types.split_first() else {
-        return Ok(arrays);
-    };
-    if !is_nested(first) || others.iter().all(|other| other == first) {
-        return Ok(arrays);
-    }
-    let common = others.iter().try_fold(first.clone(), |common, other| {
-        common_array_type(&common, other)
-    });
-    let Some(common) = common else {
-        return Ok(arrays);
-    };
-    arrays
-        .into_iter()
-        .map(|array| cast_unless_same(array, common.clone(), schema))
-        .collect()
-}
-
-fn cast_unless_same(
-    value: expr::Expr,
-    data_type: DataType,
-    schema: &DFSchema,
-) -> PlanResult<expr::Expr> {
-    if value.get_type(schema)? == data_type {
-        Ok(value)
-    } else {
-        Ok(cast(value, data_type))
-    }
-}
-
-/// Casts two arrays to one type when Spark considers their types the same or widens one to the
-/// other. The types of a literal and of a scanned column differ in the names, nullability and
-/// metadata of their fields, which the array functions compare.
-fn coerce_arrays(
-    left: expr::Expr,
-    right: expr::Expr,
     context: &FunctionContextInput<'_>,
 ) -> PlanResult<(expr::Expr, expr::Expr)> {
     let schema = context.schema;
-    let right = cast_by_name(right, &left.get_type(schema)?, schema)?;
-    let (left, right) = coerce_timestamp_ntz_arrays(
-        left,
-        right,
-        schema,
-        &context.plan_config.session_timezone_label(),
-    )?;
-    let (left_type, right_type) = (left.get_type(schema)?, right.get_type(schema)?);
-    let Some(common) = common_array_type(&left_type, &right_type) else {
-        return Ok((left, right));
+    let array_field = array.to_field(schema)?.1;
+    let element_field = element.to_field(schema)?.1;
+    let inner = match array_field.data_type() {
+        DataType::List(inner) | DataType::LargeList(inner) => inner,
+        // The function reports that it is no array.
+        _ => return Ok((array, element)),
     };
-    let cast_to_common = |array, data_type: DataType| {
-        if data_type == common {
-            array
-        } else {
-            cast(array, common.clone())
-        }
+    let config = context.plan_config;
+    let timezone = config.session_timezone_label();
+    let common = CommonType {
+        with_same_decimal: !matches!(function, "array_contains" | "map_contains_key"),
+        ..common_type(Widening::Tightest, &timezone, config)
     };
+    let common = common
+        .of([inner.as_ref(), element_field.as_ref()])
+        .ok_or_else(|| {
+            PlanError::analysis(format!(
+                "[DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES] the arguments of {function} must \
+                 be an array and a value of the type of its elements, but they have the types {} \
+                 and {}",
+                spark_sql_type(&array_field),
+                spark_sql_type(&element_field),
+            ))
+        })?;
+    let inner = common.clone().with_name(inner.name()).with_nullable(
+        // An element that is put in an array does not change whether those in it can be NULL.
+        inner.is_nullable(),
+    );
+    let list = match array_field.data_type() {
+        DataType::LargeList(_) => DataType::LargeList(Arc::new(inner)),
+        _ => DataType::List(Arc::new(inner)),
+    };
+    let list = array_field.as_ref().clone().with_data_type(list);
     Ok((
-        cast_to_common(left, left_type),
-        cast_to_common(right, right_type),
+        cast_implicitly(array, &array_field, &list, schema, config)?,
+        cast_implicitly(element, &element_field, &common, schema, config)?,
     ))
-}
-
-fn common_array_type(left: &DataType, right: &DataType) -> Option<DataType> {
-    match (left, right) {
-        (DataType::List(left), DataType::List(right)) => {
-            Some(DataType::List(Arc::new(common_field(left, right)?)))
-        }
-        _ => None,
-    }
-}
-
-fn common_field(left: &Field, right: &Field) -> Option<Field> {
-    let data_type = common_element_type(left.data_type(), right.data_type())?;
-    let nullable = left.is_nullable() || right.is_nullable();
-    Some(Field::new(left.name(), data_type, nullable))
-}
-
-/// The type of the elements of two arrays, or `None` to leave the arrays as they are.
-fn common_element_type(left: &DataType, right: &DataType) -> Option<DataType> {
-    match (left, right) {
-        (DataType::Null, other) | (other, DataType::Null) if !other.is_nested() => {
-            Some(other.clone())
-        }
-        (DataType::List(_), DataType::List(_)) => common_array_type(left, right),
-        (DataType::Struct(left), DataType::Struct(right)) if left.len() == right.len() => left
-            .iter()
-            .zip(right)
-            .map(|(left, right)| {
-                (left.name() == right.name())
-                    .then(|| common_field(left, right))
-                    .flatten()
-            })
-            .collect::<Option<Fields>>()
-            .map(DataType::Struct),
-        (left, right) if left == right => Some(left.clone()),
-        (left, right) if left.is_signed_integer() && right.is_signed_integer() => {
-            let wider = left.primitive_width() >= right.primitive_width();
-            Some(if wider { left } else { right }.clone())
-        }
-        (left, right) if left.is_string() && right.is_string() => Some(left.clone()),
-        (left, right) if left.is_binary() && right.is_binary() => Some(left.clone()),
-        _ => None,
-    }
 }
 
 /// A function of two arrays, which are cast to their common type.
 fn with_array_coercion<F>(
+    name: &'static str,
     f: F,
 ) -> impl Fn(ScalarFunctionInput) -> PlanResult<expr::Expr> + Send + Sync + 'static
 where
     F: Fn(expr::Expr, expr::Expr) -> PlanResult<expr::Expr> + Send + Sync + 'static,
 {
     move |input| {
-        let (left, right) = input.arguments.two()?;
-        let (left, right) = coerce_arrays(left, right, &input.function_context)?;
+        let context = input.function_context;
+        let Unified { values, .. } = context.unify_arrays(name, input.arguments)?;
+        let (left, right) = values.two()?;
         f(left, right)
     }
+}
+
+fn array(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let array = ScalarUDF::from(SparkArray::new());
+    if arguments.is_empty() {
+        return Ok(array.call(arguments));
+    }
+    let Unified { values, field } = function_context.unify("array", arguments)?;
+    let array = array.call(values);
+    let array_field = array.to_field(function_context.schema)?.1;
+    let DataType::List(element) = array_field.data_type() else {
+        return Ok(array);
+    };
+    let element = field
+        .with_name(element.name())
+        .with_nullable(element.is_nullable());
+    let array_field = array_field.as_ref().clone();
+    let array_field = array_field.with_data_type(DataType::List(Arc::new(element)));
+    Ok(with_units_of(array, array_field))
 }
 
 pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
-        (
-            "array",
-            F::custom(with_timestamp_ntz_coercion(|arguments| {
-                ScalarUDF::from(SparkArray::new()).call(arguments)
-            })),
-        ),
+        ("array", F::custom(array)),
         ("array_append", F::custom(array_append)),
         ("array_compact", F::unary(array_compact)),
         (
             "array_contains",
-            F::custom(with_array_element_coercion(array_contains)),
+            F::custom(with_array_element_coercion(
+                "array_contains",
+                array_contains,
+            )),
         ),
         ("array_contains_all", F::binary(array_contains_all)),
         ("array_distinct", F::unary(expr_fn::array_distinct)),
         (
             "array_except",
-            F::custom(with_array_coercion(|left, right| {
+            F::custom(with_array_coercion("array_except", |left, right| {
                 Ok(expr_fn::array_except(left, right))
             })),
         ),
         ("array_insert", F::custom(array_insert)),
         (
             "array_intersect",
-            F::custom(with_array_coercion(|left, right| {
+            F::custom(with_array_coercion("array_intersect", |left, right| {
                 Ok(ScalarUDF::from(ArrayIntersect::new()).call(vec![left, right]))
             })),
         ),
@@ -734,9 +648,12 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ("array_min", F::udf(ArrayMin::new())),
         (
             "array_position",
-            F::custom(with_array_element_coercion(|array, element| {
-                Ok(ScalarUDF::from(SparkArrayPosition::new()).call(vec![array, element]))
-            })),
+            F::custom(with_array_element_coercion(
+                "array_position",
+                |array, element| {
+                    Ok(ScalarUDF::from(SparkArrayPosition::new()).call(vec![array, element]))
+                },
+            )),
         ),
         ("array_prepend", F::custom(array_prepend)),
         ("array_remove", F::custom(array_remove)),
@@ -747,7 +664,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ),
         (
             "array_union",
-            F::custom(with_array_coercion(|left, right| {
+            F::custom(with_array_coercion("array_union", |left, right| {
                 Ok(expr_fn::array_union(left, right))
             })),
         ),

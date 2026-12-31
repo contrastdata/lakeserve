@@ -16,6 +16,7 @@ use lakeserve_function::sketch::{DEFAULT_HLL_LG_CONFIG_K, DEFAULT_THETA_LG_NOM_E
 
 use crate::config::PlanConfig;
 use crate::error::{IntoPlanResult, PlanError, PlanResult};
+use crate::resolver::{Unified, Widening, unify};
 
 #[derive(Clone, Copy)]
 pub struct FunctionContextInput<'a> {
@@ -29,6 +30,50 @@ pub struct FunctionContextInput<'a> {
     pub plan_config: &'a Arc<PlanConfig>,
     pub session_context: &'a SessionContext,
     pub schema: &'a DFSchemaRef,
+}
+
+impl FunctionContextInput<'_> {
+    /// Casts the arguments `values` of `function` to their common type.
+    pub(crate) fn unify(&self, function: &str, values: Vec<expr::Expr>) -> PlanResult<Unified> {
+        unify(
+            function,
+            values,
+            Widening::WithStrings,
+            self.schema,
+            self.plan_config,
+        )
+    }
+
+    /// [`Self::unify`], where a string has no type in common with other values.
+    pub(crate) fn unify_without_strings(
+        &self,
+        function: &str,
+        values: Vec<expr::Expr>,
+    ) -> PlanResult<Unified> {
+        unify(
+            function,
+            values,
+            Widening::WithoutStrings,
+            self.schema,
+            self.plan_config,
+        )
+    }
+
+    /// Casts the arrays `values`, which are compared with each other or put together, to their
+    /// common type.
+    pub(crate) fn unify_arrays(
+        &self,
+        function: &str,
+        values: Vec<expr::Expr>,
+    ) -> PlanResult<Unified> {
+        unify(
+            function,
+            values,
+            Widening::Tightest,
+            self.schema,
+            self.plan_config,
+        )
+    }
 }
 
 pub struct ScalarFunctionInput<'a> {

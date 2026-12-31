@@ -520,7 +520,7 @@ const ACCEPTED: [(&str, &str); 10] = [
     ("struct", "literal: "),
     // An array of structs with different names, which Spark refuses.
     ("map_from_entries", "literal: "),
-    ("map_from_entries", "column: "),
+    ("map_from_entries", "plan: "),
     (
         "array_sort",
         "null: Execution error: array_sort comparator returned NULL",

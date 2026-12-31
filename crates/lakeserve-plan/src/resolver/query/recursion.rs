@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_recursion::async_recursion;
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema};
+use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, Schema};
 use datafusion::catalog::cte_worktable::CteWorkTable;
 use datafusion::datasource::provider_as_source;
 use datafusion::optimizer::AnalyzerRule;
@@ -11,7 +11,7 @@ use datafusion_expr::{LogicalPlan, LogicalPlanBuilder, RecursiveQuery, SubqueryA
 use lakeserve_common::spec;
 use lakeserve_common::stack::Deeper;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
-use lakeserve_common_datafusion::type_coercion::binary_type_coercion::set_operation_coercion;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_logical_optimizer::type_coercion::{TypeCoercion, union_by_position};
 
 use crate::error::{PlanError, PlanResult};
@@ -138,7 +138,10 @@ impl PlanResolver<'_> {
             .schema()
             .fields()
             .iter()
-            .map(|field| with_nullable_values(field.data_type()))
+            .map(|field| {
+                let data_type = with_nullable_values(field.data_type());
+                field.as_ref().clone().with_data_type(data_type)
+            })
             .collect();
         let typed_anchor = self.cast_set_operation_input(typed_anchor, &types)?;
         let typed_anchor = Self::name_recursion_output(typed_anchor, recursion, state)?;
@@ -148,8 +151,9 @@ impl PlanResolver<'_> {
             names
                 .into_iter()
                 .zip(&types)
-                .map(|(name, data_type)| {
-                    Field::new(state.register_field_name(name), data_type.clone(), true)
+                .map(|(name, field)| {
+                    let field = field.clone().with_name(state.register_field_name(name));
+                    field.with_nullable(true)
                 })
                 .collect::<Vec<_>>(),
         );
@@ -224,17 +228,14 @@ impl PlanResolver<'_> {
                 term.len()
             )));
         }
-        let timezone = self.config.session_timezone_label();
         for (anchor, term) in anchor.iter().zip(term) {
-            let (anchor, term) = (anchor.data_type(), term.data_type());
-            let common = set_operation_coercion(anchor, term, self.config.ansi_mode, &timezone)
-                .map(|common| self.sql_type(&common))
-                .transpose()?;
-            let (anchor, term) = (self.sql_type(anchor)?, self.sql_type(term)?);
+            let common = self.set_operation_type(anchor, term);
+            let common = common.map(|common| spark_sql_type(&common));
+            let (anchor, term) = (spark_sql_type(anchor), spark_sql_type(term));
             if common.as_ref() != Some(&anchor) {
                 return Err(PlanError::analysis(format!(
                     "[CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE] Failed to merge incompatible data \
-                     types {anchor} and {term}. Please check the data types of the columns being merged \
+                     types \"{anchor}\" and \"{term}\". Please check the data types of the columns being merged \
                      and ensure that they are compatible. If necessary, consider casting the \
                      columns to compatible data types before attempting the merge."
                 )));
@@ -339,7 +340,7 @@ fn check_recursive_references(plan: &LogicalPlan, name: &str) -> PlanResult<bool
 }
 
 /// `data_type` with values that may be null wherever it holds any.
-fn with_nullable_values(data_type: &DataType) -> DataType {
+pub(super) fn with_nullable_values(data_type: &DataType) -> DataType {
     let values = |field: &FieldRef| -> FieldRef {
         let data_type = with_nullable_values(field.data_type());
         let field = field.as_ref().clone().with_data_type(data_type);

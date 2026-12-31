@@ -183,7 +183,7 @@ async fn structs_that_become_one_column_have_the_same_names() -> Result<()> {
                 Err(error) => {
                     let error = error.to_string();
                     assert!(
-                        !is_same && error.contains("DATA_DIFF_TYPES"),
+                        !is_same && error.contains("_DIFF_TYPES"),
                         "{value}: {error}"
                     );
                 }

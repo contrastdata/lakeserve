@@ -42,6 +42,7 @@ mod tests {
     mod cast_functions;
     mod casts_of_nested_values;
     mod column_groups;
+    mod common_types;
     mod computed_nans;
     mod constant_lambdas;
     mod copy_on_write;

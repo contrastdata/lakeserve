@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
 use datafusion::functions_nested::expr_fn;
-use datafusion_common::{DFSchemaRef, ScalarValue};
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, when};
-use lakeserve_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
+use datafusion_common::ScalarValue;
+use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit};
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::array::spark_array::SparkArray;
 use lakeserve_function::scalar::map::map_entries::SparkMapEntries;
@@ -12,13 +11,10 @@ use lakeserve_function::scalar::map::map_from::{SparkMapFromArrays, SparkMapFrom
 use lakeserve_function::scalar::map::str_to_map::StrToMap;
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 
-use super::array::coerce_arrays_of_nested;
+use super::array::coerce_array_element;
 use crate::config::MapKeyDedupPolicy;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
-use crate::function::datetime_utils::{
-    coerce_timestamp_ntz_array_element, coerce_timestamp_ntz_values,
-};
 
 fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     use crate::function::common::ScalarFunctionBuilder as F;
@@ -37,17 +33,14 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .iter()
         .map(|[key, value]| (key.clone(), value.clone()))
         .unzip();
-    let (keys, values) = if input.function_context.plan_config.ansi_mode {
-        (
-            coerce_ansi_map_strings(keys, schema)?,
-            coerce_ansi_map_strings(values, schema)?,
-        )
-    } else {
+    let (keys, values) = if pairs.is_empty() {
         (keys, values)
+    } else {
+        (
+            input.function_context.unify("map", keys)?.values,
+            input.function_context.unify("map", values)?.values,
+        )
     };
-    let timezone = &input.function_context.plan_config.session_timezone_label();
-    let keys = coerce_timestamp_ntz_values(keys, schema, timezone)?;
-    let values = coerce_timestamp_ntz_values(values, schema, timezone)?;
     let value_contains_null = values.iter().try_fold(false, |nullable, value| {
         Ok::<_, PlanError>(nullable || value.nullable(schema.as_ref())?)
     })?;
@@ -63,68 +56,6 @@ fn map(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         function_context: input.function_context,
     })?;
     cast_map_value_nullability(expr, schema, value_contains_null)
-}
-
-fn coerce_ansi_map_strings(
-    arguments: Vec<expr::Expr>,
-    schema: &DFSchemaRef,
-) -> PlanResult<Vec<expr::Expr>> {
-    let types = arguments
-        .iter()
-        .map(|argument| argument.get_type(schema.as_ref()))
-        .collect::<Result<Vec<_>, _>>()?;
-    if !types.iter().any(DataType::is_string) {
-        return Ok(arguments);
-    }
-    let target = types
-        .iter()
-        .try_fold(DataType::Null, |previous, data_type| {
-            ansi_map_common_type(&previous, data_type)
-        })
-        .ok_or_else(|| PlanError::analysis("map arguments have incompatible types"))?;
-    arguments
-        .into_iter()
-        .zip(types)
-        .map(|(argument, source)| {
-            if source == target {
-                return Ok(argument);
-            }
-            let converted = cast(argument, target.clone());
-            if source.is_string() && !target.is_binary() {
-                // Spark retains nullable metadata for string-to-atomic casts in ANSI mode.
-                Ok(when(lit(true), converted).end()?)
-            } else {
-                Ok(converted)
-            }
-        })
-        .collect()
-}
-
-fn ansi_map_common_type(left: &DataType, right: &DataType) -> Option<DataType> {
-    if left == right || right.is_null() {
-        return Some(left.clone());
-    }
-    if left.is_null() {
-        return Some(right.clone());
-    }
-    if left.is_string() != right.is_string() {
-        let atomic = if left.is_string() { right } else { left };
-        return if atomic.is_integer() {
-            Some(DataType::Int64)
-        } else if atomic.is_numeric() {
-            Some(DataType::Float64)
-        } else if atomic.is_nested()
-            || matches!(atomic, DataType::Interval(_) | DataType::Duration(_))
-        {
-            None
-        } else {
-            Some(atomic.clone())
-        };
-    }
-    if left.is_numeric() && right.is_numeric() && (left.is_floating() || right.is_floating()) {
-        return Some(DataType::Float64);
-    }
-    comparison_coercion(left, right)
 }
 
 fn map_from_arrays(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -326,11 +257,10 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     if input.arguments.is_empty() {
         return Ok(lit(ScalarValue::Null));
     }
-    input.arguments = coerce_timestamp_ntz_values(
-        input.arguments,
-        input.function_context.schema,
-        &input.function_context.plan_config.session_timezone_label(),
-    )?;
+    input.arguments = input
+        .function_context
+        .unify("map_concat", input.arguments)?
+        .values;
 
     let (keys, values) = input
         .arguments
@@ -343,9 +273,8 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         })
         .unzip();
 
-    let schema = input.function_context.schema;
-    let keys = expr_fn::array_concat(coerce_arrays_of_nested(keys, schema)?);
-    let values = expr_fn::array_concat(coerce_arrays_of_nested(values, schema)?);
+    let keys = expr_fn::array_concat(keys);
+    let values = expr_fn::array_concat(values);
     let last_value_wins =
         input.function_context.plan_config.map_key_dedup_policy == MapKeyDedupPolicy::LastWin;
     let result = F::udf(SparkMapFromArrays::new(last_value_wins))(ScalarFunctionInput {
@@ -376,12 +305,9 @@ fn map_concat(mut input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
 fn map_contains_key(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (map, key) = input.arguments.two()?;
-    let (keys, key) = coerce_timestamp_ntz_array_element(
-        expr_fn::map_keys(map),
-        key,
-        input.function_context.schema,
-        &input.function_context.plan_config.session_timezone_label(),
-    )?;
+    let keys = expr_fn::map_keys(map);
+    let context = &input.function_context;
+    let (keys, key) = coerce_array_element("map_contains_key", keys, key, context)?;
     Ok(expr_fn::array_has(keys, key))
 }
 

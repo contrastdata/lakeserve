@@ -9,24 +9,27 @@ use lakeserve_function::scalar::collection::spark_concat::SparkConcat;
 use lakeserve_function::scalar::collection::spark_reverse::SparkReverse;
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
 
-use super::array::coerce_arrays_of_nested;
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::resolver::{Unified, with_units_of};
 
 fn concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let schema = input.function_context.schema;
+    let ScalarFunctionInput {
+        arguments,
+        function_context,
+    } = input;
+    let schema = function_context.schema;
     let is_list = |x: &expr::Expr| Ok(matches!(x.get_type(schema)?, DataType::List(_)));
-    let are_lists = input
-        .arguments
+    let are_lists = arguments
         .iter()
         .map(is_list)
         .collect::<PlanResult<Vec<_>>>()?;
-    let arguments = if are_lists.contains(&true) {
-        coerce_arrays_of_nested(input.arguments, schema)?
-    } else {
-        input.arguments
-    };
-    Ok(ScalarUDF::from(SparkConcat::new()).call(arguments))
+    let concat = ScalarUDF::from(SparkConcat::new());
+    if !are_lists.contains(&true) {
+        return Ok(concat.call(arguments));
+    }
+    let Unified { values, field } = function_context.unify("concat", arguments)?;
+    Ok(with_units_of(concat.call(values), field))
 }
 
 fn size(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {

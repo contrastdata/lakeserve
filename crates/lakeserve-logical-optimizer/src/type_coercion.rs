@@ -83,7 +83,7 @@ use crate::type_coercion::struct_names::{
 
 mod struct_names;
 
-pub use struct_names::{cast_by_name, cast_by_position, union_by_position, with_names_of_first};
+pub use struct_names::{cast_by_name, cast_by_position, union_by_position, with_names_of};
 
 /// Performs type coercion by determining the schema
 /// and performing the expression rewrites.

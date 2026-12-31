@@ -97,22 +97,6 @@ pub fn union_by_position(input: Arc<LogicalPlan>, first: &DFSchema) -> Result<Ar
     ))
 }
 
-/// The arguments of a function that returns any of them, with the structs of the later ones ready
-/// for the cast to the type of the first, as [`cast_by_name`] has them.
-pub fn with_names_of_first(arguments: Vec<Expr>, schema: &DFSchema) -> Result<Vec<Expr>> {
-    let mut first: Option<DataType> = None;
-    arguments
-        .into_iter()
-        .map(|argument| match &first {
-            Some(first) => cast_by_name(argument, first, schema),
-            None => {
-                first = Some(argument.get_type(schema)?).filter(|x| !x.is_null());
-                Ok(argument)
-            }
-        })
-        .collect()
-}
-
 /// `expr` with the names of `target` in its structs, whatever their own names, ready for the cast
 /// to `target`.
 pub fn cast_by_position(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr> {
@@ -238,7 +222,7 @@ fn map_structs(data_type: &DataType, names: &impl Fn(&Fields) -> Fields) -> Data
 }
 
 /// `data_type` with the names in `names` wherever both have structs of as many fields.
-fn with_names_of(data_type: &DataType, names: &DataType) -> DataType {
+pub fn with_names_of(data_type: &DataType, names: &DataType) -> DataType {
     let inner = |field: &FieldRef, name: &str, names: &FieldRef| {
         let data_type = with_names_of(field.data_type(), names.data_type());
         Arc::new(
