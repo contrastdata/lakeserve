@@ -34,7 +34,7 @@ jobs:
           sudo apt-get update -q; sudo apt-get install -yq lld linux-tools-common "linux-tools-$(uname -r)"; sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
           mkdir -p link bin; zstd -dc got/link.tar.zst | tar -xf - -C link --strip-components=1
           sed 's/^--strip-all$/--strip-debug/' link/response.txt > link/r.txt; (cd link && ld.lld @r.txt -o $PWD/../bin/lakeserve); rm -r link got; ls -l bin
-          mkdir data; seq 0 $((${{ inputs.files }} - 1)) | xargs -P 5 -I{} curl -fsS --retry 5 -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
+          mkdir data; seq 0 $((${{ inputs.files }} - 1)) | xargs -P 5 -I{} curl -fsS --retry 5 --retry-all-errors -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
       - shell: bash
         run: |
           set -o pipefail
