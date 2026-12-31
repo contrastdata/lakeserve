@@ -793,6 +793,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   about a sixth of the CPU time of a TPC-H run and now takes a third of that. On one server,
   TPC-H ran 12% faster and TPC-DS 3%.
 
+- One range of at most 1 MiB of a local file is read in place if the operating system's page cache
+  holds it. It was handed to another thread twice. Searches that use a text index read many such
+  ranges.
+
 - Searches that combine words of a [text index](docs/iceberg.md#text-indexes) use several cores.
   The index of each data file is now searched on its own task, where one task searched all
   of them in turn once they were cached.
