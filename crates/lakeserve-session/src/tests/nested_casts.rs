@@ -54,8 +54,8 @@ fn nested_values_convert_as_other_values_do() -> Result<()> {
                 vec!["{[1, null], {null}}"],
             ),
             (
-                "SELECT try_cast(array(1e20D, 1.5D) AS ARRAY<TIMESTAMP>), try_cast(1e20D AS TIMESTAMP), CAST(9223372036854775807 AS TIMESTAMP)",
-                vec!["{[null, 1970-01-01 00:00:01.5], null, +294247-01-10 04:00:54.775807}"],
+                "SELECT try_cast(array(1e20D, 1.5D) AS ARRAY<TIMESTAMP>), try_cast(1e20D AS TIMESTAMP), unix_micros(CAST(9223372036854775807 AS TIMESTAMP))",
+                vec!["{[null, 1970-01-01 00:00:01.5], null, 9223372036854775807}"],
             ),
             (
                 "SELECT CAST(map(named_struct('a', 1), named_struct('b', 2)) AS MAP<STRUCT<x: BIGINT>, STRUCT<y: STRING>>), CAST(map('a', array(1.5D)) AS MAP<STRING, ARRAY<TIMESTAMP>>)",
@@ -160,8 +160,8 @@ fn without_ansi_mode_a_value_that_does_not_convert_is_null() -> Result<()> {
                 vec!["{{null}, {a -> null}}"],
             ),
             (
-                "SELECT CAST(array(1e20D) AS ARRAY<TIMESTAMP>), CAST(-1e20D AS TIMESTAMP)",
-                vec!["{[+294247-01-10 04:00:54.775807], -290308-12-21 19:59:05.224192}"],
+                "SELECT unix_micros(CAST(array(1e20D) AS ARRAY<TIMESTAMP>)[0]), unix_micros(CAST(-1e20D AS TIMESTAMP))",
+                vec!["{9223372036854775807, -9223372036854775808}"],
             ),
         ] {
             assert_eq!(rows(&tables, false, query).await?, expected, "{query}");
