@@ -259,6 +259,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
+  refuses `DISTINCT`, as Spark does, which it ignored.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
@@ -268,21 +271,21 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   grouping are planned with all its groups. They were planned as if it had only the few that could
   be among the first ten.
 
+- A number in an array, map or struct that is cast to a TIMESTAMP is a count of seconds, as it is
+  outside of them, and a TIMESTAMP cast to a number gives seconds. `CAST(array(1700000000) AS
+  ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
+  them convert as other values do too, and fail with the same errors or give NULL under `try_cast`.
+
+- `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
+  `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
+  these casts returned an unrelated value.
+
 - Large sorts under a small memory limit fail less often for memory that nothing counted. When the
   server took back what a sort had buffered, the sort went on to write thousands of small files and
   then read them all at once. It now waits until the memory taken from it is written, merges fewer
   parts there, and stops that work when its query ends. `CREATE TABLE ... AS SELECT ... ORDER BY`
   over 28.8 million rows on one server passed 40 of 40 times with limits from 576 to 1408 MiB, 24
   of 40 before. It takes half the time at 1024 and 1408 MiB, and 12% longer at 576 MiB.
-
-- `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
-  `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
-  these casts returned an unrelated value.
-
-- A number in an array, map or struct that is cast to a TIMESTAMP is a count of seconds, as it is
-  outside of them, and a TIMESTAMP cast to a number gives seconds. `CAST(array(1700000000) AS
-  ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
-  them convert as other values do too, and fail with the same errors or give NULL under `try_cast`.
 
 - A query that waits for memory gives up, or has the largest query make room, once queries have
   freed none for a second. Small queries that came and went counted as memory being freed, so a
@@ -718,6 +721,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
   keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
   by that key. It is off by default.
+- The table function `sql_keywords()` lists the keywords of the SQL dialect.
+
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
   implements one append call. See

@@ -246,6 +246,9 @@ macro_rules! keyword_enum {
             $($identifier,)*
         }
 
+        /// The keywords in alphabetical order.
+        pub const KEYWORDS: &[&str] = &[$($string,)*];
+
         impl Keyword {
             pub fn as_str(&self) -> &'static str {
                 match self {
