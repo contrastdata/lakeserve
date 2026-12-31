@@ -42,11 +42,12 @@ const MIN_INTERVAL: Duration = Duration::from_millis(10);
 /// How often freed memory is returned to the OS when nothing else asks for it: as often as it
 /// becomes due, as the threads that run queries leave it to this one.
 const RELEASE_EVERY: Duration = TICK;
-/// How often instead while the process holds at most [`ROOMY_SHARE`] of its budget, where freed
-/// memory takes nothing that queries need: a return takes all of it, also what the next query
-/// would allocate again, which then faults it back in page by page.
+/// How often instead while the process has room: a return takes all freed memory, also what the
+/// next query would allocate again, which then faults it back in page by page.
 const RELEASE_WITH_ROOM_EVERY: Duration = Duration::from_secs(10);
-/// See [`RELEASE_WITH_ROOM_EVERY`]: this many quarters of the budget.
+/// The process has room while it holds at most this many quarters of its budget beside what
+/// elastic memory holds, and all of it stays a margin below the budget. Freed memory then takes
+/// nothing that queries need: elastic memory gives way to them.
 const ROOMY_SHARE: usize = 3;
 /// A refusal measures the slack again at most this often: measuring returns freed memory to the
 /// OS first, which takes the allocator's locks.
@@ -804,7 +805,9 @@ impl Watch {
             release(true);
             memory = shared.measure_returned().unwrap_or(memory);
         }
-        self.roomy = memory.charged() <= shared.options.budget / 4 * ROOMY_SHARE;
+        let beside_elastic = memory.charged().saturating_sub(shared.elastic_held());
+        self.roomy = beside_elastic <= shared.options.budget / 4 * ROOMY_SHARE
+            && memory.charged() <= shared.watermark();
         self.tick(now, memory.charged(), release);
     }
 
