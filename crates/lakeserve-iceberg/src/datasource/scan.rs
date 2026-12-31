@@ -973,23 +973,56 @@ impl IcebergScan {
             .collect()
     }
 
+    /// The row lineage of the files of `tasks`, by their paths, if the table's rows have any.
+    fn file_lineage(
+        &self,
+        tasks: &[&IcebergFileScanTask],
+    ) -> HashMap<String, crate::row_lineage::RowLineage> {
+        if !self.has_row_lineage() {
+            return HashMap::new();
+        }
+        tasks
+            .iter()
+            .map(|task| {
+                let lineage = crate::row_lineage::RowLineage {
+                    first_row_id: task.data_file.first_row_id,
+                    data_sequence_number: task.data_sequence_number,
+                };
+                (task.data_file.file_path.clone(), lineage)
+            })
+            .collect()
+    }
+
+    /// The files of `tasks` with their deletes, for a scan that names each row's file and place.
     fn create_merge_partitioned_files(
         &self,
+        session: &dyn Session,
         store_ctx: &StoreContext,
-        data_files: Vec<Arc<DataFile>>,
+        tasks: &[&IcebergFileScanTask],
     ) -> Result<Vec<PartitionedFile>> {
-        let file_metadata = data_files
+        let file_metadata = tasks
             .iter()
-            .map(|file| {
+            .map(|task| {
+                let file = &task.data_file;
+                let replaced = self.replaced_deletes(file, &task.deletes.positional);
                 Ok((
                     file.file_path.clone(),
                     file.partition_spec_id,
-                    RowLevelFileMetadata::encode(file, self.replaced_deletes_snapshot(), &[])?,
+                    RowLevelFileMetadata::encode(
+                        file,
+                        self.replaced_deletes_snapshot(),
+                        &replaced,
+                    )?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut partitioned_files =
-            self.create_partitioned_files(store_ctx, data_files, &StatisticsColumns::All)?;
+        let mut partitioned_files = self.create_partitioned_files(
+            store_ctx,
+            tasks.iter().map(|task| Arc::clone(&task.data_file)),
+            &StatisticsColumns::All,
+        )?;
+        let deletes = self.file_deletes(tasks, &partitioned_files)?;
+        self.select_live_rows(session, &deletes, &mut partitioned_files)?;
         for (partitioned_file, (file_path, partition_spec_id, partition_json)) in
             partitioned_files.iter_mut().zip(file_metadata)
         {
@@ -1116,26 +1149,6 @@ impl IcebergScan {
     fn object_store_url(&self) -> Result<ObjectStoreUrl> {
         let table_url = parse_table_uri(&self.table_uri)?;
         ObjectStoreUrl::parse(&table_url[..url::Position::BeforePath]).map_err(external_error)
-    }
-
-    fn equality_scan(&self, deletes: &[DeleteFileRef]) -> Result<Self> {
-        let mut read_scan = self.clone();
-        read_scan.schema = crate::equality_schema::equality_read_schema(
-            &self.schema,
-            &self.schema_history,
-            deletes
-                .iter()
-                .flat_map(|delete| delete.data_file.equality_ids.iter().copied()),
-        )?;
-        let schema = iceberg_schema_to_spark_arrow(&read_scan.schema)?;
-        read_scan.arrow_schema = Arc::new(match &self.name_mapping {
-            Some(mapping) => {
-                crate::datasource::type_converter::apply_name_mapping(&schema, mapping)?
-            }
-            None => schema,
-        });
-        read_scan.rebuild_output_schema()?;
-        Ok(read_scan)
     }
 
     fn project_scan_schema(
@@ -1932,26 +1945,7 @@ impl IcebergScan {
                 file.metadata_size_hint = data.parquet_index_hint();
             }
         }
-        let mut equality = self.equality_deletes(tasks, &files)?;
-        let deletes = tasks
-            .iter()
-            .enumerate()
-            .filter(|(_, task)| !task.deletes.is_empty())
-            .map(|(index, task)| {
-                let delete_files = task
-                    .deletes
-                    .positional
-                    .iter()
-                    .map(|delete| PositionDeleteFile::try_from(&delete.data_file))
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(FileDeletes {
-                    index,
-                    data_file_path: task.data_file.file_path().to_string(),
-                    delete_files,
-                    equality: equality[index].take(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let deletes = self.file_deletes(tasks, &files)?;
         Ok(ScannedFiles::Planned(Arc::new(PlannedFiles {
             answer: None,
             filters: filters.to_vec(),
@@ -2426,6 +2420,34 @@ impl IcebergScan {
         })
     }
 
+    /// The deletes of the data files of `tasks`, which `files` scan.
+    fn file_deletes(
+        &self,
+        tasks: &[&IcebergFileScanTask],
+        files: &[PartitionedFile],
+    ) -> Result<Vec<FileDeletes>> {
+        let mut equality = self.equality_deletes(tasks, files)?;
+        tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| !task.deletes.is_empty())
+            .map(|(index, task)| {
+                let delete_files = task
+                    .deletes
+                    .positional
+                    .iter()
+                    .map(|delete| PositionDeleteFile::try_from(&delete.data_file))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(FileDeletes {
+                    index,
+                    data_file_path: task.data_file.file_path().to_string(),
+                    delete_files,
+                    equality: equality[index].take(),
+                })
+            })
+            .collect()
+    }
+
     /// The equality deletes of the data files of `tasks`, which `files` scan. The data files of a
     /// partition share one set of delete files, so that a scan that finds the rows they delete
     /// loads the keys of each once.
@@ -2514,6 +2536,9 @@ impl IcebergScan {
         deletes: &[FileDeletes],
         files: &mut [PartitionedFile],
     ) -> Result<()> {
+        if deletes.is_empty() {
+            return Ok(());
+        }
         let mut reader = PositionDeleteReader::try_new(
             session.runtime_env().as_ref(),
             session.config(),
@@ -2620,160 +2645,53 @@ impl IcebergScan {
                 "Iceberg merge metadata scan requires a file column".to_string(),
             )
         })?;
-        let mut clean_files = Vec::new();
-        let mut file_lineage = HashMap::new();
-        let mut dirty_units = Vec::new();
-
-        for task in planned.tasks {
-            let data_file = task.data_file;
-            let sequence_number = task.data_sequence_number;
-            let matched = task.deletes;
-            if matched.is_empty() {
-                if self.has_row_lineage() {
-                    file_lineage.insert(
-                        data_file.file_path.clone(),
-                        crate::row_lineage::RowLineage {
-                            first_row_id: data_file.first_row_id,
-                            data_sequence_number: sequence_number,
-                        },
-                    );
-                }
-                clean_files.push(data_file);
-            } else {
-                dirty_units.push((
-                    data_file,
-                    sequence_number,
-                    matched.positional,
-                    matched.equality,
-                ));
-            }
-        }
-
+        let tasks: Vec<_> = planned.tasks.iter().collect();
+        let file_lineage = self.file_lineage(&tasks);
         let reader_factory = self.reader_factory(session, &object_store_url)?;
-        let mut branches: Vec<Arc<dyn ExecutionPlan>> =
-            Vec::with_capacity(dirty_units.len() + usize::from(!clean_files.is_empty()));
-
-        if !clean_files.is_empty() {
-            let partitioned_files = self.create_merge_partitioned_files(&store_ctx, clean_files)?;
-            // A group for each file (its path is the first partition value), in the order of the
-            // partition values, so that the groups are ranges of them.
-            let file_count = partitioned_files.len();
-            let (file_groups, split_points) = FileGroup::new(partitioned_files)
-                .group_by_partition_values_with_split_points(file_count);
-            let mut delete_scan = self.clone();
-            if self.has_row_lineage() {
-                delete_scan.arrow_schema = Arc::new(crate::row_lineage::append_lineage_fields(
-                    &self.arrow_schema,
-                )?);
-            }
-            let parquet_source = delete_scan.build_merge_parquet_source(
-                session,
-                file_column_name.as_str(),
-                Arc::clone(&reader_factory),
-            );
-            let output_partitioning = output_range_partitioning_from_split_points(
-                parquet_source.table_schema().table_schema(),
-                parquet_source.table_schema().table_partition_cols(),
-                split_points,
-            )?
-            .unwrap_or_else(|| Partitioning::UnknownPartitioning(file_groups.len()));
-            let file_scan_config =
-                FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
-                    .with_file_groups(file_groups)
-                    // Keep whole files together for delete routing and per-file metadata.
-                    // These flags also make create_data_scan skip eager footer reads, which
-                    // fail on missing or inaccessible files before the planner can discard this
-                    // scan for a metadata-only delete. Keep them: a metadata-only delete must
-                    // succeed when data files are unavailable.
-                    .with_output_partitioning(Some(output_partitioning))
-                    .with_preserve_order(true)
-                    .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
-                    .build();
-            let data_scan = create_data_scan(session, file_scan_config, None, vec![], None, false)
-                .await?
-                .0;
-            branches.push(Arc::new(
-                IcebergMergeMetadataExec::try_new_partitioned_files(
-                    data_scan,
-                    file_column_name.clone(),
-                    self.row_index_column_name.clone(),
-                    file_lineage,
-                )?,
-            ));
+        let partitioned_files = self.create_merge_partitioned_files(session, &store_ctx, &tasks)?;
+        // A group for each file (its path is the first partition value), in the order of the
+        // partition values, so that the groups are ranges of them.
+        let file_count = partitioned_files.len();
+        let (file_groups, split_points) = FileGroup::new(partitioned_files)
+            .group_by_partition_values_with_split_points(file_count);
+        let mut delete_scan = self.clone();
+        if self.has_row_lineage() {
+            delete_scan.arrow_schema = Arc::new(crate::row_lineage::append_lineage_fields(
+                &self.arrow_schema,
+            )?);
         }
-
-        for (df, sequence_number, positional_deletes, equality_deletes) in dirty_units {
-            let mut delete_scan = self.equality_scan(&equality_deletes)?;
-            let row_lineage = self
-                .has_row_lineage()
-                .then_some(crate::row_lineage::RowLineage {
-                    first_row_id: df.first_row_id,
-                    data_sequence_number: sequence_number,
-                });
-            if row_lineage.is_some() {
-                delete_scan.arrow_schema = Arc::new(crate::row_lineage::append_lineage_fields(
-                    &delete_scan.arrow_schema,
-                )?);
-            }
-            let partitioned = delete_scan.create_partitioned_files(
-                &store_ctx,
-                vec![df.clone()],
-                &StatisticsColumns::All,
-            )?;
-            let parquet_source =
-                delete_scan.build_parquet_source(session, false, Arc::clone(&reader_factory));
-            let file_scan_config =
-                FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
-                    .with_file_groups(vec![FileGroup::from(partitioned)])
-                    // Preserve file order and absolute row positions for existing deletes and
-                    // MERGE.
-                    // These flags also make create_data_scan skip eager footer reads, which
-                    // fail on missing or inaccessible files before the planner can discard this
-                    // scan for a metadata-only delete. Keep them: a metadata-only delete must
-                    // succeed when data files are unavailable.
-                    .with_output_partitioning(Some(Partitioning::UnknownPartitioning(1)))
-                    .with_preserve_order(true)
-                    .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
-                    .build();
-            let data_scan: Arc<dyn ExecutionPlan> =
-                create_data_scan(session, file_scan_config, None, vec![], None, false)
-                    .await?
-                    .0;
-            let with_metadata: Arc<dyn ExecutionPlan> =
-                Arc::new(IcebergMergeMetadataExec::try_new(
-                    data_scan,
-                    df.file_path.clone(),
-                    df.partition_spec_id,
-                    RowLevelFileMetadata::encode(
-                        &df,
-                        self.replaced_deletes_snapshot(),
-                        &self.replaced_deletes(&df, &positional_deletes),
-                    )?,
-                    self.file_column_name.clone(),
-                    self.row_index_column_name.clone(),
-                    row_lineage,
-                )?);
-
-            let apply: Arc<dyn ExecutionPlan> = Arc::new(IcebergDeleteApplyExec::new(
-                with_metadata,
-                df.file_path.clone(),
-                positional_deletes,
-                equality_deletes,
-                self.table_uri.clone(),
-                delete_scan.schema.clone(),
-            ));
-            branches.push(self.project_scan_schema(apply, &self.output_schema)?);
-        }
-
-        let unioned: Arc<dyn ExecutionPlan> = if branches.len() == 1 {
-            branches.into_iter().next().ok_or_else(|| {
-                datafusion::common::DataFusionError::Internal(
-                    "unreachable: branches.len() == 1 but next() returned None".to_string(),
-                )
-            })?
-        } else {
-            UnionExec::try_new(branches)?
-        };
+        let parquet_source = delete_scan.build_merge_parquet_source(
+            session,
+            file_column_name.as_str(),
+            Arc::clone(&reader_factory),
+        );
+        let output_partitioning = output_range_partitioning_from_split_points(
+            parquet_source.table_schema().table_schema(),
+            parquet_source.table_schema().table_partition_cols(),
+            split_points,
+        )?
+        .unwrap_or_else(|| Partitioning::UnknownPartitioning(file_groups.len()));
+        let file_scan_config = FileScanConfigBuilder::new(object_store_url.clone(), parquet_source)
+            .with_file_groups(file_groups)
+            // Keep whole files together for delete routing and per-file metadata.
+            // These flags also make create_data_scan skip eager footer reads, which
+            // fail on missing or inaccessible files before the planner can discard this
+            // scan for a metadata-only delete. Keep them: a metadata-only delete must
+            // succeed when data files are unavailable.
+            .with_output_partitioning(Some(output_partitioning))
+            .with_preserve_order(true)
+            .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
+            .build();
+        let data_scan = create_data_scan(session, file_scan_config, None, vec![], None, false)
+            .await?
+            .0;
+        let scanned: Arc<dyn ExecutionPlan> =
+            Arc::new(IcebergMergeMetadataExec::try_new_partitioned_files(
+                data_scan,
+                file_column_name.clone(),
+                self.row_index_column_name.clone(),
+                file_lineage,
+            )?);
 
         let after_filter: Arc<dyn ExecutionPlan> = if !parquet_pushdown_filters.is_empty() {
             let df_schema = self.output_schema.clone().to_dfschema()?;
@@ -2783,9 +2701,9 @@ impl IcebergScan {
                 )
             })?;
             let simplified = simplify_expr(session, &df_schema, pushdown_expr)?;
-            Arc::new(FilterExec::try_new(simplified, unioned)?)
+            Arc::new(FilterExec::try_new(simplified, scanned)?)
         } else {
-            unioned
+            scanned
         };
 
         let after_projection: Arc<dyn ExecutionPlan> = if let Some(proj) = projection {

@@ -17,12 +17,9 @@ use lakeserve_source::datasource::MERGE_FILE_COLUMN;
 use super::planning::IcebergFileScanTask;
 use super::{IcebergScan, iceberg_schema_evolution_adapter};
 use crate::datasource::partition_defaults::create_data_scan;
-use crate::datasource::position_deletes::{PositionDeleteReader, PositionDeletes};
 use crate::datasource::predicate::Predicate;
 use crate::io::StoreContext;
 use crate::physical_plan::IcebergMergeMetadataExec;
-use crate::row_lineage::RowLineage;
-use crate::spec::delete_index::PositionDeleteFile;
 use crate::utils::{get_object_store_from_session, parse_table_uri};
 
 impl IcebergScan {
@@ -70,61 +67,17 @@ impl IcebergScan {
         let store_ctx = StoreContext::new(store, &table_url)?;
         let object_store_url = scan.object_store_url()?;
         let reader_factory = scan.reader_factory(session, &object_store_url)?;
-        let mut deletes = PositionDeleteReader::try_new(
-            session.runtime_env().as_ref(),
-            session.config(),
-            &scan.table_uri,
-        )?;
-        if (groups.iter().flatten()).any(|task| !task.deletes.equality.is_empty()) {
-            deletes =
-                deletes.with_equality_deletes(session.runtime_env().as_ref(), session.config())?;
-        }
 
         let mut file_groups = Vec::with_capacity(groups.len());
         let mut file_lineage = HashMap::new();
         for group in &groups {
-            let mut files = scan.create_merge_partitioned_files(
-                &store_ctx,
-                group
-                    .iter()
-                    .map(|task| Arc::clone(&task.data_file))
-                    .collect(),
-            )?;
             let tasks: Vec<_> = group.iter().collect();
-            let equality = scan.equality_deletes(&tasks, &files)?;
-            for ((file, task), equality) in files.iter_mut().zip(group).zip(equality) {
-                if scan.has_row_lineage() {
-                    file_lineage.insert(
-                        task.data_file.file_path.clone(),
-                        RowLineage {
-                            first_row_id: task.data_file.first_row_id,
-                            data_sequence_number: task.data_sequence_number,
-                        },
-                    );
-                }
-                if task.deletes.is_empty() {
-                    continue;
-                }
-                let delete_files = task
-                    .deletes
-                    .positional
-                    .iter()
-                    .map(|delete| PositionDeleteFile::try_from(&delete.data_file))
-                    .collect::<Result<Vec<_>>>()?;
-                file.statistics = None;
-                file.extensions.insert(
-                    PositionDeletes::new(
-                        deletes.clone(),
-                        task.data_file.file_path.clone(),
-                        delete_files,
-                    )
-                    .with_equality(equality)
-                    .into_extension(),
-                );
+            if tasks.is_empty() {
+                continue;
             }
-            if !files.is_empty() {
-                file_groups.push(FileGroup::from(files));
-            }
+            let files = scan.create_merge_partitioned_files(session, &store_ctx, &tasks)?;
+            file_lineage.extend(scan.file_lineage(&tasks));
+            file_groups.push(FileGroup::from(files));
         }
         if file_groups.is_empty() {
             return Ok(Arc::new(EmptyExec::new(target)));
