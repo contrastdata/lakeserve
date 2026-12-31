@@ -1262,15 +1262,18 @@ fn reading(plan: &dyn ExecutionPlan) -> Reading {
     }
 }
 
-/// The rows `plan` output; none if its counters are `shared` with another operator's.
+/// The rows `plan` output; none if its counters are `shared` with another operator's. A grouping
+/// below an `ORDER BY` with a `LIMIT` leaves out groups that can't be among the first: they
+/// count, as the key of a grouping does not tell of the limit above it.
 fn output_rows(plan: &dyn ExecutionPlan, shared: Option<&SharedCounts>) -> Option<u64> {
     if shared.is_some_and(|shared| shared.holds(plan)) {
         return None;
     }
-    unwrapped(plan)
-        .metrics()?
-        .output_rows()
-        .map(|rows| rows as u64)
+    let metrics = unwrapped(plan).metrics()?;
+    let left_out = metrics
+        .sum_by_name("fused_topk_pruned")
+        .map_or(0, |groups| groups.as_usize());
+    Some((metrics.output_rows()? + left_out) as u64)
 }
 
 /// The output rows of the first operator from `plan` down its single inputs that counts them:

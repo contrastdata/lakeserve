@@ -927,7 +927,8 @@ impl EqualityLookup {
                 }
                 formula.evaluate(&lists)
             } else {
-                inverted::Matches::union(group, bound).await?
+                // Only rows that match every clause so far matter, also to one that excludes.
+                inverted::Matches::union(group, bound, result.as_ref()).await?
             };
             if clause.exclude {
                 selection = complement(selection);

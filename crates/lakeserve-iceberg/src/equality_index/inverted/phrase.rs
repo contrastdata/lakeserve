@@ -9,10 +9,7 @@ use tantivy::postings::{BlockSegmentPostings, Postings, SegmentPostings, TermInf
 use tantivy::schema::IndexRecordOption;
 use tantivy::{DocSet, TERMINATED};
 
-use super::{FieldReader, MAX_POSITION_BYTES, MAX_POSTING_BYTES, MAX_POSTINGS, PAGE};
-
-/// The documents of a full block of postings.
-const BLOCK: u32 = 128;
+use super::{BLOCK, FieldReader, MAX_POSITION_BYTES, MAX_POSTING_BYTES, MAX_POSTINGS, PAGE};
 
 // Match the space tradeoff for single-word masks. Repeating a word
 // requires another offset in the key but reads no additional bytes.

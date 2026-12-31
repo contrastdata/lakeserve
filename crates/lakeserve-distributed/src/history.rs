@@ -139,12 +139,24 @@ mod tests {
     use std::time::Duration;
 
     use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::compute::SortOptions;
     use datafusion::common::DataFusionError;
     use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+    use datafusion::functions_aggregate::count::count_udaf;
+    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion::physical_expr::expressions::{col, lit};
+    use datafusion::physical_expr::{
+        EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
+    };
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::physical_optimizer::topk_aggregation::TopKAggregation;
+    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::physical_plan::{
         DisplayAs, DisplayFormatType, PlanProperties, ReplaceChildrenOptions, execute_stream,
@@ -193,6 +205,53 @@ mod tests {
             // The client has the end of the output, and may send the query again at once.
             assert_eq!(known(&history, &plan), Some(Feedback::Exact(rows as f64)));
         }
+    }
+
+    #[tokio::test]
+    async fn a_grouping_below_a_top_k_is_known_by_all_its_groups() {
+        const ROWS: usize = 20_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, history) = session();
+        // 10,000 groups of one row, and one of all the others.
+        let scan = scan_of_written(dir.path(), "k", ROWS as i64, |i| i.min(10_000));
+        let schema = scan.schema();
+        let count = AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
+            .schema(Arc::clone(&schema))
+            .alias("rows")
+            .build()
+            .unwrap();
+        let k = col("k", &schema).unwrap();
+        let grouping = |mode, input: Arc<dyn ExecutionPlan>| {
+            let keys = PhysicalGroupBy::new_single(vec![(Arc::clone(&k), "k".to_string())]);
+            let count = vec![Arc::new(count.clone())];
+            let schema = Arc::clone(&schema);
+            Arc::new(AggregateExec::try_new(mode, keys, count, vec![None], input, schema).unwrap())
+        };
+        let partial = grouping(AggregateMode::Partial, scan);
+        let by = Partitioning::Hash(vec![Arc::clone(&k)], 2);
+        let exchange = Arc::new(RepartitionExec::try_new(partial, by).unwrap());
+        let groups = grouping(AggregateMode::FinalPartitioned, exchange);
+        let order = LexOrdering::from([PhysicalSortExpr::new(
+            col("rows", &groups.schema()).unwrap(),
+            SortOptions::new(true, false),
+        )]);
+        let sort = SortExec::new(order.clone(), groups)
+            .with_preserve_partitioning(true)
+            .with_fetch(Some(3));
+        let top = SortPreservingMergeExec::new(order, Arc::new(sort)).with_fetch(Some(3));
+        let options = ctx.copied_config().options().as_ref().clone();
+        let top = TopKAggregation::new()
+            .optimize(Arc::new(top), &options)
+            .unwrap();
+
+        let stream = execute_stream(Arc::clone(&top), ctx.task_ctx()).unwrap();
+        let stream = observed(&ctx, Arc::clone(&top), ctx.task_ctx(), stream);
+        stream.try_collect::<Vec<_>>().await.unwrap();
+
+        let groups = Arc::clone(top.children()[0].children()[0]);
+        let output = groups.metrics().unwrap().output_rows().unwrap();
+        assert!(output < 10_001, "no group was left out");
+        assert_eq!(known(&history, &groups), Some(Feedback::Exact(10_001.0)));
     }
 
     /// A leaf that outputs `batches`, or fails if there are none. Dropped, it sends whether the
