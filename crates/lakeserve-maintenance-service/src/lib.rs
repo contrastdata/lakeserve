@@ -650,7 +650,7 @@ async fn look(shared: &Shared, name: &[String]) -> Outcome {
             .any(|snapshot| !own.contains(snapshot.id));
     let mut planned = plan(&counts, &policy, now, &last_runs);
     if planned.actions.is_empty()
-        && let Some(action) = recluster(&ctx, &counts, &policy, now).await
+        && let Some(action) = recluster(&ctx, &counts, &policy, now)
     {
         planned.actions.push(action);
     }

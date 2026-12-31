@@ -3,7 +3,7 @@
 //! location. Sessions reach it as an extension of their configuration.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use datafusion::common::{Result, internal_datafusion_err};
@@ -20,7 +20,9 @@ use crate::datasource::position_deletes::{
     DeletedKeysCache, PositionDeleteCache, deleted_keys_cache, position_delete_cache,
 };
 use crate::datasource::scan::FrequentItems;
-use crate::datasource::scan::snapshot_files::{ManifestCache, SnapshotCache, manifest_cache};
+use crate::datasource::scan::snapshot_files::{
+    ManifestCache, SnapshotCache, SnapshotFiles, manifest_cache,
+};
 use crate::operations::statistics_file::SnapshotSketches;
 use crate::spec::TableMetadata;
 use crate::utils::external_error;
@@ -102,6 +104,9 @@ pub struct IcebergMetadataCache {
     metadata_size_limit: u64,
     metadata_used: Arc<AtomicU64>,
     pub(crate) snapshots: SnapshotCache,
+    /// Only snapshots that reached the minimum lookup count. Maintenance
+    /// must not refresh the idle time of the snapshots it checks.
+    pub(crate) overlapping: Cache<String, Weak<SnapshotFiles>>,
     pub(crate) manifests: ManifestCache,
     pub(crate) manifest_prefetch: bool,
     pub(crate) stream_files: bool,
@@ -186,6 +191,10 @@ impl IcebergMetadataCache {
                 .time_to_idle(options.snapshot_max_idle)
                 .build()
                 .into(),
+            overlapping: Cache::builder()
+                .max_capacity(options.snapshot_max_entries)
+                .time_to_live(options.snapshot_max_idle)
+                .build(),
             manifests: manifest_cache(options.manifest_size_limit),
             manifest_prefetch: options.manifest_prefetch,
             stream_files: options.stream_files,

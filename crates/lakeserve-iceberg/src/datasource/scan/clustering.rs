@@ -19,15 +19,18 @@ use crate::spec::{DataFile, TableMetadata, Transform};
 #[cfg(test)]
 mod tests;
 
-/// Enough depth to eliminate at least three of four file probes on a typical point
-/// lookup. Bound both work in the planner and state retained beyond the query.
-const MIN_DEPTH: usize = 4;
+/// At low depth, losing read parallelism can cost more than opening
+/// fewer files, even on point queries. Require a full merge fan-in.
+const MIN_DEPTH: usize = 8;
 /// One competing lookup might have to read every file of the group after
 /// a rewrite. Charge up to this many file opens against the evidence for it.
 const SAMPLE: usize = 16;
 /// Allow for sorting, encoding and writing the replacement. Charge at least one
 /// unit per row group or file-open cost of input, whichever is larger.
-const PROBES_PER_UNIT: usize = 64;
+const PROBES_PER_UNIT: usize = 256;
+/// A dense range can lose parallelism when only one file survives pruning.
+/// Prefer probes expected to fit into one default execution batch in total.
+const BATCH_ROWS: u64 = 8192;
 
 /// Weak references never keep a decoded manifest's data alive. Losing the sample
 /// to eviction or contention simply defers this optional work.
@@ -39,7 +42,7 @@ struct Sample {
     field: i32,
     files: Vec<Weak<DataFile>>,
     probes: usize,
-    regions: u64,
+    last_region: Option<u8>,
 }
 
 fn number(value: &PrimitiveLiteral) -> Option<i64> {
@@ -93,44 +96,47 @@ fn probe(predicates: &[(&Expr, Predicate)], field: i32) -> Option<(i64, i64)> {
 }
 
 impl Overlap {
+    /// Return true when the service should be able to find this snapshot.
+    /// Refresh the hint only once per block of qualifying observations.
     pub(super) fn observe(
         &self,
         scan: &IcebergScan,
         predicates: &[(&Expr, Predicate)],
         tasks: &[IcebergFileScanTask],
-    ) {
-        if predicates.is_empty()
-            || tasks.is_empty()
+    ) -> bool {
+        if tasks.is_empty()
             || scan.is_scoped()
             || scan.top_n.is_some()
             || scan.file_sample.is_some()
             || scan.copy_on_write_predicate.is_some()
         {
-            return;
+            return false;
         }
         let Some(metadata) = scan.metadata.upgrade() else {
-            return;
+            return false;
         };
         let Some(id) = leading_field(&metadata) else {
-            return;
+            return false;
         };
-        if !lakeserve_maintenance::is_maintained(&metadata.properties) {
-            return;
+        if !lakeserve_maintenance::is_maintained(&metadata.properties)
+            || metadata
+                .properties
+                .get(lakeserve_maintenance::RECLUSTER_PROPERTY)
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
+        {
+            return false;
         }
-        // An ordered merge can scatter the rows of a different column across
-        // every output. Discount a competing lookup that prunes well today.
-        if tasks.len() < MIN_DEPTH {
-            let competing = predicates.iter().any(|(_, predicate)| {
-                matches!(predicate, Predicate::Leaf { id: key, operation: Operation::Eq(_), .. } if *key != id)
-            });
-            if competing && let Ok(mut sample) = self.0.try_lock() {
-                sample.probes = sample.probes.saturating_sub(SAMPLE);
-            }
-            return;
-        }
+        // An ordered merge can scatter previously colocated rows across
+        // every output. Full scans and filters without a narrow leading
+        // key count against the rewrite, even if they prune well today.
         let Some((start, end)) = probe(predicates, id) else {
-            return;
+            self.discount();
+            return false;
         };
+        if tasks.len() < MIN_DEPTH {
+            return false;
+        }
+        let budget = BATCH_ROWS / tasks.len().min(SAMPLE) as u64;
         let mut selected = tasks
             .iter()
             .take(SAMPLE)
@@ -139,7 +145,12 @@ impl Overlap {
                 let (lo, hi) = bounds(file, id)?;
                 (lo < start
                     && end < hi
-                    && start.abs_diff(end) <= hi.abs_diff(lo) / 8
+                    && narrow(
+                        file.record_count,
+                        hi.abs_diff(lo),
+                        start.abs_diff(end),
+                        budget,
+                    )
                     && file.sort_order_id == metadata.default_sort_order_id
                     && file.partition_spec_id == metadata.default_spec_id
                     && task.delete_files() == 0
@@ -148,11 +159,12 @@ impl Overlap {
             })
             .peekable();
         let Some(first) = selected.peek().copied() else {
-            return;
+            self.discount();
+            return false;
         };
         let selected = selected.filter(|file| file.partition == first.partition);
         let Ok(mut sample) = self.0.try_lock() else {
-            return;
+            return false;
         };
         if sample.field != id
             || !sample
@@ -163,7 +175,7 @@ impl Overlap {
         {
             let files: Vec<_> = selected.map(Arc::downgrade).collect();
             if files.len() < MIN_DEPTH {
-                return;
+                return false;
             }
             *sample = Sample {
                 field: id,
@@ -171,24 +183,38 @@ impl Overlap {
                 ..Default::default()
             };
         }
-        // One hot value can occupy several entire outputs even after sorting.
-        // Remember the parts of the range looked up, never the query literals.
-        if let Some((lo, hi)) = bounds(first, id) {
-            let region = u128::from(start.abs_diff(lo)) * u128::from(u64::BITS)
-                / u128::from(hi.abs_diff(lo));
-            sample.regions |= 1 << region;
-            sample.probes = sample.probes.saturating_add(1);
+        // Repeating a hot key does not make it any cheaper to rewrite.
+        // Count transitions among 64 regions, never storing a query literal.
+        let Some((lo, hi)) = bounds(first, id) else {
+            return false;
+        };
+        let region = u128::from(start.abs_diff(lo)) * 64 / u128::from(hi.abs_diff(lo));
+        let region = Some(region as u8);
+        if sample.last_region == region {
+            return false;
+        }
+        sample.last_region = region;
+        sample.probes = sample.probes.saturating_add(1);
+        sample.probes.is_multiple_of(PROBES_PER_UNIT)
+    }
+
+    fn discount(&self) {
+        if let Ok(mut sample) = self.0.try_lock() {
+            sample.probes = sample.probes.saturating_sub(SAMPLE);
         }
     }
 }
 
+/// Estimate matches from the fraction of the inclusive key range covered.
+/// Use wide arithmetic even for signed bounds spanning the full i64 domain.
+fn narrow(rows: u64, span: u64, width: u64, budget: u64) -> bool {
+    width <= span / 8
+        && u128::from(rows) * (u128::from(width) + 1) <= u128::from(budget) * (u128::from(span) + 1)
+}
+
 impl Sample {
     fn select(&self, key: &SortedSnapshot, policy: &Policy) -> Option<Action> {
-        if policy.file_cost == 0
-            || self.field != key.field_id
-            || self.probes < PROBES_PER_UNIT
-            || self.regions.count_ones() < 2
-        {
+        if policy.file_cost == 0 || self.field != key.field_id || self.probes < PROBES_PER_UNIT {
             return None;
         }
         // A common point alone can join files that only barely overlap. Require
@@ -219,7 +245,10 @@ impl Sample {
             bytes += size;
             paths.push(file.file_path.clone());
             let opens = size.div_ceil(policy.file_cost);
+            // Compression can hide the work to decode, sort and encode
+            // many narrow rows. Charge at least one unit per four batches.
             units = units
+                .max(usize::try_from(file.record_count.div_ceil(BATCH_ROWS * 4)).ok()?)
                 .max(file.split_offsets.len())
                 .max(usize::try_from(opens).ok()?);
             if paths.len() >= policy.max_files_per_run {
@@ -233,7 +262,7 @@ impl Sample {
 
 /// Select at most one group of overlapping finished files on an idle snapshot.
 /// Call after all regular maintenance is caught up. Reads only the session cache.
-pub async fn recluster(
+pub fn recluster(
     ctx: &SessionContext,
     counts: &TableFileCounts,
     policy: &Policy,
@@ -244,9 +273,7 @@ pub async fn recluster(
         return None;
     }
     let cache = IcebergMetadataCache::of(ctx.state().config()).ok()?;
-    let snapshot = cache.snapshots.get(&key.manifest_list).await?;
-    if snapshot.has_delete_manifests() {
-        return None;
-    }
-    snapshot.overlap.0.try_lock().ok()?.select(key, policy)
+    let snapshot = cache.overlapping.get(&key.manifest_list)?.upgrade()?;
+    let action = snapshot.overlap.0.try_lock().ok()?.select(key, policy)?;
+    (!snapshot.has_delete_manifests()).then_some(action)
 }

@@ -36,7 +36,7 @@ fn sample(files: &[IcebergFileScanTask], probes: usize) -> Sample {
         field: 3,
         files: files.iter().map(|t| Arc::downgrade(&t.data_file)).collect(),
         probes,
-        regions: 3,
+        last_region: Some(3),
     }
 }
 
@@ -46,7 +46,7 @@ fn a_rewrite_needs_depth_repeated_probes_and_budget() -> serde_json::Result<()> 
         .map(|i| file(i, -10, 100))
         .collect::<Result<Vec<_>, _>>()?;
     let policy = Policy::default();
-    let run = sample(&tasks, 8192);
+    let run = sample(&tasks, 128 * PROBES_PER_UNIT);
     assert_eq!(
         run.select(&key(), &policy),
         Some(Action::Recluster {
@@ -58,26 +58,26 @@ fn a_rewrite_needs_depth_repeated_probes_and_budget() -> serde_json::Result<()> 
         run.select(
             &key(),
             &Policy {
-                max_files_per_run: 4,
-                ..policy.clone()
-            }
-        ),
-        Some(Action::Recluster {
-            paths: (0..4).map(|i| format!("test{i}")).collect(),
-            bytes: 2 << 30
-        })
-    );
-    assert_eq!(
-        run.select(
-            &key(),
-            &Policy {
-                max_bytes_per_run: (2 << 30) - 1,
+                max_files_per_run: 7,
                 ..policy.clone()
             }
         ),
         None
     );
-    assert_eq!(sample(&tasks, 8191).select(&key(), &policy), None);
+    assert_eq!(
+        run.select(
+            &key(),
+            &Policy {
+                max_bytes_per_run: (4 << 30) - 1,
+                ..policy.clone()
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        sample(&tasks, 128 * PROBES_PER_UNIT - 1).select(&key(), &policy),
+        None
+    );
     assert_eq!(
         run.select(
             &SortedSnapshot {
@@ -108,7 +108,7 @@ fn a_rewrite_needs_depth_repeated_probes_and_budget() -> serde_json::Result<()> 
         ),
         None
     );
-    tasks.truncate(3);
+    tasks.truncate(MIN_DEPTH - 1);
     assert_eq!(run.select(&key(), &policy), None);
     Ok(())
 }
@@ -117,15 +117,22 @@ fn a_rewrite_needs_depth_repeated_probes_and_budget() -> serde_json::Result<()> 
 fn marginal_intersections_and_shared_endpoints_do_not_pay_for_a_rewrite() -> serde_json::Result<()>
 {
     let p = Policy::default();
-    let mut tasks = (0..3)
+    let mut tasks = (0..7)
         .map(|i| file(i, i64::MIN, 10))
         .collect::<Result<Vec<_>, _>>()?;
-    tasks.push(file(3, 10, i64::MAX)?);
-    tasks.push(file(4, 9, 50)?);
-    tasks.push(file(5, -200, 100)?);
-    assert_eq!(sample(&tasks, 8192).select(&key(), &p), None);
-    tasks.push(file(6, i64::MIN, 2)?);
-    assert!(sample(&tasks, 8192).select(&key(), &p).is_some());
+    tasks.push(file(7, 10, i64::MAX)?);
+    tasks.push(file(8, 9, 50)?);
+    tasks.push(file(9, -200, 100)?);
+    assert_eq!(
+        sample(&tasks, 128 * PROBES_PER_UNIT).select(&key(), &p),
+        None
+    );
+    tasks.push(file(10, i64::MIN, 2)?);
+    assert!(
+        sample(&tasks, 128 * PROBES_PER_UNIT)
+            .select(&key(), &p)
+            .is_some()
+    );
     Ok(())
 }
 
@@ -144,13 +151,13 @@ fn observations_are_scoped_to_the_files_that_overlap_the_lookup()
     let mut meta = Arc::new(meta);
     let scan =
         IcebergScan::new_empty("file:///t", meta.schemas[0].clone(), vec![], 0)?.made_from(&meta);
-    let mut tasks = (0..4)
+    let mut tasks = (0..8)
         .map(|i| file(i, -10, 90))
         .collect::<Result<Vec<_>, _>>()?;
-    tasks.push(file(4, 0, 0)?);
-    tasks.push(file(5, 0, 1)?);
-    tasks.push(file(6, -1, 1)?);
-    Arc::make_mut(&mut tasks[6].data_file).upper_bounds.clear();
+    tasks.push(file(8, 0, 0)?);
+    tasks.push(file(9, 0, 1)?);
+    tasks.push(file(10, -1, 1)?);
+    Arc::make_mut(&mut tasks[10].data_file).upper_bounds.clear();
     let overlap = Overlap::default();
     let observe = |id, value, tasks: &[_]| {
         overlap.observe(
@@ -177,19 +184,32 @@ fn observations_are_scoped_to_the_files_that_overlap_the_lookup()
             .and_then(|s| s.select(&key(), &Policy::default()))
     };
     assert_eq!(action(), None);
-    for _ in 0..8192 {
+    for _ in 0..(128 * PROBES_PER_UNIT) {
         observe(3, 0, &tasks);
     }
     assert_eq!(action(), None, "one repeated value");
     observe(3, 10, &tasks);
+    assert_eq!(action(), None, "one outlier does not pay for a hot key");
+    for i in 2..(128 * PROBES_PER_UNIT) {
+        assert_eq!(
+            observe(3, (i % 2) as i64 * 10, &tasks),
+            (i + 1).is_multiple_of(PROBES_PER_UNIT)
+        );
+    }
     assert!(action().is_some());
     observe(2, 10, &tasks[..1]);
     assert_eq!(action(), None, "competing lookup");
-    for _ in 0..16 {
-        observe(3, 0, &tasks);
+    for i in 0..SAMPLE {
+        observe(3, (i % 2) as i64 * 10, &tasks);
     }
     assert!(action().is_some());
-    tasks[0] = file(7, -10, 90)?;
+    overlap.observe(&scan, &[], &tasks);
+    assert_eq!(action(), None, "full scan");
+    for i in 0..SAMPLE {
+        observe(3, (i % 2) as i64 * 10, &tasks);
+    }
+    assert!(action().is_some());
+    tasks[0] = file(11, -10, 90)?;
     observe(3, 0, &tasks);
     assert_eq!(action(), None);
     Arc::make_mut(&mut meta).sort_orders[0].fields[0].transform = Transform::Bucket(4);
@@ -222,7 +242,7 @@ fn only_conjunctive_bounded_ranges_on_the_leading_field_count() {
 
 #[test]
 fn a_single_file_with_many_groups_needs_more_evidence() -> serde_json::Result<()> {
-    let mut tasks = (0..4)
+    let mut tasks = (0..8)
         .map(|i| file(i, 0, 10000))
         .collect::<Result<Vec<_>, _>>()?;
     for t in &mut tasks {
@@ -234,9 +254,41 @@ fn a_single_file_with_many_groups_needs_more_evidence() -> serde_json::Result<()
         min_file_size: 1 << 20,
         ..Policy::default()
     };
-    assert_eq!(sample(&tasks, 127).select(&key(), &policy), None);
-    assert!(sample(&tasks, 128).select(&key(), &policy).is_some());
+    assert_eq!(
+        sample(&tasks, 2 * PROBES_PER_UNIT - 1).select(&key(), &policy),
+        None
+    );
+    assert!(
+        sample(&tasks, 2 * PROBES_PER_UNIT)
+            .select(&key(), &policy)
+            .is_some()
+    );
+    Arc::make_mut(&mut tasks[0].data_file).record_count = BATCH_ROWS * 16;
+    assert_eq!(
+        sample(&tasks, 2 * PROBES_PER_UNIT).select(&key(), &policy),
+        None
+    );
+    assert!(
+        sample(&tasks, 4 * PROBES_PER_UNIT)
+            .select(&key(), &policy)
+            .is_some()
+    );
+    Arc::make_mut(&mut tasks[0].data_file).record_count = 1000;
     Arc::make_mut(&mut tasks[0].data_file).file_size_in_bytes = 100;
-    assert_eq!(sample(&tasks, 128).select(&key(), &policy), None);
+    assert_eq!(
+        sample(&tasks, 2 * PROBES_PER_UNIT).select(&key(), &policy),
+        None
+    );
     Ok(())
+}
+
+#[test]
+fn ranges_count_only_when_the_estimated_result_fits_one_batch() {
+    let budget = BATCH_ROWS / 8;
+    assert!(narrow(131072, 131071, 20, budget));
+    assert!(!narrow(131072, 131071, 4096, budget));
+    assert!(!narrow(131072, 100, 0, budget));
+    assert!(!narrow(32, 128, 17, budget));
+    assert!(narrow(u64::MAX, u64::MAX, 0, budget));
+    assert!(!narrow(u64::MAX, u64::MAX, u64::MAX, budget));
 }

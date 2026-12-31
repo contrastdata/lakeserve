@@ -9,6 +9,8 @@ use serde::Serialize;
 /// The table property that says Lakeserve maintains the table: `true` to maintain it. It is set
 /// when the table is created, and only tables that set it are maintained or pushed back on.
 pub const MAINTAINED_PROPERTY: &str = "lakeserve.maintenance.enabled";
+/// Opt out of workload-driven rewrites without turning off compaction.
+pub const RECLUSTER_PROPERTY: &str = "lakeserve.maintenance.recluster";
 /// Iceberg's target size of the data files of a table.
 pub const TARGET_FILE_SIZE: &str = "write.target-file-size-bytes";
 /// Iceberg's age past which a snapshot expires.
@@ -170,8 +172,12 @@ impl Policy {
         }
         set(&mut self.min_file_size, own("min-file-size-bytes"));
         self.min_file_size = self.min_file_size.min(self.target_file_size - 1);
-        if let Some(enabled) = own("recluster") {
-            self.recluster = !enabled.eq_ignore_ascii_case("false");
+        if let Some(enabled) = get(RECLUSTER_PROPERTY) {
+            if enabled.eq_ignore_ascii_case("false") {
+                self.recluster = false;
+            } else if enabled.eq_ignore_ascii_case("true") {
+                self.recluster = true;
+            }
         }
         set(&mut self.max_files_per_run, own("max-files-per-compaction"));
         self.max_files_per_run = self.max_files_per_run.max(2);

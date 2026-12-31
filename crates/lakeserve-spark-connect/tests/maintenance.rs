@@ -1353,7 +1353,7 @@ async fn selective_reads_of_overlapping_finished_files_converge() {
     server
         .sql("ALTER TABLE local.default.t WRITE ORDERED BY k")
         .await;
-    for i in 0..4 {
+    for i in 0..8 {
         server
             .sql(&format!(
                 "INSERT INTO local.default.t SELECT id, id + {} FROM range(16384)",
@@ -1362,7 +1362,7 @@ async fn selective_reads_of_overlapping_finished_files_converge() {
             .await;
     }
     let files = server.data_files("t").await;
-    assert_eq!(files.len(), 4);
+    assert_eq!(files.len(), 8);
     let size = files
         .iter()
         .map(|p| std::fs::metadata(local_path(p)).unwrap().len())
@@ -1376,32 +1376,28 @@ async fn selective_reads_of_overlapping_finished_files_converge() {
         .get_or_create_session_context("counts".into(), "test".into())
         .await
         .unwrap();
-    let due = |c: Arc<TableFileCounts>| {
-        let ctx = &ctx;
-        async move {
-            lakeserve_iceberg::file_counts::recluster(
-                ctx,
-                &c,
-                &Policy::for_table(&c.properties),
-                i64::MAX,
-            )
-            .await
-        }
+    let due = |c: &TableFileCounts| {
+        lakeserve_iceberg::file_counts::recluster(
+            &ctx,
+            c,
+            &Policy::for_table(&c.properties),
+            i64::MAX,
+        )
     };
     let lookup = |j: i64| {
         let server = &server;
         async move {
-            let k = j * 151 + 2;
+            let k = (j * 797) % 16380 + 2;
             let sql = format!("SELECT sum(x) FROM local.default.t WHERE k = {k}");
-            assert_eq!(server.rows(&sql).await, [(4 * k + 6 * 16384).to_string()]);
+            assert_eq!(server.rows(&sql).await, [(8 * k + 28 * 16384).to_string()]);
         }
     };
     lookup(0).await;
-    assert!(due(Arc::clone(&counts)).await.is_none());
-    for j in 1..80 {
+    assert!(due(&counts).is_none());
+    for j in 1..300 {
         lookup(j).await;
     }
-    assert!(due(counts).await.is_some());
+    assert!(due(&counts).is_some());
     let service = server.service();
     assert!(
         eventually(|| async { server.data_files("t").await != files }).await,
@@ -1410,15 +1406,15 @@ async fn selective_reads_of_overlapping_finished_files_converge() {
     );
     service.shutdown().await;
     let after = server.counts("t").await;
-    for j in 0..80 {
+    for j in 0..300 {
         lookup(j).await;
     }
-    assert!(due(after).await.is_none());
+    assert!(due(&after).is_none());
     assert_eq!(
         server
             .rows("SELECT count(*), count(DISTINCT x), sum(k) FROM local.default.t")
             .await,
-        [format!("65536|65536|{}", 4_i64 * 16383 * 16384 / 2)]
+        [format!("131072|131072|{}", 8_i64 * 16383 * 16384 / 2)]
     );
     server.stop().await;
 }

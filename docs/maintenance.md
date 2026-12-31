@@ -166,16 +166,26 @@ The scan planner observes point and narrow range predicates on the first field
 of the declared sort order. It uses identity transforms with integer or temporal
 bounds. A range must be inside each file's bounds and span at most an eighth of
 its interval. The planner samples up to 16 candidate files and remembers one
-group per cached snapshot. At least four finished Parquet files in the current
+group per cached snapshot. At least eight finished Parquet files in the current
 spec and sort order must share at least half their combined key span.
 
-A single hot value is insufficient. Lookups must reach more than one part of
-the interval. Each group needs at least 64 qualifying plans per row group or
+The planner estimates matches from the fraction of each key interval covered.
+It counts only lookups expected to fit in one default execution batch (8,192
+rows) across the sample. This protects parallel reads of broader ranges. The
+estimate assumes uniform keys, so skew can still make a lookup expensive.
+
+Only a move to a different part of the key interval counts after the first
+lookup. The planner distinguishes 64 regions and stores no query literals.
+It requires 256 qualifying plans per row group, 32,768 rows or
 `file-cost-bytes` of file size, using the largest of those counts across the
-inputs. A zero file cost disables reclustering. A lookup on another column that selects fewer than four files discounts
-16 plans. These are planning observations, so plan reuse and streaming scans can
-leave some reads uncounted. Snapshot changes and cache eviction discard the
-observations. Full scans alone never trigger a rewrite.
+inputs. A zero file cost disables reclustering. Full scans and competing
+filters discount 16 plans each. The cost estimate assumes a similar read mix
+will continue. It cannot guarantee that the rewrite will pay for itself.
+
+Plan reuse and streaming scans can leave some reads uncounted. Observations
+belong to the cached snapshot. A new snapshot starts without them, and cache
+eviction can discard them. The service does not keep snapshots alive to check
+for overlap.
 
 Set `lakeserve.maintenance.recluster` to `false` to keep size-based compaction
 without this extra work.
