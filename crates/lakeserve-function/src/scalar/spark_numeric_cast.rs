@@ -19,12 +19,13 @@ use arrow::array::{
 };
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
-    DataType, Decimal128Type, Decimal256Type, DecimalType, Float32Type, Float64Type, Int8Type,
-    Int16Type, Int32Type, Int64Type, i256,
+    DataType, Decimal128Type, Decimal256Type, DecimalType, Field, Float32Type, Float64Type,
+    Int8Type, Int16Type, Int32Type, Int64Type, i256,
 };
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err};
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 
-use crate::scalar::spark_cast::{SparkCastMode, sql_name};
+use crate::scalar::spark_cast::SparkCastMode;
 use crate::scalar::spark_string_to_decimal::decimal_from_f64;
 
 /// Whether Spark's cast of a number of type `from` to `to` differs from Arrow's: to an integer type
@@ -74,7 +75,7 @@ fn integer_cast_can_overflow(from: &DataType, to: &DataType) -> bool {
     }
 }
 
-fn decimal_cast_can_overflow(from: &DataType, precision: u8, scale: i8) -> bool {
+pub(super) fn decimal_cast_can_overflow(from: &DataType, precision: u8, scale: i8) -> bool {
     let integer_digits = i16::from(precision) - i16::from(scale);
     match from {
         DataType::Decimal128(from_precision, from_scale)
@@ -560,18 +561,31 @@ pub(super) fn cast(
     }
 }
 
-/// Spark's error for the number in `row` of `input` that does not fit the type `to`.
-pub(super) fn overflow_error(input: &ArrayRef, row: usize, to: &DataType) -> DataFusionError {
-    match to {
+/// Spark's error for the value in `row` of `input` that does not fit the type of `to`.
+pub(super) fn overflow_error(
+    input: &ArrayRef,
+    row: usize,
+    from: &Field,
+    to: &Field,
+) -> DataFusionError {
+    let float = match input.data_type() {
+        DataType::Float32 => f64::from(input.as_primitive::<Float32Type>().value(row)),
+        DataType::Float64 => input.as_primitive::<Float64Type>().value(row),
+        _ => 0.0,
+    };
+    let (from_type, to_type) = (spark_sql_type(from), spark_sql_type(to));
+    match to.data_type() {
         DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => exec_datafusion_err!(
             "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]  {} cannot be represented as Decimal({p}, {s}). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
             plain_value(input, row)
         ),
+        DataType::Timestamp(..) if !float.is_finite() => exec_datafusion_err!(
+            "[CAST_INVALID_INPUT] The value {} of the type \"{from_type}\" cannot be cast to \"{to_type}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead.",
+            spark_value(input, row)
+        ),
         _ => exec_datafusion_err!(
-            "[CAST_OVERFLOW] The value {} of the type \"{}\" cannot be cast to \"{}\" due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
-            spark_value(input, row),
-            sql_name(input.data_type()),
-            sql_name(to)
+            "[CAST_OVERFLOW] The value {} of the type \"{from_type}\" cannot be cast to \"{to_type}\" due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
+            spark_value(input, row)
         ),
     }
 }

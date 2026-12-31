@@ -15,6 +15,7 @@ use lakeserve_function::scalar::array::spark_array_transform::SparkArrayTransfor
 use lakeserve_function::scalar::map::spark_transform_keys::SparkTransformKeys;
 use lakeserve_function::scalar::map::spark_transform_values::SparkTransformValues;
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
+use lakeserve_function::scalar::spark_cast::SparkCastMode;
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 use lakeserve_function::scalar::struct_function::StructFunction;
 
@@ -77,7 +78,7 @@ impl PlanResolver<'_> {
         } else if is_variant_storage_type(&source) && is_variant_storage_type(target) {
             cast(expr.clone(), target.clone())
         } else if policy == StoreAssignmentPolicy::Legacy {
-            self.cast_value(expr.clone(), target.clone(), None, false, false, schema)?
+            self.cast_value(expr.clone(), column, SparkCastMode::Legacy, schema)?
         } else {
             self.check_store_assignment(&source, target, fields, table, path)?;
             if is_nested_type(&source) && is_nested_type(target) {
@@ -87,8 +88,7 @@ impl PlanResolver<'_> {
                 && is_numeric_type(target)
                 && !strict_store_assignment_compatible(&source, target)
             {
-                let value =
-                    self.cast_value(expr.clone(), target.clone(), None, true, true, schema)?;
+                let value = self.cast_value(expr.clone(), column, SparkCastMode::Null, schema)?;
                 let message = format!(
                     "[CAST_OVERFLOW_IN_TABLE_INSERT] Fail to assign a value of {} type to the {} \
                      type column or variable {} due to an overflow. Use `try_cast` on the input \
@@ -103,7 +103,7 @@ impl PlanResolver<'_> {
                 )
                 .otherwise(value)?
             } else {
-                self.cast_value(expr.clone(), target.clone(), None, false, true, schema)?
+                self.cast_value(expr.clone(), column, SparkCastMode::Fail, schema)?
             }
         };
         if column.is_nullable() || !value.nullable(schema)? {

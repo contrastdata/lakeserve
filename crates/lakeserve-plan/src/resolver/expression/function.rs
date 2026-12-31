@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field};
 use datafusion_common::DFSchemaRef;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::registry::FunctionRegistry;
@@ -14,6 +14,7 @@ use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::explode::{Explode, ExplodeKind};
 use lakeserve_function::scalar::multi_expr::MultiExpr;
+use lakeserve_function::scalar::spark_cast::SparkCastMode;
 use lakeserve_function::scalar::vector::norm::VectorNorm;
 
 use crate::error::{PlanError, PlanResult};
@@ -139,12 +140,10 @@ impl PlanResolver<'_> {
                 return Err(PlanError::invalid("invalid scalar function clause"));
             }
             let cast_to_type = self.resolve_data_type(&cast_to_type, state)?;
-            let expr = self.cast_value(
+            let expr = self.cast_explicitly(
                 arguments.one()?,
-                cast_to_type,
-                None,
-                false,
-                self.config.ansi_mode,
+                &Field::new("value", cast_to_type, true),
+                SparkCastMode::new(self.config.ansi_mode),
                 schema,
             )?;
             // Spark names the column after the argument.
