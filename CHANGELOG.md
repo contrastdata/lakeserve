@@ -747,6 +747,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Short queries that run again and again start sooner. The server keeps the scan it makes of a
+  table's current snapshot until the next commit, instead of converting the table's schema again
+  for every query, and looks for repeated parts only in plans where two parts read the same
+  tables.
+
 - A query on a server short of memory spills less where it groups by several columns and the
   values of a text column repeat, such as a product's name in a report by product, store and day.
   Once its memory runs out, equal texts of the groups are held once. TPC-DS q67 at scale 10 takes

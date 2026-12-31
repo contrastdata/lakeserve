@@ -28,8 +28,10 @@
 //! rows that the node that fills it drops anyway, and the rows of the other copy are computed
 //! once for both.
 
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{Debug, Formatter};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -40,7 +42,7 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource};
+use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder, FileSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -84,7 +86,7 @@ pub fn share_subplans(
     remote: &Remote<'_>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let reuse = &LakeserveOptions::of(options)?.reuse;
-    if !reuse.shared_subplans || !may_hold_copies(&plan)? {
+    if !reuse.shared_subplans || !may_hold_copies(&plan) {
         return Ok(plan);
     }
     let fingerprints = plan_in_query_fingerprints(plan.as_ref(), &kept_salt(options));
@@ -131,7 +133,7 @@ pub fn repeated_parts(
     remote: &Remote<'_>,
 ) -> Result<HashMap<usize, Fingerprint>> {
     let reuse = &LakeserveOptions::of(options)?.reuse;
-    if !reuse.shared_subplans || !may_hold_copies(plan)? {
+    if !reuse.shared_subplans || !may_hold_copies(plan) {
         return Ok(HashMap::new());
     }
     let fingerprints = plan_in_query_fingerprints(plan.as_ref(), &kept_salt(options));
@@ -492,33 +494,78 @@ fn unfiltered(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     .map(|transformed| transformed.data)
 }
 
-/// Whether `plan` may hold two copies of a part: some node of it has two inputs that both
-/// compute. Two copies are apart, each under another input of the node where their paths to the
-/// root meet, and a part that is shared computes. Most plans have no such node: a query of one
-/// table, or a join of tables' rows as they are read. They are told apart by this walk, and
-/// spared the fingerprints of their nodes and the salt of their session's options, which would be
-/// a large part of a short query's planning.
-fn may_hold_copies(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
-    plan.exists(|node| {
-        let mut computing = 0;
-        for input in node.children() {
-            if computes(input)? {
-                computing += 1;
-            }
+/// Whether `plan` may hold two copies of a part: two parts that compute, neither under the other,
+/// read the same tables in the same order.
+///
+/// Copies have the same fingerprint, which a node passes on from its only input or makes of those
+/// of its inputs in their order, down to the leaves, whose [`Leaf`]s are then the same. Most plans
+/// have no two such parts: this walk tells them apart, and spares them the fingerprints of their
+/// nodes and the salt of their session's options, which would be a large part of a short query's
+/// planning.
+fn may_hold_copies(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    /// Adds the leaves under `node` to `leaves`, and to `parts` the range of them that each node
+    /// that computes reads; returns whether `node` does. Nodes that read the same range are one
+    /// above the other, and come one after the other.
+    fn walk<'a>(
+        node: &'a Arc<dyn ExecutionPlan>,
+        leaves: &mut Vec<Leaf<'a>>,
+        parts: &mut Vec<Range<usize>>,
+    ) -> bool {
+        let start = leaves.len();
+        let children = node.children();
+        if children.is_empty() {
+            leaves.push(leaf(node));
         }
-        Ok(computing >= 2)
-    })
+        let mut computes = computes_itself(node);
+        for child in children {
+            computes |= walk(child, leaves, parts);
+        }
+        let read = start..leaves.len();
+        if computes && parts.last() != Some(&read) {
+            parts.push(read);
+        }
+        computes
+    }
+    let (mut leaves, mut parts) = (vec![], vec![]);
+    walk(plan, &mut leaves, &mut parts);
+    let mut seen = HashSet::with_capacity(parts.len());
+    parts.into_iter().any(|read| !seen.insert(leaves.get(read)))
+}
+
+/// What two leaves with the same fingerprint have in common, that takes no time to tell: their
+/// kind, how many columns they return and, of a scan of files, how many its table has and the
+/// name of the first.
+type Leaf<'a> = (TypeId, usize, usize, &'a str);
+
+fn leaf(node: &Arc<dyn ExecutionPlan>) -> Leaf<'_> {
+    // The node itself, as its fingerprint tells it, and not one that passes for a node it wraps.
+    let any = node.as_ref() as &dyn Any;
+    let table = any
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+        .map(|scan| scan.file_source().table_schema().table_schema().fields());
+    (
+        any.type_id(),
+        node.schema().fields().len(),
+        table.map_or(0, |fields| fields.len()),
+        table
+            .and_then(|fields| fields.first())
+            .map_or("", |field| field.name()),
+    )
 }
 
 /// Whether `plan` does more than read and arrange the rows of files: it joins, aggregates or
 /// windows them.
 fn computes(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
-    plan.exists(|node| {
-        Ok(node.children().len() > 1
-            || node.is::<AggregateExec>()
-            || node.is::<WindowAggExec>()
-            || node.is::<BoundedWindowAggExec>())
-    })
+    plan.exists(|node| Ok(computes_itself(node)))
+}
+
+/// Whether `node` joins, aggregates or windows the rows of its inputs, whatever they do.
+fn computes_itself(node: &Arc<dyn ExecutionPlan>) -> bool {
+    node.children().len() > 1
+        || node.is::<AggregateExec>()
+        || node.is::<WindowAggExec>()
+        || node.is::<BoundedWindowAggExec>()
 }
 
 /// Logs the parts of `plan` that look alike, by their nodes' names and expressions, and that
@@ -1154,14 +1201,16 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use datafusion::arrow::array::AsArray;
-    use datafusion::arrow::datatypes::Int64Type;
+    use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use datafusion::execution::TaskContext;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{BinaryExpr, col, lit};
     use datafusion::physical_expr::{Partitioning, PhysicalExpr};
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::common::collect;
     use datafusion::physical_plan::displayable;
+    use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::union::UnionExec;
     use datafusion::prelude::SessionConfig;
@@ -1588,19 +1637,36 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plan_with_two_inputs_that_compute_may_hold_copies() {
+    fn only_a_plan_with_two_parts_that_read_the_same_tables_may_hold_copies() {
         let source = || Arc::new(Source::new(Some(1), ROWS)) as Arc<dyn ExecutionPlan>;
+        let union = |inputs| UnionExec::try_new(inputs).unwrap();
         // One table, grouped or not; two tables as they are read; a part beside a table.
-        assert!(!may_hold_copies(&source()).unwrap());
-        assert!(!may_hold_copies(&grouped(grouped(source()))).unwrap());
-        let tables = UnionExec::try_new(vec![source(), source()]).unwrap();
-        assert!(!may_hold_copies(&tables).unwrap());
-        let beside = UnionExec::try_new(vec![grouped(source()), source()]).unwrap();
-        assert!(!may_hold_copies(&beside).unwrap());
-        // Two parts, at any depth, and under nodes above them.
-        assert!(may_hold_copies(&twice(Some(1)).0).unwrap());
-        let deep = UnionExec::try_new(vec![grouped(tables), grouped(grouped(source()))]).unwrap();
-        assert!(may_hold_copies(&grouped(deep)).unwrap());
+        assert!(!may_hold_copies(&source()));
+        assert!(!may_hold_copies(&grouped(grouped(source()))));
+        let tables = union(vec![source(), source()]);
+        assert!(!may_hold_copies(&tables));
+        assert!(!may_hold_copies(&union(vec![grouped(source()), source()])));
+        // Two parts, of one table and of two, and of one that has another column.
+        let deep = union(vec![
+            grouped(Arc::clone(&tables)),
+            grouped(grouped(source())),
+        ]);
+        assert!(!may_hold_copies(&grouped(deep)));
+        let wider = Schema::new(vec![
+            Field::new("v", DataType::Int64, false),
+            Field::new("w", DataType::Int64, false),
+        ]);
+        let wider = Arc::new(EmptyExec::new(Arc::new(wider)));
+        let narrower = Arc::new(EmptyExec::new(schema()));
+        assert!(!may_hold_copies(&union(vec![
+            grouped(wider),
+            grouped(narrower),
+        ])));
+        // Two copies, side by side, and at other depths, under nodes that lay their rows out.
+        assert!(may_hold_copies(&twice(Some(1)).0));
+        let copy: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(grouped(source())));
+        let deep = union(vec![grouped(source()), grouped(union(vec![tables, copy]))]);
+        assert!(may_hold_copies(&grouped(deep)));
     }
 
     #[tokio::test]

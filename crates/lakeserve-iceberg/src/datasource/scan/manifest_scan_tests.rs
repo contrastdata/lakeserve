@@ -72,7 +72,7 @@ async fn fixture_listing(
     let discarded = parquet(-1)?;
     for m in 0..manifests {
         let meta = ManifestMetadata::new(
-            Arc::new(scan.schema.clone()),
+            Arc::clone(&scan.schema),
             0,
             PartitionSpec::unpartitioned_spec(),
             FormatVersion::V2,
