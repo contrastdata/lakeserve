@@ -746,6 +746,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the query waited: about 0.4 seconds on a server with 20 GiB, for queries that take 0.15.
 - A server that runs short of memory gets back the empty memory that its idle threads kept, rather
   than count it against queries. On workers with 2 GiB, large joins and aggregates spill less.
+- A repeated query over an Iceberg table with filters on two or more columns that it does not return
+  finds its join order again. The columns came in another order from run to run, so that the server
+  searched for the same join order once for each: 55 ms for TPC-DS query 64.
 - An allocation starts to load the free block that the next one takes, which it otherwise waits for.
   TPC-DS at scale 10 uses 1.4% less CPU.
 - Scans, joins and aggregates over columns with NULLs, and joins on integer keys, use less CPU.

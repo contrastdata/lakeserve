@@ -954,6 +954,40 @@ async fn an_aggregate_that_only_groups_reads_each_constant_once() -> Result<()> 
 }
 
 #[test]
+fn a_scan_reads_the_columns_of_its_filters_in_one_order() -> Result<()> {
+    use datafusion::logical_expr::col;
+
+    let fields = (0..8).map(|id| {
+        let int = Type::Primitive(PrimitiveType::Int);
+        Arc::new(NestedField::optional(id + 1, format!("c{id}"), int))
+    });
+    let schema = Schema::builder()
+        .with_schema_id(0)
+        .with_fields(fields)
+        .build()
+        .map_err(|error| datafusion_common::plan_datafusion_err!("{error}"))?;
+    let scan = IcebergScan::new_empty(
+        "file:///tmp/filter_columns/".to_string(),
+        schema,
+        vec![PartitionSpec::unpartitioned_spec()],
+        0,
+    )?;
+    let filters = [
+        col("c7").gt(col("c1")).and(col("c4").gt(col("c2"))),
+        col("c5").gt(col("c0")),
+    ];
+    // Any order would do, but another one each time is another plan each time.
+    for _ in 0..16 {
+        assert_eq!(
+            scan.expanded_projection(Some(&vec![6, 2]), &filters),
+            Some(vec![6, 2, 0, 1, 4, 5, 7])
+        );
+    }
+    assert_eq!(scan.expanded_projection(None, &filters), None);
+    Ok(())
+}
+
+#[test]
 fn statistics_are_built_only_for_the_columns_asked_for() -> Result<()> {
     let (read_scan, file) = statistics_fixture("statistics")?;
     let stats = read_scan.create_file_statistics(&file, &StatisticsColumns::of(2, &[0]));

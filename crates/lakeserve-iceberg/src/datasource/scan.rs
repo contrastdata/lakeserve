@@ -12,7 +12,7 @@
 
 use std::borrow::Borrow;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::sync::{Arc, Weak};
 
 use datafusion::arrow::array::{Array, BooleanArray};
@@ -1243,26 +1243,22 @@ impl IcebergScan {
         )
     }
 
+    /// The columns of `projection`, then those that only `filters` read, in the table's order: the
+    /// same scan has the same plan each time, by whose text join orders are found again.
     fn expanded_projection(
         &self,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
     ) -> Option<Vec<usize>> {
-        if let Some(used) = projection {
-            let mut cols: Vec<usize> = used.clone();
-            if let Some(expr) = conjunction(filters.iter().cloned()) {
-                for c in expr.column_refs() {
-                    if let Ok(idx) = self.arrow_schema.index_of(c.name.as_str())
-                        && !cols.contains(&idx)
-                    {
-                        cols.push(idx);
-                    }
-                }
-            }
-            Some(cols)
-        } else {
-            None
-        }
+        let mut columns = projection?.clone();
+        let filtered: BTreeSet<usize> = filters
+            .iter()
+            .flat_map(|filter| filter.column_refs())
+            .filter_map(|column| self.arrow_schema.index_of(&column.name).ok())
+            .filter(|index| !columns.contains(index))
+            .collect();
+        columns.extend(filtered);
+        Some(columns)
     }
 
     /// Aggregate table-level statistics from a list of Iceberg data files, for `columns`
