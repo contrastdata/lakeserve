@@ -15,7 +15,7 @@ import time
 
 import coldio
 
-RUNS = 30
+RUNS = 15
 
 
 class Names:
@@ -42,6 +42,8 @@ def main():
     lines = [q.strip().rstrip(";") for q in coldio.workloads.clickbench() if q.strip()]
     home = os.path.abspath("wide")
     os.makedirs(home)
+    # `perf script` then looks for no symbols, which takes it minutes with this binary.
+    os.makedirs("none")
     server = coldio.Server(binary, home, "8", False)
     names = [c["name"] for c in coldio.ask(f"SELECT * FROM parquet.`{data}/*.parquet` LIMIT 1")["columns"]]
     kinds = {"EventTime": "timestamp_seconds(EventTime) AS EventTime", "EventDate": "date_add(DATE '1970-01-01', CAST(EventDate AS INT)) AS EventDate"}
@@ -71,7 +73,9 @@ def main():
                 maps = [x.split()[0].split("-") for x in coldio.sh(f"sudo cat /proc/{server.pid}/maps").splitlines() if x.rstrip().endswith(binary)]
                 base, top = min(int(a, 16) for a, _ in maps), max(int(b, 16) for _, b in maps)
                 server.stop()
-                text = subprocess.run("sudo perf script -F comm,tid,time,ip -i perf.data 2>/dev/null", shell=True, capture_output=True, text=True, timeout=600).stdout
+                text = subprocess.run("sudo perf script --no-inline --symfs none -F comm,tid,time,ip -i perf.data 2>/dev/null", shell=True, capture_output=True, text=True, timeout=600).stdout
+                if i == 0:
+                    print("samples", text.count("\n\n"), text[:300], flush=True)
                 seen = {}
                 for sample in text.split("\n\n"):
                     rows = sample.strip().split("\n")
