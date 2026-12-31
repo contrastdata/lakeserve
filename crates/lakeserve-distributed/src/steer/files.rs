@@ -175,7 +175,11 @@ mod tests {
         );
         let whole = PartitionedFile::new("t/b.parquet", 1000);
         assert_eq!(PieceKey::of(&whole).end, 1000);
-        let part = file.clone().with_extension(ScanPart { index: 1, of: 3 });
+        let part = file.clone().with_extension(ScanPart {
+            index: 1,
+            of: 3,
+            together: true,
+        });
         assert_eq!(part_of(&part), Some((PieceKey::of(&file), 3)));
         assert_eq!(part_of(&file), None);
         assert_eq!(cost(&file), 300);

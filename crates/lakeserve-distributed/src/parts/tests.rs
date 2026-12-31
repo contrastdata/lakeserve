@@ -465,11 +465,24 @@ async fn parts_of_large_ranges_read_each_row_once() {
         FileGroup::new(ranges[..3].to_vec()),
         FileGroup::new(ranges[3..].to_vec()),
     ];
-    for (cores, partitions) in [(2, 2), (4, 4)] {
-        let config =
-            FileScanConfigBuilder::new(url.clone(), Arc::new(ParquetSource::new(batch.schema())))
-                .with_file_groups(groups.clone())
-                .build();
+    // A dynamic filter, here one that keeps every row, may come to rule parts out.
+    let every_row: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("a", 0)),
+        Operator::GtEq,
+        Arc::new(Literal::new(ScalarValue::Int32(Some(0)))),
+    ));
+    let every_row: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::new(Column::new("a", 0))],
+        every_row,
+    ));
+    for (cores, partitions, dynamic) in [(2, 2, false), (4, 4, false), (4, 4, true)] {
+        let mut source = ParquetSource::new(batch.schema());
+        if dynamic {
+            source = source.with_predicate(Arc::clone(&every_row));
+        }
+        let config = FileScanConfigBuilder::new(url.clone(), Arc::new(source))
+            .with_file_groups(groups.clone())
+            .build();
         let scan = scans_in_parts(
             &ctx.runtime_env(),
             DataSourceExec::from_data_source(config),
@@ -490,6 +503,7 @@ async fn parts_of_large_ranges_read_each_row_once() {
             .collect::<Vec<_>>();
         assert!(in_parts.len() > 1, "{in_parts:?}");
         assert!(in_parts.iter().all(|part| part.of == in_parts.len()));
+        assert!(in_parts.iter().all(|part| part.together != dynamic));
         let mut values: Vec<i32> = collect_partitioned(scan, Arc::clone(&ctx))
             .await
             .unwrap()

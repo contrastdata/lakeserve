@@ -754,6 +754,65 @@ async fn long_lists_are_ranges_if_their_rows_are_clustered_and_bitmaps_if_not() 
 }
 
 #[tokio::test]
+async fn matches_among_few_candidates_are_those_of_the_whole_list() {
+    let meta = inverted_object();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let rows = 60_000;
+    // "common" is in two rows of three up to row 50,000, but not in a stretch before.
+    let holds =
+        |row: usize| !row.is_multiple_of(3) && row < 50_000 && !(20_000..30_000).contains(&row);
+    let values: Vec<_> = (0..rows)
+        .map(|row| holds(row).then_some("common"))
+        .collect();
+    let bytes = inverted_index(&meta, 2, Analyzer::Text, &values);
+    let path = sidecar_path(&meta.location).unwrap();
+    store.put(&path, bytes.into()).await.unwrap();
+    let last = (0..rows).rfind(|&row| holds(row)).unwrap();
+    let few: [Vec<usize>; 8] = [
+        vec![0],
+        vec![0, 1, 4, 127, 128, 129, 130, 191, 192, 193],
+        (0..45).map(|i| i * 1_103).collect(),
+        (19_990..20_010)
+            .chain(25_000..25_001)
+            .chain(29_995..30_005)
+            .collect(),
+        vec![last],
+        (last - 3..last + 9).chain(rows - 1..rows).collect(),
+        vec![rows - 1],
+        // Too many to look for one by one.
+        (10..rows - 10).collect(),
+    ];
+    for among in few {
+        let runs = among.iter().map(|&row| row..row + 1);
+        let candidates = RowSelection::from_consecutive_ranges(runs, rows);
+        let mut mask = vec![false; rows];
+        among.iter().for_each(|&row| mask[row] = true);
+        let mask = RowSelection::from_boolean_buffer(mask.into());
+        for candidates in [candidates, mask] {
+            let lookup = inverted::Lookup::phrase("common", 16).unwrap();
+            let url = ObjectStoreUrl::local_filesystem();
+            let cache = index_cache(0);
+            let hits = probe(&store, &url, &meta, rows as u64, 2, &lookup, &cache)
+                .await
+                .unwrap();
+            let bound = hits.count().unwrap();
+            let found = inverted::Matches::union(vec![hits], bound, Some(&candidates))
+                .await
+                .unwrap();
+            assert_eq!(found.total_row_count(), rows);
+            let mut at = 0;
+            let mut selected = vec![];
+            for run in candidates.intersection(&found).iter() {
+                selected.extend((at..at + run.row_count).filter(|_| !run.skip));
+                at += run.row_count;
+            }
+            let expected = among.iter().copied().filter(|&row| holds(row));
+            assert!(selected.into_iter().eq(expected), "{} rows", among.len());
+        }
+    }
+}
+
+#[tokio::test]
 async fn cached_phrase_masks_preserve_word_order_and_repetitions() {
     use super::inverted::Lookup;
     use super::reader::Block;
@@ -1088,13 +1147,13 @@ async fn necessary_alternatives_share_one_wave_without_counting_a_row_twice() {
             }
             store.delete(&path).await.unwrap();
             let bound = short_circuit.iter().map(|hit| hit.count().unwrap()).sum();
-            let all = inverted::Matches::union(short_circuit, bound)
+            let all = inverted::Matches::union(short_circuit, bound, None)
                 .await
                 .unwrap();
             assert_eq!(all.row_count(), rows);
         }
         let start = tokio::time::Instant::now();
-        let result = inverted::Matches::union(terms, bound).await;
+        let result = inverted::Matches::union(terms, bound, None).await;
         if damage {
             assert!(result.is_none());
             continue;
