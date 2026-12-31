@@ -1033,7 +1033,7 @@ impl Matches {
             .clamp(32, 4096);
         let decode = visit_postings(&self.reader.reader, &info, self.rows, |docs| {
             if let Some(bits) = &mut mask {
-                bits.set(docs);
+                bits.append(docs);
                 return;
             }
             for (i, &doc) in docs.iter().enumerate() {
@@ -1047,7 +1047,7 @@ impl Matches {
                     for run in std::mem::take(&mut ranges) {
                         bits.set_run(run);
                     }
-                    bits.set(&docs[i..]);
+                    bits.append(&docs[i..]);
                     mask = Some(bits);
                     return;
                 } else {
@@ -1139,6 +1139,32 @@ impl RowBits {
         }
     }
 
+    /// As [`Self::set`], for `docs` after every row set before.
+    fn append(&mut self, docs: &[u32]) {
+        let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {
+            return;
+        };
+        if (last - first) as usize == docs.len() - 1 {
+            return self.set_run(first as usize..last as usize + 1);
+        }
+        let base = (first / 64) as usize;
+        let words = &mut self.words[base..=(last / 64) as usize];
+        // The words after the current one are still zero, so none has to be read. Adding to a
+        // word in memory would wait for the write of the row before, often to the same word.
+        let mut word = words[0];
+        let mut at = 0;
+        for &doc in docs {
+            let next = (doc / 64) as usize - base;
+            // Without a branch, as rows share a word unpredictably.
+            word &= u64::from(next == at).wrapping_neg();
+            word |= 1 << (doc % 64);
+            at = next;
+            if let Some(slot) = words.get_mut(next) {
+                *slot = word;
+            }
+        }
+    }
+
     fn finish(self) -> BooleanBuffer {
         BooleanBuffer::new(Buffer::from_vec(self.words), 0, self.rows)
     }
@@ -1215,6 +1241,31 @@ mod tests {
             let bits = bits.finish();
             assert_eq!(bits.len(), rows);
             assert_eq!(bits.set_indices_u32().collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn appended_blocks_set_the_same_bits() {
+        let mut state = 7u32;
+        for gap in [1, 2, 3, 20, 63, 64, 65, 400] {
+            let mut row = 0;
+            let docs: Vec<u32> = std::iter::from_fn(|| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                row += 1 + (state >> 16) % gap;
+                (row < 10_000).then_some(row)
+            })
+            .collect();
+            // Blocks that end within a word, and a last one of any length.
+            for block in [1, 5, 128] {
+                let (mut set, mut appended) = (RowBits::new(10_000), RowBits::new(10_000));
+                for docs in docs.chunks(block) {
+                    set.set(docs);
+                    appended.append(docs);
+                }
+                let appended = appended.finish();
+                assert_eq!(appended, set.finish(), "gap {gap}, block {block}");
+                assert_eq!(appended.set_indices_u32().collect::<Vec<_>>(), docs);
+            }
         }
     }
 
