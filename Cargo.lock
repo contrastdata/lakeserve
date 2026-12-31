@@ -4877,6 +4877,7 @@ dependencies = [
  "datafusion",
  "datafusion-common",
  "futures",
+ "hashbrown 0.17.1",
  "lakeserve-common",
  "lakeserve-common-datafusion",
  "lakeserve-memory",

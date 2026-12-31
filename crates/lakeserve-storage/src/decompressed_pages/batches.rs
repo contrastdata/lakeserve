@@ -23,7 +23,9 @@
 //!
 //! Bytes that are strings are kept as strings, whichever a query reads them as.
 
+use std::cell::RefCell;
 use std::fmt;
+use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,7 +39,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{ArrowNativeType, DataType, ToByteSlice, UInt8Type};
 use datafusion::parquet::file::page_cache::{ArrayCache, BatchKey};
-use datafusion_common::HashMap;
+use hashbrown::DefaultHashBuilder;
 use lakeserve_memory::{Shared, detached};
 
 use super::duel::{Duel, Read};
@@ -438,7 +440,7 @@ fn packed(batch: &dyn Array) -> Option<ArrayRef> {
         }
     }
     let mut views = distinct.views;
-    let strings = distinct_strings(&mut views, strings)?;
+    let strings = distinct_strings(&mut views, strings, Unless::Never)?;
     let length = views.len();
     let values = ArrayData::builder(data.data_type().clone())
         .len(length)
@@ -593,58 +595,134 @@ fn owned_views(data: &ArrayData) -> Option<Vec<Buffer>> {
             }
         }
     }
-    let strings = match repeated_strings(&mut views, strings) {
+    let strings = match distinct_strings(&mut views, strings, Unless::FewRepeat) {
         Some(copied) => copied,
         None => match adjacent_strings(&mut views, strings) {
             Some(copied) => copied,
-            None => distinct_strings(&mut views, strings)?,
+            None => distinct_strings(&mut views, strings, Unless::Never)?,
         },
     };
     Some(std::iter::once(owned(views)).chain(strings).collect())
 }
 
+/// When [`distinct_strings`] gives up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unless {
+    /// If few of the first strings repeat: it takes less to copy them as they lie.
+    FewRepeat,
+    Never,
+}
+
+/// What a thread needs to find the strings that repeat. It is kept from batch to batch: memory that
+/// is in the CPU's caches takes far less time to write than what the allocator gives anew.
+#[derive(Default)]
+struct Finder {
+    /// The upper half of a string's hash and one more than its place in `distinct`, at the lower
+    /// half or the next free place.
+    table: Vec<(u32, u32)>,
+    /// The views of the distinct strings, where they lie in `copied`.
+    distinct: Vec<u128>,
+    copied: Vec<u8>,
+    /// The first views as they were.
+    before: Vec<u128>,
+    hasher: DefaultHashBuilder,
+}
+
+/// The most bytes of strings that a thread keeps room for.
+const KEPT_ROOM: usize = 4 << 20;
+
 /// Copies each string of `views` once, whether or not they share its bytes, and points `views`
 /// there, as strings lie anew in every row of a plain page. `None`, with `views` as they were, if
-/// more than three in four of the strings are distinct.
-fn repeated_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer>> {
-    let mut copied = Vec::new();
-    let mut offsets = HashMap::new();
-    let mut placed = Vec::new();
-    for raw in long(views) {
-        let read = placed.len();
-        if read == SAMPLE_STRINGS && (read - offsets.len()) * SAMPLE_REPEATS < read {
-            return None;
+/// they do not fit, or if it gives up.
+fn distinct_strings(views: &mut [u128], strings: &[Buffer], unless: Unless) -> Option<Vec<Buffer>> {
+    thread_local! {
+        static FINDER: RefCell<Finder> = RefCell::default();
+    }
+    FINDER.with_borrow_mut(|finder| {
+        let found = finder.place(views, strings, unless);
+        if found.is_none() {
+            for (view, &before) in long(views).zip(&finder.before) {
+                *view = before;
+            }
         }
-        let view = ByteView::from(*raw);
+        // A copy of its own, of just their size.
+        let copied = found.map(|()| vec![owned(finder.copied.as_slice().to_vec())]);
+        if finder.copied.capacity() > KEPT_ROOM {
+            *finder = Finder::default();
+        }
+        copied
+    })
+}
+
+impl Finder {
+    /// Fills `copied` with the distinct strings of `views` and points `views` there.
+    fn place(&mut self, views: &mut [u128], strings: &[Buffer], unless: Unless) -> Option<()> {
+        let places = (2 * views.len()).next_power_of_two();
+        self.table.clear();
+        self.table.resize(places, (0, 0));
+        self.distinct.clear();
+        self.copied.clear();
+        self.before.clear();
+        // Views of an entry of a dictionary often follow each other.
+        let mut last = (0, 0);
+        for (read, raw) in long(views).enumerate() {
+            if unless == Unless::FewRepeat
+                && read == SAMPLE_STRINGS
+                && (read - self.distinct.len()) * SAMPLE_REPEATS < read
+            {
+                return None;
+            }
+            self.before.push(*raw);
+            if *raw != last.0 {
+                last = (*raw, self.view(*raw, strings, places - 1)?);
+            }
+            *raw = last.1;
+        }
+        Some(())
+    }
+
+    /// The view of the string of `raw` in `copied`, where it is copied to if it is not there.
+    #[inline]
+    fn view(&mut self, raw: u128, strings: &[Buffer], mask: usize) -> Option<u128> {
+        let view = ByteView::from(raw);
         let start = view.offset as usize;
         let string = strings
             .get(view.buffer_index as usize)?
             .get(start..start + view.length as usize)?;
-        let offset = match offsets.get(string) {
-            Some(&offset) => offset,
-            None => {
-                // Offsets are signed in the format.
-                let offset = i32::try_from(copied.len()).ok()? as u32;
-                copied.extend_from_slice(string);
-                offsets.insert(string, offset);
-                offset
+        let hash = self.hasher.hash_one(string);
+        let tag = (hash >> 32) as u32;
+        let mut place = hash as usize & mask;
+        loop {
+            match self.table[place] {
+                (_, 0) => {
+                    // Offsets are signed in the format.
+                    let offset = i32::try_from(self.copied.len()).ok()? as u32;
+                    self.copied.extend_from_slice(string);
+                    let found = ByteView {
+                        buffer_index: 0,
+                        offset,
+                        ..view
+                    }
+                    .as_u128();
+                    self.distinct.push(found);
+                    self.table[place] = (tag, self.distinct.len() as u32);
+                    return Some(found);
+                }
+                (found, number) if found == tag => {
+                    let found = self.distinct[number as usize - 1];
+                    // Their lengths and first bytes are in the views.
+                    let at = ByteView::from(found).offset as usize;
+                    if found as u64 == raw as u64
+                        && self.copied.get(at..at + string.len()) == Some(string)
+                    {
+                        return Some(found);
+                    }
+                }
+                _ => {}
             }
-        };
-        placed.push(offset);
-    }
-    if offsets.len() * 4 > placed.len() * 3 {
-        return None;
-    }
-    for (raw, offset) in long(views).zip(placed) {
-        *raw = ByteView {
-            buffer_index: 0,
-            offset,
-            ..ByteView::from(*raw)
+            place = (place + 1) & mask;
         }
-        .as_u128();
     }
-    copied.shrink_to_fit();
-    Some(vec![owned(copied)])
 }
 
 /// The part of a buffer that a run of views points into.
@@ -708,40 +786,6 @@ fn adjacent_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer
         .as_u128();
     }
     Some(copied)
-}
-
-/// Copies the strings of `views` to one buffer, and points `views` there. Views of the same bytes,
-/// as of an entry of a dictionary, share them there too. `None` if they do not fit.
-fn distinct_strings(views: &mut [u128], strings: &[Buffer]) -> Option<Vec<Buffer>> {
-    let mut copied = Vec::new();
-    let mut offsets = HashMap::new();
-    for raw in long(views) {
-        let view = ByteView::from(*raw);
-        let key = (view.buffer_index, view.offset, view.length);
-        let offset = match offsets.get(&key) {
-            Some(&offset) => offset,
-            None => {
-                let start = view.offset as usize;
-                let string = strings
-                    .get(view.buffer_index as usize)?
-                    .get(start..start + view.length as usize)?;
-                let offset = u32::try_from(copied.len()).ok()?;
-                copied.extend_from_slice(string);
-                offsets.insert(key, offset);
-                offset
-            }
-        };
-        *raw = ByteView {
-            buffer_index: 0,
-            offset,
-            ..view
-        }
-        .as_u128();
-    }
-    // Offsets are signed in the format.
-    i32::try_from(copied.len()).ok()?;
-    copied.shrink_to_fit();
-    Some(vec![owned(copied)])
 }
 
 /// The views whose strings are not in them.
@@ -1011,6 +1055,27 @@ mod tests {
         assert_eq!(kept.as_string_view(), &few);
         let distinct = kept.as_string_view().views().iter().collect::<HashSet<_>>();
         assert_eq!(distinct.len(), 8192);
+    }
+
+    #[test]
+    fn a_copy_has_nothing_of_the_batches_copied_before() {
+        let long = |row: usize| format!("{row} is too long to be inlined");
+        let batches = [
+            StringViewArray::from_iter_values((0..8192).map(|row| long(row % 100))),
+            // More bytes than a thread keeps room for.
+            StringViewArray::from_iter_values((0..100).map(|row| long(row % 50).repeat(10_000))),
+            StringViewArray::from_iter_values((0..5000).map(long)),
+            StringViewArray::from_iter_values((0..3000).map(|row| long(row % 1000 + 50))),
+            StringViewArray::from_iter_values(["short"; 10]),
+        ];
+        for array in &batches {
+            let kept = server_owned(array).unwrap();
+            kept.to_data().validate_full().unwrap();
+            assert_eq!(kept.as_string_view(), array);
+            let of_long = kept.as_string_view().data_buffers();
+            let bytes = of_long.iter().map(Buffer::len).sum::<usize>();
+            assert!(bytes <= array.total_buffer_bytes_used(), "{bytes}");
+        }
     }
 
     #[test]

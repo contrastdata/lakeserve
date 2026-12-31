@@ -784,6 +784,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Repeated queries over local Parquet files are faster where the columns they read take more than a
+  few gigabytes: a single-process server keeps decoded columns in up to half of its memory while
+  queries leave it, rather than a quarter. Text takes about a third less time to copy into this
+  cache, so that queries that fill it are faster too. `parquet.decoded_batches.size_limit` sets
+  another limit.
+
 - A request to `POST /v1/query` that names no `session` costs less: the server makes its session
   from parts that all sessions share, rather than deriving Spark's defaults and building the
   logical optimizer's rules for each, and records it without waiting for another task.
