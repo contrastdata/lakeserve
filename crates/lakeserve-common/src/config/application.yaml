@@ -646,7 +646,7 @@
   description: |
     Keep decoded columns of immutable local Parquet files in memory on a single-process server, so
     that later scans neither read nor decode them: from their first read while the cache is less
-    than half full, then from their second recent one. Requires
+    than three eighths full, then from their second recent one. Requires
     parquet.decompressed_pages.enabled and parquet.decompressed_pages.local. Nested columns are
     not kept. The cache shrinks when the OS has to reread files and gives memory back to queries.
     This setting can only be configured at startup and cannot be changed at runtime.
@@ -656,8 +656,9 @@
   type: number
   default: "0"
   description: |
-    The most memory in bytes the cache of decoded Parquet columns holds; `0` for a quarter of the
-    server's memory.
+    The most memory in bytes the cache of decoded Parquet columns holds; `0` for half of the
+    server's memory. For 30 seconds after queries took memory back from it, the cache does not grow
+    past half of the limit, or what they left it if that is more.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
 

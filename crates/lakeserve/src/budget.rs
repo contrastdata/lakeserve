@@ -27,8 +27,9 @@ const TABLE_METADATA_SHARE: f64 = 1.0 / 64.0;
 /// Decompressed Parquet pages hold at most this share of a node's memory unless configured; they
 /// take it only while queries leave it and it saves time.
 const PAGE_SHARE: f64 = 1.0 / 4.0;
-/// Decoded batches of local Parquet files hold at most this share too, on the same terms.
-const BATCH_SHARE: f64 = 1.0 / 4.0;
+/// Decoded batches of local Parquet files hold at most this share on the same terms, and half of
+/// it while queries need the rest.
+const BATCH_SHARE: f64 = 1.0 / 2.0;
 /// The artifacts kept for later queries hold at most this share of the server's memory unless
 /// configured; like the pages, they take it only while queries leave it.
 const REUSE_SHARE: f64 = 1.0 / 16.0;
@@ -444,7 +445,7 @@ mod tests {
     fn decoded_batches_are_kept_only_when_enabled() {
         let mut config = crate::config::tests::load();
         let budget = MemoryBudget::new(&config, 16 << 30, NodeRole::Worker).unwrap();
-        assert_eq!(budget.parquet_batches, budget.server / 4);
+        assert_eq!(budget.parquet_batches, budget.server / 2);
         config.app.parquet.decoded_batches.size_limit = 1 << 30;
         let limited = MemoryBudget::new(&config, 16 << 30, NodeRole::Worker).unwrap();
         assert_eq!(limited.parquet_batches, 1 << 30);

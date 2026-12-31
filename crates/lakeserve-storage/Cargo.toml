@@ -24,6 +24,7 @@ crc32fast = { workspace = true }
 datafusion = { workspace = true }
 datafusion-common = { workspace = true }
 futures = { workspace = true }
+hashbrown = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
 moka = { workspace = true }
