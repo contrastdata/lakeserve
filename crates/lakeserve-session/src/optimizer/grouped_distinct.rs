@@ -69,13 +69,27 @@ pub(super) fn is_lone_count(aggregate: &Aggregate) -> bool {
     lone_count(aggregate).is_some()
 }
 
-/// A sparse grouping with large domains for both columns spends most of its
-/// distinct state on individual (group, value) pairs. Grouping those pairs
-/// first lets the ordinary hash aggregate spill and merge them by partition.
+/// A sparse grouping with large domains of the values and of a grouping column spends most of
+/// its distinct state on individual (group, value) pairs: nearly every group has a set of its
+/// own for a few values. Grouping those pairs first lets the ordinary hash aggregate spill and
+/// merge them by partition. The states of other aggregates are then as many either way.
 pub(super) fn is_sparse(aggregate: &Aggregate) -> bool {
-    let ([Expr::Column(group)], Some(Expr::Column(value))) =
-        (aggregate.group_expr.as_slice(), lone_count(aggregate))
-    else {
+    let Some(Expr::Column(value)) = distinct_argument(aggregate) else {
+        return false;
+    };
+    // The groups are at least as many as the values of any one column.
+    let group = aggregate
+        .group_expr
+        .iter()
+        .filter_map(|expr| match expr {
+            Expr::Column(column) => Some((
+                column_distinct_count(&aggregate.input, column).unwrap_or_default(),
+                column,
+            )),
+            _ => None,
+        })
+        .max_by_key(|(ndv, _)| *ndv);
+    let Some((_, group)) = group else {
         return false;
     };
     let Some((scan, group, value)) = scan_columns(&aggregate.input, group, value) else {

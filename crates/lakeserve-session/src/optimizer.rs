@@ -128,10 +128,13 @@ impl OptimizerRule for AutoDistinctCount {
         };
         // A cluster deduplicates by value on all its workers: with the accumulators, the values
         // of a group meet in its one partition, and a few groups leave most workers idle. Many
-        // groups already spread over the partitions, so their accumulators stay.
+        // groups already spread over the partitions, so their accumulators stay, unless nearly
+        // every row has a group of its own.
         // scope: the deployment's, until the planned placement reaches logical rules.
         if self.scope.deployment == Deployment::Mesh {
-            if grouped_distinct::has_many_groups(aggregate) {
+            if grouped_distinct::has_many_groups(aggregate)
+                && !grouped_distinct::is_sparse(aggregate)
+            {
                 return Ok(Transformed::no(plan));
             }
             return rule.rewrite(plan, config);
@@ -156,7 +159,7 @@ impl OptimizerRule for AutoDistinctCount {
         // The pairs of large, sparse domains are most of the state of the accumulators too.
         if grouped_distinct::is_sparse(aggregate) {
             return self
-                .rule
+                .merged_states
                 .rewrite(plan, &grouped_distinct::GroupedConfig::new(config));
         }
         // The pairs of a lone count carry nothing else, and are found first unless the statistics
