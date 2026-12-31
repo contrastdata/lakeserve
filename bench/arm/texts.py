@@ -47,7 +47,7 @@ def main():
                     took = time.perf_counter() - begun
                     if i >= 5:
                         seen.setdefault((kind, n), {}).setdefault(r, []).append(took)
-                    rows = json.dumps((rows or {}).get("rows"), sort_keys=True)
+                    rows = json.dumps(rows.get("rows", rows.get("data")), sort_keys=True)
                     differ += answers.setdefault((r, i, kind), rows) != rows
             server.stop()
         print(f"round {r + 1} done", flush=True)
