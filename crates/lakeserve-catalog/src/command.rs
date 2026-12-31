@@ -97,6 +97,19 @@ pub enum CatalogCommand {
     RefreshTable {
         table: Vec<String>,
     },
+    CacheTable {
+        table: Vec<String>,
+        /// The temporary view to create first, for a query.
+        view: Option<CreateTemporaryViewOptions<CatalogLogicalPlanId>>,
+    },
+    UncacheTable {
+        table: Vec<String>,
+        if_exists: bool,
+    },
+    ClearCache,
+    IsCached {
+        table: Vec<String>,
+    },
     RenameTable {
         table: Vec<String>,
         destination: Vec<String>,
@@ -182,6 +195,22 @@ pub enum CatalogCommand {
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum CatalogTableFunction {}
 
+/// The options of a view with the plan that `manager` tracks for it.
+fn tracked_view_options(
+    manager: &CatalogManager,
+    options: CreateTemporaryViewOptions<CatalogLogicalPlanId>,
+) -> CatalogResult<CreateTemporaryViewOptions> {
+    Ok(CreateTemporaryViewOptions {
+        input: manager.get_tracked_logical_plan(options.input)?,
+        columns: options.columns,
+        if_not_exists: options.if_not_exists,
+        replace: options.replace,
+        comment: options.comment,
+        properties: options.properties,
+        source: options.source,
+    })
+}
+
 impl CatalogCommand {
     pub fn name(&self) -> &str {
         match self {
@@ -205,6 +234,10 @@ impl CatalogCommand {
             CatalogCommand::ListViews { .. } => "ListViews",
             CatalogCommand::DropTable { .. } => "DropTable",
             CatalogCommand::RefreshTable { .. } => "RefreshTable",
+            CatalogCommand::CacheTable { .. } => "CacheTable",
+            CatalogCommand::UncacheTable { .. } => "UncacheTable",
+            CatalogCommand::ClearCache => "ClearCache",
+            CatalogCommand::IsCached { .. } => "IsCached",
             CatalogCommand::AlterTable { .. } => "AlterTable",
             CatalogCommand::RenameTable { .. } => "RenameTable",
             CatalogCommand::ListColumns { .. } => "ListColumns",
@@ -275,6 +308,10 @@ impl CatalogCommand {
             | CatalogCommand::DropDatabase { .. }
             | CatalogCommand::DropTable { .. }
             | CatalogCommand::RefreshTable { .. }
+            | CatalogCommand::CacheTable { .. }
+            | CatalogCommand::UncacheTable { .. }
+            | CatalogCommand::ClearCache
+            | CatalogCommand::IsCached { .. }
             | CatalogCommand::AlterTable { .. }
             | CatalogCommand::RenameTable { .. }
             | CatalogCommand::DropFunction { .. }
@@ -477,7 +514,31 @@ impl CatalogCommand {
                 manager.get_table_or_view(&table).await?;
                 display.bools().to_record_batch(vec![true])?
             }
+            CatalogCommand::CacheTable { table, view } => {
+                if let (Some(options), [name]) = (view, table.as_slice()) {
+                    let options = tracked_view_options(manager, options)?;
+                    manager.create_temporary_view(name, options).await?;
+                }
+                manager.cache_table(&table).await?;
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::UncacheTable { table, if_exists } => {
+                match manager.uncache_table(&table).await {
+                    Err(CatalogError::NotFound(_, _)) if if_exists => {}
+                    result => result?,
+                }
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::ClearCache => {
+                manager.clear_cached_tables()?;
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::IsCached { table } => {
+                let cached = manager.is_table_cached(&table).await?;
+                display.bools().to_record_batch(vec![cached])?
+            }
             CatalogCommand::DropTable { table, options } => {
+                manager.forget_cached_table(&table).await?;
                 if options.purge && !manager.purges_dropped_tables(&table)? {
                     drop_and_purge_table(ctx, manager, &table, options).await?;
                 } else {
@@ -843,11 +904,15 @@ impl CatalogCommand {
                 if is_global {
                     manager.drop_global_temporary_view(&view, options).await?;
                 } else {
+                    manager
+                        .forget_cached_table(std::slice::from_ref(&view))
+                        .await?;
                     manager.drop_temporary_view(&view, options).await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::DropView { view, options } => {
+                manager.forget_cached_table(&view).await?;
                 manager.drop_maybe_temporary_view(&view, options).await?;
                 display.bools().to_record_batch(vec![true])?
             }
@@ -856,16 +921,7 @@ impl CatalogCommand {
                 is_global,
                 options,
             } => {
-                let input = manager.get_tracked_logical_plan(options.input.clone())?;
-                let options = CreateTemporaryViewOptions {
-                    input,
-                    columns: options.columns,
-                    if_not_exists: options.if_not_exists,
-                    replace: options.replace,
-                    comment: options.comment,
-                    properties: options.properties,
-                    source: options.source,
-                };
+                let options = tracked_view_options(manager, options)?;
                 if is_global {
                     manager.create_global_temporary_view(&view, options).await?;
                 } else {

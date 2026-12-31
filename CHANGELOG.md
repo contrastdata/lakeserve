@@ -672,6 +672,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- `CACHE TABLE`, `UNCACHE TABLE` and `CLEAR CACHE` run, and so do the methods `cacheTable`,
+  `uncacheTable`, `clearCache` and `isCached` of `spark.catalog`. They have no effect on reads, as the
+  server decides what it holds in memory. `CACHE TABLE name AS query` creates a temporary view.
+
 - On a cluster, a scan that an embedding server registers can take part in
   [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
   others to the keys of its build side. A filter of a small build now carries the keys

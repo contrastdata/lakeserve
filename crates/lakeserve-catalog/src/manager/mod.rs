@@ -10,6 +10,7 @@ use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId, CatalogOb
 use crate::provider::{CatalogProvider, Namespace};
 use crate::temp_view::TemporaryViewManager;
 
+mod cached;
 pub mod catalog;
 pub mod database;
 pub mod function;
@@ -34,6 +35,7 @@ pub struct CatalogManager {
     pub(super) table_pins: Arc<TablePins>,
     /// When the session last changed each table that it changed: it reads what it wrote.
     pub(super) changed_tables: Mutex<TableChanges>,
+    pub(super) cached_tables: Mutex<cached::CachedTables>,
 }
 
 pub(super) struct CatalogManagerState {
@@ -82,6 +84,7 @@ impl CatalogManager {
             tracker: Default::default(),
             table_pins: Arc::default(),
             changed_tables: Mutex::default(),
+            cached_tables: Mutex::default(),
         })
     }
 

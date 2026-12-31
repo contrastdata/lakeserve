@@ -37,6 +37,7 @@ mod tests {
 
     mod aggregate_arguments;
     mod batch_shapes;
+    mod cache_table;
     mod case_nullability;
     mod cast_functions;
     mod column_groups;

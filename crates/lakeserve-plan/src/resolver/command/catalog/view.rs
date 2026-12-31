@@ -94,6 +94,58 @@ impl PlanResolver<'_> {
         definition: spec::TemporaryViewDefinition,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
+        let options = self
+            .resolve_temporary_view_options(&view, is_global, definition, state)
+            .await?;
+        self.resolve_catalog_command(CatalogCommand::CreateTemporaryView {
+            view: view.into(),
+            is_global,
+            options,
+        })
+    }
+
+    /// Resolves `CACHE TABLE`, which with a query creates a temporary view of it.
+    pub(in super::super) async fn resolve_catalog_cache_table(
+        &self,
+        table: spec::ObjectName,
+        query: Option<Box<spec::QueryPlan>>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        let view = match (query, table.parts()) {
+            (None, _) => None,
+            (Some(input), [view]) => {
+                let definition = spec::TemporaryViewDefinition {
+                    input,
+                    columns: None,
+                    if_not_exists: false,
+                    replace: false,
+                    comment: None,
+                    properties: vec![],
+                };
+                let options = self
+                    .resolve_temporary_view_options(view, false, definition, state)
+                    .await?;
+                Some(options)
+            }
+            (Some(_), _) => {
+                return Err(PlanError::invalid(
+                    "CACHE TABLE of a query requires a name without a database",
+                ));
+            }
+        };
+        self.resolve_catalog_command(CatalogCommand::CacheTable {
+            table: table.into(),
+            view,
+        })
+    }
+
+    async fn resolve_temporary_view_options(
+        &self,
+        view: &spec::Identifier,
+        is_global: bool,
+        definition: spec::TemporaryViewDefinition,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<CreateTemporaryViewOptions<CatalogLogicalPlanId>> {
         let spec::TemporaryViewDefinition {
             input,
             columns,
@@ -169,20 +221,15 @@ impl PlanResolver<'_> {
         make_room_to_resolve(&input).await?;
         let manager = self.ctx.extension::<CatalogManager>()?;
         let input: CatalogLogicalPlanId = manager.track_logical_plan(Arc::new(input))?;
-        let command = CatalogCommand::CreateTemporaryView {
-            view: view.into(),
-            is_global,
-            options: CreateTemporaryViewOptions {
-                input,
-                columns,
-                if_not_exists,
-                replace,
-                comment,
-                properties,
-                source,
-            },
-        };
-        self.resolve_catalog_command(command)
+        Ok(CreateTemporaryViewOptions {
+            input,
+            columns,
+            if_not_exists,
+            replace,
+            comment,
+            properties,
+            source,
+        })
     }
 
     pub(in super::super) async fn resolve_catalog_drop_view(
