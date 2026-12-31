@@ -96,7 +96,15 @@ impl Reads {
                 .entry(key.clone())
                 .or_insert_with(|| {
                     let (path, ranges) = key.clone();
-                    tokio::task::spawn_blocking(move || read_ranges(&path, &ranges, true))
+                    // Allocated here: memory that many blocking threads allocated, each once in a
+                    // while, would stay with them when it is freed.
+                    let buffers = buffers(&ranges);
+                    let read = move || {
+                        let file = File::open(path).ok()?;
+                        read_ahead(&file, &ranges);
+                        read_ranges(file, &ranges, buffers?)
+                    };
+                    tokio::task::spawn_blocking(read)
                         .map(|read| read.ok().flatten().map(Arc::new))
                         .boxed()
                         .shared()
@@ -121,11 +129,8 @@ impl LocalFiles {
 
     /// The bytes of `ranges` of the file at `location`, or `None` if they could not all be read.
     fn read_in_place(&self, location: &Path, ranges: &[Range<u64>]) -> Option<Vec<Bytes>> {
-        read_ranges(
-            &self.inner.path_to_filesystem(location).ok()?,
-            ranges,
-            false,
-        )
+        let file = File::open(self.inner.path_to_filesystem(location).ok()?).ok()?;
+        read_ranges(file, ranges, buffers(ranges)?)
     }
 
     /// The bytes of `ranges` of the file at `location` if the page cache holds them all.
@@ -258,17 +263,26 @@ fn object_meta(metadata: &std::fs::Metadata, location: Path) -> Option<ObjectMet
     })
 }
 
-/// The bytes of `ranges` of the file at `path`, or `None` if they could not all be read. With
-/// `ahead`, the kernel is asked for every range before the first is read.
-fn read_ranges(path: &std::path::Path, ranges: &[Range<u64>], ahead: bool) -> Option<Vec<Bytes>> {
-    let mut file = File::open(path).ok()?;
-    if ahead {
-        read_ahead(&file, ranges);
-    }
+/// An empty buffer for each of `ranges` with room for its bytes, or `None` if one ends before it
+/// starts.
+fn buffers(ranges: &[Range<u64>]) -> Option<Vec<Vec<u8>>> {
     ranges
         .iter()
         .map(|range| {
-            let mut bytes = vec![0; usize::try_from(range.end.checked_sub(range.start)?).ok()?];
+            let len = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
+            Some(Vec::with_capacity(len))
+        })
+        .collect()
+}
+
+/// The bytes of `ranges` of `file`, read into the [`buffers`] for them, or `None` if they could not
+/// all be read.
+fn read_ranges(mut file: File, ranges: &[Range<u64>], buffers: Vec<Vec<u8>>) -> Option<Vec<Bytes>> {
+    ranges
+        .iter()
+        .zip(buffers)
+        .map(|(range, mut bytes)| {
+            bytes.resize(usize::try_from(range.end - range.start).ok()?, 0);
             file.seek(SeekFrom::Start(range.start)).ok()?;
             file.read_exact(&mut bytes).ok()?;
             Some(Bytes::from(bytes))
