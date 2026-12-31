@@ -871,11 +871,6 @@ message PhysicalProjection {
   repeated uint64 columns = 1;
 }
 
-message PhysicalProjectionExpr {
-  bytes expression = 1;
-  string alias = 2;
-}
-
 enum CompressionTypeVariant {
   COMPRESSION_TYPE_VARIANT_GZIP = 0;
   COMPRESSION_TYPE_VARIANT_BZIP2 = 1;

@@ -419,56 +419,6 @@ impl RemoteExecutionCodec {
         Ok(projection)
     }
 
-    pub(super) fn try_decode_physical_projection_exprs(
-        &self,
-        projection: &[r#gen::PhysicalProjectionExpr],
-        schema: &Schema,
-        ctx: &TaskContext,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<Option<ProjectionExprs>> {
-        if projection.is_empty() {
-            return Ok(None);
-        }
-        projection
-            .iter()
-            .map(|projection| {
-                Ok(ProjectionExpr::new(
-                    try_decode_physical_expr_with_converter(
-                        ctx,
-                        self,
-                        proto_converter,
-                        &projection.expression,
-                        schema,
-                    )?,
-                    projection.alias.clone(),
-                ))
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(ProjectionExprs::new)
-            .map(Some)
-    }
-
-    pub(super) fn try_encode_physical_projection_exprs(
-        &self,
-        projection: Option<&ProjectionExprs>,
-        proto_converter: &dyn PhysicalProtoConverterExtension,
-    ) -> Result<Vec<r#gen::PhysicalProjectionExpr>> {
-        projection
-            .into_iter()
-            .flat_map(ProjectionExprs::iter)
-            .map(|projection| {
-                Ok(r#gen::PhysicalProjectionExpr {
-                    expression: try_encode_physical_expr_with_converter(
-                        self,
-                        proto_converter,
-                        &projection.expr,
-                    )?,
-                    alias: projection.alias.clone(),
-                })
-            })
-            .collect()
-    }
-
     pub(super) fn try_decode_lex_ordering(
         &self,
         lex_ordering: &r#gen::LexOrdering,

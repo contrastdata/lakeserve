@@ -6,6 +6,7 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::ScalarUDFImpl;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::physical_expr::HigherOrderFunctionExpr;
+use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_expr_common::physical_expr::proto_decode::PhysicalExprDecode;
 use datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprEncode;
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
@@ -2593,7 +2594,6 @@ fn test_round_trip_distributed_aggregate_element_first() -> Result<()> {
 
 #[test]
 fn test_round_trip_distributed_filter_in_projection_plan() -> Result<()> {
-    use datafusion::physical_expr::projection::ProjectionExpr;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::projection::ProjectionExec;
 
