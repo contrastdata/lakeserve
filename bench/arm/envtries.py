@@ -43,9 +43,10 @@ def main():
                 time.sleep(.5)
                 tries = []
                 for _ in range(4):
-                    a, begun = coldio.disk(), time.perf_counter()
+                    a, held, begun = coldio.disk(), coldio.gauges(server.pid), time.perf_counter()
                     coldio.ask(lines[q])
-                    tries.append([time.perf_counter() - begun, coldio.disk()[2] - a[2], coldio.gauges(server.pid)[2]])
+                    took, now = time.perf_counter() - begun, coldio.gauges(server.pid)
+                    tries.append([took, coldio.disk()[2] - a[2], now[2], *(y - x for x, y in zip(held[3:], now[3:]))])
                 server.stop()
                 seen.setdefault(f"{q} {n}", []).append(tries)
         print(f"round {r + 1} done", flush=True)
@@ -67,6 +68,9 @@ def main():
             m = lambda i, j: statistics.median(x[i][j] for x in t)
             cells.append(" ".join(f"{1000 * m(i, 0):.0f}" for i in range(4)) + f", {m(1, 1):.0f} {m(2, 1):.0f}, {m(3, 2):.0f}")
         print(f"| {q} | " + " | ".join(cells) + " |")
+    print("\nfirst run: MB read, thousand page faults, ms of CPU in user mode and in the kernel\n| query | " + " | ".join(arms) + " |\n|" + "---|" * (len(arms) + 1))
+    for q in queries:
+        print(f"| {q} | " + " | ".join(" ".join(f"{statistics.median(x[0][j] for x in seen[f'{q} {n}']) / d:.0f}" for j, d in ((1, 1), (3, 1000), (4, 1), (5, 1))) for n in arms) + " |")
 
 
 if __name__ == "__main__":
