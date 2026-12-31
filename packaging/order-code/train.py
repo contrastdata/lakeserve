@@ -4,10 +4,10 @@
 Usage: train.py BINARY DATA   (from the repository root, by a Python with duckdb)
 
 DATA is a directory of TPC-H tables as TABLE.parquet, as tpchgen-cli writes them, and of the larger
-large/lineitem and large/orders in several files each, whose queries run as several tasks. The
-workload is TPC-H, a few statements of every other kind, and the common operations on a column of every type,
-in files that the server wrote and in one of another program. It has no query of ClickBench, which
-releases are measured with.
+large/lineitem and large/orders in several files each. The workload is TPC-H, a few statements of
+every other kind, and the common operations on a column of every type, in files that the server
+wrote and in one of another program. It has no query of ClickBench, which releases are measured
+with.
 """
 
 import json
@@ -231,7 +231,12 @@ def main():
     tables = {p.stem: f"parquet.`{p}`" for p in data.glob("*.parquet")}
     with tempfile.TemporaryDirectory() as shared:
         files = pathlib.Path(shared) / "typed"
-        settings = {"LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_PARQUET__BINARY_AS_STRING": "true"}
+        settings = {
+            "LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false",
+            "LAKESERVE_PARQUET__BINARY_AS_STRING": "true",
+            # Queries over lineitem run in the background, as those over more than 1 GiB do.
+            "LAKESERVE_ADMISSION__BACKGROUND_SCAN_BYTES": "10000000",
+        }
         arguments = ["coordinator", "--address", "127.0.0.1:25302"]
         failed = serve(binary, arguments, settings, in_memory(data, tables, files))
         arguments = ["start", "--data-dir", "{home}/data", "--address", "127.0.0.1:25302"]
