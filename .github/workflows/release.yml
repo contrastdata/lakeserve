@@ -14,6 +14,7 @@ on:
       maintained: { required: false }
       gauges: { required: false }
       all_columns: { required: false }
+      more: { required: false }
       queries: { required: true, default: "3 4 8 9 10 16 17 23 30 20" }
 permissions:
   contents: read
@@ -55,6 +56,7 @@ jobs:
           MAINTAINED: ${{ inputs.maintained }}
           GAUGES: ${{ inputs.gauges }}
           ALL_COLUMNS: ${{ inputs.all_columns }}
+          MORE: ${{ inputs.more }}
         run: |
           set -o pipefail
           python3 bench/arm/coldio.py out.json data "$(for b in bin/*; do echo "$(basename $b)=$b/lakeserve"; done | paste -sd,)" ${{ inputs.layouts }} ${{ inputs.plans }} ${{ inputs.rounds }} | tee report.md

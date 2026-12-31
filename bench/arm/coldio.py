@@ -102,6 +102,12 @@ def main():
     layouts, plans, rounds = sys.argv[4].split(","), sys.argv[5].split(","), int(sys.argv[6])
     arms = {n: os.path.abspath(b) for n, b in (a.split("=") for a in sys.argv[3].split(","))}
     binary = next(iter(arms.values()))
+    # MORE: "NAME:KEY=value NAME:KEY=value", settings of the server for one arm.
+    more = {}
+    for m in os.environ.get("MORE", "").split():
+        name, _, pair = m.partition(":")
+        more.setdefault(name, {}).update([pair.split("=", 1)])
+    assert set(more) <= set(arms), more
     lines = [q.strip().rstrip(";") for q in workloads.clickbench() if q.strip()]
     queries = [int(q) for q in os.environ["QUERIES"].split()]
     print("device", DEVICE, sh(f"cat /sys/block/{DEVICE}/queue/read_ahead_kb /sys/block/{DEVICE}/queue/max_sectors_kb").split(), flush=True)
@@ -136,7 +142,7 @@ def main():
             home = copied(f"layout{l}") if maintained else os.path.abspath(f"layout{l}")
             before = data_files(home)
             sh("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches")
-            server = Server(arms[n], home, p, True, **({"LAKESERVE_MAINTENANCE__ENABLED": "true"} if n in maintained else {}))
+            server = Server(arms[n], home, p, True, **more.get(n, {}), **({"LAKESERVE_MAINTENANCE__ENABLED": "true"} if n in maintained else {}))
             time.sleep(1)
             tries = []
             tracer = None
