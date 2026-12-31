@@ -251,6 +251,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- Large sorts under a small memory limit fail less often for memory that nothing counted. When the
+  server took back what a sort had buffered, the sort went on to write thousands of small files and
+  then read them all at once. It now waits until the memory taken from it is written, merges fewer
+  parts there, and stops that work when its query ends. `CREATE TABLE ... AS SELECT ... ORDER BY`
+  over 28.8 million rows on one server passed 40 of 40 times with limits from 576 to 1408 MiB, 24
+  of 40 before. It takes half the time at 1024 and 1408 MiB, and 12% longer at 576 MiB.
+
 - A query that waits for memory gives up, or has the largest query make room, once queries have
   freed none for a second. Small queries that came and went counted as memory being freed, so a
   steady stream of them could keep a large query waiting for ever.
@@ -776,6 +783,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `round` and `bround` of `-0.0` return `0.0`, as in Spark.
 
 ### Faster
+
+- Sorts of more than 256 MiB a partition in memory merge at most about 256 sorted parts at once.
+  They made one of each MiB before, so that the merge waited for memory with thousands of them. On
+  one server, `CREATE TABLE ... AS SELECT ... ORDER BY` over 28.8 million rows took 40% less time.
 
 - A `GROUP BY` on several columns can keep more groups in memory before spilling to disk.
   When all the values of a key and their null bits fit in four bytes, each slot in the
