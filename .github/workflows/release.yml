@@ -25,20 +25,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ inputs.runner }}-ICF1
-          path: got/${{ inputs.runner }}-ICF1
-          run-id: 52872352791
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ inputs.runner }}-BASE
-          path: got/${{ inputs.runner }}-BASE
-          run-id: 52864549940
+          name: ${{ inputs.runner }}-SOON
+          path: got
+          run-id: 52877305341
           github-token: ${{ github.token }}
       - name: Set up the arms
         run: |
-          mkdir -p data bin/BASE bin/ICF1; cp got/*-BASE/lakeserve bin/BASE/; cp got/*-ICF1/lakeserve bin/ICF1/; rm -r got
-          chmod +x bin/*/lakeserve; ls -l bin/*; bin/BASE/lakeserve --version; bin/ICF1/lakeserve --version
+          mkdir data bin; mv got/SMALL bin/BASE; mv got/ORDERED bin/SOON; rm -r got
+          chmod +x bin/*/lakeserve; ls -l bin/*; bin/BASE/lakeserve --version; bin/SOON/lakeserve --version
           lscpu; free -m; sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc; df -h .
       - name: Fetch the files of hits
         if: matrix.files
@@ -64,7 +58,7 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           set -o pipefail
-          ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE/lakeserve ICF1=bin/ICF1/lakeserve"
+          ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE/lakeserve SOON=bin/SOON/lakeserve"
           case $PART in
             COLD) python3 bench/arm/cold.py 4 times.json data $ARMS | tee report.md; exit;;
             S10) TRIES=3 ALONE=1 python3 bench/arm/paired.py 12x3 times.json data $ARMS | tee report.md; exit;;
