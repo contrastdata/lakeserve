@@ -7,6 +7,10 @@
 //! filter of the values they take in the grouped columns, so that the scan skips the rows of
 //! other groups before it decodes their other columns.
 //!
+//! A scan's first partition admits the groups of its first batch before the others admit any (see
+//! [`FirstBatch`]), so that a query that runs again returns the same groups, whose rows it finds
+//! in the caches, wherever a batch holds enough of them.
+//!
 //! If 65,536 rows leave room for more groups, the groups are taken to be fewer than the limit
 //! and every row passes. The partitions of one process share the admitted groups, so the
 //! operator that admits them as it sees them never runs on several workers of one query. On a
@@ -18,6 +22,7 @@ use std::any::Any;
 use std::fmt::Formatter;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch};
@@ -51,6 +56,7 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 use lakeserve_common_datafusion::scan::{is_sampled_type, parquet_scan};
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 /// Rows seen while fewer groups than the limit are admitted, past which every row passes: the
@@ -70,6 +76,7 @@ pub struct GroupLimitExec {
     filter: Option<Arc<KeyFilter>>,
     admitted: Arc<AdmittedGroups>,
     scan_start: Option<Arc<ScanStart>>,
+    first_batch: Option<Arc<FirstBatch>>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -165,6 +172,7 @@ impl GroupLimitExec {
             groups,
             filter: None,
             scan_start: None,
+            first_batch: None,
             admitted: Arc::new(admitted),
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -180,6 +188,7 @@ impl GroupLimitExec {
             admitting: Admitting::Later,
             filter: None,
             scan_start: None,
+            first_batch: None,
             admitted: Arc::new(AdmittedGroups::new(
                 self.limit,
                 self.groups.len(),
@@ -259,6 +268,10 @@ impl GroupLimitExec {
                 .as_ref()
                 .and_then(|filter| ScanStart::for_input(&input, filter, limit))
                 .map(Arc::new),
+            first_batch: filter
+                .as_ref()
+                .filter(|filter| limit > 0 && FirstBatch::orders(&input, filter))
+                .map(|_| Arc::default()),
             input,
             admitted: Arc::new(AdmittedGroups::new(
                 limit,
@@ -497,10 +510,19 @@ impl ExecutionPlan for GroupLimitExec {
             metrics: BaselineMetrics::new(&self.metrics, partition),
         };
         let mut input = self.input.execute(partition, context)?;
-        if let Some(start) = &self.scan_start {
+        // The partition whose first batch the others wait for never waits.
+        let first = partition == 0 && self.first_batch.is_some();
+        if let Some(start) = &self.scan_start
+            && !first
+        {
             let workers = tokio::runtime::Handle::try_current()
                 .map_or(1, |runtime| runtime.metrics().num_workers());
             input = start.schedule(input, workers);
+        }
+        if let Some(first_batch) = &self.first_batch
+            && !first
+        {
+            input = first_batch.wait_for(input);
         }
         let stream = input.filter_map(move |batch| {
             let batch = batch.and_then(|batch| admission.filter(&batch));
@@ -509,7 +531,12 @@ impl ExecutionPlan for GroupLimitExec {
                 batch => Some(batch),
             })
         });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream));
+        Ok(match &self.first_batch {
+            Some(first_batch) if first => first_batch.follow(stream),
+            _ => stream,
+        })
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -893,6 +920,16 @@ impl KeyFilter {
         }))
     }
 
+    /// Whether `expr` is the filter of one of its columns.
+    fn holds(&self, expr: &Arc<dyn PhysicalExpr>) -> bool {
+        expr.downcast_ref::<DynamicFilterPhysicalExpr>()
+            .is_some_and(|expr| {
+                self.exprs
+                    .iter()
+                    .any(|own| own.expression_id() == expr.expression_id())
+            })
+    }
+
     fn dynamic(&self) -> impl Iterator<Item = Arc<dyn PhysicalExpr>> + '_ {
         self.exprs.iter().map(|expr| Arc::clone(expr) as _)
     }
@@ -1042,6 +1079,111 @@ impl ScanStart {
             return;
         }
         let _ = timeout_at(deadline, self.filter.wait_complete()).await;
+    }
+}
+
+/// Lets the first partition of a scan admit the groups of its first batch before the others admit
+/// any. The scan's partitions take its files from one queue, or each its own, so the partition that
+/// starts first reads the same rows whenever the query runs, and admits the same groups if they
+/// fill the limit: the rows of these are then in the caches, while the first groups of whichever
+/// partition is fastest would have others read each time.
+#[derive(Debug, Default)]
+struct FirstBatch {
+    stage: watch::Sender<Stage>,
+    deadline: OnceLock<Instant>,
+}
+
+/// How far the first partition is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    #[default]
+    Waiting,
+    /// It took its first file.
+    Started,
+    /// The groups of its first batch are admitted, or it ended without one.
+    Admitted,
+}
+
+impl FirstBatch {
+    /// One budget of all the waiting of the partitions, from when the first of them waits: a first
+    /// partition that is slow, or never polled, holds the others up no longer.
+    const MAX_WAIT: Duration = Duration::from_millis(10);
+
+    /// Whether `input` is a scan of several partitions with no filter other than `filter`: with
+    /// another one, the first partition may read long before it has a row.
+    fn orders(input: &Arc<dyn ExecutionPlan>, filter: &KeyFilter) -> bool {
+        parquet_scan(input).is_some_and(|(scan, source)| {
+            scan.file_groups.len() > 1
+                && source.filter().is_some_and(|predicate| {
+                    split_conjunction(&predicate)
+                        .into_iter()
+                        .all(|term| filter.holds(term))
+                })
+        })
+    }
+
+    /// `stream`, of the first partition, telling the others how far it is.
+    fn follow(
+        self: &Arc<Self>,
+        mut stream: SendableRecordBatchStream,
+    ) -> SendableRecordBatchStream {
+        /// A partition dropped before its first batch holds no other up.
+        struct Following(Arc<FirstBatch>);
+        impl Drop for Following {
+            fn drop(&mut self) {
+                self.0.reach(Stage::Admitted);
+            }
+        }
+        let schema = stream.schema();
+        let following = Following(Arc::clone(self));
+        let stream = futures::stream::poll_fn(move |cx| {
+            let polled = stream.poll_next_unpin(cx);
+            following.0.reach(match &polled {
+                Poll::Pending => Stage::Started,
+                Poll::Ready(_) => Stage::Admitted,
+            });
+            polled
+        });
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+    }
+
+    /// `input`, of another partition, started after the first one, and with its first batch held
+    /// back until the first one admitted the groups of its own.
+    fn wait_for(
+        self: &Arc<Self>,
+        mut input: SendableRecordBatchStream,
+    ) -> SendableRecordBatchStream {
+        let schema = input.schema();
+        let first = Arc::clone(self);
+        let stream = futures::stream::once(async move {
+            first.wait(Stage::Started).await;
+            let batch = input.next().await;
+            first.wait(Stage::Admitted).await;
+            futures::stream::iter(batch).chain(input)
+        })
+        .flatten();
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+    }
+
+    fn reach(&self, stage: Stage) {
+        if *self.stage.borrow() < stage {
+            self.stage
+                .send_modify(|reached| *reached = stage.max(*reached));
+        }
+    }
+
+    async fn wait(&self, stage: Stage) {
+        if *self.stage.borrow() >= stage {
+            return;
+        }
+        let deadline = *self
+            .deadline
+            .get_or_init(|| Instant::now() + Self::MAX_WAIT);
+        if Instant::now() >= deadline {
+            return;
+        }
+        let mut reached = self.stage.subscribe();
+        let _ = timeout_at(deadline, reached.wait_for(|reached| *reached >= stage)).await;
     }
 }
 
@@ -1323,6 +1465,97 @@ mod tests {
         assert!(start.wait().now_or_never().is_some());
         // The wait only schedules readers. The producer can still publish the real filter.
         assert!(!start.filter.is_complete());
+    }
+
+    #[test]
+    fn only_a_scan_without_other_filters_has_a_first_partition() {
+        let (_, filter, _) = admitted(2);
+        let (_, other, _) = admitted(2);
+        let orders = |partitions, predicate| {
+            let scan = empty_scan(Arc::clone(&filter.schema), partitions, predicate);
+            FirstBatch::orders(&scan, &filter)
+        };
+        assert!(orders(2, conjunction(filter.dynamic())));
+        // The scan may have accepted the filter of some columns only.
+        assert!(orders(2, filter.exprs[1].clone()));
+        assert!(!orders(1, conjunction(filter.dynamic())));
+        assert!(!orders(2, conjunction(other.dynamic())));
+        let null = is_null(Arc::clone(&filter.columns[1])).unwrap();
+        assert!(!orders(2, conjunction(filter.dynamic().chain([null]))));
+    }
+
+    /// A stream of `batches`, and what makes it yield the next one, or end after the last.
+    fn stepped(
+        batches: Vec<RecordBatch>,
+    ) -> (
+        SendableRecordBatchStream,
+        tokio::sync::mpsc::UnboundedSender<()>,
+    ) {
+        let schema = crate::test_source::batch(&[]).schema();
+        let (step, mut steps) = tokio::sync::mpsc::unbounded_channel();
+        let mut batches = batches.into_iter();
+        let stream =
+            futures::stream::poll_fn(move |cx| steps.poll_recv(cx).map(|_| batches.next().map(Ok)));
+        (
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream)),
+            step,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_partition_admits_its_first_batch_before_the_others() {
+        use crate::test_source::batch;
+
+        // What the first partition does while another holds its first batch: yields one, ends
+        // without one, or is dropped.
+        for case in 0..3 {
+            let first = Arc::new(FirstBatch::default());
+            let (stream, step) = stepped(if case == 0 { vec![batch(&[1])] } else { vec![] });
+            let mut lead = Some(first.follow(stream));
+            let (stream, other_step) = stepped(vec![batch(&[2]), batch(&[3])]);
+            let mut other = first.wait_for(stream);
+            other_step.send(()).unwrap();
+            let mut next = other.next();
+            assert!(futures::poll!(&mut next).is_pending());
+            assert!(futures::poll!(lead.as_mut().unwrap().next()).is_pending());
+            assert_eq!(*first.stage.borrow(), Stage::Started);
+            // The other one reads its first batch, which it holds back.
+            assert!(futures::poll!(&mut next).is_pending());
+            if case == 2 {
+                lead = None;
+            } else {
+                step.send(()).unwrap();
+                assert!(futures::poll!(lead.as_mut().unwrap().next()).is_ready());
+            }
+            assert_eq!(lead.is_none(), case == 2);
+            let Poll::Ready(Some(Ok(held))) = futures::poll!(&mut next) else {
+                panic!("the first batch is held back");
+            };
+            assert_eq!(held, batch(&[2]));
+            // And no batch after it.
+            other_step.send(()).unwrap();
+            let polled = futures::poll!(other.next());
+            assert!(matches!(polled, Poll::Ready(Some(Ok(later))) if later == batch(&[3])));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_first_partition_costs_at_most_one_wait() {
+        use crate::test_source::batch;
+
+        let first = Arc::new(FirstBatch::default());
+        let mut others: Vec<_> = (0..3)
+            .map(|_| {
+                let (stream, step) = stepped(vec![batch(&[1])]);
+                step.send(()).unwrap();
+                first.wait_for(stream)
+            })
+            .collect();
+        let began = Instant::now();
+        for other in &mut others {
+            assert!(other.next().await.unwrap().is_ok());
+        }
+        assert_eq!(began.elapsed(), FirstBatch::MAX_WAIT);
     }
 
     #[test]
