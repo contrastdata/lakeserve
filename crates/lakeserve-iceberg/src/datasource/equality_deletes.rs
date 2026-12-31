@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, UInt32Array};
 use datafusion::arrow::compute::take_arrays;
-use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use datafusion::arrow::datatypes::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::hash_utils::{RandomState, create_hashes};
 use datafusion::common::runtime::SpawnedTask;
@@ -24,10 +24,16 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::UnboundedMemoryPool;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::functions_aggregate::min_max::{max_batch, min_batch};
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+use datafusion::physical_expr::{PhysicalExpr, conjunction_opt};
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionConfig;
-use datafusion_common::{Result, internal_datafusion_err, internal_err, plan_datafusion_err};
+use datafusion_common::{
+    Result, ScalarValue, internal_datafusion_err, internal_err, plan_datafusion_err,
+};
 use futures::{StreamExt, TryStreamExt};
 use hashbrown::HashTable;
 use lakeserve_common_datafusion::scan::{parquet_reader_factory, uncached_parquet_reader_factory};
@@ -338,6 +344,13 @@ impl DeletedKeys {
         Ok(Self(tables))
     }
 
+    /// What holds for every row of a file with `schema` that has one of the keys, if anything is
+    /// known.
+    fn predicate(&self, schema: &ArrowSchema) -> Option<Arc<dyn PhysicalExpr>> {
+        let ranges: Option<Vec<_>> = self.0.iter().map(|table| table.range(schema)).collect();
+        (ranges?.into_iter()).reduce(|a, b| Arc::new(BinaryExpr::new(a, Operator::Or, b)))
+    }
+
     /// A rough size in memory.
     pub(crate) fn size(&self) -> usize {
         self.0.iter().map(KeyTable::size).sum()
@@ -352,6 +365,8 @@ struct KeyTable {
     rows: Rows,
     /// The last sequence number of a file that deletes each key.
     sequence_numbers: Vec<i64>,
+    /// The least and the greatest value of each field, unless a key has no value in it.
+    bounds: Vec<Option<(ScalarValue, ScalarValue)>>,
     /// The hash and the place of each key.
     index: HashTable<(u64, u32)>,
     hasher: RandomState,
@@ -370,6 +385,7 @@ impl KeyTable {
             converter,
             fields,
             sequence_numbers: vec![],
+            bounds: vec![],
             index: HashTable::new(),
             hasher: RandomState::default(),
             hashes: vec![],
@@ -377,6 +393,25 @@ impl KeyTable {
     }
 
     fn insert(&mut self, keys: &[ArrayRef], sequence_number: i64) -> Result<()> {
+        if keys.iter().all(|keys| keys.is_empty()) {
+            return Ok(());
+        }
+        let first = self.sequence_numbers.is_empty();
+        let bounds = keys.iter().enumerate().map(|(field, keys)| {
+            if keys.null_count() > 0 {
+                return None;
+            }
+            let (min, max) = (min_batch(keys).ok()?, max_batch(keys).ok()?);
+            if first {
+                return Some((min, max));
+            }
+            let (least, greatest) = self.bounds[field].clone()?;
+            Some((
+                if min < least { min } else { least },
+                if max > greatest { max } else { greatest },
+            ))
+        });
+        self.bounds = bounds.collect();
         let encoded = self.converter.convert_columns(keys)?;
         self.hashes.clear();
         self.hashes.resize(encoded.num_rows(), 0);
@@ -397,6 +432,26 @@ impl KeyTable {
             (self.index).insert_unique(hash, (hash, index), |&(hash, _)| hash);
         }
         Ok(())
+    }
+
+    /// The range of the keys in the columns of `schema`, if any is known.
+    fn range(&self, schema: &ArrowSchema) -> Option<Arc<dyn PhysicalExpr>> {
+        let ranges = self
+            .fields
+            .iter()
+            .zip(&self.bounds)
+            .filter_map(|(key, bounds)| {
+                let ((min, max), name) = (bounds.as_ref()?, key.column()?);
+                let (index, field) = schema.column_with_name(name)?;
+                let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, index));
+                let compare = |operator, bound: &ScalarValue| {
+                    let bound = bound.cast_to(field.data_type()).ok()?;
+                    let compared = BinaryExpr::new(Arc::clone(&column), operator, lit(bound));
+                    Some(Arc::new(compared) as Arc<dyn PhysicalExpr>)
+                };
+                conjunction_opt([compare(Operator::GtEq, min)?, compare(Operator::LtEq, max)?])
+            });
+        conjunction_opt(ranges)
     }
 
     /// Adds to `deleted` the `positions` of the rows of `batch`, of a file added at
@@ -499,18 +554,24 @@ impl KeyReader {
         let schema = deletes.set.columns.arrow_schema()?;
         let position = parquet_row_position_field(&schema);
         let options = self.context.session_config().options();
-        let parquet = crate::datasource::parquet::parquet_options(
+        let mut parquet = crate::datasource::parquet::parquet_options(
             &schema,
             false,
             options.execution.parquet.clone(),
         );
+        // The rows are looked up either way: the range of the keys only tells what not to read.
+        parquet.global.pushdown_filters = false;
+        let predicate = keys.predicate(&schema);
         let position_index = schema.fields().len();
         let schema = TableSchema::builder(schema)
             .with_virtual_columns(vec![position])
             .build();
-        let source = ParquetSource::new(schema)
+        let mut source = ParquetSource::new(schema)
             .with_table_parquet_options(parquet)
             .with_parquet_file_reader_factory(Arc::clone(&self.readers));
+        if let Some(predicate) = predicate {
+            source = source.with_predicate(predicate);
+        }
         let config = FileScanConfigBuilder::new(self.url.clone(), Arc::new(source))
             .with_file(PartitionedFile::new_from_meta(deletes.object.clone()))
             .with_expr_adapter(Some(iceberg_schema_evolution_adapter()))
@@ -602,6 +663,7 @@ impl KeyReader {
 mod tests {
     #![expect(clippy::unwrap_used)]
     use datafusion::arrow::array::{Int64Array, StringArray};
+    use datafusion::arrow::datatypes::{DataType, Field};
 
     use super::*;
     use crate::spec::{NestedField, PrimitiveType, Type};
@@ -667,6 +729,47 @@ mod tests {
         assert_eq!(deleted(3), [100, 101, 102]);
         assert_eq!(deleted(5), [101]);
         assert!(deleted(7).is_empty());
+    }
+
+    #[test]
+    fn the_range_of_the_keys_holds_for_the_rows_deleted() {
+        let schema = schema();
+        let columns = ArrowSchema::new(vec![
+            Field::new("name", DataType::Utf8View, true),
+            Field::new("id", DataType::Int64, true),
+        ]);
+        let table = |ids: &[i32], inserted: &[Vec<ArrayRef>]| {
+            let fields = Arc::new(resolve_equality_key_fields(&schema, ids).unwrap());
+            let mut table = KeyTable::try_new(fields).unwrap();
+            for keys in inserted {
+                table.insert(keys, 1).unwrap();
+            }
+            table
+        };
+        let range = |tables| {
+            let predicate = DeletedKeys(tables).predicate(&columns);
+            predicate.map(|predicate| predicate.to_string())
+        };
+        let both = || {
+            table(
+                &[1, 2],
+                &[
+                    keys(&[Some(5), Some(3)], &[Some("b"), Some("c")]),
+                    keys(&[], &[]),
+                    keys(&[Some(9)], &[None]),
+                    keys(&[Some(4)], &[Some("a")]),
+                ],
+            )
+        };
+        let names = |name| table(&[2], &[vec![Arc::new(StringArray::from(vec![name]))]]);
+        // Rows with a NULL name are deleted, so that only the ids tell.
+        assert_eq!(range(vec![both()]).unwrap(), "id@1 >= 3 AND id@1 <= 9");
+        assert_eq!(
+            range(vec![both(), names(Some("d"))]).unwrap(),
+            "id@1 >= 3 AND id@1 <= 9 OR name@0 >= d AND name@0 <= d"
+        );
+        assert_eq!(range(vec![both(), names(None)]), None);
+        assert_eq!(range(vec![]), None);
     }
 
     #[test]

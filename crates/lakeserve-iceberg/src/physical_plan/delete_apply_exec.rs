@@ -687,6 +687,16 @@ pub(crate) struct EqualityKeyField {
     is_uuid: bool,
 }
 
+impl EqualityKeyField {
+    /// The column that is the key as it is stored, unless a struct holds the key.
+    pub(crate) fn column(&self) -> Option<&str> {
+        match self.data_column_path.as_slice() {
+            [name] if !self.is_uuid => Some(name),
+            _ => None,
+        }
+    }
+}
+
 /// Resolve the current data-column name and Arrow type for each equality field id.
 pub(crate) fn resolve_equality_key_fields(
     iceberg_schema: &IcebergSchema,
