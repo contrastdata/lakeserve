@@ -58,6 +58,8 @@ const MAX_PREFIX_POSTINGS: usize = 1 << 20;
 const CACHE_POSTINGS_FROM: usize = 1024;
 const MAX_READ: usize = 256 << 10;
 const TAIL: usize = 32 << 10;
+/// The documents of a full block of postings.
+const BLOCK: u32 = 128;
 const FIELD: Field = Field::from_field_id(0);
 
 // Preserve the small-file limits through 64 MiB. For larger objects,
@@ -927,7 +929,13 @@ impl Matches {
     /// falls short. In that case every list is needed. Open up to four in
     /// order, splitting even the smaller count permit among them. Keep the
     /// serial short circuit for potentially full, sparse and large groups.
-    pub(crate) async fn union(terms: Vec<Self>, bound: usize) -> Option<RowSelection> {
+    ///
+    /// Rows outside `among`, if given, may be missing from the result.
+    pub(crate) async fn union(
+        terms: Vec<Self>,
+        bound: usize,
+        among: Option<&RowSelection>,
+    ) -> Option<RowSelection> {
         use futures::{StreamExt, stream};
 
         let rows = terms.first()?.rows;
@@ -936,7 +944,8 @@ impl Matches {
             && bound < rows
             && terms.iter().all(|term| term.fits_posting_share(8))
         {
-            let mut reads = stream::iter(terms.into_iter().map(Self::selection)).buffered(4);
+            let reads = terms.into_iter().map(|term| term.selection_among(among));
+            let mut reads = stream::iter(reads).buffered(4);
             let mut union = reads.next().await??;
             while let Some(next) = reads.next().await {
                 union = union.union(&next?);
@@ -944,9 +953,9 @@ impl Matches {
             return Some(union);
         }
         let mut terms = terms.into_iter();
-        let mut union = terms.next()?.selection().await?;
+        let mut union = terms.next()?.selection_among(among).await?;
         for term in terms {
-            union = union.union(&term.selection().await?);
+            union = union.union(&term.selection_among(among).await?);
             if union.row_count() == rows {
                 break;
             }
@@ -958,6 +967,34 @@ impl Matches {
     // few rows. None requires a permit regardless of the row count.
     pub(crate) fn decode_bound(&self) -> Option<usize> {
         self.count().map(|n| if n == self.rows { 0 } else { n })
+    }
+
+    /// Like [`Self::selection`], but rows outside `among`, if given, may be missing. If those
+    /// are fewer than the blocks of postings, most blocks hold none of them and are not decoded.
+    async fn selection_among(self, among: Option<&RowSelection>) -> Option<RowSelection> {
+        let Some(among) = among else {
+            return self.selection().await;
+        };
+        let info = match &self.lists {
+            Lists::Single(Some(info))
+                if (info.doc_freq as usize) < self.rows
+                    && info.doc_freq as usize <= MAX_POSTINGS
+                    && among.row_count() < (info.doc_freq / BLOCK) as usize =>
+            {
+                info
+            }
+            _ => return self.selection().await,
+        };
+        if let Some((cache, key)) = &self.postings
+            && cache.contains_key(key)
+        {
+            return self.selection().await;
+        }
+        let decode = async { seek_postings(&self.reader.reader, info, self.rows, among) };
+        let range = info.postings_range.clone();
+        let found = self.reader.with_postings(range, None, decode);
+        let found = std::panic::AssertUnwindSafe(found).catch_unwind();
+        found.await.ok().flatten()
     }
 
     /// Keep sparse results in consecutive runs. Once the runs would take
@@ -1229,6 +1266,57 @@ async fn visit_postings(
         return None;
     }
     Some(())
+}
+
+/// The rows of `among` in a list of postings. Blocks between two of them are skipped, which
+/// the list's skip data allows, so only the blocks that may hold one are decoded and checked.
+fn seek_postings(
+    reader: &InvertedIndexReader,
+    info: &TermInfo,
+    rows: usize,
+    among: &RowSelection,
+) -> Option<RowSelection> {
+    let mut postings = reader
+        .read_block_postings_from_terminfo(info, IndexRecordOption::Basic)
+        .ok()?;
+    if postings.doc_freq() != info.doc_freq {
+        return None;
+    }
+    let mut found: Vec<Range<usize>> = Vec::new();
+    let mut checked = None;
+    let mut start = 0;
+    for run in among.iter() {
+        let end = start + run.row_count;
+        for row in (start..end).take_while(|_| !run.skip) {
+            let at = postings.seek(row as u32);
+            let docs = postings.docs();
+            // Past the last block.
+            let (Some(&first), Some(&last)) = (docs.first(), docs.last()) else {
+                return Some(RowSelection::from_consecutive_ranges(
+                    found.into_iter(),
+                    rows,
+                ));
+            };
+            if checked != Some(first) {
+                let ascending = docs.windows(2).all(|pair| pair[0] < pair[1]);
+                if !ascending || last as usize >= rows || checked.is_some_and(|c| c > first) {
+                    return None;
+                }
+                checked = Some(first);
+            }
+            if docs.get(at) == Some(&(row as u32)) {
+                match found.last_mut() {
+                    Some(last) if last.end == row => last.end += 1,
+                    _ => found.push(row..row + 1),
+                }
+            }
+        }
+        start = end;
+    }
+    Some(RowSelection::from_consecutive_ranges(
+        found.into_iter(),
+        rows,
+    ))
 }
 
 #[cfg(test)]
