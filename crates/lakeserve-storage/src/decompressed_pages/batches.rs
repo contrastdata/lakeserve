@@ -977,7 +977,7 @@ mod tests {
     #[test]
     fn strings_that_lie_together_are_copied_as_they_lie() {
         // Two plain pages, each string after its length, as one batch can span.
-        let strings = (0..1000)
+        let strings = (0..3000)
             .map(|i| match i % 7 {
                 0 => String::new(),
                 1 => "short".to_string(),
@@ -986,7 +986,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut pages = [vec![b'x'; 5000], vec![b'y'; 70]];
         let views = strings.iter().enumerate().map(|(row, string)| {
-            let index = row / 600;
+            let index = row / 1800;
             let page = &mut pages[index];
             page.extend_from_slice(&(string.len() as u32).to_le_bytes());
             let offset = page.len() as u32;

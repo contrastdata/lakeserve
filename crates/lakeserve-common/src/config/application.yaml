@@ -656,7 +656,7 @@
   type: number
   default: "0"
   description: |
-    The most memory in bytes the cache of decoded Parquet columns holds; `0` for half of the
+    The most memory in bytes the cache of decoded Parquet columns holds; `0` for a quarter of the
     server's memory.
     This setting can only be configured at startup and cannot be changed at runtime.
   experimental: true
