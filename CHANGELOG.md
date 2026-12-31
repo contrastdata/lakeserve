@@ -784,6 +784,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a cluster, workers spend less time on the strings they send each other. They check whether
+  a batch's strings are valid UTF-8 once for all of them rather than one by one, and with SIMD
+  instructions, which matters most for text that is not ASCII. On two workers, ClickBench queries
+  that group by such strings take 5% to 15% less time.
 - A request to `POST /v1/query` that names no `session` costs less: the server makes its session
   from parts that all sessions share, rather than deriving Spark's defaults and building the
   logical optimizer's rules for each, and records it without waiting for another task.
