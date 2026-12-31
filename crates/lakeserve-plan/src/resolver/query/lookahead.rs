@@ -153,6 +153,9 @@ impl NamedReads {
             QueryNode::Aggregate(aggregate) => {
                 self.plan(&aggregate.input);
                 self.exprs(&aggregate.grouping);
+                for set in aggregate.grouping_sets.iter().flatten() {
+                    self.exprs(set);
+                }
                 self.exprs(&aggregate.aggregate);
                 if let Some(having) = &aggregate.having {
                     self.expr(having);

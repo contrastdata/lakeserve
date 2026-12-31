@@ -131,41 +131,57 @@
               },
               "grouping": [
                 {
-                  "groupingSets": [
-                    [
-                      {
-                        "unresolvedAttribute": {
-                          "name": [
-                            "a"
-                          ],
-                          "planId": null,
-                          "isMetadataColumn": false
-                        }
-                      },
-                      {
-                        "unresolvedAttribute": {
-                          "name": [
-                            "b"
-                          ],
-                          "planId": null,
-                          "isMetadataColumn": false
-                        }
-                      }
+                  "unresolvedAttribute": {
+                    "name": [
+                      "a"
                     ],
-                    [
-                      {
-                        "unresolvedAttribute": {
-                          "name": [
-                            "a"
-                          ],
-                          "planId": null,
-                          "isMetadataColumn": false
-                        }
-                      }
+                    "planId": null,
+                    "isMetadataColumn": false
+                  }
+                },
+                {
+                  "unresolvedAttribute": {
+                    "name": [
+                      "b"
                     ],
-                    []
-                  ]
+                    "planId": null,
+                    "isMetadataColumn": false
+                  }
                 }
+              ],
+              "groupingSets": [
+                [
+                  {
+                    "unresolvedAttribute": {
+                      "name": [
+                        "a"
+                      ],
+                      "planId": null,
+                      "isMetadataColumn": false
+                    }
+                  },
+                  {
+                    "unresolvedAttribute": {
+                      "name": [
+                        "b"
+                      ],
+                      "planId": null,
+                      "isMetadataColumn": false
+                    }
+                  }
+                ],
+                [
+                  {
+                    "unresolvedAttribute": {
+                      "name": [
+                        "a"
+                      ],
+                      "planId": null,
+                      "isMetadataColumn": false
+                    }
+                  }
+                ],
+                []
               ],
               "aggregate": [
                 {

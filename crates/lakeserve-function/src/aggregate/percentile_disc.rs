@@ -17,6 +17,7 @@ use datafusion::logical_expr::utils::format_state_name;
 use datafusion::logical_expr::{
     Accumulator, AggregateUDFImpl, GroupsAccumulator, Signature, Volatility,
 };
+use datafusion_physical_expr::expressions::Literal;
 
 use crate::aggregate::percentile_disc_groups::PercentileDiscGroupsAccumulator;
 use crate::aggregate::utils::{
@@ -78,12 +79,18 @@ impl PercentileDisc {
         self.ansi_mode
     }
 
-    /// `true` when the (single) `ORDER BY` direction is `DESC`.
+    /// `true` when the (single) `ORDER BY` direction is `DESC`. A call over a window has no `ORDER BY`
+    /// of its own, so that a third argument has the direction.
     fn is_descending(args: &AccumulatorArgs) -> bool {
-        args.order_bys
-            .first()
-            .map(|sort_expr| sort_expr.options.descending)
-            .unwrap_or(false)
+        match args.exprs.get(2) {
+            Some(descending) => descending
+                .downcast_ref::<Literal>()
+                .is_some_and(|x| *x.value() == ScalarValue::Boolean(Some(true))),
+            None => args
+                .order_bys
+                .first()
+                .is_some_and(|sort_expr| sort_expr.options.descending),
+        }
     }
 
     /// Spark requires exactly one `ORDER BY` expression inside `WITHIN GROUP`
@@ -91,7 +98,7 @@ impl PercentileDisc {
     /// percentile is defined over a single ordered dimension, so reject anything
     /// else rather than silently using only the first expression.
     fn ensure_single_order_by(args: &AccumulatorArgs) -> Result<()> {
-        if args.order_bys.len() != 1 {
+        if args.exprs.len() < 3 && args.order_bys.len() != 1 {
             return Err(DataFusionError::Plan(format!(
                 "percentile_disc requires exactly one ORDER BY expression within \
                  the WITHIN GROUP clause, got {}",
@@ -146,7 +153,7 @@ impl AggregateUDFImpl for PercentileDisc {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        if arg_types.len() != 2 {
+        if !matches!(arg_types, [_, _] | [_, _, DataType::Boolean]) {
             return Err(DataFusionError::Plan(format!(
                 "percentile_disc expects 2 arguments, got {}",
                 arg_types.len()
@@ -222,7 +229,12 @@ impl AggregateUDFImpl for PercentileDisc {
                 )));
             }
         };
-        Ok(vec![order_by, percentile])
+        // In a window, a third argument tells whether the order is descending.
+        let descending = arg_types.get(2).map(|_| DataType::Boolean);
+        Ok([order_by, percentile]
+            .into_iter()
+            .chain(descending)
+            .collect())
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {

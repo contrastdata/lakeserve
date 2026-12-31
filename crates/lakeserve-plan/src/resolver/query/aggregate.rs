@@ -27,6 +27,7 @@ use lakeserve_function::scalar::misc::monotonically_increasing_id::SparkMonotoni
 use lakeserve_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use lakeserve_function::scalar::misc::spark_aes::{SparkAESEncrypt, SparkTryAESEncrypt};
 use lakeserve_function::scalar::misc::spark_partition_id::SparkPartitionId;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_logical_plan::monotonic_id::MonotonicIdNode;
 use lakeserve_logical_plan::sort::{RequiredSortNode, SortWithinPartitionsNode};
 use lakeserve_logical_plan::spark_partition_id::SparkPartitionIdNode;
@@ -49,6 +50,16 @@ struct ResolvedProjections {
     schema: DFSchemaRef,
 }
 
+/// The grouping of an aggregate.
+struct AggregateGrouping {
+    expressions: Vec<NamedExpr>,
+    /// The expressions listed before `GROUPING SETS`. They are the columns of the grouping, also those
+    /// that are in no set.
+    listed: Vec<NamedExpr>,
+    /// Whether the columns of the grouping come before the projections.
+    in_output: bool,
+}
+
 struct AggregateProjections {
     expressions: Vec<NamedExpr>,
     lateral_columns: Vec<Column>,
@@ -58,7 +69,8 @@ struct AggregateProjections {
 pub(super) struct GroupingColumns {
     /// The expressions in the order of the grouping as written, the order of Spark's bits.
     pub(super) written: Vec<Expr>,
-    /// The same expressions in the order of the bits of the grouping ID, the highest first.
+    /// Those of the expressions that are in a grouping set, in the order of the bits of the grouping
+    /// ID, the highest first.
     pub(super) bits: Vec<Expr>,
     pub(super) has_grouping_set: bool,
     /// Whether the grouping ID has an ordinal of equal grouping sets above its bits.
@@ -110,7 +122,8 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LogicalPlan> {
         let spec::Aggregate {
             input,
-            grouping,
+            mut grouping,
+            grouping_sets,
             aggregate: projections,
             having,
             with_grouping_expressions,
@@ -121,6 +134,11 @@ impl PlanResolver<'_> {
             .resolve_query_plan_with_hidden_fields(*input, state)
             .await?;
         let key_count = grouping.len();
+        // The listed expressions go through the same steps as the sets before them.
+        let has_listed = grouping_sets.is_some();
+        if let Some(sets) = grouping_sets {
+            grouping.insert(0, spec::Expr::GroupingSets(sets));
+        }
         let (grouping, projections) = if is_pipe {
             self.pipe_aggregate_keys(&input, grouping, projections, state)?
         } else {
@@ -243,14 +261,23 @@ impl PlanResolver<'_> {
             });
             let state = scope.state();
             match having {
-                Some(having) => Some(Self::replace_grouping_expressions(
-                    Self::replace_grouping_expressions(
-                        self.resolve_expression(having, &having_schema, state)
-                            .await?,
-                        &lateral_replacements,
-                    )?,
-                    &generator_replacements,
-                )?),
+                Some(having) => {
+                    let having = self
+                        .resolve_expression(having, &having_schema, state)
+                        .await?;
+                    // Unlike in WHERE, a condition of another type is cast.
+                    let having = match having.get_type(&having_schema) {
+                        Ok(data_type) if data_type != DataType::Boolean => {
+                            let mode = SparkCastMode::new(self.config.ansi_mode);
+                            SparkCast::cast(having, &data_type, &DataType::Boolean, mode)?
+                        }
+                        _ => having,
+                    };
+                    Some(Self::replace_grouping_expressions(
+                        Self::replace_grouping_expressions(having, &lateral_replacements)?,
+                        &generator_replacements,
+                    )?)
+                }
                 None => None,
             }
         };
@@ -263,10 +290,10 @@ impl PlanResolver<'_> {
                 ..named
             })
         };
-        let grouping = grouping
+        let mut grouping = grouping
             .into_iter()
             .map(rewrite)
-            .collect::<PlanResult<_>>()?;
+            .collect::<PlanResult<Vec<_>>>()?;
         let projections = projections
             .into_iter()
             .map(rewrite)
@@ -290,9 +317,16 @@ impl PlanResolver<'_> {
                 expressions: projections,
                 lateral_columns,
             },
-            grouping,
+            AggregateGrouping {
+                listed: if has_listed {
+                    grouping.split_off(1)
+                } else {
+                    vec![]
+                },
+                expressions: grouping,
+                in_output: with_grouping_expressions,
+            },
             having,
-            with_grouping_expressions,
             state,
         )
     }
@@ -483,9 +517,12 @@ impl PlanResolver<'_> {
                 expressions: projections,
                 lateral_columns: vec![],
             },
-            grouping,
+            AggregateGrouping {
+                expressions: grouping,
+                listed: vec![],
+                in_output: with_grouping_expressions,
+            },
             having,
-            with_grouping_expressions,
             state,
         )
     }
@@ -624,18 +661,24 @@ impl PlanResolver<'_> {
         &self,
         input: LogicalPlan,
         projections: AggregateProjections,
-        grouping: Vec<NamedExpr>,
+        grouping: AggregateGrouping,
         having: Option<Expr>,
-        with_grouping_expressions: bool,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let AggregateProjections {
             expressions: projections,
             mut lateral_columns,
         } = projections;
+        let AggregateGrouping {
+            expressions: grouping,
+            listed,
+            in_output,
+        } = grouping;
         let group_exprs = grouping.iter().map(|x| x.expr.clone()).collect::<Vec<_>>();
         let has_grouping_set = Self::has_grouping_set(&group_exprs);
-        let written = Self::distinct_grouping_expressions_from_exprs(&group_exprs);
+        let grouped = Self::distinct_grouping_expressions_from_exprs(&group_exprs);
+        // The listed expressions come first, and then those that only a set has.
+        let written = Self::without_repeats(listed.iter().map(|x| &x.expr).chain(&grouped));
         let group_exprs = Self::expand_grouping_sets(group_exprs)?;
         let duplicate_sets = has_grouping_set
             && Self::correlation_keeps_grouping(&input, &group_exprs)?
@@ -662,6 +705,30 @@ impl PlanResolver<'_> {
         let having = having
             .map(|having| Self::rewrite_grouping_expr(having, &columns))
             .transpose()?;
+        let absent = columns.written.iter().filter(|x| !grouped.contains(x));
+        let absent = absent
+            .map(|x| {
+                let null = ScalarValue::try_from(&x.get_type(input.schema())?)?;
+                Ok((x.clone(), Expr::Literal(null, None)))
+            })
+            .collect::<PlanResult<GroupingReplacements>>()?;
+        let null_absent = |named: NamedExpr| -> PlanResult<NamedExpr> {
+            Ok(NamedExpr {
+                expr: Self::null_absent_keys(named.expr, &grouped, &absent)?,
+                ..named
+            })
+        };
+        let projections = projections
+            .into_iter()
+            .map(null_absent)
+            .collect::<PlanResult<Vec<_>>>()?;
+        let listed = listed
+            .into_iter()
+            .map(null_absent)
+            .collect::<PlanResult<Vec<_>>>()?;
+        let having = having
+            .map(|having| Self::null_absent_keys(having, &grouped, &absent))
+            .transpose()?;
         let mut aggregate_candidates = projections
             .iter()
             .map(|x| x.expr.clone())
@@ -674,7 +741,13 @@ impl PlanResolver<'_> {
             input.schema(),
         )?);
         let aggregate_exprs = find_aggregate_exprs(&aggregate_candidates);
-        let (named_aggregate_exprs, renamed) = Self::name_aggregates_apart(&aggregate_exprs, state);
+        let (mut named_aggregate_exprs, renamed) =
+            Self::name_aggregates_apart(&aggregate_exprs, state);
+        if group_exprs.is_empty() && named_aggregate_exprs.is_empty() {
+            // `HAVING` alone makes one group of all rows, for which the aggregate needs a function.
+            let name = state.register_field_name("");
+            named_aggregate_exprs.push(count::count(lit(1_i64)).alias(name));
+        }
         let plan = LogicalPlanBuilder::from(input)
             .aggregate(group_exprs, named_aggregate_exprs)?
             .build()?;
@@ -705,7 +778,12 @@ impl PlanResolver<'_> {
             }
             (grouping_exprs, aggregate_or_grouping_exprs)
         };
-        let projections = if with_grouping_expressions {
+        let grouping_exprs = if listed.is_empty() {
+            grouping_exprs
+        } else {
+            listed
+        };
+        let projections = if in_output {
             if !lateral_columns.is_empty() {
                 let mut columns = grouping_exprs
                     .iter()
@@ -1308,6 +1386,31 @@ impl PlanResolver<'_> {
             .collect()
     }
 
+    /// `expr` with NULL for the grouping expressions that are in no grouping set, except where an
+    /// aggregate function reads them.
+    fn null_absent_keys(
+        expr: Expr,
+        grouped: &[Expr],
+        absent: &GroupingReplacements,
+    ) -> PlanResult<Expr> {
+        if absent.is_empty() {
+            return Ok(expr);
+        }
+        Ok(expr
+            .transform_down(|expr| {
+                if matches!(expr, Expr::AggregateFunction(_)) || grouped.contains(&expr) {
+                    return Ok(Transformed::new(expr, false, TreeNodeRecursion::Jump));
+                }
+                Ok(match absent.iter().find(|(key, _)| *key == expr) {
+                    Some((_, null)) => {
+                        Transformed::new(null.clone(), true, TreeNodeRecursion::Jump)
+                    }
+                    None => Transformed::no(expr),
+                })
+            })
+            .data()?)
+    }
+
     fn rewrite_grouping_functions(
         named_expr: NamedExpr,
         columns: &GroupingColumns,
@@ -1402,7 +1505,7 @@ impl PlanResolver<'_> {
                 "grouping requires exactly one argument".to_string(),
             ));
         };
-        if !columns.bits.contains(arg) {
+        if !columns.written.contains(arg) {
             return Err(DataFusionError::Plan(format!(
                 "[GROUPING_COLUMN_MISMATCH] grouping column {} is not in grouping columns ({})",
                 arg,
@@ -1415,10 +1518,11 @@ impl PlanResolver<'_> {
         ))
     }
 
-    /// The bit of the grouping ID for `expr`: 1 in the sets that leave it out.
+    /// The bit of the grouping ID for `expr`: 1 in the sets that leave it out, which are all sets if the
+    /// grouping ID has no bit for it.
     fn grouping_bit(expr: &Expr, columns: &GroupingColumns) -> DataFusionResult<Expr> {
         let Some(position) = columns.bits.iter().position(|bit| bit == expr) else {
-            return datafusion_common::internal_err!("no grouping bit for {expr}");
+            return Ok(lit(1_i32));
         };
         let bitmap_index = columns.bits.len() - 1 - position;
         // The duplicate-set ordinal can widen the grouping ID past the literal type.

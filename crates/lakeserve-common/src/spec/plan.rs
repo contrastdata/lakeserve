@@ -903,6 +903,10 @@ impl SetOperation {
 pub struct Aggregate {
     pub input: Box<QueryPlan>,
     pub grouping: Vec<Expr>,
+    /// The sets of `GROUP BY a, b GROUPING SETS ((a), ())`, by which the rows are grouped. The
+    /// `grouping` expressions are then the columns of the grouping, NULL in the sets without them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouping_sets: Option<Vec<Vec<Expr>>>,
     pub aggregate: Vec<Expr>,
     pub having: Option<Expr>,
     /// Whether the grouping expressions should be added to the projection.

@@ -24,6 +24,15 @@ use crate::resolver::expression::NamedExpr;
 use crate::resolver::function::unsupported_udf;
 use crate::resolver::state::PlanResolverState;
 
+/// Whether an aggregate function has `WITHIN GROUP (ORDER BY ...)`. `mode` has it too, but orders no
+/// values by it.
+fn takes_within_group(name: &str) -> bool {
+    matches!(
+        name,
+        "listagg" | "percentile_cont" | "percentile_disc" | "string_agg"
+    )
+}
+
 impl PlanResolver<'_> {
     pub(super) async fn resolve_expression_window(
         &self,
@@ -72,6 +81,7 @@ impl PlanResolver<'_> {
                 })
             })
             .collect::<PlanResult<Vec<_>>>()?;
+        let has_frame = frame.is_some();
         let window_frame = if let Some(frame) = frame {
             self.resolve_window_frame(frame, &sorts, schema, state)
                 .await?
@@ -84,6 +94,7 @@ impl PlanResolver<'_> {
                 Some(false)
             })
         };
+        let is_whole_partition = !has_frame && sorts.is_empty();
         let (window, function_name, argument_display_names) = match window_function {
             spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
                 function_name,
@@ -94,7 +105,7 @@ impl PlanResolver<'_> {
                 is_distinct,
                 ignore_nulls,
                 filter,
-                order_by: None,
+                order_by: within_group,
             }) => {
                 let Ok(function_name) = <Vec<String>>::from(function_name).one() else {
                     return Err(PlanError::unsupported("qualified window function name"));
@@ -103,6 +114,11 @@ impl PlanResolver<'_> {
                     return Err(PlanError::todo("named window function arguments"));
                 }
                 let canonical_function_name = function_name.to_ascii_lowercase();
+                let (arguments, within_group) = Self::convert_mode_within_group(
+                    &canonical_function_name,
+                    arguments,
+                    within_group,
+                )?;
                 let (argument_display_names, arguments) = self
                     .resolve_function_arguments(
                         &canonical_function_name,
@@ -141,6 +157,29 @@ impl PlanResolver<'_> {
                 }
                 let arguments =
                     self.cast_string_arguments(&canonical_function_name, arguments, None, schema)?;
+                // The values that such a function orders are those of a whole partition, so that the
+                // order of the window is free for them.
+                let (sorts, window_frame) = match within_group {
+                    None => (sorts, window_frame),
+                    Some(_) if !takes_within_group(&canonical_function_name) => {
+                        return Err(PlanError::analysis(format!(
+                            "[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX] Invalid SQL syntax: The function `{canonical_function_name}` does not support WITHIN GROUP (ORDER BY ...)."
+                        )));
+                    }
+                    Some(_) if !is_whole_partition => {
+                        return Err(PlanError::analysis(format!(
+                            "[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window frame for \"{canonical_function_name}\"."
+                        )));
+                    }
+                    Some(order) => (
+                        self.resolve_sort_orders(order, true, schema, state).await?,
+                        WindowFrame::new_bounds(
+                            WindowFrameUnits::Rows,
+                            WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                            WindowFrameBound::Following(ScalarValue::UInt64(None)),
+                        ),
+                    ),
+                };
                 let input = WinFunctionInput {
                     arguments,
                     partition_by,
@@ -164,11 +203,6 @@ impl PlanResolver<'_> {
                     None => function(input)?,
                 };
                 (window, function_name, argument_display_names)
-            }
-            spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                order_by: Some(_), ..
-            }) => {
-                return Err(PlanError::todo("WITHIN GROUP clause in window expression"));
             }
             spec::Expr::CommonInlineUserDefinedFunction(function) => {
                 return Err(unsupported_udf(&function.function));

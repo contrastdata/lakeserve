@@ -433,6 +433,7 @@ impl RelationNode {
                         spec::QueryNode::Aggregate(spec::Aggregate {
                             input: Box::new(input),
                             grouping,
+                            grouping_sets: None,
                             aggregate,
                             having: None,
                             with_grouping_expressions: true,
@@ -446,6 +447,7 @@ impl RelationNode {
                         spec::QueryNode::Aggregate(spec::Aggregate {
                             input: Box::new(input),
                             grouping: vec![spec::Expr::Rollup(grouping)],
+                            grouping_sets: None,
                             aggregate,
                             having: None,
                             with_grouping_expressions: true,
@@ -459,6 +461,7 @@ impl RelationNode {
                         spec::QueryNode::Aggregate(spec::Aggregate {
                             input: Box::new(input),
                             grouping: vec![spec::Expr::Cube(grouping)],
+                            grouping_sets: None,
                             aggregate,
                             having: None,
                             with_grouping_expressions: true,
@@ -489,11 +492,6 @@ impl RelationNode {
                         })
                     }
                     GroupType::GroupingSets => {
-                        if !grouping.is_empty() {
-                            return Err(SparkError::invalid(
-                                "grouping sets with grouping expressions",
-                            ));
-                        }
                         let grouping_sets = grouping_sets
                             .into_iter()
                             .map(|x| {
@@ -501,9 +499,15 @@ impl RelationNode {
                                 grouping_set.into_iter().map(|x| x.try_into()).collect()
                             })
                             .collect::<SparkResult<Vec<_>>>()?;
+                        let (grouping, grouping_sets) = if grouping.is_empty() {
+                            (vec![spec::Expr::GroupingSets(grouping_sets)], None)
+                        } else {
+                            (grouping, Some(grouping_sets))
+                        };
                         spec::QueryNode::Aggregate(spec::Aggregate {
                             input: Box::new(input),
-                            grouping: vec![spec::Expr::GroupingSets(grouping_sets)],
+                            grouping,
+                            grouping_sets,
                             aggregate,
                             having: None,
                             with_grouping_expressions: true,

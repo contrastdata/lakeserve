@@ -415,7 +415,7 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
         .map(from_ast_named_expression)
         .collect::<SqlResult<_>>()?;
 
-    let group_by = group_by
+    let (group_by, grouping_sets) = group_by
         .map(|x| -> SqlResult<_> {
             let GroupByClause {
                 group_by: _,
@@ -435,24 +435,10 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
                         .into_items()
                         .map(from_ast_grouping_set)
                         .collect::<SqlResult<Vec<_>>>()?;
-                    // Spark groups by the listed expressions, those in no set always NULL, and
-                    // numbers the bits of `grouping_id` in their order. Grouping sets alone do so
-                    // when they name the listed expressions in the same order.
-                    let mut named: Vec<&spec::Expr> = vec![];
-                    for e in sets.iter().flatten() {
-                        if !named.contains(&e) {
-                            named.push(e);
-                        }
-                    }
-                    if !named.iter().copied().eq(expr.iter()) {
-                        return Err(SqlError::unsupported(
-                            "GROUP BY with GROUPING SETS of other than the listed expressions in their order",
-                        ));
-                    }
-                    vec![spec::Expr::GroupingSets(sets)]
+                    return Ok((expr, Some(sets)));
                 }
             };
-            Ok(expr)
+            Ok((expr, None))
         })
         .transpose()?
         .unwrap_or_default();
@@ -476,6 +462,7 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
         spec::QueryPlan::new(spec::QueryNode::Aggregate(spec::Aggregate {
             input: Box::new(plan),
             grouping: group_by,
+            grouping_sets,
             aggregate: projection,
             having,
             with_grouping_expressions: false,
@@ -819,6 +806,7 @@ fn query_plan_with_pipe_aggregate(
         spec::Aggregate {
             input: Box::new(plan),
             grouping: grouping.collect(),
+            grouping_sets: None,
             aggregate: keys.iter().cloned().chain(aggregates).collect(),
             having: None,
             with_grouping_expressions: false,

@@ -786,6 +786,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   by that key. It is off by default.
 - The table function `sql_keywords()` lists the keywords of the SQL dialect.
 
+- `GROUP BY a, b GROUPING SETS (...)` whose sets leave out some of the listed expressions or name them
+  in another order. It was refused.
+
+- `HAVING` without `GROUP BY` and aggregates (`SELECT 1 FROM t HAVING true`), and `HAVING` conditions
+  that are numbers or strings, which are read as `BOOLEAN`.
+
+- `percentile_cont` and `percentile_disc` with `WITHIN GROUP` over a window.
+
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
   implements one append call. See

@@ -1548,7 +1548,7 @@ mod tests {
         assert_eq!(grouped_by("a, b WITH CUBE")?, grouped_by("CUBE (a, (b))")?);
         assert_eq!(
             grouped_by("a, b GROUPING SETS (a, (a, b))")?,
-            grouped_by("GROUPING SETS ((a), (a, b))")?
+            grouped_by("a, b GROUPING SETS ((a), (a, b))")?
         );
         Ok(())
     }

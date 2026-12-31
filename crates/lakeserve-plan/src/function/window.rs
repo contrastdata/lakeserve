@@ -35,6 +35,7 @@ use lakeserve_function::aggregate::kurtosis::KurtosisFunction;
 use lakeserve_function::aggregate::max_min_by::{MaxByFunction, MinByFunction};
 use lakeserve_function::aggregate::mode::ModeFunction;
 use lakeserve_function::aggregate::percentile::PercentileFunction;
+use lakeserve_function::aggregate::percentile_disc::percentile_disc_udaf;
 use lakeserve_function::aggregate::product::ProductFunction;
 use lakeserve_function::aggregate::regr::{Regr, RegrType};
 use lakeserve_function::aggregate::skewness::SkewnessFunc;
@@ -691,6 +692,33 @@ fn percentile_exact_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     })))
 }
 
+/// `percentile_cont(p) WITHIN GROUP (ORDER BY x)`, which is `percentile(x, p)`, or
+/// `percentile(x, 1 - p)` for a descending order.
+fn percentile_cont(mut input: WinFunctionInput) -> PlanResult<expr::Expr> {
+    let percentile = input.arguments.one()?;
+    let sort = std::mem::take(&mut input.order_by).one()?;
+    let percentile = if sort.asc {
+        percentile
+    } else {
+        lit(1.0_f64) - cast(percentile, DataType::Float64)
+    };
+    input.arguments = vec![sort.expr, percentile];
+    percentile_exact_agg(input)
+}
+
+fn percentile_disc(input: WinFunctionInput) -> PlanResult<expr::Expr> {
+    let percentile = input.arguments.one()?;
+    let sort = input.order_by.one()?;
+    Ok(aggregate_udf_window_expr(
+        percentile_disc_udaf(input.function_context.plan_config.ansi_mode),
+        vec![sort.expr, percentile, lit(!sort.asc)],
+        input.partition_by,
+        vec![],
+        input.window_frame,
+        input.ignore_nulls,
+    ))
+}
+
 fn approx_count_distinct(input: WinFunctionInput) -> PlanResult<expr::Expr> {
     let WinFunctionInput {
         arguments,
@@ -793,6 +821,8 @@ fn list_built_in_window_functions() -> Vec<(&'static str, WinFunction)> {
         ),
         ("percentile", F::custom(percentile_exact_agg)),
         ("percentile_approx", F::custom(approx_percentile)),
+        ("percentile_cont", F::custom(percentile_cont)),
+        ("percentile_disc", F::custom(percentile_disc)),
         ("product", F::custom(product)),
         (
             "regr_avgx",
@@ -1010,26 +1040,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inverse_distribution_functions_are_not_implemented_with_over() -> PlanResult<()> {
-        for (sql, message) in [
-            (
-                "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) OVER () \
-                 FROM VALUES (1) AS t(x)",
-                "not implemented: WITHIN GROUP clause in window expression",
-            ),
-            (
-                "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY x) OVER () \
-                 FROM VALUES (1) AS t(x)",
-                "not implemented: WITHIN GROUP clause in window expression",
-            ),
-            (
-                "SELECT percentile_cont(0.5) OVER () FROM VALUES (1) AS t(x)",
-                "not implemented: percentile_cont with OVER",
-            ),
-        ] {
-            let error = execute_sql_error(sql, true).await?;
-            assert!(error.contains(message), "{sql}: {error}");
-        }
+    async fn inverse_distribution_functions_need_within_group_with_over() -> PlanResult<()> {
+        let rows = execute_sql(
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) OVER (), \
+             percentile_disc(0.5) WITHIN GROUP (ORDER BY x) OVER () FROM VALUES (1), (2) AS t(x)",
+            true,
+        )
+        .await?;
+        let double = |value: f64| ScalarValue::Float64(Some(value));
+        assert_eq!(rows, vec![vec![double(1.5), double(1.0)]; 2]);
+        let sql = "SELECT percentile_cont(0.5) OVER () FROM VALUES (1) AS t(x)";
+        let error = execute_sql_error(sql, true).await?;
+        assert!(error.contains("one value expected"), "{sql}: {error}");
         Ok(())
     }
 
