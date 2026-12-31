@@ -259,6 +259,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `overlay` takes a position of 0 or less, as in `overlay('Spark SQL' PLACING '_' FROM -3)`, which
+  counts from the end as `substring` does, and ignores any negative length. It returned other text or
+  failed.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.

@@ -31,6 +31,7 @@ use lakeserve_function::scalar::string::spark_encode_decode::{SparkDecode, Spark
 use lakeserve_function::scalar::string::spark_initcap::SparkInitcap;
 use lakeserve_function::scalar::string::spark_length::{SparkBitLength, SparkOctetLength};
 use lakeserve_function::scalar::string::spark_mask::SparkMask;
+use lakeserve_function::scalar::string::spark_overlay::SparkOverlay;
 use lakeserve_function::scalar::string::spark_quote::SparkQuote;
 use lakeserve_function::scalar::string::spark_regex::{SparkRegex, SparkRegexKind};
 use lakeserve_function::scalar::string::spark_regexp_extract_all::{
@@ -263,54 +264,6 @@ fn left(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         return Ok(binary_substring(value, lit(1_i64), Some(length)));
     }
     Ok(expr_fn::left(value, length))
-}
-
-fn overlay(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let ScalarFunctionInput {
-        arguments: mut args,
-        function_context,
-    } = input;
-    if let [input, replace, position, rest @ ..] = args.as_slice()
-        && is_binary(input, function_context.schema)?
-    {
-        // Spark: the bytes before `position`, `replace`, and the bytes from `position + length`,
-        // where `length` is that of `replace` unless given (and not -1).
-        let length = match rest.first() {
-            Some(length)
-                if !matches!(
-                    length,
-                    expr::Expr::Literal(ScalarValue::Int64(Some(-1)), _)
-                        | expr::Expr::Literal(ScalarValue::Int32(Some(-1)), _)
-                ) =>
-            {
-                cast(length.clone(), DataType::Int64)
-            }
-            _ => cast(
-                ScalarUDF::from(SparkOctetLength::new()).call(vec![replace.clone()]),
-                DataType::Int64,
-            ),
-        };
-        let position = cast(position.clone(), DataType::Int64);
-        return Ok(ScalarUDF::from(SparkConcat::new()).call(vec![
-            binary_substring(
-                input.clone(),
-                lit(1_i64),
-                Some(position.clone() - lit(1_i64)),
-            ),
-            replace.clone(),
-            binary_substring(input.clone(), position + length, None),
-        ]));
-    }
-    if args.len() == 4
-        && matches!(
-            args[3],
-            expr::Expr::Literal(ScalarValue::Int64(Some(-1)), _)
-                | expr::Expr::Literal(ScalarValue::Int32(Some(-1)), _)
-        )
-    {
-        args.pop();
-    }
-    Ok(expr_fn::overlay(args))
 }
 
 fn position(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
@@ -621,7 +574,7 @@ pub(super) fn list_built_in_string_functions() -> Vec<(&'static str, ScalarFunct
         ("make_valid_utf8", F::udf(MakeValidUtf8::new())),
         ("mask", F::udf(SparkMask::new())),
         ("octet_length", F::custom(octet_length)),
-        ("overlay", F::custom(overlay)),
+        ("overlay", F::udf(SparkOverlay::new())),
         ("position", F::custom(position)),
         ("printf", F::udf(FormatStringFunc::new())),
         ("quote", F::udf(SparkQuote::new())),
