@@ -276,9 +276,14 @@ fn read_ranges(path: &std::path::Path, ranges: &[Range<u64>], ahead: bool) -> Op
         .collect()
 }
 
+/// Whether a read of `file` at `offset` would wait for the disk, as far as the file system tells.
+pub fn waits_for_disk(file: &File, offset: u64) -> bool {
+    matches!(cached_ranges(file, &[offset..offset + 1]), Cached::Waits)
+}
+
 /// Starts reading `ranges` of `file` into the page cache, which a read of them then waits for.
 #[cfg(target_os = "linux")]
-fn read_ahead(file: &File, ranges: &[Range<u64>]) {
+pub fn read_ahead(file: &File, ranges: &[Range<u64>]) {
     use std::os::fd::AsRawFd;
     for range in ranges {
         let (Ok(offset), Ok(len)) = (
@@ -294,7 +299,7 @@ fn read_ahead(file: &File, ranges: &[Range<u64>]) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_ahead(_file: &File, _ranges: &[Range<u64>]) {}
+pub fn read_ahead(_file: &File, _ranges: &[Range<u64>]) {}
 
 impl fmt::Display for LocalFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
