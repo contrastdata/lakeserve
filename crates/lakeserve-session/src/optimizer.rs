@@ -178,10 +178,13 @@ impl OptimizerRule for AutoDistinctCount {
     }
 }
 
+/// The `defaults` (see [`default_optimizer_rules`]) for a session whose distinct rewrites have
+/// `scope`.
 pub(crate) fn optimizer_rules_for(
+    defaults: &[Arc<dyn OptimizerRule + Send + Sync>],
     scope: Option<Arc<AutoDistinctRewrite>>,
 ) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
-    let mut rules = default_optimizer_rules();
+    let mut rules = defaults.to_vec();
     if let Some(scope) = scope {
         for rule in &mut rules {
             if rule.name() == SingleDistinctToGroupBy::new().name() {
@@ -241,7 +244,7 @@ mod tests {
                 true => Deployment::SingleProcess,
                 false => Deployment::Mesh,
             }));
-            let rule = optimizer_rules_for(Some(Arc::clone(&scope)))
+            let rule = optimizer_rules_for(&default_optimizer_rules(), Some(Arc::clone(&scope)))
                 .into_iter()
                 .find(|r| r.name() == SingleDistinctToGroupBy::new().name())
                 .ok_or_else(|| {
@@ -300,9 +303,12 @@ mod tests {
         options.optimizer.enable_single_distinct_to_group_by = false;
         options.execution.target_partitions = 4;
         let config = OptimizerContext::new_with_config_options(Arc::new(options));
-        let rule = optimizer_rules_for(Some(Arc::new(AutoDistinctRewrite::new(
-            Deployment::SingleProcess,
-        ))))
+        let rule = optimizer_rules_for(
+            &default_optimizer_rules(),
+            Some(Arc::new(AutoDistinctRewrite::new(
+                Deployment::SingleProcess,
+            ))),
+        )
         .into_iter()
         .find(|r| r.name() == SingleDistinctToGroupBy::new().name())
         .ok_or_else(|| datafusion::common::internal_datafusion_err!("missing distinct rewrite"))?;

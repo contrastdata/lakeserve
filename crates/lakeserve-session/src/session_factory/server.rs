@@ -7,7 +7,7 @@ use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::functions_aggregate::first_last::first_value_udaf;
-use datafusion::optimizer::OptimizerRule;
+use datafusion::optimizer::{AnalyzerRule, OptimizerRule};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -53,8 +53,8 @@ use lakeserve_telemetry::telemetry::global_system_store_reader;
 use crate::catalog::{SharedCatalogProviders, create_catalog_manager, prepare_catalogs};
 use crate::formats::registry_with_sources;
 use crate::optimizer::{
-    default_analyzer_rules, optimizer_rules_for, server_optimizer_rules, server_partitioning_rules,
-    server_physical_optimizer_rules,
+    default_analyzer_rules, default_optimizer_rules, optimizer_rules_for, server_optimizer_rules,
+    server_partitioning_rules, server_physical_optimizer_rules,
 };
 use crate::planner::query_planner_with;
 use crate::runtime::{
@@ -116,6 +116,11 @@ pub struct ServerSessionFactory {
     plan_artifacts: Option<Arc<ArtifactCache>>,
     /// The optimized logical plans of the sessions' queries.
     kept_plans: Arc<KeptPlans>,
+    /// The analyzer rules of the sessions, which hold nothing of any one session.
+    analyzer_rules: Vec<Arc<dyn AnalyzerRule + Send + Sync>>,
+    /// The first logical optimizer rules of the sessions, before a session's own scope for
+    /// distinct rewrites is in them (see [`optimizer_rules_for`]).
+    default_optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
     /// Logical optimizer rules that run after the defaults: the server's, then the resources'.
     optimizer_rules: Vec<Arc<dyn OptimizerRule + Send + Sync>>,
     /// Physical optimizer rules that run before the last filter pushdown: the server's, then the
@@ -203,6 +208,8 @@ impl ServerSessionFactory {
             local_parquet_reader_factory,
             plan_artifacts,
             kept_plans: Arc::new(KeptPlans::within(memory_limit)),
+            analyzer_rules: default_analyzer_rules(),
+            default_optimizer_rules: default_optimizer_rules(),
             optimizer_rules,
             physical_optimizer_rules,
             partitioning_rules,
@@ -318,8 +325,10 @@ impl ServerSessionFactory {
         let runtime = self
             .runtime_env
             .create(|builder| self.mutator.mutate_runtime_env(builder, info))?;
-        let mut optimizer_rules =
-            optimizer_rules_for(config.get_extension::<AutoDistinctRewrite>());
+        let mut optimizer_rules = optimizer_rules_for(
+            &self.default_optimizer_rules,
+            config.get_extension::<AutoDistinctRewrite>(),
+        );
         optimizer_rules.extend(self.optimizer_rules.iter().cloned());
         let mut physical = physical_optimizer_options(
             &self.config,
@@ -336,7 +345,7 @@ impl ServerSessionFactory {
         let builder = SessionStateBuilder::new()
             .with_config(config)
             .with_runtime_env(runtime)
-            .with_analyzer_rules(default_analyzer_rules())
+            .with_analyzer_rules(self.analyzer_rules.clone())
             .with_optimizer_rules(optimizer_rules)
             .with_physical_optimizer_rules(get_physical_optimizers(physical))
             .with_statistics_registry(registry)
