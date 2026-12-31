@@ -38,6 +38,7 @@ use lakeserve_common_datafusion::scan::{KeptParts, parquet_reader_factory};
 use lakeserve_common_datafusion::session::parallelism::{next_local_share, session_topology};
 use lakeserve_common_datafusion::session::topology::Deployment;
 use lakeserve_common_datafusion::session::width::{WidthByTime, WidthRun, sized};
+use lakeserve_common_datafusion::statistics::estimating_for;
 use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::row_fetch::RowFetchExec;
 use lakeserve_memory::{Tracked, detached};
@@ -335,7 +336,8 @@ impl KeptQuery {
         let mut files = vec![];
         for scan in scans(plan) {
             let inputs = &self.plan.inputs;
-            let Some(planned) = inputs.planned_files(&registry, &scan, state).await else {
+            let planned = inputs.planned_files(&registry, &scan, state);
+            let Some(planned) = estimating_for(plan, planned).await else {
                 log::debug!(
                     "no physical plan of a repeated query is kept, whose scan of {} may be planned \
                      otherwise the next time",

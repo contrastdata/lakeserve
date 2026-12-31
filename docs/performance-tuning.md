@@ -305,7 +305,8 @@ Aggregates stay apart when:
 
 While planning, Lakeserve runs the filters of Iceberg tables of at most
 `lakeserve.optimizer.filter_sample_max_rows` rows (262,144 by default) and estimates joins from the
-rows they keep. Tables with deletes are left out.
+rows they keep. Tables with deletes are left out, and so are queries that read one table without
+grouping or sorting it, for which nothing is estimated.
 
 It also passes what it finds on to other small tables. If a filter keeps the weeks 156 to 208 of a
 calendar, and an inner join holds another small table's week equal to it, the other table is read

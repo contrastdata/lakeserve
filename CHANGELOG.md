@@ -281,6 +281,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   they now give it back when queries need it, and a later read fetches those blocks again. Servers
   that use 6 GiB or more do not change.
 
+- Workers take the footers of plain Parquet files from the coordinator too, as they do those of
+  Iceberg tables. The coordinator kept them as data, where workers did not find them, so that each
+  worker asked it in vain and then read them from storage again.
+
 - `GROUP BY 1` finds the column at that position under its own name too when it has an alias, in
   other expressions, `HAVING` and window functions: `SELECT a AS g, a + 1 FROM t GROUP BY 1` failed
   with `No field named`.
@@ -812,6 +816,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   each puts its own constants. Set `lakeserve.optimizer.keep_plans.templates = false` to optimize
   each query. See [Repeated queries](docs/performance-tuning.md#repeated-queries).
 
+- A query of one small Iceberg table that neither groups nor sorts it, such as a lookup by key, is
+  planned without running its filter first. Planning does that to estimate joins and groups, which
+  such a query has none of. Nor does it read column values or statistics files for estimates.
+
 - The first query over a table on a local disk takes less time on a server with many cores. Its
   scan reads each row group in many small parts at once, and a volume that serves a limited number
   of reads a second, such as a general-purpose EBS volume, was busy with them long before its
@@ -990,6 +998,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   word, where all of its rows were decoded. A word in 1 of 5,000 rows with one in 29 of 100 takes
   a quarter less time and 44% less CPU on one server, with 10 million rows and nothing decoded
   in the cache.
+
+- Searches of a [text index](docs/iceberg.md#text-indexes) for a phrase and a rarer word read the
+  positions of the phrase's words only in rows that hold the other word, where they read them in
+  every row that holds all of the phrase's words. A common phrase of two words with a word
+  in 1 of 5,000 rows takes a third of the time on one server, with 10 million rows and nothing
+  decoded in the cache.
 
 - Searches for common words of a [text index](docs/iceberg.md#text-indexes) take less time and
   CPU. The rows that hold a word are now marked 128 at a time, where they were marked one by one.

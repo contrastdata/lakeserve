@@ -110,7 +110,7 @@ use column_groups::snapshot_column_groups;
 use equality::{FirstFile, LateScan};
 pub(crate) use frequencies::FrequentItems;
 use frequencies::{FrequencyStatistics, FrequentColumns};
-use lakeserve_common_datafusion::statistics::decoded_size_estimate;
+use lakeserve_common_datafusion::statistics::{decoded_size_estimate, estimates_unread};
 pub use planned_files::PlannedFiles;
 use planned_files::{Answer, FileDeletes, FilesReuse, ScannedFiles};
 pub use planning::IcebergFileScanTask;
@@ -2193,6 +2193,9 @@ impl IcebergScan {
             residual_filters
         };
         let frequencies = async {
+            if estimates_unread() {
+                return None;
+            }
             let cache = self.metadata_cache(session).ok()?;
             self.value_frequencies(estimate_filters, &cache, store_ctx)
                 .await
@@ -2218,6 +2221,9 @@ impl IcebergScan {
             }
             if let Some(sample) = planned.filter_sample.get() {
                 return sample.clone();
+            }
+            if estimates_unread() {
+                return planned.filter_sample.get_or_init(|| None).clone();
             }
             match self
                 .filter_sample(
@@ -2284,6 +2290,7 @@ impl IcebergScan {
         // Planning samples the columns that conjuncts of any filter test by patterns or
         // functions, for their estimates.
         let sampled = conjunction(estimate_filters.to_vec())
+            .filter(|_| !estimates_unread())
             .and_then(|predicate| {
                 let schema = file_scan_config.file_schema();
                 let predicate = simplify_expr(
