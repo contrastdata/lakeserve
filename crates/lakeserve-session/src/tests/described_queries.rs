@@ -50,7 +50,7 @@ async fn a_shown_view_has_its_names_and_query() -> Result<()> {
     for part in [
         "CREATE VIEW ",
         ".v (\n  x COMMENT 'cx',\n  y)\nCOMMENT 'vc'\n",
-        "AS SELECT 1 AS a , 'z' AS b\n",
+        "AS SELECT 1 AS a, 'z' AS b\n",
     ] {
         assert!(shown.contains(part), "{part} is not in {shown}");
     }

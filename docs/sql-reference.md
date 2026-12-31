@@ -35,7 +35,7 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `TRUNCATE TABLE` | Stable | Iceberg tables: removes every row in one commit. Other tables must be managed (not external) and on a local file system. Not on views. |
 | `CREATE TEMPORARY VIEW`, `CREATE GLOBAL TEMPORARY VIEW` | Stable | `AS` a query, or `USING` a format with a `path` option. `OR REPLACE` works. |
 | `CREATE VIEW` | Experimental | In `memory` catalogs and `iceberg_rest` catalogs whose server lists the view endpoints. Not in `iceberg_local` or `glue`. In `iceberg_rest`, `CREATE OR REPLACE VIEW` over an existing view is rejected. |
-| `ALTER VIEW` | Not implemented | Every form: `RENAME TO`, `SET`/`UNSET TBLPROPERTIES`, `AS` a query. |
+| `ALTER VIEW` | Stable | `AS` a query, `RENAME TO`, and for persistent views `SET` and `UNSET TBLPROPERTIES`. A rename creates the view under its new name and then drops the old one. |
 | `DROP VIEW` | Stable | Temporary or persistent views, with `IF EXISTS`. |
 | `CREATE FUNCTION`, `CREATE TEMPORARY FUNCTION` | Work in progress | Not yet parsed. See [user-defined functions](sql-functions.md#user-defined-functions). |
 | `DROP FUNCTION`, `DROP TEMPORARY FUNCTION` | Work in progress | Runs, but there are no user-defined functions to drop. |

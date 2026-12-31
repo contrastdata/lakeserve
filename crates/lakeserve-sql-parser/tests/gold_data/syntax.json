@@ -609,7 +609,10 @@
                   {
                     "sequence": [
                       {
-                        "nonTerminal": "AsQueryClause"
+                        "nonTerminal": "Option(Keyword(As))"
+                      },
+                      {
+                        "nonTerminal": "SourceQuery"
                       }
                     ]
                   }
@@ -2183,7 +2186,7 @@
                         "nonTerminal": "Keyword(As)"
                       },
                       {
-                        "nonTerminal": "Query"
+                        "nonTerminal": "SourceQuery"
                       }
                     ]
                   },
@@ -11322,6 +11325,12 @@
                     "nonTerminal": "Operator(RightParenthesis)"
                   }
                 ]
+              }
+            },
+            {
+              "name": "SourceQuery",
+              "node": {
+                "nonTerminal": "Query"
               }
             },
             {

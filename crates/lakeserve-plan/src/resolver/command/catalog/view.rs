@@ -5,13 +5,14 @@ use datafusion_expr::{LogicalPlan, SubqueryAlias};
 use lakeserve_catalog::command::CatalogCommand;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::manager::tracker::CatalogLogicalPlanId;
+use lakeserve_catalog::manager::view::ViewChange;
 use lakeserve_catalog::provider::{
     CreateTemporaryViewColumnOptions, CreateTemporaryViewOptions, CreateViewColumnOptions,
     CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
 };
 use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
-use lakeserve_common_datafusion::catalog::TemporaryViewSource;
+use lakeserve_common_datafusion::catalog::{TableKind, TemporaryViewSource};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
@@ -234,6 +235,74 @@ impl PlanResolver<'_> {
         })
     }
 
+    pub(in super::super) async fn resolve_catalog_alter_view(
+        &self,
+        view: spec::ObjectName,
+        operation: spec::AlterViewOperation,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<LogicalPlan> {
+        use spec::AlterViewOperation::{Query, Rename, SetProperties, UnsetProperties};
+        let status = self
+            .ctx
+            .extension::<CatalogManager>()?
+            .get_table_or_view(view.parts())
+            .await?;
+        let change = match operation {
+            Query { definition, input } => {
+                let (is_global, comment, properties) = match status.kind {
+                    TableKind::Table { .. } => return Err(not_a_view(&status.name)),
+                    TableKind::View {
+                        comment,
+                        properties,
+                        ..
+                    } => {
+                        let definition = spec::ViewDefinition {
+                            definition,
+                            input,
+                            columns: None,
+                            if_not_exists: false,
+                            replace: true,
+                            comment,
+                            properties,
+                        };
+                        return self
+                            .resolve_catalog_create_view(view, definition, state)
+                            .await;
+                    }
+                    TableKind::TemporaryView {
+                        comment,
+                        properties,
+                        ..
+                    } => (false, comment, properties),
+                    TableKind::GlobalTemporaryView {
+                        comment,
+                        properties,
+                        ..
+                    } => (true, comment, properties),
+                };
+                let definition = spec::TemporaryViewDefinition {
+                    input,
+                    columns: None,
+                    if_not_exists: false,
+                    replace: true,
+                    comment,
+                    properties,
+                };
+                let view = spec::Identifier::from(status.name);
+                return self
+                    .resolve_catalog_create_temporary_view(view, is_global, definition, state)
+                    .await;
+            }
+            Rename { name } => ViewChange::Rename(name.into()),
+            SetProperties { properties } => ViewChange::SetProperties(properties),
+            UnsetProperties { keys } => ViewChange::UnsetProperties(keys),
+        };
+        self.resolve_catalog_command(CatalogCommand::AlterView {
+            view: view.into(),
+            change,
+        })
+    }
+
     pub(in super::super) async fn resolve_catalog_drop_view(
         &self,
         view: spec::ObjectName,
@@ -259,4 +328,10 @@ impl PlanResolver<'_> {
         };
         self.resolve_catalog_command(command)
     }
+}
+
+fn not_a_view(name: &str) -> PlanError {
+    PlanError::AnalysisError(format!(
+        "[EXPECT_VIEW_NOT_TABLE.NO_ALTERNATIVE] The table `{name}` does not support ALTER VIEW ... AS."
+    ))
 }

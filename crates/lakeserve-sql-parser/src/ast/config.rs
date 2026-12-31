@@ -106,19 +106,7 @@ where
                         input.rewind(marker);
                         break;
                     }
-                    Some(
-                        Token::Word { raw, .. }
-                        | Token::String { raw, .. }
-                        | Token::SingleLineComment { raw }
-                        | Token::MultiLineComment { raw },
-                    ) => {
-                        value.push_str(raw);
-                    }
-                    Some(Token::Punctuation(p)) => value.push(p.to_char()),
-                    Some(Token::Space { count }) => value.push_str(&" ".repeat(count)),
-                    Some(Token::Tab { count }) => value.push_str(&"\t".repeat(count)),
-                    Some(Token::LineFeed { count }) => value.push_str(&"\n".repeat(count)),
-                    Some(Token::CarriageReturn { count }) => value.push_str(&"\r".repeat(count)),
+                    Some(token) => token.push_source(&mut value),
                 }
             }
             // A line-comment token can include the statement's trailing semicolons.

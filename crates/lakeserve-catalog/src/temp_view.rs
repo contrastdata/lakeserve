@@ -142,6 +142,22 @@ impl TemporaryViewManager {
         Ok(())
     }
 
+    pub fn rename_view(&self, name: &str, to: &str) -> CatalogResult<()> {
+        let to = to.to_lowercase();
+        let mut views = self.write()?;
+        if views.contains_key(&to) {
+            return Err(CatalogError::AlreadyExists(
+                CatalogObject::TemporaryView,
+                to,
+            ));
+        }
+        let view = views.remove(&name.to_lowercase()).ok_or_else(|| {
+            CatalogError::NotFound(CatalogObject::TemporaryView, name.to_string())
+        })?;
+        views.insert(to, view);
+        Ok(())
+    }
+
     pub fn drop_view(&self, name: &str, if_exists: bool) -> CatalogResult<()> {
         let mut views = self.write()?;
         if views.remove(&name.to_lowercase()).is_none() && !if_exists {

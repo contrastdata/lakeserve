@@ -1663,8 +1663,20 @@ pub enum AlterTableOperation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AlterViewOperation {
-    Unknown,
-    // TODO: add all the alter view operations
+    /// `ALTER VIEW ... AS query`, with the text of the query.
+    Query {
+        definition: String,
+        input: Box<QueryPlan>,
+    },
+    Rename {
+        name: ObjectName,
+    },
+    SetProperties {
+        properties: Vec<(String, String)>,
+    },
+    UnsetProperties {
+        keys: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -489,8 +489,9 @@ mod tests {
             (
                 "CREATE VIEW `saved view` AS SELECT `part key` AS `out.name`, \
                  'it\\'s a string' AS `quoted``literal` FROM `source table` WHERE `part key`>0",
-                "CREATE VIEW `saved view` AS SELECT `part key` AS `out.name` , \
-                 'it\\'s a string' AS `quoted``literal` FROM `source table` WHERE `part key` > 0 ",
+                // A view keeps the text of its query.
+                "CREATE VIEW `saved view` AS SELECT `part key` AS `out.name`, \
+                 'it\\'s a string' AS `quoted``literal` FROM `source table` WHERE `part key`>0 ",
             ),
         ] {
             let statement = parse_one_statement(sql)?;

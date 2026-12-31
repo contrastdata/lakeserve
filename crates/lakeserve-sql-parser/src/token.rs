@@ -52,6 +52,24 @@ impl Token<'_> {
                 | Token::MultiLineComment { .. }
         )
     }
+
+    /// Adds the token to `text` as it is in the source.
+    pub(crate) fn push_source(&self, text: &mut String) {
+        let mut repeat = |character: char, count: usize| {
+            text.extend(std::iter::repeat_n(character, count));
+        };
+        match *self {
+            Token::Word { raw, .. }
+            | Token::String { raw, .. }
+            | Token::SingleLineComment { raw }
+            | Token::MultiLineComment { raw } => text.push_str(raw),
+            Token::Punctuation(punctuation) => text.push(punctuation.to_char()),
+            Token::Space { count } => repeat(' ', count),
+            Token::Tab { count } => repeat('\t', count),
+            Token::LineFeed { count } => repeat('\n', count),
+            Token::CarriageReturn { count } => repeat('\r', count),
+        }
+    }
 }
 
 impl Display for Token<'_> {

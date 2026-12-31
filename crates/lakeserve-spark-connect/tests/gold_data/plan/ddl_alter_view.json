@@ -19,7 +19,32 @@
                 "c"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "query": {
+                  "definition": "SELECT 1",
+                  "input": {
+                    "project": {
+                      "input": {
+                        "empty": {
+                          "produceOneRow": true
+                        },
+                        "planId": null
+                      },
+                      "expressions": [
+                        {
+                          "literal": {
+                            "int32": {
+                              "value": 1
+                            }
+                          }
+                        }
+                      ],
+                      "pipe": null
+                    },
+                    "planId": null
+                  }
+                }
+              }
             },
             "planId": null
           }
@@ -38,7 +63,15 @@
                 "c"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "rename": {
+                  "name": [
+                    "x",
+                    "y",
+                    "z"
+                  ]
+                }
+              }
             },
             "planId": null
           }
@@ -55,7 +88,20 @@
                 "table_name"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "setProperties": {
+                  "properties": [
+                    [
+                      "test",
+                      "test"
+                    ],
+                    [
+                      "comment",
+                      "new_comment"
+                    ]
+                  ]
+                }
+              }
             },
             "planId": null
           }
@@ -72,7 +118,14 @@
                 "table_name"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "unsetProperties": {
+                  "keys": [
+                    "comment",
+                    "test"
+                  ]
+                }
+              }
             },
             "planId": null
           }
@@ -89,7 +142,14 @@
                 "table_name"
               ],
               "ifExists": false,
-              "operation": "unknown"
+              "operation": {
+                "unsetProperties": {
+                  "keys": [
+                    "comment",
+                    "test"
+                  ]
+                }
+              }
             },
             "planId": null
           }

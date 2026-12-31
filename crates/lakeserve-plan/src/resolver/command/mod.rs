@@ -480,7 +480,14 @@ impl PlanResolver<'_> {
                 if_exists,
                 operation,
             } => self.resolve_catalog_alter_table(table, if_exists, operation, state),
-            CommandNode::AlterView { .. } => Err(PlanError::todo("CommandNode::AlterView")),
+            CommandNode::AlterView {
+                view,
+                if_exists: _,
+                operation,
+            } => {
+                self.resolve_catalog_alter_view(view, operation, state)
+                    .await
+            }
             CommandNode::LoadData { .. } => Err(PlanError::todo("CommandNode::LoadData")),
             CommandNode::AnalyzeTable {
                 table,

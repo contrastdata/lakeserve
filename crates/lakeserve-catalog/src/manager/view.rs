@@ -1,11 +1,21 @@
 use lakeserve_common_datafusion::catalog::{TableKind, TableStatus};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{CatalogError, CatalogResult};
 use crate::manager::CatalogManager;
 use crate::provider::{
-    CreateTemporaryViewOptions, CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
+    CreateTemporaryViewOptions, CreateViewColumnOptions, CreateViewOptions,
+    DropTemporaryViewOptions, DropViewOptions,
 };
 use crate::utils::match_pattern;
+
+/// A change of a view that leaves its query as it is.
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
+pub enum ViewChange {
+    Rename(Vec<String>),
+    SetProperties(Vec<(String, String)>),
+    UnsetProperties(Vec<String>),
+}
 
 impl CatalogManager {
     pub async fn list_global_temporary_views(
@@ -194,6 +204,92 @@ impl CatalogManager {
                 source: view.source().clone(),
             },
         })
+    }
+
+    /// Changes a view but not its query. Only a permanent one has properties that can change.
+    pub async fn alter_view<T: AsRef<str>>(
+        &self,
+        view: &[T],
+        change: ViewChange,
+    ) -> CatalogResult<()> {
+        let status = self.get_table_or_view(view).await?;
+        let (columns, definition, comment, mut properties) = match status.kind {
+            TableKind::Table { .. } => {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "[EXPECT_VIEW_NOT_TABLE.NO_ALTERNATIVE] The table `{}` does not support ALTER VIEW.",
+                    status.name
+                )));
+            }
+            kind @ (TableKind::TemporaryView { .. } | TableKind::GlobalTemporaryView { .. }) => {
+                let ViewChange::Rename(to) = change else {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "[EXPECT_PERMANENT_VIEW_NOT_TEMP] 'ALTER VIEW ... TBLPROPERTIES' expects a permanent view but `{}` is a temp view.",
+                        status.name
+                    )));
+                };
+                let [.., to] = to.as_slice() else {
+                    return Err(CatalogError::InvalidArgument(
+                        "a view needs a name".to_string(),
+                    ));
+                };
+                let views = match kind {
+                    TableKind::GlobalTemporaryView { .. } => &self.global_temporary_views,
+                    _ => &self.temporary_views,
+                };
+                return views.rename_view(&status.name, to);
+            }
+            TableKind::View {
+                columns,
+                definition,
+                comment,
+                properties,
+            } => (columns, definition, comment, properties),
+        };
+        let mut renamed = None;
+        match change {
+            ViewChange::Rename(to) => renamed = Some(to),
+            ViewChange::SetProperties(set) => {
+                properties.retain(|(key, _)| !set.iter().any(|(x, _)| x == key));
+                properties.extend(set);
+            }
+            ViewChange::UnsetProperties(keys) => properties.retain(|(key, _)| !keys.contains(key)),
+        }
+        let columns = columns.into_iter().map(|column| CreateViewColumnOptions {
+            name: column.name,
+            data_type: column.data_type,
+            nullable: column.nullable,
+            comment: column.comment,
+        });
+        let options = CreateViewOptions {
+            columns: columns.collect(),
+            definition,
+            if_not_exists: false,
+            replace: renamed.is_none(),
+            comment,
+            properties,
+        };
+        match renamed {
+            None => {
+                self.create_view(view, options).await?;
+            }
+            // Under its new name before it loses the old one, so that no failure loses the view.
+            Some(to) => {
+                // A name alone stays in the view's database, rather than move to the session's.
+                let to = match to.as_slice() {
+                    [name] => {
+                        let mut to: Vec<_> = status.catalog.into_iter().collect();
+                        to.extend(status.database);
+                        to.push(name.clone());
+                        to
+                    }
+                    _ => to,
+                };
+                self.create_view(&to, options).await?;
+                self.drop_view(view, DropViewOptions { if_exists: false })
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn create_view<T: AsRef<str>>(

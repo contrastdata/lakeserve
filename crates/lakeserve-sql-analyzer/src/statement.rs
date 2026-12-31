@@ -14,6 +14,7 @@ use lakeserve_sql_parser::ast::keywords::{By, Cascade, Exists, If, Into, Name, N
 use lakeserve_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use lakeserve_sql_parser::ast::operator::{Minus, Plus};
 use lakeserve_sql_parser::ast::query::{IdentList, Query, QueryBody, QueryTerm, WhereClause};
+use lakeserve_sql_parser::ast::source::SourceQuery;
 use lakeserve_sql_parser::ast::statement::{
     AlterColumnOperation, AlterDatabaseOperation, AlterTableOperation, AlterViewOperation,
     AnalyzeTableModifier, AsQueryClause, Assignment, AssignmentList, ColumnAlteration,
@@ -793,7 +794,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                     let columns = view_columns(columns)
                         .map(from_ast_view_columns)
                         .transpose()?;
-                    let query_text = query.text();
+                    let SourceQuery { query, source } = query;
                     let query = from_ast_query(query)?;
                     if let Some(temporary) = temporary {
                         spec::CommandNode::CreateTemporaryView {
@@ -812,7 +813,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                         spec::CommandNode::CreateView {
                             view: name,
                             definition: spec::ViewDefinition {
-                                definition: query_text,
+                                definition: source,
                                 input: Box::new(query),
                                 columns,
                                 if_not_exists: if_not_exists.is_some(),
@@ -3301,7 +3302,37 @@ fn from_ast_reference_duration(
 }
 
 fn from_ast_alter_view_operation(
-    _operation: AlterViewOperation,
+    operation: AlterViewOperation,
 ) -> SqlResult<spec::AlterViewOperation> {
-    Ok(spec::AlterViewOperation::Unknown)
+    Ok(match operation {
+        AlterViewOperation::RenameView {
+            rename: _,
+            to: _,
+            name,
+        } => spec::AlterViewOperation::Rename {
+            name: from_ast_object_name(name)?,
+        },
+        AlterViewOperation::SetViewProperties {
+            set: _,
+            table_properties: _,
+            properties,
+        } => spec::AlterViewOperation::SetProperties {
+            properties: from_ast_property_list(properties)?,
+        },
+        // Spark ignores a key that is not set, with or without `IF EXISTS`.
+        AlterViewOperation::UnsetViewProperties {
+            unset: _,
+            table_properties: _,
+            if_exists: _,
+            properties,
+        } => spec::AlterViewOperation::UnsetProperties {
+            keys: from_ast_property_key_list(properties)?,
+        },
+        AlterViewOperation::Query(_, SourceQuery { query, source }) => {
+            spec::AlterViewOperation::Query {
+                definition: source,
+                input: Box::new(from_ast_query(query)?),
+            }
+        }
+    })
 }

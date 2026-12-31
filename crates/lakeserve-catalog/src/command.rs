@@ -20,6 +20,7 @@ use crate::lakehouse::{
 };
 use crate::manager::CatalogManager;
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
+use crate::manager::view::ViewChange;
 use crate::provider::{
     AlterDatabaseOptions, AlterTableOptions, CreateDatabaseOptions, CreateTableOptions,
     CreateTemporaryViewOptions, CreateViewOptions, DropDatabaseOptions, DropTableOptions,
@@ -187,6 +188,10 @@ pub enum CatalogCommand {
         is_global: bool,
         options: CreateTemporaryViewOptions<CatalogLogicalPlanId>,
     },
+    AlterView {
+        view: Vec<String>,
+        change: ViewChange,
+    },
     CreateView {
         view: Vec<String>,
         options: CreateViewOptions,
@@ -270,6 +275,7 @@ impl CatalogCommand {
             CatalogCommand::DropSessionVariable { .. } => "DropSessionVariable",
             CatalogCommand::DropView { .. } => "DropView",
             CatalogCommand::CreateTemporaryView { .. } => "CreateTemporaryView",
+            CatalogCommand::AlterView { .. } => "AlterView",
             CatalogCommand::CreateView { .. } => "CreateView",
             CatalogCommand::DescribeTable { .. } => "DescribeTable",
             CatalogCommand::TruncateTable { .. } => "TruncateTable",
@@ -329,6 +335,7 @@ impl CatalogCommand {
             | CatalogCommand::CreateDatabase { .. }
             | CatalogCommand::CreateTable { .. }
             | CatalogCommand::CreateTemporaryView { .. }
+            | CatalogCommand::AlterView { .. }
             | CatalogCommand::CreateView { .. }
             | CatalogCommand::DropDatabase { .. }
             | CatalogCommand::DropTable { .. }
@@ -981,6 +988,10 @@ impl CatalogCommand {
                 } else {
                     manager.create_temporary_view(&view, options).await?;
                 }
+                display.bools().to_record_batch(vec![true])?
+            }
+            CatalogCommand::AlterView { view, change } => {
+                manager.alter_view(&view, change).await?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateView { view, options } => {

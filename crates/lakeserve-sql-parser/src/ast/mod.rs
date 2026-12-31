@@ -6,4 +6,5 @@ pub mod keywords;
 pub mod literal;
 pub mod operator;
 pub mod query;
+pub mod source;
 pub mod statement;

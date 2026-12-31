@@ -39,6 +39,7 @@ use crate::ast::operator::{
 use crate::ast::query::{
     AliasClause, FromFirstBody, IdentList, Query, QueryModifier, WhereClause, WithClause,
 };
+use crate::ast::source::SourceQuery;
 use crate::combinator::{boxed, compose, sequence, unit};
 use crate::common::Sequence;
 use crate::options::ParserOptions;
@@ -627,8 +628,8 @@ pub enum CreateViewDefinition {
         columns: Option<ViewColumnList>,
         clauses: Vec<CreateViewClause>,
         r#as: As,
-        #[parser(function = |(q, _), _| q)]
-        query: Query,
+        #[parser(function = |(q, _), o| compose(q, o))]
+        query: SourceQuery,
     },
     Using {
         temporary: TemporaryViewClause,
@@ -1188,7 +1189,10 @@ pub enum AlterViewOperation {
         if_exists: Option<(If, Exists)>,
         properties: PropertyKeyList,
     },
-    Query(#[parser(function = |(q, _), o| compose(q, o))] AsQueryClause),
+    Query(
+        Option<As>,
+        #[parser(function = |(q, _), o| compose(q, o))] SourceQuery,
+    ),
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
