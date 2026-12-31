@@ -117,6 +117,12 @@ impl OptimizerRule for EagerAggregation {
     }
 }
 
+/// The rows that `plan` makes, estimated from the statistics of the tables it reads and its filters,
+/// where it is of tables whose rows are counted.
+pub fn estimated_rows(plan: &LogicalPlan) -> Option<u64> {
+    cardinality::Cardinality::of(plan).map(|cardinality| cardinality.rows)
+}
+
 /// How each aggregate is split into a partial and a final step.
 #[derive(Clone, Copy)]
 enum Split {

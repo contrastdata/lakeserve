@@ -25,6 +25,7 @@ use lakeserve_logical_optimizer::materialized_cte::ReviseMaterializedCtes;
 pub(crate) mod distinct_membership;
 mod grouped_distinct;
 mod input_file_metadata;
+mod separate_distinct;
 
 pub fn default_analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
     let mut rules = lakeserve_logical_optimizer::default_analyzer_rules();
@@ -119,6 +120,18 @@ impl OptimizerRule for AutoDistinctCount {
         let LogicalPlan::Aggregate(aggregate) = &plan else {
             return Ok(Transformed::no(plan));
         };
+        let options = config.options();
+        // Counts of many values beside other aggregates are computed apart from them. This rule
+        // then meets each part as an aggregate of its own.
+        if options.optimizer.enable_single_distinct_to_group_by
+            && options.execution.target_partitions > 1
+        {
+            let counts = separate_distinct::separate_counts(aggregate, &options);
+            if !counts.is_empty() {
+                let separated = separate_distinct::separate(aggregate, &counts)?;
+                return Ok(Transformed::yes(separated));
+            }
+        }
         let global = aggregate.group_expr.is_empty();
         // The states of `avg` and the like cost each pair more than they cost the accumulators,
         // which pays without groups: all the values would meet in one partition.
@@ -166,11 +179,10 @@ impl OptimizerRule for AutoDistinctCount {
         // tell that the accumulators have little to merge. Those of other aggregates carry their
         // states, which pays only where the statistics tell of much. The pairs of groups pay
         // while they fit in memory.
-        let options = config.options();
         let pays = grouped_distinct::merges_dominate(aggregate, &options).unwrap_or(lone)
             && (global
                 || (lone || grouped_distinct::has_few_groups(aggregate))
-                    && grouped_distinct::pairs_fit(aggregate, &options));
+                    && grouped_distinct::pairs_fit(aggregate, 1, &options));
         if pays {
             return rule.rewrite(plan, config);
         }

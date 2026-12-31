@@ -35,7 +35,7 @@ use datafusion::optimizer::OptimizerConfig;
 use lakeserve_common_datafusion::options::PlanResources;
 use lakeserve_iceberg::logical::IcebergTableSource;
 
-fn unaliased(mut expr: &Expr) -> &Expr {
+pub(super) fn unaliased(mut expr: &Expr) -> &Expr {
     while let Expr::Alias(alias) = expr {
         expr = &alias.expr;
     }
@@ -43,7 +43,7 @@ fn unaliased(mut expr: &Expr) -> &Expr {
 }
 
 /// The argument of the `count(DISTINCT)` that is the only aggregate, without a filter or order.
-fn lone_count(aggregate: &Aggregate) -> Option<&Expr> {
+pub(super) fn lone_count(aggregate: &Aggregate) -> Option<&Expr> {
     let [expr] = aggregate.aggr_expr.as_slice() else {
         return None;
     };
@@ -242,7 +242,9 @@ fn groups_are_many(
 /// the distinct values of the columns. Without a bound, the pairs are taken to fit where they
 /// spread values that the accumulators would merge in some of the partitions: where the
 /// statistics count fewer than a million distinct values of every grouping column.
-pub(super) fn pairs_fit(aggregate: &Aggregate, options: &ConfigOptions) -> bool {
+///
+/// `at_once` such counts are computed at the same time.
+pub(super) fn pairs_fit(aggregate: &Aggregate, at_once: usize, options: &ConfigOptions) -> bool {
     let groups = grouping_distinct_counts(aggregate);
     let counts = counted_values(aggregate, &groups);
     let Some(pairs) = most_pairs(counts, scanned_rows(&aggregate.input)) else {
@@ -261,7 +263,10 @@ pub(super) fn pairs_fit(aggregate: &Aggregate, options: &ConfigOptions) -> bool 
         })
         .sum::<usize>()
         + STATE_WIDTH * aggregate.aggr_expr.len().saturating_sub(1);
-    let bytes = pairs.saturating_mul(width).saturating_mul(PAIR_COPIES);
+    let bytes = pairs
+        .saturating_mul(width)
+        .saturating_mul(PAIR_COPIES)
+        .saturating_mul(at_once);
     let partitions = options.execution.target_partitions.max(1);
     PlanResources::have_memory_per_partition(options, (bytes / partitions) as u64)
 }
@@ -273,7 +278,15 @@ pub(super) fn pairs_fit(aggregate: &Aggregate, options: &ConfigOptions) -> bool 
 /// the accumulators are faster: a row only looks its value up, and is not sent to another
 /// partition.
 pub(super) fn merges_dominate(aggregate: &Aggregate, options: &ConfigOptions) -> Option<bool> {
-    let rows = scanned_rows(&aggregate.input)?;
+    merges_dominate_among(aggregate, scanned_rows(&aggregate.input)?, options)
+}
+
+/// [`merges_dominate`] where the aggregate reads `rows` rows.
+pub(super) fn merges_dominate_among(
+    aggregate: &Aggregate,
+    rows: usize,
+    options: &ConfigOptions,
+) -> Option<bool> {
     let groups = grouping_distinct_counts(aggregate);
     let pairs = most_pairs(counted_values(aggregate, &groups), Some(rows))?;
     let groups = groups
