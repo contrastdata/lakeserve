@@ -971,15 +971,22 @@ impl Matches {
 
     /// Like [`Self::selection`], but rows outside `among`, if given, may be missing. If those
     /// are fewer than the blocks of postings, most blocks hold none of them and are not decoded.
+    /// A list that the cache would keep is decoded once for many queries, so it takes far fewer
+    /// rows for looking them up each time to cost less.
     async fn selection_among(self, among: Option<&RowSelection>) -> Option<RowSelection> {
         let Some(among) = among else {
             return self.selection().await;
+        };
+        let rows_per_seek = if self.postings.is_some() {
+            4 * BLOCK
+        } else {
+            BLOCK
         };
         let info = match &self.lists {
             Lists::Single(Some(info))
                 if (info.doc_freq as usize) < self.rows
                     && info.doc_freq as usize <= MAX_POSTINGS
-                    && among.row_count() < (info.doc_freq / BLOCK) as usize =>
+                    && among.row_count() < (info.doc_freq / rows_per_seek) as usize =>
             {
                 info
             }
