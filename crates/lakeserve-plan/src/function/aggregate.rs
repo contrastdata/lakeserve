@@ -237,7 +237,7 @@ pub(super) fn coerce_string_sum_arguments(
                         }
                         _ => argument,
                     };
-                    Ok(string_to_double(argument, ansi_mode))
+                    string_to_double(argument, ansi_mode)
                 }
                 // Spark sums NULLs as DOUBLE.
                 DataType::Null => Ok(cast(argument, DataType::Float64)),
@@ -1360,6 +1360,7 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion_expr::{EmptyRelation, ExprSchemable, LogicalPlan, LogicalPlanBuilder, col};
+    use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 
     use super::*;
     use crate::config::PlanConfig;
@@ -1781,13 +1782,13 @@ mod tests {
             let schema = sum_test_schema(data_type)?;
             let ansi_arguments =
                 coerce_string_sum_arguments(vec![col("value")], None, schema.as_ref(), true)?;
-            assert_eq!(ansi_arguments, vec![cast(col("value"), DataType::Float64)]);
+            assert_eq!(ansi_arguments, vec![string_to_double(col("value"), true)?]);
 
             let legacy_arguments =
                 coerce_string_sum_arguments(vec![col("value")], None, schema.as_ref(), false)?;
             assert_eq!(
                 legacy_arguments,
-                vec![string_to_double(col("value"), false)]
+                vec![string_to_double(col("value"), false)?]
             );
         }
         Ok(())
@@ -1824,7 +1825,12 @@ mod tests {
             when(filter.clone(), col("value")).otherwise(lit(ScalarValue::Utf8(None)))?;
         assert_eq!(
             sum.params.args,
-            vec![cast(masked_argument, DataType::Float64)]
+            vec![SparkCast::cast(
+                masked_argument,
+                &DataType::Utf8,
+                &DataType::Float64,
+                SparkCastMode::Fail,
+            )?]
         );
         assert_eq!(sum.params.filter, Some(Box::new(filter)));
         assert!(sum.params.distinct);

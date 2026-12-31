@@ -7,13 +7,10 @@ use arrow::datatypes::DataType;
 use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams};
 use datafusion_expr::{AggregateUDF, ExprSchemable, ScalarUDF, cast, expr, lit};
-use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
-use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_function::aggregate::tuple_sketch::{TupleAggregate, TupleSketchAggregate};
 use lakeserve_function::scalar::misc::tuple_sketch::{TupleOperation, TupleSketchFunction};
-use lakeserve_function::scalar::spark_cast_mode::SparkCastMode;
-use lakeserve_function::scalar::spark_numeric_cast::SparkNumericCast;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_function::sketch::{
     DEFAULT_THETA_LG_NOM_ENTRIES, TupleSummaryKind as Kind, TupleSummaryMode,
@@ -339,34 +336,8 @@ pub(super) fn key_type_error(name: &str, data_type: &DataType) -> PlanError {
 /// An INT summary as Spark casts it implicitly: a number as Spark's cast in the session's mode.
 fn integer_summary(summary: expr::Expr, context: &FunctionContextInput) -> PlanResult<expr::Expr> {
     let from = summary.get_type(context.schema)?;
-    let spark_number = matches!(
-        from,
-        DataType::Int64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Decimal128(..)
-            | DataType::Decimal256(..)
-    );
-    if !spark_number {
-        return Ok(cast(summary, DataType::Int32));
-    }
-    let service = context.session_context.extension::<PlanService>()?;
-    let name = |t: &DataType| -> PlanResult<String> {
-        let name = service.plan_formatter().data_type_to_simple_string(t)?;
-        Ok(format!("\"{}\"", name.to_ascii_uppercase()))
-    };
-    let mode = if context.plan_config.ansi_mode {
-        SparkCastMode::Fail
-    } else {
-        SparkCastMode::Legacy
-    };
-    Ok(ScalarUDF::from(SparkNumericCast::new()).call(vec![
-        summary,
-        lit(ScalarValue::Int32(None)),
-        lit(name(&from)?),
-        lit(name(&DataType::Int32)?),
-        lit(mode.name()),
-    ]))
+    let mode = SparkCastMode::new(context.plan_config.ansi_mode);
+    Ok(SparkCast::cast(summary, &from, &DataType::Int32, mode)?)
 }
 
 fn aggregate_function(

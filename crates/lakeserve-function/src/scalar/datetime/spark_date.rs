@@ -40,7 +40,7 @@ impl SparkDate {
         match parse_date_text(value) {
             Some(date) => Ok(Some(Date32Type::from_naive_date(date))),
             None if is_try => Ok(None),
-            None => Err(invalid_input(value, "DATE")),
+            None => Err(invalid_input(value, &DataType::Date32)),
         }
     }
 

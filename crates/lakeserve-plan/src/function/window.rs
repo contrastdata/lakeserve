@@ -1205,7 +1205,7 @@ mod tests {
             let expr::Expr::WindowFunction(sum) = expression else {
                 return Err(PlanError::internal("expected window SUM expression"));
             };
-            let expected_argument = string_to_double(col("value"), ansi_mode);
+            let expected_argument = string_to_double(col("value"), ansi_mode)?;
             assert_eq!(sum.params.args, vec![expected_argument]);
             assert_eq!(sum.params.partition_by, partition_by);
             assert_eq!(sum.params.order_by, order_by);

@@ -135,7 +135,7 @@ fn spark_isnan(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let arg = input.arguments.one()?;
     let arg = match arg.get_type(input.function_context.schema)? {
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            super::math::string_to_double(arg, input.function_context.plan_config.ansi_mode)
+            super::math::string_to_double(arg, input.function_context.plan_config.ansi_mode)?
         }
         _ => arg,
     };

@@ -66,6 +66,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `'1.5f'` are a FLOAT or DOUBLE. The same holds in arrays, maps and structs. A string that does not
   convert fails with Spark's `CAST_INVALID_INPUT` error, which names the string and the type.
 
+- A string argument that a function takes as a number, as in `sum`, `avg`, `isnan`, `round`,
+  `nullifzero` or `-x`, converts as `CAST` does: `sum('4d')` is 4.0 and failed before. A string that
+  does not convert fails with `CAST_INVALID_INPUT`. Without ANSI mode, `try_add('4d', 1)` is 5.0,
+  and was NULL.
+
+- The column of a cast of a cast is named as in Spark: `CAST(CAST(s AS INT) AS BIGINT)`, and `s`
+  before. The cast of a column still has the column's name.
+
 - An interval of days, hours or minutes that is cast to an integer or a DECIMAL is a number of those,
   as in Spark. `CAST(INTERVAL '26' HOUR AS INT)` is 26, and was 93600, the seconds.
 

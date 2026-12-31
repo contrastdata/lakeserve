@@ -9,11 +9,10 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::ScalarValue;
-use datafusion_expr::{Expr, ExprSchemable, ScalarUDF, cast, lit, try_cast};
+use datafusion_expr::{Expr, ExprSchemable, ScalarUDF, cast, lit};
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_function::scalar::datetime::spark_date::SparkDate;
-use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::math::spark_try_arithmetic::{SparkTryArithmetic, TryOperation};
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 
 use crate::error::PlanResult;
@@ -157,6 +156,9 @@ impl TryArithmetic<'_> {
         } else {
             &left_type
         };
+        let to = |string: Expr, to: &DataType| {
+            SparkCast::cast(string, &DataType::Utf8, to, SparkCastMode::Null)
+        };
         let string = |string: Expr| -> PlanResult<Option<Expr>> {
             Ok(Some(match (self.operation, other) {
                 (_, number) if number.is_numeric() => {
@@ -165,17 +167,13 @@ impl TryArithmetic<'_> {
                     } else {
                         DataType::Float64
                     };
-                    try_cast(string, target)
+                    to(string, &target)?
                 }
-                (Multiply, interval) if is_interval(interval) => {
-                    try_cast(string, DataType::Float64)
-                }
+                (Multiply, interval) if is_interval(interval) => to(string, &DataType::Float64)?,
                 (Divide, interval) if is_interval(interval) && !string_first => {
-                    try_cast(string, DataType::Float64)
+                    to(string, &DataType::Float64)?
                 }
-                (Subtract, DataType::Date32) => {
-                    ScalarUDF::from(SparkDate::new(true)).call(vec![string])
-                }
+                (Subtract, DataType::Date32) => to(string, &DataType::Date32)?,
                 (Subtract, DataType::Timestamp(TimeUnit::Microsecond, timezone)) => {
                     self.string_to_timestamp(string, timezone.clone())?
                 }
@@ -214,8 +212,9 @@ impl TryArithmetic<'_> {
     }
 
     fn string_to_timestamp(&self, string: Expr, timezone: Option<Arc<str>>) -> PlanResult<Expr> {
-        let cast = SparkTimestamp::try_new(timezone, self.ansi(), true)?;
-        Ok(ScalarUDF::from(cast).call(vec![string]))
+        let to = DataType::Timestamp(TimeUnit::Microsecond, timezone);
+        let mode = SparkCastMode::Null;
+        Ok(SparkCast::cast(string, &DataType::Utf8, &to, mode)?)
     }
 
     /// A DATE or TIMESTAMP with an interval, or a DATE with a number of days.

@@ -39,7 +39,7 @@ use lakeserve_function::scalar::math::spark_sqrt::SparkSqrt;
 use lakeserve_function::scalar::math::spark_unhex::SparkUnHex;
 use lakeserve_function::scalar::math::spark_uniform::SparkUniform;
 use lakeserve_function::scalar::misc::raise_error::RaiseError;
-use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::{SparkToLargeUtf8, SparkToUtf8, SparkToUtf8View};
 
 use crate::error::{PlanError, PlanResult};
@@ -326,11 +326,11 @@ pub(super) fn spark_minus(input: ScalarFunctionInput) -> PlanResult<Expr> {
     } = input;
     if arguments.len() < 2 {
         let arg = arguments.one()?;
-        Ok(spark_unary_negate(
+        spark_unary_negate(
             arg,
             function_context.plan_config.ansi_mode,
             function_context.schema,
-        ))
+        )
     } else {
         let (left, right) = arguments.two()?;
         let (left_type, right_type) = (
@@ -954,12 +954,11 @@ fn negate_literal(arg: &Expr) -> Option<Expr> {
     Some(lit(negated))
 }
 
-pub(in crate::function) fn string_to_double(arg: Expr, ansi_mode: bool) -> Expr {
-    if ansi_mode {
-        cast(arg, DataType::Float64)
-    } else {
-        ScalarUDF::from(SparkStringCast::float64()).call(vec![arg])
-    }
+/// Spark's implicit cast of a string argument to DOUBLE.
+pub(in crate::function) fn string_to_double(arg: Expr, ansi_mode: bool) -> PlanResult<Expr> {
+    let mode = SparkCastMode::new(ansi_mode);
+    let (from, to) = (&DataType::Utf8, &DataType::Float64);
+    Ok(SparkCast::cast(arg, from, to, mode)?)
 }
 
 // TODO: Spark rounds a DOUBLE via `BigDecimal(d).setScale(scale, HALF_UP)` on the shortest
@@ -990,7 +989,7 @@ fn spark_round(input: ScalarFunctionInput) -> PlanResult<Expr> {
             when(scale.is_null(), lit(ScalarValue::Utf8(None))).otherwise(value.clone())?;
         // Preserve Spark's nullable result; the inner ANSI cast still propagates errors.
         *value = try_cast(
-            string_to_double(guarded, function_context.plan_config.ansi_mode),
+            string_to_double(guarded, function_context.plan_config.ansi_mode)?,
             DataType::Float64,
         );
     }
@@ -1000,8 +999,8 @@ fn spark_round(input: ScalarFunctionInput) -> PlanResult<Expr> {
 /// Spark unary minus / `negative(x)`. Duration negation goes through
 /// `NegateDuration`; everything else uses `SparkNegative`, which honors the ANSI
 /// overflow semantics with `ansi_mode` baked at planning time.
-fn spark_unary_negate(arg: Expr, ansi_mode: bool, schema: &DFSchemaRef) -> Expr {
-    match arg.get_type(schema) {
+fn spark_unary_negate(arg: Expr, ansi_mode: bool, schema: &DFSchemaRef) -> PlanResult<Expr> {
+    Ok(match arg.get_type(schema) {
         // DataFusion's `Negative` doesn't support Duration types, so route those
         // to the dedicated UDF.
         Ok(DataType::Duration(_)) => ScalarUDF::from(NegateDuration::new()).call(vec![arg]),
@@ -1011,7 +1010,7 @@ fn spark_unary_negate(arg: Expr, ansi_mode: bool, schema: &DFSchemaRef) -> Expr 
         // would coerce the string to an interval instead.)
         Ok(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => {
             ScalarUDF::from(SparkNegative::new(ansi_mode))
-                .call(vec![string_to_double(arg, ansi_mode)])
+                .call(vec![string_to_double(arg, ansi_mode)?])
         }
         // Floating-point negation never overflows and is identical in both ANSI
         // modes, so use the native (vectorized, foldable) operator.
@@ -1025,7 +1024,7 @@ fn spark_unary_negate(arg: Expr, ansi_mode: bool, schema: &DFSchemaRef) -> Expr 
             Some(folded) => folded,
             None => ScalarUDF::from(SparkNegative::new(ansi_mode)).call(vec![arg]),
         },
-    }
+    })
 }
 
 fn spark_negative(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -1034,11 +1033,11 @@ fn spark_negative(input: ScalarFunctionInput) -> PlanResult<Expr> {
         function_context,
     } = input;
     let arg = arguments.one()?;
-    Ok(spark_unary_negate(
+    spark_unary_negate(
         arg,
         function_context.plan_config.ansi_mode,
         function_context.schema,
-    ))
+    )
 }
 
 pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunction)> {

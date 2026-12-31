@@ -23,34 +23,71 @@ use arrow::datatypes::{
     Int16Type, Int32Type, Int64Type, i256,
 };
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 
-use crate::scalar::spark_cast_mode::SparkCastMode;
+use crate::scalar::spark_cast::{SparkCastMode, sql_name};
 use crate::scalar::spark_string_to_decimal::decimal_from_f64;
 
-/// `spark_numeric_cast(value, NULL of the target type, source, target, mode)`, the type names as
-/// Spark's messages write them, quoted (`"DOUBLE"`), and the mode by its name.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct SparkNumericCast {
-    signature: Signature,
-}
-
-impl Default for SparkNumericCast {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SparkNumericCast {
-    pub fn udf() -> datafusion_expr::ScalarUDF {
-        datafusion_expr::ScalarUDF::from(Self::new())
-            .with_reuse_registration("lakeserve.spark_numeric_cast")
-    }
-
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::any(5, Volatility::Immutable),
+/// Whether Spark's cast of a number of type `from` to `to` differs from Arrow's: to an integer type
+/// from a floating-point type, a DECIMAL or a wider integer type, to a DECIMAL from a floating-point
+/// type or where the value may not fit, and to a floating-point type from a DECIMAL that Arrow does
+/// not round exactly.
+pub(super) fn differs(from: &DataType, to: &DataType) -> bool {
+    match to {
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+            from.is_decimal() || integer_cast_can_overflow(from, to)
         }
+        DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) => {
+            decimal_cast_can_overflow(from, *precision, *scale)
+        }
+        DataType::Float32 | DataType::Float64 => decimal_float_needs_exact_rounding(from, to),
+        _ => false,
+    }
+}
+
+/// Arrow first rounds the unscaled coefficient and then scales the result.
+fn decimal_float_needs_exact_rounding(from: &DataType, to: &DataType) -> bool {
+    let (DataType::Decimal128(p, s) | DataType::Decimal256(p, s)) = from else {
+        return false;
+    };
+    match to {
+        DataType::Float64 => *s != 0 && (*p > 15 || s.unsigned_abs() > 22),
+        // Arrow converts through f64 even for an unscaled integer.
+        DataType::Float32 if *s == 0 => *p > 15,
+        DataType::Float32 => *p > 6 || s.unsigned_abs() > 10,
+        _ => false,
+    }
+}
+
+/// Whether casting a number of type `from` to the integer type `to` can overflow: from any
+/// floating-point type, and from a wider integer type.
+fn integer_cast_can_overflow(from: &DataType, to: &DataType) -> bool {
+    if !to.is_integer() {
+        return false;
+    }
+    match from {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        from if from.is_integer() => {
+            from.primitive_width() > to.primitive_width()
+                || from.is_unsigned_integer() != to.is_unsigned_integer()
+        }
+        _ => false,
+    }
+}
+
+fn decimal_cast_can_overflow(from: &DataType, precision: u8, scale: i8) -> bool {
+    let integer_digits = i16::from(precision) - i16::from(scale);
+    match from {
+        DataType::Decimal128(from_precision, from_scale)
+        | DataType::Decimal256(from_precision, from_scale) => {
+            let source_integer_digits = i16::from(*from_precision) - i16::from(*from_scale);
+            integer_digits < source_integer_digits
+                || (integer_digits == source_integer_digits && scale < *from_scale)
+        }
+        DataType::Int8 | DataType::UInt8 => scale < 0 || integer_digits < 3,
+        DataType::Int16 | DataType::UInt16 => scale < 0 || integer_digits < 5,
+        DataType::Int32 | DataType::UInt32 => scale < 0 || integer_digits < 10,
+        DataType::Int64 | DataType::UInt64 => scale < 0 || integer_digits < 20,
+        _ => true,
     }
 }
 
@@ -273,7 +310,7 @@ fn to_integer(
     mode: SparkCastMode,
 ) -> Result<(ArrayRef, Option<usize>)> {
     let Some((min, max)) = integer_bounds(to) else {
-        return exec_err!("spark_numeric_cast cannot cast to {to}");
+        return exec_err!("cannot cast a number to {to}");
     };
     let mut overflow = None;
     let mut values = Vec::with_capacity(input.len());
@@ -316,7 +353,7 @@ fn to_integer(
                     _ => (v >= min && v <= max).then_some(v),
                 }
             }
-            other => return exec_err!("spark_numeric_cast cannot cast from {other}"),
+            other => return exec_err!("cannot cast a number from {other}"),
         };
         if value.is_none() && overflow.is_none() {
             overflow = Some(row);
@@ -523,70 +560,19 @@ pub(super) fn cast(
     }
 }
 
-/// Spark's error for the number in `row` of `input` that does not fit the type `to`. `source` and
-/// `target` are the names of the types, quoted.
-pub(super) fn overflow_error(
-    input: &ArrayRef,
-    row: usize,
-    to: &DataType,
-    source: &str,
-    target: &str,
-) -> DataFusionError {
+/// Spark's error for the number in `row` of `input` that does not fit the type `to`.
+pub(super) fn overflow_error(input: &ArrayRef, row: usize, to: &DataType) -> DataFusionError {
     match to {
         DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => exec_datafusion_err!(
             "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]  {} cannot be represented as Decimal({p}, {s}). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
             plain_value(input, row)
         ),
         _ => exec_datafusion_err!(
-            "[CAST_OVERFLOW] The value {} of the type {source} cannot be cast to {target} due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
-            spark_value(input, row)
+            "[CAST_OVERFLOW] The value {} of the type \"{}\" cannot be cast to \"{}\" due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
+            spark_value(input, row),
+            sql_name(input.data_type()),
+            sql_name(to)
         ),
-    }
-}
-
-impl ScalarUDFImpl for SparkNumericCast {
-    fn name(&self) -> &str {
-        "spark_numeric_cast"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match arg_types {
-            [_, to, _, _, _] => Ok(to.clone()),
-            _ => exec_err!("spark_numeric_cast takes five arguments"),
-        }
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let constant = |i: usize| match args.args.get(i) {
-            Some(ColumnarValue::Scalar(ScalarValue::Utf8(Some(v)))) => Some(v.as_str()),
-            _ => None,
-        };
-        let (Some(source), Some(target), Some(mode)) = (
-            constant(2),
-            constant(3),
-            constant(4).and_then(SparkCastMode::try_from_name),
-        ) else {
-            return exec_err!("spark_numeric_cast expects the type names and mode as constants");
-        };
-        let value = &args.args[0];
-        let is_scalar = matches!(value, ColumnarValue::Scalar(_));
-        let input = value.to_array(if is_scalar { 1 } else { args.number_rows })?;
-        let to = args.return_field.data_type();
-        let (output, overflow) = cast(&input, to, mode)?;
-        if let (SparkCastMode::Fail, Some(row)) = (mode, overflow) {
-            return Err(overflow_error(&input, row, to, source, target));
-        }
-        if is_scalar {
-            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                &output, 0,
-            )?))
-        } else {
-            Ok(ColumnarValue::Array(output))
-        }
     }
 }
 

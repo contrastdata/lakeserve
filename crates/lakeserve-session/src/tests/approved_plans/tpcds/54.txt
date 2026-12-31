@@ -5,7 +5,7 @@ ScalarSubqueryExec: subqueries=2
         AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1], aggr=[count(Int64(1))]
           RepartitionExec: partitioning=Hash([#1@0], 64), input_partitions=64
             AggregateExec: mode=Partial, gby=[#1@0 as #1], aggr=[count(Int64(1))]
-              ProjectionExec: expr=[spark_numeric_cast(spark_decimal_divide(sum(store_sales.#4)@1, 50), NULL, "DECIMAL(21,6)", "INT", fail) as #1]
+              ProjectionExec: expr=[spark_ansi_cast(spark_decimal_divide(sum(store_sales.#4)@1, 50), NULL, int) as #1]
                 AggregateExec: mode=FinalPartitioned, gby=[#5@0 as #5], aggr=[sum(store_sales.#4)]
                   RepartitionExec: partitioning=Hash([#5@0], 64), input_partitions=64
                     AggregateExec: mode=Partial, gby=[#5@0 as #5], aggr=[sum(store_sales.#4)]

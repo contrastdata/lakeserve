@@ -3,12 +3,10 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::functions::expr_fn;
 use datafusion_common::{DFSchemaRef, ScalarValue};
-use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast, when};
+use datafusion_expr::{ExprSchemable, cast, expr, lit, try_cast, when};
 use lakeserve_common_datafusion::utils::items::ItemTaker;
-use lakeserve_function::scalar::datetime::spark_date::SparkDate;
-use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::datetime::timestamp_cast::cast_timestamp_ntz_to_ltz;
-use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_logical_optimizer::type_coercion::with_names_of_first;
 
@@ -255,17 +253,9 @@ fn coerce_to_temporal(
         return Ok(arg);
     }
     if is_string_type(data_type) {
-        match target_type {
-            DataType::Date32 => Ok(ScalarUDF::from(SparkDate::new(false)).call(vec![arg])),
-            // This is only reached when ANSI mode requires a temporal common type.
-            DataType::Timestamp(_, timezone) => {
-                Ok(
-                    ScalarUDF::from(SparkTimestamp::try_new(timezone.clone(), true, false)?)
-                        .call(vec![arg]),
-                )
-            }
-            _ => Ok(cast(arg, target_type.clone())),
-        }
+        // This is only reached when ANSI mode requires a temporal common type.
+        let mode = SparkCastMode::Fail;
+        Ok(SparkCast::cast(arg, data_type, target_type, mode)?)
     } else if is_temporal_type(data_type) {
         Ok(cast(arg, target_type.clone()))
     } else {
@@ -337,11 +327,13 @@ fn nullifzero(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ansi_mode = function_context.plan_config.ansi_mode;
     let condition = match arg.get_type(function_context.schema)? {
         data_type if is_string_type(&data_type) => {
-            let value = if ansi_mode {
-                cast(arg.clone(), DataType::Int64)
+            let to = if ansi_mode {
+                DataType::Int64
             } else {
-                ScalarUDF::from(SparkStringCast::int32()).call(vec![arg.clone()])
+                DataType::Int32
             };
+            let mode = SparkCastMode::new(ansi_mode);
+            let value = SparkCast::cast(arg.clone(), &data_type, &to, mode)?;
             value.eq(lit(0_i32))
         }
         DataType::Boolean if !ansi_mode => arg.clone().eq(lit(false)),

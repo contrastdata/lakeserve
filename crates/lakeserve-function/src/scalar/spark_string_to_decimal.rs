@@ -7,34 +7,11 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, PrimitiveArray};
-use datafusion::arrow::datatypes::{
-    ArrowNativeType, ArrowNativeTypeOp, DataType, Decimal128Type, Decimal256Type, DecimalType,
-};
+use datafusion::arrow::datatypes::{ArrowNativeType, ArrowNativeTypeOp, DataType, DecimalType};
 use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
-use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, plan_err};
-use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
+use datafusion_common::{Result, exec_datafusion_err, exec_err};
 
 use crate::scalar::spark_string_cast::invalid_input;
-
-/// `spark_string_to_decimal(value, NULL of the target type, fail_on_error)`.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct SparkStringToDecimal {
-    signature: Signature,
-}
-
-impl Default for SparkStringToDecimal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SparkStringToDecimal {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::any(3, Volatility::Immutable),
-        }
-    }
-}
 
 /// A number as `digits` × 10^`exponent`, the digits without leading zeros.
 struct Number {
@@ -198,7 +175,7 @@ fn convert<'a, T: DecimalType>(
             };
             let Some(number) = parse(value, &mut digits) else {
                 if fail_on_error {
-                    let target = format!("DECIMAL({precision},{scale})");
+                    let target = DataType::Decimal128(precision, scale);
                     return Err(invalid_input(value, &target));
                 }
                 return Ok(None);
@@ -251,65 +228,14 @@ pub(super) fn convert_strings<T: DecimalType>(
             scale,
             fail_on_error,
         ),
-        other => exec_err!("spark_string_to_decimal: expected a string, got {other}"),
-    }
-}
-
-impl ScalarUDFImpl for SparkStringToDecimal {
-    fn name(&self) -> &str {
-        "spark_string_to_decimal"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match arg_types {
-            [
-                _,
-                to @ (DataType::Decimal128(..) | DataType::Decimal256(..)),
-                _,
-            ] => Ok(to.clone()),
-            _ => plan_err!(
-                "spark_string_to_decimal takes a string, a NULL of the target DECIMAL type and whether to fail on error"
-            ),
-        }
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [
-            value,
-            _,
-            ColumnarValue::Scalar(ScalarValue::Boolean(Some(fail_on_error))),
-        ] = args.args.as_slice()
-        else {
-            return exec_err!(
-                "spark_string_to_decimal: whether to fail on error must be a constant"
-            );
-        };
-        let is_scalar = matches!(value, ColumnarValue::Scalar(_));
-        let array = value.to_array(if is_scalar { 1 } else { args.number_rows })?;
-        let out = match args.return_field.data_type() {
-            DataType::Decimal128(p, s) => {
-                convert_strings::<Decimal128Type>(&array, *p, *s, *fail_on_error)?
-            }
-            DataType::Decimal256(p, s) => {
-                convert_strings::<Decimal256Type>(&array, *p, *s, *fail_on_error)?
-            }
-            other => return exec_err!("spark_string_to_decimal: cannot return {other}"),
-        };
-        if is_scalar {
-            Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?))
-        } else {
-            Ok(ColumnarValue::Array(out))
-        }
+        other => exec_err!("cannot cast {other} to DECIMAL as a string"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{AsArray, StringArray};
+    use datafusion::arrow::datatypes::Decimal128Type;
 
     use super::*;
 

@@ -373,12 +373,17 @@ async fn a_cast_function_names_its_column_after_the_argument() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_cast_of_a_string_keeps_the_column_name_and_the_type_of_nan() -> Result<()> {
+async fn a_cast_names_its_column_as_in_spark_and_keeps_the_type_of_nan() -> Result<()> {
     let tables = Tables::new()?;
-    let sql = "SELECT s FROM (SELECT CAST(CAST(s AS INT) AS BIGINT) FROM VALUES ('7') AS t(s)) \
-               UNION ALL SELECT s FROM (SELECT CAST(CAST(s AS ARRAY<INT>)[0] AS BIGINT) AS s \
-               FROM VALUES (array('8')) AS t(s))";
-    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["7", "8"]);
+    // Only the cast of a value with a name keeps the name.
+    let sql = "SELECT s FROM (SELECT CAST(s AS INT) FROM VALUES ('7') AS t(s)) UNION ALL \
+               SELECT `CAST(CAST(s AS INT) AS BIGINT)` FROM \
+               (SELECT CAST(CAST(s AS INT) AS BIGINT) FROM VALUES ('8') AS t(s)) UNION ALL \
+               SELECT `CAST(CAST(d AS INT) AS BIGINT)` FROM \
+               (SELECT CAST(CAST(d AS INT) AS BIGINT) FROM VALUES (9.5D) AS t(d)) UNION ALL \
+               SELECT `CAST(TRY_CAST(CAST(i AS INT) AS INT) AS BIGINT)` FROM \
+               (SELECT CAST(try_cast(CAST(i AS INT) AS INT) AS BIGINT) FROM VALUES (10) AS t(i))";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["7", "8", "9", "10"]);
     let sql = "SELECT typeof(a), a FROM VALUES (CAST('NaN' AS FLOAT)), (1.5) AS t(a)";
     assert_eq!(
         rows_of(&tables.sql(sql).await?)?,
@@ -403,5 +408,34 @@ async fn a_list_of_strings_written_as_integers_prunes_without_ansi() -> Result<(
         let plan = rows_of(&tables.sql_with_config(&sql, config).await?)?.concat();
         assert_eq!(plan.contains("pruning_predicate"), prunes, "{plan}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_string_argument_converts_as_cast_does() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT sum(x), -max(x), isnan(max(x)), nullifzero(' 0 '), try_add(max(x), 1.5D) \
+               FROM VALUES ('4d'), (' 1 ') AS t(x)";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["5.0|-4.0|false||5.5"]);
+    for sql in ["SELECT sum(x) FROM VALUES ('on') AS t(x)", "SELECT -'on'"] {
+        let error = match tables.sql(sql).await {
+            Ok(_) => "none".to_string(),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("[CAST_INVALID_INPUT] The value 'on'"),
+            "{sql}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_fields_of_a_struct_convert_by_position() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT string(CAST(array(named_struct('a', '1', 'b', 2.50)) \
+               AS ARRAY<STRUCT<b: INT, a: DOUBLE>>)), \
+               CAST(named_struct('a', 1, 'b', 'x') AS STRUCT<p: INT, q: STRING>).q";
+    assert_eq!(rows_of(&tables.sql(sql).await?)?, ["[{1, 2.5}]|x"]);
     Ok(())
 }

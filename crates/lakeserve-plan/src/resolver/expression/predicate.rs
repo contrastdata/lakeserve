@@ -9,10 +9,8 @@ use datafusion_expr_common::operator::Operator;
 use datafusion_functions::core::get_field;
 use lakeserve_common::spec;
 use lakeserve_function::scalar::array::spark_array_transform::SparkArrayTransform;
-use lakeserve_function::scalar::datetime::spark_date::SparkDate;
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
-use lakeserve_function::scalar::spark_cast_mode::SparkCastMode;
-use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 use lakeserve_function::scalar::spark_struct_rename::SparkStructRename;
 use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 use lakeserve_function::scalar::update_struct_field::UpdateStructField;
@@ -407,13 +405,13 @@ pub(crate) fn coerce_comparison_predicate(
                     ansi_float_comparison_types(&data_types, config.case_sensitive)
             {
                 widened = true;
-                expr = Box::new(cast_comparison_operand(*expr, &expr_type, &targets[0]));
+                expr = Box::new(cast_comparison_operand(*expr, &expr_type, &targets[0])?);
                 list = list
                     .into_iter()
                     .zip(&list_types)
                     .zip(&targets[1..])
                     .map(|((value, from), to)| cast_comparison_operand(value, from, to))
-                    .collect();
+                    .collect::<DataFusionResult<_>>()?;
                 expr_type = targets[0].clone();
                 list_types = targets[1..].to_vec();
                 data_types = targets;
@@ -554,7 +552,7 @@ pub(super) fn coerce_ansi_float_widening(
                 .into_iter()
                 .zip(&types)
                 .map(|(value, from)| cast_comparison_operand(value, from, &DataType::Float64))
-                .collect()
+                .collect::<DataFusionResult<_>>()?
         } else {
             values
         })
@@ -738,15 +736,14 @@ pub(in crate::resolver) fn ansi_float_comparison_types(
     }
 }
 
-fn cast_comparison_operand(expression: expr::Expr, from: &DataType, to: &DataType) -> expr::Expr {
-    if from == to {
-        expression
-    } else if super::cast::decimal_float_needs_exact_rounding(from, to) {
-        super::cast::decimal_float_cast(expression, to)
-    } else {
-        // Cast the complete operand once, including volatile arrays and structs.
-        cast(expression, to.clone())
-    }
+/// Casts an operand that is no string to the type in which Spark compares it, once and as a whole,
+/// also if it is a volatile array or struct.
+fn cast_comparison_operand(
+    expression: expr::Expr,
+    from: &DataType,
+    to: &DataType,
+) -> DataFusionResult<expr::Expr> {
+    SparkCast::cast(expression, from, to, SparkCastMode::Fail)
 }
 
 fn coerce_comparison_pair(
@@ -763,8 +760,8 @@ fn coerce_comparison_pair(
         || (right_type.is_decimal() && matches!(left_type, DataType::Float32 | DataType::Float64))
     {
         return Ok((
-            cast_comparison_operand(left, &left_type, &DataType::Float64),
-            cast_comparison_operand(right, &right_type, &DataType::Float64),
+            cast_comparison_operand(left, &left_type, &DataType::Float64)?,
+            cast_comparison_operand(right, &right_type, &DataType::Float64)?,
         ));
     }
 
@@ -776,8 +773,8 @@ fn coerce_comparison_pair(
         )
     {
         return Ok((
-            cast_comparison_operand(left, &left_type, &targets[0]),
-            cast_comparison_operand(right, &right_type, &targets[1]),
+            cast_comparison_operand(left, &left_type, &targets[0])?,
+            cast_comparison_operand(right, &right_type, &targets[1])?,
         ));
     }
 
@@ -815,10 +812,10 @@ fn coerce_comparison_pair(
     }
     if !config.ansi_mode {
         if is_string_type(&left_type) {
-            return Ok(legacy_string_comparison(left, right, &right_type));
+            return legacy_string_comparison(left, &left_type, right, &right_type);
         }
         if is_string_type(&right_type) {
-            let (right, left) = legacy_string_comparison(right, left, &left_type);
+            let (right, left) = legacy_string_comparison(right, &right_type, left, &left_type)?;
             return Ok((left, right));
         }
     }
@@ -829,23 +826,22 @@ fn coerce_comparison_pair(
 /// takes the other's type, and is NULL if it does not convert. With a DECIMAL both are a DOUBLE.
 fn legacy_string_comparison(
     string: expr::Expr,
+    string_type: &DataType,
     other: expr::Expr,
     other_type: &DataType,
-) -> (expr::Expr, expr::Expr) {
-    let (string_type, other) = if other_type.is_decimal() {
-        let other = cast_comparison_operand(other, other_type, &DataType::Float64);
-        (&DataType::Float64, other)
+) -> DataFusionResult<(expr::Expr, expr::Expr)> {
+    let to = if other_type.is_decimal() {
+        &DataType::Float64
     } else {
-        (other_type, other)
+        other_type
     };
-    let string = if let Some(cast) = SparkStringCast::try_new(string_type, SparkCastMode::Legacy) {
-        ScalarUDF::from(cast).call(vec![string])
-    } else if string_type == &DataType::Date32 {
-        ScalarUDF::from(SparkDate::new(true)).call(vec![string])
+    // Other types are left to native coercion.
+    let string = if SparkCast::applies(string_type, to) {
+        SparkCast::cast(string, string_type, to, SparkCastMode::Legacy)?
     } else {
         string
     };
-    (string, other)
+    Ok((string, cast_comparison_operand(other, other_type, to)?))
 }
 
 /// Whether the value of an `IN` list is an integer, and the strings in the list are constants that
@@ -1000,8 +996,8 @@ pub(super) fn coerce_in_subquery_pair(
     let (left, right, left_type, right_type, left_numeric, right_numeric) =
         if let Some(targets) = targets {
             (
-                cast_comparison_operand(left, left_type, &targets[0]),
-                cast_comparison_operand(right, right_type, &targets[1]),
+                cast_comparison_operand(left, left_type, &targets[0])?,
+                cast_comparison_operand(right, right_type, &targets[1])?,
                 targets[0].clone(),
                 targets[1].clone(),
                 left_type != &targets[0],

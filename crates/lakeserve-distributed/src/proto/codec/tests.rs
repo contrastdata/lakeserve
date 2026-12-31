@@ -11,7 +11,7 @@ use datafusion::physical_expr_common::physical_expr::proto_encode::PhysicalExprE
 use datafusion::physical_plan::fingerprint::{Fingerprint, Fingerprinter};
 use datafusion_proto::protobuf::PhysicalExprNode;
 use lakeserve_function::scalar::math::spark_try_arithmetic::TryOperation;
-use lakeserve_function::scalar::spark_cast_mode::SparkCastMode;
+use lakeserve_function::scalar::spark_cast::SparkCast;
 
 use super::*;
 
@@ -1948,37 +1948,20 @@ fn test_round_trip_normalize_float_keys_udf() -> Result<()> {
 }
 
 #[test]
-fn test_round_trip_spark_string_cast_udfs() -> Result<()> {
-    let modes = [
-        SparkCastMode::Legacy,
-        SparkCastMode::Fail,
-        SparkCastMode::Null,
-    ];
-    for target in [
-        DataType::Boolean,
-        DataType::Int8,
-        DataType::Int16,
-        DataType::Int32,
-        DataType::Int64,
-        DataType::Float32,
-        DataType::Float64,
+fn test_round_trip_spark_cast_udfs() -> Result<()> {
+    for name in [
+        "spark_cast",
+        "spark_ansi_cast",
+        "spark_try_cast",
+        "spark_cast_timestamps",
+        "spark_ansi_cast_timestamps",
+        "spark_try_cast_timestamps",
     ] {
-        for mode in modes {
-            let cast = SparkStringCast::try_new(&target, mode).ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("no cast to {target}")
-            })?;
-            let decoded = round_trip_udf(ScalarUDF::from(cast))?;
-            let decoded = downcast_udf::<SparkStringCast>(&decoded, "SparkStringCast")?;
-            assert_eq!(
-                Some(decoded),
-                SparkStringCast::try_new(&target, mode).as_ref()
-            );
-        }
-    }
-    for mode in modes {
-        let decoded = round_trip_udf(ScalarUDF::from(SparkNestedCast::new(mode)))?;
-        let decoded = downcast_udf::<SparkNestedCast>(&decoded, "SparkNestedCast")?;
-        assert_eq!(decoded, &SparkNestedCast::new(mode));
+        let cast = SparkCast::from_name(name)
+            .ok_or_else(|| datafusion::common::internal_datafusion_err!("no function {name}"))?;
+        let decoded = round_trip_udf(cast.udf())?;
+        let decoded = downcast_udf::<SparkCast>(&decoded, "SparkCast")?;
+        assert_eq!(Some(decoded), SparkCast::from_name(name).as_ref());
     }
     Ok(())
 }

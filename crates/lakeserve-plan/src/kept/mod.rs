@@ -39,6 +39,7 @@ use lakeserve_execution::options::{KeepPlansOptions, LakeserveOptions, MadeOfOpt
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
 use lakeserve_function::scalar::misc::scalar_subquery_result::ScalarSubqueryResult;
 use lakeserve_function::scalar::multi_expr::MultiExpr;
+use lakeserve_function::scalar::spark_cast::SparkCast;
 use lakeserve_memory::{Tracked, detached};
 use lakeserve_source::datasource::DataSourceRegistry;
 use moka::sync::Cache;
@@ -657,6 +658,7 @@ pub(crate) fn is_repeatable(expr: &Expr) -> Result<bool> {
 fn is_exempt(function: &ScalarUDF) -> bool {
     let function = function.inner();
     function.is::<SparkTimestamp>()
+        || function.is::<SparkCast>()
         || function.is::<ScalarSubqueryResult>()
         || function.is::<MultiExpr>()
 }
