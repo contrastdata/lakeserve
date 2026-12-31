@@ -797,6 +797,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a cluster, a grouping that made at least three groups of every four rows when it last ran
+  sends its rows to the workers that own their groups at once. Grouping them on each worker first
+  reduced hardly anything. ClickBench q32 takes 38% less time on two workers of 4 cores.
+
 - On a cluster, groupings whose groups are many are finished by partitioning them first, so that each
   part is aggregated in the cache, as one process already does. On two workers of 4 cores ClickBench
   q32, which makes 35 million groups, takes 17% less time, and 74% less with 1.75 GiB a worker,
