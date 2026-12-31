@@ -277,6 +277,36 @@ async fn insert_partition_static_overwrite_is_scoped_and_atomic() -> Result<()> 
 }
 
 #[tokio::test]
+async fn insert_by_name_replaces_the_rows_that_match() -> Result<()> {
+    let tables = Tables::iceberg()?;
+    tables
+        .partitioned("t", "id INT, p INT, note STRING", "p")
+        .await?;
+    tables
+        .sql("INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b')")
+        .await?;
+    // In another order than the table, and without a column that can be null.
+    tables
+        .sql("INSERT INTO t BY NAME REPLACE WHERE p = 2 SELECT 2 AS p, 3 AS id")
+        .await?;
+    let rows = tables.sql("SELECT id, p, note FROM t").await?;
+    assert_batches_sorted_eq!(
+        [
+            "+----+---+------+",
+            "| id | p | note |",
+            "+----+---+------+",
+            "| 1  | 1 | a    |",
+            "| 3  | 2 |      |",
+            "+----+---+------+",
+        ],
+        &rows
+    );
+    let extra = "INSERT INTO t BY NAME REPLACE WHERE p = 2 SELECT 2 AS p, 3 AS id, 4 AS other";
+    assert!(tables.sql(extra).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn insert_partition_dynamic_overwrite_only_replaces_produced_partitions() -> Result<()> {
     let tables = Tables::iceberg()?;
     tables
