@@ -13,7 +13,7 @@
 # the disk. So the Linux binaries have one codegen unit per crate and one copy of functions with the
 # same code, and are linked twice, the second time with the code that queries run in one place
 # (packaging/order-code/order-code.py). That needs lld, a C compiler, Python with venv, and the
-# network for tpchgen-cli.
+# network for tpchgen-cli and DuckDB.
 set -euo pipefail
 
 case "$(uname -s)-$(uname -m)" in
@@ -45,9 +45,10 @@ if [[ $target = linux-* ]]; then
   mkdir "$stage/link"
   tar -xf "$stage/link.tar" -C "$stage/link" --strip-components=1
   python3 -m venv "$stage/venv"
-  "$stage/venv/bin/pip" install --quiet tpchgen-cli==4.0.0
+  "$stage/venv/bin/pip" install --quiet duckdb==1.4.5 tpchgen-cli==4.0.0
   "$stage/venv/bin/tpchgen-cli" parquet --scale-factor 0.1 --output-dir "$stage/tpch"
-  LLD=$lld python3 packaging/order-code/order-code.py "$stage/link" "$stage/tpch" "$stage/lakeserve"
+  LLD=$lld "$stage/venv/bin/python" packaging/order-code/order-code.py \
+    "$stage/link" "$stage/tpch" "$stage/lakeserve"
 else
   cargo build --profile "$profile" -p lakeserve
   cp "${CARGO_TARGET_DIR:-target}/$profile/lakeserve" "$stage/"
