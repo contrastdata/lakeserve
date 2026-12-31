@@ -106,6 +106,7 @@ def main():
     queries = [int(q) for q in os.environ["QUERIES"].split()]
     print("device", DEVICE, sh(f"cat /sys/block/{DEVICE}/queue/read_ahead_kb /sys/block/{DEVICE}/queue/max_sectors_kb").split(), flush=True)
     sh(f"echo 128 | sudo tee /sys/block/{DEVICE}/queue/read_ahead_kb")
+    sh(f"echo 256 | sudo tee /sys/block/{DEVICE}/queue/max_sectors_kb")  # as EBS volumes
     # The columns that the queries read, as 192 writers of all 105 take more memory than the runner has.
     columns = ("WatchID, Title, timestamp_seconds(EventTime) AS EventTime, CounterID, ClientIP, RegionID, UserID, URL, Referer, "
                "IsRefresh, ResolutionWidth, AdvEngineID, SearchEngineID, SearchPhrase, MobilePhone, MobilePhoneModel")
