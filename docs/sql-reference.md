@@ -18,7 +18,7 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `CREATE TABLE ... AS SELECT` | Stable | As `CREATE TABLE`. A column list, `SORTED BY`, bucketing and constraints are rejected. |
 | `REPLACE TABLE`, `CREATE OR REPLACE TABLE` | Stable | With or without `AS SELECT`. |
 | `CREATE TEMPORARY TABLE` | Not implemented | Rejected with an error that suggests `CREATE TEMPORARY VIEW`, which Lakeserve runs. |
-| `CREATE TABLE ... LIKE` | Not implemented | |
+| `CREATE TABLE ... LIKE` | Stable | Copies the columns, partitioning and format of a table, or the columns of a view. Takes `USING`, `LOCATION` and `TBLPROPERTIES`. |
 | `CREATE TABLE ... ROW FORMAT`, `CREATE TABLE ... CLUSTER BY` | Not implemented | |
 | `ALTER TABLE ... ADD`, `DROP`, `RENAME`, `ALTER COLUMN`, `REPLACE COLUMNS` | Stable | Column type, comment, nullability, position and default (Iceberg tables reject a default). `CHANGE COLUMN` means `ALTER COLUMN`. Hive's `CHANGE COLUMN old new type` is not parsed. Renaming needs a format with column IDs (Iceberg). CSV tables cannot add, drop, reorder or replace columns. |
 | `ALTER TABLE ... SET TBLPROPERTIES`, `UNSET TBLPROPERTIES` | Stable | |

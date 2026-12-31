@@ -282,9 +282,6 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                     )
                 });
             }
-            if like.is_some() {
-                return Err(SqlError::todo("LIKE in CREATE TABLE"));
-            }
             let definition = TableDefinition {
                 external: external.is_some(),
                 replace: false,
@@ -296,8 +293,24 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 query: r#as,
             };
             let table = from_ast_object_name(name)?;
+            let source = like.map(|(_, source)| from_ast_object_name(source));
             let (definition, query) = from_ast_table_definition(definition)?;
-            let node = if let Some(query) = query {
+            let node = if let Some(source) = source.transpose()? {
+                let layout_is_given = !definition.columns.is_empty()
+                    || !definition.partition_by.is_empty()
+                    || !definition.cluster_by.is_empty()
+                    || definition.bucket_by.is_some();
+                if layout_is_given || definition.mode.is_replace() || query.is_some() {
+                    return Err(SqlError::invalid(
+                        "CREATE TABLE ... LIKE takes IF NOT EXISTS, USING, LOCATION and TBLPROPERTIES only",
+                    ));
+                }
+                spec::CommandNode::CreateTableLike {
+                    table,
+                    source,
+                    definition,
+                }
+            } else if let Some(query) = query {
                 spec::CommandNode::CreateTableAsSelect {
                     table,
                     definition,

@@ -42,6 +42,8 @@ mod tests {
     mod column_groups;
     mod computed_nans;
     mod copy_on_write;
+
+    mod create_table_like;
     mod cte_names;
     mod date_arithmetic;
     mod empty_inputs;

@@ -174,6 +174,14 @@ impl PlanResolver<'_> {
                 self.resolve_catalog_create_table(table, definition, state)
                     .await
             }
+            CommandNode::CreateTableLike {
+                table,
+                source,
+                definition,
+            } => {
+                self.resolve_catalog_create_table_like(table, source, definition)
+                    .await
+            }
             CommandNode::CreateTableAsSelect {
                 table,
                 definition,

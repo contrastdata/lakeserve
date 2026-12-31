@@ -259,6 +259,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
+  refuses `DISTINCT`, as Spark does, which it ignored.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
@@ -706,6 +709,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `optimizer.scan_read_weight = 0.1` to enable it. It can help where a small dimension's
   keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
   by that key. It is off by default.
+- The table function `sql_keywords()` lists the keywords of the SQL dialect.
+
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
   implements one append call. See
@@ -804,6 +809,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A statistics refresh leaves superseded Puffin files for orphan cleanup. When a REST expiry
   carries statistics to a kept snapshot, it uses a fresh file so a delayed commit cannot
   reattach a path that has since been garbage-collected.
+
+- `CREATE TABLE t LIKE source`, which copies the columns, partitioning and format of a table, or the
+  columns of a view. It was rejected as not implemented.
 
 - `try_parse_json` returns NULL, and `parse_json` fails, for text that continues a number or a word,
   such as `1.2.3`, `1,2` or `truex`, as in Spark. It read the part before that.
