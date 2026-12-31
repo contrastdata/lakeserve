@@ -746,7 +746,7 @@ mod tests {
                 created_at: Utc::now(),
                 active_at: None,
             };
-            manager.handle.send(created).await.unwrap();
+            assert!(manager.handle.send(created).await.is_ok());
             let _ = manager.delete_session("none".to_string()).await;
             let recorded = events
                 .0
