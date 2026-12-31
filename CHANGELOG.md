@@ -259,6 +259,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- `mode` takes values of any type, also arrays, structs and maps, and a NULL without a type. It
+  refuses `DISTINCT`, as Spark does, which it ignored.
+
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.

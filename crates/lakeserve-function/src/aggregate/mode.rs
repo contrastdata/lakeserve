@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 mod spark_order;
 
+use datafusion::arrow::array::make_comparator;
 /// [Credit]: <https://github.com/datafusion-contrib/datafusion-functions-extra/blob/5fa184df2589f09e90035c5e6a0d2c88c57c298a/src/mode.rs>
 use datafusion::arrow::array::{
     Array, ArrayAccessor, ArrayIter, ArrayRef, ArrowPrimitiveType, AsArray,
 };
+use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{
     ArrowNativeType, DataType, Date32Type, Date64Type, Decimal128Type, DurationMicrosecondType,
     Field, FieldRef, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
@@ -20,7 +22,7 @@ use datafusion::arrow::datatypes::{
 use datafusion::common::cast::{
     as_binary_array, as_boolean_array, as_list_array, as_primitive_array, as_string_array,
 };
-use datafusion::common::{exec_err, not_impl_err, plan_err};
+use datafusion::common::{exec_err, plan_err};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
@@ -201,12 +203,7 @@ impl AggregateUDFImpl for ModeFunction {
                     Box::new(BytesModeAccumulator::new(data_type, tie_break))
                 }
                 DataType::Boolean => Box::new(BooleanModeAccumulator::new(tie_break)),
-                _ => {
-                    return not_impl_err!(
-                        "Unsupported data type: {:?} for mode function",
-                        data_type
-                    );
-                }
+                _ => Box::new(ValueModeAccumulator::new(data_type, tie_break)),
             };
 
         Ok(accumulator)
@@ -843,6 +840,106 @@ impl Accumulator for BytesModeAccumulator {
             }
         }
 
+        Ok(())
+    }
+}
+
+/// Counts values of a type that none of the others takes, such as arrays, structs and maps.
+#[derive(Debug)]
+struct ValueModeAccumulator {
+    value_counts: IndexMap<ScalarValue, i64>,
+    data_type: DataType,
+    tie_break: TieBreak,
+}
+
+impl ValueModeAccumulator {
+    fn new(data_type: &DataType, tie_break: TieBreak) -> Self {
+        Self {
+            value_counts: IndexMap::default(),
+            data_type: data_type.clone(),
+            tie_break,
+        }
+    }
+
+    /// The least of the most frequent values, or the greatest. A NULL in a value is less than any
+    /// other, and a NaN is greater.
+    fn extreme(&self) -> Result<Option<ScalarValue>> {
+        let Some(most) = self.value_counts.values().max() else {
+            return Ok(None);
+        };
+        let values = self.value_counts.iter().filter(|(_, count)| *count == most);
+        let values = ScalarValue::iter_to_array(values.map(|(value, _)| value.clone()))?;
+        let options = SortOptions {
+            descending: self.tie_break == TieBreak::Highest,
+            nulls_first: self.tie_break != TieBreak::Highest,
+        };
+        let compare = make_comparator(&values, &values, options)?;
+        (0..values.len())
+            .min_by(|left, right| compare(*left, *right))
+            .map(|row| ScalarValue::try_from_array(&values, row))
+            .transpose()
+    }
+}
+
+impl Accumulator for ValueModeAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let Some(values) = values.first() else {
+            return Ok(());
+        };
+        for row in (0..values.len()).filter(|row| values.is_valid(*row)) {
+            let value = ScalarValue::try_from_array(values, row)?.compacted();
+            *self.value_counts.entry(value).or_insert(0) += 1;
+        }
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let mode = match self.tie_break {
+            // Spark's hash codes are those of its own encoding of such a value.
+            TieBreak::Any => spark_mode(&self.value_counts, |_| 0),
+            TieBreak::Lowest | TieBreak::Highest => self.extreme()?,
+        };
+        mode.map_or_else(|| ScalarValue::try_new_null(&self.data_type), Ok)
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self)
+            + self.value_counts.capacity() * size_of::<(ScalarValue, i64)>()
+            + self
+                .value_counts
+                .keys()
+                .map(|value| value.size() - size_of_val(value))
+                .sum::<usize>()
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let values = self.value_counts.keys().cloned().collect::<Vec<_>>();
+        let counts = self.value_counts.values();
+        let counts = counts.map(|&count| count.into()).collect::<Vec<_>>();
+        Ok(vec![
+            ScalarValue::List(ScalarValue::new_list_nullable(&values, &self.data_type)),
+            ScalarValue::List(ScalarValue::new_list_nullable(&counts, &DataType::Int64)),
+        ])
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        let [values, counts] = states else {
+            return exec_err!("mode merges the values and their counts");
+        };
+        let lists = as_list_array(values)?.iter();
+        for (values, counts) in lists.zip(as_list_array(counts)?.iter()) {
+            let (Some(values), Some(counts)) = (values, counts) else {
+                continue;
+            };
+            for (row, count) in as_primitive_array::<Int64Type>(&counts)?
+                .values()
+                .iter()
+                .enumerate()
+            {
+                let value = ScalarValue::try_from_array(&values, row)?.compacted();
+                *self.value_counts.entry(value).or_insert(0) += count;
+            }
+        }
         Ok(())
     }
 }
