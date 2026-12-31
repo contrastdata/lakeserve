@@ -43,6 +43,7 @@ mod tests {
     mod computed_nans;
     mod constant_lambdas;
     mod copy_on_write;
+    mod correlated_subqueries;
     mod cte_names;
     mod date_arithmetic;
     mod dates_and_numbers;
@@ -61,7 +62,6 @@ mod tests {
     mod interval_units;
     mod joined_ranges;
     mod kept_plans;
-    mod correlated_subqueries;
     mod lateral_joins;
     mod lateral_views;
     mod listing_reads;
