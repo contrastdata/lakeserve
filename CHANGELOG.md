@@ -791,8 +791,22 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - The first query over text in local Parquet files takes less CPU. A single-process server copies
   the columns that it decodes into a cache, which cost more for text than decoding it, and now
-  takes a quarter to 45% less time.
+  takes 20% to 40% less time.
 
+- The first query over a table on a local disk takes less time on a server with many cores. Its
+  scan reads each row group in many small parts at once, and a volume that serves a limited number
+  of reads a second, such as a general-purpose EBS volume, was busy with them long before its
+  bandwidth was. A part now asks the disk for the megabyte around its pages, which the other parts
+  read next, and small reads that wait for the disk are asked for together.
+
+- The first query over files on a local disk on Linux reads only what it needs. The kernel took a
+  long read for the start of a sequential one and read on past its end, about half a megabyte for
+  each range on a disk that serves 256 KiB at once, and more on one that serves larger requests.
+
+- On a cluster, workers spend less time on the strings they send each other. They check whether
+  a batch's strings are valid UTF-8 once for all of them rather than one by one, and with SIMD
+  instructions, which matters most for text that is not ASCII. On two workers, ClickBench queries
+  that group by such strings take 5% to 15% less time.
 - A request to `POST /v1/query` that names no `session` costs less: the server makes its session
   from parts that all sessions share, rather than deriving Spark's defaults and building the
   logical optimizer's rules for each, and records it without waiting for another task.
@@ -818,6 +832,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   expression functions with constant arguments that cannot fail. At scale 10, TPC-DS q23a and q23b
   take 13% and 17% less time on one server, and a grouping by the first word of a description 93%
   less.
+
+- A `GROUP BY` on two to four columns, at least one of them text, takes less time when few of the
+  combinations of values differ, such as service and severity in a table of logs. Rows of a batch
+  that repeat a combination are recognized without reading the strings, and each combination is
+  looked up once. Over ten million log rows this took 21% to 29% less time and about half the CPU.
+
+- Queries that keep some of the rows of a text column with few distinct values take a little less
+  time. The dictionary codes in a Parquet file are unpacked straight into the 16 bits they are
+  kept in. Searches of ten million log rows that count by such columns took 9% less time.
 
 - A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux

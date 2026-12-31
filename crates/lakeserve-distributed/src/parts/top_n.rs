@@ -667,10 +667,11 @@ impl FileParts {
             .enumerate()
             .map(|(index, plan)| {
                 let statistics = statistics(&plan);
-                let mut part = file
-                    .clone()
-                    .with_extension(plan)
-                    .with_extension(ScanPart { index, of });
+                let mut part = file.clone().with_extension(plan).with_extension(ScanPart {
+                    index,
+                    of,
+                    together: false,
+                });
                 part.statistics = statistics.map(Arc::new);
                 part
             })

@@ -29,6 +29,7 @@ use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore};
 
 use crate::block_cache::{BlockCache, BlockCacheObjectStore, PrefetchScope};
 use crate::decompressed_pages::DecompressedPages;
+use crate::part_reads::PartReader;
 
 /// The Parquet reader factory for scans over `store`, whose readers take file metadata from
 /// `metadata_cache`, and whose scans skip and record the granules their filters match no row of
@@ -175,7 +176,16 @@ impl ParquetFileReaderFactory for MemoryReaderFactory {
                 })
                 .as_ref()
                 .unwrap_or(&self.inner),
-            _ => &self.inner,
+            MemoryReads::Remote { .. } => &self.inner,
+            MemoryReads::Local(_) => {
+                let reader = self.inner.create_reader(
+                    partition_index,
+                    file.clone(),
+                    metadata_size_hint,
+                    metrics,
+                )?;
+                return Ok(PartReader::over(reader, &file));
+            }
         };
         reader.create_reader(partition_index, file, metadata_size_hint, metrics)
     }

@@ -524,9 +524,11 @@ mod tests {
             early[1].clone().with_extension(ParquetRowSelection::new(
                 vec![RowSelector::skip(16384)].into(),
             )),
-            early[1]
-                .clone()
-                .with_extension(ScanPart { index: 0, of: 2 }),
+            early[1].clone().with_extension(ScanPart {
+                index: 0,
+                of: 2,
+                together: true,
+            }),
             early[1]
                 .clone()
                 .with_extension(Steered { scan: 1, task: 2 }),

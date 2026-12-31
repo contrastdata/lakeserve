@@ -21,7 +21,7 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::reader::StreamDecoder;
-use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamEncoder, StreamWriter};
+use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamEncoder};
 use datafusion::common::hash_utils::create_hashes;
 use datafusion::common::{Result, internal_datafusion_err, internal_err};
 use datafusion::physical_plan::joins::SeededRandomState;
@@ -60,10 +60,17 @@ impl BatchEncoder {
         let Some(narrowed) = narrowed else {
             return Ok(header.into());
         };
-        let mut writer =
-            StreamWriter::try_new_with_options(header, &narrowed.schema(), self.options.clone())?;
-        writer.write(&narrowed)?;
-        Ok(Bytes::from(std::mem::take(writer.get_mut())))
+        let mut encoder =
+            StreamEncoder::try_new_with_options(&narrowed.schema(), self.options.clone())?;
+        // Copied into a message of their size: one that grows as they are written is copied again
+        // each time it does.
+        let buffers = encoder.encode(&narrowed)?;
+        let mut message = header;
+        message.reserve_exact(buffers.iter().map(|buffer| buffer.len()).sum());
+        for buffer in &buffers {
+            message.extend_from_slice(buffer);
+        }
+        Ok(Bytes::from(message))
     }
 
     /// Preserve the same IPC message as encode, sharing the large value
