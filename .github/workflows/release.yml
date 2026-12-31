@@ -42,7 +42,7 @@ jobs:
         env:
           FILES: ${{ inputs.files }}
         run: |
-          mkdir data; seq 0 $((FILES - 1)) | xargs -P 8 -I{} curl -fsS --retry 5 -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
+          mkdir data; seq 0 $((FILES - 1)) | xargs -P 8 -I{} curl -fsS --retry 5 --retry-all-errors -o data/hits_{}.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{}.parquet
           [ "$(ls data | wc -l)" = $FILES ]; df -h .
       - name: Measure
         shell: bash
