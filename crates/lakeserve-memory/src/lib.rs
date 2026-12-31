@@ -37,6 +37,18 @@ pub use scope::{current, detached, hand_to_caller, handed, in_scope, inheriting,
 pub use tracked::{Tracked, run_blocking};
 pub use tracker::{MemoryTracker, SERVER, ServerMemory};
 
+/// What freed memory goes back to the OS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purge {
+    /// What has been free for the purge delay, if it is time: whole huge pages only, where the
+    /// process has them, so that the next allocations find them whole.
+    Due,
+    /// The same, with the free parts of huge pages that are in use.
+    DueInParts,
+    /// All of it now, with the free parts of huge pages.
+    All,
+}
+
 /// Gives back the empty pages that the allocator keeps for this thread, if the governor asked for
 /// them since the thread last did.
 ///

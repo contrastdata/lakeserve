@@ -18,6 +18,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   those of whichever thread was fastest, so that every run read other rows from storage. Which
   groups it returns is still not defined.
 
+- A server that uses huge pages for all its memory, as one with 48 GiB or more does by default,
+  returns their free parts to the operating system too once it runs short, not only whole huge
+  pages. What was left could stay resident, and count against queries, until more was freed beside
+  it.
+
+- A query that lacks memory while the server returns freed memory for another is no longer refused
+  what is still on its way back, and no longer slows that return.
+
 - A query that frees much of its memory and allocates again, such as a large aggregation that
   makes room, is no longer refused memory for what its threads have freed but not yet handed back.
   Such queries used to spill although the memory was free.
@@ -276,6 +284,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - On a server without a disk for its block cache, a join could hang when it read several hundred
   small pieces of its files at a time. Reads that waited for the other side of the join kept that
   side from reading.
+
+- Workers take the footers of plain Parquet files from the coordinator too, as they do those of
+  Iceberg tables. The coordinator kept them as data, where workers did not find them, so that each
+  worker asked it in vain and then read them from storage again.
 
 - `GROUP BY 1` finds the column at that position under its own name too when it has an alias, in
   other expressions, `HAVING` and window functions: `SELECT a AS g, a + 1 FROM t GROUP BY 1` failed
@@ -793,6 +805,20 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- On a cluster, groupings whose groups are many are finished by partitioning them first, so that each
+  part is aggregated in the cache, as one process already does. On two workers of 4 cores ClickBench
+  q32, which makes 35 million groups, takes 17% less time, and 74% less with 1.75 GiB a worker,
+  where it no longer spills.
+
+- On a single server, a query that ran before takes the plans kept of it whatever number of other
+  queries runs. The server used to plan it again, twice, for each number of cores that these left
+  it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some
+  distinct values are counted, are still kept for each.
+
+- A query of one small Iceberg table that neither groups nor sorts it, such as a lookup by key, is
+  planned without running its filter first. Planning does that to estimate joins and groups, which
+  such a query has none of. Nor does it read column values or statistics files for estimates.
+
 - The first query over a table on a local disk takes less time on a server with many cores. Its
   scan reads each row group in many small parts at once, and a volume that serves a limited number
   of reads a second, such as a general-purpose EBS volume, was busy with them long before its
@@ -812,14 +838,22 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   logical optimizer's rules for each, and records it without waiting for another task.
 
 - Queries of wide tables start sooner, also those that read few of the columns. A lookup that
-  returns whole rows takes a third less time on a table of 400 columns, a fifth less on one of 200
-  and a tenth less on one of 50 to 100, when the server has not run the same query before. How the
-  columns of a table's files decode is worked out once for a scan instead of for each part of a
-  file, and columns are found by their names without comparing all of them.
+  returns whole rows takes 28% less time on a table of 400 columns, 18% less on one of 200 and a
+  tenth less on one of 50 to 100, when the server has not run the same query before. How the columns
+  of a table's files decode is worked out once for a scan instead of for each part of a file, and
+  columns are found by their names without comparing all of them.
 
 - Sorts of more than 256 MiB a partition in memory merge at most about 256 sorted parts at once.
   They made one of each MiB before, so that the merge waited for memory with thousands of them. On
   one server, `CREATE TABLE ... AS SELECT ... ORDER BY` over 28.8 million rows took 40% less time.
+
+- An aggregation that runs short of memory aggregates the rows it holds before it writes any to
+  disk, and writes only once the groups themselves outgrow the memory. Distinct counts per group
+  that spilled on a server with 3 GB take 2 seconds instead of 15. Rows that did go to disk are
+  read back whole where memory allows, instead of being split and written again. Aggregations with
+  string keys or string states spill as before.
+
+- `GROUP BY` on long strings takes 3% to 5% less time.
 
 - A `GROUP BY` on several columns can keep more groups in memory before spilling to disk.
   When all the values of a key and their null bits fit in four bytes, each slot in the
@@ -963,6 +997,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   word, where all of its rows were decoded. A word in 1 of 5,000 rows with one in 29 of 100 takes
   a quarter less time and 44% less CPU on one server, with 10 million rows and nothing decoded
   in the cache.
+
+- Searches of a [text index](docs/iceberg.md#text-indexes) for a phrase and a rarer word read the
+  positions of the phrase's words only in rows that hold the other word, where they read them in
+  every row that holds all of the phrase's words. A common phrase of two words with a word
+  in 1 of 5,000 rows takes a third of the time on one server, with 10 million rows and nothing
+  decoded in the cache.
 
 - Searches for common words of a [text index](docs/iceberg.md#text-indexes) take less time and
   CPU. The rows that hold a word are now marked 128 at a time, where they were marked one by one.

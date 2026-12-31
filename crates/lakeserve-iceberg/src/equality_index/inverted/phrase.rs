@@ -1,6 +1,8 @@
 //! Exact phrase matches from Tantivy's native position streams.
 //! Query terms retain their relative offsets even when a word repeats.
 
+use std::ops::Range;
+
 use datafusion::arrow::array::BooleanBufferBuilder;
 use futures::{StreamExt, stream};
 use parquet::arrow::arrow_reader::RowSelection;
@@ -180,17 +182,33 @@ impl Word {
     }
 }
 
+/// The runs of rows that `selection` selects.
+fn selected(selection: &RowSelection) -> impl Iterator<Item = Range<u32>> {
+    let mut end = 0;
+    selection.iter().filter_map(move |run| {
+        let start = end;
+        end += run.row_count as u32;
+        (!run.skip && run.row_count > 0).then_some(start..end)
+    })
+}
+
+/// The rows with the phrase of `terms`; those outside `among`, if given, are left out.
 pub(super) async fn selection(
     reader: &FieldReader,
     rows: usize,
     terms: Vec<TermInfo>,
+    among: Option<RowSelection>,
 ) -> Option<RowSelection> {
+    let candidates = among.as_ref().map(RowSelection::row_count);
+    let mut runs = among.as_ref().map(|among| selected(among).peekable());
     // Waiting a round trip per word can exhaust the scan deadline and force a
     // Parquet read after fetching nearly all the positions. All these words
     // are required and already within the phrase byte budget. Open up to four
     // distinct words at once, in order, under the scan's large-decode permit.
     let words = (0..terms.len()).filter(|&i| !terms[..i].contains(&terms[i]));
     let rarest = terms.iter().map(|info| info.doc_freq).min()?;
+    // No more documents than there are candidates are looked for in each word.
+    let rarest = candidates.map_or(rarest, |rows| rarest.min(rows as u32));
     let mut opened = stream::iter(words.map(|i| Word::open(reader, &terms[i], rarest))).buffered(4);
 
     // Shift each position to the corresponding end of the phrase. Equal
@@ -223,6 +241,14 @@ pub(super) async fn selection(
         }
         if steps.is_multiple_of(8192) {
             tokio::task::yield_now().await;
+        }
+        if let Some(runs) = &mut runs {
+            while runs.next_if(|run| run.end <= doc).is_some() {}
+            let Some(run) = runs.peek() else { break };
+            if run.start > doc {
+                doc = first.seek(run.start);
+                continue;
+            }
         }
         // Only visit positions for documents containing every word.
         for (_, other) in rest.iter_mut() {

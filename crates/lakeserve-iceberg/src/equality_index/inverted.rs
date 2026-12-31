@@ -970,38 +970,55 @@ impl Matches {
     }
 
     /// Like [`Self::selection`], but rows outside `among`, if given, may be missing. If those
-    /// are fewer than the blocks of postings, most blocks hold none of them and are not decoded.
-    /// A list that the cache would keep is decoded once for many queries, so it takes far fewer
-    /// rows for looking them up each time to cost less.
+    /// are fewer than the blocks of postings, most blocks hold none of them and are not decoded,
+    /// and a phrase only reads the positions of its words in them. What the cache would keep is
+    /// decoded once for many queries, so it takes far fewer rows for looking them up each time
+    /// to cost less.
     async fn selection_among(self, among: Option<&RowSelection>) -> Option<RowSelection> {
         let Some(among) = among else {
             return self.selection().await;
         };
-        let rows_per_seek = if self.postings.is_some() {
-            4 * BLOCK
-        } else {
-            BLOCK
-        };
-        let info = match &self.lists {
+        let cached = self.postings.is_some();
+        // Looking for few of the rows of a list only pays if they are fewer than these.
+        let enough = match &self.lists {
+            // Every candidate spares reading positions, as long as the rarest word has more.
+            Lists::Phrase(terms) => {
+                let rarest = terms.iter().map(|info| info.doc_freq).min();
+                rarest.unwrap_or(0) / if cached { 16 } else { 1 }
+            }
             Lists::Single(Some(info))
                 if (info.doc_freq as usize) < self.rows
-                    && info.doc_freq as usize <= MAX_POSTINGS
-                    && among.row_count() < (info.doc_freq / rows_per_seek) as usize =>
+                    && info.doc_freq as usize <= MAX_POSTINGS =>
             {
-                info
+                info.doc_freq / if cached { 4 * BLOCK } else { BLOCK }
             }
-            _ => return self.selection().await,
+            _ => 0,
         };
+        if among.row_count() >= enough as usize {
+            return self.selection().await;
+        }
         if let Some((cache, key)) = &self.postings
             && cache.contains_key(key)
         {
             return self.selection().await;
         }
-        let decode = async { seek_postings(&self.reader.reader, info, self.rows, among) };
-        let range = info.postings_range.clone();
-        let found = self.reader.with_postings(range, None, decode);
-        let found = std::panic::AssertUnwindSafe(found).catch_unwind();
-        found.await.ok().flatten()
+        match self.lists {
+            Lists::Phrase(terms) => {
+                let entries = terms.iter().map(|info| info.doc_freq as usize).sum();
+                let (reader, rows, among) = (self.reader, self.rows, among.clone());
+                let find =
+                    async move { phrase::selection(&reader, rows, terms, Some(among)).await };
+                decode_work(entries, find).await
+            }
+            Lists::Single(Some(info)) => {
+                let decode = async { seek_postings(&self.reader.reader, &info, self.rows, among) };
+                let range = info.postings_range.clone();
+                let found = self.reader.with_postings(range, None, decode);
+                let found = std::panic::AssertUnwindSafe(found).catch_unwind();
+                found.await.ok().flatten()
+            }
+            _ => None,
+        }
     }
 
     /// Keep sparse results in consecutive runs. Once the runs would take
@@ -1046,7 +1063,9 @@ impl Matches {
 
     async fn decode(self) -> Option<RowSelection> {
         let info = match self.lists {
-            Lists::Phrase(terms) => return phrase::selection(&self.reader, self.rows, terms).await,
+            Lists::Phrase(terms) => {
+                return phrase::selection(&self.reader, self.rows, terms, None).await;
+            }
             Lists::Union(terms, max_gap) => {
                 // Keep the parallel range reader out of the state carried by
                 // every point lookup while it waits for an index page.

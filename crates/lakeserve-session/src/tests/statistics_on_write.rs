@@ -122,7 +122,7 @@ async fn membership_can_read_frequencies_when_files_prove_the_filter() -> Result
 }
 
 /// Planning reads a table's frequent values beside the scan's footers, and every file of the
-/// planned scan carries them for the filter estimates.
+/// planned scan carries them for the filter estimates, if the query reads estimates.
 #[tokio::test]
 async fn planned_scans_carry_the_frequencies_read_beside_their_footers() -> Result<()> {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -142,7 +142,10 @@ async fn planned_scans_carry_the_frequencies_read_beside_their_footers() -> Resu
         .sql("INSERT INTO t SELECT id % 2 FROM range(1000)")
         .await?;
     let df = tables
-        .dataframe("SELECT g FROM t WHERE g = 1", PlanConfig::default())
+        .dataframe(
+            "SELECT g, count(*) FROM t WHERE g = 1 GROUP BY g",
+            PlanConfig::default(),
+        )
         .await?;
     let state = tables.session.state();
     let physical = state
@@ -177,7 +180,7 @@ async fn writes_keep_the_statistics_of_their_snapshots() -> Result<()> {
     tables
         .create("t", "id BIGINT, status STRING", "iceberg")
         .await?;
-    let count_f = "SELECT id FROM t WHERE status = 'F'";
+    let count_f = "SELECT id FROM t WHERE status = 'F' ORDER BY id";
 
     // The first rows are all the table's: a quarter of them finished.
     tables

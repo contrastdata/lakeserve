@@ -20,8 +20,8 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
 use futures::{StreamExt, TryStreamExt};
 use lakeserve_common_datafusion::scan::{
-    ParquetPlanning, file_metadata_cache_for, parquet_reader_factory, plan_parquet_files,
-    proven_file_ordering,
+    MetadataReads, ParquetPlanning, file_metadata_cache_for, parquet_reader_factory,
+    plan_parquet_files, proven_file_ordering,
 };
 use lakeserve_common_datafusion::schema_evolution::SchemaEvolutionPhysicalExprAdapterFactory;
 use object_store::{ObjectMeta, ObjectStore};
@@ -213,8 +213,9 @@ impl ParquetReadFormat {
         let mut schemas: Vec<(object_store::path::Path, Schema)> = futures::stream::iter(objects)
             .map(|(store, object, metadata_cache)| {
                 let coerce_int96_tz = coerce_int96_tz.clone();
+                let store = MetadataReads::new(Arc::clone(store));
                 async move {
-                    let reader = DFParquetMetadata::new(store.as_ref(), object)
+                    let reader = DFParquetMetadata::new(&store, object)
                         .with_metadata_size_hint(metadata_size_hint)
                         .with_file_metadata_cache(Some(metadata_cache))
                         .with_coerce_int96(coerce_int96);
@@ -363,8 +364,9 @@ impl ReadFormat for ParquetReadFormat {
     ) -> Result<ListingFileMeta> {
         let metadata_cache = file_metadata_cache_for(&ctx.runtime_env().cache_manager, url);
         let metadata_size_hint = self.options.metadata_size_hint;
-        let fetch = async move |store: &dyn ObjectStore, object: &ObjectMeta| {
-            let metadata = DFParquetMetadata::new(store, object)
+        let store = MetadataReads::new(Arc::clone(store));
+        let fetch = async move |object: &ObjectMeta| {
+            let metadata = DFParquetMetadata::new(&store, object)
                 .with_metadata_size_hint(metadata_size_hint)
                 .with_file_metadata_cache(Some(metadata_cache))
                 .fetch_metadata()
@@ -378,13 +380,12 @@ impl ReadFormat for ParquetReadFormat {
             })
         };
         if !parallel {
-            return fetch(store.as_ref(), object).await;
+            return fetch(object).await;
         }
         // Follow DataFusion ParquetFormat::infer_stats_and_ordering. Dropping
         // the listing stream (e.g. for LIMIT) aborts its outstanding tasks.
-        let store = Arc::clone(store);
         let object = object.clone();
-        SpawnedTask::spawn(async move { fetch(store.as_ref(), &object).await })
+        SpawnedTask::spawn(async move { fetch(&object).await })
             .join_unwind()
             .await
             .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
@@ -650,7 +651,150 @@ fn clear_metadata(schema: Schema) -> Schema {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use datafusion::arrow::array::{Int64Array, RecordBatch};
+    use datafusion::parquet::arrow::ArrowWriter;
+    use datafusion::prelude::SessionContext;
+    use datafusion_datasource::ListingTableUrl;
+    use futures::stream::BoxStream;
+    use lakeserve_common_datafusion::scan::ProbeRead;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectStoreExt,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+
     use super::*;
+    use crate::options::ResolveOptions;
+
+    /// A store that notes of each read whether it is one of metadata.
+    #[derive(Debug, Default)]
+    struct Recording {
+        inner: InMemory,
+        probes: Mutex<Vec<bool>>,
+    }
+
+    impl std::fmt::Display for Recording {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Recording")
+        }
+    }
+
+    #[expect(clippy::unwrap_used)]
+    #[async_trait::async_trait]
+    impl ObjectStore for Recording {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let probe = options.extensions.get::<ProbeRead>().is_some();
+            self.probes.lock().unwrap().push(probe);
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// The block cache keeps what these reads fetch where scans, and the workers that ask the
+    /// coordinator, look for footers.
+    #[expect(clippy::unwrap_used)]
+    #[tokio::test]
+    async fn planning_reads_footers_as_metadata() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let column = Arc::new(Int64Array::from_iter_values(0..10));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column])?;
+        let mut writer = ArrowWriter::try_new(vec![], Arc::clone(&schema), None)?;
+        writer.write(&batch)?;
+        let file = writer.into_inner()?;
+        let recording = Arc::new(Recording::default());
+        let store: Arc<dyn ObjectStore> = recording.clone();
+        // Two files, as the footer that one of the reads takes is not read again.
+        let (sampled, planned) = (Path::from("t/a.parquet"), Path::from("t/b.parquet"));
+        store.put(&sampled, file.clone().into()).await?;
+        store.put(&planned, file.into()).await?;
+        let state = SessionContext::new().state();
+        let format = ParquetReadFormat {
+            options: ParquetReadOptions::resolve(&state, vec![]).map_err(DataFusionError::from)?,
+        };
+        let url = ListingTableUrl::parse("memory://bucket/t/")?;
+        let files = [ListingFileSample {
+            url: &url,
+            store: Arc::clone(&store),
+            objects: vec![store.head(&sampled).await?],
+        }];
+        let planned = store.head(&planned).await?;
+        recording.probes.lock().unwrap().clear();
+
+        let inferred =
+            (format.infer_schema(&state, &files, CompressionTypeVariant::UNCOMPRESSED)).await?;
+        let after_schema = recording.probes.lock().unwrap().len();
+        let meta = (format)
+            .infer_file_meta(
+                &state,
+                &url.object_store(),
+                &store,
+                &planned,
+                inferred,
+                false,
+            )
+            .await?;
+        assert_eq!(meta.statistics.num_rows.get_value(), Some(&10));
+        let probes = recording.probes.lock().unwrap().clone();
+        assert!(
+            0 < after_schema && after_schema < probes.len(),
+            "{probes:?}"
+        );
+        assert!(probes.iter().all(|probe| *probe), "{probes:?}");
+        Ok(())
+    }
 
     fn timestamp_field(name: &str, unit: TimeUnit, tz: Option<&str>) -> Field {
         Field::new(name, DataType::Timestamp(unit, tz.map(Into::into)), true)

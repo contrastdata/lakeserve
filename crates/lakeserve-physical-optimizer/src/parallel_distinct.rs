@@ -64,8 +64,6 @@ impl PhysicalOptimizerRule for ParallelDistinct {
         if !self.scope.is_automatic()
             || self.scope.deployment != Deployment::SingleProcess
             || !config.optimizer.enable_single_distinct_to_group_by
-            // Another query runs: the accumulators take fewer cores.
-            || PlanResources::local_cores(config) < config.execution.target_partitions
             || !config.execution.fused_aggregation
             || config.execution.target_partitions < 2
         {
@@ -74,6 +72,8 @@ impl PhysicalOptimizerRule for ParallelDistinct {
         plan.transform_up(|node| {
             if let Some(last) = node.downcast_ref::<AggregateExec>()
                 && let Some(rewritten) = rewrite(last, config, self.query_memory)?
+                // While another query runs, the accumulators take fewer cores.
+                && PlanResources::local_cores(config) >= config.execution.target_partitions
             {
                 return Ok(Transformed::yes(rewritten));
             }

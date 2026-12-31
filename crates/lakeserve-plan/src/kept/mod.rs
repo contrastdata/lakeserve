@@ -8,13 +8,16 @@
 //! equal settings (see [`Key`]), once that session read the files and tables again, as itself, and
 //! got the same sources. Tables that a commit changed are other sources.
 //!
+//! How many other queries run is no part of that: few plans depend on it, and those are kept once
+//! for each number of cores that it leaves a query (see [`Key::cores`]).
+//!
 //! With it, a server without workers keeps the physical plans that it was planned to (see
 //! [`physical`]). Each run lists the files, and asks the history and the load, and runs a copy of
 //! the plan that was made from the same answers, or else plans anew.
 
 use std::fmt::{self, Write};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,7 +34,7 @@ use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::provider::Namespace;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::{SessionExtension, SessionExtensionAccessor};
-use lakeserve_common_datafusion::options::AutoDistinctRewrite;
+use lakeserve_common_datafusion::options::{AutoDistinctRewrite, PlanResources, free_cores_reads};
 use lakeserve_common_datafusion::session::parallelism::planning_state;
 use lakeserve_common_datafusion::session::user_defined_type::ClientUserDefinedTypes;
 use lakeserve_common_datafusion::utils::datetime::today_reads;
@@ -139,6 +142,10 @@ impl KeptPlans {
         }
     }
 
+    fn remove(&self, key: &Key) {
+        detached(|| self.plans.invalidate(key));
+    }
+
     /// Whether a query with `key` ran before; it did from now on.
     fn ran_before(&self, key: &Key) -> bool {
         detached(|| {
@@ -166,7 +173,11 @@ impl KeptPlans {
 /// What a plan depends on that is known before its query resolves, compared whole.
 #[derive(Debug, PartialEq)]
 struct Key {
+    /// Of all that follows but the cores.
     hash: u64,
+    /// The cores that the query has beside those that run; none for a plan that is the same
+    /// whatever they are.
+    cores: Option<usize>,
     session: SessionKey,
     config: Arc<PlanConfig>,
     query: Arc<spec::QueryPlan>,
@@ -177,12 +188,13 @@ impl Eq for Key {}
 impl Hash for Key {
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u64(self.hash);
+        self.cores.hash(state);
     }
 }
 
 impl Key {
-    /// The key of `query` in a session that plans it in `state`; none if the query is larger than
-    /// [`MAX_QUERY_BYTES`].
+    /// The key of `query` in a session that plans it in `state`, for a plan that is the same
+    /// whatever else runs; none if the query is larger than [`MAX_QUERY_BYTES`].
     fn try_new(
         query: Arc<spec::QueryPlan>,
         config: Arc<PlanConfig>,
@@ -202,6 +214,7 @@ impl Key {
         }
         Ok(Some(Self {
             hash: writer.hasher.finish(),
+            cores: None,
             session,
             config,
             query,
@@ -212,6 +225,7 @@ impl Key {
     fn copy(&self) -> Self {
         Self {
             hash: self.hash,
+            cores: self.cores,
             session: self.session.clone(),
             config: Arc::new(PlanConfig::clone(&self.config)),
             query: Arc::new(spec::QueryPlan::clone(&self.query)),
@@ -223,8 +237,8 @@ impl Key {
 /// the server, but for the one that asks whether the session set its option.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionKey {
-    /// Every option and its value, as planning has them: after the load and the workers of the
-    /// server had their say (see [`planning_state`]).
+    /// Every option and its value, as planning has them: after the workers of the server had
+    /// their say (see [`planning_state`]), and without the load.
     options: Arc<OptionsText>,
     automatic_distinct_rewrite: Option<bool>,
     default_catalog: Arc<str>,
@@ -448,8 +462,11 @@ impl Keep {
         // What is kept outlives the query, so it is allocated for none.
         detached(|| {
             let state = self.state;
-            let reads = today_reads();
+            let (reads, cores_reads) = (today_reads(), free_cores_reads());
             let plan = state.optimize(plan)?;
+            let mut key = self.key;
+            key.cores = (free_cores_reads() != cores_reads)
+                .then(|| PlanResources::local_cores(state.config().options()));
             if let Some(kept) = self.kept {
                 kept.verify(&plan, fields.as_deref())?;
                 return Ok((state, plan, Some(KeptQuery::new(self.plans, kept, true))));
@@ -466,7 +483,7 @@ impl Keep {
                     inputs: self.inputs,
                     physical: Default::default(),
                 });
-                self.plans.insert(self.key, Arc::clone(&kept));
+                self.plans.insert(key, Arc::clone(&kept));
                 query = Some(KeptQuery::new(self.plans, kept, false));
             }
             Ok((state, plan, query))
@@ -496,27 +513,41 @@ pub(crate) async fn statement_plan(
     };
     let query = Arc::new(query);
     let state = planning_state(session.clone());
-    let key = Key::try_new(Arc::clone(&query), Arc::clone(&config), &state)?;
-    let mut kept = key.as_ref().and_then(|key| plans.get(key));
-    let Some(key) = key.filter(|key| kept.is_some() || plans.ran_before(key)) else {
+    let mut key = Key::try_new(Arc::clone(&query), Arc::clone(&config), &state)?;
+    let mut kept = None;
+    let mut keeps = false;
+    if let Some(key) = &mut key {
+        for cores in [
+            None,
+            Some(PlanResources::local_cores(state.config().options())),
+        ] {
+            key.cores = cores;
+            let Some(plan) = plans.get(key) else {
+                continue;
+            };
+            keeps = true;
+            if plan.inputs.are_current(ctx, &config).await {
+                kept = Some(plan);
+                break;
+            }
+            plans.remove(key);
+        }
+    }
+    let Some(key) = key.filter(|key| keeps || plans.ran_before(key)) else {
         let query = spec::Plan::Query(Arc::unwrap_or_clone(query));
         return Ok(resolver.resolve_named_plan(query).await?.into());
     };
-    if let Some(plan) = &kept
-        && !plan.inputs.are_current(ctx, &config).await
-    {
-        kept = None;
-    }
     if let Some(kept) = kept.take_if(|_| !options.verify) {
         let state = Box::new(state);
         return Ok(StatementPlan(Made::Before { kept, plans, state }));
     }
     // The plan may outlive the query, so it is allocated for none.
-    let (named, inputs, today) = Tracked::detached(async {
+    let (resolved, today) = Tracked::detached(async {
         let query = spec::QueryPlan::clone(&query);
-        watching_today(pin!(resolver.resolve_query_with_inputs(query))).await
+        watching(today_reads, resolver.resolve_query_with_inputs(query)).await
     })
-    .await?;
+    .await;
+    let (named, inputs) = resolved?;
     let keep = if !today && can_keep(&session, &named.plan, &inputs)? {
         Some(Box::new(Keep {
             plans,
@@ -531,20 +562,20 @@ pub(crate) async fn statement_plan(
     Ok(StatementPlan(Made::Now { named, keep }))
 }
 
-/// Runs `resolving`, and tells whether it read today's date.
-async fn watching_today(
-    mut resolving: Pin<&mut impl Future<Output = PlanResult<(NamedPlan, PlanInputs)>>>,
-) -> PlanResult<(NamedPlan, PlanInputs, bool)> {
-    let mut today = false;
-    let (named, inputs) = poll_fn(|cx| {
-        // Each poll stays on its thread, which counts the reads.
-        let reads = today_reads();
-        let poll = resolving.as_mut().poll(cx);
-        today |= today_reads() != reads;
+/// Runs `planning`, and tells whether this changed the count `reads`, which each thread keeps of
+/// how often it read something.
+async fn watching<F: Future>(reads: fn() -> u64, planning: F) -> (F::Output, bool) {
+    let mut planning = pin!(planning);
+    let mut read = false;
+    let planned = poll_fn(|cx| {
+        // Each poll stays on its thread.
+        let before = reads();
+        let poll = planning.as_mut().poll(cx);
+        read |= reads() != before;
         poll
     })
-    .await?;
-    Ok((named, inputs, today))
+    .await;
+    (planned, read)
 }
 
 /// The kept plans of the server, if the session takes and keeps any. One whose client or caller

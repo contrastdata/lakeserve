@@ -152,7 +152,7 @@ impl LargeMappings {
 impl Drop for LargeMappings {
     fn drop(&mut self) {
         lakeserve_memory::mimalloc::map_large_allocations(0);
-        lakeserve_memory::mimalloc::collect(true);
+        lakeserve_memory::mimalloc::collect(lakeserve_memory::Purge::All);
     }
 }
 
@@ -195,7 +195,7 @@ fn large_allocations_have_mappings_of_their_own() -> Result<(), Box<dyn Error>> 
         );
         GLOBAL.dealloc(zeroed, layout);
 
-        lakeserve_memory::mimalloc::collect(true);
+        lakeserve_memory::mimalloc::collect(lakeserve_memory::Purge::All);
         assert!(!mapped_alone(ptr.addr()));
         assert!(!mapped_alone(zeroed.addr()));
     }

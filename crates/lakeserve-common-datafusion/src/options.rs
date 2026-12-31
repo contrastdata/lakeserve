@@ -1,6 +1,8 @@
 //! The options of a server's sessions: the defaults that `RESET` restores, and the entries of
 //! DataFusion's options and of their extensions by full key.
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -66,8 +68,10 @@ impl ConfigExtension for PlanResources {
 
 impl PlanResources {
     /// The cores that the query planned with `options` has where one process runs it alone, and
-    /// otherwise its partitions.
+    /// otherwise its partitions. They change with the load, so a plan whose rules asked for them
+    /// holds for as many only (see [`free_cores_reads`]): ask last, and only if it matters.
     pub fn local_cores(options: &ConfigOptions) -> usize {
+        count_free_cores_read();
         options
             .extensions
             .get::<Self>()
@@ -84,6 +88,35 @@ impl PlanResources {
             .and_then(|resources| resources.memory_per_partition)
             .is_none_or(|memory| memory >= bytes)
     }
+}
+
+/// `options` without what follows the load of the server rather than its configuration or the
+/// session: the options that queries share.
+pub fn without_load(options: &ConfigOptions) -> Cow<'_, ConfigOptions> {
+    let resources = options.extensions.get::<PlanResources>();
+    if resources.is_none_or(|resources| resources.local_cores.is_none()) {
+        return Cow::Borrowed(options);
+    }
+    let mut options = options.clone();
+    if let Some(resources) = options.extensions.get_mut::<PlanResources>() {
+        resources.local_cores = None;
+    }
+    Cow::Owned(options)
+}
+
+thread_local! {
+    static FREE_CORES_READS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How often this thread has asked for the cores that a query has beside those that run: a plan
+/// made while the count changed may be another under another load.
+pub fn free_cores_reads() -> u64 {
+    FREE_CORES_READS.get()
+}
+
+/// Counts that planning asked for the cores that its query has beside those that run.
+pub fn count_free_cores_read() {
+    FREE_CORES_READS.set(FREE_CORES_READS.get().wrapping_add(1));
 }
 
 /// The options a server's sessions start with, which `RESET` restores: a session extension.

@@ -3,14 +3,16 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, TryLockError};
 use std::time::Instant;
 
 use rustfs_mimalloc_sys::{
     mi_collect, mi_free, mi_malloc_aligned, mi_option_set, mi_option_t, mi_realloc_aligned,
     mi_zalloc_aligned,
 };
+
+use crate::Purge;
 
 #[cfg(target_os = "linux")]
 mod large;
@@ -222,47 +224,77 @@ pub(crate) fn collect_if_requested() {
 /// each size of block that the thread used last. A page of smaller blocks is 64 KiB, and stays.
 const RETIRED_FOR: usize = 4;
 
+/// Held by the thread that purges: see [`collect`].
+static PURGING: Mutex<()> = Mutex::new(());
+
 /// Purge shared arenas and large mappings after the purge delay, or immediately
-/// with `force`. Whenever it purges, it also asks threads to return empty pages
+/// with [`Purge::All`]. Whenever it purges, it also asks threads to return empty pages
 /// at their next scope boundary, or before they next wait for work. The governor
 /// can purge those pages on subsequent passes.
 ///
-/// Forcing returns free memory down to mimalloc's 64 KiB slices even inside huge pages, which it
-/// otherwise returns only whole: a process above its memory limit gives back what huge pages
-/// hold beyond its allocations, at the cost of splitting them.
+/// [`Purge::DueInParts`] and [`Purge::All`] return free memory down to mimalloc's 64 KiB slices
+/// even inside huge pages, which [`Purge::Due`] returns only whole: a process short of memory gives
+/// back what huge pages hold beyond its allocations, at the cost of splitting them. A purge of
+/// whole huge pages leaves the smaller ranges of an arena where no later purge finds them, not even
+/// one of all memory, until something else in that arena is freed. So a process short of memory
+/// cannot leave them to the purge that follows once it is refused some.
 ///
-/// Returns whether it purged, or left that to mimalloc, which purges what is due.
-pub fn collect(force: bool) -> bool {
+/// Returns whether it purged, or left that to mimalloc, which purges what is due. While another
+/// thread purges it does not: mimalloc lets one purge at a time, and what was free may still be
+/// resident when this returns.
+pub fn collect(purge: Purge) -> bool {
+    let force = purge == Purge::All;
+    let _purging = match PURGING.try_lock() {
+        Ok(purging) => purging,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            if force {
+                // The purge that runs may miss what threads hand over now. The next one takes it.
+                REQUESTED.fetch_add(1, Ordering::Relaxed);
+                collect_if_requested();
+            }
+            return false;
+        }
+    };
+    initialize_heap();
+    let in_parts = purge != Purge::Due;
     let delay = PURGE_DELAY_MS.load(Ordering::Relaxed);
     let now = now_ms();
     let due = now.saturating_sub(PURGED_AT_MS.load(Ordering::Relaxed)) >= delay;
-    let purge = force || (delay > 0 && due);
-    if purge {
+    let purges = force || (delay > 0 && due);
+    if purges {
         PURGED_AT_MS.store(now, Ordering::Relaxed);
     }
     // Where mimalloc keeps its own delay, a collection purges a quarter of the arenas whose memory
     // is due: four reach them all.
-    let collections = if purge || delay > 0 { 1 } else { 4 };
-    if purge {
+    let collections = if purges || delay > 0 { 1 } else { 4 };
+    if purges {
         // Only a hint. No data is published, and the governor still measures
         // the process before crediting freed memory. This thread is about to
         // collect its own heap, so it has already answered the request.
         let previous = REQUESTED.fetch_add(1, Ordering::Relaxed);
         COLLECTED.set(previous.wrapping_add(1));
     }
-    if force {
+    if in_parts {
         set_minimal_purge_kib(SLICE_KIB);
     }
     for _ in 0..collections {
         // SAFETY: mi_collect takes no pointers and may be called from any thread.
-        unsafe { mi_collect(purge) };
+        unsafe { mi_collect(purges) };
     }
     #[cfg(target_os = "linux")]
     large::collect(force);
-    if force {
+    if in_parts {
         set_minimal_purge_kib(0);
     }
-    purge || delay == 0
+    purges || delay == 0
+}
+
+/// Has mimalloc set up the calling thread's heap, which it does at the thread's first allocation:
+/// a collection before that does nothing.
+fn initialize_heap() {
+    // SAFETY: a block of any size is freed once, also a null one.
+    unsafe { mi_free(mi_malloc_aligned(1, 1)) };
 }
 
 /// mimalloc's arena slice in KiB, its smallest unit of purging.
@@ -351,10 +383,18 @@ mod tests {
     }
 
     #[test]
+    fn a_purge_beside_another_leaves_the_memory_to_it() {
+        let _purging = PURGING.lock();
+        for purge in [Purge::Due, Purge::DueInParts, Purge::All] {
+            assert!(!collect(purge));
+        }
+    }
+
+    #[test]
     fn huge_page_arenas_return_memory_in_whole_huge_pages_unless_forced() {
         set_transparent_huge_pages(true);
         assert_eq!(option(mi_option_t::mi_option_allow_thp), WHOLE_HUGE_PAGES);
-        collect(true);
+        collect(Purge::All);
         assert_eq!(option(mi_option_t::mi_option_minimal_purge_size), 0);
         set_transparent_huge_pages(false);
         assert_eq!(option(mi_option_t::mi_option_allow_thp), 0);

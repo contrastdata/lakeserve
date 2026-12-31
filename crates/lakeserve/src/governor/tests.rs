@@ -236,8 +236,8 @@ fn memory_counted_before_it_is_written_does_not_hide_the_slack() {
 #[test]
 fn a_refusal_measures_the_process_before_it_returns_freed_memory() {
     static FORCED: AtomicUsize = AtomicUsize::new(0);
-    fn release(force: bool) -> bool {
-        if force {
+    fn release(purge: Purge) -> bool {
+        if purge == Purge::All {
             FORCED.fetch_add(1, Ordering::Relaxed);
         }
         true
@@ -265,8 +265,8 @@ fn a_refusal_measures_the_process_before_it_returns_freed_memory() {
 fn a_refusal_returns_freed_memory_when_a_measurement_leaves_no_room() {
     static ANONYMOUS: AtomicUsize = AtomicUsize::new(3584 * MIB);
     static FORCED: AtomicUsize = AtomicUsize::new(0);
-    fn release(force: bool) -> bool {
-        if force {
+    fn release(purge: Purge) -> bool {
+        if purge == Purge::All {
             FORCED.fetch_add(1, Ordering::Relaxed);
             // Of the 3584 MiB the process holds, it allocated 1536: the rest it had freed.
             ANONYMOUS.store(1536 * MIB, Ordering::Relaxed);
@@ -305,8 +305,8 @@ fn a_refusal_returns_freed_memory_when_a_measurement_leaves_no_room() {
 #[test]
 fn a_query_is_granted_what_was_freed_since_the_last_return() {
     static FORCED: AtomicUsize = AtomicUsize::new(0);
-    fn release(force: bool) -> bool {
-        if force {
+    fn release(purge: Purge) -> bool {
+        if purge == Purge::All {
             FORCED.fetch_add(1, Ordering::Relaxed);
         }
         true
@@ -348,6 +348,43 @@ fn what_threads_have_yet_to_hand_over_is_not_kept_after_a_return() {
     std::thread::sleep(HAND_OVER_WITHIN);
     shared.measure_returned();
     assert!(!grants(256 * MIB));
+}
+
+/// A refusal that finds another thread returning freed memory does not take what is still there for
+/// memory that no return takes.
+#[test]
+fn a_return_that_another_thread_makes_leaves_nothing_kept() {
+    // Of the 4096 MiB that the process holds, 256 are slack that no return takes.
+    let process = Process::new(3840 * MIB, 4096 * MIB);
+    let shared = process.shared(options(), Box::new(|| 0));
+    shared.measure_returned();
+    // A query frees 3072 MiB, and asks for them again while they still return.
+    process.server.add(-(3072 * MIB).cast_signed());
+    for _ in 0..2 {
+        std::thread::sleep(HAND_OVER_WITHIN);
+        shared.remeasure(|_| false);
+    }
+    assert!(arbiter(&shared).admit(Held::reserved(0), 1536 * MIB, true));
+}
+
+/// The free parts of huge pages go back only once the process is short of memory.
+#[test]
+fn huge_pages_return_in_parts_once_memory_is_short() {
+    static LAST: Mutex<Option<Purge>> = Mutex::new(None);
+    fn release(purge: Purge) -> bool {
+        *LAST.lock().unwrap() = Some(purge);
+        true
+    }
+    for (anonymous, purge) in [(1024 * MIB, Purge::Due), (3584 * MIB, Purge::DueInParts)] {
+        let process = Process::new(anonymous, anonymous);
+        let start = Instant::now();
+        let mut watch = Watch::new(process.shared(options(), Box::new(|| 0)), pool(), start);
+        watch.release_with_room_every = RELEASE_EVERY;
+        // The first measurement tells whether there is room.
+        watch.sample(start + RELEASE_EVERY, release);
+        watch.sample(start + 2 * RELEASE_EVERY, release);
+        assert_eq!(*LAST.lock().unwrap(), Some(purge));
+    }
 }
 
 #[test]
@@ -476,8 +513,8 @@ fn swapped_out_memory_keeps_the_process_above_the_hard_limit() {
 fn above_the_hard_limit_the_governor_returns_freed_memory_at_once() {
     static ANONYMOUS: AtomicUsize = AtomicUsize::new(7168 * MIB);
     static FORCED: AtomicUsize = AtomicUsize::new(0);
-    fn release(force: bool) -> bool {
-        if force {
+    fn release(purge: Purge) -> bool {
+        if purge == Purge::All {
             FORCED.fetch_add(1, Ordering::Relaxed);
             // What the process freed brings it back under its hard limit.
             ANONYMOUS.store(4096 * MIB, Ordering::Relaxed);
@@ -517,7 +554,7 @@ fn above_the_hard_limit_the_governor_returns_freed_memory_at_once() {
 #[test]
 fn freed_memory_stays_longer_while_the_process_has_room() {
     static RELEASED: AtomicUsize = AtomicUsize::new(0);
-    fn release(_: bool) -> bool {
+    fn release(_: Purge) -> bool {
         RELEASED.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -1152,7 +1189,7 @@ fn artifacts_give_the_memory_they_hold_back_to_a_query_that_needs_it() {
         << 30;
     // What the process holds once freed memory is back with the OS.
     let anonymous = || {
-        release_freed_memory(true);
+        release_freed_memory(Purge::All);
         ProcessMemory::read().unwrap().anonymous
     };
     let base = anonymous();

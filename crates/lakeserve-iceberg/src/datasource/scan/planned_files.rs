@@ -39,6 +39,7 @@ use lakeserve_common_datafusion::options::lakeserve_option_or;
 use lakeserve_common_datafusion::scan::{
     ColumnSamples, FileBucket, FileBuckets, FilterSample, ParquetScanMetadata, PlannedReads,
 };
+use lakeserve_common_datafusion::statistics::estimates_unread;
 
 use super::IcebergScan;
 use crate::datasource::equality_deletes::FileEqualityDeletes;
@@ -462,6 +463,8 @@ impl FilesReuse {
             key.write_hash(&scan.top_n);
             key.write_hash(&scan.index_config);
             key.write_bool(scan.input_file_metadata_required);
+            // The files of a query that reads no estimates hold none for another.
+            key.write_bool(!filters.is_empty() && estimates_unread());
             // The counts of groups of columns from the table's statistics files, which the files
             // of a scan carry for its estimates and which a statistics file listed later changes.
             key.write_hash(scan.column_groups.as_slice());
