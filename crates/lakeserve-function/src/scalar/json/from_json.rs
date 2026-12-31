@@ -375,6 +375,8 @@ fn json_type_name_to_data_type(type_name: &str, session_timezone: &str) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use lakeserve_common_datafusion::variant::variant_metadata_field;
+
     use super::*;
 
     #[test]
@@ -548,7 +550,7 @@ mod tests {
         assert_eq!(
             parse_schema_to_data_type(r#""variant""#, "UTC")?,
             DataType::Struct(Fields::from(vec![
-                Arc::new(Field::new("metadata", DataType::Binary, false)),
+                Arc::new(variant_metadata_field(DataType::Binary, false)),
                 Arc::new(Field::new("value", DataType::Binary, false)),
             ]))
         );

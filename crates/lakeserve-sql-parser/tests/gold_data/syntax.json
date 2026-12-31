@@ -3474,6 +3474,19 @@
                         "nonTerminal": "Box(Expression)"
                       },
                       {
+                        "nonTerminal": "Operator(Colon)"
+                      },
+                      {
+                        "nonTerminal": "VariantPath"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Box(Expression)"
+                      },
+                      {
                         "nonTerminal": "Operator(DoubleColon)"
                       },
                       {
@@ -14455,6 +14468,97 @@
               }
             },
             {
+              "name": "VariantPath",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "VariantPathStart"
+                  },
+                  {
+                    "nonTerminal": "Vector(VariantPathStep)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "VariantPathElement",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "StringLiteral"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "NumberLiteral"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "VariantPathStart",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Identifier"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Operator(LeftBracket)"
+                      },
+                      {
+                        "nonTerminal": "VariantPathElement"
+                      },
+                      {
+                        "nonTerminal": "Operator(RightBracket)"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "VariantPathStep",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Operator(Period)"
+                      },
+                      {
+                        "nonTerminal": "Identifier"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Operator(LeftBracket)"
+                      },
+                      {
+                        "nonTerminal": "VariantPathElement"
+                      },
+                      {
+                        "nonTerminal": "Operator(RightBracket)"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
               "name": "Vector(CaseWhen)",
               "node": {
                 "zeroOrMore": {
@@ -14611,6 +14715,14 @@
               "node": {
                 "zeroOrMore": {
                   "nonTerminal": "Tuple(Operator(Pipe), PipeOperator)"
+                }
+              }
+            },
+            {
+              "name": "Vector(VariantPathStep)",
+              "node": {
+                "zeroOrMore": {
+                  "nonTerminal": "VariantPathStep"
                 }
               }
             },

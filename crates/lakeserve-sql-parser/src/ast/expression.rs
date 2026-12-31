@@ -51,6 +51,8 @@ pub enum Expr {
     ),
     Field(Box<Expr>, Period, Ident),
     Subscript(Box<Expr>, LeftBracket, Box<Expr>, RightBracket),
+    /// A value in a variant, such as `v:name[0]`.
+    VariantPath(Box<Expr>, operator::Colon, VariantPath),
     Cast(Box<Expr>, DoubleColon, DataType),
     Collate(Box<Expr>, Collate, Ident),
     IsFalse(Box<Expr>, Is, Option<Not>, False),
@@ -732,6 +734,31 @@ pub struct GroupingColumns {
     pub right: RightParenthesis,
 }
 
+/// The path to a value in a variant, after the colon in `v:name[0].other['a name']`.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub struct VariantPath {
+    pub first: VariantPathStart,
+    pub steps: Vec<VariantPathStep>,
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum VariantPathStart {
+    Field(Ident),
+    Element(LeftBracket, VariantPathElement, RightBracket),
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum VariantPathStep {
+    Field(Period, Ident),
+    Element(LeftBracket, VariantPathElement, RightBracket),
+}
+
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum VariantPathElement {
+    Name(StringLiteral),
+    Index(NumberLiteral),
+}
+
 // All private `struct`s or `enum`s are "internal" AST nodes used to parse expressions.
 // They are not part of the final AST.
 
@@ -746,6 +773,11 @@ enum ExprModifier {
         RightBracket,
     ),
     Cast(DoubleColon, #[parser(function = |(_, d), _| d)] DataType),
+    // After the cast, which starts with two colons.
+    VariantPath(
+        operator::Colon,
+        #[parser(function = |_, o| compose((), o))] VariantPath,
+    ),
     Collate(Collate, Ident),
 }
 
@@ -871,6 +903,9 @@ where
                         Ok(Expr::Subscript(Box::new(expr), x1, Box::new(x2), x3))
                     }
                     ExprModifier::Cast(x1, x2) => Ok(Expr::Cast(Box::new(expr), x1, x2)),
+                    ExprModifier::VariantPath(x1, x2) => {
+                        Ok(Expr::VariantPath(Box::new(expr), x1, x2))
+                    }
                     ExprModifier::Collate(x1, x2) => Ok(Expr::Collate(Box::new(expr), x1, x2)),
                 }
             }

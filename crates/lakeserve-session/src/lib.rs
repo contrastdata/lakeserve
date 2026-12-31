@@ -127,6 +127,8 @@ mod tests {
     mod time_travel;
     mod try_arithmetic;
     mod unix_time;
+
+    mod variant_casts;
     mod variant_writes;
     mod view_subquery;
     mod window_filters;

@@ -769,6 +769,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Numbers and strings can be cast to every type of interval, as in `CAST('1 2:3:4.5' AS INTERVAL DAY
   TO SECOND)`, `CAST(90 AS INTERVAL MINUTE)` or `CAST('1-2' AS INTERVAL YEAR TO MONTH)`.
 
+- `column:path` reads a part of a `VARIANT`, as in `v:items[0].price::DECIMAL(10,2)`. It was a syntax
+  error.
+
+- Casts of a `VARIANT`, `variant_get` and `try_variant_get` to arrays, maps and structs, which were
+  refused, and from strings: `try_variant_get(v, '$.s', 'INT')` of `"12"` was `NULL`. A value that does
+  not fit fails with `INVALID_VARIANT_CAST`.
+
 - Scans of local Parquet files that a text index, equality index or page statistics narrow to some
   rows now keep the [decoded columns](docs/monitoring.md#decoded-parquet-batches) they read, as full
   scans do. A grouped count over an indexed text search no longer decodes its grouping column on

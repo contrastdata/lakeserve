@@ -10,6 +10,7 @@ use lakeserve_common::spec::{
     self, ARROW_LIST_FIELD_NAME, ARROW_MAP_FIELD_NAME, ARROW_MAP_KEY_FIELD_NAME,
     ARROW_MAP_VALUE_FIELD_NAME,
 };
+use lakeserve_common_datafusion::variant::variant_metadata_field;
 use lakeserve_sql_analyzer::data_type::from_ast_data_type;
 use lakeserve_sql_analyzer::parser as lakeserve_parser;
 
@@ -71,6 +72,18 @@ pub(crate) fn parse_ddl_schema(
         .map_err(|e| DataFusionError::Plan(format!("Failed to parse schema '{schema}': {e}")))?;
     let spec_dt = from_ast_data_type(ast)
         .map_err(|e| DataFusionError::Plan(format!("Failed to analyze schema '{schema}': {e}")))?;
+    spec_to_arrow_data_type(&spec_dt, session_timezone, reader)
+}
+
+/// Parses the name of a type.
+pub(crate) fn parse_ddl_type(
+    name: &str,
+    session_timezone: &str,
+    reader: SchemaReader,
+) -> Result<DataType> {
+    let spec_dt = lakeserve_parser::parse_data_type(name.trim())
+        .and_then(from_ast_data_type)
+        .map_err(|e| DataFusionError::Plan(format!("Failed to parse type '{name}': {e}")))?;
     spec_to_arrow_data_type(&spec_dt, session_timezone, reader)
 }
 
@@ -210,7 +223,7 @@ pub(crate) fn spec_to_arrow_data_type(
         }
         SDT::Geometry { .. } | SDT::Geography { .. } if !csv => Ok(DataType::Binary),
         SDT::Variant if !csv => Ok(DataType::Struct(Fields::from(vec![
-            Arc::new(Field::new("metadata", DataType::Binary, false)),
+            Arc::new(variant_metadata_field(DataType::Binary, false)),
             Arc::new(Field::new("value", DataType::Binary, false)),
         ]))),
         SDT::UserDefined { sql_type, .. } if !csv => {

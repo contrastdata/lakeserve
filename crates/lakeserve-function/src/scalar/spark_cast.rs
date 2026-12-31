@@ -436,6 +436,16 @@ impl ScalarUDFImpl for SparkCast {
     }
 }
 
+/// Casts `array`, the values of the field `from`, to the type of `to`.
+pub(super) fn cast_values(
+    array: &ArrayRef,
+    from: &Field,
+    to: &Field,
+    mode: SparkCastMode,
+) -> Result<ArrayRef> {
+    Ok(cast_array(array, from, to, mode)?.array)
+}
+
 /// The result of a cast, and whether a value of it is NULL that was not.
 struct Cast {
     array: ArrayRef,
