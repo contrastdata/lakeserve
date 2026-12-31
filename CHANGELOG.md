@@ -259,6 +259,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
+  the view `Recent`, which was not found. Two temporary views can no longer have names that
+  differ in case alone.
+
 - After a grouping ran below an `ORDER BY` with a `LIMIT`, such as `SELECT k, count(*) AS n FROM t
   GROUP BY k ORDER BY n DESC LIMIT 10`, later queries that join or group the result of the same
   grouping are planned with all its groups. They were planned as if it had only the few that could
