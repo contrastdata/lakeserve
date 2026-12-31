@@ -1026,6 +1026,31 @@ async fn phrases_of_rare_and_common_words_match_a_scan() {
             .collect::<Vec<_>>();
         assert_eq!(expected.is_empty(), phrase == "rare rare");
         assert_eq!(found, expected, "{phrase}");
+
+        // Among candidates: scattered, in runs, in the last row, and too many to check alone.
+        for (every, run) in [(701, 1), (9_973, 2_000), (59_999, 1), (3, 2)] {
+            let ranges = (0..values.len())
+                .step_by(every)
+                .map(|start| start..(start + run).min(values.len()));
+            let candidates = RowSelection::from_consecutive_ranges(ranges, values.len());
+            for cache in [cache(), index_cache(0)] {
+                let hits = probe(&store, &url, &meta, rows, 2, &lookup, &cache)
+                    .await
+                    .unwrap();
+                let hits = inverted::Matches::union(vec![hits], values.len(), Some(&candidates))
+                    .await
+                    .unwrap();
+                assert_eq!(hits.total_row_count(), values.len());
+                let mut row = 0;
+                let mut found = vec![];
+                for run in candidates.intersection(&hits).iter() {
+                    found.extend((row..row + run.row_count).filter(|_| !run.skip));
+                    row += run.row_count;
+                }
+                let expected = expected.iter().filter(|&row| row % every < run);
+                assert!(expected.eq(&found), "{phrase} among {run} of {every}");
+            }
+        }
     }
 }
 
