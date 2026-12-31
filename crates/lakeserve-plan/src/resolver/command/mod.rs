@@ -11,6 +11,7 @@ use crate::catalog::CatalogCommandNode;
 use crate::error::{PlanError, PlanResult};
 use crate::function::list_built_in_function_statuses;
 use crate::resolver::PlanResolver;
+use crate::resolver::command::session_variable::session_variable_name;
 use crate::resolver::state::PlanResolverState;
 
 mod analyze;
@@ -24,6 +25,7 @@ mod insert;
 mod merge;
 mod procedure;
 mod row_level;
+mod session_variable;
 mod show;
 mod store_assignment;
 mod table_properties;
@@ -407,6 +409,27 @@ impl PlanResolver<'_> {
             CommandNode::MergeInto(merge) => self.resolve_command_merge_into(merge, state).await,
             CommandNode::SetVariable { variable, value } => {
                 self.resolve_command_set_variable(variable, value).await
+            }
+            CommandNode::DeclareSessionVariables {
+                names,
+                replace,
+                data_type,
+                default,
+            } => {
+                self.resolve_command_declare_session_variables(
+                    names, replace, data_type, default, state,
+                )
+                .await
+            }
+            CommandNode::SetSessionVariables { names, values } => {
+                self.resolve_command_set_session_variables(names, values, state)
+                    .await
+            }
+            CommandNode::DropSessionVariable { name, if_exists } => {
+                self.resolve_catalog_command(CatalogCommand::DropSessionVariable {
+                    name: session_variable_name(&name)?,
+                    if_exists,
+                })
             }
             CommandNode::ResetVariable {
                 variable: Some(variable),

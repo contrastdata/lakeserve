@@ -25,10 +25,10 @@ use lakeserve_sql_parser::ast::statement::{
     MergeNotMatchedBySourceAction, MergeNotMatchedByTargetAction, MergeSource, PartitionByItem,
     PartitionByList, PartitionClause, PartitionValue, PartitionValueList, PropertyKey,
     PropertyKeyList, PropertyKeyValue, PropertyList, PropertyValue, RowFormat,
-    RowFormatDelimitedClause, SetClause, SetPropertyKeyValue, ShowFunctionScope,
-    ShowFunctionsClause, ShowFunctionsPattern, SortColumn, SortColumnClause, SortColumnList,
-    Statement, TableColumnIdentityOption, TableColumnIdentityOptions, TimeZoneValue,
-    UpdateTableAlias, ViewColumn, ViewColumnList, ViewUsingClause,
+    RowFormatDelimitedClause, SetClause, SetPropertyKeyValue, SetVariablesClause,
+    ShowFunctionScope, ShowFunctionsClause, ShowFunctionsPattern, SortColumn, SortColumnClause,
+    SortColumnList, Statement, TableColumnIdentityOption, TableColumnIdentityOptions,
+    TimeZoneValue, UpdateTableAlias, ViewColumn, ViewColumnList, ViewUsingClause,
 };
 use lakeserve_sql_parser::tree::TreeText;
 
@@ -1430,6 +1430,49 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let node = spec::CommandNode::ClearCache;
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
+        Statement::DeclareVariables {
+            declare: _,
+            or_replace,
+            variable: _,
+            names,
+            data_type,
+            default,
+        } => {
+            let node = spec::CommandNode::DeclareSessionVariables {
+                names: names
+                    .into_items()
+                    .map(from_ast_object_name)
+                    .collect::<SqlResult<_>>()?,
+                replace: or_replace.is_some(),
+                data_type: data_type.map(from_ast_data_type).transpose()?,
+                default: default
+                    .map(|(_, value)| from_ast_expression(value))
+                    .transpose()?,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::SetVariables {
+            set: _,
+            variable: _,
+            values,
+        } => {
+            let (names, values) = from_ast_set_variables(values)?;
+            let node = spec::CommandNode::SetSessionVariables { names, values };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::DropVariable {
+            drop: _,
+            temporary: _,
+            variable: _,
+            if_exists,
+            name,
+        } => {
+            let node = spec::CommandNode::DropSessionVariable {
+                name: from_ast_object_name(name)?,
+                if_exists: if_exists.is_some(),
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::SetTimeZone { set: _, timezone } => {
             let node = spec::CommandNode::SetVariable {
                 variable: SESSION_TIME_ZONE_KEY.to_string(),
@@ -2801,6 +2844,33 @@ fn from_ast_merge_optional_condition<T>(
             })
         })
         .transpose()
+}
+
+fn from_ast_set_variables(
+    values: SetVariablesClause,
+) -> SqlResult<(Vec<spec::ObjectName>, spec::SessionVariableValues)> {
+    match values {
+        SetVariablesClause::Query { names, query, .. } => {
+            let names = names
+                .into_items()
+                .map(from_ast_object_name)
+                .collect::<SqlResult<_>>()?;
+            let query = Box::new(from_ast_query(*query)?);
+            Ok((names, spec::SessionVariableValues::Query(query)))
+        }
+        SetVariablesClause::Assignments(assignments) => {
+            let (names, values) = assignments
+                .into_items()
+                .map(|Assignment { target, value, .. }| {
+                    let value = expr_with_default_column_values(from_ast_expression(value)?);
+                    Ok((from_ast_object_name(target)?, value))
+                })
+                .collect::<SqlResult<Vec<_>>>()?
+                .into_iter()
+                .unzip();
+            Ok((names, spec::SessionVariableValues::Expressions(values)))
+        }
+    }
 }
 
 fn from_ast_merge_assignment_list(

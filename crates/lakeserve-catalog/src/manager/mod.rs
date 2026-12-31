@@ -8,6 +8,7 @@ use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::manager::pins::{TableChanges, TablePins};
 use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId, CatalogObjectTracker};
 use crate::provider::{CatalogProvider, Namespace};
+use crate::session_variable::SessionVariables;
 use crate::temp_view::TemporaryViewManager;
 
 mod cached;
@@ -27,6 +28,7 @@ pub mod view;
 pub struct CatalogManager {
     state: Arc<Mutex<CatalogManagerState>>,
     pub(super) temporary_views: TemporaryViewManager,
+    session_variables: Arc<SessionVariables>,
     /// The global temporary views, which every session of the server shares.
     pub(super) global_temporary_views: Arc<TemporaryViewManager>,
     pub(super) tracker: CatalogObjectTracker,
@@ -80,6 +82,7 @@ impl CatalogManager {
         Ok(CatalogManager {
             state: Arc::new(Mutex::new(state)),
             temporary_views: Default::default(),
+            session_variables: Default::default(),
             global_temporary_views: options.global_temporary_views,
             tracker: Default::default(),
             table_pins: Arc::default(),
@@ -93,6 +96,11 @@ impl CatalogManager {
     pub fn with_table_pins(mut self, table_pins: Arc<TablePins>) -> Self {
         self.table_pins = table_pins;
         self
+    }
+
+    /// The variables that the session declared.
+    pub fn session_variables(&self) -> &Arc<SessionVariables> {
+        &self.session_variables
     }
 
     pub(super) fn state(&self) -> CatalogResult<MutexGuard<'_, CatalogManagerState>> {
