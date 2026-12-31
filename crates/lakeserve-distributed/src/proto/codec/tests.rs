@@ -1335,6 +1335,7 @@ fn round_trip_position_deletes(required: bool) -> Result<()> {
     use datafusion::prelude::SessionConfig;
     use lakeserve_common_datafusion::scan::RequiredRowSelection;
     use lakeserve_iceberg::cache::IcebergMetadataCache;
+    use lakeserve_iceberg::datasource::equality_deletes::{EqualityDeleteSet, FileEqualityDeletes};
 
     let config = SessionConfig::new()
         .with_extension(Arc::new(IcebergMetadataCache::new(&Default::default())));
@@ -1344,12 +1345,24 @@ fn round_trip_position_deletes(required: bool) -> Result<()> {
         ctx.session_config(),
         "file:///tmp/position-deletes/",
     )?;
+    let set = r#"{"columns":{"schema":{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"value","required":false,"type":"long"}]},"name_mapping":null,"defaults":{}},"files":[{"path":"e1","size":9,"data_sequence_number":4,"equality_ids":[1]},{"path":"e2","size":8,"data_sequence_number":5,"equality_ids":[1]}]}"#;
+    let set = Arc::new(EqualityDeleteSet::try_decode(set)?);
     let deleted = |path: &str, vector: &str| -> Result<PartitionedFile> {
         let delete_files = format!(
             r#"[{{"DeletionVector":{{"path":"{vector}","range":{{"start":4,"end":40}},"cardinality":2}}}}]"#
         );
         let deletes = PositionDeletes::try_decode(reader.clone(), path.to_string(), &delete_files)?;
-        Ok(PartitionedFile::new(path, 0).with_extension(deletes.into_extension()))
+        let file = PartitionedFile::new(path, 0);
+        // The files share a set, and each has deletes of its own in it.
+        let files = if path == "b.parquet" {
+            vec![0, 1]
+        } else {
+            vec![1]
+        };
+        let equality =
+            FileEqualityDeletes::try_new(Arc::clone(&set), files, 3, file.object_meta.clone())?;
+        let deletes = deletes.with_equality(Some(equality));
+        Ok(file.with_extension(deletes.into_extension()))
     };
     let mask = RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(73, |i| i % 2 == 0));
     let runs = RowSelection::from_consecutive_ranges([0..1, 3..6].into_iter(), 8);
@@ -1399,6 +1412,18 @@ fn round_trip_position_deletes(required: bool) -> Result<()> {
                             deletes.table_url().to_string(),
                             deletes.data_file_path().to_string(),
                             deletes.encode_delete_files()?,
+                            deletes
+                                .equality()
+                                .map(|equality| {
+                                    let sequence_number = equality.data_sequence_number();
+                                    let files = equality.files().to_vec();
+                                    Ok::<_, datafusion::common::DataFusionError>((
+                                        equality.set().encode()?,
+                                        files,
+                                        sequence_number,
+                                    ))
+                                })
+                                .transpose()?,
                         ))
                     })
                     .transpose()

@@ -41,13 +41,14 @@ use lakeserve_common_datafusion::scan::{
 };
 
 use super::IcebergScan;
+use crate::datasource::equality_deletes::FileEqualityDeletes;
 use crate::datasource::partition_defaults::IdentityPartitionDefaults;
 use crate::datasource::position_deletes::PositionDeletes;
 use crate::spec::delete_index::PositionDeleteFile;
 
 /// The version of what planned files hold: a change to what planning attaches to them, or to
 /// how it plans them, changes it, so that no query takes files planned another way.
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
 
 /// A count of the bytes of the map of a planned file's extensions and of their entries.
 const EXTENSIONS_BYTES: usize = 512;
@@ -185,13 +186,14 @@ fn file_bytes(file: &PartitionedFile) -> usize {
         + EXTENSIONS_BYTES
 }
 
-/// The position deletes of one of the planned files.
+/// The deletes of one of the planned files.
 #[derive(Debug)]
 pub(super) struct FileDeletes {
     /// The file's place among the planned files.
     pub index: usize,
     pub data_file_path: String,
     pub delete_files: Vec<PositionDeleteFile>,
+    pub equality: Option<FileEqualityDeletes>,
 }
 
 impl PlannedFiles {
@@ -351,6 +353,10 @@ impl PlannedFiles {
                     + size_of::<PositionDeletes>()
                     + 2 * (deletes.data_file_path.len()
                         + deletes.delete_files.len() * (size_of::<PositionDeleteFile>() + 128))
+                    + 2 * deletes
+                        .equality
+                        .as_ref()
+                        .map_or(0, FileEqualityDeletes::size)
             })
             .sum::<usize>();
         let filters =
@@ -375,6 +381,8 @@ impl PlannedFiles {
                 a.index == b.index
                     && a.data_file_path == b.data_file_path
                     && a.delete_files == b.delete_files
+                    && a.equality.as_ref().map(FileEqualityDeletes::fingerprint)
+                        == b.equality.as_ref().map(FileEqualityDeletes::fingerprint)
             })
             && self.files_alike(other)
     }

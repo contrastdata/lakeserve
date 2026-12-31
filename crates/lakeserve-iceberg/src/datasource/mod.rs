@@ -11,6 +11,7 @@
 // limitations under the License.
 
 pub(crate) mod copy_on_write;
+pub mod equality_deletes;
 pub mod expressions;
 pub(crate) mod parquet;
 pub(crate) mod partition_defaults;

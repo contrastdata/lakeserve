@@ -15,6 +15,7 @@ use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 use url::Url;
 
+use crate::datasource::equality_deletes::LastApplied;
 use crate::datasource::position_deletes::{PositionDeleteCache, position_delete_cache};
 use crate::datasource::scan::FrequentItems;
 use crate::datasource::scan::snapshot_files::{ManifestCache, SnapshotCache, manifest_cache};
@@ -82,6 +83,10 @@ impl Default for IcebergMetadataCacheOptions {
     }
 }
 
+/// The data files whose equality deletes a cache finds again to apply the later ones only. It
+/// holds the files' paths, not their deletes.
+const LAST_APPLIED_FILES: u64 = 1 << 16;
+
 /// A decoded metadata file together with its estimated memory footprint in bytes.
 type CachedMetadata = (Arc<TableMetadata>, u64);
 
@@ -95,6 +100,7 @@ pub struct IcebergMetadataCache {
     pub(crate) manifest_prefetch: bool,
     pub(crate) stream_files: bool,
     pub(crate) position_deletes: PositionDeleteCache,
+    pub(crate) last_applied_deletes: LastApplied,
     /// None disables the feature. A zero limit still permits lookups without retaining pages.
     pub(crate) text_index_limit: Option<u64>,
     text_index_cache: OnceLock<crate::equality_index::IndexCache>,
@@ -177,6 +183,7 @@ impl IcebergMetadataCache {
             manifest_prefetch: options.manifest_prefetch,
             stream_files: options.stream_files,
             position_deletes: position_delete_cache(options.position_delete_size_limit),
+            last_applied_deletes: Cache::new(LAST_APPLIED_FILES),
             text_index_limit: options
                 .text_indexes
                 .then_some(options.text_index_size_limit),

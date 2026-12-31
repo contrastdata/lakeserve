@@ -53,6 +53,7 @@ chrono = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
 futures = { workspace = true }
+hashbrown = { workspace = true }
 moka = { workspace = true }
 flate2 = { workspace = true }
 serde = { workspace = true }

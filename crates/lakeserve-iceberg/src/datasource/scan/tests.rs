@@ -1784,7 +1784,7 @@ async fn position_deletes_select_rows_of_the_scan_of_all_files() -> Result<()> {
 }
 
 #[tokio::test]
-async fn equality_deletes_apply_beside_the_scan_of_the_other_files() -> Result<()> {
+async fn equality_deletes_select_rows_of_the_scan_of_all_files() -> Result<()> {
     use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 
     let (mut read_scan, file) = statistics_fixture("equality-deletes")?;
@@ -1795,29 +1795,35 @@ async fn equality_deletes_apply_beside_the_scan_of_the_other_files() -> Result<(
     // The equality delete can only match the rows of `other.parquet`.
     assert_eq!(
         scanned_ids(&read_scan, &state, &[]).await?,
-        (vec![0, 2, 3, 5, 12, 13], 1)
+        (vec![0, 2, 3, 5, 12, 13], 0)
     );
     assert_eq!(
         scanned_ids(&read_scan, &state, &[col("id").gt_eq(lit(3))]).await?,
-        (vec![3, 5, 12, 13], 1)
+        (vec![3, 5, 12, 13], 0)
     );
 
-    // No rule tells the rows that equality deletes leave, so the scan has no fingerprint.
-    let plan = read_scan
-        .create_physical_plan(&state, Some(&vec![0]), &[], None, None)
-        .await?;
-    let options = state.config_options();
-    let fingerprints = lakeserve_common_datafusion::fingerprint::plan_fingerprints(
-        plan.as_ref(),
-        options.as_ref(),
-    );
-    let reason = fingerprints.fingerprint.err().map(|none| none.to_string());
-    assert!(
-        reason
-            .as_ref()
-            .is_some_and(|reason| reason.contains("IcebergDeleteApplyExec")),
-        "{reason:?}"
-    );
+    // The delete files tell the rows they leave, so the scan has a fingerprint, which another
+    // delete changes. Each commit is of the same snapshot, so a session of its own reads it.
+    let mut scans = vec![];
+    for equality_delete in [true, true, false] {
+        let context = SessionContext::new_with_config(with_metadata_cache(SessionConfig::new()));
+        commit_deletes(&mut read_scan, &file, &context, equality_delete).await?;
+        let state = context.state();
+        let plan = read_scan
+            .create_physical_plan(&state, Some(&vec![0]), &[], None, None)
+            .await?;
+        let options = state.config_options();
+        let fingerprints = lakeserve_common_datafusion::fingerprint::plan_fingerprints(
+            plan.as_ref(),
+            options.as_ref(),
+        );
+        scans.push(
+            (fingerprints.fingerprint)
+                .map_err(|none| datafusion_common::internal_datafusion_err!("{none}"))?,
+        );
+    }
+    assert_eq!(scans[0], scans[1]);
+    assert_ne!(scans[0], scans[2]);
     Ok(())
 }
 

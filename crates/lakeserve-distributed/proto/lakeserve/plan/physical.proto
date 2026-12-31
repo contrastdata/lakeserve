@@ -694,10 +694,12 @@ message SteeredScanTag {
   uint32 task = 2;
 }
 
-// The position deletes that a scan of an Iceberg table's files applies as it opens them.
+// The deletes that a scan of an Iceberg table's files applies as it opens them.
 message IcebergPositionDeletes {
   string table_url = 1;
   repeated IcebergFilePositionDeletes files = 2;
+  // The sets of equality delete files that the files refer to.
+  repeated string equality_sets_json = 3;
 }
 
 message IcebergFilePositionDeletes {
@@ -705,6 +707,16 @@ message IcebergFilePositionDeletes {
   uint64 file = 1;
   string data_file_path = 2;
   string delete_files_json = 3;
+  optional IcebergFileEqualityDeletes equality = 4;
+}
+
+message IcebergFileEqualityDeletes {
+  // The place of the set among the scan's.
+  uint32 set = 1;
+  // The places of the delete files in the set.
+  repeated uint32 files = 2;
+  // The data file's.
+  int64 data_sequence_number = 3;
 }
 
 message ArrowExecNode {

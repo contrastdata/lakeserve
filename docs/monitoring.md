@@ -188,7 +188,7 @@ Object store counters count requests to remote (S3) stores.
 |---|---|---|---|---|
 | `lakeserve_iceberg_manifest_cache_bytes` | gauge | | Estimated bytes of decoded Iceberg manifests held. | Stable |
 | `lakeserve_iceberg_manifest_cache_limit_bytes` | gauge | | Size limit of the manifest cache. | Stable |
-| `lakeserve_iceberg_position_delete_cache_bytes` | gauge | | Estimated bytes of decoded Iceberg position deletes held. | Stable |
+| `lakeserve_iceberg_position_delete_cache_bytes` | gauge | | Estimated bytes of decoded Iceberg deletes held. | Stable |
 | `lakeserve_iceberg_position_delete_cache_limit_bytes` | gauge | | Size limit of the position delete cache. | Stable |
 | `lakeserve_parquet_metadata_cache_bytes` | gauge | | Estimated bytes of decoded Parquet footers and page indexes held. | Stable |
 | `lakeserve_parquet_metadata_cache_limit_bytes` | gauge | | Size limit of the Parquet metadata cache. | Stable |

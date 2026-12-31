@@ -25,7 +25,7 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 | Format version 1, read and write | Experimental | Appends and overwrites work. `DELETE`, `UPDATE` and `MERGE` must use copy-on-write. Merge-on-read fails at commit. |
 | Format version 3, read and write | Experimental | Deletion vectors, row lineage, column defaults and the version 3 types. Set `'format-version' = '3'` in `CREATE TABLE` or `ALTER TABLE ... SET TBLPROPERTIES`. A version 3 type or default in an older table (from `CREATE TABLE`, a write or `ALTER TABLE`) fails with `Invalid schema for v2:` and the columns at fault. A version can be raised, never lowered. |
 | Position delete files | Stable | Read in every version. Written by merge-on-read `DELETE`, `UPDATE` and `MERGE` on version 2 tables, one file per data file unless `write.delete.granularity` is `partition`. A commit that adds them to a version 3 table is rejected. |
-| Equality delete files | Stable | Read and applied. Never written. |
+| Equality delete files | Stable | Read and applied. Never written. A server finds the rows that they delete of a data file once, from its key columns, and keeps their positions for later queries in the cache of `iceberg.position_delete_cache.size_limit`. |
 | Deletion vectors | Stable | Read. Written by merge-on-read commands on version 3 tables, merged with the data file's existing vector. |
 | Row lineage | Stable | Version 3: row IDs and last-updated sequence numbers are assigned on write and kept through `UPDATE` and `MERGE`. |
 | Partition transforms | Stable | `identity`, `bucket[N]`, `truncate[W]`, `year`, `month`, `day`, `hour` and `void`. Multi-argument transforms are read but cannot be added to a spec. |

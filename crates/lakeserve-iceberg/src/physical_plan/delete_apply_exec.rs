@@ -680,15 +680,15 @@ struct LoadedEqualityDelete {
     deleted_rows: HashSet<OwnedRow>,
 }
 
-struct EqualityKeyField {
+pub(crate) struct EqualityKeyField {
     field_id: i32,
     data_column_path: Vec<String>,
-    data_type: DataType,
+    pub(crate) data_type: DataType,
     is_uuid: bool,
 }
 
 /// Resolve the current data-column name and Arrow type for each equality field id.
-fn resolve_equality_key_fields(
+pub(crate) fn resolve_equality_key_fields(
     iceberg_schema: &IcebergSchema,
     equality_ids: &[i32],
 ) -> Result<Vec<EqualityKeyField>> {
@@ -864,7 +864,7 @@ fn equality_key_column(
     cast_with_options(&column, expected, &options).map_err(|error| error.to_string())
 }
 
-fn project_equality_key_columns(
+pub(crate) fn project_equality_key_columns(
     batch: &RecordBatch,
     key_fields: &[EqualityKeyField],
 ) -> std::result::Result<Vec<ArrayRef>, String> {
@@ -942,7 +942,7 @@ impl EqualityDeleteProjection {
     }
 }
 
-async fn read_equality_delete_keys(
+pub(crate) async fn read_equality_delete_keys(
     store: Arc<dyn object_store::ObjectStore>,
     path: &ObjectPath,
     size: u64,
