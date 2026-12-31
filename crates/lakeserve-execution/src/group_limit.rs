@@ -7,9 +7,9 @@
 //! filter of the values they take in the grouped columns, so that the scan skips the rows of
 //! other groups before it decodes their other columns.
 //!
-//! A scan's first partition admits the groups of its first batch before the others admit any (see
-//! [`FirstBatch`]), so that a query that runs again returns the same groups, whose rows it finds
-//! in the caches, wherever a batch holds enough of them.
+//! The first partition of a wide scan admits the groups of its first batch before the others
+//! admit any (see [`FirstBatch`]), so that a query that runs again returns the same groups, whose
+//! rows it finds in the caches, wherever a batch holds enough of them.
 //!
 //! If 65,536 rows leave room for more groups, the groups are taken to be fewer than the limit
 //! and every row passes. The partitions of one process share the admitted groups, so the
@@ -76,7 +76,6 @@ pub struct GroupLimitExec {
     filter: Option<Arc<KeyFilter>>,
     admitted: Arc<AdmittedGroups>,
     scan_start: Option<Arc<ScanStart>>,
-    first_batch: Option<Arc<FirstBatch>>,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -172,7 +171,6 @@ impl GroupLimitExec {
             groups,
             filter: None,
             scan_start: None,
-            first_batch: None,
             admitted: Arc::new(admitted),
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -188,7 +186,6 @@ impl GroupLimitExec {
             admitting: Admitting::Later,
             filter: None,
             scan_start: None,
-            first_batch: None,
             admitted: Arc::new(AdmittedGroups::new(
                 self.limit,
                 self.groups.len(),
@@ -268,10 +265,6 @@ impl GroupLimitExec {
                 .as_ref()
                 .and_then(|filter| ScanStart::for_input(&input, filter, limit))
                 .map(Arc::new),
-            first_batch: filter
-                .as_ref()
-                .filter(|filter| limit > 0 && FirstBatch::orders(&input, filter))
-                .map(|_| Arc::default()),
             input,
             admitted: Arc::new(AdmittedGroups::new(
                 limit,
@@ -510,19 +503,11 @@ impl ExecutionPlan for GroupLimitExec {
             metrics: BaselineMetrics::new(&self.metrics, partition),
         };
         let mut input = self.input.execute(partition, context)?;
-        // The partition whose first batch the others wait for never waits.
-        let first = partition == 0 && self.first_batch.is_some();
-        if let Some(start) = &self.scan_start
-            && !first
+        let start = self.scan_start.as_ref().filter(|start| start.spreads());
+        if let Some(start) = start
+            && partition > 0
         {
-            let workers = tokio::runtime::Handle::try_current()
-                .map_or(1, |runtime| runtime.metrics().num_workers());
-            input = start.schedule(input, workers);
-        }
-        if let Some(first_batch) = &self.first_batch
-            && !first
-        {
-            input = first_batch.wait_for(input);
+            input = start.first_batch.wait_for(start.schedule(input));
         }
         let stream = input.filter_map(move |batch| {
             let batch = batch.and_then(|batch| admission.filter(&batch));
@@ -533,8 +518,8 @@ impl ExecutionPlan for GroupLimitExec {
         });
         let stream: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(schema, stream));
-        Ok(match &self.first_batch {
-            Some(first_batch) if first => first_batch.follow(stream),
+        Ok(match start {
+            Some(start) if partition == 0 => start.first_batch.follow(stream),
             _ => stream,
         })
     }
@@ -920,16 +905,6 @@ impl KeyFilter {
         }))
     }
 
-    /// Whether `expr` is the filter of one of its columns.
-    fn holds(&self, expr: &Arc<dyn PhysicalExpr>) -> bool {
-        expr.downcast_ref::<DynamicFilterPhysicalExpr>()
-            .is_some_and(|expr| {
-                self.exprs
-                    .iter()
-                    .any(|own| own.expression_id() == expr.expression_id())
-            })
-    }
-
     fn dynamic(&self) -> impl Iterator<Item = Arc<dyn PhysicalExpr>> + '_ {
         self.exprs.iter().map(|expr| Arc::clone(expr) as _)
     }
@@ -988,6 +963,7 @@ struct ScanStart {
     readers: usize,
     started: AtomicUsize,
     deadline: OnceLock<Instant>,
+    first_batch: Arc<FirstBatch>,
 }
 
 impl ScanStart {
@@ -1044,19 +1020,19 @@ impl ScanStart {
             readers,
             started: AtomicUsize::new(0),
             deadline: OnceLock::new(),
+            first_batch: Arc::default(),
         })
     }
 
-    fn schedule(
-        self: &Arc<Self>,
-        input: SendableRecordBatchStream,
-        workers: usize,
-    ) -> SendableRecordBatchStream {
-        // Explicit partition counts can far exceed the available parallelism. When the
-        // first readers already occupy every worker, let the runtime schedule the rest.
-        if workers <= self.readers {
-            return input;
-        }
+    /// Whether the runtime has workers for more partitions than the first readers. Explicit
+    /// partition counts can far exceed the available parallelism. When the first readers already
+    /// occupy every worker, let the runtime schedule the rest.
+    fn spreads(&self) -> bool {
+        tokio::runtime::Handle::try_current()
+            .is_ok_and(|runtime| runtime.metrics().num_workers() > self.readers)
+    }
+
+    fn schedule(self: &Arc<Self>, input: SendableRecordBatchStream) -> SendableRecordBatchStream {
         // Pick the first readers on poll. A partition can be executed without ever being polled.
         let schema = input.schema();
         let start = Arc::clone(self);
@@ -1082,11 +1058,12 @@ impl ScanStart {
     }
 }
 
-/// Lets the first partition of a scan admit the groups of its first batch before the others admit
-/// any. The scan's partitions take its files from one queue, or each its own, so the partition that
-/// starts first reads the same rows whenever the query runs, and admits the same groups if they
-/// fill the limit: the rows of these are then in the caches, while the first groups of whichever
-/// partition is fastest would have others read each time.
+/// Lets the first partition of a wide scan (see [`ScanStart`]) admit the groups of its first batch
+/// before the others admit any. The scan's partitions take its files from one queue, or each its
+/// own, so the partition that starts first reads the same rows whenever the query runs, and admits
+/// the same groups if they fill the limit: the rows of these are then in the caches, while the
+/// first groups of whichever partition is fastest would have others read each time. On a scan of
+/// few partitions, holding the others back costs more than that spares.
 #[derive(Debug, Default)]
 struct FirstBatch {
     stage: watch::Sender<Stage>,
@@ -1108,19 +1085,6 @@ impl FirstBatch {
     /// One budget of all the waiting of the partitions, from when the first of them waits: a first
     /// partition that is slow, or never polled, holds the others up no longer.
     const MAX_WAIT: Duration = Duration::from_millis(10);
-
-    /// Whether `input` is a scan of several partitions with no filter other than `filter`: with
-    /// another one, the first partition may read long before it has a row.
-    fn orders(input: &Arc<dyn ExecutionPlan>, filter: &KeyFilter) -> bool {
-        parquet_scan(input).is_some_and(|(scan, source)| {
-            scan.file_groups.len() > 1
-                && source.filter().is_some_and(|predicate| {
-                    split_conjunction(&predicate)
-                        .into_iter()
-                        .all(|term| filter.holds(term))
-                })
-        })
-    }
 
     /// `stream`, of the first partition, telling the others how far it is.
     fn follow(
@@ -1414,7 +1378,7 @@ mod tests {
             let mut streams = (0..32)
                 .map(|p| {
                     let input = limit.input.execute(p, Arc::clone(&context)).unwrap();
-                    start.schedule(input, 32)
+                    start.schedule(input)
                 })
                 .collect::<Vec<_>>();
             assert!(start.deadline.get().is_none());
@@ -1465,23 +1429,6 @@ mod tests {
         assert!(start.wait().now_or_never().is_some());
         // The wait only schedules readers. The producer can still publish the real filter.
         assert!(!start.filter.is_complete());
-    }
-
-    #[test]
-    fn only_a_scan_without_other_filters_has_a_first_partition() {
-        let (_, filter, _) = admitted(2);
-        let (_, other, _) = admitted(2);
-        let orders = |partitions, predicate| {
-            let scan = empty_scan(Arc::clone(&filter.schema), partitions, predicate);
-            FirstBatch::orders(&scan, &filter)
-        };
-        assert!(orders(2, conjunction(filter.dynamic())));
-        // The scan may have accepted the filter of some columns only.
-        assert!(orders(2, filter.exprs[1].clone()));
-        assert!(!orders(1, conjunction(filter.dynamic())));
-        assert!(!orders(2, conjunction(other.dynamic())));
-        let null = is_null(Arc::clone(&filter.columns[1])).unwrap();
-        assert!(!orders(2, conjunction(filter.dynamic().chain([null]))));
     }
 
     /// A stream of `batches`, and what makes it yield the next one, or end after the last.
