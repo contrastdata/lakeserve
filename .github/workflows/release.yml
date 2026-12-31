@@ -16,6 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { repository: contrastdata/contrast-datafusion, ref: '${{ inputs.fork }}', fetch-depth: 50, persist-credentials: false }
-      - run: ref=$(sed -n 's/.*ARROW_RS_REF: *//p' .github/actions/fetch-arrow-rs/action.yaml | head -1); git init -q ../arrow-rs && cd ../arrow-rs && git fetch -q --depth 1 https://github.com/contrastdata/contrast-arrow-rs "$ref" && git checkout -q FETCH_HEAD
-      - run: lscpu | grep -E "Model name|L2|L3"; rustup show active-toolchain || rustup toolchain install
+      - run: |
+          ref=$(sed -n 's/.*ARROW_RS_REF: *//p' .github/actions/fetch-arrow-rs/action.yaml | head -1); git init -q ../arrow-rs && cd ../arrow-rs && git fetch -q --depth 1 https://github.com/contrastdata/contrast-arrow-rs "$ref" && git checkout -q FETCH_HEAD
+      - run: |
+          lscpu | grep -E "Model name|L2|L3"; rustup show active-toolchain || rustup toolchain install
       - run: bash -euo pipefail -c "$CMD"
