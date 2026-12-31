@@ -4324,7 +4324,6 @@ dependencies = [
  "lakeserve-common",
  "lakeserve-common-datafusion",
  "lakeserve-sql-analyzer",
- "lazy_static",
  "memchr",
  "num",
  "ordered-float",

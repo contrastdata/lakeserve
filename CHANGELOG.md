@@ -404,6 +404,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `WITH r AS (...) SELECT * FROM R` finds `r`. `spark.sql.caseSensitive = true` matches them
   exactly. As in Spark 4.2, one `WITH` clause cannot define two names that differ only in case.
 
+- `to_json` and `to_csv` write numbers, times, intervals and the keys of maps as Spark does:
+  `{"a":1.50}` was `{"a":1.5}`, `1.0E10` was `10000000000.0`, and an interval in `to_json` failed.
+  `to_json` takes the options `ignoreNullFields`, `pretty`, `timestampFormat`, `timestampNTZFormat` and
+  `writeNonAsciiCharacterAsCodePoint`, and refuses values other than structs, arrays, maps and
+  variants.
+
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
 
