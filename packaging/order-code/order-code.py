@@ -59,11 +59,12 @@ def called(image, known, data, work):
     library, wanted, seen = work / "calls.so", work / "functions", work / "seen"
     subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", library, HERE / "calls.c"], check=True)
     wanted.write_bytes(struct.pack(f"{len(known)}Q", *known))
+    seen.unlink(missing_ok=True)
     # Only the server gets the library, and not the shell or this Python.
     server = work / "server"
     server.write_text(f"#!/bin/sh\nLD_PRELOAD={library} CALLS_FUNCTIONS={wanted} CALLS_SEEN={seen} exec {image} \"$@\"\n")
     server.chmod(0o755)
-    subprocess.run([sys.executable, HERE / "train.py", server, data, "2"], check=True)
+    subprocess.run([sys.executable, HERE / "train.py", server, data], check=True)
     places = struct.unpack(f"{len(known)}I", seen.read_bytes())
     return [address for place, address in sorted(zip(places, known)) if place]
 

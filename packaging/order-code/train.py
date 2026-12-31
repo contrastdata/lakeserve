@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Runs the usual kinds of query on a lakeserve, for order-code.py to see which functions they call.
 
-Usage: train.py BINARY DATA PASSES   (from the repository root)
+Usage: train.py BINARY DATA   (from the repository root)
 
 DATA is a directory of TPC-H tables as TABLE.parquet, as tpchgen-cli writes them. The workload is
-TPC-H and small generic queries over the same tables: filters, groups, top-k, text and planning.
-It has no query of ClickBench, which the release is measured with.
+TPC-H, a few statements of every other kind, and the common operations on a column of every type.
+It has no query of ClickBench, which releases are measured with.
 """
 
 import json
@@ -21,90 +21,166 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent / "bench"))
 import workloads  # noqa: E402
 
+# The type of each column of the table that typed() asks, and how lineitem's columns fill it.
+TYPES = {
+    "TINYINT": "l_linenumber",
+    "SMALLINT": "l_suppkey",
+    "INT": "l_partkey",
+    "BIGINT": "l_orderkey * 1000003",
+    "FLOAT": "l_tax",
+    "DOUBLE": "l_extendedprice",
+    "DECIMAL(9, 2)": "l_quantity",
+    "DECIMAL(25, 4)": "l_extendedprice",
+    "DATE": "l_shipdate",
+    "TIMESTAMP": "l_receiptdate",
+    "BOOLEAN": "l_quantity > 25",
+    "STRING": "l_comment",
+    "BINARY": "l_shipmode",
+}
+NUMBERS = [t for t in TYPES if t.startswith("DECIMAL")] + ["TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE"]
+
 GENERIC = """
 SELECT 1
-SELECT count(*) FROM lineitem
-SELECT count(*) FROM lineitem WHERE l_linenumber <> 1
-SELECT sum(l_linenumber), count(*), avg(l_suppkey) FROM lineitem
-SELECT min(l_shipdate), max(l_shipdate) FROM lineitem
-SELECT count(DISTINCT l_partkey) FROM lineitem
-SELECT count(DISTINCT o_clerk) FROM orders
-SELECT count(DISTINCT l_comment) FROM lineitem
-SELECT l_shipmode, count(*) AS n FROM lineitem WHERE l_shipmode <> 'AIR' GROUP BY l_shipmode ORDER BY n DESC
-SELECT l_suppkey, count(DISTINCT l_orderkey) AS n FROM lineitem GROUP BY l_suppkey ORDER BY n DESC LIMIT 10
-SELECT l_suppkey, sum(l_quantity), count(*) AS n, avg(l_tax), count(DISTINCT l_partkey) FROM lineitem GROUP BY l_suppkey ORDER BY n DESC LIMIT 10
-SELECT o_clerk, count(*) AS n FROM orders WHERE o_clerk <> '' GROUP BY o_clerk ORDER BY n DESC LIMIT 10
-SELECT o_orderpriority, o_clerk, count(*) AS n FROM orders GROUP BY o_orderpriority, o_clerk ORDER BY n DESC LIMIT 10
-SELECT l_orderkey, count(*) AS n FROM lineitem GROUP BY l_orderkey ORDER BY n DESC LIMIT 10
-SELECT o_custkey, o_comment, count(*) AS n FROM orders GROUP BY o_custkey, o_comment ORDER BY n DESC LIMIT 10
-SELECT o_custkey, o_comment, count(*) FROM orders GROUP BY o_custkey, o_comment LIMIT 10
-SELECT l_comment, count(*) AS n FROM lineitem GROUP BY l_comment ORDER BY n DESC LIMIT 10
-SELECT l_partkey, l_suppkey, count(*) AS n, sum(l_linenumber), avg(l_quantity) FROM lineitem GROUP BY l_partkey, l_suppkey ORDER BY n DESC LIMIT 10
-SELECT o_orderkey FROM orders WHERE o_orderkey = 4711
-SELECT count(*) FROM lineitem WHERE l_comment LIKE '%special%'
-SELECT o_clerk, min(o_comment), count(*) AS n FROM orders WHERE o_comment LIKE '%requests%' AND o_clerk <> '' GROUP BY o_clerk ORDER BY n DESC LIMIT 10
-SELECT * FROM orders WHERE o_comment LIKE '%pinto%' ORDER BY o_orderdate LIMIT 10
-SELECT o_comment FROM orders WHERE o_comment <> '' ORDER BY o_orderdate LIMIT 10
-SELECT o_comment FROM orders WHERE o_comment <> '' ORDER BY o_orderdate, o_comment LIMIT 10
-SELECT o_custkey, avg(length(o_comment)) AS l, count(*) AS n FROM orders WHERE o_comment <> '' GROUP BY o_custkey HAVING count(*) > 5 ORDER BY l DESC LIMIT 25
-SELECT regexp_replace(p_name, '^([a-z]+) .*$', '$1') AS k, avg(length(p_name)) AS l, count(*) AS n, min(p_name) FROM part GROUP BY 1 ORDER BY l DESC LIMIT 25
-SELECT l_partkey, l_partkey - 1, l_partkey - 2, count(*) AS n FROM lineitem GROUP BY l_partkey, l_partkey - 1, l_partkey - 2 ORDER BY n DESC LIMIT 10
-SELECT l_shipdate, count(*) AS n FROM lineitem WHERE l_suppkey = 17 AND l_shipdate >= DATE '1994-01-01' AND l_shipdate <= DATE '1995-12-31' GROUP BY l_shipdate ORDER BY n DESC LIMIT 10
-SELECT CASE WHEN l_returnflag = 'R' THEN l_shipmode ELSE '' END AS s, l_shipinstruct, count(*) AS n FROM lineitem WHERE l_suppkey IN (3, 5, 7, 11) GROUP BY 1, 2 ORDER BY n DESC LIMIT 10 OFFSET 5
-SELECT date_trunc('month', l_shipdate) AS m, count(*) FROM lineitem GROUP BY 1 ORDER BY 1
-SELECT o_orderkey, o_totalprice, row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate) FROM orders ORDER BY o_totalprice DESC LIMIT 100
+SELECT 'text' AS a, 1.5 AS b, CAST('2020-02-29' AS DATE) + INTERVAL 1 MONTH AS c, array(1, 2), map('k', 1)
+SHOW TABLES
+SHOW DATABASES
+DESCRIBE QUERY SELECT * FROM {lineitem}
+EXPLAIN SELECT l_shipmode, count(*) FROM {lineitem} GROUP BY l_shipmode
+SELECT count(*) FROM {lineitem}
+SELECT * FROM {lineitem} LIMIT 10
+SELECT * FROM {orders} WHERE o_comment LIKE '%pinto%' ORDER BY o_orderdate LIMIT 10
+SELECT count(DISTINCT o_clerk) FROM {orders}
+SELECT l_suppkey, sum(l_quantity), count(*) AS n, avg(l_tax), count(DISTINCT l_partkey) FROM {lineitem} GROUP BY l_suppkey ORDER BY n DESC LIMIT 10
+SELECT o_custkey, o_comment, count(*) FROM {orders} GROUP BY o_custkey, o_comment LIMIT 10
+SELECT o_custkey, avg(length(o_comment)) AS l, count(*) AS n FROM {orders} GROUP BY o_custkey HAVING count(*) > 5 ORDER BY l DESC LIMIT 25
+SELECT DISTINCT l_shipmode, l_returnflag FROM {lineitem} ORDER BY 1, 2
+SELECT CASE WHEN l_returnflag = 'R' THEN l_shipmode ELSE '' END AS s, l_shipinstruct, count(*) AS n FROM {lineitem} WHERE l_suppkey IN (3, 5, 7, 11) GROUP BY 1, 2 ORDER BY n DESC LIMIT 10 OFFSET 5
+SELECT date_trunc('month', l_shipdate) AS m, count(*) FROM {lineitem} GROUP BY 1 ORDER BY 1
+SELECT o_orderkey, row_number() OVER (PARTITION BY o_custkey ORDER BY o_orderdate), lag(o_totalprice) OVER (PARTITION BY o_custkey ORDER BY o_orderdate), sum(o_totalprice) OVER (PARTITION BY o_custkey) FROM {orders} ORDER BY o_totalprice DESC LIMIT 100
+SELECT o_orderpriority, percentile_approx(o_totalprice, 0.5), stddev(o_totalprice), approx_count_distinct(o_custkey), collect_set(o_orderstatus) FROM {orders} GROUP BY o_orderpriority
+SELECT c_name FROM {customer} LEFT JOIN {orders} ON c_custkey = o_custkey WHERE o_orderkey IS NULL ORDER BY c_name LIMIT 5
+SELECT n_name FROM {nation} UNION SELECT r_name FROM {region} EXCEPT SELECT 'ASIA' ORDER BY 1
+SELECT n_name, (SELECT count(*) FROM {supplier} WHERE s_nationkey = n_nationkey) FROM {nation} ORDER BY 2 DESC
+WITH big AS (SELECT o_custkey, sum(o_totalprice) AS s FROM {orders} GROUP BY ALL) SELECT a.o_custkey FROM big a JOIN big b ON a.o_custkey = b.o_custkey + 1 WHERE a.s > b.s ORDER BY a.s DESC LIMIT 3
+SELECT o_orderstatus, o_orderpriority, count(*) FROM {orders} GROUP BY ROLLUP (o_orderstatus, o_orderpriority) ORDER BY 1, 2
+SELECT regexp_replace(o_comment, '^([a-z]+) .*$', '$1') AS k, count(*) FROM {orders} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5
+SELECT regexp_replace(o_comment, '(?<=e) (?=[a-m])', '_'), regexp_extract(o_comment, '([a-z]+)ly (\\\\w+)', 2), regexp_like(o_comment, '(\\\\w)\\\\1') FROM {orders} LIMIT 500
+SELECT upper(o_comment), lower(o_clerk), trim(o_comment), substring(o_comment, 3, 5), concat(o_clerk, '-', o_comment), replace(o_comment, 'e', 'E'), split(o_comment, ' ')[0], instr(o_comment, 'q'), lpad(o_clerk, 20, '.'), reverse(o_clerk), md5(o_clerk) FROM {orders} LIMIT 500
+SELECT count(*) FROM {orders} WHERE o_comment LIKE 'a%' OR o_comment LIKE '%s' OR o_comment LIKE '%a_e%i' OR o_comment ILIKE '%QUICK%' OR o_comment NOT LIKE '%the%'
+SELECT year(l_shipdate), month(l_shipdate), dayofweek(l_shipdate), extract(DAY FROM l_shipdate), date_format(l_shipdate, 'yyyy-MM'), datediff(l_receiptdate, l_shipdate), date_add(l_shipdate, 3) FROM {lineitem} LIMIT 500
+SELECT coalesce(NULL, l_tax), abs(l_tax - 1), round(l_tax, 1), floor(l_extendedprice), ceil(l_extendedprice), sqrt(l_quantity), power(l_quantity, 2), l_orderkey % 7, l_extendedprice / l_quantity, greatest(l_tax, l_discount), if(l_tax > 0.05, 1, 0) FROM {lineitem} LIMIT 500
+SELECT explode(split('a b c', ' '))
+SELECT * FROM VALUES (1, 'a'), (2, 'b') AS t(x, y) JOIN range(3) AS r ON t.x = r.id
 """.strip().splitlines()
 
 
-def main():
-    binary, data, passes = sys.argv[1], pathlib.Path(sys.argv[2]).resolve(), int(sys.argv[3])
-    queries = GENERIC + [
-        (workloads.BENCH / "tpch" / "queries" / f"q{i}.sql").read_text() for i in range(1, 23)
-    ]
-    sums = ", ".join(f"sum(l_suppkey + {i})" for i in range(60))
-    queries.append(f"SELECT {sums} FROM lineitem")
-    queries = [workloads.qualify(q, "parquet.`" + str(data) + "/{}.parquet`") for q in queries]
-    with tempfile.TemporaryDirectory() as home:
-        http = "127.0.0.1:25380"
-        env = dict(
-            os.environ,
-            HOME=home,
-            LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED="false",
+def typed(directory):
+    """The common operations on a column of every type, with and without nulls."""
+    table = f"parquet.`{directory}/*.parquet`"
+    for i, kind in enumerate(TYPES):
+        for column in (f"c{i}", f"n{i}"):
+            some = f"(SELECT max({column}) FROM {table})"
+            yield f"SELECT min({column}), max({column}), count({column}), count(DISTINCT {column}) FROM {table}"
+            yield f"SELECT {column}, count(*) AS n FROM {table} GROUP BY {column} ORDER BY n DESC, {column} LIMIT 10"
+            yield f"SELECT {column}, k, c11, count(*) AS n FROM {table} GROUP BY {column}, k, c11 ORDER BY n DESC LIMIT 10"
+            yield f"SELECT {column}, k, count(*) AS n, sum(k), avg(k) FROM {table} WHERE {column} IS NOT NULL GROUP BY {column}, k LIMIT 10"
+            yield f"SELECT * FROM {table} ORDER BY {column}, k LIMIT 10"
+            yield f"SELECT count(*) FROM {table} WHERE {column} = {some} OR {column} <> {some} AND {column} < {some}"
+            yield f"SELECT a.k FROM {table} a JOIN {table} b ON a.{column} = b.{column} AND a.k = b.k + 1 LIMIT 10"
+            yield f"SELECT first({column}), CAST(max({column}) AS STRING), lead(max({column})) OVER (ORDER BY k) FROM {table} GROUP BY k"
+        text = {"BOOLEAN": "true", "DATE": "1995-03-04", "TIMESTAMP": "1995-03-04 05:06:07", "STRING": "a", "BINARY": "AIR"}.get(kind, "17")
+        literal = f"CAST('{text}' AS {kind})"
+        for test in ("=", "<>", "<", ">="):
+            yield f"SELECT count(*) FROM {table} WHERE c{i} {test} {literal}"
+        yield f"SELECT n{i}, k FROM {table} WHERE n{i} <> {literal} AND k > 5 ORDER BY k LIMIT 10"
+        yield f"SELECT count(*) FROM {table} WHERE c{i} IN ({literal}, {some}) OR c{i} NOT IN ({literal})"
+        yield f"SELECT CAST(CAST(c{i} AS STRING) AS {kind}) FROM {table} LIMIT 500"
+        if kind in NUMBERS:
+            yield f"SELECT sum(c{i}), avg(c{i}), sum(n{i} + 1), avg(n{i}), sum(c{i} * 2), count(*) FROM {table}"
+            yield f"SELECT k, sum(c{i}), avg(n{i}), min(c{i}), max(n{i}), count(*) FROM {table} GROUP BY k ORDER BY 2 DESC LIMIT 10"
+            yield f"SELECT c{i} + 1, c{i} - k, -c{i}, c{i} * 1.5, c{i} / 3, CAST(c{i} AS DOUBLE), CAST(c{i} AS BIGINT) FROM {table} LIMIT 500"
+        if kind in ("DATE", "TIMESTAMP"):
+            yield f"SELECT date_trunc('hour', c{i}), extract(minute FROM c{i}), extract(year FROM n{i}), count(*) FROM {table} GROUP BY 1, 2, 3 ORDER BY 4 DESC LIMIT 10"
+            yield f"SELECT CAST(c{i} AS DATE), CAST(c{i} AS TIMESTAMP), c{i} + INTERVAL 1 DAY FROM {table} WHERE c{i} BETWEEN '1994-01-01' AND '1995-01-01' LIMIT 500"
+
+
+def statements(data, home):
+    tables = {p.stem: f"parquet.`{p}`" for p in data.glob("*.parquet")}
+    for sql in GENERIC:
+        yield sql.format(**tables) if "{" in sql else sql
+    for i in range(1, 23):
+        sql = (workloads.BENCH / "tpch" / "queries" / f"q{i}.sql").read_text()
+        yield workloads.qualify(sql, "parquet.`" + str(data) + "/{}.parquet`")
+    # Two files, and two codecs.
+    columns = ", ".join(
+        f"CAST({value} AS {kind}) AS c{i}, CASE WHEN l_linenumber % 3 > 0 THEN CAST({value} AS {kind}) END AS n{i}"
+        for i, (kind, value) in enumerate(TYPES.items())
+    )
+    for part, codec in enumerate(("snappy", "zstd")):
+        yield (
+            f"CREATE TABLE typed{part} USING parquet OPTIONS (compression '{codec}') LOCATION '{home}/part{part}' AS"
+            f" SELECT CAST(l_orderkey % 100 AS INT) AS k, {columns} FROM {tables['lineitem']} WHERE l_orderkey % 8 = {part}"
         )
-        command = [binary, "start", "--data-dir", f"{home}/data", "--address", "127.0.0.1:25302"]
-        server = subprocess.Popen(command + ["--http-address", http], env=env)
-        failed = 0
+    both = pathlib.Path(home) / "typed"
+    both.mkdir()
+    for part in range(2):
+        for i, file in enumerate(sorted(pathlib.Path(home, f"part{part}").glob("*.parquet"))):
+            file.rename(both / f"{part}-{i}.parquet")
+    yield f"SELECT * FROM '{both}/*.parquet' LIMIT 1"
+    yield f"SELECT count(*) FROM read_files('{both}/*.parquet')"
+    yield from typed(both)
+
+
+def serve(binary, arguments, settings, data):
+    with tempfile.TemporaryDirectory() as home:
+        env = dict(os.environ, HOME=home, **settings)
+        command = [binary, *(a.format(home=home) for a in arguments)]
+        with open(f"{home}/log", "w") as log:
+            server = subprocess.Popen(command + ["--http-address", HTTP], env=env, stdout=log, stderr=log)
+        failed = asked = 0
         try:
-            for attempt in range(600):
+            for _ in range(600):
                 if server.poll() is not None:
-                    sys.exit(f"the server stopped with {server.returncode}")
+                    sys.exit(f"the server stopped with {server.returncode}: {open(f'{home}/log').read()[-2000:]}")
                 try:
-                    run(http, "SELECT 1")
+                    run("SELECT 1")
                     break
                 except (urllib.error.URLError, ConnectionError):
-                    time.sleep(0.5)
-            for n in range(passes):
-                started = time.monotonic()
-                for sql in queries:
+                    time.sleep(0.1)
+            started = time.monotonic()
+            for sql in statements(data, home):
+                # Twice, as a repeated query takes other paths.
+                for _ in range(2 if sql.startswith(("SELECT", "WITH")) else 1):
+                    asked += 1
                     try:
-                        run(http, sql)
+                        run(sql)
                     except urllib.error.HTTPError as e:
                         failed += 1
-                        print(f"FAILED {sql[:120]!r}: {e.read()[:300]!r}", flush=True)
-                print(f"pass {n + 1}: {time.monotonic() - started:.1f} s", flush=True)
+                        print(f"FAILED {sql[:200]!r}: {e.read()[:300]!r}", flush=True)
+            print(f"{asked} statements in {time.monotonic() - started:.1f} s, {failed} failed", flush=True)
         finally:
             server.terminate()
-            code = server.wait(120)
-    print(f"{len(queries)} queries, {passes} passes, {failed} failed; the server left with {code}")
-    sys.exit(1 if failed else 0)
+            server.wait(120)
+    return failed
 
 
-def run(http, sql):
+def run(sql):
     request = urllib.request.Request(
-        f"http://{http}/v1/query", json.dumps({"sql": sql.strip().rstrip(";")}).encode()
+        f"http://{HTTP}/v1/query", json.dumps({"sql": sql.strip().rstrip(";")}).encode()
     )
     with urllib.request.urlopen(request, timeout=900) as answer:
         answer.read()
+
+
+HTTP = "127.0.0.1:25380"
+
+
+def main():
+    binary, data = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
+    failed = serve(binary, ["start", "--data-dir", "{home}/data", "--address", "127.0.0.1:25302"], {}, data)
+    settings = {"LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED": "false", "LAKESERVE_PARQUET__BINARY_AS_STRING": "true"}
+    failed += serve(binary, ["coordinator", "--address", "127.0.0.1:25302"], settings, data)
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

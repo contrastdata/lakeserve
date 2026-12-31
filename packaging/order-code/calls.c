@@ -3,7 +3,8 @@
 //
 // CALLS_FUNCTIONS names a file of the functions' addresses in the ELF file, 64 bits each, in
 // ascending order. CALLS_SEEN names the file for the results: a 32-bit number for each function,
-// 0 if it was not called, otherwise its place among the first calls, from 1.
+// 0 if it was not called, otherwise its place among the first calls, from 1. Another run with the
+// same file goes on from there.
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <link.h>
@@ -86,12 +87,14 @@ __attribute__((constructor)) static void start(void) {
   count = status.st_size / sizeof(uint64_t);
   functions = mmap(NULL, status.st_size, PROT_READ, MAP_PRIVATE, file, 0);
   close(file);
-  file = open(out, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  file = open(out, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
   if (file < 0 || ftruncate(file, count * sizeof(uint32_t))) fail(out);
   seen = mmap(NULL, count * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED, file, 0);
   close(file);
   original = mmap(NULL, count * sizeof(code), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (functions == MAP_FAILED || seen == MAP_FAILED || original == MAP_FAILED) fail("mmap");
+  for (size_t i = 0; i < count; i++)
+    if (seen[i] > calls) calls = seen[i];
   uintptr_t text[2] = {0, 0}, page = sysconf(_SC_PAGESIZE);
   dl_iterate_phdr(program, text);
   uintptr_t from = text[0] & ~(page - 1), to = (text[1] + page - 1) & ~(page - 1);
