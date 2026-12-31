@@ -1,4 +1,4 @@
-# Experiment on this branch only: orders a saved link.
+# Experiment on this branch only: runs a file of statements.
 name: Release
 on:
   workflow_dispatch:
@@ -6,25 +6,20 @@ permissions:
   contents: read
   actions: read
 jobs:
-  order:
-    runs-on: ubuntu-24.04
-    container: 'amazonlinux:2023'
-    timeout-minutes: 60
+  try:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     steps:
-      - run: dnf install -y clang lld gcc git tar gzip which python3 python3-pip binutils time zstd procps-ng
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ubuntu-24.04-SOON
+          name: ubuntu-24.04-arm-ICF1
           path: got
-          run-id: 52877305341
+          run-id: 52872352791
           github-token: ${{ github.token }}
-      - shell: bash
-        run: |
-          ls -l got; ld.lld --version; mkdir /tmp/link; zstd -dc got/link.tar.zst | tar -xf - -C /tmp/link --strip-components=1; ls /tmp/link; tr '\n' ' ' < /tmp/link/response.txt | cut -c1-1500; echo; tail -c 1500 /tmp/link/response.txt
-          python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install tpchgen-cli==4.0.0
-          /tmp/venv/bin/tpchgen-cli parquet --scale-factor 0.1 --output-dir /tmp/tpch; ls -l /tmp/tpch
-          mkdir one; curl -fsS --retry 5 -o one/hits_1.parquet https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_1.parquet
-          python3 bench/arm/missing.py /tmp/link /tmp/tpch one > missing.txt; grep -v INFO missing.txt | head -400
+      - run: |
+          chmod +x got/lakeserve; python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install tpchgen-cli==4.0.0
+          /tmp/venv/bin/tpchgen-cli parquet --scale-factor 0.1 --output-dir /tmp/tpch
+          python3 bench/arm/ask.py got/lakeserve bench/arm/try.sql
