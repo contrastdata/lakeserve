@@ -89,7 +89,7 @@ impl Preload {
 /// which slows short queries on network block storage. The file is read rather than advised:
 /// Linux reads at most a readahead window for each `WILLNEED`.
 ///
-/// Most of a release's code runs for no usual query. `packaging/order-code.py` puts what does in
+/// Most of a release's code runs for no usual query. `packaging/order-code/order-code.py` puts what does in
 /// one place, and only the rest of the file is read after the server has become ready.
 #[cfg(target_os = "linux")]
 pub(crate) fn preload_executable() -> Preload {
@@ -134,7 +134,7 @@ const PRELOAD_REST_AFTER: Duration = Duration::from_secs(10);
 #[cfg(target_os = "linux")]
 const ORDERED_CODE_AT_LEAST: usize = 1 << 20;
 
-/// The first function of the code that `packaging/order-code.py` has the linker put together.
+/// The first function of the code that `packaging/order-code/order-code.py` has the linker put together.
 #[cfg(target_os = "linux")]
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -142,7 +142,7 @@ extern "C" fn lakeserve_ordered_code_begins() -> u32 {
     std::hint::black_box(1)
 }
 
-/// The last function of the code that `packaging/order-code.py` has the linker put together. It
+/// The last function of the code that `packaging/order-code/order-code.py` has the linker put together. It
 /// differs from the first one, or the linker could fold the two.
 #[cfg(target_os = "linux")]
 #[unsafe(no_mangle)]
