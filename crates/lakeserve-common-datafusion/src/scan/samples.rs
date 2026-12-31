@@ -20,6 +20,7 @@ use datafusion::parquet::column::reader::ColumnReaderImpl;
 use datafusion::parquet::data_type::ByteArrayType;
 use datafusion::parquet::errors::Result as ParquetResult;
 use datafusion::parquet::file::metadata::{ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData};
+use datafusion::parquet::file::page_cache::PageCache;
 use datafusion::parquet::file::reader::{ChunkReader, Length};
 use datafusion::parquet::file::serialized_reader::SerializedPageReader;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, LikeExpr, NotExpr};
@@ -138,9 +139,10 @@ pub(super) fn sampled_files(count: usize) -> impl Iterator<Item = usize> {
 }
 
 /// Samples `columns` of `file` from the dictionary pages of its first row group, and returns the
-/// columns without one there.
+/// columns without one there. The decompressed dictionaries are those that scans keep in `pages`.
 pub(super) async fn sample_dictionaries(
     reader: &mut dyn AsyncFileReader,
+    pages: Option<Arc<dyn PageCache>>,
     file: &PartitionedFile,
     metadata: &ParquetMetaData,
     columns: &[(String, String)],
@@ -158,7 +160,7 @@ pub(super) async fn sample_dictionaries(
         else {
             continue;
         };
-        match dictionary(reader, file, chunk, group.num_rows()).await? {
+        match dictionary(reader, pages.clone(), file, chunk, group.num_rows()).await? {
             Some(values) => samples.push((logical.clone(), values)),
             None => without.push((logical.clone(), physical.clone())),
         }
@@ -170,6 +172,7 @@ pub(super) async fn sample_dictionaries(
 /// has one.
 async fn dictionary(
     reader: &mut dyn AsyncFileReader,
+    pages: Option<Arc<dyn PageCache>>,
     file: &PartitionedFile,
     chunk: &ColumnChunkMetaData,
     rows: i64,
@@ -193,7 +196,9 @@ async fn dictionary(
         file_size: file.object_meta.size,
     });
     let rows = usize::try_from(rows).unwrap_or(0);
-    let page = SerializedPageReader::new(range, chunk, rows, None)?.get_next_page()?;
+    let page = SerializedPageReader::new(range, chunk, rows, None)?
+        .with_page_cache(pages)
+        .get_next_page()?;
     Ok(match page {
         Some(Page::DictionaryPage {
             buf,

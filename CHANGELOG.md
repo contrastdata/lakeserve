@@ -805,6 +805,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Planning a query that filters a column of text by a pattern or a function, and then groups, sorts
+  or joins, takes the column's dictionaries from the pages that scans of the table keep. It used to
+  decompress those of up to four files each time.
+
 - On a cluster, groupings whose groups are many are finished by partitioning them first, so that each
   part is aggregated in the cache, as one process already does. On two workers of 4 cores ClickBench
   q32, which makes 35 million groups, takes 17% less time, and 74% less with 1.75 GiB a worker,

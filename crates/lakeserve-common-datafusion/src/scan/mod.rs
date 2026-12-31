@@ -1112,8 +1112,9 @@ impl FilePlanner {
                         .map(|name| (name.clone(), name.clone()))
                         .collect()
                 };
+                let pages = sampling.readers.page_cache(file);
                 let (mut sample, without) =
-                    samples::sample_dictionaries(reader.as_mut(), file, &metadata, &columns)
+                    samples::sample_dictionaries(reader.as_mut(), pages, file, &metadata, &columns)
                         .await
                         .ok()?;
                 // Columns without a dictionary are sampled by rows, which takes the page index.

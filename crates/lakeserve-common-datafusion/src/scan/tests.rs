@@ -5,6 +5,7 @@ use std::task::Poll;
 
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::datasource::physical_plan::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::parquet::DefaultParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
 use datafusion::execution::cache::cache_manager::{CacheManager, CacheManagerConfig};
@@ -19,6 +20,7 @@ use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::bloom_filter::Sbbf;
 use datafusion::parquet::data_type::Int64Type;
 use datafusion::parquet::file::metadata::ParquetMetaDataReader;
+use datafusion::parquet::file::page_cache::PageCache;
 use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use datafusion::parquet::file::writer::SerializedFileWriter;
 use datafusion::parquet::schema::parser::parse_message_type;
@@ -1139,6 +1141,72 @@ async fn planning_samples_string_columns_from_their_dictionaries() -> Result<()>
 async fn planning_samples_rows_of_string_columns_without_dictionaries() -> Result<()> {
     // Four runs of 256 of the 3000 rows.
     assert_eq!(sampled_names(false, false, true).await?, 1024);
+    Ok(())
+}
+
+/// Keeps every page, and counts those it gives.
+#[derive(Debug, Default)]
+struct KeptPages {
+    pages: std::sync::Mutex<HashMap<u64, Bytes>>,
+    given: AtomicUsize,
+}
+
+impl PageCache for KeptPages {
+    fn get(&self, offset: u64) -> Option<Bytes> {
+        let page = self.pages.lock().expect("a lock").get(&offset).cloned()?;
+        self.given.fetch_add(1, Ordering::Relaxed);
+        Some(page)
+    }
+
+    fn offer(&self, offset: u64, page: &Bytes) {
+        self.pages
+            .lock()
+            .expect("a lock")
+            .insert(offset, page.clone());
+    }
+}
+
+#[tokio::test]
+async fn planning_takes_the_dictionaries_it_samples_from_the_pages_of_scans() -> Result<()> {
+    let names = StringArray::from_iter_values((0..3000).map(|i| format!("name {}", i % 2000)));
+    let batch = RecordBatch::try_from_iter([("name", Arc::new(names) as ArrayRef)])?;
+    let properties = WriterProperties::builder()
+        .set_compression(datafusion::parquet::basic::Compression::LZ4_RAW)
+        .build();
+    let mut out = vec![];
+    let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), Some(properties))?;
+    writer.write(&batch)?;
+    writer.close()?;
+    let store = Arc::new(InMemory::new());
+    let path = Path::from("names.parquet");
+    store.put(&path, PutPayload::from(out)).await?;
+    let file = PartitionedFile::from(store.head(&path).await?);
+    let mut reader = DefaultParquetFileReaderFactory::new(store).create_reader(
+        0,
+        file.clone(),
+        None,
+        &ExecutionPlanMetricsSet::new(),
+    )?;
+    let metadata = reader.get_metadata(None).await?;
+    let pages = Arc::new(KeptPages::default());
+    let columns = [("name".to_owned(), "name".to_owned())];
+    let mut sampled = vec![];
+    for given in [0, 1] {
+        let (samples, without) = samples::sample_dictionaries(
+            reader.as_mut(),
+            Some(Arc::clone(&pages) as _),
+            &file,
+            &metadata,
+            &columns,
+        )
+        .await?;
+        assert!(without.is_empty());
+        assert_eq!(pages.given.load(Ordering::Relaxed), given);
+        assert_eq!(pages.pages.lock().expect("a lock").len(), 1);
+        sampled.push(samples.get("name").expect("a sample of name").clone());
+    }
+    assert_eq!(sampled[0].len(), 2000);
+    assert_eq!(&sampled[0], &sampled[1]);
     Ok(())
 }
 
