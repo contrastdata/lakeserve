@@ -61,7 +61,7 @@ jobs:
         run: |
           gh run download 52849300897 -R "$GITHUB_REPOSITORY" -n data -D ~/dl; tar -xf ~/dl/data.tar -C ~/share; rm ~/dl/data.tar; df -h /
           if [ "$(uname -m)" = x86_64 ] && [ "$STORE" = s3 ]; then
-            c=$(docker create quay.io/minio/minio:latest || docker create minio/minio:latest); docker cp "$c:/usr/bin/minio" ~/share/minio; docker rm "$c"; chmod 755 ~/share/minio; ~/share/minio --version
+            git clone -q --depth 1 -b RELEASE.2025-09-07T16-13-09Z https://github.com/minio/minio ~/minio-src; (cd ~/minio-src && CGO_ENABLED=0 go build -o ~/share/minio.x86 .); mv ~/share/minio.x86 ~/share/minio; rm -rf ~/minio-src; go clean -modcache -cache; ~/share/minio --version; df -h /
           fi
           if [ "$STORE" = s3 ]; then python3 -m venv ~/venv && ~/venv/bin/pip -q install boto3; bash exp/arm/minio.sh && ~/venv/bin/python -B exp/arm/load_bucket.py; fi
       - name: ClickBench
