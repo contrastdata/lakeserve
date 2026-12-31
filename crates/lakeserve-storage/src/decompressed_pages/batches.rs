@@ -1379,18 +1379,18 @@ mod tests {
         assert_eq!(few_rows(201, KEEP_SPARSE_AT), waits);
         // The file has no offset index. To ask ahead does not count as a read.
         let wanted = (0..KEEP_AT).map(|_| {
-            let ahead = [(); 3].map(|()| file.will_want(&key(2), 1, true));
-            let wanted = file.wants(&key(2), 1, true);
+            let ahead = [(); 3].map(|()| file.will_want(&key(202), 1, true));
+            let wanted = file.wants(&key(202), 1, true);
             assert_eq!(ahead, [wanted; 3]);
             wanted
         });
         assert_eq!(wanted.collect::<Vec<_>>(), [false, true]);
-        let batch: ArrayRef = Arc::new(UInt8Array::from(vec![7; key(2).batch_size]));
-        file.offer(&key(2), &batch);
-        assert!(file.get(&key(2)).is_some());
-        assert!(!file.will_want(&key(2), 1, true), "it is kept already");
+        let batch: ArrayRef = Arc::new(UInt8Array::from(vec![7; key(202).batch_size]));
+        file.offer(&key(202), &batch);
+        assert!(file.get(&key(202)).is_some());
+        assert!(!file.will_want(&key(202), 1, true), "it is kept already");
         // The least that a scan reads of a batch by a filter whose matches it knows.
-        let wanted = (0..KEEP_AT).map(|_| file.wants(&key(1), PART_ROWS, false));
+        let wanted = (0..KEEP_AT).map(|_| file.wants(&key(203), PART_ROWS, false));
         assert_eq!(wanted.collect::<Vec<_>>(), [false, true]);
     }
 

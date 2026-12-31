@@ -797,10 +797,16 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The first query over text in local Parquet files takes less CPU. A single-process server copies
   the columns that it decodes into a cache, which cost more for text than decoding it, and now
   takes 20% to 40% less time.
+
+- A repeated query that needs only a few rows of a column, such as one with a selective filter,
+  settles a run earlier. The cache of decoded columns kept such a column from its fourth read, and
+  now keeps it from its second while a quarter of the cache is free.
+
 - On a single server, a query that ran before takes the plans kept of it whatever number of other
   queries runs. The server used to plan it again, twice, for each number of cores that these left
   it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some
   distinct values are counted, are still kept for each.
+
 - Repeated queries near a server's memory budget fault in less memory. The server returned what
   queries freed to the operating system every half second once it held three quarters of its
   budget, and the next query took it back page by page. It no longer counts the decoded columns
