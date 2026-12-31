@@ -65,6 +65,8 @@ mod tests {
     mod merge_on_read;
     mod metadata_cleanup;
     mod overlay;
+
+    mod modes;
     mod pivoting;
     mod plan_approval;
     mod pruning;
@@ -76,6 +78,7 @@ mod tests {
     mod server_plans;
     mod sf100;
     mod sliding_aggregates;
+    mod sql_keywords;
     mod statistics_on_write;
     mod storage_credentials;
     mod string_arguments;

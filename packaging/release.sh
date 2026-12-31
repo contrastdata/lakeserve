@@ -12,8 +12,9 @@
 # Most of the time that a server takes to start after a reboot goes into reading its executable from
 # the disk. So the Linux binaries have one codegen unit per crate and one copy of functions with the
 # same code, and are linked twice, the second time with the code that queries run in one place
-# (packaging/order-code/order-code.py). That needs lld, a C compiler, Python with venv, and the
-# network for tpchgen-cli and DuckDB.
+# (packaging/order-code/order-code.py). That needs lld, a C compiler, Python 3.10 or later with venv
+# (PYTHON names another than python3), and the network for tpchgen-cli, DuckDB and the clients of
+# Spark Connect and PostgreSQL.
 set -euo pipefail
 
 case "$(uname -s)-$(uname -m)" in
@@ -44,8 +45,9 @@ if [[ $target = linux-* ]]; then
   cargo rustc --profile "$profile" -p lakeserve --bin lakeserve -- "${flags[@]}"
   mkdir "$stage/link"
   tar -xf "$stage/link.tar" -C "$stage/link" --strip-components=1
-  python3 -m venv "$stage/venv"
-  "$stage/venv/bin/pip" install --quiet duckdb==1.4.5 tpchgen-cli==4.0.0
+  "${PYTHON:-python3}" -m venv "$stage/venv"
+  "$stage/venv/bin/pip" install --quiet duckdb==1.4.5 tpchgen-cli==4.0.0 pyspark-client==4.1.4 \
+    'psycopg[binary]==3.3.11'
   "$stage/venv/bin/tpchgen-cli" parquet --scale-factor 0.1 --output-dir "$stage/tpch"
   "$stage/venv/bin/tpchgen-cli" parquet --scale-factor 1 --tables lineitem,orders --parts 10 \
     --output-dir "$stage/tpch/large"
