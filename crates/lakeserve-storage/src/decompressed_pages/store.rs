@@ -25,9 +25,10 @@ const SHARDS: usize = 64;
 /// How many batches a victim is chosen from, and how many of one shard.
 const SAMPLE: usize = 16;
 const SAMPLE_OF_SHARD: usize = 4;
-/// Batches read for the first time are kept while all take less than this share of the capacity:
-/// a copy costs about as much as decoding again, and those of data read once never pay.
-const FIRST_READS_SHARE: u64 = 4;
+/// Batches read for the first time are kept while all take less than this many eighths of the
+/// capacity: a copy costs about half as much as decoding again, and those of data read once never
+/// pay.
+const FIRST_READS_EIGHTHS: u64 = 3;
 /// Batches read about equally often do not replace each other: the later one's reads must count
 /// for this many times those of the other.
 const CLEARLY_MORE: f32 = 1.5;
@@ -154,7 +155,7 @@ impl<K: Copy + Eq + Hash, V: Clone> Store<K, V> {
 
     /// Whether `bytes` more of batches read for the first time may be kept.
     pub(super) fn has_room_for_first(&self, bytes: u64) -> bool {
-        self.held().saturating_add(bytes) <= self.capacity() / FIRST_READS_SHARE
+        self.held().saturating_add(bytes) <= self.capacity() / 8 * FIRST_READS_EIGHTHS
     }
 
     /// Whether `bytes` more fit, or a batch with `reads` may take the place of another.
