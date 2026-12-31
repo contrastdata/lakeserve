@@ -1041,6 +1041,52 @@ async fn copies_of_a_kept_scan_are_read_in_the_same_parts() {
     assert!(files(&fewer).len() < files(&in_parts(2).await.unwrap()).len());
 }
 
+/// Planning reads the page index of the columns that a scan reads, by its projection or its
+/// predicate, and leaves out that of the file's others.
+#[tokio::test]
+async fn footers_have_the_page_index_of_the_columns_that_the_scan_reads() {
+    let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..100_000));
+    let columns = ["a", "b", "c", "d"].map(|name| (name, Arc::clone(&values)));
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let store = Arc::new(InMemory::new());
+    write_parquet(&store, "f.parquet", &batch, true).await;
+    let ctx = TaskContext::default();
+    let url = ObjectStoreUrl::parse("memory://").unwrap();
+    ctx.runtime_env()
+        .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+    let size = store.head(&Path::from("f.parquet")).await.unwrap().size;
+    let file = PartitionedFile::new("f.parquet", size);
+    let indexed = async |projection: Option<Vec<usize>>, filtered: Option<usize>| {
+        let mut source = ParquetSource::new(batch.schema());
+        if let Some(column) = filtered {
+            source = source.with_predicate(Arc::new(BinaryExpr::new(
+                Arc::new(Column::new(batch.schema().field(column).name(), column)),
+                Operator::Lt,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(10)))),
+            )));
+        }
+        let config = FileScanConfigBuilder::new(url.clone(), Arc::new(source))
+            .with_file_groups(vec![FileGroup::new(vec![file.clone()])])
+            .with_projection_indices(projection)
+            .unwrap()
+            .build();
+        let (footers, _) = footers(&ctx.runtime_env(), &config, &[&file])
+            .await
+            .unwrap();
+        (0..4)
+            .filter(|&column| {
+                let bounds = footers[0].column_index(0, column).is_some();
+                assert_eq!(bounds, footers[0].offset_index(0, column).is_some());
+                bounds
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(indexed(Some(vec![2]), Some(0)).await, [0, 2]);
+    // The metadata cache keeps what earlier scans read.
+    assert_eq!(indexed(Some(vec![1]), None).await, [0, 1, 2]);
+    assert_eq!(indexed(None, None).await, [0, 1, 2, 3]);
+}
+
 #[tokio::test]
 async fn files_prune_as_planned_where_the_predicate_adapts_to_them() {
     // `b` runs down as `a` runs up: a filter on `b` read from `a`'s page index would keep the

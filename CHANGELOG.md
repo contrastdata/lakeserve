@@ -772,6 +772,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- The first query over a wide Parquet table answers sooner. Planning read the page index of all of a
+  file's columns, which can be more bytes than the query's data. It now reads that of the columns
+  that the query uses, and later queries add the columns that they use.
+
 - A `GROUP BY` on several columns can keep more groups in memory before spilling to disk.
   When all the values of a key and their null bits fit in four bytes, each slot in the
   group table takes eight bytes instead of sixteen.

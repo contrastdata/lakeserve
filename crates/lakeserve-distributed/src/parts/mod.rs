@@ -14,7 +14,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{FieldRef, SchemaRef};
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DataFusionError, Result};
@@ -1000,9 +1000,19 @@ fn files_prune_as_planned(source: &ParquetSource, layouts: &[PageLayout]) -> boo
     matches!(dynamic, Ok(false)) && layouts.iter().all(|layout| layout.adapted)
 }
 
+/// The columns of its files that `config`'s scan reads, as its table has them; `None` for all.
+fn read_file_columns(config: &FileScanConfig) -> Option<Vec<FieldRef>> {
+    let fields = config.file_schema().fields();
+    let columns = read_columns(config)?;
+    // The others are not the files': partition columns, or those that the reader makes.
+    let of_files = columns.iter().filter_map(|name| fields.find(name));
+    Some(of_files.map(|(_, field)| Arc::clone(field)).collect())
+}
+
 /// The footers of the objects of `files` of `config`'s scan, and the index among them of each
-/// file's, read as the scan reads them: through the metadata cache, and with the page index,
-/// which then every part that selects rows finds there.
+/// file's, read as the scan reads them: through the metadata cache, and with the page index of
+/// the columns that the scan reads, which then every part that selects rows finds there. The
+/// index of all columns of a wide file can be more bytes than a selective scan reads of its data.
 async fn footers(
     runtime: &RuntimeEnv,
     config: &FileScanConfig,
@@ -1034,13 +1044,15 @@ async fn footers(
         });
         indices.push(*index);
     }
+    let columns = read_file_columns(config);
     let footers = futures::future::try_join_all(unique.into_iter().map(|file| {
-        let (store, cache) = (&store, &cache);
+        let (store, cache, columns) = (&store, &cache, columns.as_deref());
         async move {
             DFParquetMetadata::new(store, &file.object_meta)
                 .with_metadata_size_hint(file.metadata_size_hint)
                 .with_file_metadata_cache(Some(Arc::clone(cache)))
                 .with_page_index_policy(Some(PageIndexPolicy::Optional))
+                .with_page_index_columns(columns)
                 .fetch_metadata()
                 .await
         }
