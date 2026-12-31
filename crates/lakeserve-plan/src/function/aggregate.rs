@@ -507,6 +507,11 @@ fn min_by(input: AggFunctionInput) -> PlanResult<expr::Expr> {
 }
 
 fn mode(input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    if input.distinct {
+        return Err(PlanError::analysis(
+            "[INVALID_WITHIN_GROUP_EXPRESSION.DISTINCT_UNSUPPORTED] Invalid function `mode` with WITHIN GROUP. The function does not support DISTINCT with WITHIN GROUP.",
+        ));
+    }
     Ok(expr::Expr::AggregateFunction(AggregateFunction {
         func: Arc::new(AggregateUDF::from(ModeFunction::new())),
         params: AggregateFunctionParams {
