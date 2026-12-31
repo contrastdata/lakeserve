@@ -251,6 +251,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- After a grouping ran below an `ORDER BY` with a `LIMIT`, such as `SELECT k, count(*) AS n FROM t
+  GROUP BY k ORDER BY n DESC LIMIT 10`, later queries that join or group the result of the same
+  grouping are planned with all its groups. They were planned as if it had only the few that could
+  be among the first ten.
+
 - Large sorts under a small memory limit fail less often for memory that nothing counted. When the
   server took back what a sort had buffered, the sort went on to write thousands of small files and
   then read them all at once. It now waits until the memory taken from it is written, merges fewer
@@ -792,6 +797,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The first query over text in local Parquet files takes less CPU. A single-process server copies
   the columns that it decodes into a cache, which cost more for text than decoding it, and now
   takes 20% to 40% less time.
+- On a single server, a query that ran before takes the plans kept of it whatever number of other
+  queries runs. The server used to plan it again, twice, for each number of cores that these left
+  it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some
+  distinct values are counted, are still kept for each.
 
 - The first query over a table on a local disk takes less time on a server with many cores. Its
   scan reads each row group in many small parts at once, and a volume that serves a limited number
@@ -812,10 +821,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   logical optimizer's rules for each, and records it without waiting for another task.
 
 - Queries of wide tables start sooner, also those that read few of the columns. A lookup that
-  returns whole rows takes a third less time on a table of 400 columns, a fifth less on one of 200
-  and a tenth less on one of 50 to 100, when the server has not run the same query before. How the
-  columns of a table's files decode is worked out once for a scan instead of for each part of a
-  file, and columns are found by their names without comparing all of them.
+  returns whole rows takes 28% less time on a table of 400 columns, 18% less on one of 200 and a
+  tenth less on one of 50 to 100, when the server has not run the same query before. How the columns
+  of a table's files decode is worked out once for a scan instead of for each part of a file, and
+  columns are found by their names without comparing all of them.
 
 - Sorts of more than 256 MiB a partition in memory merge at most about 256 sorted parts at once.
   They made one of each MiB before, so that the merge waited for memory with thousands of them. On
@@ -957,6 +966,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Phrase searches on a [text index](docs/iceberg.md#text-indexes) whose words are about equally
   common read the positions of the words faster. The position reader added up the counts of up
   to 127 other rows for every row it checked.
+
+- Searches of a [text index](docs/iceberg.md#text-indexes) for a rare word and common ones take less
+  time and CPU. If few rows can still match, only those are looked for among the rows of the next
+  word, where all of its rows were decoded. A word in 1 of 5,000 rows with one in 29 of 100 takes
+  a quarter less time and 44% less CPU on one server, with 10 million rows and nothing decoded
+  in the cache.
 
 - Searches for common words of a [text index](docs/iceberg.md#text-indexes) take less time and
   CPU. The rows that hold a word are now marked 128 at a time, where they were marked one by one.

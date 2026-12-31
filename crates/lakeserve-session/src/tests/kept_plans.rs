@@ -2,13 +2,15 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::reuse::{PlanArtifacts, PlanReuse};
@@ -19,8 +21,9 @@ use futures::TryStreamExt;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::history::timed;
-use lakeserve_common_datafusion::session::job::JobService;
+use lakeserve_common_datafusion::session::job::{JobRunner, JobService};
 use lakeserve_common_datafusion::session::parallelism::Parallelism;
+use lakeserve_common_datafusion::session::topology::{Classification, ProcessResources, Topology};
 use lakeserve_execution::job_runner::LocalJobRunner;
 use lakeserve_execution::options::default_session_options;
 use lakeserve_execution::reuse::ArtifactCache;
@@ -726,27 +729,144 @@ fn exchanged(plan: &Arc<dyn ExecutionPlan>) -> Result<usize> {
     partitions.ok_or_else(|| "no exchange".into())
 }
 
+/// `session` on a server of 192 cores that chooses the partitions of its reductions, unless
+/// `parallelism` has them set.
+fn with_many_cores(session: &SessionContext, parallelism: &Arc<Parallelism>) -> SessionContext {
+    let state = session.state();
+    let config = (state.config().clone())
+        .with_target_partitions(192)
+        .with_extension(Arc::clone(parallelism));
+    let rules = get_physical_optimizers(PhysicalOptimizerOptions {
+        local_parallelism: local_parallelism(&config),
+        ..Default::default()
+    });
+    SessionContext::new_with_state(
+        SessionStateBuilder::new_from_existing(state)
+            .with_config(config)
+            .with_physical_optimizer_rules(rules)
+            .build(),
+    )
+}
+
+/// The runner of a server on which as many queries run as a test says.
+struct Loaded {
+    inner: LocalJobRunner,
+    running: Arc<AtomicUsize>,
+}
+
+impl Loaded {
+    /// Has the queries of `session` run by such a runner, and returns the number that run.
+    fn run(session: &SessionContext) -> Arc<AtomicUsize> {
+        let running = Arc::<AtomicUsize>::default();
+        let runner = Self {
+            inner: LocalJobRunner::new("loaded".to_string()),
+            running: Arc::clone(&running),
+        };
+        (session.state_ref().write())
+            .config_mut()
+            .set_extension(Arc::new(JobService::new(Box::new(runner))));
+        running
+    }
+}
+
+#[async_trait]
+impl JobRunner for Loaded {
+    fn explain(
+        &self,
+        ctx: &SessionContext,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> datafusion::common::Result<Option<String>> {
+        self.inner.explain(ctx, plan)
+    }
+
+    async fn execute(
+        &self,
+        ctx: &SessionContext,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        self.inner.execute(ctx, plan).await
+    }
+
+    fn topology(&self) -> Arc<Topology> {
+        let running = self.running.load(Ordering::Relaxed);
+        Arc::new(Topology::local(ProcessResources::with_cores(8), running))
+    }
+
+    fn classify(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        config: &SessionConfig,
+    ) -> datafusion::common::Result<Classification> {
+        self.inner.classify(plan, config)
+    }
+
+    async fn stop(&self) {
+        self.inner.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_query_takes_its_plans_whatever_else_runs() -> Result<()> {
+    let fixture = fixture_of_tables().await?;
+    let session = &fixture.tables.session;
+    let running = Loaded::run(session);
+    let set = |option: &str, value: &str| {
+        let state = session.state_ref();
+        let mut state = state.write();
+        state.config_mut().options_mut().set(option, value)
+    };
+    set("datafusion.execution.target_partitions", "8")?;
+    for (sql, rows, copies) in OF_TABLES {
+        let run = async |queries: usize| {
+            running.store(queries, Ordering::Relaxed);
+            fixture.run_once(session, PlanConfig::default(), sql).await
+        };
+        // Runs with the history, and without, each planned once.
+        for turn in 0..5 {
+            assert_eq!(run(0).await?.0, turn > 1, "{sql}, run {turn}");
+        }
+        for queries in [1, 3, 7, 100] {
+            let before = fixture.plans.physical_plans_copied();
+            for _ in 0..2 {
+                let (taken, found) = run(queries).await?;
+                assert_eq!(found, expected(rows), "{sql} beside {queries}");
+                assert!(taken, "{sql} beside {queries}");
+            }
+            let copied = fixture.plans.physical_plans_copied() - before;
+            assert_eq!(copied > 0, copies, "{sql} beside {queries}: {copied}");
+        }
+        // They are the plans that the query would be given beside as many.
+        set("lakeserve.optimizer.keep_plans.verify", "true")?;
+        for queries in [0, 1, 3, 7, 100] {
+            assert_eq!(run(queries).await?.1, expected(rows), "{sql}");
+        }
+        set("lakeserve.optimizer.keep_plans.verify", "false")?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_grouping_is_planned_for_the_cores_it_has() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let running = Loaded::run(&fixture.tables.session);
+    let session = with_many_cores(&fixture.tables.session, &Arc::new(Parallelism::new(false)));
+    let sql = fixture.sql("SELECT a, count(*) FROM $t GROUP BY a");
+    for (queries, partitions) in [(0, 64), (5, 32), (5, 32), (2, 64), (5, 32), (2, 64)] {
+        running.store(queries, Ordering::Relaxed);
+        let plan = from_ast_statement(parse_one_statement(&sql)?)?;
+        let plan = statement_plan(&session, Arc::default(), plan).await?;
+        let (plan, ..) = plan_statement(&session, plan).await?;
+        assert_eq!(exchanged(&plan)?, partitions, "beside {queries}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_repeated_grouping_runs_in_the_partitions_that_took_less_time() -> Result<()> {
     const GROUPS: &str = "SELECT a, count(*) AS n FROM $t GROUP BY a";
     let fixture = Fixture::new()?;
     let parallelism = Arc::new(Parallelism::new(false));
-    let session = {
-        let state = fixture.tables.session.state();
-        let config = (state.config().clone())
-            .with_target_partitions(192)
-            .with_extension(Arc::clone(&parallelism));
-        let rules = get_physical_optimizers(PhysicalOptimizerOptions {
-            local_parallelism: local_parallelism(&config),
-            ..Default::default()
-        });
-        SessionContext::new_with_state(
-            SessionStateBuilder::new_from_existing(state)
-                .with_config(config)
-                .with_physical_optimizer_rules(rules)
-                .build(),
-        )
-    };
+    let session = with_many_cores(&fixture.tables.session, &parallelism);
     // The partitions of the next run of `sql`, which ends after `wait` in that many.
     let run = async |sql: &str, wait: fn(usize) -> u64| -> Result<usize> {
         let plan = from_ast_statement(parse_one_statement(&fixture.sql(sql))?)?;
