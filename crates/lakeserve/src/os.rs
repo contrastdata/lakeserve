@@ -717,11 +717,11 @@ mod tests {
         );
         // At the very front of the code.
         let rest = rarely_run_code(maps, Some(0x55d0_a200_1000..0x55d0_a300_1000));
-        assert_eq!(rest, [0x300_0000..0xa00_0000]);
+        assert_eq!(rest, vec![0x300_0000..0xa00_0000; 1]);
         // Not ordered, or not found: the whole file is read first.
         assert!(rarely_run_code(maps, None).is_empty());
         assert!(rarely_run_code(maps, Some(1..2)).is_empty());
-        assert_eq!(without(0..7, &[]), [0..7]);
+        assert_eq!(without(0..7, &[]), vec![0..7; 1]);
         // This test's own executable is not ordered, and its marks are two functions.
         assert_eq!(ordered_code(), None);
         assert_ne!(
