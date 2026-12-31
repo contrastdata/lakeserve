@@ -45,6 +45,7 @@ use crate::operations::write::uncommitted::{self, UncommittedFiles};
 use crate::spec::snapshots::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
 use crate::spec::{Snapshot, StatisticsFile, TableMetadata, TableRequirement, TableUpdate};
 use crate::table::metadata_loader::load_metadata_file_bytes;
+use crate::utils::timestamp::monotonic_timestamp_ms;
 
 #[cfg(test)]
 #[expect(clippy::expect_used)]
@@ -57,7 +58,9 @@ const MAX_SNAPSHOT_AGE_MS_DEFAULT: i64 = 5 * 24 * 60 * 60 * 1000;
 
 /// The arguments of a call of `expire_snapshots`.
 pub(super) struct ExpireSnapshots {
-    /// When the call started, in milliseconds since the epoch: ages are measured from it.
+    /// When the call started, in milliseconds since the epoch: ages are measured from it. It is
+    /// read from the clock that stamps snapshots, which runs ahead of the system's when commits
+    /// follow each other within a millisecond, so that no snapshot of this server is from later.
     now_ms: i64,
     older_than_ms: Option<i64>,
     retain_last: Option<i32>,
@@ -92,7 +95,7 @@ impl ExpireSnapshots {
             }
         };
         Ok(Self {
-            now_ms: chrono::Utc::now().timestamp_millis(),
+            now_ms: monotonic_timestamp_ms(),
             older_than_ms: optional_timestamp_ms(invocation, "older_than")?,
             retain_last,
             snapshot_ids,
