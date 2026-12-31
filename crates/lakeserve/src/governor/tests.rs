@@ -544,6 +544,34 @@ fn freed_memory_stays_longer_while_the_process_has_room() {
 }
 
 #[test]
+fn what_elastic_memory_holds_takes_no_room_from_freed_memory() {
+    static RELEASED: AtomicUsize = AtomicUsize::new(0);
+    fn release(_: bool) -> bool {
+        RELEASED.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    // Pages of 1 GiB, and 512 MiB of other memory to begin with, of a budget of 4 GiB.
+    let pages = Pages::new(1024 * MIB, 1024 * MIB);
+    let (process, shared) = with_pages(&pages, true);
+    let start = Instant::now();
+    let mut watch = Watch::new(shared, pool(), start);
+    watch.release_with_room_every = RELEASE_WITH_ROOM_EVERY;
+    let mut ticks = 0;
+    let mut released = || {
+        ticks += 1;
+        watch.sample(start + ticks * TICK, release);
+        RELEASED.swap(0, Ordering::Relaxed)
+    };
+    assert_eq!(released(), 1);
+    // More than three quarters of the budget with the pages, and less without them.
+    process.allocate((2048 * MIB).cast_signed());
+    assert_eq!([released(), released(), released()], [0; 3]);
+    // Within the margin of the budget, a sixteenth of it.
+    process.allocate((300 * MIB).cast_signed());
+    assert_eq!([released(), released(), released()], [0, 1, 1]);
+}
+
+#[test]
 fn staying_above_the_hard_limit_cancels_the_query_that_holds_the_most() {
     let process = Process::new(0, 0);
     let shared = process.shared(options(), Box::new(|| 0));
