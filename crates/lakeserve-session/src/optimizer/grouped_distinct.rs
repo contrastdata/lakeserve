@@ -10,12 +10,14 @@
 //! The rewrite is DataFusion's rule and is exact: the inner aggregation keeps each `(g, v)`
 //! pair once, and the outer count counts its non-null values. Which form is faster depends on
 //! the data, so this module decides from the Iceberg statistics of the scanned columns (rows
-//! and distinct counts). In one process, `eligible` takes large, sparse domains, whose distinct
-//! state is mostly single pairs, and `has_few_groups` few groups, whose accumulators would
-//! leave most partitions idle; `counts_distinct_bytes` takes distinct strings, whose
-//! accumulators cannot spill. On a cluster, `has_many_groups` keeps the accumulators of groups
-//! that already spread over the partitions. `AutoDistinctCount` in the parent module applies
-//! these gates.
+//! and distinct counts). In one process, `is_lone_count` takes a count without other aggregates,
+//! whose pairs carry no other states, and `pairs_fit` keeps to those that memory holds.
+//! `merges_dominate` finds where the accumulators would merge many values in one or a few
+//! partitions while the others wait, and `has_few_groups` the groups that are counted that way
+//! beside other aggregates. `is_sparse` and `counts_distinct_bytes` find the counts that are
+//! rewritten also when memory is short, because their accumulators would hold as much and cannot
+//! spill. On a cluster, `has_many_groups` keeps the accumulators of groups that already spread
+//! over the partitions. `AutoDistinctCount` in the parent module applies these gates.
 
 use std::sync::Arc;
 
@@ -30,14 +32,64 @@ use datafusion::logical_expr::{
     Aggregate, Expr, ExprSchemable, GroupingSet, JoinType, LogicalPlan, Operator, TableScan,
 };
 use datafusion::optimizer::OptimizerConfig;
+use lakeserve_common_datafusion::options::PlanResources;
 use lakeserve_iceberg::logical::IcebergTableSource;
 
-/// A sparse grouping with large domains for both columns spends most of its
-/// distinct state on individual (group, value) pairs. Grouping those pairs
-/// first lets the ordinary hash aggregate spill and merge them by partition.
-pub(super) fn eligible(aggregate: &Aggregate, value: &Expr) -> bool {
-    let ([Expr::Column(group)], Expr::Column(value)) = (aggregate.group_expr.as_slice(), value)
-    else {
+fn unaliased(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    expr
+}
+
+/// The argument of the `count(DISTINCT)` that is the only aggregate, without a filter or order.
+fn lone_count(aggregate: &Aggregate) -> Option<&Expr> {
+    let [expr] = aggregate.aggr_expr.as_slice() else {
+        return None;
+    };
+    let Expr::AggregateFunction(count) = unaliased(expr) else {
+        return None;
+    };
+    let [arg] = count.params.args.as_slice() else {
+        return None;
+    };
+    (count.params.distinct
+        && count.params.filter.is_none()
+        && count.params.order_by.is_empty()
+        && count
+            .func
+            .inner()
+            .is::<datafusion::functions_aggregate::count::Count>())
+    .then_some(arg)
+}
+
+/// Whether a `count(DISTINCT)` is the only aggregate: its (group, value) pairs carry nothing
+/// else, so they are never larger than the state of its accumulators.
+pub(super) fn is_lone_count(aggregate: &Aggregate) -> bool {
+    lone_count(aggregate).is_some()
+}
+
+/// A sparse grouping with large domains of the values and of a grouping column spends most of
+/// its distinct state on individual (group, value) pairs: nearly every group has a set of its
+/// own for a few values. Grouping those pairs first lets the ordinary hash aggregate spill and
+/// merge them by partition. The states of other aggregates are then as many either way.
+pub(super) fn is_sparse(aggregate: &Aggregate) -> bool {
+    let Some(Expr::Column(value)) = distinct_argument(aggregate) else {
+        return false;
+    };
+    // The groups are at least as many as the values of any one column.
+    let group = aggregate
+        .group_expr
+        .iter()
+        .filter_map(|expr| match expr {
+            Expr::Column(column) => Some((
+                column_distinct_count(&aggregate.input, column).unwrap_or_default(),
+                column,
+            )),
+            _ => None,
+        })
+        .max_by_key(|(ndv, _)| *ndv);
+    let Some((_, group)) = group else {
         return false;
     };
     let Some((scan, group, value)) = scan_columns(&aggregate.input, group, value) else {
@@ -83,7 +135,7 @@ pub(super) fn eligible(aggregate: &Aggregate, value: &Expr) -> bool {
 pub(super) fn counts_distinct_bytes(aggregate: &Aggregate) -> bool {
     let schema = aggregate.input.schema();
     aggregate.aggr_expr.iter().any(|expr| {
-        let Expr::AggregateFunction(function) = expr else {
+        let Expr::AggregateFunction(function) = unaliased(expr) else {
             return false;
         };
         let [arg] = function.params.args.as_slice() else {
@@ -117,28 +169,46 @@ fn is_bytes(data_type: &DataType) -> bool {
 /// Groups that a grouping column has a million or more distinct values for are many. A cost
 /// threshold.
 const MANY_GROUPS: usize = 1 << 20;
+/// Fewer groups or values than this are few: one partition merges them fast, and few groups can
+/// leave partitions without any. A cost threshold.
+const FEW: usize = 1 << 16;
 /// The most rows per group, on average, of a sparse grouping. A cost threshold.
 const MAX_ROWS_PER_GROUP: usize = 8;
+/// The bytes taken for a key of variable width. A cost estimate.
+const VARIABLE_WIDTH: usize = 32;
+/// The bytes taken for the state of an aggregate beside the count: a sum and a count. A cost
+/// estimate.
+const STATE_WIDTH: usize = 16;
+/// The times that memory has to hold the pairs: once as rows, which the second phase aggregates
+/// a small part at a time, and as much again for the queries that run beside this one. A cost
+/// threshold.
+const PAIR_COPIES: usize = 2;
+
+/// The first argument of the first distinct aggregate.
+fn distinct_argument(aggregate: &Aggregate) -> Option<&Expr> {
+    aggregate
+        .aggr_expr
+        .iter()
+        .find_map(|expr| match unaliased(expr) {
+            Expr::AggregateFunction(function) if function.params.distinct => {
+                function.params.args.first()
+            }
+            _ => None,
+        })
+}
 
 /// A cluster keeps the distinct accumulators of an aggregate whose groups are already many: the
 /// groups spread over every partition, and grouping (group, value) pairs first only adds rows.
 /// The groups are many when the Iceberg statistics of the table that a grouping column is read
 /// from count at least a million distinct values of the column.
 pub(super) fn has_many_groups(aggregate: &Aggregate) -> bool {
-    let distinct = aggregate.aggr_expr.iter().find_map(|mut expr| {
-        while let Expr::Alias(alias) = expr {
-            expr = &alias.expr;
-        }
-        match expr {
-            Expr::AggregateFunction(function) if function.params.distinct => {
-                function.params.args.first()
-            }
-            _ => None,
-        }
-    });
-    groups_are_many(&aggregate.group_expr, distinct, |column| {
-        column_distinct_count(&aggregate.input, column).is_some_and(|ndv| ndv >= MANY_GROUPS)
-    })
+    groups_are_many(
+        &aggregate.group_expr,
+        distinct_argument(aggregate),
+        |column| {
+            column_distinct_count(&aggregate.input, column).is_some_and(|ndv| ndv >= MANY_GROUPS)
+        },
+    )
 }
 
 /// Whether the groups of `group_expr` are many, a column of `many_values` among them giving many
@@ -164,34 +234,144 @@ fn groups_are_many(
     exprs.into_iter().any(many) && (every_set_many || !distinct.is_some_and(many))
 }
 
-/// The groups of an aggregate are few when the Iceberg statistics count fewer than a million
-/// distinct values of each of its grouping columns. With few groups, the distinct accumulators
-/// meet the values of a group in its one partition, so a few large or skewed groups leave most
+/// Whether the (group, value) pairs of a grouped count, with the states of the aggregates beside
+/// it, fit in a part of the memory of the processes that aggregate them. Pairs that do not go to
+/// disk, where the accumulators, which merge the values of a group early, may do without.
+///
+/// The Iceberg statistics bound the pairs by the rows of the table and by the combinations of
+/// the distinct values of the columns. Without a bound, the pairs are taken to fit where they
+/// spread values that the accumulators would merge in some of the partitions: where the
+/// statistics count fewer than a million distinct values of every grouping column.
+pub(super) fn pairs_fit(aggregate: &Aggregate, options: &ConfigOptions) -> bool {
+    let groups = grouping_distinct_counts(aggregate);
+    let counts = counted_values(aggregate, &groups);
+    let Some(pairs) = most_pairs(counts, scanned_rows(&aggregate.input)) else {
+        return groups
+            .iter()
+            .all(|ndv| ndv.is_some_and(|ndv| ndv < MANY_GROUPS));
+    };
+    let schema = aggregate.input.schema();
+    let width = grouping_set_to_exprlist(&aggregate.group_expr)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(distinct_argument(aggregate))
+        .map(|expr| {
+            let width = expr.get_type(schema).ok().and_then(|t| t.primitive_width());
+            width.unwrap_or(VARIABLE_WIDTH)
+        })
+        .sum::<usize>()
+        + STATE_WIDTH * aggregate.aggr_expr.len().saturating_sub(1);
+    let bytes = pairs.saturating_mul(width).saturating_mul(PAIR_COPIES);
+    let partitions = options.execution.target_partitions.max(1);
+    PlanResources::have_memory_per_partition(options, (bytes / partitions) as u64)
+}
+
+/// Whether one partition would merge more values than each partition reads rows, where the
+/// statistics tell. With the accumulators, every partition sends each value it met once to the
+/// partition of its group. That one merges the values of up to all partitions on one core, and
+/// the more cores the query has to read the rows with, the longer they wait for it. Otherwise
+/// the accumulators are faster: a row only looks its value up, and is not sent to another
+/// partition.
+pub(super) fn merges_dominate(aggregate: &Aggregate, options: &ConfigOptions) -> Option<bool> {
+    let rows = scanned_rows(&aggregate.input)?;
+    let groups = grouping_distinct_counts(aggregate);
+    let pairs = most_pairs(counted_values(aggregate, &groups), Some(rows))?;
+    let groups = groups
+        .into_iter()
+        .try_fold(1usize, |most, ndv| Some(most.saturating_mul(ndv?)));
+    Some(merges_many(
+        rows,
+        pairs,
+        groups.unwrap_or(usize::MAX),
+        options.execution.target_partitions,
+        PlanResources::local_cores(options),
+    ))
+}
+
+fn merges_many(rows: usize, pairs: usize, groups: usize, partitions: usize, cores: usize) -> bool {
+    let partitions = partitions.max(1);
+    // Each partition reads a part of the rows, and no more pairs than that.
+    let sent = pairs.min(rows / partitions).saturating_mul(partitions);
+    let merged = sent / groups.clamp(1, partitions);
+    merged >= (rows / cores.max(1)).max(FEW)
+}
+
+/// The distinct counts of the grouping expressions and of the counted value.
+fn counted_values(
+    aggregate: &Aggregate,
+    groups: &[Option<usize>],
+) -> impl Iterator<Item = Option<usize>> {
+    let value = distinct_argument(aggregate)
+        .and_then(|value| most_values(value, |c| column_distinct_count(&aggregate.input, c)));
+    groups.iter().copied().chain([value])
+}
+
+/// The most (group, value) pairs there can be of columns with these distinct counts in `rows`
+/// rows, if the statistics tell.
+fn most_pairs(
+    mut counts: impl Iterator<Item = Option<usize>>,
+    rows: Option<usize>,
+) -> Option<usize> {
+    let combinations = counts.try_fold(1usize, |most, count| Some(most.saturating_mul(count?)));
+    combinations.into_iter().chain(rows).min()
+}
+
+/// The rows of the Iceberg table that `plan` reads, where it passes each on once at most.
+fn scanned_rows(mut plan: &LogicalPlan) -> Option<usize> {
+    loop {
+        plan = match plan {
+            LogicalPlan::Projection(projection) => &projection.input,
+            LogicalPlan::SubqueryAlias(alias) => &alias.input,
+            LogicalPlan::Filter(filter) => &filter.input,
+            LogicalPlan::TableScan(scan) => {
+                let source = scan.source.downcast_ref::<IcebergTableSource>()?;
+                return source.statistics().num_rows.get_value().copied();
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The groups of an aggregate are few when the Iceberg statistics count few distinct values of
+/// the columns that each of its grouping expressions reads. The distinct accumulators meet the
+/// values of a group in its one partition, so a few large or skewed groups leave most
 /// partitions idle, while deduplicating (group, value) pairs first spreads that work.
 pub(super) fn has_few_groups(aggregate: &Aggregate) -> bool {
     few_groups(&grouping_distinct_counts(aggregate))
 }
 
 fn few_groups(counts: &[Option<usize>]) -> bool {
-    !counts.is_empty()
-        && counts
-            .iter()
-            .all(|ndv| ndv.is_some_and(|ndv| ndv < MANY_GROUPS))
+    !counts.is_empty() && counts.iter().all(|ndv| ndv.is_some_and(|ndv| ndv < FEW))
 }
 
-/// The distinct values that the Iceberg statistics count of each grouping column of an
-/// aggregate, where the column is read from an Iceberg table that records them.
+/// The most distinct values that each grouping expression of an aggregate can have, where the
+/// Iceberg statistics count those of the columns it reads.
 fn grouping_distinct_counts(aggregate: &Aggregate) -> Vec<Option<usize>> {
     let Ok(exprs) = grouping_set_to_exprlist(&aggregate.group_expr) else {
         return vec![None];
     };
     exprs
         .into_iter()
-        .map(|expr| match expr {
-            Expr::Column(column) => column_distinct_count(&aggregate.input, column),
-            _ => None,
+        .map(|expr| {
+            most_values(expr, |column| {
+                column_distinct_count(&aggregate.input, column)
+            })
         })
         .collect()
+}
+
+/// An expression has at most a value for each combination of the values of its columns, unless it
+/// gives different values for the same ones.
+fn most_values(expr: &Expr, count: impl Fn(&Column) -> Option<usize>) -> Option<usize> {
+    if expr.is_volatile() {
+        return None;
+    }
+    // A count leaves NULL out.
+    expr.column_refs()
+        .into_iter()
+        .try_fold(1usize, |most, column| {
+            Some(most.saturating_mul(count(column)?.saturating_add(1)))
+        })
 }
 
 /// The distinct values that the Iceberg statistics count of a column of `plan`, where the column
@@ -374,8 +554,8 @@ fn keeps_value_domain(
     }
 }
 
-/// For this grouped plan alone, enable the native rule even when the planning
-/// state disabled the global distinct merge because another query is running.
+/// For this plan alone, enable the native rule even when the planning state disabled the
+/// distinct merge because memory is short.
 pub(super) struct GroupedConfig<'a> {
     original: &'a dyn OptimizerConfig,
     options: Arc<ConfigOptions>,
@@ -521,7 +701,34 @@ mod tests {
     }
 
     #[test]
-    fn enabling_the_grouped_rule_preserves_the_busy_global_count_setting() {
+    fn merging_dominates_with_many_cores_and_many_values_in_few_partitions() {
+        // One partition merges what the others found: six cores read far more than that.
+        assert!(!merges_many(144_000_000, 600_000, 1, 6, 6));
+        assert!(merges_many(144_000_000, 600_000, 1, 64, 64));
+        // Beside other queries, the cores left take longer to read the rows.
+        assert!(!merges_many(144_000_000, 600_000, 1, 64, 2));
+        // Nearly every row has a value of its own.
+        assert!(merges_many(100_000_000, 80_000_000, 1, 6, 6));
+        // Few values are merged fast on any number of cores.
+        assert!(!merges_many(1_000_000, 100, 1, 192, 192));
+        // As many groups as partitions share the merging.
+        assert!(merges_many(144_000_000, 2_000_000, 1, 16, 16));
+        assert!(!merges_many(144_000_000, 2_000_000, 1000, 16, 16));
+    }
+
+    #[test]
+    fn pairs_are_bounded_by_the_rows_and_by_the_combinations_of_values() {
+        let most = |counts: &[Option<usize>], rows| most_pairs(counts.iter().copied(), rows);
+        assert_eq!(most(&[Some(10), Some(100)], Some(5000)), Some(1000));
+        assert_eq!(most(&[Some(10), Some(1000)], Some(5000)), Some(5000));
+        assert_eq!(most(&[Some(10), None], Some(5000)), Some(5000));
+        assert_eq!(most(&[Some(10), Some(1000)], None), Some(10_000));
+        assert_eq!(most(&[None, Some(1000)], None), None);
+        assert_eq!(most(&[Some(usize::MAX), Some(2)], None), Some(usize::MAX));
+    }
+
+    #[test]
+    fn enabling_the_grouped_rule_preserves_the_setting_of_other_counts() {
         use datafusion::optimizer::OptimizerContext;
 
         let mut options = ConfigOptions::default();
@@ -582,12 +789,33 @@ mod tests {
     }
 
     #[test]
-    fn groups_are_few_only_when_every_grouping_column_counts_under_a_million() {
+    fn groups_are_few_only_when_every_grouping_column_counts_few_values() {
         assert!(few_groups(&[Some(9_000)]));
         assert!(few_groups(&[Some(165), Some(1_000)]));
-        assert!(!few_groups(&[Some(165), Some(MANY_GROUPS)]));
+        assert!(!few_groups(&[Some(165), Some(FEW)]));
         assert!(!few_groups(&[Some(165), None]));
         assert!(!few_groups(&[]));
+    }
+
+    #[test]
+    fn an_expression_has_at_most_the_combinations_of_its_columns() {
+        use datafusion::functions::expr_fn::{concat, lower, random};
+        use datafusion::logical_expr::{col, lit};
+
+        let count = |column: &Column| match column.name.as_str() {
+            "kind" => Some(9),
+            "day" => Some(99),
+            "id" => Some(usize::MAX),
+            _ => None,
+        };
+        let most = |expr: Expr| most_values(&expr, count);
+        assert_eq!(most(col("kind")), Some(10));
+        assert_eq!(most(lower(col("kind"))), Some(10));
+        assert_eq!(most(concat(vec![col("kind"), col("day")])), Some(1_000));
+        assert_eq!(most(col("kind") + col("id")), Some(usize::MAX));
+        assert_eq!(most(lit(1)), Some(1));
+        assert_eq!(most(col("kind") + col("other")), None);
+        assert_eq!(most(random()), None);
     }
 
     #[test]

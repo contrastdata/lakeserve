@@ -331,6 +331,26 @@ fn a_query_is_granted_what_was_freed_since_the_last_return() {
 }
 
 #[test]
+fn what_threads_have_yet_to_hand_over_is_not_kept_after_a_return() {
+    // Of the 4096 MiB that the process holds, 256 are slack that no return takes.
+    let process = Process::new(3840 * MIB, 4096 * MIB);
+    let shared = process.shared(options(), Box::new(|| 0));
+    shared.measure_returned();
+    let grants = |bytes| arbiter(&shared).admit(Held::reserved(0), bytes, true);
+    assert!(!grants(256 * MIB));
+    // The threads of a query free 3072 MiB. A return finds them all in the threads' heaps, and
+    // so does another right after.
+    process.server.add(-(3072 * MIB).cast_signed());
+    shared.measure_returned();
+    shared.measure_returned();
+    assert!(grants(1536 * MIB));
+    // What a return much later finds is no memory that was freed.
+    std::thread::sleep(HAND_OVER_WITHIN);
+    shared.measure_returned();
+    assert!(!grants(256 * MIB));
+}
+
+#[test]
 fn freed_memory_counts_near_the_hard_limit() {
     let process = Process::new(4864 * MIB, 4864 * MIB);
     let shared = process.shared(options(), Box::new(|| 0));

@@ -303,7 +303,9 @@ async fn commit(
             Some(1),
             None,
             ManifestMetadata::new(
-                Arc::new(manifest.schema.unwrap_or_else(|| scan.schema.clone())),
+                manifest
+                    .schema
+                    .map_or_else(|| Arc::clone(&scan.schema), Arc::new),
                 0,
                 spec(scan, manifest.spec_id),
                 FormatVersion::V2,

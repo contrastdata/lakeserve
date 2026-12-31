@@ -855,23 +855,25 @@
   type: string
   default: "auto"
   description: |
-    In the default `"auto"` mode, a lone global `count(DISTINCT x)` deduplicates by value
-    in parallel on an idle local executor with at least 96 MiB of available execution memory
-    per target partition. Under load or below that budget it uses the scalar distinct accumulator.
-    A local grouped count can deduplicate (key, value) pairs when Iceberg statistics indicate sparse
-    groups and large domains for both columns. This applies to one integer grouping key and one integer
-    or string distinct column. It accepts unfiltered rows or exclusion of NULL and one distinct value.
-    A local grouped count of distinct strings or binary values deduplicates (key, value) pairs,
-    also beside `count`, `sum`, `min`, `max`, `avg` and the like, unless Iceberg statistics count
-    at least a million distinct values of a grouping column. On an idle local executor, a lone
-    grouped count of other values also deduplicates (key, value) pairs when Iceberg statistics
-    count fewer than a million distinct values of each grouping column: few or skewed groups would
-    otherwise leave most partitions idle.
-    On a large unfiltered local Parquet scan, automatic mode can also use the row count, column
-    bounds and encoded sizes from the file footers to deduplicate pairs of an integer grouping
-    key and a 32-bit or 64-bit integer value. It checks the execution memory budget. When
-    the grouping key appears concentrated, it can also handle nulls in the pair and include
-    counts and exact sums and averages of integers.
+    In the default `"auto"` mode, a single server deduplicates by value, or by (key, value)
+    pairs of a grouped count, where merging the values would take longer than reading the rows:
+    with the accumulators, one partition merges the values that every partition found, while the
+    other cores wait. Iceberg statistics and the cores that the query has beside others tell.
+    Without statistics, a lone global `count(DISTINCT x)` deduplicates by value.
+    A count beside other aggregates carries their states along, and deduplicates when there are
+    fewer than 65,536 distinct values of each grouping column. A grouped count also needs
+    statistics that bound its pairs to those that fit in memory, and any count at least 96 MiB
+    of available execution memory per target partition.
+    Counts of distinct strings or binary values by group deduplicate whatever memory is
+    available, also beside `count`, `sum`, `min`, `max`, `avg` and the like, unless Iceberg
+    statistics count at least a million distinct values of a grouping column: their accumulators
+    cannot spill. So do grouped counts of any values, also on a cluster, when Iceberg statistics
+    indicate sparse groups, of at most 8 rows on average, and large domains of the counted
+    column and of an integer grouping column.
+    On a large local Parquet scan, automatic mode can also use the row count, column bounds and
+    encoded sizes from the file footers to deduplicate pairs of an integer grouping key and a
+    32-bit or 64-bit integer value. When the grouping key appears concentrated, it can also
+    handle nulls in the pair and include counts and exact sums and averages of integers.
     Other grouped counts and mixed aggregates keep their accumulators.
     In a worker cluster, automatic mode uses the two-stage rewrite for every eligible aggregate,
     so that all workers share the deduplication by value: with the accumulators, the values of

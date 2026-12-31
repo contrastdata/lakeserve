@@ -4,6 +4,9 @@
 //! A worker leaves when its connection closes or after [`HEARTBEAT_TIMEOUT`] of silence. Queries
 //! notice lost workers sooner through connection errors; membership only decides where new work
 //! goes.
+//!
+//! A worker may also open connections that only read the coordinator's block cache, if it serves it
+//! ([`BlockReadSink`]): they register no worker.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -107,6 +110,11 @@ pub type ReportSink = Arc<dyn Fn(&str, Frame) + Send + Sync>;
 /// worker that sent it. The sink must not block; it answers from a task of its own.
 pub type RequestSink = Arc<dyn Fn(&str, Frame, StreamSender) + Send + Sync>;
 
+/// What the coordinator does with the reads of its block cache that workers send on connections
+/// of their own, frames of kind [`FrameKind::BlockRead`]: the frame and the stream to answer on.
+/// The sink must not block; it answers from a task of its own.
+pub type BlockReadSink = Arc<dyn Fn(Frame, StreamSender) + Send + Sync>;
+
 /// The coordinator's side of the mesh.
 #[derive(Clone)]
 pub struct Coordinator {
@@ -116,6 +124,8 @@ pub struct Coordinator {
     membership: watch::Sender<Membership>,
     reports: Arc<Mutex<Option<ReportSink>>>,
     requests: Arc<Mutex<Option<RequestSink>>>,
+    /// Set before the first worker registers, which is told of it.
+    block_reads: Option<BlockReadSink>,
 }
 
 impl Coordinator {
@@ -124,6 +134,17 @@ impl Coordinator {
         address: impl ToSocketAddrs,
         secret: Secret,
         runtime: Handle,
+    ) -> MeshResult<(Self, SocketAddr)> {
+        Self::bind_serving(address, secret, runtime, None).await
+    }
+
+    /// Listens for workers on the mesh `runtime`, and hands the reads of its block cache that they
+    /// send to `block_reads`, if given.
+    pub async fn bind_serving(
+        address: impl ToSocketAddrs,
+        secret: Secret,
+        runtime: Handle,
+        block_reads: Option<BlockReadSink>,
     ) -> MeshResult<(Self, SocketAddr)> {
         let addresses: Vec<SocketAddr> = tokio::net::lookup_host(address).await?.collect();
         let listener = on_runtime(&runtime, async move {
@@ -142,6 +163,7 @@ impl Coordinator {
             membership: watch::channel(Membership::default()).0,
             reports: Arc::default(),
             requests: Arc::default(),
+            block_reads,
         };
         let this = coordinator.clone();
         let serve = move |connection: MeshResult<Connection>, peer: SocketAddr| {
@@ -234,21 +256,28 @@ impl Coordinator {
 
     async fn serve_worker(&self, connection: MeshResult<Connection>) -> MeshResult<()> {
         let (mux, mut control) = Mux::new(connection?);
-        let outcome = self.serve_registered(&mux, &mut control).await;
+        let outcome = match first_frame(&mut control, FrameKind::Register).await {
+            Ok(first) => match &self.block_reads {
+                Some(sink) if first.frame.kind == FrameKind::BlockRead => {
+                    serve_block_reads(first, &mut control, sink).await;
+                    Ok(())
+                }
+                _ => self.serve_registered(first, &mux, &mut control).await,
+            },
+            Err(e) => Err(e),
+        };
         mux.close();
         outcome
     }
 
     async fn serve_registered(
         &self,
+        first: ControlFrame,
         mux: &Mux,
         control: &mut mpsc::Receiver<ControlFrame>,
     ) -> MeshResult<()> {
-        let info = WorkerInfo::from(
-            expect_frame(control, FrameKind::Register)
-                .await?
-                .decode_message::<Register>()?,
-        );
+        let info =
+            WorkerInfo::from(of_kind(first, FrameKind::Register)?.decode_message::<Register>()?);
         let id = info.id.clone();
         self.update(|r| {
             r.routing.remove(&id);
@@ -261,6 +290,7 @@ impl Coordinator {
         let version = self.membership.borrow().version;
         let registered = Registered {
             membership_version: version,
+            serves_slices: self.block_reads.is_some(),
         };
         mux.send(Frame::control(FrameKind::Registered, &registered))
             .await?;
@@ -335,16 +365,38 @@ impl Coordinator {
     }
 }
 
-/// The first frame on `control`, which must be of kind `expected`.
-async fn expect_frame(
+/// Hands `first` and the block reads that follow it on `control` to `sink`, until the worker
+/// closes the connection: one that reads blocks alone, so that their bytes never queue ahead of
+/// tasks and heartbeats, and that registers no worker.
+async fn serve_block_reads(
+    first: ControlFrame,
+    control: &mut mpsc::Receiver<ControlFrame>,
+    sink: &BlockReadSink,
+) {
+    let mut next = Some(first);
+    while let Some(ControlFrame { frame, stream }) = next {
+        match (frame.kind, stream) {
+            (FrameKind::BlockRead, Some(stream)) => sink(frame, stream),
+            (kind, _) => log::debug!("ignoring a {kind:?} frame among block reads"),
+        }
+        next = control.recv().await;
+    }
+}
+
+/// The first frame on `control`, by which `expected` is due.
+async fn first_frame(
     control: &mut mpsc::Receiver<ControlFrame>,
     expected: FrameKind,
-) -> MeshResult<Frame> {
-    let frame = tokio::time::timeout(HEARTBEAT_TIMEOUT, control.recv())
+) -> MeshResult<ControlFrame> {
+    tokio::time::timeout(HEARTBEAT_TIMEOUT, control.recv())
         .await
         .map_err(|_| MeshError::Timeout(format!("waiting for {expected:?}")))?
-        .ok_or(MeshError::Closed)?
-        .frame;
+        .ok_or(MeshError::Closed)
+}
+
+/// The frame of `first`, which must be of kind `expected`.
+fn of_kind(first: ControlFrame, expected: FrameKind) -> MeshResult<Frame> {
+    let frame = first.frame;
     if frame.kind != expected {
         return Err(MeshError::Protocol(format!(
             "expected {expected:?}, got {:?}",
@@ -361,6 +413,8 @@ pub struct Registration {
     pub mux: Mux,
     pub control: mpsc::Receiver<ControlFrame>,
     pub membership_version: u64,
+    /// Whether the coordinator serves the slices of small reads that its block cache holds.
+    pub serves_slices: bool,
     heartbeats: JoinHandle<()>,
 }
 
@@ -392,15 +446,14 @@ pub async fn register(
     };
     mux.send(Frame::control(FrameKind::Register, &register))
         .await?;
-    let membership_version = expect_frame(&mut control, FrameKind::Registered)
-        .await?
-        .decode_message::<Registered>()?
-        .membership_version;
+    let first = first_frame(&mut control, FrameKind::Registered).await?;
+    let registered = of_kind(first, FrameKind::Registered)?.decode_message::<Registered>()?;
     let heartbeats = runtime.spawn(send_heartbeats(mux.clone()));
     Ok(Registration {
         mux,
         control,
-        membership_version,
+        membership_version: registered.membership_version,
+        serves_slices: registered.serves_slices,
         heartbeats,
     })
 }
@@ -422,6 +475,8 @@ async fn send_heartbeats(mux: Mux) {
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
+    use prost::Message as _;
+
     use super::*;
     use crate::proto::WorkerMemory;
 
@@ -512,6 +567,83 @@ mod tests {
         assert!(coordinator.routing().is_empty());
         assert!(coordinator.compatible_worker("a", 0).is_none());
         assert!(coordinator.compatible_worker("a", 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_reads_blocks_registers_no_worker() {
+        use crate::proto::BlockRead;
+        let secret = Secret::new(b"mesh-slices");
+        let runtime = Handle::current();
+        let sink: BlockReadSink = Arc::new(|frame, mut stream| {
+            let read = frame.decode_message::<BlockRead>().unwrap();
+            tokio::spawn(async move {
+                stream
+                    .send(read.location.into_bytes().into())
+                    .await
+                    .unwrap();
+                stream.finish().await.unwrap();
+            });
+        });
+        let bound =
+            Coordinator::bind_serving("127.0.0.1:0", secret.clone(), runtime.clone(), Some(sink));
+        let (coordinator, address) = bound.await.unwrap();
+        let version = coordinator.membership().borrow().version;
+        let connect = |secret: Secret| {
+            let runtime = runtime.clone();
+            async move { Connection::connect(address, &secret, &runtime).await }
+        };
+        let (mux, _control) = Mux::new(connect(secret.clone()).await.unwrap());
+        for location in ["a", "b"] {
+            let mut stream = mux.open();
+            let read = BlockRead {
+                location: location.into(),
+                ..Default::default()
+            };
+            let frame = Frame::new(FrameKind::BlockRead, stream.id(), read.encode_to_vec());
+            mux.send(frame).await.unwrap();
+            let answer = stream.next().await.unwrap().unwrap();
+            assert_eq!(&answer[..], location.as_bytes());
+        }
+        // Read by another secret, the coordinator does not answer.
+        assert!(connect(Secret::new(b"other")).await.is_err());
+        assert_eq!(coordinator.membership().borrow().version, version);
+        assert!(coordinator.membership().borrow().workers.is_empty());
+        // A worker that registers is told, and joins beside it.
+        let worker = register(address, &secret, worker("a"), &runtime)
+            .await
+            .unwrap();
+        assert!(worker.serves_slices);
+        assert_eq!(coordinator.membership().borrow().workers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_that_serves_no_slices_says_so_and_ends_reads_of_them() {
+        let secret = Secret::new(b"mesh-no-slices");
+        let runtime = Handle::current();
+        let (coordinator, address) =
+            Coordinator::bind("127.0.0.1:0", secret.clone(), runtime.clone())
+                .await
+                .unwrap();
+        let worker = register(address, &secret, worker("a"), &runtime)
+            .await
+            .unwrap();
+        assert!(!worker.serves_slices);
+        // As from a coordinator of before, which knows no such field.
+        let old = Registered {
+            membership_version: 3,
+            serves_slices: false,
+        };
+        assert_eq!(old.encode_to_vec(), [8, 3]);
+        let connection = Connection::connect(address, &secret, &runtime)
+            .await
+            .unwrap();
+        let (mux, _control) = Mux::new(connection);
+        let mut stream = mux.open();
+        let frame = Frame::new(FrameKind::BlockRead, stream.id(), vec![]);
+        mux.send(frame).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
+        assert!(!matches!(answer.unwrap(), Some(Ok(_))));
+        assert_eq!(coordinator.membership().borrow().workers.len(), 1);
     }
 
     #[tokio::test]

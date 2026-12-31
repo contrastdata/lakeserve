@@ -28,7 +28,7 @@ use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::prelude::SessionConfig;
-use lakeserve_common_datafusion::options::AutoDistinctRewrite;
+use lakeserve_common_datafusion::options::{AutoDistinctRewrite, PlanResources};
 use lakeserve_common_datafusion::scan::{ParquetScanMetadata, parquet_scan};
 use lakeserve_common_datafusion::session::parallelism::session_topology;
 use lakeserve_common_datafusion::session::topology::Deployment;
@@ -60,10 +60,12 @@ impl PhysicalOptimizerRule for ParallelDistinct {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // The planning state turns the option off under load and on small pools.
+        // The planning state turns the option off on small pools.
         if !self.scope.is_automatic()
             || self.scope.deployment != Deployment::SingleProcess
             || !config.optimizer.enable_single_distinct_to_group_by
+            // Another query runs: the accumulators take fewer cores.
+            || PlanResources::local_cores(config) < config.execution.target_partitions
             || !config.execution.fused_aggregation
             || config.execution.target_partitions < 2
         {

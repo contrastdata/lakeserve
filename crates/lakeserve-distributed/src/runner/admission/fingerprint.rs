@@ -13,6 +13,7 @@
 //! whatever its filters' values. A directory of Hive partitions (`key=value`) counts as the
 //! table's directory, so a scan that pruned partitions keeps its keys.
 
+use std::fmt::{Display, Write};
 use std::hash::Hasher;
 use std::sync::Arc;
 
@@ -80,6 +81,22 @@ struct Walk {
     shape: XxHash3_64,
 }
 
+/// Hashes text as it is written, as it would be hashed whole.
+struct Hashed<'a>(&'a mut XxHash3_64);
+
+impl Write for Hashed<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0.write(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// Writes the display of `value` to `hasher`.
+fn hash_display(hasher: &mut XxHash3_64, value: &impl Display) {
+    // Writing to a hasher does not fail, and a display that does ends there, as text would.
+    let _ = write!(Hashed(hasher), "{value}");
+}
+
 impl Walk {
     fn both(&mut self, bytes: &[u8]) {
         self.exact.write(bytes);
@@ -115,16 +132,20 @@ impl Walk {
         for field in schema.fields() {
             self.exact.write(field.name().as_bytes());
             self.exact.write_u8(0);
-            let data_type = format!("{}", field.data_type());
-            self.both(data_type.as_bytes());
+            hash_display(&mut self.exact, field.data_type());
+            hash_display(&mut self.shape, field.data_type());
             self.both(&[u8::from(field.is_nullable())]);
         }
     }
 
     fn expr(&mut self, expr: &Arc<dyn PhysicalExpr>) {
-        self.exact.write(format!("{expr}").as_bytes());
+        hash_display(&mut self.exact, expr);
         self.exact.write_u8(0);
-        self.shape.write(shape_of(expr).as_bytes());
+        match expr.downcast_ref::<Column>() {
+            // Most expressions are a column alone, whose shape needs no rewriting.
+            Some(column) => hash_display(&mut self.shape, &Column::new("", column.index())),
+            None => self.shape.write(shape_of(expr).as_bytes()),
+        }
         self.shape.write_u8(0);
     }
 
@@ -454,6 +475,33 @@ mod tests {
 
     fn keys(plan: &Arc<dyn ExecutionPlan>) -> PlanKeys {
         PlanKeys::of(plan, PlacementKind::Local)
+    }
+
+    /// Expressions are hashed as they are written, and a column's shape without rewriting it: the
+    /// keys are those of the text.
+    #[test]
+    fn expressions_are_hashed_as_their_text() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]);
+        let column = col("b", &schema).unwrap();
+        let sum = binary(
+            col("a", &schema).unwrap(),
+            Operator::Plus,
+            lit(7i64),
+            &schema,
+        )
+        .unwrap();
+        for expr in [column, sum] {
+            let mut walk = Walk::default();
+            walk.expr(&expr);
+            let (mut exact, mut shape) = (XxHash3_64::default(), XxHash3_64::default());
+            exact.write(format!("{expr}\0").as_bytes());
+            shape.write(format!("{}\0", shape_of(&expr)).as_bytes());
+            assert_eq!(walk.exact.finish(), exact.finish());
+            assert_eq!(walk.shape.finish(), shape.finish());
+        }
     }
 
     #[test]

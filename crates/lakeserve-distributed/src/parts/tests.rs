@@ -904,6 +904,10 @@ async fn read_in_parts(
     // Two cores: up to four parts, those that would read nothing left out, and one more that
     // prunes the rows outside the kept ones.
     assert!(scan.properties().partitioning.partition_count() <= 5);
+    // The scan has the properties it would compute.
+    let source = Arc::clone(scan.downcast_ref::<DataSourceExec>().unwrap().data_source());
+    let computed = DataSourceExec::new(source);
+    assert!(scan.properties().is_identical(computed.properties()));
     // The parts are one way to read the file: a plan over them has a fingerprint.
     let fingerprint = plan_fingerprints(scan.as_ref(), &ConfigOptions::new());
     assert!(fingerprint.fingerprint.is_ok(), "{fingerprint:?}");

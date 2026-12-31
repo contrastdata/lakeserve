@@ -17,6 +17,7 @@ use futures::StreamExt;
 use lakeserve_common_datafusion::session::policy::QueryPolicy;
 use lakeserve_common_datafusion::session::topology::Role;
 use lakeserve_execution::memory_pool::{execute_query, query_memory, task_context_in};
+use lakeserve_execution::options::LakeserveOptions;
 use lakeserve_execution::reuse::fingerprints_for_query;
 use lakeserve_memory::Tracked;
 use lakeserve_mesh::proto::{RuntimeFilterUse, ShuffleStage, StartTask, TaskCost};
@@ -45,6 +46,24 @@ use crate::shuffle::{ExchangeKey, ShuffleWriter, Stop, TaskInputs};
 use crate::steer::{SteerContext, Steering, install};
 
 impl Worker {
+    /// Learns that the coordinator at `address` planned the scans of `plan`, a stage of a task that
+    /// runs with `ctx`, for the first reads of their footers to ask it; nothing for a session that
+    /// does not read peers' caches.
+    fn learn_planner(
+        &self,
+        address: &str,
+        ctx: &TaskContext,
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> Result<()> {
+        let options = LakeserveOptions::of(ctx.session_config().options())?;
+        if let Some(blocks) = &self.blocks
+            && options.distributed.peer_cache_reads
+        {
+            blocks.learn_planner(address, plan);
+        }
+        Ok(())
+    }
+
     /// The task context that every task and stage of the request's query shares, with the
     /// options of the query's session and one memory pool for the query, which holds the grant the
     /// coordinator admitted the query with here, and the token cancelled when the query ends.
@@ -354,6 +373,7 @@ async fn run_plan(
         input,
     )
     .await?;
+    worker.learn_planner(&shared.coordinator, &ctx, &plan)?;
     let (plan, ranges) = crate::repeated_reads::share(&ctx, plan)?;
     let (plan, limit) = crate::progressive_limit::install(&ctx, plan)?;
     // Last: a scan rebuilt after it would not read the queue it installs.
@@ -425,6 +445,7 @@ async fn start_writer(
         None,
     )
     .await?;
+    worker.learn_planner(&shared.coordinator, ctx, &plan)?;
     let (plan, ranges) = crate::repeated_reads::share(ctx, plan)?;
     let mut steering = Steering::default();
     let plan = install(

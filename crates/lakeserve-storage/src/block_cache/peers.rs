@@ -17,8 +17,13 @@
 //! has room to fetch them at once, or because the bytes it is sending that reader already would
 //! hold them past the time the reader waits for them, declines it, and the reader fetches the
 //! bytes itself without waiting, as a sibling cache answers a miss (the Internet Cache Protocol, RFC 2186; Wessels and
-//! Claffy, 1998). Footers, page indexes and other small reads stay in each server's own cache:
-//! every server reads them.
+//! Claffy, 1998).
+//!
+//! Every server that scans a file reads its footer, and keeps it, with page indexes and other
+//! small reads, in its own cache. On its first read of one it asks a server that read the file
+//! before for the slices that server holds ([`PeerReads::read_slice`]): on a cluster, a worker
+//! that read the range, or else the coordinator that planned the scan. Neither fetches them for
+//! it, and the store answers for what they do not hold.
 
 use std::fmt;
 use std::ops::Range;
@@ -89,6 +94,9 @@ impl std::error::Error for PeerNotHeld {}
 /// store first, and then the bytes.
 pub struct PeerAnswer {
     pub held: bool,
+    /// The entity tag of the version it holds the bytes of, if it knows one that the reader did not
+    /// name.
+    pub e_tag: Option<String>,
     pub bytes: BoxFuture<'static, Result<Bytes, PeerReadError>>,
 }
 
@@ -126,7 +134,8 @@ pub trait PeerReads: Send + Sync + fmt::Debug {
     /// read them from the store.
     fn read(&self, read: PeerRead) -> Option<PeerReply>;
 
-    /// Ask a previous reader of this file for a small cached slice only.
+    /// Ask a previous reader of this file, or the planner of its scan, for a small cached slice
+    /// only.
     fn read_slice(&self, _read: PeerRead) -> Option<PeerReply> {
         None
     }
@@ -216,7 +225,11 @@ pub(super) struct PeerCounters {
     /// Of those, reads of blocks it held that it declined because the bytes it sends that peer
     /// already would hold them past the reader's budget.
     pub(super) refused_late: AtomicU64,
-    /// Reads of blocks their peer held, answered in time: their bytes, and the microseconds from
+    /// Of the reads asked of peers, those of slices of small reads, and of these, those their
+    /// peer held, answered in time.
+    pub(super) slice_reads: AtomicU64,
+    pub(super) slice_held_reads: AtomicU64,
+    /// Reads of data their peer held, answered in time: their bytes, and the microseconds from
     /// asking to the last byte.
     pub(super) held_reads: AtomicU64,
     pub(super) held_read_bytes: AtomicU64,
@@ -255,6 +268,8 @@ pub struct PeerReadStats {
 
     pub refused: u64,
     pub refused_late: u64,
+    pub slice_reads: u64,
+    pub slice_held_reads: u64,
     pub held_reads: u64,
     pub held_read_bytes: u64,
     pub held_read_micros: u64,
@@ -281,6 +296,8 @@ impl PeerCounters {
 
             refused: get(&self.refused),
             refused_late: get(&self.refused_late),
+            slice_reads: get(&self.slice_reads),
+            slice_held_reads: get(&self.slice_held_reads),
             held_reads: get(&self.held_reads),
             held_read_bytes: get(&self.held_read_bytes),
             held_read_micros: get(&self.held_read_micros),

@@ -229,6 +229,39 @@ impl Table {
         Ok(read_scan.made_from(&self.metadata))
     }
 
+    /// [`Self::new_scan`], with strings and binaries read as views if `string_views`. A read of the
+    /// current snapshot starts from the scan that `cache`, which the table was loaded through,
+    /// keeps with the metadata file.
+    pub(crate) fn cached_scan(
+        &self,
+        cache: &IcebergMetadataCache,
+        options: &IcebergReadOptions,
+        string_views: bool,
+    ) -> Result<IcebergScan> {
+        let make = || Ok(self.new_scan(options)?.with_string_views(string_views));
+        let IcebergReadOptions {
+            snapshot_id,
+            use_ref,
+            timestamp_as_of,
+            as_of_timestamp,
+            metadata_as_data_read: _,
+        } = options;
+        if snapshot_id.is_some()
+            || use_ref.is_some()
+            || timestamp_as_of.is_some()
+            || as_of_timestamp.is_some()
+        {
+            return make();
+        }
+        cache.current_scan(
+            &self.metadata_location,
+            &self.metadata,
+            &self.table_url,
+            string_views,
+            make,
+        )
+    }
+
     fn select_snapshot(&self, options: &IcebergReadOptions) -> Result<Option<(Schema, Snapshot)>> {
         let (chosen_snapshot, use_snapshot_schema) = if let Some(id) = options.snapshot_id {
             (
@@ -454,6 +487,93 @@ mod tests {
 
     fn snapshot_at(meta: &TableMetadata, ts_ms: i64) -> Option<i64> {
         find_snapshot_by_ts(meta, ts_ms).map(Snapshot::snapshot_id)
+    }
+
+    /// Reads of a table's current snapshot start from one scan while its metadata file is held
+    /// decoded. Time travel, strings as views and a table at another location have their own.
+    #[tokio::test]
+    async fn reads_of_the_current_snapshot_start_from_one_scan() -> Result<()> {
+        let snapshot = |id: i64| {
+            serde_json::json!({
+                "snapshot-id": id,
+                "sequence-number": id,
+                "timestamp-ms": 1000 + id,
+                "manifest-list": format!("file:///t/metadata/snap-{id}.avro"),
+                "summary": {"operation": "append"},
+                "schema-id": 0,
+            })
+        };
+        let json = serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "2b974367-972e-436e-a89b-f0cb8f03ebce",
+            "location": "file:///t",
+            "last-sequence-number": 2,
+            "last-updated-ms": 1002,
+            "last-column-id": 1,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "name", "required": false, "type": "string"}
+            ]}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "properties": {},
+            "current-snapshot-id": 2,
+            "snapshots": [snapshot(1), snapshot(2)],
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "default-sort-order-id": 0,
+        });
+        let location = "file:///t/metadata/v1.metadata.json";
+        let holding = || {
+            let cache = IcebergMetadataCache::new(&Default::default());
+            cache.decode_table_metadata(location, json.to_string().as_bytes())?;
+            Ok::<_, DataFusionError>(cache)
+        };
+        let runtime = datafusion::execution::runtime_env::RuntimeEnv::default();
+        let cache = holding()?;
+        let load = |cache, table: &str| {
+            let table = Url::parse(table).map_err(external_error);
+            let location = Some(location.to_string());
+            let runtime = &runtime;
+            async move { Table::load_with_metadata_location(runtime, cache, table?, location).await }
+        };
+        let read = |snapshot_id| IcebergReadOptions {
+            use_ref: None,
+            snapshot_id,
+            timestamp_as_of: None,
+            metadata_as_data_read: false,
+            as_of_timestamp: None,
+        };
+        let current = read(None);
+        let first = load(&cache, "file:///t/")
+            .await?
+            .cached_scan(&cache, &current, false)?;
+        let table = load(&cache, "file:///t/").await?;
+        let same = |a: &IcebergScan, b: &IcebergScan| {
+            Arc::ptr_eq(&a.schema(), &b.schema()) && a.plans_as(b)
+        };
+        let second = table.cached_scan(&cache, &current, false)?;
+        assert!(same(&first, &second));
+        let made = table.new_scan(&current)?;
+        assert!(!same(&first, &made));
+        assert_eq!(format!("{second:?}"), format!("{made:?}"));
+
+        let earlier = table.cached_scan(&cache, &read(Some(1)), false)?;
+        assert!(!earlier.plans_as(&second));
+        assert!(format!("{earlier:?}").contains("snap-1.avro"));
+        assert!(!format!("{second:?}").contains("snap-1.avro"));
+        let views = table.cached_scan(&cache, &current, true)?;
+        assert!(!same(&first, &views));
+        assert_ne!(first.schema(), views.schema());
+        let moved = load(&cache, "file:///u/").await?;
+        let moved = moved.cached_scan(&cache, &current, true)?;
+        assert_ne!(format!("{views:?}"), format!("{moved:?}"));
+        // The file decoded again, here through another cache, is another.
+        let other = holding()?;
+        let again = load(&other, "file:///u/").await?;
+        let again = again.cached_scan(&cache, &current, true)?;
+        assert!(!same(&moved, &again));
+        Ok(())
     }
 
     #[test]

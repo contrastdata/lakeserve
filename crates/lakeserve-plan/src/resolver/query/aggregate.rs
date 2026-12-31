@@ -287,7 +287,8 @@ impl PlanResolver<'_> {
     }
 
     /// `exprs` with each integer literal in place of a grouping expression, also one of a
-    /// grouping set, replaced by the projection at that position.
+    /// grouping set, replaced by the projection at that position. It is grouped by without its
+    /// alias, so that the expressions that read the same columns find it.
     fn resolve_grouping_positions(
         &self,
         exprs: Vec<NamedExpr>,
@@ -317,14 +318,21 @@ impl PlanResolver<'_> {
             .into_iter()
             .map(|named| {
                 let Expr::GroupingSet(set) = &named.expr else {
-                    return Ok(projection_at(&named.expr)?.cloned().unwrap_or(named));
+                    return Ok(match projection_at(&named.expr)? {
+                        Some(projection) => NamedExpr {
+                            expr: projection.expr.clone().unalias(),
+                            ..projection.clone()
+                        },
+                        None => named,
+                    });
                 };
                 let mut projected = HashMap::new();
                 let mut names = HashMap::new();
                 for (expr, name) in Self::grouping_set_columns(set).into_iter().zip(&named.name) {
                     if let Some(projection) = projection_at(expr)? {
-                        projected.insert(expr.clone(), projection.expr.clone());
-                        names.insert(projection.expr.clone(), projection.name.clone().one()?);
+                        let grouped = projection.expr.clone().unalias();
+                        projected.insert(expr.clone(), grouped.clone());
+                        names.insert(grouped, projection.name.clone().one()?);
                     } else {
                         names.insert(expr.clone(), name.clone());
                     }

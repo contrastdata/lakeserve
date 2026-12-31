@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- A query that frees much of its memory and allocates again, such as a large aggregation that
+  makes room, is no longer refused memory for what its threads have freed but not yet handed back.
+  Such queries used to spill although the memory was free.
+
 - The server reads its executable with 16 threads as it starts, rather than one, which network
   block storage serves several times faster. After a reboot it answered up to 0.7 s later than
   it does now on a general-purpose EBS volume.
@@ -19,6 +23,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reads of a sort key can trigger a background rewrite of overlapping files, even
   when the files have reached their target size. Set `lakeserve.maintenance.recluster`
   to `false` to disable these rewrites.
+
+- On a single server, a `count(DISTINCT x)` is split into two aggregations where merging the values
+  would take longer than reading the rows, by Iceberg statistics and the cores that the query has
+  beside others. It is split also while other queries run, for any number of groups whose pairs
+  with the values fit in memory, and beside other aggregates if the groups are few. A count of few
+  values in many rows is no longer split, which took several times the CPU. Groups of a few rows
+  each are split beside other aggregates too, also on a cluster, so that they spill. Set
+  `optimizer.enable_single_distinct_to_group_by = false` to disable the rewrite.
 
 - On a single server, queries are planned as if [table maintenance](docs/maintenance.md) did not
   run beside them: its threads run at a lower priority and give way. A compaction used to count
@@ -234,6 +246,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   queries had to wait until the disk took them. Beyond a twelfth of the memory the server uses,
   they now give it back when queries need it, and a later read fetches those blocks again. Servers
   that use 6 GiB or more do not change.
+
+- `GROUP BY 1` finds the column at that position under its own name too when it has an alias, in
+  other expressions, `HAVING` and window functions: `SELECT a AS g, a + 1 FROM t GROUP BY 1` failed
+  with `No field named`.
 
 - A sort of string columns that spills could take minutes on a server short of memory. It counted
   the rows it read back from disk many times over, so that it merged few files at a time, or took
@@ -747,6 +763,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Short queries that run again and again start sooner. The server keeps the scan it makes of a
+  table's current snapshot until the next commit, instead of converting the table's schema again
+  for every query, and looks for repeated parts only in plans where two parts read the same
+  tables.
+
+- Planning a query takes about 6% less time. The planner hashes columns and expressions with a
+  faster hash, and keeps what it knows of filters, joins and schemas that a rule leaves as they
+  are.
+
 - A query on a server short of memory spills less where it groups by several columns and the
   values of a text column repeat, such as a product's name in a report by product, store and day.
   Once its memory runs out, equal texts of the groups are held once. TPC-DS q67 at scale 10 takes
@@ -788,6 +813,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A query that grows after another one freed memory gets that memory at once. On a server at its memory
   budget, its first operator to grow could return all of it to the operating system first, while
   the query waited: about 0.4 seconds on a server with 20 GiB, for queries that take 0.15.
+- A worker that opens a file for the first time takes its footer from the coordinator that planned
+  the scan, if that still holds it in its disk block cache, rather than from object storage
+  (`lakeserve.distributed.peer_cache_reads`). It takes what the coordinator does not hold, or does
+  not send in time, from object storage as before, and the coordinator fetches nothing for it.
+  First runs of TPC-DS at scale 10 on two workers took 10% less time with rows near date order, 14%
+  less with rows in date order and 6% less for the median query with rows in no order, against a
+  store that answers in 30 ms. Workers use this only with coordinators of this version on.
 - A server that runs short of memory gets back the empty memory that its idle threads kept, rather
   than count it against queries. On workers with 2 GiB, large joins and aggregates spill less.
 - A repeated query over an Iceberg table with filters on two or more columns that it does not return
