@@ -300,8 +300,8 @@ impl AppliedDeletes {
     }
 }
 
-/// The positions last found of data files, by their tables and locations, while the cache keeps them: with delete
-/// files added, only those are left to apply.
+/// The positions last found of data files, by their tables and locations, while the cache keeps
+/// them: with delete files added, only those are left to apply.
 pub(crate) type LastApplied = moka::sync::Cache<String, Weak<AppliedDeletes>>;
 
 /// The keys of equality delete files, and the last delete of each.
@@ -687,9 +687,10 @@ impl KeyReader {
         }
         Ok(deleted)
     }
-    /// The rows of the data file of `deletes` that they delete, of which `last` remembers those
-    /// that fewer deletes deleted of the `file`. `load_keys` loads, or shares, the keys of the files at some
-    /// places of the set.
+
+    /// The rows that `deletes` delete of their data file, which `last` knows as `file` if fewer of
+    /// them were applied to it before. `load_keys` loads, or shares, the keys of the delete files
+    /// at some places of the set.
     pub(crate) async fn apply<F>(
         &self,
         deletes: &FileEqualityDeletes,
