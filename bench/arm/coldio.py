@@ -48,6 +48,20 @@ def disk():
     raise SystemExit(f"no device {DEVICE}")
 
 
+GAUGES = ("lakeserve_process_anonymous_resident_bytes", "lakeserve_memory_allocated_bytes", "lakeserve_memory_slack_bytes",
+          "lakeserve_parquet_decompressed_pages_bytes", "lakeserve_parquet_decompressed_pages_capacity_bytes",
+          "lakeserve_parquet_decoded_batches_bytes", "lakeserve_parquet_decoded_batches_capacity_bytes",
+          "lakeserve_parquet_decoded_batches_hits_total", "lakeserve_parquet_decoded_batches_misses_total",
+          "lakeserve_parquet_decoded_batches_admitted_total")
+
+
+def gauges():
+    connection = http.client.HTTPConnection("127.0.0.1", HTTP, timeout=60)
+    connection.request("GET", "/metrics")
+    found = dict(x.rsplit(" ", 1) for x in connection.getresponse().read().decode().splitlines() if x and x[0] != "#")
+    return [float(found.get(g, "nan")) for g in GAUGES]
+
+
 class Server:
     def __init__(self, binary, home, slots, limited, **more):
         self.log = f"{home}/log"
@@ -111,6 +125,7 @@ def main():
         sizes = sorted(p.stat().st_size for p in pathlib.Path(home).rglob("*.parquet"))
         print(f"  {len(sizes)} files, {sum(sizes) / 1e9:.2f} GB, smallest {sizes[0]}, median {sizes[len(sizes) // 2]}, largest {sizes[-1]}", flush=True)
     sh(f"rm -rf {data}; sync")
+    held = {}
     seen, written, maintained = {}, {}, os.environ.get("MAINTAINED", "").split()
     for r in range(rounds):
         cases = [(l, p, q, n) for l in layouts for p in plans for q in queries for n in arms]
@@ -135,6 +150,8 @@ def main():
                 ask(lines[q].replace("SELECT *", "SELECT URL, EventTime"))
                 took, b = time.perf_counter() - begun, disk()
                 tries.append([took, *(y - x for x, y in zip(a, b))])
+                if os.environ.get("GAUGES"):
+                    held.setdefault(f"{l} {p} {q} {n}", [[], [], []])[len(tries) - 1].append(gauges())
             seen.setdefault(f"{l} {p} {q} {n}", []).append(tries)
             server.stop()
             written.setdefault(n, []).append(data_files(home) - before)
@@ -158,6 +175,9 @@ def main():
             time.sleep(25)
         server.stop()
         print(f"{n} left alone, data files every 25 s: {counts}", flush=True)
+    for case, runs in held.items():
+        for i, values in enumerate(runs):
+            print(f"{case} after run {i + 1}:", ", ".join(f"{g.split('_', 2)[-1]} {statistics.median(v) / (1 if g.endswith('total') else 1e6):.0f}" for g, v in zip(GAUGES, zip(*values))))
     base = next(iter(arms))
     for p in plans:
         for l in layouts:
