@@ -8,6 +8,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- The server reads its executable with 16 threads as it starts, rather than one, which network
+  block storage serves several times faster. After a reboot it answered up to 0.7 s later than
+  it does now on a general-purpose EBS volume.
+
 - On a single server, queries are planned as if [table maintenance](docs/maintenance.md) did not
   run beside them: its threads run at a lower priority and give way. A compaction used to count
   as another query, so that a `count(DISTINCT)` over a whole table was merged on one core, and
@@ -710,6 +714,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `round` and `bround` of `-0.0` return `0.0`, as in Spark.
 
 ### Faster
+
+- A server on a host that has just booted is ready in about a third of the time: with the ClickBench
+  data, 0.12 seconds rather than 0.45 on x86-64 and 0.14 rather than 0.38 on ARM64, on four cores. The
+  Linux binaries are a quarter smaller, and have the code that usual queries call in one place. The
+  server is ready once it has read that code, and reads the rest ten seconds later.
+- On nodes with many cores, exchanges between the stages of a query no longer make their inputs
+  wait for each other. A grouping by many keys that spent most of its time there took 1.1 s
+  rather than 5.7 s on 192 cores.
+
+- `NOT EXISTS`, `EXISTS`, `LEFT` and `FULL` joins whose build side is hashed mark the rows that
+  matched without a lock. One that few rows matched took 0.35 s rather than 3 s on 192 cores.
 
 - Tables with merge-on-read deletes are read faster. With 1% of the rows deleted, TPC-H takes 40%
   less time at scale 1 and 33% less at scale 10 with position delete files, and 31% and 25% less

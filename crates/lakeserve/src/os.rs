@@ -69,22 +69,37 @@ pub(crate) fn read_hidden(prompt: &str) -> Result<String, Box<dyn std::error::Er
     Ok(line.trim_end_matches(['\n', '\r']).to_string())
 }
 
-/// The executable on its way into the page cache ([`preload_executable`]).
-pub(crate) struct Preload(Option<tokio::sync::oneshot::Receiver<()>>);
+/// The executable on its way into the page cache ([`preload_executable`]): the channel, on which
+/// nothing is sent, closes once no thread reads.
+pub(crate) struct Preload(Option<tokio::sync::mpsc::Receiver<()>>);
 
 impl Preload {
     /// Waits until the executable is read, or cannot be, but for `at_most` that long.
     pub(crate) async fn finished(self, at_most: Duration) {
-        let Some(finished) = self.0 else {
+        let Some(mut finished) = self.0 else {
             return;
         };
-        if tokio::time::timeout(at_most, finished).await.is_err() {
+        if tokio::time::timeout(at_most, finished.recv())
+            .await
+            .is_err()
+        {
             log::info!("the executable is still being read, which can slow the first queries");
         }
     }
 }
 
-/// Reads the server's executable into the page cache, on a thread of its own: after a reboot,
+/// The threads that read the executable. Network block storage serves each request within about
+/// a millisecond whatever else it reads, so that one reader gets a fraction of its throughput.
+#[cfg(target_os = "linux")]
+const PRELOAD_THREADS: usize = 16;
+/// The bytes a thread reads at a time.
+#[cfg(target_os = "linux")]
+const PRELOAD_BLOCK: u64 = 1 << 20;
+/// Parts of a file of at most [`PRELOAD_BLOCK`] each.
+#[cfg(target_os = "linux")]
+type Blocks = Vec<std::ops::Range<u64>>;
+
+/// Reads the server's executable into the page cache, on threads of its own: after a reboot,
 /// the code of the first queries would otherwise be read from the disk one page fault at a time,
 /// which slows short queries on network block storage. The file is read rather than advised:
 /// Linux reads at most a readahead window for each `WILLNEED`.
@@ -94,40 +109,94 @@ impl Preload {
 /// the server has become ready.
 #[cfg(target_os = "linux")]
 pub(crate) fn preload_executable() -> Preload {
-    let (done, finished) = tokio::sync::oneshot::channel();
-    let preload = move || {
-        let file = std::fs::File::open("/proc/self/exe")?;
-        let len = file.metadata()?.len();
-        let maps = std::fs::read_to_string("/proc/self/maps")?;
-        let mut rest = rarely_run_code(&maps, ordered_code());
-        if !rest.is_empty() {
-            rest.extend(unwind_tables(&file)?);
-            rest.sort_unstable_by_key(|part| part.start);
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let (file, first, rest) = match parts_of_the_executable() {
+        Ok((file, first, rest)) => (Arc::new(file), Arc::<[_]>::from(first), rest),
+        Err(e) => {
+            log::debug!("cannot preload the executable: {e}");
+            return Preload(None);
         }
-        for part in without(0..len, &rest) {
-            read_range(&file, part)?;
-        }
-        // Nobody may be waiting.
-        let _ = done.send(());
-        if !rest.is_empty() {
-            std::thread::sleep(PRELOAD_REST_AFTER);
-        }
-        for part in rest {
-            read_range(&file, part)?;
-        }
-        Ok::<_, std::io::Error>(())
     };
-    let spawned = std::thread::Builder::new()
-        .name("preload".to_string())
-        .spawn(move || {
-            if let Err(e) = preload() {
-                log::debug!("cannot preload the executable: {e}");
-            }
-        });
-    if let Err(e) = spawned {
-        log::debug!("cannot preload the executable: {e}");
+    let spawn = |read: Box<dyn FnOnce() -> std::io::Result<()> + Send>| {
+        let spawned = std::thread::Builder::new()
+            .name("preload".to_string())
+            .spawn(move || {
+                if let Err(e) = read() {
+                    log::debug!("cannot preload the executable: {e}");
+                }
+            });
+        if let Err(e) = spawned {
+            log::debug!("cannot preload the executable: {e}");
+        }
+    };
+    let next = Arc::new(AtomicUsize::new(0));
+    // Each thread holds a sender, so that the channel closes when the last one ends.
+    let (reading, finished) = tokio::sync::mpsc::channel(1);
+    for _ in 0..PRELOAD_THREADS.min(first.len()) {
+        let (file, first, next) = (Arc::clone(&file), Arc::clone(&first), Arc::clone(&next));
+        let reading = reading.clone();
+        spawn(Box::new(move || {
+            let _reading = reading;
+            read_blocks(&file, &first, &next)
+        }));
+    }
+    if !rest.is_empty() {
+        spawn(Box::new(move || {
+            std::thread::sleep(PRELOAD_REST_AFTER);
+            read_blocks(&file, &rest, &AtomicUsize::new(0))
+        }));
     }
     Preload(Some(finished))
+}
+
+/// The server's executable, the blocks of it to read before the server is ready, and those to
+/// read later.
+#[cfg(target_os = "linux")]
+fn parts_of_the_executable() -> std::io::Result<(std::fs::File, Blocks, Blocks)> {
+    let file = std::fs::File::open("/proc/self/exe")?;
+    let len = file.metadata()?.len();
+    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    let mut rest = rarely_run_code(&maps, ordered_code());
+    if !rest.is_empty() {
+        rest.extend(unwind_tables(&file)?);
+        rest.sort_unstable_by_key(|part| part.start);
+    }
+    let first = without(0..len, &rest);
+    Ok((file, blocks(first), blocks(rest)))
+}
+
+/// `parts` in blocks to read.
+#[cfg(target_os = "linux")]
+fn blocks(parts: Vec<std::ops::Range<u64>>) -> Blocks {
+    let in_blocks = |part: std::ops::Range<u64>| {
+        let starts = part.clone().step_by(PRELOAD_BLOCK as usize);
+        starts.map(move |start| start..part.end.min(start + PRELOAD_BLOCK))
+    };
+    parts.into_iter().flat_map(in_blocks).collect()
+}
+
+/// Reads those of `blocks` that no other thread has taken from `next`.
+#[cfg(target_os = "linux")]
+fn read_blocks(
+    file: &std::fs::File,
+    blocks: &[std::ops::Range<u64>],
+    next: &std::sync::atomic::AtomicUsize,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let mut buffer = vec![0; PRELOAD_BLOCK as usize];
+    while let Some(block) = blocks.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+        let mut at = block.start;
+        while at < block.end {
+            match file.read_at(&mut buffer[..(block.end - at) as usize], at)? {
+                0 => break,
+                read => at += read as u64,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How long the code that hardly ever runs leaves the disk to the first queries.
@@ -139,7 +208,8 @@ const PRELOAD_REST_AFTER: Duration = Duration::from_secs(10);
 #[cfg(target_os = "linux")]
 const ORDERED_CODE_AT_LEAST: usize = 1 << 20;
 
-/// The first function of the code that `packaging/order-code/order-code.py` has the linker put together.
+/// The first function of the code that `packaging/order-code/order-code.py` has the linker put
+/// together.
 #[cfg(target_os = "linux")]
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -147,8 +217,8 @@ extern "C" fn lakeserve_ordered_code_begins() -> u32 {
     std::hint::black_box(1)
 }
 
-/// The last function of the code that `packaging/order-code/order-code.py` has the linker put together. It
-/// differs from the first one, or the linker could fold the two.
+/// The last function of the code that `packaging/order-code/order-code.py` has the linker put
+/// together. It differs from the first one, or the linker could fold the two.
 #[cfg(target_os = "linux")]
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -248,22 +318,6 @@ fn without(
     left.push(from..whole.end);
     left.retain(|part| !part.is_empty());
     left
-}
-
-/// Reads a part of a file, or what there is of it, for the page cache alone.
-#[cfg(target_os = "linux")]
-fn read_range(file: &std::fs::File, part: std::ops::Range<u64>) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    let mut buffer = vec![0; 1 << 20];
-    let mut at = part.start;
-    while at < part.end {
-        let wanted = usize::try_from(part.end - at).map_or(buffer.len(), |n| n.min(buffer.len()));
-        match file.read_at(&mut buffer[..wanted], at)? {
-            0 => break,
-            read => at += read as u64,
-        }
-    }
-    Ok(())
 }
 
 /// Does nothing: macOS keeps executables in its unified buffer cache as it maps them.
@@ -720,25 +774,40 @@ mod tests {
     async fn waiting_for_the_executable_ends_when_it_is_read_and_has_a_limit() {
         let limit = Duration::from_secs(2);
         let started = tokio::time::Instant::now();
-        let (done, finished) = tokio::sync::oneshot::channel();
-        done.send(()).unwrap();
-        Preload(Some(finished)).finished(limit).await;
-        // A thread that could not start drops its end.
-        let (done, finished) = tokio::sync::oneshot::channel::<()>();
-        drop(done);
+        // Every reader drops its end when it is done, or could not start.
+        let (reading, finished) = tokio::sync::mpsc::channel(1);
+        drop(reading);
         Preload(Some(finished)).finished(limit).await;
         Preload(None).finished(limit).await;
         assert_eq!(started.elapsed(), Duration::ZERO);
-        let (_reading, finished) = tokio::sync::oneshot::channel();
+        let (_reading, finished) = tokio::sync::mpsc::channel(1);
         Preload(Some(finished)).finished(limit).await;
         assert!(started.elapsed() >= limit);
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn readers_share_the_blocks_of_a_file_and_stop_at_its_end() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(2 * PRELOAD_BLOCK + 5).unwrap();
+        let blocks = blocks(vec![0..2 * PRELOAD_BLOCK + 5, 7..8]);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[2], 2 * PRELOAD_BLOCK..2 * PRELOAD_BLOCK + 5);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| read_blocks(&file, &blocks, &next).unwrap());
+            }
+        });
+        // Each of the 4 blocks is taken once, and each reader then finds none left.
+        assert_eq!(next.into_inner(), 4 + 3);
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_executable_is_read_once_the_preload_finishes() {
-        let finished = preload_executable().0.unwrap();
-        assert_eq!(finished.await, Ok(()));
+        let mut finished = preload_executable().0.unwrap();
+        assert_eq!(finished.recv().await, None);
     }
 
     #[cfg(target_os = "linux")]
