@@ -102,13 +102,13 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `SHOW COLUMNS` | Experimental | A qualified table name together with a different `IN` database is rejected. |
 | `SHOW TBLPROPERTIES` | Experimental | One property or all. |
 | `SHOW FUNCTIONS` | Stable | `USER`, `SYSTEM` or `ALL`, with `FROM`/`IN` and `LIKE`. Lists functions that have Spark metadata ([functions](sql-functions.md)). |
-| `SHOW CREATE TABLE` | Not implemented | |
-| `DESCRIBE TABLE` | Stable | With `EXTENDED`. |
-| `DESCRIBE TABLE ... PARTITION (...)`, `DESCRIBE TABLE ... column` | Not implemented | |
+| `SHOW CREATE TABLE` | Stable | The statement that creates a table or a persistent view, with its location. `AS SERDE` is rejected. |
+| `DESCRIBE TABLE`, `DESCRIBE TABLE ... column` | Stable | With `EXTENDED`. The statistics of a column are always `NULL`. |
+| `DESCRIBE TABLE ... PARTITION (...)` | Not implemented | |
 | `DESCRIBE DATABASE`, `DESCRIBE SCHEMA`, `DESCRIBE NAMESPACE` | Experimental | With `EXTENDED`. |
 | `DESCRIBE FUNCTION` | Stable | With `EXTENDED`. |
 | `DESCRIBE CATALOG` | Not implemented | |
-| `DESCRIBE QUERY` | Not implemented | |
+| `DESCRIBE QUERY` | Stable | The names, types and comments of a query's columns. The query is planned, not run. |
 | `EXPLAIN` | Stable | Modes below. |
 | `SET key = value` | Stable | Sets a session setting. |
 | `SET TIME ZONE` | Stable | `LOCAL`, a zone name or an interval. |

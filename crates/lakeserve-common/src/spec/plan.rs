@@ -142,6 +142,7 @@ impl CommandPlan {
                 | CommandNode::Explain { .. }
                 | CommandNode::DescribeQuery { .. }
                 | CommandNode::DescribeTable { .. }
+                | CommandNode::ShowCreateTable { .. }
                 | CommandNode::ShowTables { .. }
         )
     }
@@ -665,6 +666,9 @@ pub enum CommandNode {
     },
     DescribeQuery {
         query: Box<QueryPlan>,
+    },
+    ShowCreateTable {
+        table: ObjectName,
     },
     DescribeFunction {
         function: ObjectName,

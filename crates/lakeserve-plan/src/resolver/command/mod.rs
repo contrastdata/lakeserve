@@ -17,6 +17,7 @@ mod analyze;
 mod catalog;
 mod checkpoint;
 mod delete;
+mod describe;
 mod explain;
 mod function;
 mod insert;
@@ -441,7 +442,12 @@ impl PlanResolver<'_> {
             CommandNode::AnalyzeTables { from, no_scan: _ } => {
                 self.resolve_command_analyze_tables(from).await
             }
-            CommandNode::DescribeQuery { .. } => Err(PlanError::todo("CommandNode::DescribeQuery")),
+            CommandNode::DescribeQuery { query } => {
+                self.resolve_command_describe_query(*query, state).await
+            }
+            CommandNode::ShowCreateTable { table } => {
+                self.resolve_command_show_create_table(table).await
+            }
             CommandNode::DescribeFunction { function, extended } => {
                 self.resolve_catalog_command(CatalogCommand::DescribeFunction {
                     function: function.into(),
@@ -467,8 +473,10 @@ impl PlanResolver<'_> {
                 if !partition.is_empty() {
                     return Err(PlanError::todo("DESCRIBE TABLE with partition spec"));
                 }
-                if column.is_some() {
-                    return Err(PlanError::todo("DESCRIBE TABLE with column"));
+                if let Some(column) = column {
+                    return self
+                        .resolve_command_describe_column(table, column, extended)
+                        .await;
                 }
                 self.resolve_catalog_command(CatalogCommand::DescribeTable {
                     table: table.into(),

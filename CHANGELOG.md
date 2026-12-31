@@ -891,6 +891,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   carries statistics to a kept snapshot, it uses a fresh file so a delayed commit cannot
   reattach a path that has since been garbage-collected.
 
+- `SHOW CREATE TABLE` for tables and views, `DESCRIBE QUERY`, and `DESCRIBE TABLE t column`. They were
+  rejected as not implemented.
+
 - `try_parse_json` returns NULL, and `parse_json` fails, for text that continues a number or a word,
   such as `1.2.3`, `1,2` or `truex`, as in Spark. It read the part before that.
 

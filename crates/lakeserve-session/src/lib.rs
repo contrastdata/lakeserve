@@ -50,6 +50,8 @@ mod tests {
     mod correlated_subqueries;
     mod cte_names;
     mod date_arithmetic;
+
+    mod described_queries;
     mod empty_inputs;
     mod expire_snapshots;
     mod file_counts;

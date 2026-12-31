@@ -1256,6 +1256,7 @@ impl Shape {
             | C::FunctionExists { .. }
             | C::IsCached { .. }
             | C::DescribeQuery { .. }
+            | C::ShowCreateTable { .. }
             | C::DescribeFunction { .. }
             | C::DescribeCatalog { .. }
             | C::DescribeDatabase { .. }

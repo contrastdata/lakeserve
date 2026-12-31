@@ -551,7 +551,21 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let node = spec::CommandNode::ShowTableExtended { database, pattern };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
-        Statement::ShowCreateTable { .. } => Err(SqlError::todo("SHOW CREATE TABLE")),
+        Statement::ShowCreateTable {
+            show: _,
+            create: _,
+            table: _,
+            name,
+            as_serde,
+        } => {
+            if as_serde.is_some() {
+                return Err(SqlError::unsupported("SHOW CREATE TABLE ... AS SERDE"));
+            }
+            let node = spec::CommandNode::ShowCreateTable {
+                table: from_ast_object_name(name)?,
+            };
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
         Statement::ShowColumns {
             show: _,
             columns: _,

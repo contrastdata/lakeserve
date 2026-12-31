@@ -3,6 +3,7 @@
 //! temporary views, and the [`command::CatalogCommand`]s that DDL and catalog statements run as.
 
 pub mod command;
+pub mod create_statement;
 pub mod credentials;
 pub mod error;
 pub mod lakehouse;
