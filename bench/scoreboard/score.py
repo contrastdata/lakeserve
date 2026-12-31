@@ -25,8 +25,10 @@ The checks, with the tolerances of config.json:
   time, and `second_run_floor_ms` more: planning that learns from the first run must not make the
   second one slow.
 - unsteady: no query steady in `release` (its warm executions within a quarter of each other)
-  has `unsteady_share` of its warm executions in main take `unsteady_factor` times its fastest.
-  Fewer such executions are named, not judged.
+  has `unsteady_share` of its warm executions in main take `unsteady_factor` times the fastest of
+  the same phase. Fewer such executions are named, not judged. A second execution is compared with
+  second ones only: one that is slower on every server depends on what the server has kept by
+  then, not on the run, and is for `second_run` to judge.
 - error: no query fails in main that runs in the reference.
 
 `ledger.json` lists the checks known to fail, each with its reason: a listed failure is reported
@@ -212,10 +214,12 @@ def main():
         if release in t:
             rare = []
             for q in common:
-                warm = lambda arm: [x for phase in ('second', 'steady') for x in t[arm][q].get(phase, {}).values()]
-                mine_q, theirs_q = warm(main_arm) + warm(same), warm(release)
-                slow = [x for x in mine_q if x > gate['unsteady_factor'] * min(mine_q)
-                        and (x - min(mine_q)) * 1000 > gate['second_run_floor_ms']]
+                warm = lambda *arms: [[x for arm in arms for x in t[arm][q].get(phase, {}).values()]
+                                      for phase in ('second', 'steady')]
+                mine_q, theirs_q = sum(warm(main_arm, same), []), sum(warm(release), [])
+                slow = [x for phase in warm(main_arm, same) for x in phase
+                        if x > gate['unsteady_factor'] * min(phase)
+                        and (x - min(phase)) * 1000 > gate['second_run_floor_ms']]
                 if not slow or max(theirs_q) >= 1.25 * min(theirs_q):
                     continue
                 text = (f'`{q}` {min(mine_q) * 1000:.0f} to {max(mine_q) * 1000:.0f} ms, {len(slow)} of '

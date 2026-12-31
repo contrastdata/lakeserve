@@ -37,6 +37,23 @@ pub fn compile(pattern: &str) -> Result<Regex> {
     Ok(regex)
 }
 
+/// Whether searching a string for `pattern` cannot fail: it is valid, and needs none of the
+/// features that fancy-regex backtracks for, which fail once they take too many steps.
+pub fn never_backtracks(pattern: &str) -> bool {
+    translate(pattern).is_ok_and(|translated| runs_on_plain_regex(&translated))
+        && compile(pattern).is_ok()
+}
+
+/// Whether the plain `regex` engine finds the matches of `translated` that fancy-regex does: it
+/// would take a possessive quantifier for a repeated one.
+pub(super) fn runs_on_plain_regex(translated: &str) -> bool {
+    !translated.contains(r"\G")
+        && !["++", "*+", "?+", "}+"]
+            .iter()
+            .any(|possessive| translated.contains(possessive))
+        && regex_syntax::parse(translated).is_ok()
+}
+
 /// The most patterns [`compile`] keeps compiled on each thread.
 const RECENT_PATTERNS: usize = 8;
 

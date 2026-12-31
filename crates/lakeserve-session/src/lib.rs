@@ -52,6 +52,7 @@ mod tests {
     mod fingerprint;
     mod function_rows;
     mod functions;
+    mod functions_below_joins;
     mod grouping_sets;
     mod insert;
     mod insert_partition;

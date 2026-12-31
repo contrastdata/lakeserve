@@ -60,6 +60,10 @@ impl SparkRegex {
             ),
         }
     }
+
+    pub fn kind(&self) -> SparkRegexKind {
+        self.kind
+    }
 }
 
 impl ScalarUDFImpl for SparkRegex {
