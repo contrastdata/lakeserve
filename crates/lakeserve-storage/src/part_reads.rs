@@ -277,9 +277,8 @@ mod tests {
             start..start + len
         };
         let blocks = around(&metadata, &part, &numbers);
-        let [block] = &blocks[..] else {
-            panic!("{blocks:?}");
-        };
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        let block = &blocks[0];
         assert!(block.start <= numbers[0].start && numbers[3].end <= block.end);
         assert!(chunk(0).start <= block.start && block.end <= chunk(0).end);
         assert!(block.start.is_multiple_of(BLOCK) || block.start == chunk(0).start);
