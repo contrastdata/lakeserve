@@ -867,8 +867,9 @@
     Counts of distinct strings or binary values by group deduplicate whatever memory is
     available, also beside `count`, `sum`, `min`, `max`, `avg` and the like, unless Iceberg
     statistics count at least a million distinct values of a grouping column: their accumulators
-    cannot spill. So do grouped counts when Iceberg statistics indicate sparse groups and large
-    domains of an integer grouping key and of the counted column.
+    cannot spill. So do grouped counts of any values, also on a cluster, when Iceberg statistics
+    indicate sparse groups, of at most 8 rows on average, and large domains of the counted
+    column and of an integer grouping column.
     On a large local Parquet scan, automatic mode can also use the row count, column bounds and
     encoded sizes from the file footers to deduplicate pairs of an integer grouping key and a
     32-bit or 64-bit integer value. When the grouping key appears concentrated, it can also

@@ -24,7 +24,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   would take longer than reading the rows, by Iceberg statistics and the cores that the query has
   beside others. It is split also while other queries run, for any number of groups whose pairs
   with the values fit in memory, and beside other aggregates if the groups are few. A count of few
-  values in many rows is no longer split, which took several times the CPU. Set
+  values in many rows is no longer split, which took several times the CPU. Groups of a few rows
+  each are split beside other aggregates too, also on a cluster, so that they spill. Set
   `optimizer.enable_single_distinct_to_group_by = false` to disable the rewrite.
 
 - On a single server, queries are planned as if [table maintenance](docs/maintenance.md) did not
