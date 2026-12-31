@@ -627,7 +627,11 @@ mod tests {
     fn a_range_read_in_all_of_its_parts_is_the_range() {
         let part = |file: PartitionedFile, index, of| {
             file.with_extension(ParquetAccessPlan::new_all(4))
-                .with_extension(ScanPart { index, of })
+                .with_extension(ScanPart {
+                    index,
+                    of,
+                    together: true,
+                })
         };
         let expected = files(vec![vec![file("a")], vec![file("b")]]).unwrap();
         // In as many parts as there are cores to read them, in any groups.
@@ -666,7 +670,11 @@ mod tests {
         // A plan of rows that is that of no part may read any rows of the file.
         let planned = file("a").with_extension(ParquetAccessPlan::new_all(4));
         assert!(files(vec![vec![planned], b()]).is_err());
-        let placed = file("a").with_extension(ScanPart { index: 0, of: 1 });
+        let placed = file("a").with_extension(ScanPart {
+            index: 0,
+            of: 1,
+            together: true,
+        });
         assert!(files(vec![vec![placed], b()]).is_err());
     }
 

@@ -107,6 +107,9 @@ pub struct ScanPart {
     pub index: usize,
     /// The number of parts of the range.
     pub of: usize,
+    /// Whether the scan is sure to read the others too, so that this one may read ahead for them:
+    /// not below a top-N, whose filter rules out more of them the longer it runs.
+    pub together: bool,
 }
 
 /// Marks the files of a scan whose unstarted files move between the workers that run its stage

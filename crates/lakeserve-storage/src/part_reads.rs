@@ -39,12 +39,15 @@ pub(crate) struct PartReader {
 
 impl PartReader {
     /// `reader` of `file`, which asks for what the other parts of the file's range read beside it,
-    /// if there are any.
+    /// if there are any and all of them are read.
     pub(crate) fn over(
         reader: Box<dyn AsyncFileReader + Send>,
         file: &PartitionedFile,
     ) -> Box<dyn AsyncFileReader + Send> {
-        let part = file.extensions.get::<ScanPart>().filter(|part| part.of > 1);
+        let part = file
+            .extensions
+            .get::<ScanPart>()
+            .filter(|part| part.of > 1 && part.together);
         let rows = part.and_then(|_| file.extensions.get_arc::<ParquetAccessPlan>());
         let path = LocalFileSystem::new().path_to_filesystem(&file.object_meta.location);
         match (rows, path) {
@@ -68,9 +71,7 @@ impl AsyncFileReader for PartReader {
         async move {
             if let Some(metadata) = &self.metadata
                 && let Ok(file) = File::open(&self.path)
-                && ranges
-                    .iter()
-                    .any(|range| waits_for_disk(&file, range.start))
+                && runs(&ranges).any(|start| waits_for_disk(&file, start))
             {
                 let around = around(metadata, &self.rows, &ranges);
                 // The volume's queue may be full: the kernel then waits for it to take a request.
@@ -159,6 +160,15 @@ fn around(
         }
     }
     blocks
+}
+
+/// Where each run of `ranges` that follow one another in the file starts.
+fn runs(ranges: &[Range<u64>]) -> impl Iterator<Item = u64> + '_ {
+    let mut end = None;
+    ranges
+        .iter()
+        .filter(move |range| end.replace(range.end) != Some(range.start))
+        .map(|range| range.start)
 }
 
 /// The rows that `access` selects of a row group if they follow one another and are not all.
@@ -285,6 +295,10 @@ mod tests {
         assert!(block.end.is_multiple_of(BLOCK) || block.end == chunk(0).end);
         assert!(block.end - block.start > 4 * (numbers[3].end - numbers[0].start));
 
+        // One look at the page cache tells whether the pages of a column wait for the disk.
+        assert!(runs(&numbers).eq([numbers[0].start]));
+        assert!(runs(&[0..5, 7..9, 9..12, 3..4]).eq([0, 7, 3]));
+
         // Those of each column that it reads.
         let mut both = numbers.clone();
         both.extend(pages(&metadata, 1, 1, 201_000..207_000));
@@ -320,7 +334,11 @@ mod tests {
             version: None,
         })
         .with_extension(plan(&[201_000..207_000]))
-        .with_extension(ScanPart { index: 1, of: 4 });
+        .with_extension(ScanPart {
+            index: 1,
+            of: 4,
+            together: true,
+        });
         struct Whole(Vec<u8>, Arc<ParquetMetaData>);
         impl AsyncFileReader for Whole {
             fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, Result<Bytes>> {

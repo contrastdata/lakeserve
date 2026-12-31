@@ -927,6 +927,8 @@ async fn scan_in_parts(
     }
     // Each part says which it is of those of its range, which follow one another: the parts of
     // a range read all of what the scan keeps of it, and a scan with all of them reads the range.
+    // Only a top-N has its scan take row groups in an order.
+    let together = source.sort_order_for_reorder().is_none();
     let mut places = Vec::with_capacity(planned.len());
     while places.len() < planned.len() {
         let file = planned[places.len()].0;
@@ -935,7 +937,11 @@ async fn scan_in_parts(
             .iter()
             .take_while(|part| std::ptr::eq(part.0, file))
             .count();
-        places.extend((0..of).map(|index| ScanPart { index, of }));
+        places.extend((0..of).map(|index| ScanPart {
+            index,
+            of,
+            together,
+        }));
     }
     let parts_in_place = planned
         .into_iter()
