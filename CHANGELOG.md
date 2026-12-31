@@ -758,6 +758,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - Searches for common words of a [text index](docs/iceberg.md#text-indexes) take less time and
   CPU. The rows that hold a word are now marked 128 at a time, where they were marked one by one.
+  A long list of rows is marked in a bitmap from the start, where it first grew ranges of rows.
 
 - Substring and simple regular expression searches on a
   [text index](docs/iceberg.md#text-indexes) with many different words read fewer of them. The
