@@ -1143,13 +1143,13 @@ async fn necessary_alternatives_share_one_wave_without_counting_a_row_twice() {
             }
             store.delete(&path).await.unwrap();
             let bound = short_circuit.iter().map(|hit| hit.count().unwrap()).sum();
-            let all = inverted::Matches::union(short_circuit, bound)
+            let all = inverted::Matches::union(short_circuit, bound, None)
                 .await
                 .unwrap();
             assert_eq!(all.row_count(), rows);
         }
         let start = tokio::time::Instant::now();
-        let result = inverted::Matches::union(terms, bound).await;
+        let result = inverted::Matches::union(terms, bound, None).await;
         if damage {
             assert!(result.is_none());
             continue;
