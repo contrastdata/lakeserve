@@ -822,6 +822,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   They made one of each MiB before, so that the merge waited for memory with thousands of them. On
   one server, `CREATE TABLE ... AS SELECT ... ORDER BY` over 28.8 million rows took 40% less time.
 
+- An aggregation that runs short of memory aggregates the rows it holds before it writes any to
+  disk, and writes only once the groups themselves outgrow the memory. Distinct counts per group
+  that spilled on a server with 3 GB take 2 seconds instead of 15. Rows that did go to disk are
+  read back whole where memory allows, instead of being split and written again. Aggregations with
+  string keys or string states spill as before.
+
+- `GROUP BY` on long strings takes 3% to 5% less time.
+
 - A `GROUP BY` on several columns can keep more groups in memory before spilling to disk.
   When all the values of a key and their null bits fit in four bytes, each slot in the
   group table takes eight bytes instead of sixteen.
