@@ -33,7 +33,7 @@ def main():
                 while not stop.is_set():
                     coldio.ask(lines[q])
                     done[0] += 1
-            thread = threading.Thread(target=run)
+            thread = threading.Thread(target=run, daemon=True)
             tracer = subprocess.Popen(["sudo", "bpftrace", "-e", PROGRAM.replace("PID", str(server.pid))], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             time.sleep(4)
             thread.start()

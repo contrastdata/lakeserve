@@ -11,7 +11,7 @@ import coldio
 
 PROGRAM = """
 tracepoint:syscalls:sys_enter_mmap, tracepoint:syscalls:sys_enter_munmap, tracepoint:syscalls:sys_enter_mremap, tracepoint:syscalls:sys_enter_madvise,
-tracepoint:syscalls:sys_enter_mincore, tracepoint:syscalls:sys_enter_futex /pid == %d/ { @at[tid] = nsecs; }
+tracepoint:syscalls:sys_enter_mincore, tracepoint:syscalls:sys_enter_futex /pid == %s/ { @at[tid] = nsecs; }
 tracepoint:syscalls:sys_exit_mmap /@at[tid]/ { @n["mmap"] = count(); @us["mmap"] = sum((nsecs - @at[tid]) / 1000); delete(@at[tid]); }
 tracepoint:syscalls:sys_exit_munmap /@at[tid]/ { @n["munmap"] = count(); @us["munmap"] = sum((nsecs - @at[tid]) / 1000); delete(@at[tid]); }
 tracepoint:syscalls:sys_exit_mremap /@at[tid]/ { @n["mremap"] = count(); @us["mremap"] = sum((nsecs - @at[tid]) / 1000); delete(@at[tid]); }
@@ -45,7 +45,7 @@ def main():
                 while not stop.is_set():
                     coldio.ask(lines[q])
                     done[0] += 1
-            thread = threading.Thread(target=run)
+            thread = threading.Thread(target=run, daemon=True)
             thread.start()
             tracer = subprocess.Popen(["sudo", "bpftrace", "-e", PROGRAM % server.pid], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             time.sleep(5)
