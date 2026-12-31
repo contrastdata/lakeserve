@@ -320,6 +320,7 @@ mod tests {
     use datafusion::execution::SendableRecordBatchStream;
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::prelude::SessionConfig;
+    use futures::FutureExt;
     use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
     use lakeserve_common_datafusion::session::activity::ActivityTracker;
     use lakeserve_common_datafusion::session::job::{JobAnalysis, JobRunner};
@@ -677,6 +678,19 @@ mod tests {
             .release_session("unknown".to_string())
             .await
             .unwrap();
+    }
+
+    /// A request that is cancelled while it waits for the record of its session would release the
+    /// session before that, and leave it recorded as running.
+    #[tokio::test]
+    async fn a_session_is_recorded_and_released_without_a_wait() {
+        let mut system = ActorSystem::new();
+        let manager = manager(&mut system);
+        for _ in 0..3 {
+            assert!(session(&manager).now_or_never().unwrap().is_ok());
+            let released = manager.release_session("session".to_string());
+            assert!(released.now_or_never().unwrap().is_ok());
+        }
     }
 
     #[tokio::test(start_paused = true)]
