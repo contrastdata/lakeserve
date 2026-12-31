@@ -393,6 +393,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - BINARY values in an array, map or struct are cast to a STRING as their text, not as hex bytes.
 
+- `WHERE` sees the columns of a `LATERAL VIEW`, as in `SELECT x FROM t LATERAL VIEW explode(a) v AS x
+  WHERE x > 1`. It failed because the filter ran before the view.
+
+- `JOIN LATERAL explode(a) ON condition` and `LEFT JOIN LATERAL explode(a) ON true`. A condition was
+  not implemented.
+
 - `from_json`, `from_csv`, `from_xml`, `to_json`, `to_csv` and `to_xml` with a column in their
   options used the options of the first row for every row of a batch. They are refused when the
   query is planned, as in Spark.
