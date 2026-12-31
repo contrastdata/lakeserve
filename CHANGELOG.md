@@ -8,6 +8,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Behaviour that changed
 
+- A `LIMIT` without `ORDER BY` over groups, such as `SELECT k, count(*) FROM t GROUP BY k LIMIT 10`,
+  mostly returns the same groups when it runs again on a server with 32 or more cores. It took
+  those of whichever thread was fastest, so that every run read other rows from storage. Which
+  groups it returns is still not defined.
+
 - A query that frees much of its memory and allocates again, such as a large aggregation that
   makes room, is no longer refused memory for what its threads have freed but not yet handed back.
   Such queries used to spill although the memory was free.
@@ -240,6 +245,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
     metrics.
 
 ### Fixed
+
+- A query that waits for memory gives up, or has the largest query make room, once queries have
+  freed none for a second. Small queries that came and went counted as memory being freed, so a
+  steady stream of them could keep a large query waiting for ever.
 
 - A server with little memory no longer pauses its scans for seconds while the block cache writes to
   disk. Up to 512 MiB of fetched blocks can wait to be written, whatever the server's memory, and
@@ -767,6 +776,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   queries runs. The server used to plan it again, twice, for each number of cores that these left
   it, and kept a copy of its plans for each. Only plans that depend on that number, such as how some
   distinct values are counted, are still kept for each.
+- A `GROUP BY` on several columns can keep more groups in memory before spilling to disk.
+  When all the values of a key and their null bits fit in four bytes, each slot in the
+  group table takes eight bytes instead of sixteen.
+
+- A query that joins a large table with a small one, and groups by or returns a part of the small
+  one's strings, such as `substr(i_item_desc, 1, 30)` or `regexp_extract(url, '^https?://([^/]+)',
+  1)`, computes it once for each row of the small table rather than for each joined row. This
+  holds for `substr`, `left`, `right`, `upper`, `lower`, `trim`, `replace` and the regular
+  expression functions with constant arguments that cannot fail. At scale 10, TPC-DS q23a and q23b
+  take 13% and 17% less time on one server, and a grouping by the first word of a description 93%
+  less.
 
 - A server on a host that has just booted is ready in a quarter of the time: 0.14 seconds rather
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
