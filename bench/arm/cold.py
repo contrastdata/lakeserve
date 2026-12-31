@@ -34,11 +34,20 @@ def ask(sql):
     return answer
 
 
+def faults(process):
+    # Those of the server itself: comm may hold spaces, but no closing bracket after it.
+    fields = open(f"/proc/{process.pid}/stat").read().rsplit(")", 1)[1].split()
+    return int(fields[9])
+
+
 def run(binary, home, prefix, sql):
+    """The seconds of the start and of the first run, and the page faults of the latter that read the disk."""
     env = dict(os.environ, HOME=home, LAKESERVE_SESSION__LAKESERVE__REUSE__ENABLED="false",
                LAKESERVE_PARQUET__BINARY_AS_STRING="true",
                LAKESERVE_RUNTIME__TEMPORARY_FILES__PATHS=json.dumps([f"{home}/spill"]))
     subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null", shell=True, check=True)
+    if "cached" in home:
+        subprocess.run(["cat", binary], stdout=subprocess.DEVNULL, check=True)
     with open(f"{home}/log", "w") as log:
         begun = time.perf_counter()
         process = subprocess.Popen([binary, "coordinator", "--address", f"127.0.0.1:{PORT + 1}",
@@ -52,9 +61,12 @@ def run(binary, home, prefix, sql):
                     if process.poll() is not None or time.perf_counter() - begun > 60:
                         sys.exit(f"no answer: {open(f'{home}/log').read()[-2000:]}")
                     time.sleep(0.005)
-            started = time.perf_counter()
+            ready = time.perf_counter()
+            if "wait" in home:
+                time.sleep(0.6)
+            before, started = faults(process), time.perf_counter()
             ask(prefix + sql)
-            return started - begun, time.perf_counter() - started
+            return ready - begun, time.perf_counter() - started, faults(process) - before
         finally:
             process.terminate()
             process.wait(60)
@@ -96,7 +108,10 @@ def main():
                                  / (.01 + statistics.median(pooled))))
         return math.exp(statistics.mean(logs))
 
-    for what, value in (("start + first run", sum), ("start", lambda x: x[0]), ("first run", lambda x: x[1])):
+    for i, q in enumerate(picked):
+        print(f"q{q}: " + ", ".join(f"{n} {statistics.median(x[1] for x in seen[n][i]) * 1e3:.1f} ms "
+                                    f"{statistics.median(x[2] for x in seen[n][i]):.0f} faults" for n in arms))
+    for what, value in (("start + first run", lambda x: x[0] + x[1]), ("start", lambda x: x[0]), ("first run", lambda x: x[1])):
         for name in list(arms)[1:]:
             drawn = sorted(score(name, [rng.randrange(rounds) for _ in range(rounds)], value) for _ in range(1000))
             print(f"{what}: {name} {score(name, range(rounds), value):.3f} ({drawn[25]:.3f}..{drawn[974]:.3f}), median "

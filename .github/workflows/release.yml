@@ -62,7 +62,7 @@ jobs:
           set -o pipefail
           ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE/lakeserve SOON=bin/SOON/lakeserve"
           case $PART in
-            COLD) python3 bench/arm/cold.py 6 times.json data $ARMS | tee report.md; exit;;
+            COLD) QUERIES='0 2 3 6 7 12 24 26 39 41' python3 bench/arm/cold.py 12 times.json data $ARMS BASEcached=bin/BASE/lakeserve SOONcached=bin/SOON/lakeserve SOONwait=bin/SOON/lakeserve BASEwait=bin/BASE/lakeserve | tee report.md; exit;;
             S10) TRIES=3 ALONE=1 python3 bench/arm/paired.py 12x3 times.json data $ARMS | tee report.md; exit;;
           esac
           SCALE=1 python3 bench/arm/tpc.py ${{ matrix.kind }} 1x1 smoke.json data1 $ARMS | tail -130 | cut -c1-400
