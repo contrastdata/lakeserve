@@ -54,6 +54,7 @@ mod tests {
     mod functions;
     mod functions_below_joins;
     mod grouping_sets;
+    mod hexadecimal_numbers;
     mod insert;
     mod insert_partition;
     mod joined_ranges;
@@ -65,6 +66,10 @@ mod tests {
     mod merge_on_read;
     mod metadata_cleanup;
     mod multi_insert;
+
+    mod overlay;
+
+    mod modes;
     mod pivoting;
     mod plan_approval;
     mod pruning;
@@ -73,9 +78,11 @@ mod tests {
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_memory;
+    mod sentences;
     mod server_plans;
     mod sf100;
     mod sliding_aggregates;
+    mod sql_keywords;
     mod statistics_on_write;
     mod storage_credentials;
     mod string_arguments;
