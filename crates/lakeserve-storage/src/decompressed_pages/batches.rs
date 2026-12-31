@@ -191,7 +191,12 @@ impl DecodedBatches {
         self.allowed
             .store(allowed.min(self.limit), Ordering::Relaxed);
         let before = self.batches.held();
-        self.apply_capacity(&lock(&self.ceiling));
+        let mut ceiling = lock(&self.ceiling);
+        if allowed < before {
+            ceiling.give(allowed);
+        }
+        self.apply_capacity(&ceiling);
+        drop(ceiling);
         before.saturating_sub(self.batches.held())
     }
 

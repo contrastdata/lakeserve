@@ -784,6 +784,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- Repeated queries over local Parquet files are faster where the columns they read take more than a
+  few gigabytes: a single-process server keeps decoded columns in up to half of its memory, rather
+  than a quarter, while queries do not need it. `parquet.decoded_batches.size_limit` sets another
+  limit.
+
 - The first query over text in local Parquet files takes less CPU. A single-process server copies
   the columns that it decodes into a cache, which cost more for text than decoding it, and now
   takes a quarter to 45% less time.
