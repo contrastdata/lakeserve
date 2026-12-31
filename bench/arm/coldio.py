@@ -75,6 +75,18 @@ class Server:
             time.sleep(.05)
 
 
+def copied(layout):
+    """A copy of a loaded table that maintenance may change: data files are linked, the rest copied."""
+    home = os.path.abspath("run")
+    sh(f"rm -rf {home}; cp -al {os.path.abspath(layout)} {home}")
+    sh(f"cd {home} && find . -type f ! -name '*.parquet' -print0 | xargs -0 -I@ sh -c 'cp -p \"$1\" \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\"' _ @")
+    return home
+
+
+def data_files(home):
+    return sum(1 for _ in pathlib.Path(home).rglob("*.parquet"))
+
+
 def main():
     out, data, binary = sys.argv[1], os.path.abspath(sys.argv[2]), None
     layouts, plans, rounds = sys.argv[4].split(","), sys.argv[5].split(","), int(sys.argv[6])
@@ -98,12 +110,14 @@ def main():
         sizes = sorted(p.stat().st_size for p in pathlib.Path(home).rglob("*.parquet"))
         print(f"  {len(sizes)} files, {sum(sizes) / 1e9:.2f} GB, smallest {sizes[0]}, median {sizes[len(sizes) // 2]}, largest {sizes[-1]}", flush=True)
     sh(f"rm -rf {data}; sync")
-    seen = {}
+    seen, written, maintained = {}, {}, os.environ.get("MAINTAINED", "").split()
     for r in range(rounds):
         cases = [(l, p, q, n) for l in layouts for p in plans for q in queries for n in arms]
         for l, p, q, n in random.Random(r).sample(cases, len(cases)):
+            home = copied(f"layout{l}") if maintained else os.path.abspath(f"layout{l}")
+            before = data_files(home)
             sh("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches")
-            server = Server(arms[n], os.path.abspath(f"layout{l}"), p, True)
+            server = Server(arms[n], home, p, True, **({"LAKESERVE_MAINTENANCE__ENABLED": "true"} if n in maintained else {}))
             time.sleep(1)
             tries = []
             tracer = None
@@ -122,6 +136,7 @@ def main():
                 tries.append([took, *(y - x for x, y in zip(a, b))])
             seen.setdefault(f"{l} {p} {q} {n}", []).append(tries)
             server.stop()
+            written.setdefault(n, []).append(data_files(home) - before)
         print(f"round {r + 1} done", flush=True)
         json.dump(seen, open(out, "w"))
     print("\n| query | layout | plan | arm | first s | reads | merged | MB | kB a read | second s | MB | third s | MB |\n|" + "---|" * 13)
@@ -133,6 +148,15 @@ def main():
                     m = [[statistics.median(x[i][k] for x in t) for k in range(6)] for i in range(3)]
                     print(f"| {q} | {l} | {p} | {n} | {m[0][0]:.3f} | {m[0][1]:.0f} | {m[0][2]:.0f} | {m[0][3]:.0f} | {m[0][3] * 1024 / max(1, m[0][1]):.0f} "
                           f"| {m[1][0]:.3f} | {m[1][3]:.1f} | {m[2][0]:.3f} | {m[2][3]:.1f} |")
+    print("\nfiles written by maintenance per server, mean:", {n: statistics.mean(w) for n, w in written.items()})
+    for n in maintained:
+        home = copied(f"layout{layouts[0]}")
+        server, counts = Server(arms[n], home, plans[0], True, LAKESERVE_MAINTENANCE__ENABLED="true"), []
+        for _ in range(8):
+            counts.append(data_files(home))
+            time.sleep(25)
+        server.stop()
+        print(f"{n} left alone, data files every 25 s: {counts}", flush=True)
     base = next(iter(arms))
     for p in plans:
         for l in layouts:

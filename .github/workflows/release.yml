@@ -11,6 +11,7 @@ on:
       rounds: { required: true, default: "2" }
       trace: { required: false }
       threads: { required: false }
+      maintained: { required: false }
       queries: { required: true, default: "3 4 8 9 10 16 17 23 30 20" }
 permissions:
   contents: read
@@ -49,6 +50,7 @@ jobs:
           QUERIES: ${{ inputs.queries }}
           TRACE: ${{ inputs.trace }}
           THREADS: ${{ inputs.threads }}
+          MAINTAINED: ${{ inputs.maintained }}
         run: |
           set -o pipefail
           python3 bench/arm/coldio.py out.json data "$(for b in bin/*; do echo "$(basename $b)=$b/lakeserve"; done | paste -sd,)" ${{ inputs.layouts }} ${{ inputs.plans }} ${{ inputs.rounds }} | tee report.md
