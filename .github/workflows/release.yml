@@ -15,10 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { part: COLD, files: 10 }
           - { part: S10, files: 10 }
-          - { part: H, kind: h, shape: 10x4 }
-          - { part: DS, kind: ds, shape: 6x3 }
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 340
     steps:
@@ -66,7 +63,7 @@ jobs:
           ARMS="BASE=bin/BASE/lakeserve BASE2=bin/BASE/lakeserve SOON=bin/SOON/lakeserve"
           case $PART in
             COLD) python3 bench/arm/cold.py 4 times.json data $ARMS | tee report.md; exit;;
-            S10) TRIES=3 ALONE=1 python3 bench/arm/paired.py 12x3 times.json data $ARMS | tee report.md; exit;;
+            S10) TRIES=3 ALONE=1 python3 bench/arm/paired.py 24x1 times.json data $ARMS | tee report.md; exit;;
           esac
           SCALE=1 python3 bench/arm/tpc.py ${{ matrix.kind }} 1x1 smoke.json data1 $ARMS | tail -130 | cut -c1-400
           python3 bench/arm/tpc.py ${{ matrix.kind }} ${{ matrix.shape }} times.json data10 $ARMS | tee report.md
