@@ -259,10 +259,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
-- A generator takes the result of an aggregate function without `GROUP BY` as well, as in
-  `SELECT explode(collect_list(x)) FROM t`. Generators with several columns, such as `posexplode`
-  and `inline`, also work over groups.
-
 - A temporary view is found whatever the case of its name, as in Spark: `SELECT * FROM recent` reads
   the view `Recent`, which was not found. Two temporary views can no longer have names that
   differ in case alone.
@@ -335,6 +331,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   several `b`, and returns the first. Names now match elements of a document with an `xmlns` or
   with prefixes, entities that a `DOCTYPE` declares are read, and expressions that only later
   versions of XPath have are refused.
+
+- A generator takes the result of an aggregate function without `GROUP BY` as well, as in
+  `SELECT explode(collect_list(x)) FROM t`. Generators with several columns, such as `posexplode`
+  and `inline`, also work over groups.
 
 - One statement that nests deeply or chains many terms can no longer end the server, and with it
   every query and session on it. A condition of about 490 terms joined by `OR` or `AND`, 380
@@ -676,6 +676,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+- `INSERT INTO t BY NAME REPLACE WHERE ...` matches the columns of the query by name, as in Spark.
+  Without `BY NAME` it still matches them by position.
+
 - On a cluster, a scan that an embedding server registers can take part in
   [runtime filters](docs/cluster.md#extension-operators): a join on one worker narrows it on the
   others to the keys of its build side. A filter of a small build now carries the keys
@@ -892,6 +895,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   than 0.54 on x86-64 and 0.09 rather than 0.35 on ARM64, on hosts with four cores. The Linux
   binaries are a quarter smaller and have the code that usual queries call in one place. The
   server is ready once it has read that code, and reads the rest ten seconds later.
+
+- The first queries on a host that has just booted are faster on a cluster and for PostgreSQL and
+  Spark clients: on hosts with four cores, short queries on a cluster take a quarter less time
+  and the cluster is ready a tenth sooner. The code that these use is now among the code that a
+  server reads before it is ready, which takes a single server about 10 ms longer.
 
 - Short queries that run again and again start sooner. The server keeps the scan it makes of a
   table's current snapshot until the next commit, instead of converting the table's schema again
