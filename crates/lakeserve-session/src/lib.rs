@@ -68,6 +68,7 @@ mod tests {
     mod plan_approval;
     mod pruning;
     mod qualifying_groups;
+    mod range_arguments;
     mod recursive_ctes;
     mod reuse;
     mod rewrite_data_files;
