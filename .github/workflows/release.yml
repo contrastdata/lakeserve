@@ -5,16 +5,11 @@ on:
     inputs:
       runner: { required: true, default: ubuntu-24.04-arm }
       runs: { required: true }
-      layouts: { required: true, default: "192,16" }
-      plans: { required: true, default: "192,16" }
-      files: { required: true, default: "100" }
-      rounds: { required: true, default: "2" }
-      trace: { required: false }
-      threads: { required: false }
-      maintained: { required: false }
-      gauges: { required: false }
-      all_columns: { required: false }
-      queries: { required: true, default: "3 4 8 9 10 16 17 23 30 20" }
+      plans: { required: true, default: "4,192" }
+      files: { required: true, default: "20" }
+      rounds: { required: true, default: "4" }
+      arms: { required: true }
+      queries: { required: true, default: "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42" }
 permissions:
   contents: read
   actions: read
@@ -50,20 +45,17 @@ jobs:
         shell: bash
         env:
           QUERIES: ${{ inputs.queries }}
-          TRACE: ${{ inputs.trace }}
-          THREADS: ${{ inputs.threads }}
-          MAINTAINED: ${{ inputs.maintained }}
-          GAUGES: ${{ inputs.gauges }}
-          ALL_COLUMNS: ${{ inputs.all_columns }}
+          ARMS: ${{ inputs.arms }}
         run: |
           set -o pipefail
-          python3 bench/arm/coldio.py out.json data "$(for b in bin/*; do echo "$(basename $b)=$b/lakeserve"; done | paste -sd,)" ${{ inputs.layouts }} ${{ inputs.plans }} ${{ inputs.rounds }} | tee report.md
+          python3 -m venv venv; venv/bin/pip install -q pyarrow
+          venv/bin/python -u bench/arm/store.py out.json data bin/A/lakeserve ${{ inputs.plans }} ${{ inputs.rounds }} "$ARMS" | tee report.md
       - if: failure()
-        run: tail -50 layout*/log; df -h .
+        run: tail -50 table*/log; df -h .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: coldio-${{ inputs.runner }}
+          name: store-${{ inputs.runner }}
           path: |
             report.md
             out.json
