@@ -179,9 +179,10 @@ const VARIABLE_WIDTH: usize = 32;
 /// The bytes taken for the state of an aggregate beside the count: a sum and a count. A cost
 /// estimate.
 const STATE_WIDTH: usize = 16;
-/// The times that memory has to hold the pairs: as rows of the first phase, in the tables of the
-/// second, and as much again for the queries that run beside this one. A cost threshold.
-const PAIR_COPIES: usize = 4;
+/// The times that memory has to hold the pairs: once as rows, which the second phase aggregates
+/// a small part at a time, and as much again for the queries that run beside this one. A cost
+/// threshold.
+const PAIR_COPIES: usize = 2;
 
 /// The first argument of the first distinct aggregate.
 fn distinct_argument(aggregate: &Aggregate) -> Option<&Expr> {
