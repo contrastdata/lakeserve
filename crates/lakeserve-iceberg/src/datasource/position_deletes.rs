@@ -21,6 +21,7 @@ use datafusion_common::{
     DataFusionError, Result, internal_datafusion_err, internal_err, plan_datafusion_err,
 };
 use moka::future::Cache;
+use moka::policy::EvictionPolicy;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::file::metadata::ParquetMetaData;
 use roaring::RoaringTreemap;
@@ -63,7 +64,8 @@ impl DeletesKey {
     }
 }
 
-/// A cache of deletes of about `size_limit` bytes in all.
+/// A cache of deletes of about `size_limit` bytes in all, which keeps those read last: each commit
+/// of a table replaces deletes that were read often with others.
 pub(crate) fn position_delete_cache(size_limit: u64) -> PositionDeleteCache {
     Cache::builder()
         .name("iceberg-position-deletes")
@@ -71,6 +73,7 @@ pub(crate) fn position_delete_cache(size_limit: u64) -> PositionDeleteCache {
             u32::try_from(key.size() + positions.size()).unwrap_or(u32::MAX)
         })
         .max_capacity(size_limit)
+        .eviction_policy(EvictionPolicy::lru())
         .build()
         .into()
 }
@@ -549,6 +552,24 @@ mod tests {
         let [mask, runs] = [live_rows, live_runs].map(|live| live(&deleted, rows));
         assert_eq!(mask, runs);
         runs.map(Into::into)
+    }
+
+    #[tokio::test]
+    async fn the_cache_keeps_the_deletes_read_last() {
+        let entry = || {
+            let positions = FilePositions::new((0..100_000).step_by(100).collect());
+            Arc::new(DeletedPositions::Vector(positions))
+        };
+        let key = |commit: usize| DeletesKey::Positions(format!("deletes-{commit}"), 0);
+        let cache = position_delete_cache(4 * (key(0).size() + entry().size()) as u64);
+        for commit in 0..50 {
+            cache.insert(key(commit), entry()).await;
+            cache.run_pending_tasks().await;
+            for _ in 0..20 {
+                assert!(cache.get(&key(commit)).await.is_some(), "commit {commit}");
+            }
+        }
+        assert!(cache.get(&key(0)).await.is_none());
     }
 
     #[test]

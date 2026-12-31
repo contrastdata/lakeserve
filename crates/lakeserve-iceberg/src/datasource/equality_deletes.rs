@@ -4,6 +4,7 @@
 //! the scan's files share, and keeps the positions. When delete files are added, it looks up only
 //! their keys in the files whose positions it knows.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -116,6 +117,8 @@ pub struct EqualityDeleteSet {
     columns_fingerprint: Fingerprint,
     /// Of each of `files`.
     file_fingerprints: Vec<Fingerprint>,
+    /// The places of `files`, the last ones added first.
+    newest: Vec<usize>,
 }
 
 impl EqualityDeleteSet {
@@ -139,7 +142,7 @@ impl EqualityDeleteSet {
             .map_err(|error| plan_datafusion_err!("cannot encode equality keys: {error}"))?;
         let mut state = Fingerprinter::part();
         state.write_str(&encoded);
-        let file_fingerprints = files
+        let file_fingerprints: Vec<_> = files
             .iter()
             .map(|file| {
                 let mut state = Fingerprinter::part();
@@ -150,11 +153,17 @@ impl EqualityDeleteSet {
                 state.finish()
             })
             .collect();
+        let mut newest: Vec<_> = (0..files.len()).collect();
+        newest.sort_unstable_by_key(|&index| {
+            let sequence_number = files[index].data_sequence_number;
+            (Reverse(sequence_number), file_fingerprints[index])
+        });
         Ok(Self {
             columns,
             files,
             columns_fingerprint: state.finish(),
             file_fingerprints,
+            newest,
         })
     }
 
@@ -177,6 +186,19 @@ impl EqualityDeleteSet {
     pub(crate) fn size(&self) -> usize {
         let file = size_of::<EqualityDeleteFile>() + size_of::<Fingerprint>() + 128;
         size_of::<Self>() + self.files.len() * file
+    }
+
+    /// The files whose keys are loaded to apply those at `indices`: the newest files up to the
+    /// oldest of them, and others up to a power of two.
+    ///
+    /// The data files of a table that takes upserts were added between the delete files, so that
+    /// each needs those after it. Few tables of keys, of twice the keys of the largest in all,
+    /// then serve all of the data files, and a small one those added last. The files that a data
+    /// file does not need are no newer than it, or have none of its keys.
+    fn covering(&self, indices: &[usize]) -> &[usize] {
+        let oldest = (self.newest.iter()).rposition(|index| indices.contains(index));
+        let count = oldest.map_or(0, |oldest| (oldest + 1).next_power_of_two());
+        &self.newest[..count.min(self.newest.len())]
     }
 
     /// The fingerprints of the files at `indices`, in order.
@@ -339,6 +361,7 @@ impl DeletedKeys {
                     table.insert(&keys, sequence_number)?;
                 }
             }
+            table.filter = KeyFilter::new(table.index.iter().map(|&(hash, _)| hash));
             tables.push(table);
         }
         Ok(Self(tables))
@@ -357,6 +380,45 @@ impl DeletedKeys {
     }
 }
 
+/// A bit for each of a few values of the hash of a key: most rows have no deleted key, which a look
+/// at one bit tells of nearly all of them, in less memory than the keys take.
+struct KeyFilter {
+    words: Vec<u64>,
+    /// What leaves of a hash the place of its bit.
+    shift: u32,
+}
+
+impl KeyFilter {
+    const BITS_PER_KEY: usize = 16;
+
+    fn new(hashes: impl ExactSizeIterator<Item = u64>) -> Self {
+        let words = (hashes.len() * Self::BITS_PER_KEY)
+            .div_ceil(64)
+            .next_power_of_two();
+        let mut filter = Self {
+            words: vec![0; words],
+            shift: 64 - (words * 64).ilog2(),
+        };
+        for hash in hashes {
+            let bit = hash >> filter.shift;
+            filter.words[(bit / 64) as usize] |= 1 << (bit % 64);
+        }
+        filter
+    }
+
+    fn may_hold(&self, hash: u64) -> bool {
+        let bit = hash >> self.shift;
+        self.words[(bit / 64) as usize] >> (bit % 64) & 1 == 1
+    }
+}
+
+/// What is kept from one lookup to the next.
+#[derive(Default)]
+struct Lookup {
+    hashes: Vec<u64>,
+    found: Vec<u32>,
+}
+
 /// The deleted keys of the same fields. NULLs are equal.
 struct KeyTable {
     fields: Arc<Vec<EqualityKeyField>>,
@@ -369,6 +431,8 @@ struct KeyTable {
     bounds: Vec<Option<(ScalarValue, ScalarValue)>>,
     /// The hash and the place of each key.
     index: HashTable<(u64, u32)>,
+    /// Of the hashes of all keys, once they are inserted.
+    filter: KeyFilter,
     hasher: RandomState,
     hashes: Vec<u64>,
 }
@@ -387,6 +451,7 @@ impl KeyTable {
             sequence_numbers: vec![],
             bounds: vec![],
             index: HashTable::new(),
+            filter: KeyFilter::new([].into_iter()),
             hasher: RandomState::default(),
             hashes: vec![],
         })
@@ -461,7 +526,7 @@ impl KeyTable {
         batch: &RecordBatch,
         positions: &Int64Array,
         sequence_number: i64,
-        hashes: &mut Vec<u64>,
+        Lookup { hashes, found }: &mut Lookup,
         deleted: &mut RoaringTreemap,
     ) -> Result<()> {
         let keys = project_equality_key_columns(batch, &self.fields)
@@ -469,17 +534,24 @@ impl KeyTable {
         hashes.clear();
         hashes.resize(batch.num_rows(), 0);
         create_hashes(&keys, &self.hasher, hashes)?;
-        // Most rows have no deleted key, and few others share the hash of one: only their keys
-        // are encoded to be compared.
-        let found: Vec<u32> = (0u32..)
-            .zip(hashes.iter())
-            .filter(|&(_, &hash)| self.index.find(hash, |&(other, _)| other == hash).is_some())
-            .map(|(row, _)| row)
-            .collect();
+        found.clear();
+        found.resize(batch.num_rows(), 0);
+        let mut count = 0;
+        for (row, &hash) in (0u32..).zip(hashes.iter()) {
+            found[count] = row;
+            count += usize::from(self.filter.may_hold(hash));
+        }
+        found.truncate(count);
+        // Few rows share the hash of a deleted key without having it: only the keys of those that
+        // do are encoded to be compared.
+        found.retain(|&row| {
+            let hash = hashes[row as usize];
+            (self.index.find(hash, |&(other, _)| other == hash)).is_some()
+        });
         if found.is_empty() {
             return Ok(());
         }
-        let found = UInt32Array::from(found);
+        let found = UInt32Array::from(found.clone());
         let encoded = self
             .converter
             .convert_columns(&take_arrays(&keys, &found, None)?)?;
@@ -502,6 +574,7 @@ impl KeyTable {
         self.rows.size()
             + self.sequence_numbers.capacity() * size_of::<i64>()
             + self.index.allocation_size()
+            + self.filter.words.len() * size_of::<u64>()
     }
 }
 
@@ -588,7 +661,7 @@ impl KeyReader {
             let (keys, sequence_number) = (Arc::clone(keys), deletes.data_sequence_number);
             parts.push(SpawnedTask::spawn(async move {
                 let mut deleted = RoaringTreemap::new();
-                let mut hashes = vec![];
+                let mut lookup = Lookup::default();
                 while let Some(batch) = batches.try_next().await? {
                     let positions = (batch.column(position_index).as_any())
                         .downcast_ref::<Int64Array>()
@@ -598,7 +671,7 @@ impl KeyReader {
                             &batch,
                             positions,
                             sequence_number,
-                            &mut hashes,
+                            &mut lookup,
                             &mut deleted,
                         )?;
                     }
@@ -633,18 +706,13 @@ impl KeyReader {
             known.columns == set.columns_fingerprint
                 && (known.files.iter()).all(|file| files.binary_search(file).is_ok())
         });
-        let keys = match &known {
-            // The data files that were read before have the same new delete files.
-            Some(known) => {
-                own.retain(|&file| {
-                    (known.files.binary_search(&set.file_fingerprints[file])).is_err()
-                });
-                load_keys(own).await?
+        if let Some(known) = &known {
+            own.retain(|&file| (known.files.binary_search(&set.file_fingerprints[file])).is_err());
+            if own.is_empty() {
+                return Ok(Arc::clone(known));
             }
-            // One table of the set's keys serves all of its data files: a delete file that is not
-            // among a data file's own is no newer than it, or has none of its keys.
-            None => load_keys((0..set.files.len()).collect()).await?,
-        };
+        }
+        let keys = load_keys(set.covering(&own).to_vec()).await?;
         let mut positions = self.deleted_rows(deletes, &keys).await?;
         if let Some(known) = known {
             positions |= &known.positions.positions;
@@ -700,6 +768,7 @@ mod tests {
         ] {
             table.insert(&keys(&ids, &names), sequence_number).unwrap();
         }
+        table.filter = KeyFilter::new(table.index.iter().map(|&(hash, _)| hash));
         assert_eq!(table.rows.num_rows(), 4);
 
         let ids = [Some(1), Some(1), None, Some(2), Some(2), None];
@@ -719,7 +788,7 @@ mod tests {
                     &batch,
                     &positions,
                     sequence_number,
-                    &mut vec![],
+                    &mut Lookup::default(),
                     &mut deleted,
                 )
                 .unwrap();
@@ -770,6 +839,46 @@ mod tests {
         );
         assert_eq!(range(vec![both(), names(None)]), None);
         assert_eq!(range(vec![]), None);
+    }
+
+    #[test]
+    fn a_filter_holds_the_hashes_of_all_keys() {
+        // Spread as those of keys are.
+        let hash = |key: u64| key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for keys in [0, 1, 3, 4, 5, 1000] {
+            let filter = KeyFilter::new((0..keys).map(hash).collect::<Vec<_>>().into_iter());
+            assert!((0..keys).all(|key| filter.may_hold(hash(key))));
+            let others = (keys..keys + 10_000).filter(|&key| filter.may_hold(hash(key)));
+            assert!(others.count() < 1000, "{keys} keys");
+        }
+    }
+
+    #[test]
+    fn data_files_share_the_keys_of_the_newest_delete_files() {
+        let files = [30, 10, 50, 20, 40].map(|data_sequence_number| EqualityDeleteFile {
+            path: data_sequence_number.to_string(),
+            size: 10,
+            data_sequence_number,
+            equality_ids: vec![1],
+        });
+        let set = EqualityDeleteSet::try_new(
+            schema(),
+            None,
+            IdentityPartitionDefaults::default(),
+            files.to_vec(),
+        )
+        .unwrap();
+        let covering = |indices: &[usize]| {
+            let covering = set.covering(indices).iter();
+            covering
+                .map(|&index| files[index].data_sequence_number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(covering(&[2]), [50]);
+        assert_eq!(covering(&[4]), [50, 40]);
+        assert_eq!(covering(&[2, 0]), [50, 40, 30, 20]);
+        assert_eq!(covering(&[0, 1, 2, 3, 4]), [50, 40, 30, 20, 10]);
+        assert!(covering(&[]).is_empty());
     }
 
     #[test]
