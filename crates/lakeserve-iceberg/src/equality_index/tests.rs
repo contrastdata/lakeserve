@@ -767,23 +767,26 @@ async fn matches_among_few_candidates_are_those_of_the_whole_list() {
     let path = sidecar_path(&meta.location).unwrap();
     store.put(&path, bytes.into()).await.unwrap();
     let last = (0..rows).rfind(|&row| holds(row)).unwrap();
-    for among in [
-        vec![0..1],
-        vec![0..2, 4..5, 127..131, 191..194],
-        (0..150).map(|i| i * 331..i * 331 + 1).collect(),
-        vec![19_990..20_010, 25_000..25_001, 29_995..30_005],
-        vec![last..last + 1],
-        vec![last - 3..last + 9, rows - 1..rows],
-        vec![rows - 1..rows],
+    let few: [Vec<usize>; 8] = [
+        vec![0],
+        vec![0, 1, 4, 127, 128, 129, 130, 191, 192, 193],
+        (0..150).map(|i| i * 331).collect(),
+        (19_990..20_010)
+            .chain(25_000..25_001)
+            .chain(29_995..30_005)
+            .collect(),
+        vec![last],
+        (last - 3..last + 9).chain(rows - 1..rows).collect(),
+        vec![rows - 1],
         // Too many to look for one by one.
-        vec![10..rows - 10],
-    ] {
-        let candidates = RowSelection::from_consecutive_ranges(among.iter().cloned(), rows);
-        let mask = RowSelection::from_boolean_buffer(
-            (0..rows)
-                .map(|row| among.iter().any(|run| run.contains(&row)))
-                .collect(),
-        );
+        (10..rows - 10).collect(),
+    ];
+    for among in few {
+        let runs = among.iter().map(|&row| row..row + 1);
+        let candidates = RowSelection::from_consecutive_ranges(runs, rows);
+        let mut mask = vec![false; rows];
+        among.iter().for_each(|&row| mask[row] = true);
+        let mask = RowSelection::from_boolean_buffer(mask.into());
         for candidates in [candidates, mask] {
             let lookup = inverted::Lookup::phrase("common", 16).unwrap();
             let url = ObjectStoreUrl::local_filesystem();
@@ -802,8 +805,8 @@ async fn matches_among_few_candidates_are_those_of_the_whole_list() {
                 selected.extend((at..at + run.row_count).filter(|_| !run.skip));
                 at += run.row_count;
             }
-            let expected = among.iter().cloned().flatten().filter(|&row| holds(row));
-            assert!(selected.into_iter().eq(expected), "{among:?}");
+            let expected = among.iter().copied().filter(|&row| holds(row));
+            assert!(selected.into_iter().eq(expected), "{} rows", among.len());
         }
     }
 }
