@@ -113,6 +113,8 @@ fn lower_functions(
         project(input, projection.expr().to_vec(), &functions)?
     } else if let Some(aggregate) = plan.downcast_ref::<AggregateExec>()
         && aggregate.mode().input_mode() == AggregateInputMode::Raw
+        // The rules that let an aggregation stop early run after this one.
+        && aggregate.limit_options().is_none()
     {
         let groups = aggregate.group_expr().expr().iter();
         let groups = groups.map(|(expr, name)| (expr, name));
@@ -244,9 +246,7 @@ fn group_by_columns(
         input_schema,
     )?;
     Ok(Arc::new(
-        lowered
-            .with_limit_options(aggregate.limit_options())
-            .with_keeps_aggregating(aggregate.keeps_aggregating()),
+        lowered.with_keeps_aggregating(aggregate.keeps_aggregating()),
     ))
 }
 
