@@ -283,13 +283,14 @@ impl<'a> Leaves<'a> {
             (List(from), List(to))
             | (LargeList(from), LargeList(to))
             | (FixedSizeList(from, _), FixedSizeList(to, _)) => self.add(from, to),
-            (Map(from, _), Map(to, _)) => {
+            (Map(from, _), Map(to, _)) => match (from.data_type(), to.data_type()) {
                 // The names of a map's entries are not those of fields.
-                let renamed = self.renamed;
-                let same = self.add(from, to);
-                self.renamed = renamed;
-                same
-            }
+                (Struct(from), Struct(to)) => {
+                    from.len() == to.len()
+                        && from.iter().zip(to).all(|(from, to)| self.add(from, to))
+                }
+                _ => false,
+            },
             (from_type, to_type) => {
                 self.types.push((from, to));
                 !from_type.is_nested() && !to_type.is_nested()
@@ -569,7 +570,7 @@ fn cast_leaf(array: &ArrayRef, from: &Field, to: &Field, mode: SparkCastMode) ->
             let Some(to_unit) = unit(to)? else {
                 return exec_err!("{to_type} does not count a unit");
             };
-            let output = from_number(array, to_type, to_unit)?;
+            let output = from_number(array, to_type, to_unit, mode == SparkCastMode::Legacy)?;
             or_overflow(array, output, from, to, mode)
         }
         (Boolean, to_type) if to_type.is_decimal() => {

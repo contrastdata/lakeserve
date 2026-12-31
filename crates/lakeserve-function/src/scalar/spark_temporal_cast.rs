@@ -96,8 +96,14 @@ pub(super) fn to_number(array: &ArrayRef, unit: i64, to: &DataType) -> Result<Ar
 
 /// Casts the numbers or BOOLEANs in `array` to `to`, a type whose values count in `unit`. A value that
 /// does not fit is NULL. TIMESTAMP cuts off what is less than a microsecond, and its greatest value
-/// stands for a greater integer or floating-point number.
-pub(super) fn from_number(array: &ArrayRef, to: &DataType, unit: i64) -> Result<ArrayRef> {
+/// stands for a greater integer. If the cast `saturates`, that is so for a greater floating-point number
+/// too, which otherwise does not fit.
+pub(super) fn from_number(
+    array: &ArrayRef,
+    to: &DataType,
+    unit: i64,
+    saturates: bool,
+) -> Result<ArrayRef> {
     let is_timestamp = matches!(to, DataType::Timestamp(..));
     let counts: Int64Array = match array.data_type() {
         // As Spark, which counts microseconds here.
@@ -108,7 +114,13 @@ pub(super) fn from_number(array: &ArrayRef, to: &DataType, unit: i64) -> Result<
         DataType::Float32 | DataType::Float64 => {
             let numbers = to_type(array, &DataType::Float64)?;
             let numbers = numbers.as_primitive::<Float64Type>();
-            numbers.unary_opt(|number| number.is_finite().then_some((number * unit as f64) as i64))
+            let fits = |count: f64| {
+                saturates || (count.floor() <= i64::MAX as f64 && count.ceil() >= i64::MIN as f64)
+            };
+            numbers.unary_opt(|number| {
+                let count = number * unit as f64;
+                (number.is_finite() && fits(count)).then_some(count as i64)
+            })
         }
         DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale) => {
             let scale = *scale;

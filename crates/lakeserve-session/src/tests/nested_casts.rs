@@ -54,6 +54,14 @@ fn nested_values_convert_as_other_values_do() -> Result<()> {
                 vec!["{[1, null], {null}}"],
             ),
             (
+                "SELECT try_cast(array(1e20D, 1.5D) AS ARRAY<TIMESTAMP>), try_cast(1e20D AS TIMESTAMP), CAST(9223372036854775807 AS TIMESTAMP)",
+                vec!["{[null, 1970-01-01 00:00:01.5], null, +294247-01-10 04:00:54.775807}"],
+            ),
+            (
+                "SELECT CAST(map(named_struct('a', 1), named_struct('b', 2)) AS MAP<STRUCT<x: BIGINT>, STRUCT<y: STRING>>), CAST(map('a', array(1.5D)) AS MAP<STRING, ARRAY<TIMESTAMP>>)",
+                vec!["{{{1} -> {2}}, {a -> [1970-01-01 00:00:01.5]}}"],
+            ),
+            (
                 "SELECT typeof(CAST(array(1) AS ARRAY<INTERVAL DAY>)), typeof(CAST(NULL AS STRUCT<a: ARRAY<TIMESTAMP_NTZ>>))",
                 vec!["{array<interval day>, struct<a:array<timestamp_ntz>>}"],
             ),
@@ -121,6 +129,10 @@ fn some_casts_are_refused() -> Result<()> {
             "SELECT CAST(array('x') AS ARRAY<INT>)",
             // CAST_OVERFLOW
             "SELECT CAST(array(3000000000) AS ARRAY<INT>)",
+            // CAST_OVERFLOW
+            "SELECT CAST(1e20D AS TIMESTAMP)",
+            // CAST_OVERFLOW
+            "SELECT CAST(array(-1e20D) AS ARRAY<TIMESTAMP>)",
             // INVALID_INTERVAL_FORMAT.UNMATCHED_FORMAT_STRING_WITH_NOTICE
             "SELECT CAST('x' AS INTERVAL DAY)",
             // CAST_OVERFLOW
@@ -146,6 +158,10 @@ fn without_ansi_mode_a_value_that_does_not_convert_is_null() -> Result<()> {
             (
                 "SELECT CAST(named_struct('a', 'x') AS STRUCT<a: DATE>), CAST(map('a', 'x') AS MAP<STRING, INT>)",
                 vec!["{{null}, {a -> null}}"],
+            ),
+            (
+                "SELECT CAST(array(1e20D) AS ARRAY<TIMESTAMP>), CAST(-1e20D AS TIMESTAMP)",
+                vec!["{[+294247-01-10 04:00:54.775807], -290308-12-21 19:59:05.224192}"],
             ),
         ] {
             assert_eq!(rows(&tables, false, query).await?, expected, "{query}");
