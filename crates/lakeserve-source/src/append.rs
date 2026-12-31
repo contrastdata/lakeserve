@@ -13,7 +13,7 @@ use uuid::Uuid;
 /// An existing table that a write has resolved.
 #[async_trait]
 pub trait AppendTable: Debug + Send + Sync {
-    /// Commits `rows`, at least one, and returns the ID of the commit that holds them. The rows
+    /// Commits `rows`, at least one unless [`commits_empty`](Self::commits_empty), and returns the ID of the commit that holds them. The rows
     /// have the table's columns, in order.
     ///
     /// The rows may come from many statements, all of which are answered with this result:
@@ -32,6 +32,12 @@ pub trait AppendTable: Debug + Send + Sync {
         producers: Vec<ProducerBatch>,
         ctx: Arc<TaskContext>,
     ) -> Result<i64>;
+
+    /// Whether a write without rows has something to commit too, such as one that also deletes
+    /// what its rows replace. Otherwise it does nothing.
+    fn commits_empty(&self) -> bool {
+        false
+    }
 }
 
 /// The last batch that a producer committed to a table.

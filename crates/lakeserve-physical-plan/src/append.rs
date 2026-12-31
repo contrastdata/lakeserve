@@ -15,7 +15,8 @@ use lakeserve_common_datafusion::command::CommandOutput;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_source::append::{AppendTable, ProducerBatch};
 
-/// Appends its input to a source's table in one commit. An input with no rows commits nothing.
+/// Appends its input to a source's table in one commit. An input with no rows commits nothing,
+/// unless the table asks for it.
 #[derive(Debug, Clone)]
 pub struct AppendExec {
     input: Arc<dyn ExecutionPlan>,
@@ -118,17 +119,18 @@ impl ExecutionPlan for AppendExec {
         } = self.clone();
         let answer = async move {
             let schema = input.schema();
-            let mut input =
-                Box::pin(input.try_filter(|batch| futures::future::ready(batch.num_rows() > 0)));
-            let Some(first) = input.try_next().await? else {
+            let input = input.try_filter(|batch| futures::future::ready(batch.num_rows() > 0));
+            let mut input = Box::pin(input.fuse());
+            let first = input.try_next().await?;
+            if first.is_none() && !table.commits_empty() {
                 return match output {
                     CommandOutput::Appended => internal_err!("a commit of buffered rows has none"),
                     output => output.empty_batch(),
                 };
-            };
+            }
             let count = Arc::new(AtomicU64::new(0));
             let counter = Arc::clone(&count);
-            let rows = futures::stream::once(futures::future::ready(Ok(first)))
+            let rows = futures::stream::iter(first.map(Ok))
                 .chain(input)
                 .inspect_ok(move |batch| {
                     counter.fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
