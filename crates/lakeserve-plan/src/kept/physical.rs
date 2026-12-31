@@ -1,9 +1,9 @@
 //! The physical plans of kept queries, on a server without workers.
 //!
 //! What a query plans to depends on more than its logical plan: on the files that its scans list,
-//! and their statistics; on what the history answers; and on how many queries run, by which a
-//! reduction is sized. A plan is kept with all of these, and a run takes it only if they are the
-//! same again. The files of a table are, for as long as its catalog has the same metadata for it,
+//! and their statistics; on what the history answers; and, if it has a reduction to size, on how
+//! many queries run. A plan is kept with those of these that its planning asked for, and a run
+//! takes it only if they are the same again. The files of a table are, for as long as its catalog has the same metadata for it,
 //! which each run asks before it takes the logical plan. What planning decides by the free memory
 //! it decides for each run, on the plan it gets from here (see `sized_plan`).
 //!
@@ -33,6 +33,7 @@ use datafusion_expr::{LogicalPlan, TableScan};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::history::{CardinalityHistory, Consulted, PlanMode, consulting};
 use lakeserve_common_datafusion::logical_rewriter::rewriting;
+use lakeserve_common_datafusion::options::free_cores_reads;
 use lakeserve_common_datafusion::scan::{KeptParts, parquet_reader_factory};
 use lakeserve_common_datafusion::session::parallelism::{next_local_share, session_topology};
 use lakeserve_common_datafusion::session::topology::Deployment;
@@ -44,7 +45,7 @@ use lakeserve_memory::{Tracked, detached};
 use lakeserve_source::datasource::DataSourceRegistry;
 use moka::sync::Cache;
 
-use crate::kept::{IDLE, KeptPlan, KeptPlans};
+use crate::kept::{IDLE, KeptPlan, KeptPlans, watching};
 use crate::plan_fingerprint;
 
 /// The largest physical plan that is kept.
@@ -56,8 +57,9 @@ pub(super) struct PhysicalKey {
     query: u64,
     /// How the query plans with the history; none for a plan that is the same in every mode.
     mode: Option<PlanMode>,
-    /// The cores that the query has beside those that run.
-    share: usize,
+    /// The cores that the query has beside those that run; none for a plan that is the same
+    /// whatever they are.
+    share: Option<usize>,
     /// Whether its reductions have a partition per core whatever their rows: see [`WidthByTime`].
     full: bool,
 }
@@ -229,14 +231,20 @@ impl KeptQuery {
         let idle = share == state.config().target_partitions();
         let full = idle && of_plan.width.full();
         let anew = || sized(full, anew());
-        let key = |mode| PhysicalKey {
+        // The partitions of a reduction are chosen by its share.
+        let key = |mode, share: Option<usize>| PhysicalKey {
             query: of_plan.query,
             mode,
             share,
-            full,
+            full: full && share.is_some(),
         };
         let history = state.config().get_extension::<CardinalityHistory>();
-        for key in [key(None), key(Some(mode))] {
+        for key in [
+            key(None, None),
+            key(None, Some(share)),
+            key(Some(mode), None),
+            key(Some(mode), Some(share)),
+        ] {
             // What the cache lets go of meanwhile is freed for no query.
             let kept = detached(|| self.plans.physical.get(&key));
             if let Some(kept) = kept
@@ -254,8 +262,9 @@ impl KeptQuery {
         }
 
         // What is kept outlives the query, so it is allocated for none.
-        let planning = rewriting(consulting(anew()));
-        let (((plan, lowered), consulted), planned_from) = Tracked::detached(planning).await;
+        let planning = watching(free_cores_reads, rewriting(consulting(anew())));
+        let ((((plan, lowered), consulted), planned_from), shared) =
+            Tracked::detached(planning).await;
         let plan = plan?;
         // The scans listed the files themselves, between the two listings here.
         if self.listed_files(state).await.as_ref() != Some(&files)
@@ -292,7 +301,7 @@ impl KeptQuery {
                     sized,
                     bytes,
                 };
-                let key = key((!any).then_some(mode));
+                let key = key((!any).then_some(mode), shared.then_some(share));
                 self.plans.physical.insert(key, Arc::new(kept));
             });
         }
