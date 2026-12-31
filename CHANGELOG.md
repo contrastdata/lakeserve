@@ -772,6 +772,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Faster
 
+- The first query over a table on a local disk takes less time on a server with many cores. Its
+  scan reads each row group in many small parts at once, and a volume that serves a limited number
+  of reads a second, such as a general-purpose EBS volume, was busy with them long before its
+  bandwidth was. A part now asks the disk for the megabyte around its pages, which the other parts
+  read next, and small reads that wait for the disk are asked for together.
+
 - A `GROUP BY` on several columns can keep more groups in memory before spilling to disk.
   When all the values of a key and their null bits fit in four bytes, each slot in the
   group table takes eight bytes instead of sixteen.
