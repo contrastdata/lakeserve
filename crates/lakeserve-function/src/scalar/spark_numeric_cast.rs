@@ -22,40 +22,11 @@ use arrow::datatypes::{
     DataType, Decimal128Type, Decimal256Type, DecimalType, Float32Type, Float64Type, Int8Type,
     Int16Type, Int32Type, Int64Type, i256,
 };
-use datafusion_common::{Result, ScalarValue, exec_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 
+use crate::scalar::spark_cast_mode::SparkCastMode;
 use crate::scalar::spark_string_to_decimal::decimal_from_f64;
-
-/// What a cast does with a value that does not fit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NumericCastMode {
-    /// ANSI mode: fail.
-    Fail,
-    /// `try_cast`: NULL.
-    Null,
-    /// Without ANSI mode: Java's cast.
-    Legacy,
-}
-
-impl NumericCastMode {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Fail => "fail",
-            Self::Null => "null",
-            Self::Legacy => "legacy",
-        }
-    }
-
-    fn try_from_name(name: &str) -> Option<Self> {
-        match name {
-            "fail" => Some(Self::Fail),
-            "null" => Some(Self::Null),
-            "legacy" => Some(Self::Legacy),
-            _ => None,
-        }
-    }
-}
 
 /// `spark_numeric_cast(value, NULL of the target type, source, target, mode)`, the type names as
 /// Spark's messages write them, quoted (`"DOUBLE"`), and the mode by its name.
@@ -249,9 +220,9 @@ fn narrowed(values: Vec<Option<i64>>, to: &DataType) -> ArrayRef {
 
 /// A double or float cast to the integer type `to`, `None` for a value that does not fit, which
 /// Spark checks as `floor(x) <= MAX && ceil(x) >= MIN` in the source's precision.
-fn float_to_integer(value: f64, is_f32: bool, to: &DataType, mode: NumericCastMode) -> Option<i64> {
+fn float_to_integer(value: f64, is_f32: bool, to: &DataType, mode: SparkCastMode) -> Option<i64> {
     let (min, max) = integer_bounds(to)?;
-    if mode == NumericCastMode::Legacy {
+    if mode == SparkCastMode::Legacy {
         // Java: to int and long saturating (NaN is 0); to short and byte through int.
         return Some(match to {
             DataType::Int64 => value as i64,
@@ -299,7 +270,7 @@ fn decimal_integral(array: &ArrayRef, row: usize) -> (i128, bool) {
 fn to_integer(
     input: &ArrayRef,
     to: &DataType,
-    mode: NumericCastMode,
+    mode: SparkCastMode,
 ) -> Result<(ArrayRef, Option<usize>)> {
     let Some((min, max)) = integer_bounds(to) else {
         return exec_err!("spark_numeric_cast cannot cast to {to}");
@@ -327,7 +298,7 @@ fn to_integer(
             DataType::Decimal128(..) | DataType::Decimal256(..) => {
                 let (v, exact) = decimal_integral(input, row);
                 match mode {
-                    NumericCastMode::Legacy => Some(v as i64),
+                    SparkCastMode::Legacy => Some(v as i64),
                     _ => {
                         (exact && v >= i128::from(min) && v <= i128::from(max)).then_some(v as i64)
                     }
@@ -341,7 +312,7 @@ fn to_integer(
                     _ => input.as_primitive::<Int64Type>().value(row),
                 };
                 match mode {
-                    NumericCastMode::Legacy => Some(v),
+                    SparkCastMode::Legacy => Some(v),
                     _ => (v >= min && v <= max).then_some(v),
                 }
             }
@@ -449,7 +420,7 @@ fn quotient_with_guard_bits(
 pub(super) fn cast(
     input: &ArrayRef,
     to: &DataType,
-    mode: NumericCastMode,
+    mode: SparkCastMode,
 ) -> Result<(ArrayRef, Option<usize>)> {
     let from_float = matches!(input.data_type(), DataType::Float32 | DataType::Float64);
     match to {
@@ -475,7 +446,7 @@ pub(super) fn cast(
                         .checked_pow(u32::from(scale.unsigned_abs()))
                         .unwrap_or(0) as $float;
                     let compact = CompactDecimalScale::new(*scale);
-                    input.try_unary::<_, $arrow, datafusion_common::DataFusionError>(|v| {
+                    input.try_unary::<_, $arrow, DataFusionError>(|v| {
                         if let Some(compact) = &compact
                             && let Ok(n) = i64::try_from(v)
                         {
@@ -517,9 +488,7 @@ pub(super) fn cast(
                         } else {
                             Decimal128Type::format_decimal(v, *precision, *scale)
                                 .parse::<$float>()
-                                .map_err(|e| {
-                                    datafusion_common::DataFusionError::Internal(e.to_string())
-                                })
+                                .map_err(|e| DataFusionError::Internal(e.to_string()))
                         }
                     })?
                 }};
@@ -554,6 +523,27 @@ pub(super) fn cast(
     }
 }
 
+/// Spark's error for the number in `row` of `input` that does not fit the type `to`. `source` and
+/// `target` are the names of the types, quoted.
+pub(super) fn overflow_error(
+    input: &ArrayRef,
+    row: usize,
+    to: &DataType,
+    source: &str,
+    target: &str,
+) -> DataFusionError {
+    match to {
+        DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => exec_datafusion_err!(
+            "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]  {} cannot be represented as Decimal({p}, {s}). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
+            plain_value(input, row)
+        ),
+        _ => exec_datafusion_err!(
+            "[CAST_OVERFLOW] The value {} of the type {source} cannot be cast to {target} due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
+            spark_value(input, row)
+        ),
+    }
+}
+
 impl ScalarUDFImpl for SparkNumericCast {
     fn name(&self) -> &str {
         "spark_numeric_cast"
@@ -578,7 +568,7 @@ impl ScalarUDFImpl for SparkNumericCast {
         let (Some(source), Some(target), Some(mode)) = (
             constant(2),
             constant(3),
-            constant(4).and_then(NumericCastMode::try_from_name),
+            constant(4).and_then(SparkCastMode::try_from_name),
         ) else {
             return exec_err!("spark_numeric_cast expects the type names and mode as constants");
         };
@@ -587,17 +577,8 @@ impl ScalarUDFImpl for SparkNumericCast {
         let input = value.to_array(if is_scalar { 1 } else { args.number_rows })?;
         let to = args.return_field.data_type();
         let (output, overflow) = cast(&input, to, mode)?;
-        if let (NumericCastMode::Fail, Some(row)) = (mode, overflow) {
-            return match to {
-                DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => exec_err!(
-                    "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]  {} cannot be represented as Decimal({p}, {s}). If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error, and return NULL instead.",
-                    plain_value(&input, row)
-                ),
-                _ => exec_err!(
-                    "[CAST_OVERFLOW] The value {} of the type {source} cannot be cast to {target} due to an overflow. Use `try_cast` to tolerate overflow and return NULL instead.",
-                    spark_value(&input, row)
-                ),
-            };
+        if let (SparkCastMode::Fail, Some(row)) = (mode, overflow) {
+            return Err(overflow_error(&input, row, to, source, target));
         }
         if is_scalar {
             Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
@@ -681,7 +662,7 @@ mod tests {
             9.3e18,
             2147483647.9,
         ]));
-        let (legacy, _) = cast(&doubles, &DataType::Int32, NumericCastMode::Legacy)?;
+        let (legacy, _) = cast(&doubles, &DataType::Int32, SparkCastMode::Legacy)?;
         assert_eq!(
             ints(&legacy)?,
             [
@@ -694,9 +675,9 @@ mod tests {
                 Some(2_147_483_647)
             ]
         );
-        let (legacy, _) = cast(&doubles, &DataType::Int16, NumericCastMode::Legacy)?;
+        let (legacy, _) = cast(&doubles, &DataType::Int16, SparkCastMode::Legacy)?;
         assert_eq!(ints(&legacy)?[2], Some(0));
-        let (strict, overflow) = cast(&doubles, &DataType::Int32, NumericCastMode::Null)?;
+        let (strict, overflow) = cast(&doubles, &DataType::Int32, SparkCastMode::Null)?;
         assert_eq!(overflow, Some(0));
         assert_eq!(
             ints(&strict)?,
@@ -710,25 +691,25 @@ mod tests {
                 Some(2_147_483_647)
             ]
         );
-        let (bigint, _) = cast(&doubles, &DataType::Int64, NumericCastMode::Legacy)?;
+        let (bigint, _) = cast(&doubles, &DataType::Int64, SparkCastMode::Legacy)?;
         assert_eq!(ints(&bigint)?[5], Some(i64::MAX));
 
         let longs: ArrayRef = Arc::new(Int64Array::from(vec![123_456_789_012, 300]));
-        let (wrapped, _) = cast(&longs, &DataType::Int32, NumericCastMode::Legacy)?;
+        let (wrapped, _) = cast(&longs, &DataType::Int32, SparkCastMode::Legacy)?;
         assert_eq!(ints(&wrapped)?, [Some(-1_097_262_572), Some(300)]);
-        let (wrapped, _) = cast(&longs, &DataType::Int8, NumericCastMode::Legacy)?;
+        let (wrapped, _) = cast(&longs, &DataType::Int8, SparkCastMode::Legacy)?;
         assert_eq!(ints(&wrapped)?[1], Some(44));
 
         let decimals: ArrayRef = Arc::new(
             Decimal128Array::from(vec![30_000_000_007_i128, -21_474_836_489, 1279])
                 .with_precision_and_scale(11, 1)?,
         );
-        let (wrapped, _) = cast(&decimals, &DataType::Int32, NumericCastMode::Legacy)?;
+        let (wrapped, _) = cast(&decimals, &DataType::Int32, SparkCastMode::Legacy)?;
         assert_eq!(
             ints(&wrapped)?,
             [Some(-1_294_967_296), Some(-2_147_483_648), Some(127)]
         );
-        let (strict, overflow) = cast(&decimals, &DataType::Int8, NumericCastMode::Fail)?;
+        let (strict, overflow) = cast(&decimals, &DataType::Int8, SparkCastMode::Fail)?;
         assert_eq!(overflow, Some(0));
         assert_eq!(ints(&strict)?[2], Some(127));
         Ok(())
@@ -767,8 +748,8 @@ mod tests {
             let decimals: ArrayRef = Arc::new(
                 Decimal128Array::from(values.clone()).with_precision_and_scale(38, scale)?,
             );
-            let (single, _) = cast(&decimals, &DataType::Float32, NumericCastMode::Fail)?;
-            let (double, _) = cast(&decimals, &DataType::Float64, NumericCastMode::Fail)?;
+            let (single, _) = cast(&decimals, &DataType::Float32, SparkCastMode::Fail)?;
+            let (double, _) = cast(&decimals, &DataType::Float64, SparkCastMode::Fail)?;
             for (i, v) in values.iter().enumerate() {
                 let text = format!("{v}e-{scale}");
                 assert_eq!(
@@ -790,22 +771,14 @@ mod tests {
     fn casts_doubles_to_decimals_as_spark() -> Result<()> {
         let doubles: ArrayRef =
             Arc::new(Float64Array::from(vec![1.005, f64::NAN, 1e20, 0.1 + 0.2]));
-        let (out, overflow) = cast(
-            &doubles,
-            &DataType::Decimal128(10, 2),
-            NumericCastMode::Fail,
-        )?;
+        let (out, overflow) = cast(&doubles, &DataType::Decimal128(10, 2), SparkCastMode::Fail)?;
         let out = out.as_primitive::<Decimal128Type>();
         assert_eq!(out.value(0), 101);
         assert!(out.is_null(1));
         assert_eq!(overflow, Some(2));
         assert_eq!(out.value(3), 30);
         let floats: ArrayRef = Arc::new(Float32Array::from(vec![1.1_f32]));
-        let (out, _) = cast(
-            &floats,
-            &DataType::Decimal128(38, 18),
-            NumericCastMode::Fail,
-        )?;
+        let (out, _) = cast(&floats, &DataType::Decimal128(38, 18), SparkCastMode::Fail)?;
         assert_eq!(
             out.as_primitive::<Decimal128Type>().value(0),
             1_100_000_023_841_858_000

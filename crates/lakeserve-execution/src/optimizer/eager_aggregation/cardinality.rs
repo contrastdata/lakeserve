@@ -12,6 +12,7 @@ use std::sync::Arc;
 use datafusion::common::{Column, JoinType, ScalarValue};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{BinaryExpr, Expr, Join, LogicalPlan, Operator};
+use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
 
 use super::{FILTERED_SHARE, kept_rows, source_frequent_values, source_statistics};
 
@@ -450,7 +451,7 @@ fn strip_cast(expr: &Expr) -> Option<&Column> {
         Expr::Column(column) => Some(column),
         Expr::Cast(cast) => strip_cast(&cast.expr),
         Expr::TryCast(cast) => strip_cast(&cast.expr),
-        _ => None,
+        expr => strip_cast(SparkStringCast::input_of(expr)?),
     }
 }
 

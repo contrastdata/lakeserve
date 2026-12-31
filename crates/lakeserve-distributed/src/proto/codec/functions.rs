@@ -294,8 +294,8 @@ impl RemoteExecutionCodec {
             name if let Some(cast) = SparkStringCast::from_name(name) => {
                 Ok(Arc::new(ScalarUDF::from(cast)))
             }
-            "spark_legacy_nested_cast" => {
-                Ok(Arc::new(ScalarUDF::from(SparkLegacyNestedCast::new())))
+            name if let Some(cast) = SparkNestedCast::from_name(name) => {
+                Ok(Arc::new(ScalarUDF::from(cast)))
             }
             "spark_numeric_cast" => Ok(Arc::new(SparkNumericCast::udf())),
             "spark_string_to_decimal" => Ok(Arc::new(ScalarUDF::from(SparkStringToDecimal::new()))),
@@ -633,7 +633,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkArrayCompact>()
             || node_inner.is::<SparkStringCast>()
             || node_inner.is::<SparkStringToDecimal>()
-            || node_inner.is::<SparkLegacyNestedCast>()
+            || node_inner.is::<SparkNestedCast>()
             || node_inner.is::<SparkNumericCast>()
             || node_inner.is::<TupleSketchFunction>()
             || node_inner.is::<VectorCosineSimilarity>()

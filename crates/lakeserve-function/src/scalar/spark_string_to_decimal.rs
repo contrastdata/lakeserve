@@ -14,6 +14,8 @@ use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_
 use datafusion_common::{Result, ScalarValue, exec_datafusion_err, exec_err, plan_err};
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility};
 
+use crate::scalar::spark_string_cast::invalid_input;
+
 /// `spark_string_to_decimal(value, NULL of the target type, fail_on_error)`.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkStringToDecimal {
@@ -196,10 +198,8 @@ fn convert<'a, T: DecimalType>(
             };
             let Some(number) = parse(value, &mut digits) else {
                 if fail_on_error {
-                    let sql_value = value.replace('\\', "\\\\").replace('\'', "\\'");
-                    return Err(exec_datafusion_err!(
-                        "[CAST_INVALID_INPUT] The value '{sql_value}' of the type \"STRING\" cannot be cast to \"DECIMAL({precision},{scale})\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
-                    ));
+                    let target = format!("DECIMAL({precision},{scale})");
+                    return Err(invalid_input(value, &target));
                 }
                 return Ok(None);
             };

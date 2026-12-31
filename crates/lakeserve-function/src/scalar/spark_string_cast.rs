@@ -1,5 +1,5 @@
-//! Spark's casts of strings to numbers and BOOLEAN without ANSI mode, where a string that does not
-//! convert is NULL.
+//! Spark's casts of strings to numbers and BOOLEAN. They take other strings than Arrow's do: `4d` is
+//! a number, `on` is not a BOOLEAN.
 //! <https://github.com/apache/spark/blob/v4.1.1/sql/catalyst/src/main/scala/org/apache/spark/sql/catalyst/expressions/Cast.scala>
 
 use std::str::FromStr;
@@ -14,62 +14,92 @@ use datafusion::arrow::datatypes::{
     ArrowNativeTypeOp, ArrowPrimitiveType, DataType, Field, FieldRef, Float32Type, Float64Type,
     Int8Type, Int16Type, Int32Type, Int64Type,
 };
-use datafusion_common::{Result, internal_err};
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion_common::{DataFusionError, Result, exec_datafusion_err, internal_err};
 use datafusion_expr::{
-    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use lakeserve_common::utils::string::spark_trim_all;
 use num::Float;
 
 use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
 use crate::functions_utils::make_scalar_function;
+use crate::scalar::spark_cast_mode::SparkCastMode;
 
-/// The types that [`SparkStringCast`] casts to, with the name of the function for each.
-const TARGETS: [(DataType, &str); 7] = [
-    (DataType::Boolean, "spark_cast_string_to_boolean"),
-    (DataType::Int8, "spark_cast_string_to_int8"),
-    (DataType::Int16, "spark_cast_string_to_int16"),
-    (DataType::Int32, "spark_cast_string_to_int32"),
-    (DataType::Int64, "spark_cast_string_to_int64"),
-    (DataType::Float32, "spark_cast_string_to_float32"),
-    (DataType::Float64, "spark_cast_string_to_float64"),
+/// The types that [`SparkStringCast`] casts to, with the end of the function's name and Spark's name
+/// for each.
+const TARGETS: [(DataType, &str, &str); 7] = [
+    (DataType::Boolean, "boolean", "BOOLEAN"),
+    (DataType::Int8, "int8", "TINYINT"),
+    (DataType::Int16, "int16", "SMALLINT"),
+    (DataType::Int32, "int32", "INT"),
+    (DataType::Int64, "int64", "BIGINT"),
+    (DataType::Float32, "float32", "FLOAT"),
+    (DataType::Float64, "float64", "DOUBLE"),
 ];
 
+/// The modes of [`SparkStringCast`], with the start of the function's name for each.
+const MODES: [(SparkCastMode, &str); 3] = [
+    (SparkCastMode::Legacy, "spark_cast_string_to_"),
+    (SparkCastMode::Fail, "spark_ansi_cast_string_to_"),
+    (SparkCastMode::Null, "spark_try_cast_string_to_"),
+];
+
+/// The cast of a string to one type in one mode. Its name tells both, so that the name is all it
+/// takes to send the function to a worker.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkStringCast {
     signature: Signature,
     target: DataType,
-    name: &'static str,
+    mode: SparkCastMode,
+    name: String,
 }
 
 impl SparkStringCast {
-    /// The cast to `target`, if it is a type of [`TARGETS`].
-    pub fn try_new(target: &DataType) -> Option<Self> {
-        Self::find(|(data_type, _)| data_type == target)
+    /// The cast to `target` in `mode`, if it is a type of [`TARGETS`].
+    pub fn try_new(target: &DataType, mode: SparkCastMode) -> Option<Self> {
+        let is_target = |(data_type, ..): &&(DataType, &str, &str)| data_type == target;
+        let (_, suffix, _) = TARGETS.iter().find(is_target)?;
+        Some(Self::of(target.clone(), suffix, mode))
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::find(|(_, function)| *function == name)
+        MODES.into_iter().find_map(|(mode, prefix)| {
+            let suffix = name.strip_prefix(prefix)?;
+            let mut targets = TARGETS.into_iter();
+            let (target, ..) = targets.find(|(_, name, _)| *name == suffix)?;
+            Some(Self::of(target, suffix, mode))
+        })
     }
 
-    /// The cast to INT.
+    /// The cast to INT without ANSI mode.
     pub fn int32() -> Self {
-        Self::of(DataType::Int32, "spark_cast_string_to_int32")
+        Self::of(DataType::Int32, "int32", SparkCastMode::Legacy)
     }
 
-    /// The cast to DOUBLE.
+    /// The cast to DOUBLE without ANSI mode.
     pub fn float64() -> Self {
-        Self::of(DataType::Float64, "spark_cast_string_to_float64")
+        Self::of(DataType::Float64, "float64", SparkCastMode::Legacy)
     }
 
-    fn find(matches: impl Fn(&(DataType, &'static str)) -> bool) -> Option<Self> {
-        TARGETS
-            .into_iter()
-            .find(matches)
-            .map(|(target, name)| Self::of(target, name))
+    /// The string that `expr` casts, if it is a call of this function.
+    pub fn input_of(expr: &Expr) -> Option<&Expr> {
+        match expr {
+            Expr::ScalarFunction(call) if call.func.inner().is::<Self>() => call.args.first(),
+            _ => None,
+        }
     }
 
-    fn of(target: DataType, name: &'static str) -> Self {
+    /// [`Self::input_of`] for a physical expression.
+    pub fn physical_input_of(expr: &Arc<dyn PhysicalExpr>) -> Option<&Arc<dyn PhysicalExpr>> {
+        ScalarFunctionExpr::try_downcast_func::<Self>(expr.as_ref())?
+            .args()
+            .first()
+    }
+
+    fn of(target: DataType, suffix: &str, mode: SparkCastMode) -> Self {
+        let prefix = MODES.into_iter().find(|(other, _)| *other == mode);
+        let prefix = prefix.map_or("", |(_, prefix)| prefix);
         Self {
             signature: Signature::uniform(
                 1,
@@ -77,14 +107,15 @@ impl SparkStringCast {
                 Volatility::Immutable,
             ),
             target,
-            name,
+            mode,
+            name: format!("{prefix}{suffix}"),
         }
     }
 }
 
 impl ScalarUDFImpl for SparkStringCast {
     fn name(&self) -> &str {
-        self.name
+        &self.name
     }
 
     fn signature(&self) -> &Signature {
@@ -95,16 +126,22 @@ impl ScalarUDFImpl for SparkStringCast {
         Ok(self.target.clone())
     }
 
-    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(self.name, self.target.clone(), true)))
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let nullable = self.mode != SparkCastMode::Fail
+            || args.arg_fields.iter().any(|field| field.is_nullable());
+        Ok(Arc::new(Field::new(
+            &self.name,
+            self.target.clone(),
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let (name, target) = (self.name, self.target.clone());
+        let (name, target, mode) = (self.name.clone(), self.target.clone(), self.mode);
         make_scalar_function(
             move |args| match args {
-                [array] => cast_strings(array, name, &target),
-                _ => Err(invalid_arg_count_exec_err(name, (1, 1), args.len())),
+                [array] => cast_strings(array, &name, &target, mode),
+                _ => Err(invalid_arg_count_exec_err(&name, (1, 1), args.len())),
             },
             vec![],
         )(&args.args)
@@ -112,29 +149,63 @@ impl ScalarUDFImpl for SparkStringCast {
 }
 
 /// Casts strings to a type of [`TARGETS`] for the function `name`.
-pub(super) fn cast_strings(array: &ArrayRef, name: &str, target: &DataType) -> Result<ArrayRef> {
+pub(super) fn cast_strings(
+    array: &ArrayRef,
+    name: &str,
+    target: &DataType,
+    mode: SparkCastMode,
+) -> Result<ArrayRef> {
     match array.data_type() {
-        DataType::Utf8 => parse_all(array.as_string::<i32>(), target),
-        DataType::LargeUtf8 => parse_all(array.as_string::<i64>(), target),
-        DataType::Utf8View => parse_all(array.as_string_view(), target),
+        DataType::Utf8 => cast_all(array.as_string::<i32>(), target, mode),
+        DataType::LargeUtf8 => cast_all(array.as_string::<i64>(), target, mode),
+        DataType::Utf8View => cast_all(array.as_string_view(), target, mode),
         other => Err(unsupported_data_type_exec_err(name, "STRING", other)),
     }
+}
+
+fn cast_all<'a>(
+    strings: impl ArrayAccessor<Item = &'a str> + Copy,
+    target: &DataType,
+    mode: SparkCastMode,
+) -> Result<ArrayRef> {
+    let output = parse_all(strings, target, mode)?;
+    if mode == SparkCastMode::Fail
+        && output.null_count() > strings.null_count()
+        && let Some(row) =
+            (0..strings.len()).find(|&row| strings.is_valid(row) && output.is_null(row))
+    {
+        let mut targets = TARGETS.into_iter();
+        let name = targets.find_map(|(data_type, _, name)| (data_type == *target).then_some(name));
+        return Err(invalid_input(strings.value(row), name.unwrap_or_default()));
+    }
+    Ok(output)
+}
+
+/// Spark's error for a string that ANSI mode does not cast to its type `target`.
+pub(crate) fn invalid_input(value: &str, target: &str) -> DataFusionError {
+    let value = value.replace('\\', "\\\\").replace('\'', "\\'");
+    exec_datafusion_err!(
+        "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast to \"{target}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
+    )
 }
 
 fn parse_all<'a>(
     strings: impl ArrayAccessor<Item = &'a str>,
     target: &DataType,
+    mode: SparkCastMode,
 ) -> Result<ArrayRef> {
+    // Only without ANSI mode does an integer lose its fraction, for `try_cast` too.
+    let fraction = mode == SparkCastMode::Legacy;
     Ok(match target {
         DataType::Boolean => Arc::new(
             ArrayIter::new(strings)
                 .map(|value| value.and_then(parse_boolean))
                 .collect::<BooleanArray>(),
         ),
-        DataType::Int8 => numbers::<Int8Type>(strings, |_, value| parse_integer(value)),
-        DataType::Int16 => numbers::<Int16Type>(strings, |_, value| parse_integer(value)),
-        DataType::Int32 => numbers::<Int32Type>(strings, |_, value| parse_integer(value)),
-        DataType::Int64 => numbers::<Int64Type>(strings, |_, value| parse_integer(value)),
+        DataType::Int8 => numbers::<Int8Type>(strings, |_, value| parse_integer(value, fraction)),
+        DataType::Int16 => numbers::<Int16Type>(strings, |_, value| parse_integer(value, fraction)),
+        DataType::Int32 => numbers::<Int32Type>(strings, |_, value| parse_integer(value, fraction)),
+        DataType::Int64 => numbers::<Int64Type>(strings, |_, value| parse_integer(value, fraction)),
         DataType::Float32 => floats::<Float32Type>(strings)?,
         DataType::Float64 => floats::<Float64Type>(strings)?,
         other => return internal_err!("no cast from STRING to {other}"),
@@ -192,8 +263,9 @@ where
     }))
 }
 
-/// The integer in `value`, without the digits that follow a decimal point.
-fn parse_integer<T>(value: &str) -> Option<T>
+/// The integer in `value`, without the digits that follow a decimal point if it may have a
+/// `fraction`.
+fn parse_integer<T>(value: &str, fraction: bool) -> Option<T>
 where
     T: ArrowNativeTypeOp + Into<i64> + TryFrom<i64>,
 {
@@ -210,7 +282,7 @@ where
         match byte {
             // Another digit after more than a tenth of the greatest value is out of range.
             b'0'..=b'9' if result <= most / 10 => result = result * 10 + u64::from(byte - b'0'),
-            b'.' if digits[index + 1..].iter().all(u8::is_ascii_digit) => break,
+            b'.' if fraction && digits[index + 1..].iter().all(u8::is_ascii_digit) => break,
             _ => return None,
         }
     }
@@ -274,7 +346,9 @@ mod tests {
             ("+", None),
             ("+-7", None),
         ] {
-            assert_eq!(parse_integer::<i64>(value), expected, "{value:?}");
+            assert_eq!(parse_integer::<i64>(value, true), expected, "{value:?}");
+            let whole = expected.filter(|_| !value.contains('.'));
+            assert_eq!(parse_integer::<i64>(value, false), whole, "{value:?}");
         }
     }
 
@@ -291,7 +365,7 @@ mod tests {
             ("99999999999999999999999999999", None),
             ("99999x", None),
         ] {
-            assert_eq!(parse_integer::<i8>(value), expected, "{value:?}");
+            assert_eq!(parse_integer::<i8>(value, true), expected, "{value:?}");
         }
     }
 
@@ -329,7 +403,7 @@ mod tests {
             ),
         ] {
             let array: ArrayRef = Arc::new(StringArray::from(strings.clone()));
-            let output = cast_strings(&array, "test", &DataType::Float64)?;
+            let output = cast_strings(&array, "test", &DataType::Float64, SparkCastMode::Legacy)?;
             let bits = |value: Option<f64>| value.map(f64::to_bits);
             let output = output.as_primitive::<Float64Type>().iter().map(bits);
             assert!(output.eq(expected.into_iter().map(bits)), "{strings:?}");
@@ -358,30 +432,70 @@ mod tests {
             Arc::new(LargeStringArray::from(values.clone())) as ArrayRef,
             Arc::new(StringViewArray::from(values)) as ArrayRef,
         ];
-        for (target, name) in TARGETS {
+        for (target, name, _) in TARGETS {
             for input in &inputs {
-                let output = cast_strings(input, name, &target)?;
+                let output = cast_strings(input, name, &target, SparkCastMode::Legacy)?;
                 assert_eq!(output.data_type(), &target);
                 let fits = !matches!(target, DataType::Boolean | DataType::Int8);
                 let valid = (0..4).map(|row| output.is_valid(row)).collect::<Vec<_>>();
                 assert_eq!(valid, [true, false, fits, false], "{name}");
             }
-            let cast = SparkStringCast::from_name(name);
-            assert_eq!(cast, SparkStringCast::try_new(&target));
-            assert!(cast.is_some_and(|cast| cast.name() == name));
+            for (mode, _) in MODES {
+                let cast = SparkStringCast::try_new(&target, mode);
+                assert!(cast.is_some());
+                let name = cast.as_ref().map(ScalarUDFImpl::name).unwrap_or_default();
+                assert_eq!(SparkStringCast::from_name(name), cast);
+            }
         }
-        assert!(SparkStringCast::try_new(&DataType::Date32).is_none());
+        assert!(SparkStringCast::try_new(&DataType::Date32, SparkCastMode::Fail).is_none());
+        assert!(SparkStringCast::from_name("spark_cast_string_to_date32").is_none());
         Ok(())
     }
 
     #[test]
-    fn the_result_is_nullable_for_an_input_that_is_not() -> Result<()> {
-        let field = SparkStringCast::int32().return_field_from_args(ReturnFieldArgs {
-            arg_fields: &[Arc::new(Field::new("value", DataType::Utf8, false))],
-            scalar_arguments: &[None],
-        })?;
-        assert_eq!(field.data_type(), &DataType::Int32);
-        assert!(field.is_nullable());
+    fn ansi_mode_fails_for_the_first_string_that_does_not_convert() -> Result<()> {
+        let cast = |values: Vec<Option<&str>>, target: DataType, mode| {
+            let array: ArrayRef = Arc::new(StringArray::from(values));
+            cast_strings(&array, "test", &target, mode)
+        };
+        for (value, target, name) in [
+            ("on", DataType::Boolean, "BOOLEAN"),
+            ("300", DataType::Int8, "TINYINT"),
+            ("1.0", DataType::Int64, "BIGINT"),
+            ("4dd", DataType::Float32, "FLOAT"),
+            ("", DataType::Float64, "DOUBLE"),
+        ] {
+            let values = vec![None, Some("1"), Some(value), Some("x")];
+            let error = cast(values.clone(), target.clone(), SparkCastMode::Fail);
+            let message = format!(
+                "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast to \"{name}\" because it is malformed."
+            );
+            assert!(error.is_err_and(|error| error.to_string().contains(&message)));
+            let output = cast(values, target.clone(), SparkCastMode::Null)?;
+            assert_eq!(output.null_count(), 3, "{name}");
+            let output = cast(vec![None, Some(" 1 ")], target, SparkCastMode::Fail)?;
+            assert_eq!(output.null_count(), 1, "{name}");
+        }
+        let quoted = cast(vec![Some(r"a\it's")], DataType::Int32, SparkCastMode::Fail);
+        assert!(quoted.is_err_and(|error| error.to_string().contains(r"'a\\it\'s'")));
+        Ok(())
+    }
+
+    #[test]
+    fn only_ansi_mode_keeps_an_input_from_being_null() -> Result<()> {
+        for (mode, _) in MODES {
+            for nullable in [false, true] {
+                let Some(cast) = SparkStringCast::try_new(&DataType::Int32, mode) else {
+                    return internal_err!("no cast to INT");
+                };
+                let field = cast.return_field_from_args(ReturnFieldArgs {
+                    arg_fields: &[Arc::new(Field::new("value", DataType::Utf8, nullable))],
+                    scalar_arguments: &[None],
+                })?;
+                assert_eq!(field.data_type(), &DataType::Int32);
+                assert_eq!(field.is_nullable(), nullable || mode != SparkCastMode::Fail);
+            }
+        }
         Ok(())
     }
 }

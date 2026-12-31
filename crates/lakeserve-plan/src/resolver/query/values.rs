@@ -6,6 +6,7 @@ use datafusion_common::{DFSchema, DFSchemaRef};
 use datafusion_expr::expr::FieldMetadata;
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection, cast};
 use lakeserve_common::spec;
+use lakeserve_function::scalar::spark_string_cast::SparkStringCast;
 use lakeserve_logical_optimizer::type_coercion::cast_by_name;
 
 use crate::error::{PlanError, PlanResult};
@@ -123,12 +124,13 @@ impl PlanResolver<'_> {
         let mut nan_positions = HashSet::new();
         for value in values.iter() {
             value.iter().enumerate().for_each(|(idx, expr)| {
-                if let Expr::Cast(cast) = expr
-                    && let Expr::Literal(sv, _) = cast.expr.as_ref()
-                    && let Some(true) = sv
-                        .try_as_str()
-                        .flatten()
-                        .map(|s| s.to_uppercase() == "NAN" && cast.field.data_type().is_numeric())
+                let input = match expr {
+                    Expr::Cast(cast) => Some(cast.expr.as_ref()),
+                    expr => SparkStringCast::input_of(expr),
+                };
+                if let Some(Expr::Literal(sv, _)) = input
+                    && let Some(true) = sv.try_as_str().flatten().map(|s| s.to_uppercase() == "NAN")
+                    && expr.get_type(schema).is_ok_and(|to| to.is_numeric())
                 {
                     nan_positions.insert(idx);
                 }

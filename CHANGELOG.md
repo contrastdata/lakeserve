@@ -57,6 +57,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   struct as `CAST` writes them. `date` of a number is refused. The column is named after the argument,
   `x` and not `int(x)`, so that a query which refers to the old name needs an alias.
 
+- `CAST` and `try_cast` take the strings that Spark takes. `CAST('on' AS BOOLEAN)`, `'off'` and
+  `'tru'` fail, where they were a BOOLEAN before, and `try_cast` returns NULL for them. `'4d'` and
+  `'1.5f'` are a FLOAT or DOUBLE. The same holds in arrays, maps and structs. A string that does not
+  convert fails with Spark's `CAST_INVALID_INPUT` error, which names the string and the type.
+
 - An interval of days, hours or minutes that is cast to an integer or a DECIMAL is a number of those,
   as in Spark. `CAST(INTERVAL '26' HOUR AS INT)` is 26, and was 93600, the seconds.
 
@@ -205,7 +210,7 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   NULL, as in Spark: `CAST('x' AS BIGINT)` failed the query. An integer type takes `'1.9'` as 1, and a
   BOOLEAN no longer takes `'on'` or `'tru'`. The same holds in arrays, maps and structs, where dates,
   timestamps and numbers that do not fit now convert as elsewhere too, and for an `INSERT` with
-  `spark.sql.storeAssignmentPolicy = LEGACY`. ANSI mode, the default, has not changed.
+  `spark.sql.storeAssignmentPolicy = LEGACY`.
 
 - `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
   comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
