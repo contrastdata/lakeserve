@@ -328,6 +328,7 @@ maintained is set by its own `lakeserve.maintenance.*` properties.
 | `maintenance.enabled` | `false` | Whether the coordinator maintains the Iceberg tables that set `lakeserve.maintenance.enabled` to `true`: compaction of small files, delete clean-up, snapshot expiry and statistics. `lakeserve start` sets it. Workers never maintain tables. | Experimental |
 | `maintenance.catalogs` | `[]` | Catalogs whose maintained tables are maintained; each must be in `catalog.list`. Empty means every `iceberg_local` catalog. | Experimental |
 | `maintenance.concurrency` | `2` | Maintenance actions running at once over all tables; must be positive. A table runs one at a time. | Experimental |
+| `maintenance.startup_delay_secs` | `60` | Seconds a started server waits before it first looks at the maintained tables, so that maintenance does not compete with the first queries. A table whose small files slow or refuse inserts is looked at sooner. `0` looks at every table at once. | Experimental |
 | `maintenance.shutdown_grace_secs` | `5` | Seconds a stopping server waits for running actions, counted from the signal, before cancelling them. | Experimental |
 
 ## Telemetry

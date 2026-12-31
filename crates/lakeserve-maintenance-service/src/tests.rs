@@ -22,6 +22,7 @@ async fn a_slow_orphan_sweep_leaves_time_for_other_actions_after_it_finishes() {
         MaintenanceOptions {
             catalogs: vec![],
             concurrency: 1,
+            startup_delay: Duration::ZERO,
             shutdown_grace: Duration::ZERO,
         },
         Arc::new(Stalled(Notify::new())),
@@ -140,6 +141,7 @@ async fn pressure_schedules_only_its_maintained_table_in_an_allowed_catalog() {
         MaintenanceOptions {
             catalogs: vec!["local".into()],
             concurrency: 1,
+            startup_delay: Duration::ZERO,
             shutdown_grace: Duration::ZERO,
         },
         Arc::new(Stalled(Notify::new())),
@@ -277,6 +279,7 @@ async fn shutdown_interrupts_stalled_discovery() {
         MaintenanceOptions {
             catalogs: vec![],
             concurrency: 1,
+            startup_delay: Duration::ZERO,
             shutdown_grace: Duration::ZERO,
         },
         sessions.clone(),
@@ -309,6 +312,7 @@ async fn a_large_catalog_does_not_start_every_metadata_read_at_once() {
         MaintenanceOptions {
             catalogs: vec![],
             concurrency: 2,
+            startup_delay: Duration::ZERO,
             shutdown_grace: Duration::ZERO,
         },
         sessions.clone(),
