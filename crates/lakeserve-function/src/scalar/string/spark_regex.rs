@@ -1,5 +1,6 @@
 mod token;
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
@@ -287,6 +288,7 @@ fn no_terminators(values: &StringViewArray, views: &[u128]) -> bool {
             .is_some_and(|bytes| !possible_terminator(bytes))
 }
 
+#[derive(Clone)]
 enum Extraction {
     /// The original pattern already ends in `.*$`.
     Original,
@@ -305,6 +307,51 @@ fn extraction(args: &[ColumnarValue]) -> Result<Option<Extraction>> {
     else {
         return Ok(None);
     };
+    if !pattern.ends_with(".*$") && !pattern.ends_with(r"\z") {
+        return Ok(None);
+    }
+
+    // Both matchers reuse compiled patterns across batches. The check that
+    // lets us use the faster one also parses the pattern, and depends only on
+    // its text once the replacement is known to be $1. Check each batch for
+    // line terminators as usual.
+    const RECENT_PATTERNS: usize = 8;
+    const MAX_BYTES: usize = 4096;
+    thread_local! {
+        static RECENT: RefCell<Vec<(String, Extraction)>> = const { RefCell::new(Vec::new()) };
+    }
+    if pattern.len() > MAX_BYTES {
+        return check_extraction(pattern);
+    }
+    if let Some(hit) = RECENT.with_borrow(|recent| {
+        recent
+            .iter()
+            .rev()
+            .find(|(key, _)| key == pattern)
+            .map(|(_, value)| value.clone())
+    }) {
+        return Ok(Some(hit));
+    }
+    let Some(extract) = check_extraction(pattern)? else {
+        return Ok(None);
+    };
+    // A translated pattern can be much longer than the original.
+    let len = match &extract {
+        Extraction::Original => 0,
+        Extraction::Exact(p) | Extraction::Guarded(p) => p.len(),
+    };
+    if len <= MAX_BYTES {
+        RECENT.with_borrow_mut(|recent| {
+            if recent.len() == RECENT_PATTERNS {
+                recent.remove(0);
+            }
+            recent.push((pattern.to_owned(), extract.clone()));
+        });
+    }
+    Ok(Some(extract))
+}
+
+fn check_extraction(pattern: &str) -> Result<Option<Extraction>> {
     if pattern.ends_with(r"\z") {
         return Ok(absolute_extract(pattern));
     }
@@ -702,6 +749,51 @@ mod tests {
             let nulls = run(ColumnarValue::Scalar(ScalarValue::Utf8(None)))?;
             assert_eq!(nulls.data_type(), scalar.data_type());
             assert_eq!(nulls.null_count(), values.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reusing_a_pattern_still_checks_the_replacement_and_each_input() -> Result<()> {
+        let replace = |text: &str, pattern: &str, replacement: &str| {
+            let values = strings(vec![Some(text), None]);
+            let actual = invoke(
+                SparkRegexKind::Replace,
+                vec![
+                    ColumnarValue::Array(Arc::clone(&values)),
+                    ColumnarValue::Scalar(ScalarValue::from(pattern)),
+                    ColumnarValue::Scalar(ScalarValue::from(replacement)),
+                ],
+            )?
+            .into_array(2)?;
+            let expected = evaluate(
+                SparkRegexKind::Replace,
+                &[
+                    values,
+                    strings(vec![Some(pattern)]),
+                    strings(vec![Some(replacement)]),
+                ],
+            )?;
+            assert_eq!(
+                actual.as_ref(),
+                expected.as_ref(),
+                "{pattern} {replacement}"
+            );
+            Ok::<_, datafusion_common::DataFusionError>(())
+        };
+        for pattern in [
+            r"^id=([^;]+);.*$",
+            r"^id=([^;]+);.*\z",
+            r"^id=([^;]+);[^\n]*\z",
+        ] {
+            replace("id=1;tail", pattern, "$1")?;
+            replace("id=雪;tail\r", pattern, "$1")?;
+            replace("id=2;tail", pattern, "value=$1")?;
+            replace("id=3;tail", pattern, "$1")?;
+            for i in 0..10 {
+                replace(&format!("{i}=f;"), &format!("^{i}=([^;]+);.*$"), "$1")?;
+            }
+            replace("id=4;tail\n", pattern, "$1")?;
         }
         Ok(())
     }
