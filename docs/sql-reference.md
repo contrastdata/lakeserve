@@ -117,6 +117,7 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `SET -v` | Not implemented | Listing every setting with its meaning. |
 | `RESET`, `RESET key` | Stable | |
 | `DECLARE VARIABLE`, `SET VAR`, `DROP TEMPORARY VARIABLE` | Stable | Variables of the session, with a type and a default. Columns and aliases hide them; `session.name` always means the variable. A persistent view cannot read them. |
+| `EXECUTE IMMEDIATE` | Stable | A statement as a constant string, with `USING` for its parameters and `INTO` for variables that take its row. Not nested. |
 | `USE database`, `USE DATABASE` | Stable | |
 | `USE CATALOG`, `SET CATALOG` | Experimental | |
 | `CACHE TABLE`, `UNCACHE TABLE`, `CLEAR CACHE` | Stable | Accepted for tables and views that exist, without an effect on reads: the server decides what it holds in memory. `CACHE TABLE name AS query` creates a temporary view. `spark.catalog.isCached` tells what the session asked for. |
@@ -146,7 +147,6 @@ These Spark statements fail with a syntax error:
 - `CREATE FUNCTION` (see above).
 - `ADD`/`LIST FILE`, `JAR` and `ARCHIVE`.
 - `MSCK REPAIR TABLE`, and `SHOW PARTITIONS`.
-- `EXECUTE IMMEDIATE`.
 - `INSERT WITH SCHEMA EVOLUTION`, `INSERT ... REPLACE ON` and `REPLACE USING`.
 - Change queries (`CHANGES FROM VERSION ...`).
 

@@ -982,6 +982,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `try_parse_json` returns NULL, and `parse_json` fails, for text that continues a number or a word,
   such as `1.2.3`, `1,2` or `truex`, as in Spark. It read the part before that.
 
+- `EXECUTE IMMEDIATE`, which runs a statement given as a string or a variable, with values for its
+  parameters after `USING` and variables for its row after `INTO`. It was a syntax error.
+
 - `ALTER VIEW` with `AS` a query, `RENAME TO`, `SET TBLPROPERTIES` and `UNSET TBLPROPERTIES`. It was
   rejected as not implemented.
 

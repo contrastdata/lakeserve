@@ -18,16 +18,16 @@ use crate::ast::keywords::{
     Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collation, Collection, Column,
     Columns, Comment, Compute, Constraint, Cost, Create, Current, Data, Database, Databases,
     Dbproperties, Declare, Default, Defined, Delete, Delimited, Desc, Describe, Directory,
-    Distributed, Drop, Escaped, Evolution, Exists, Explain, Extended, External, Fields, Fileformat,
-    First, For, Format, Formatted, From, Function, Functions, Generated, Global, Identity, If, In,
-    Increment, Index, Indexes, Inpath, Inputformat, Insert, Interval, Into, Is, Items, Keys, Lazy,
-    Like, Limit, Lines, Load, Local, Location, Map, Matched, Materialize, Merge, Name, Namespace,
-    Namespaces, Noscan, Not, Null, On, Options, Or, Outputformat, Overwrite, Partition,
-    Partitioned, Partitions, Properties, Purge, Recover, Refresh, Rename, Replace, Reset, Restrict,
-    Row, Schema, Schemas, Serde, Serdeproperties, Set, Show, Sorted, Source, Start, Statistics,
-    Stored, System, Table, Tables, Target, Tblproperties, Temp, Temporary, Terminated, Then, Time,
-    To, Truncate, Type, Uncache, Unset, Update, Use, User, Using, Values, Var, Variable, Verbose,
-    Verify, View, Views, When, With, Zone,
+    Distributed, Drop, Escaped, Evolution, Execute, Exists, Explain, Extended, External, Fields,
+    Fileformat, First, For, Format, Formatted, From, Function, Functions, Generated, Global,
+    Identity, If, Immediate, In, Increment, Index, Indexes, Inpath, Inputformat, Insert, Interval,
+    Into, Is, Items, Keys, Lazy, Like, Limit, Lines, Load, Local, Location, Map, Matched,
+    Materialize, Merge, Name, Namespace, Namespaces, Noscan, Not, Null, On, Options, Or,
+    Outputformat, Overwrite, Partition, Partitioned, Partitions, Properties, Purge, Recover,
+    Refresh, Rename, Replace, Reset, Restrict, Row, Schema, Schemas, Serde, Serdeproperties, Set,
+    Show, Sorted, Source, Start, Statistics, Stored, System, Table, Tables, Target, Tblproperties,
+    Temp, Temporary, Terminated, Then, Time, To, Truncate, Type, Uncache, Unset, Update, Use, User,
+    Using, Values, Var, Variable, Verbose, Verify, View, Views, When, With, Zone,
 };
 use crate::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use crate::ast::operator::{
@@ -37,7 +37,7 @@ use crate::ast::operator::{
     RightParenthesis, Semicolon, Slash, Spaceship, Tilde, TripleGreaterThan, VerticalBar,
 };
 use crate::ast::query::{
-    AliasClause, FromFirstBody, IdentList, Query, QueryModifier, WhereClause, WithClause,
+    AliasClause, FromFirstBody, IdentList, NamedExpr, Query, QueryModifier, WhereClause, WithClause,
 };
 use crate::ast::source::SourceQuery;
 use crate::combinator::{boxed, compose, sequence, unit};
@@ -430,6 +430,18 @@ pub enum Statement {
         set: (Set, Time, Zone),
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
         timezone: TimeZoneValue,
+    },
+    /// `EXECUTE IMMEDIATE statement [INTO a, b] [USING value [AS name], ...]`
+    ExecuteImmediate {
+        execute: Execute,
+        immediate: Immediate,
+        #[parser(function = |(_, _, e, _), _| e)]
+        statement: Expr,
+        into: Option<(Into, Sequence<ObjectName, Comma>)>,
+        #[parser(function = |(_, _, e, _), o| unit(o).then(
+            sequence(compose((e, unit(o)), o), unit(o))
+        ).or_not())]
+        using: Option<(Using, Sequence<NamedExpr, Comma>)>,
     },
     /// `DECLARE [OR REPLACE] [VARIABLE] a, b [type] [DEFAULT value]`
     DeclareVariables {

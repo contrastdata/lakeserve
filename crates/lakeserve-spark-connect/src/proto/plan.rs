@@ -577,7 +577,11 @@ impl RelationNode {
                     }
                     spec::Plan::Command(command) => {
                         if !positional_arguments.is_empty() || !named_arguments.is_empty() {
-                            Err(SparkError::invalid("command with parameters"))
+                            Ok(RelationNode::Command(spec::CommandNode::WithParameters {
+                                input: Box::new(command),
+                                positional_arguments,
+                                named_arguments,
+                            }))
                         } else {
                             Ok(RelationNode::Command(command.node))
                         }

@@ -1,10 +1,9 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::catalog::MemTable;
 use datafusion_common::float_semantics::canonicalize_batch_nans;
-use datafusion_common::{DFSchema, DFSchemaRef, ParamValues, ScalarValue};
-use datafusion_expr::{EmptyRelation, Expr, Extension, LogicalPlan, UNNAMED_TABLE};
+use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
+use datafusion_expr::{EmptyRelation, Expr, Extension, LogicalPlan, UNNAMED_TABLE, lit};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::array::record_batch::{
     cast_record_batch_positionally, read_record_batches,
@@ -16,7 +15,8 @@ use log::warn;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
-use crate::resolver::state::PlanResolverState;
+use crate::resolver::expression::NamedExpr;
+use crate::resolver::state::{Parameters, PlanResolverState};
 
 impl PlanResolver<'_> {
     /// Resolves a query plan that produces an empty relation.
@@ -60,52 +60,47 @@ impl PlanResolver<'_> {
         named: Vec<(String, spec::Expr)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        let evaluator = LiteralEvaluator::new();
-        let schema = Arc::new(DFSchema::empty());
-        // Evaluate named arguments eagerly so that IDENTIFIER(:col) expressions
-        // inside the query body can substitute their placeholder values at plan-resolution
-        // time (before `with_param_values` is applied to the resolved plan).
-        let named_params = {
-            let mut params = HashMap::new();
-            for (name, arg) in named {
-                let expr = self.resolve_expression(arg, &schema, state).await?;
-                let param = evaluator
-                    .evaluate(&expr)
-                    .map_err(|e| PlanError::invalid(e.to_string()))?;
-                params.insert(name, param);
-            }
-            params
-        };
-        // Evaluate positional arguments eagerly for the same reason.
-        let positional_params = {
-            let mut params = vec![];
-            for arg in positional {
-                let expr = self.resolve_expression(arg, &schema, state).await?;
-                let param = evaluator
-                    .evaluate(&expr)
-                    .map_err(|e| PlanError::invalid(e.to_string()))?;
-                params.push(param);
-            }
-            params
-        };
-        // Enter a scope that makes both named and positional parameter values
-        // available for IDENTIFIER clause evaluation inside the query body.
-        let mut scope =
-            state.enter_param_values_scope(named_params.clone(), positional_params.clone());
-        let state = scope.state();
-        let input = self
-            .resolve_query_plan_with_hidden_fields(input, state)
-            .await?;
-        let input = if !positional_params.is_empty() {
-            input.with_param_values(ParamValues::from(positional_params))?
-        } else {
-            input
-        };
-        if !named_params.is_empty() {
-            Ok(input.with_param_values(ParamValues::from(named_params))?)
-        } else {
-            Ok(input)
+        let parameters = self.evaluate_parameters(positional, named, state).await?;
+        let mut scope = state.enter_parameters_scope(parameters);
+        self.resolve_query_plan_with_hidden_fields(input, scope.state())
+            .await
+    }
+
+    /// The values of the parameters of a statement, which cannot read columns.
+    pub(in crate::resolver) async fn evaluate_parameters(
+        &self,
+        positional: Vec<spec::Expr>,
+        named: Vec<(String, spec::Expr)>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Parameters> {
+        let mut parameters = Parameters::default();
+        for argument in positional {
+            let value = self.evaluate_parameter(argument, state).await?;
+            parameters.positional.push(value);
         }
+        for (name, argument) in named {
+            let value = self.evaluate_parameter(argument, state).await?;
+            parameters.named.insert(name, value);
+        }
+        Ok(parameters)
+    }
+
+    async fn evaluate_parameter(
+        &self,
+        argument: spec::Expr,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<NamedExpr> {
+        let schema = Arc::new(DFSchema::empty());
+        let named = self
+            .resolve_named_expression(argument, &schema, state)
+            .await?;
+        let value = LiteralEvaluator::new()
+            .evaluate(&named.expr)
+            .map_err(|e| PlanError::invalid(e.to_string()))?;
+        Ok(NamedExpr {
+            expr: lit(value),
+            ..named
+        })
     }
 
     pub(super) async fn resolve_query_local_relation(

@@ -58,6 +58,7 @@ mod tests {
 
     mod described_queries;
     mod empty_inputs;
+    mod execute_immediate;
     mod expire_snapshots;
     mod file_counts;
     mod file_ordering;
@@ -113,6 +114,7 @@ mod tests {
 
     mod row_samples;
     mod server_plans;
+
     mod session_variables;
     mod sf100;
     mod sliding_aggregates;

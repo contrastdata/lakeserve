@@ -1276,6 +1276,11 @@ impl Shape {
             | C::DropTemporaryView { .. }
             | C::RegisterFunction { .. }
             | C::RegisterTableFunction { .. } => Shape::Command,
+            C::ExecuteImmediate {
+                variables: None, ..
+            } => Shape::Listing,
+            C::ExecuteImmediate { .. } => Shape::Command,
+            C::WithParameters { input, .. } => Shape::of_command(input.node),
             C::ShowIndexes { extended, .. } => Shape::Indexes { extended },
             C::MaterializeIndex { .. } => Shape::Write(WriteKind::MaterializeIndex),
             C::CallProcedure { procedure, .. }

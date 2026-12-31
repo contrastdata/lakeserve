@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use datafusion_common::arrow::datatypes::{Field, FieldRef};
-use datafusion_common::{DFSchema, DFSchemaRef, HashMap, HashSet, ScalarValue, TableReference};
+use datafusion_common::{DFSchema, DFSchemaRef, HashMap, HashSet, TableReference};
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::TableStatus;
@@ -145,11 +145,8 @@ pub(super) struct PlanResolverState {
     config: PlanResolverStateConfig,
     /// What a name of a session variable stands for.
     pub(super) session_variables: SessionVariableUse,
-    /// Named parameter values available while resolving a `WithParameters` query node.
-    /// These provide placeholder types and support early `IDENTIFIER` evaluation.
-    param_values: std::collections::HashMap<String, ScalarValue>,
-    /// Positional parameter values available alongside `param_values`.
-    positional_param_values: Vec<ScalarValue>,
+    /// The parameters of the statement, which stand for their values wherever it has their markers.
+    parameters: Parameters,
     /// Stack of in-scope lambda parameter frames (innermost last).
     /// Each frame holds the declared parameter names of one enclosing lambda
     /// function, along with the parameter field when the enclosing
@@ -230,8 +227,7 @@ impl PlanResolverState {
             subquery_references: HashMap::new(),
             config: PlanResolverStateConfig::default(),
             session_variables: SessionVariableUse::default(),
-            param_values: std::collections::HashMap::new(),
-            positional_param_values: Vec::new(),
+            parameters: Parameters::default(),
             lambda_param_scopes: Vec::new(),
             windows: std::collections::HashMap::new(),
             written_groupings: HashMap::new(),
@@ -715,14 +711,13 @@ impl PlanResolverState {
         &mut self.config
     }
 
-    /// Returns the named parameter value for the given name, if any.
-    pub fn get_param_value(&self, name: &str) -> Option<&ScalarValue> {
-        self.param_values.get(name)
-    }
-
-    /// Returns the positional parameter value at the given 0-based index, if any.
-    pub fn get_positional_param_value(&self, index: usize) -> Option<&ScalarValue> {
-        self.positional_param_values.get(index)
+    /// The value of the parameter of a marker such as `:name` or `$1`.
+    pub fn get_parameter(&self, marker: &str) -> Option<&NamedExpr> {
+        let name = marker.get(1..)?;
+        self.parameters.named.get(name).or_else(|| {
+            let position = name.parse::<usize>().ok()?;
+            self.parameters.positional.get(position.checked_sub(1)?)
+        })
     }
 
     /// Enters a scope where the given lambda function parameters are in scope.
@@ -750,50 +745,38 @@ impl PlanResolverState {
         !self.lambda_param_scopes.is_empty()
     }
 
-    /// Enters a scope where named and positional parameter values are set.
-    /// The previous parameter values are restored when the scope is dropped.
-    pub fn enter_param_values_scope(
-        &mut self,
-        named: std::collections::HashMap<String, ScalarValue>,
-        positional: Vec<ScalarValue>,
-    ) -> ParamValuesScope<'_> {
-        ParamValuesScope::new(self, named, positional)
-    }
-}
-
-/// Scope for parameter values used by IDENTIFIER clause evaluation.
-pub(crate) struct ParamValuesScope<'a> {
-    state: &'a mut PlanResolverState,
-    previous_param_values: std::collections::HashMap<String, ScalarValue>,
-    previous_positional_param_values: Vec<ScalarValue>,
-}
-
-impl<'a> ParamValuesScope<'a> {
-    fn new(
-        state: &'a mut PlanResolverState,
-        named: std::collections::HashMap<String, ScalarValue>,
-        positional: Vec<ScalarValue>,
-    ) -> Self {
-        let previous_param_values = std::mem::replace(&mut state.param_values, named);
-        let previous_positional_param_values =
-            std::mem::replace(&mut state.positional_param_values, positional);
-        Self {
-            state,
-            previous_param_values,
-            previous_positional_param_values,
+    /// Enters a scope of a statement with parameters.
+    /// The previous parameters are restored when the scope is dropped.
+    pub fn enter_parameters_scope(&mut self, parameters: Parameters) -> ParametersScope<'_> {
+        let previous = std::mem::replace(&mut self.parameters, parameters);
+        ParametersScope {
+            state: self,
+            previous,
         }
     }
+}
 
+/// The values of the parameters of a statement, all of them literals.
+#[derive(Debug, Default)]
+pub(crate) struct Parameters {
+    pub(crate) positional: Vec<NamedExpr>,
+    pub(crate) named: HashMap<String, NamedExpr>,
+}
+
+pub(crate) struct ParametersScope<'a> {
+    state: &'a mut PlanResolverState,
+    previous: Parameters,
+}
+
+impl ParametersScope<'_> {
     pub(crate) fn state(&mut self) -> &mut PlanResolverState {
         self.state
     }
 }
 
-impl Drop for ParamValuesScope<'_> {
+impl Drop for ParametersScope<'_> {
     fn drop(&mut self) {
-        self.state.param_values = std::mem::take(&mut self.previous_param_values);
-        self.state.positional_param_values =
-            std::mem::take(&mut self.previous_positional_param_values);
+        self.state.parameters = std::mem::take(&mut self.previous);
     }
 }
 

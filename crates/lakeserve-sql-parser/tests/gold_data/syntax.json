@@ -5531,6 +5531,14 @@
               }
             },
             {
+              "name": "Keyword(Execute)",
+              "node": {
+                "terminal": {
+                  "keyword": "EXECUTE"
+                }
+              }
+            },
+            {
               "name": "Keyword(Exists)",
               "node": {
                 "terminal": {
@@ -5823,6 +5831,14 @@
               "node": {
                 "terminal": {
                   "keyword": "ILIKE"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Immediate)",
+              "node": {
+                "terminal": {
+                  "keyword": "IMMEDIATE"
                 }
               }
             },
@@ -9047,6 +9063,14 @@
               }
             },
             {
+              "name": "Option(Tuple(Keyword(Into), Sequence(ObjectName, Operator(Comma))))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Into), Sequence(ObjectName, Operator(Comma)))"
+                }
+              }
+            },
+            {
               "name": "Option(Tuple(Keyword(Like), ObjectName))",
               "node": {
                 "optional": {
@@ -9155,6 +9179,14 @@
               "node": {
                 "optional": {
                   "nonTerminal": "Tuple(Keyword(Using), Option(Identifier))"
+                }
+              }
+            },
+            {
+              "name": "Option(Tuple(Keyword(Using), Sequence(NamedExpr, Operator(Comma))))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Tuple(Keyword(Using), Sequence(NamedExpr, Operator(Comma)))"
                 }
               }
             },
@@ -12193,6 +12225,25 @@
                   {
                     "sequence": [
                       {
+                        "nonTerminal": "Keyword(Execute)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Immediate)"
+                      },
+                      {
+                        "nonTerminal": "Expression"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(Into), Sequence(ObjectName, Operator(Comma))))"
+                      },
+                      {
+                        "nonTerminal": "Option(Tuple(Keyword(Using), Sequence(NamedExpr, Operator(Comma))))"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "Keyword(Declare)"
                       },
                       {
@@ -13698,6 +13749,19 @@
               }
             },
             {
+              "name": "Tuple(Keyword(Into), Sequence(ObjectName, Operator(Comma)))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Into)"
+                  },
+                  {
+                    "nonTerminal": "Sequence(ObjectName, Operator(Comma))"
+                  }
+                ]
+              }
+            },
+            {
               "name": "Tuple(Keyword(Lateral), Keyword(View))",
               "node": {
                 "sequence": [
@@ -14046,6 +14110,19 @@
                   },
                   {
                     "nonTerminal": "Option(Identifier)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "Tuple(Keyword(Using), Sequence(NamedExpr, Operator(Comma)))",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(Using)"
+                  },
+                  {
+                    "nonTerminal": "Sequence(NamedExpr, Operator(Comma))"
                   }
                 ]
               }

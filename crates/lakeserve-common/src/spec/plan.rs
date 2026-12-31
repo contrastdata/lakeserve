@@ -641,6 +641,20 @@ pub enum CommandNode {
         value: String,
     },
     /// `DECLARE VARIABLE`: variables of the session, each with the value and the default `default`.
+    /// Runs the statement that `statement` is the text of. Its row goes to the variables, if there are
+    /// any.
+    ExecuteImmediate {
+        statement: Expr,
+        variables: Option<Vec<ObjectName>>,
+        /// The values of the parameters, those with a name as [`Expr::Alias`].
+        arguments: Vec<Expr>,
+    },
+    /// A command whose expressions have parameters, like [`QueryNode::WithParameters`].
+    WithParameters {
+        input: Box<CommandPlan>,
+        positional_arguments: Vec<Expr>,
+        named_arguments: Vec<(String, Expr)>,
+    },
     DeclareSessionVariables {
         names: Vec<ObjectName>,
         replace: bool,

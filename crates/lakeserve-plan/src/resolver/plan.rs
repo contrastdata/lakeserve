@@ -92,6 +92,37 @@ impl PlanResolver<'_> {
                 let fields = Some(Self::get_field_names(plan.schema(), state)?);
                 Ok(NamedPlan { plan, fields })
             }
+            spec::Plan::Command(spec::CommandPlan {
+                node:
+                    spec::CommandNode::ExecuteImmediate {
+                        statement,
+                        variables,
+                        arguments,
+                    },
+                ..
+            }) => {
+                let plan = self
+                    .statement_to_execute(statement, variables, arguments, state)
+                    .await?;
+                Box::pin(self.resolve_plan_to_run(plan, state)).await
+            }
+            spec::Plan::Command(spec::CommandPlan {
+                node:
+                    spec::CommandNode::WithParameters {
+                        input,
+                        positional_arguments,
+                        named_arguments,
+                    },
+                ..
+            }) => {
+                Self::check_command_with_parameters(&input.node)?;
+                let parameters = self
+                    .evaluate_parameters(positional_arguments, named_arguments, state)
+                    .await?;
+                let mut scope = state.enter_parameters_scope(parameters);
+                let plan = spec::Plan::Command(*input);
+                Box::pin(self.resolve_plan_to_run(plan, scope.state())).await
+            }
             spec::Plan::Command(command) => {
                 let plan = self.resolve_command_plan(command, state).await?;
                 let plan = Self::preserve_order_sensitive_aggregate_sorts(plan)?;

@@ -8,12 +8,16 @@ use lakeserve_common::utils::datetime::{
     MAX_TIME_ZONE_OFFSET_MICROS, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_SECOND,
     get_system_timezone,
 };
-use lakeserve_sql_parser::ast::expression::{BooleanLiteral, Expr, IntervalExpr, OrderDirection};
+use lakeserve_sql_parser::ast::expression::{
+    AtomExpr, BooleanLiteral, Expr, IntervalExpr, OrderDirection,
+};
 use lakeserve_sql_parser::ast::identifier::{Ident, ObjectName};
 use lakeserve_sql_parser::ast::keywords::{By, Cascade, Exists, If, Into, Name, Not, Overwrite};
 use lakeserve_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use lakeserve_sql_parser::ast::operator::{Minus, Plus};
-use lakeserve_sql_parser::ast::query::{IdentList, Query, QueryBody, QueryTerm, WhereClause};
+use lakeserve_sql_parser::ast::query::{
+    IdentList, NamedExpr, Query, QueryBody, QueryTerm, WhereClause,
+};
 use lakeserve_sql_parser::ast::source::SourceQuery;
 use lakeserve_sql_parser::ast::statement::{
     AlterColumnOperation, AlterDatabaseOperation, AlterTableOperation, AlterViewOperation,
@@ -44,7 +48,7 @@ use crate::expression::{
 };
 use crate::literal::interval::{IntervalValue, from_ast_signed_interval, multi_unit_interval_days};
 use crate::literal::utils::Signed;
-use crate::query::{from_ast_query, from_ast_with_clause};
+use crate::query::{from_ast_named_expression, from_ast_query, from_ast_with_clause};
 use crate::value::from_ast_string;
 
 fn from_ast_show_function_scope(scope: Option<ShowFunctionScope>) -> (bool, bool) {
@@ -1467,6 +1471,47 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
         }
         Statement::ClearCache { clear: _, cache: _ } => {
             let node = spec::CommandNode::ClearCache;
+            Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
+        }
+        Statement::ExecuteImmediate {
+            execute: _,
+            immediate: _,
+            statement,
+            into,
+            using,
+        } => {
+            let arguments = using.map(|(_, x)| x.into_items().collect::<Vec<_>>());
+            let arguments = match arguments.unwrap_or_default() {
+                // The arguments can be in parentheses.
+                arguments
+                    if matches!(
+                        arguments.as_slice(),
+                        [NamedExpr {
+                            expr: Expr::Atom(AtomExpr::Tuple(..)),
+                            alias: None
+                        }]
+                    ) =>
+                {
+                    arguments
+                        .into_iter()
+                        .flat_map(|argument| match argument.expr {
+                            Expr::Atom(AtomExpr::Tuple(_, x, _)) => x.into_items().collect(),
+                            _ => vec![],
+                        })
+                        .collect()
+                }
+                arguments => arguments,
+            };
+            let node = spec::CommandNode::ExecuteImmediate {
+                statement: from_ast_expression(statement)?,
+                variables: into
+                    .map(|(_, names)| names.into_items().map(from_ast_object_name).collect())
+                    .transpose()?,
+                arguments: arguments
+                    .into_iter()
+                    .map(from_ast_named_expression)
+                    .collect::<SqlResult<_>>()?,
+            };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
         Statement::DeclareVariables {

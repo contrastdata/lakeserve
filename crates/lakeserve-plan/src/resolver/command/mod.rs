@@ -21,6 +21,7 @@ mod catalog;
 mod checkpoint;
 mod delete;
 mod describe;
+mod execute_immediate;
 mod explain;
 mod function;
 mod insert;
@@ -421,6 +422,9 @@ impl PlanResolver<'_> {
             CommandNode::SetVariable { variable, value } => {
                 self.resolve_command_set_variable(variable, value).await
             }
+            CommandNode::ExecuteImmediate { .. } | CommandNode::WithParameters { .. } => Err(
+                PlanError::internal("a statement that runs another is resolved as that one"),
+            ),
             CommandNode::DeclareSessionVariables {
                 names,
                 replace,
