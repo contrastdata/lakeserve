@@ -1528,10 +1528,8 @@ mod tests {
                 assert!(futures::poll!(lead.as_mut().unwrap().next()).is_ready());
             }
             assert_eq!(lead.is_none(), case == 2);
-            let Poll::Ready(Some(Ok(held))) = futures::poll!(&mut next) else {
-                panic!("the first batch is held back");
-            };
-            assert_eq!(held, batch(&[2]));
+            let polled = futures::poll!(&mut next);
+            assert!(matches!(polled, Poll::Ready(Some(Ok(held))) if held == batch(&[2])));
             // And no batch after it.
             other_step.send(()).unwrap();
             let polled = futures::poll!(other.next());
