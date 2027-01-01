@@ -155,7 +155,7 @@
         }
       },
       "output": {
-        "failure": "different result: expected [\"FECA\"], got [\"EFBFBDEFBFBD\"]"
+        "success": "ok"
       }
     },
     {

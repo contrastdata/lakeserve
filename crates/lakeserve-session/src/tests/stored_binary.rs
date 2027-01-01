@@ -85,7 +85,7 @@ fn functions_of_binary() -> Result<()> {
 }
 
 #[test]
-fn strings_from_binary() -> Result<()> {
+fn reversed_binary_and_refused_binary() -> Result<()> {
     on_server_stack(|| async {
         let tables = Tables::new()?;
         tables
@@ -94,7 +94,7 @@ fn strings_from_binary() -> Result<()> {
             )
             .await?;
         let query = "SELECT reverse(b), typeof(reverse(b)) FROM stored";
-        assert_eq!(rows(&tables, true, query).await?, ["{73, string}"]);
+        assert_eq!(rows(&tables, true, query).await?, ["{73, binary}"]);
         for refused in [
             // DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE
             "SELECT str_to_map(b) FROM stored",

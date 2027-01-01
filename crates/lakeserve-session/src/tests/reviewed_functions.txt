@@ -365,6 +365,7 @@ scalar spark_rint
 scalar spark_rlike
 scalar spark_round
 scalar spark_signum
+scalar spark_slice
 scalar spark_sqrt
 scalar spark_struct_rename
 scalar spark_time_bucket

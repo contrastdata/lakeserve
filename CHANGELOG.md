@@ -691,6 +691,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `JOIN LATERAL explode(a) ON condition` and `LEFT JOIN LATERAL explode(a) ON true`. A condition was
   not implemented.
 
+- `slice` returns the rows of Spark for a start before the end of the array, as in
+  `slice(array(1, 2, 3), -1, 2)`, which is `[3]` and was empty. A start of 0 and a negative length are
+  errors.
+
+- `reverse` of BINARY is BINARY with the bytes in the opposite order. It was a STRING.
+
 - `stack` refuses values of different types in one column, as Spark does: `stack(2, 'x', 1)` gave a
   row for each. The number of rows can be any constant `INT`, as in `stack(CAST(2 AS INT), 1, 2, 3)`.
 

@@ -244,7 +244,7 @@ regr_sxy	~DOUBLE	~DOUBLE
 regr_syy	~DOUBLE	~DOUBLE
 repeat	~STRING	~INT
 replace	~STRING	~STRING	~STRING
-reverse	~STRING|ARRAY
+reverse	~STRING|BINARY|ARRAY
 right	~STRING	~INT
 rint	~DOUBLE
 rlike	~STRING	~STRING

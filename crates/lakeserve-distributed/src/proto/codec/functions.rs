@@ -291,6 +291,7 @@ impl RemoteExecutionCodec {
             "spark_array_position" | "array_position" => {
                 Ok(Arc::new(ScalarUDF::from(SparkArrayPosition::new())))
             }
+            "spark_slice" => Ok(Arc::new(ScalarUDF::from(SparkSlice::new()))),
             "spark_array_compact" => Ok(Arc::new(ScalarUDF::from(SparkArrayCompact::new()))),
             name if let Some(cast) = SparkCast::from_name(name) => Ok(Arc::new(cast.udf())),
             "vector_cosine_similarity" => {
@@ -629,6 +630,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<ArrayIntersect>()
             || node_inner.is::<ArrayBinarySearch>()
             || node_inner.is::<SparkArrayPosition>()
+            || node_inner.is::<SparkSlice>()
             || node_inner.is::<SparkArrayCompact>()
             || node_inner.is::<SparkCast>()
             || node_inner.is::<TupleSketchFunction>()
