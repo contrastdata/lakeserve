@@ -196,3 +196,28 @@ async fn functions_with_literal_arguments_accept_a_batch_without_rows() -> Resul
     }
     Ok(())
 }
+
+/// A condition without columns keeps or drops the row of an aggregation, not the rows that it reads.
+#[tokio::test]
+async fn a_constant_condition_applies_after_an_aggregation() -> Result<()> {
+    let tables = Tables::with_server_rules()?;
+    for (query, expected) in [
+        ("SELECT count(*) FROM range(3) HAVING false", &[][..]),
+        (
+            "SELECT c FROM (SELECT count(*) AS c FROM range(3)) WHERE false",
+            &[],
+        ),
+        (
+            "SELECT c FROM (SELECT count(*) AS c, 1 AS one FROM range(3)) WHERE one = 2",
+            &[],
+        ),
+        (
+            "SELECT c FROM (SELECT count(*) AS c FROM range(3) WHERE false) WHERE 1 = 1",
+            &["0"],
+        ),
+    ] {
+        let rows = rows_of(&tables.sql(query).await?)?;
+        assert_eq!(rows, expected, "{query}");
+    }
+    Ok(())
+}

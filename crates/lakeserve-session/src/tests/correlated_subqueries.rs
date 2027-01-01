@@ -212,3 +212,30 @@ async fn exists_with_a_limit_over_maps() -> Result<()> {
     )])
     .await
 }
+
+#[tokio::test]
+async fn an_equality_beside_a_null_safe_one_does_not_match_nulls() -> Result<()> {
+    assert_rows(&[
+        (
+            "SELECT l.b FROM t l JOIN t r ON l.b <=> r.b WHERE l.a = r.a",
+            &["10", "20", "30"],
+        ),
+        (
+            "SELECT l.b FROM t l JOIN t m ON l.a <=> m.a JOIN t r ON l.b = r.b",
+            &["10", "20", "30", "5"],
+        ),
+        (
+            "SELECT l.b FROM t l JOIN t m ON l.a = m.a JOIN t r ON l.a <=> r.a",
+            &["10", "20", "30"],
+        ),
+        (
+            "SELECT b FROM t WHERE a = (SELECT DISTINCT k FROM u WHERE v <= b AND k IS NULL)",
+            &[],
+        ),
+        (
+            "SELECT b FROM t WHERE a = (SELECT DISTINCT k FROM u WHERE v < b ORDER BY k LIMIT 1)",
+            &[],
+        ),
+    ])
+    .await
+}

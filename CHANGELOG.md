@@ -282,6 +282,19 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   freed none for a second. Small queries that came and went counted as memory being freed, so a
   steady stream of them could keep a large query waiting for ever.
 
+- An equality beside a null-safe one in a join, such as `a <=> c AND b = d`, no longer matches rows
+  where both sides are NULL. Correlated subqueries plan such joins too.
+
+- A condition without columns above an aggregation without groups, such as `HAVING false` or a
+  `WHERE` on a constant column of a subquery, drops its row. The condition filtered what the
+  aggregation reads, so that a count came back as 0.
+
+- `format_string` takes values of any type: `%s` of a DECIMAL ignored its scale (`1.50` was `150`), and
+  arrays, structs, maps, and NULL in a conversion of another type, failed.
+
+- `make_dt_interval` reaches the whole range of an interval. It was NULL from about 4,000 years on. Out
+  of the range it fails.
+
 - A server with little memory no longer pauses its scans for seconds while the block cache writes to
   disk. Up to 512 MiB of fetched blocks can wait to be written, whatever the server's memory, and
   queries had to wait until the disk took them. Beyond a twelfth of the memory the server uses,
