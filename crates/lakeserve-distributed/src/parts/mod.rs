@@ -31,7 +31,6 @@ use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
-use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::parquet::file::metadata::{
     ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, RowGroupMetaData,
 };
@@ -742,7 +741,7 @@ async fn without_pruned_ranges(
         return None;
     }
     let (footers, of_file) = cached_footers(runtime, config, &files);
-    let kept = plan_each(footers.clone(), cores, move |footer| {
+    let kept = plan_each(footers, cores, move |footer| {
         footer
             .as_ref()
             .and_then(|footer| statistics.row_groups_kept(footer))
@@ -750,14 +749,10 @@ async fn without_pruned_ranges(
     .await
     .ok()?;
     let keeps = |file: &PartitionedFile, index: usize| {
-        let object = of_file[index];
-        let (Some(footer), Some(kept)) = (&footers[object], &kept[object]) else {
-            return true;
-        };
         file.extensions.contains::<ParquetAccessPlan>()
-            || row_groups_in(footer.row_groups(), file.range.as_ref())
-                .into_iter()
-                .any(|group| kept[group])
+            || kept[of_file[index]]
+                .as_ref()
+                .is_none_or(|offsets| offsets.in_range(file.range.as_ref()))
     };
     let mut index = 0;
     let mut first = None;
@@ -1209,10 +1204,9 @@ impl FilePages {
         })
     }
 
-    /// Whether the statistics of each row group of the file with metadata `footer` leave rows
-    /// that the predicate may keep; `None` if the predicate cannot be adapted to the file or
-    /// prunes nothing by statistics.
-    fn row_groups_kept(&self, footer: &ParquetMetaData) -> Option<Vec<bool>> {
+    /// First pages of row groups that may contain matches. Return `None` when
+    /// the predicate cannot be adapted or does not support statistics pruning.
+    fn row_groups_kept(&self, footer: &Arc<ParquetMetaData>) -> Option<KeptOffsets> {
         let (predicate, file) = self.adapted(footer)?;
         let pruning = PruningPredicateBuilder::new()
             .with_file_schema(Arc::clone(&file))
@@ -1225,24 +1219,16 @@ impl FilePages {
         let mut filter =
             RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(footer.num_row_groups()));
         filter.prune_by_statistics_with_metadata(&file, footer, &pruning, &metrics);
-        let plan = filter.build();
-        Some(
-            (0..footer.num_row_groups())
-                .map(|group| plan.should_scan(group))
-                .collect(),
-        )
+        Some(KeptOffsets::new(footer.row_groups(), &filter.build()))
     }
 
     /// The predicate adapted to the file with metadata `footer`, and the schema the file is read
     /// as; `None` if it cannot be adapted.
-    fn adapted(&self, footer: &ParquetMetaData) -> Option<(Arc<dyn PhysicalExpr>, SchemaRef)> {
-        let metadata = footer.file_metadata();
-        let mut file =
-            parquet_to_arrow_schema(metadata.schema_descr(), metadata.key_value_metadata()).ok()?;
+    fn adapted(&self, footer: &Arc<ParquetMetaData>) -> Option<(Arc<dyn PhysicalExpr>, SchemaRef)> {
+        let mut file = lakeserve_common_datafusion::scan::schema_of_footer(footer)?;
         if let Some(coerced) = apply_file_schema_type_coercions(&self.schema, &file) {
-            file = coerced;
+            file = Arc::new(coerced);
         }
-        let file = Arc::new(file);
         let adapter = self
             .adapter
             .create(Arc::clone(&self.schema), Arc::clone(&file))
@@ -1573,16 +1559,45 @@ fn kept_position(selection: &RowSelection, nth: usize) -> usize {
     position
 }
 
+/// The first page used for assigning a row group to a file range.
+fn first_page(group: &RowGroupMetaData) -> Option<i64> {
+    let column = group.columns().first()?;
+    Some(
+        column
+            .dictionary_page_offset()
+            .unwrap_or_else(|| column.data_page_offset()),
+    )
+}
+
+/// First pages of the row groups left by statistics. Only range membership
+/// matters here. Sorting also covers files with groups out of offset order.
+struct KeptOffsets(Vec<i64>);
+
+impl KeptOffsets {
+    fn new(groups: &[RowGroupMetaData], plan: &ParquetAccessPlan) -> Self {
+        let mut pages: Vec<_> = plan
+            .row_group_index_iter()
+            .filter_map(|index| first_page(&groups[index]))
+            .collect();
+        pages.sort_unstable();
+        Self(pages)
+    }
+
+    fn in_range(&self, range: Option<&FileRange>) -> bool {
+        let Some(range) = range else {
+            return !self.0.is_empty();
+        };
+        let first = self.0.partition_point(|&offset| offset < range.start);
+        self.0.get(first).is_some_and(|&offset| offset < range.end)
+    }
+}
+
 /// The row groups of `groups` whose first page is in `range`, in order.
 fn row_groups_in(groups: &[RowGroupMetaData], range: Option<&FileRange>) -> Vec<usize> {
     (0..groups.len())
         .filter(|&index| {
-            groups[index].columns().first().is_some_and(|column| {
-                let offset = column
-                    .dictionary_page_offset()
-                    .unwrap_or_else(|| column.data_page_offset());
-                range.is_none_or(|range| range.contains(offset))
-            })
+            first_page(&groups[index])
+                .is_some_and(|offset| range.is_none_or(|range| range.contains(offset)))
         })
         .collect()
 }

@@ -595,6 +595,66 @@ async fn items_are_planned_in_order_by_any_number_of_tasks() {
 }
 
 #[test]
+fn range_pruning_keeps_a_range_with_any_surviving_first_page() {
+    let groups = row_groups(4, false);
+    // A dictionary puts the first page before the column's first data page.
+    let mut columns = groups[3].columns().to_vec();
+    columns[0] = columns[0]
+        .clone()
+        .into_builder()
+        .set_dictionary_page_offset(Some(4 + (3 << 29) - 8))
+        .build()
+        .unwrap();
+    let dictionary = groups[3]
+        .clone()
+        .into_builder()
+        .set_column_metadata(columns)
+        .build()
+        .unwrap();
+    assert_eq!(first_page(&dictionary), Some(4 + (3 << 29) - 8));
+    let groups = [
+        dictionary,
+        groups[0].clone(),
+        groups[2].clone(),
+        groups[0].clone(),
+    ];
+    for mask in 0..16 {
+        let mut plan = ParquetAccessPlan::new_all(groups.len());
+        for index in 0..groups.len() {
+            if mask & (1 << index) == 0 {
+                plan.skip(index);
+            }
+        }
+        let offsets = KeptOffsets::new(&groups, &plan);
+        let expected = |range: Option<&FileRange>| {
+            row_groups_in(&groups, range)
+                .into_iter()
+                .any(|index| plan.should_scan(index))
+        };
+        assert_eq!(offsets.in_range(None), expected(None));
+        let edges = [
+            i64::MIN,
+            4,
+            5,
+            4 + (2 << 29),
+            4 + (3 << 29) - 8,
+            4 + (3 << 29),
+            i64::MAX,
+        ];
+        for start in edges {
+            for end in edges {
+                let range = FileRange { start, end };
+                assert_eq!(
+                    offsets.in_range(Some(&range)),
+                    expected(Some(&range)),
+                    "{range:?}, mask {mask}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn parts_read_slices_of_the_rows_of_a_range() {
     // The rows of each row group that each of `parts` parts of `range` reads.
     let rows = |groups: &[RowGroupMetaData], range: (i64, i64), parts| -> Vec<Vec<usize>> {

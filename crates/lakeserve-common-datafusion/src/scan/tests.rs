@@ -143,6 +143,35 @@ pub(super) fn file_with_bloom_filter(values: Range<i64>) -> Result<Bytes> {
     bloom_file(values, EnabledStatistics::Page, true)
 }
 
+#[test]
+fn the_decoded_schema_belongs_to_the_footer() -> Result<()> {
+    let data = file_with_bloom_filter(0..12)?;
+    let read = || ParquetMetaDataReader::new().parse_and_finish(&data);
+    let footer = Arc::new(read()?);
+    let size = data.len() as u64;
+
+    let cold = schema_of_footer(&footer).expect("schema without cached facts");
+    assert_eq!(cold.field(0).name(), "id");
+    let facts = footer_facts(&footer, size);
+    let shared = schema_of_footer(&footer).expect("schema when pruning");
+    assert_eq!(cold, shared);
+    assert!(Arc::ptr_eq(
+        &shared,
+        &file_schema(&footer, size).expect("cached schema")
+    ));
+
+    let other = Arc::new(read()?);
+    let second = file_schema(&other, size).expect("another footer");
+    assert_eq!(shared, second);
+    assert!(!Arc::ptr_eq(&shared, &second));
+    assert!(Arc::ptr_eq(
+        &second,
+        &schema_of_footer(&other).expect("other schema")
+    ));
+    assert!(!Arc::ptr_eq(&facts, &footer_facts(&footer, size + 1)));
+    Ok(())
+}
+
 fn bloom_file(values: Range<i64>, statistics: EnabledStatistics, bloom: bool) -> Result<Bytes> {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let batch = RecordBatch::try_new(

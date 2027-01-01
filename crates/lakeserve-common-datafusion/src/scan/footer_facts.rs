@@ -31,15 +31,27 @@ pub(super) struct FooterFacts {
 /// while the footer is cached: for a file of many columns that takes longer than what planning
 /// looks up in it.
 pub fn file_schema(footer: &Arc<ParquetMetaData>, size: u64) -> Option<SchemaRef> {
-    let derive = || {
-        let file = footer.file_metadata();
-        let schema = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata());
-        schema.ok().map(Arc::new)
-    };
     footer_facts(footer, size)
         .schema
-        .get_or_init(derive)
+        .get_or_init(|| derive_schema(footer))
         .clone()
+}
+
+fn derive_schema(footer: &ParquetMetaData) -> Option<SchemaRef> {
+    let file = footer.file_metadata();
+    parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())
+        .ok()
+        .map(Arc::new)
+}
+
+/// The file schema read from this footer, sharing the conversion with planning
+/// where it already keeps the footer's facts. Do not derive all those facts
+/// just to read the schema. File size affects the suffixes, never the schema.
+pub fn schema_of_footer(footer: &Arc<ParquetMetaData>) -> Option<SchemaRef> {
+    match known_facts(footer, None) {
+        Some(facts) => facts.schema.get_or_init(|| derive_schema(footer)).clone(),
+        None => derive_schema(footer),
+    }
 }
 
 /// The facts of a footer, with a weak reference to it: the entry of a footer is found only while
@@ -55,17 +67,24 @@ const KEPT: usize = 1 << 16;
 
 static FACTS: LazyLock<Mutex<HashMap<usize, Entry>>> = LazyLock::new(Default::default);
 
+/// The weak reference keeps the allocation at this address unique while
+/// the entry exists. Only the suffixes depend on the file size.
+fn known_facts(footer: &Arc<ParquetMetaData>, size: Option<u64>) -> Option<Arc<FooterFacts>> {
+    let kept = FACTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = kept.get(&(Arc::as_ptr(footer) as usize))?;
+    if size.is_some_and(|size| size != entry.size)
+        || !Weak::ptr_eq(&entry.footer, &Arc::downgrade(footer))
+    {
+        return None;
+    }
+    Some(Arc::clone(&entry.facts))
+}
+
 /// The facts of `footer`, the footer of a file of `size` bytes, derived once while it lives.
 pub(super) fn footer_facts(footer: &Arc<ParquetMetaData>, size: u64) -> Arc<FooterFacts> {
     let key = Arc::as_ptr(footer) as usize;
-    {
-        let kept = FACTS.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = kept.get(&key)
-            && entry.size == size
-            && Weak::ptr_eq(&entry.footer, &Arc::downgrade(footer))
-        {
-            return Arc::clone(&entry.facts);
-        }
+    if let Some(facts) = known_facts(footer, Some(size)) {
+        return facts;
     }
     let facts = Arc::new(FooterFacts {
         footer_suffix: footer_suffix(footer, size),

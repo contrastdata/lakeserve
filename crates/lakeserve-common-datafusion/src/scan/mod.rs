@@ -51,8 +51,8 @@ pub use fetched::{cached_footer, chunk_ranges, read_and_fetched};
 pub use filter_sample::{
     FilterSample, FilterSampler, SampledColumn, is_sampled_type, position, scan_filter_sample,
 };
-pub use footer_facts::file_schema;
 use footer_facts::footer_facts;
+pub use footer_facts::{file_schema, schema_of_footer};
 pub use frequencies::{ColumnFrequencies, FileRows, ValueFrequencies};
 use futures::StreamExt;
 pub(crate) use groups_memo::GroupsMemo;
