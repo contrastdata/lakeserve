@@ -200,6 +200,22 @@ pub(super) fn ambiguous_reference<'a>(
     )
 }
 
+/// The text of an expression that is a name in an error, as Spark quotes it.
+pub(super) fn quoted_sql(name: &spec::ObjectName) -> String {
+    let parts = name.parts().iter().map(AsRef::as_ref);
+    format!("\"{}\"", parts.collect::<Vec<&str>>().join("."))
+}
+
+/// The error of a column of a DataFrame that the input does not have. `name` is quoted.
+pub(super) fn unresolved_dataframe_column(name: &str) -> PlanError {
+    PlanError::condition("CANNOT_RESOLVE_DATAFRAME_COLUMN", &[("name", name)])
+}
+
+/// The error of a column of a DataFrame that several inputs have. `name` is quoted.
+pub(super) fn ambiguous_dataframe_column(name: &str) -> PlanError {
+    PlanError::condition("AMBIGUOUS_COLUMN_REFERENCE", &[("name", name)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

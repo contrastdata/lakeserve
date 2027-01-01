@@ -236,12 +236,13 @@ const ICEBERG_SNAPSHOT_PROPERTY: &str = "spark.sql.iceberg.snapshot-property.";
 pub const EXACT_SPARK_COMPATIBILITY: &str = "spark.lakeserve.sql.exactSparkCompatibility";
 
 /// The Spark settings that Lakeserve reads as booleans, with [`parse_bool`].
-const BOOLEAN_KEYS: [&str; 12] = [
+const BOOLEAN_KEYS: &[&str] = &[
     SparkConfigKey::SPARK_SQL_EXECUTION_ARROW_USE_LARGE_VAR_TYPES,
     SparkConfigKey::SPARK_SQL_ANSI_ENABLED,
     SparkConfigKey::SPARK_SQL_LEGACY_TYPE_COERCION_DATETIME_TO_STRING_ENABLED,
     EXACT_SPARK_COMPATIBILITY,
     SparkConfigKey::SPARK_SQL_CROSS_JOIN_ENABLED,
+    SparkConfigKey::SPARK_SQL_ANALYZER_STRICT_DATA_FRAME_COLUMN_RESOLUTION,
     SparkConfigKey::SPARK_SQL_GROUP_BY_ALIASES,
     SparkConfigKey::SPARK_SQL_GROUP_BY_ORDINAL,
     SparkConfigKey::SPARK_SQL_ORDER_BY_ORDINAL,
@@ -521,6 +522,13 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
             output.cross_join_enabled = value;
         }
 
+        if let Some(value) = read(
+            config,
+            SparkConfigKey::SPARK_SQL_ANALYZER_STRICT_DATA_FRAME_COLUMN_RESOLUTION,
+            parse_bool,
+        ) {
+            output.strict_dataframe_columns = value;
+        }
         if let Some(value) = read(
             config,
             SparkConfigKey::SPARK_SQL_GROUP_BY_ALIASES,

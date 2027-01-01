@@ -1,4 +1,5 @@
-use std::collections::VecDeque;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 
 use arrow::datatypes::DataType;
 use datafusion_common::DFSchemaRef;
@@ -14,7 +15,9 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::attribute::qualifier_matches;
-use crate::resolver::expression::unresolved::unresolved_star;
+use crate::resolver::expression::unresolved::{
+    ambiguous_dataframe_column, unresolved_dataframe_column, unresolved_star,
+};
 use crate::resolver::state::PlanResolverState;
 
 /// Whether an expression is a star of all the columns, or of the columns of a relation.
@@ -34,8 +37,8 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let schema = &Self::local_schema(schema, state);
-        if plan_id.is_some() {
-            return Err(PlanError::todo("wildcard with plan ID"));
+        if let Some(plan_id) = plan_id {
+            return Self::resolve_dataframe_star(plan_id, schema, state);
         }
         match target {
             Some(target) if wildcard_options == Default::default() => {
@@ -58,6 +61,54 @@ impl PlanResolver<'_> {
                 ))
             }
         }
+    }
+
+    /// The columns of the DataFrame, as `df["*"]`, all of which the input must still have.
+    fn resolve_dataframe_star(
+        plan_id: i64,
+        schema: &DFSchemaRef,
+        state: &PlanResolverState,
+    ) -> PlanResult<NamedExpr> {
+        // Spark names the star so in its errors.
+        const STAR: &str = "\"unresolveddataframestar()\"";
+        let unresolved = || unresolved_dataframe_column(STAR);
+        let output = state.get_plan_schema(plan_id).ok_or_else(unresolved)?;
+        let mut columns = BTreeMap::new();
+        for (qualifier, field) in schema.iter() {
+            let info = state.get_field_info(field.name())?;
+            let Some(&position) = info.plan_columns().get(&plan_id) else {
+                continue;
+            };
+            match columns.entry(position) {
+                Entry::Vacant(entry) => {
+                    entry.insert((info, col((qualifier, field))));
+                }
+                // A join by keys has the key as a hidden column too.
+                Entry::Occupied(mut entry) => {
+                    let (other, _) = entry.get();
+                    if other.origin() != info.origin() && other.is_hidden() == info.is_hidden() {
+                        return Err(ambiguous_dataframe_column(STAR));
+                    }
+                    if other.is_hidden() && !info.is_hidden() {
+                        entry.insert((info, col((qualifier, field))));
+                    }
+                }
+            }
+        }
+        let mut names = vec![];
+        let mut expressions = vec![];
+        for (position, field) in output.fields().iter().enumerate() {
+            if state.get_field_info(field.name())?.is_hidden() {
+                continue;
+            }
+            let (info, column) = columns.remove(&position).ok_or_else(unresolved)?;
+            names.push(info.name().to_string());
+            expressions.push(column);
+        }
+        Ok(NamedExpr::new(
+            names,
+            ScalarUDF::from(MultiExpr::new()).call(expressions),
+        ))
     }
 
     /// The columns that a resolved star stands for, or the expression itself if it is no star.

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, DFSchema, DFSchemaRef};
-use datafusion_expr::{Distinct, Expr, LogicalPlan, Projection};
+use datafusion_expr::{Aggregate, Distinct, Expr, LogicalPlan, Projection};
 use lakeserve_common::spec;
 use lakeserve_logical_plan::monotonic_id::MonotonicIdNode;
 use lakeserve_logical_plan::repartition::ExplicitRepartitionNode;
@@ -48,6 +48,11 @@ impl MissingInputResolution {
 
     pub(in crate::resolver) fn schemas(&self) -> &[DFSchemaRef] {
         &self.schemas
+    }
+
+    /// Whether names still resolve against all of `schemas`.
+    fn has_all(&self, schemas: &[DFSchemaRef]) -> bool {
+        self.schemas.len() == schemas.len()
     }
 
     /// Discards the bindings to one output when resolution against it fails.
@@ -255,6 +260,7 @@ impl PlanResolver<'_> {
             return Ok((local, output_schema));
         }
         let mut schemas = vec![Arc::clone(&output_schema)];
+        let mut grouped = None;
         let mut plan = input;
         while let Some(child) = Self::missing_input_child(plan, state) {
             schemas.push(Arc::clone(child.schema()));
@@ -266,6 +272,7 @@ impl PlanResolver<'_> {
                 // not in the aggregate output. Rebase them before recovering inputs.
                 LogicalPlan::Aggregate(aggregate) => {
                     schemas.push(Arc::clone(aggregate.input.schema()));
+                    grouped = Some(aggregate);
                 }
                 // Spark's projected attributes keep their qualifiers, so a sort over DISTINCT
                 // can reference `t.a` for a projected `t.a`. Lakeserve's projection renames them,
@@ -326,6 +333,17 @@ impl PlanResolver<'_> {
                     .resolve_expression(expression.clone(), &schema, scope.state())
                     .await
                 {
+                    // The input of the grouping only serves its keys and the arguments of
+                    // aggregate functions.
+                    Ok(expr)
+                        if let Some(aggregate) = grouped
+                            && let Some(input) = scope.state().missing_input_mut(&schema)
+                            && input.has_all(&schemas)
+                            && Self::reads_below_grouping(&expr, aggregate, &schemas)? =>
+                    {
+                        schema_count = schemas.len() - 1;
+                        input.discard_from(schema_count);
+                    }
                     Ok(expr) => break expr,
                     Err(error) => {
                         let remaining = scope
@@ -346,6 +364,35 @@ impl PlanResolver<'_> {
             resolved.push(expr);
         }
         Ok((resolved, schema))
+    }
+
+    /// Whether `expr` reads a column of the input of `aggregate`, the last of `schemas`, that the
+    /// rows of a group do not have in common. It is neither part of a key nor an argument of an
+    /// aggregate function.
+    fn reads_below_grouping(
+        expr: &Expr,
+        aggregate: &Aggregate,
+        schemas: &[DFSchemaRef],
+    ) -> PlanResult<bool> {
+        let [outputs @ .., input] = schemas else {
+            return Ok(false);
+        };
+        let keys = Self::distinct_grouping_expressions_from_exprs(&aggregate.group_expr);
+        let mut found = false;
+        expr.apply(|expr| {
+            if matches!(expr, Expr::AggregateFunction(_)) || keys.contains(expr) {
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            if let Expr::Column(column) = expr
+                && input.has_column(column)
+                && !outputs.iter().any(|output| output.has_column(column))
+            {
+                found = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(found)
     }
 
     /// Returns the operator's own input schema when `schema` is the type-checking schema

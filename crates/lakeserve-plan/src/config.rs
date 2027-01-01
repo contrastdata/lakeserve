@@ -61,6 +61,10 @@ pub struct PlanConfig {
     /// Whether a partition column of files read by their path gets a type after its values
     /// (`spark.sql.sources.partitionColumnTypeInference.enabled`), and is not just a string.
     pub infer_partition_types: bool,
+    /// Whether a column of a DataFrame, such as `df["a"]`, can only be a column that comes from that
+    /// DataFrame, and not another one of its name
+    /// (`spark.sql.analyzer.strictDataFrameColumnResolution`).
+    pub strict_dataframe_columns: bool,
     pub group_by_aliases: bool,
     pub group_by_ordinal: bool,
     pub order_by_ordinal: bool,
@@ -151,6 +155,7 @@ impl Default for PlanConfig {
             cross_join_enabled: true,
             case_sensitive: false,
             infer_partition_types: true,
+            strict_dataframe_columns: true,
             group_by_aliases: true,
             group_by_ordinal: true,
             order_by_ordinal: true,
