@@ -195,7 +195,7 @@ impl PlanResolver<'_> {
                     }
                     Some(order) => {
                         let order = self
-                            .resolve_written_sort_orders(order, true, schema, state)
+                            .resolve_written_sort_orders(order, false, schema, state)
                             .await?;
                         let sorts = order.iter().map(|(_, sort)| sort.clone()).collect();
                         let frame = WindowFrame::new_bounds(

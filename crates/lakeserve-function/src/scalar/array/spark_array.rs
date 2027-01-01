@@ -7,6 +7,7 @@ use datafusion::arrow::array::{
     OffsetSizeTrait, make_array, new_empty_array, new_null_array,
 };
 use datafusion::arrow::buffer::OffsetBuffer;
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::utils::SingleRowListArrayBuilder;
 use datafusion_common::{Result, plan_datafusion_err, plan_err};
@@ -14,6 +15,7 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
 };
+use lakeserve_common_datafusion::schema::with_nulls_of;
 use lakeserve_common_datafusion::type_coercion::binary_type_coercion::comparison_coercion;
 
 use crate::functions_nested_utils::make_scalar_function;
@@ -55,11 +57,7 @@ impl ScalarUDFImpl for SparkArray {
         match arg_types.len() {
             0 => Ok(empty_array_type()),
             _ => {
-                let expr_type = arg_types
-                    .iter()
-                    .find(|f| !f.is_null())
-                    .cloned()
-                    .unwrap_or(DataType::Null);
+                let expr_type = item_type(arg_types.iter());
 
                 Ok(DataType::List(Arc::new(Field::new_list_field(
                     expr_type, true,
@@ -160,6 +158,16 @@ impl ScalarUDFImpl for SparkArray {
     }
 }
 
+/// The type of an array's items. Those of the arguments only differ in what can be NULL in them,
+/// which changes when the optimizer finds the value of one.
+fn item_type<'a>(types: impl Iterator<Item = &'a DataType>) -> DataType {
+    types
+        .filter(|data_type| !data_type.is_null())
+        .cloned()
+        .reduce(|item, other| with_nulls_of(&item, &other))
+        .unwrap_or(DataType::Null)
+}
+
 // Empty array is a special case that is useful for many other array functions
 pub(crate) fn empty_array_type() -> DataType {
     DataType::List(Arc::new(Field::new_list_field(DataType::Null, false)))
@@ -182,12 +190,16 @@ fn make_array_inner_with_nullable(arrays: &[ArrayRef], value_nullable: bool) -> 
         ));
     }
 
-    let data_type = arrays
+    let data_type = item_type(arrays.iter().map(|array| array.data_type()));
+    let arrays = arrays
         .iter()
-        .map(|arr| arr.data_type())
-        .find(|arr_type| !arr_type.is_null())
-        .unwrap_or(&DataType::Null)
-        .clone();
+        .map(|array| match array.data_type() {
+            DataType::Null => Ok(Arc::clone(array)),
+            array_type if *array_type == data_type => Ok(Arc::clone(array)),
+            _ => cast(array, &data_type),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let arrays = arrays.as_slice();
 
     match data_type {
         // Array or all nulls:
