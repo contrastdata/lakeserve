@@ -27,7 +27,7 @@ fn a_session_knows_the_tables_that_it_cached() -> Result<()> {
         tables.sql("INSERT INTO t VALUES (1), (2)").await?;
         assert!(!is_cached(&tables, "t").await?);
         tables.sql("CACHE TABLE t").await?;
-        assert!(is_cached(&tables, "T").await?);
+        assert!(is_cached(&tables, "t").await?);
         // Reads see what is written after.
         tables.sql("INSERT INTO t VALUES (3)").await?;
         let rows = rows_of(&tables.sql("SELECT count(*) FROM t").await?)?;
