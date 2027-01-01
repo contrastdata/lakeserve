@@ -1,7 +1,89 @@
 //! Spark's names of types.
 
-use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use datafusion_common::{Result, not_impl_err, plan_err};
+use lakeserve_common::spec::{
+    IntervalFieldType, IntervalUnit as SparkIntervalUnit, SPARK_INTERVAL_METADATA_KEY,
+    SparkIntervalMetadata,
+};
+
+/// Spark's name of the type of `field`, as `typeof` gives it. The field tells the units of an interval,
+/// which its data type does not.
+pub fn spark_field_type_to_string(field: &Field) -> Result<String> {
+    let metadata = field.metadata().get(SPARK_INTERVAL_METADATA_KEY);
+    match metadata.and_then(|json| SparkIntervalMetadata::from_json(json).ok()) {
+        Some(interval) => Ok(interval_to_string(interval)),
+        None => spark_type_to_string(field.data_type()),
+    }
+}
+
+/// Spark's name of the type of `field` in an error message.
+pub fn spark_sql_type(field: &Field) -> String {
+    match field.data_type() {
+        DataType::Struct(fields) => {
+            let field = |field: &Arc<Field>| {
+                let null = if field.is_nullable() { "" } else { " NOT NULL" };
+                format!("{}: {}{null}", field.name(), spark_sql_type(field))
+            };
+            let fields = fields.iter().map(field).collect::<Vec<_>>();
+            format!("STRUCT<{}>", fields.join(", "))
+        }
+        DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
+            format!("ARRAY<{}>", spark_sql_type(field))
+        }
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(entry) => {
+                let entry = entry.iter().map(|field| spark_sql_type(field));
+                format!("MAP<{}>", entry.collect::<Vec<_>>().join(", "))
+            }
+            other => other.to_string(),
+        },
+        other => spark_field_type_to_string(field)
+            .unwrap_or_else(|_| other.to_string())
+            .to_uppercase(),
+    }
+}
+
+const INTERVAL_FIELDS: [(IntervalFieldType, &str); 6] = [
+    (IntervalFieldType::Year, "year"),
+    (IntervalFieldType::Month, "month"),
+    (IntervalFieldType::Day, "day"),
+    (IntervalFieldType::Hour, "hour"),
+    (IntervalFieldType::Minute, "minute"),
+    (IntervalFieldType::Second, "second"),
+];
+
+fn interval_to_string(interval: SparkIntervalMetadata) -> String {
+    let name = |of: IntervalFieldType| {
+        let mut fields = INTERVAL_FIELDS.iter();
+        fields.find_map(|(field, name)| (*field == of).then_some(*name))
+    };
+    let start = name(interval.start_field()).unwrap_or_default();
+    let end = name(interval.end_field()).unwrap_or_default();
+    if start == end {
+        format!("interval {start}")
+    } else {
+        format!("interval {start} to {end}")
+    }
+}
+
+/// The interval type with a name that [`spark_field_type_to_string`] gives.
+pub fn spark_interval_type(name: &str) -> Option<SparkIntervalMetadata> {
+    let fields = name.strip_prefix("interval ")?;
+    let (start, end) = fields.split_once(" to ").unwrap_or((fields, fields));
+    let field = |of: &str| {
+        let mut fields = INTERVAL_FIELDS.iter();
+        fields.find_map(|(field, name)| (*name == of).then_some(*field))
+    };
+    let unit = if matches!(start, "year" | "month") {
+        SparkIntervalUnit::YearMonth
+    } else {
+        SparkIntervalUnit::DayTime
+    };
+    SparkIntervalMetadata::try_new(unit, Some(field(start)?), Some(field(end)?)).ok()?
+}
 
 /// Spark's name of a type, as `typeof` gives it.
 pub fn spark_type_to_string(data_type: &DataType) -> Result<String> {
@@ -48,10 +130,9 @@ pub fn spark_type_to_string(data_type: &DataType) -> Result<String> {
         | DataType::FixedSizeList(field, _)
         | DataType::LargeList(field)
         | DataType::ListView(field)
-        | DataType::LargeListView(field) => Ok(format!(
-            "array<{}>",
-            spark_type_to_string(field.data_type())?
-        )),
+        | DataType::LargeListView(field) => {
+            Ok(format!("array<{}>", spark_field_type_to_string(field)?))
+        }
         DataType::Struct(fields) => {
             let fields = fields
                 .iter()
@@ -59,7 +140,7 @@ pub fn spark_type_to_string(data_type: &DataType) -> Result<String> {
                     Ok(format!(
                         "{}:{}",
                         field.name(),
-                        spark_type_to_string(field.data_type())?
+                        spark_field_type_to_string(field)?
                     ))
                 })
                 .collect::<Result<Vec<String>>>()?;
@@ -74,8 +155,8 @@ pub fn spark_type_to_string(data_type: &DataType) -> Result<String> {
             };
             Ok(format!(
                 "map<{},{}>",
-                spark_type_to_string(key_field.data_type())?,
-                spark_type_to_string(value_field.data_type())?
+                spark_field_type_to_string(key_field)?,
+                spark_field_type_to_string(value_field)?
             ))
         }
         DataType::Union(_union_fields, _union_mode) => {

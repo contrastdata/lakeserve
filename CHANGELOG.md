@@ -271,6 +271,28 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   grouping are planned with all its groups. They were planned as if it had only the few that could
   be among the first ten.
 
+- A number in an array, map or struct that is cast to a TIMESTAMP is a count of seconds, as it is
+  outside of them, and a TIMESTAMP cast to a number gives seconds. `CAST(array(1700000000) AS
+  ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
+  them convert as other values do too, and fail with the same errors or give NULL under `try_cast`.
+
+- `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
+  `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
+  these casts returned an unrelated value.
+
+- `make_dt_interval` reaches the whole range of an interval. It was NULL from about 4,000 years on. Out
+  of the range it fails.
+
+- `format_string` takes values of any type: `%s` of a DECIMAL ignored its scale (`1.50` was `150`), and
+  arrays, structs, maps, and NULL in a conversion of another type, failed.
+
+- A condition without columns above an aggregation without groups, such as `HAVING false` or a
+  `WHERE` on a constant column of a subquery, drops its row. The condition filtered what the
+  aggregation reads, so that a count came back as 0.
+
+- An equality beside a null-safe one in a join, such as `a <=> c AND b = d`, no longer matches rows
+  where both sides are NULL. Correlated subqueries plan such joins too.
+
 - Large sorts under a small memory limit fail less often for memory that nothing counted. When the
   server took back what a sort had buffered, the sort went on to write thousands of small files and
   then read them all at once. It now waits until the memory taken from it is written, merges fewer
@@ -281,19 +303,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A query that waits for memory gives up, or has the largest query make room, once queries have
   freed none for a second. Small queries that came and went counted as memory being freed, so a
   steady stream of them could keep a large query waiting for ever.
-
-- An equality beside a null-safe one in a join, such as `a <=> c AND b = d`, no longer matches rows
-  where both sides are NULL. Correlated subqueries plan such joins too.
-
-- A condition without columns above an aggregation without groups, such as `HAVING false` or a
-  `WHERE` on a constant column of a subquery, drops its row. The condition filtered what the
-  aggregation reads, so that a count came back as 0.
-
-- `format_string` takes values of any type: `%s` of a DECIMAL ignored its scale (`1.50` was `150`), and
-  arrays, structs, maps, and NULL in a conversion of another type, failed.
-
-- `make_dt_interval` reaches the whole range of an interval. It was NULL from about 4,000 years on. Out
-  of the range it fails.
 
 - A server with little memory no longer pauses its scans for seconds while the block cache writes to
   disk. Up to 512 MiB of fetched blocks can wait to be written, whatever the server's memory, and
@@ -750,6 +759,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `spark.sql.cteRecursionRowLimit` (1,000,000) bound them, and the definitions that Spark rejects
   fail with its error classes. These queries were rejected as not implemented.
 
+- Numbers and strings can be cast to every type of interval, as in `CAST('1 2:3:4.5' AS INTERVAL DAY
+  TO SECOND)`, `CAST(90 AS INTERVAL MINUTE)` or `CAST('1-2' AS INTERVAL YEAR TO MONTH)`.
+
 - Scans of local Parquet files that a text index, equality index or page statistics narrow to some
   rows now keep the [decoded columns](docs/monitoring.md#decoded-parquet-batches) they read, as full
   scans do. A grouped count over an indexed text search no longer decodes its grouping column on
@@ -775,6 +787,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The
   first request creates `otel_traces`. Table formats can supply rows of their own. See
   [OpenTelemetry traces](docs/opentelemetry.md).
+
+- `*` and `t.*` as arguments of any function and in `IN` lists, as in `coalesce(*)`,
+  `concat(t.*, 'x')`, `struct(* EXCEPT (b))` or `2 IN (*)`. They failed with "Physical plan does not
+  support logical expression Wildcard". `count(t.*)` is refused, as in Spark.
 
 - The join reorder can price the files and row groups that a join's dynamic filter lets
   the scans of its probe side skip, from the key bounds in the files' footers. Set

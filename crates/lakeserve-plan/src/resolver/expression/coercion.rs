@@ -298,7 +298,7 @@ fn text_differs(data_type: &DataType) -> bool {
 }
 
 /// `data_type` with `timezone` as the label of each TIMESTAMP in it.
-fn in_zone(data_type: &DataType, timezone: &Arc<str>) -> DataType {
+pub(super) fn in_zone(data_type: &DataType, timezone: &Arc<str>) -> DataType {
     let field = |field: &FieldRef| Arc::new(with_type(field, in_zone(field.data_type(), timezone)));
     match data_type {
         DataType::Timestamp(unit, Some(_)) => {

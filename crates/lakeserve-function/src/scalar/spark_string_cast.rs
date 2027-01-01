@@ -11,15 +11,16 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::compute::{CastOptions, cast_with_options};
 use datafusion::arrow::datatypes::{
-    ArrowNativeTypeOp, ArrowPrimitiveType, DataType, Float32Type, Float64Type, Int8Type, Int16Type,
-    Int32Type, Int64Type,
+    ArrowNativeTypeOp, ArrowPrimitiveType, DataType, Field, Float32Type, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type,
 };
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err, internal_err};
 use lakeserve_common::utils::string::spark_trim_all;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
 use num::Float;
 
 use crate::error::unsupported_data_type_exec_err;
-use crate::scalar::spark_cast::{SparkCastMode, sql_name};
+use crate::scalar::spark_cast::SparkCastMode;
 
 /// Casts strings to BOOLEAN or to a type of numbers other than DECIMAL.
 pub(super) fn cast_strings(
@@ -54,7 +55,7 @@ fn cast_all<'a>(
 /// Spark's error for a string that ANSI mode does not cast to its type `target`.
 pub(crate) fn invalid_input(value: &str, target: &DataType) -> DataFusionError {
     let value = value.replace('\\', "\\\\").replace('\'', "\\'");
-    let target = sql_name(target);
+    let target = spark_sql_type(&Field::new("value", target.clone(), true));
     exec_datafusion_err!(
         "[CAST_INVALID_INPUT] The value '{value}' of the type \"STRING\" cannot be cast to \"{target}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead."
     )

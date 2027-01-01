@@ -4,7 +4,7 @@ use arrow::datatypes::DataType;
 use datafusion_common::DFSchemaRef;
 use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::sql::{Ident, ObjectName, ObjectNamePart};
-use datafusion_expr::{ScalarUDF, col, expr, lit};
+use datafusion_expr::{EmptyRelation, LogicalPlan, ScalarUDF, col, expr, lit};
 use datafusion_functions::core::get_field;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
@@ -15,6 +15,13 @@ use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::attribute::qualifier_matches;
 use crate::resolver::state::PlanResolverState;
+
+/// Whether an expression is a star of all the columns, or of the columns of a relation.
+pub(super) fn is_star(expr: &expr::Expr) -> bool {
+    #[expect(deprecated)]
+    let star = matches!(expr, expr::Expr::Wildcard { .. });
+    star
+}
 
 impl PlanResolver<'_> {
     pub(super) async fn resolve_expression_wildcard(
@@ -50,6 +57,25 @@ impl PlanResolver<'_> {
                 ))
             }
         }
+    }
+
+    /// The columns that a resolved star stands for, or the expression itself if it is no star.
+    pub(super) fn expand_star(
+        &self,
+        named: NamedExpr,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Vec<NamedExpr>> {
+        let named = if is_star(&named.expr) {
+            let input = LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Self::local_schema(schema, state),
+            });
+            self.rewrite_wildcard(input, vec![named], state)?.1
+        } else {
+            vec![named]
+        };
+        self.rewrite_multi_expr(named)
     }
 
     fn resolve_wildcard_or_nested_field_wildcard(

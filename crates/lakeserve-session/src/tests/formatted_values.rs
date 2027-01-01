@@ -35,7 +35,7 @@ fn format_string_writes_any_value() -> Result<()> {
                 ),
             ],
             // java.util.IllegalFormatConversionException
-            &["format_string('%d', 'x')", "format_string('%.1f', 1.55)"],
+            &["format_string('%d', 'x')"],
         )
         .await
     })

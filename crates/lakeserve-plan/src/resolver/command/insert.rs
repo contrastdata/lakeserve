@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::datasource::MemTable;
 use datafusion_common::{Column, DFSchema, Result};
 use datafusion_expr::{
@@ -16,6 +16,7 @@ use lakeserve_common_datafusion::catalog::{
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
+use lakeserve_function::scalar::spark_cast::SparkCastMode;
 use lakeserve_source::append::ProducerCheckpoint;
 use lakeserve_source::datasource::{DataSourceRegistry, OptionLayer, SourceInfo};
 use lakeserve_source::lakesource::LakeSource;
@@ -302,15 +303,11 @@ impl PlanResolver<'_> {
                 return Err(PlanError::invalid("PARTITION values must be literals"));
             }
             let value = self.resolve_expression(value, &empty_schema, state).await?;
-            let value = self.cast_value(value, DataType::Utf8, None, false, true, &empty_schema)?;
-            let value = self.cast_value(
-                value,
-                column.data_type.clone(),
-                None,
-                false,
-                true,
-                &empty_schema,
-            )?;
+            let to = |data_type| Field::new("value", data_type, true);
+            let mode = SparkCastMode::Fail;
+            let value = self.cast_value(value, &to(DataType::Utf8), mode, &empty_schema)?;
+            let value =
+                self.cast_value(value, &to(column.data_type.clone()), mode, &empty_schema)?;
             static_values.push((column.name.clone(), lit(evaluator.evaluate(&value)?)));
         }
         let input_names = match &mut column_match {
