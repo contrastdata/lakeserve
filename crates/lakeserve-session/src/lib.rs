@@ -204,6 +204,7 @@ mod tests {
     mod window_filters;
     mod window_keys;
     mod write_audit_publish;
+    mod write_checks;
     mod written_tables;
     mod written_text_files;
     mod xml_files;

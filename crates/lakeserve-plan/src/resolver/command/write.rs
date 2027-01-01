@@ -400,6 +400,7 @@ impl PlanResolver<'_> {
                 let mut static_partition = None;
 
                 if let Some(info) = info.as_ref().filter(|_| use_existing) {
+                    let column_match = self.resolve_column_list(column_match, info)?;
                     let (partition_input, column_match, partition) = self
                         .rewrite_insert_partition(
                             input,
@@ -1496,26 +1497,11 @@ impl PlanResolver<'_> {
                     let columns = columns.iter().map(|c| c.as_ref().to_string()).collect();
                     return Err(Self::arity_mismatch(info, columns, input, state));
                 }
-                let name_to_pos: HashMap<String, usize> = info
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| (c.name.to_lowercase(), i))
-                    .collect();
-                for (input_col, user_col) in input_cols.iter().zip(columns.iter()) {
-                    let key = user_col.as_ref().to_lowercase();
-                    let Some(&pos) = name_to_pos.get(&key) else {
-                        return Err(PlanError::invalid(format!(
-                            "column not found in target table: {}",
-                            user_col.as_ref()
-                        )));
+                for (input_col, name) in input_cols.iter().zip(columns) {
+                    let found = info.columns.iter().position(|c| c.name == name.as_ref());
+                    let Some(pos) = found else {
+                        return Err(PlanError::internal("the column list is not resolved"));
                     };
-                    if out[pos].is_some() {
-                        return Err(PlanError::invalid(format!(
-                            "column `{}` specified more than once in INSERT column list",
-                            user_col.as_ref()
-                        )));
-                    }
                     if info.columns[pos]
                         .identity
                         .as_ref()

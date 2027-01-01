@@ -33,6 +33,7 @@ use rand::{RngExt, rng};
 use super::lookahead::Mentions;
 use super::recursion::invalid_recursive_cte;
 use super::sample::SAMPLE_ROUNDING_EPSILON;
+use super::time_travel::no_time_travel;
 use crate::error::{PlanError, PlanResult};
 use crate::function::argument_count::check_argument_count;
 use crate::function::{get_built_in_table_function, is_built_in_generator_function};
@@ -179,7 +180,7 @@ impl PlanResolver<'_> {
             let registry = self.ctx.extension::<DataSourceRegistry>()?;
             if registry.get_data_source(&format).is_ok() {
                 let temporal_options = self
-                    .resolve_time_travel_options(&format, temporal, state)
+                    .resolve_time_travel_options(name.parts(), &format, temporal, state)
                     .await?;
                 let source = spec::ReadDataSource {
                     format: Some(format),
@@ -208,9 +209,7 @@ impl PlanResolver<'_> {
             && let Some(cte) = state.get_cte(&self.cte_name(table_reference))
         {
             if temporal.is_some() {
-                return Err(PlanError::unsupported(
-                    "SQL time travel is not supported for CTEs",
-                ));
+                return Err(no_time_travel(&quoted_name(name.parts())));
             }
             if cte.is_undefined() {
                 return Err(invalid_recursive_cte());
@@ -379,7 +378,8 @@ impl PlanResolver<'_> {
                 let temporal_options = match version {
                     Some(version) if format.eq_ignore_ascii_case("iceberg") => version.options(),
                     _ => {
-                        self.resolve_time_travel_options(format, temporal, state)
+                        let relation = status.name_parts();
+                        self.resolve_time_travel_options(&relation, format, temporal, state)
                             .await?
                     }
                 };
@@ -510,9 +510,7 @@ impl PlanResolver<'_> {
             }
             TableKind::View { .. } => {
                 if temporal.is_some() {
-                    return Err(PlanError::unsupported(
-                        "SQL time travel is not supported for views",
-                    ));
+                    return Err(no_time_travel(&status.quoted_name()));
                 }
                 self.resolve_catalog_view(&status, table_reference, state)
                     .await?
@@ -520,9 +518,7 @@ impl PlanResolver<'_> {
             TableKind::TemporaryView { plan: view, .. }
             | TableKind::GlobalTemporaryView { plan: view, .. } => {
                 if temporal.is_some() {
-                    return Err(PlanError::unsupported(
-                        "SQL time travel is not supported for temporary views",
-                    ));
+                    return Err(no_time_travel(&status.quoted_name()));
                 }
                 state.check_persistent("VIEW", &status.name)?;
                 make_room_to_resolve(view.plan()).await?;

@@ -7,6 +7,7 @@ use datafusion_common::{DFSchema, DFSchemaRef, ScalarValue};
 use datafusion_expr::logical_plan::{FetchType, SkipType};
 use datafusion_expr::{EmptyRelation, Expr, Limit, LogicalPlan, Projection};
 use futures::TryStreamExt;
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::nesting::room_to_plan;
 use lakeserve_execution::memory_pool::execute_query;
@@ -15,9 +16,19 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::state::PlanResolverState;
 
+/// The error of a read at a past version or time of a `relation`, quoted, that only has its
+/// current rows.
+pub(super) fn no_time_travel(relation: &str) -> PlanError {
+    PlanError::condition(
+        "UNSUPPORTED_FEATURE.TIME_TRAVEL",
+        &[("relationId", relation)],
+    )
+}
+
 impl PlanResolver<'_> {
     pub(super) async fn resolve_time_travel_options(
         &self,
+        relation: &[impl AsRef<str>],
         format: &str,
         temporal: Option<spec::TableTemporal>,
         state: &mut PlanResolverState,
@@ -26,10 +37,7 @@ impl PlanResolver<'_> {
             return Ok(vec![]);
         };
         if !format.eq_ignore_ascii_case("iceberg") {
-            return Err(PlanError::unsupported(format!(
-                "SQL time travel is only supported for Iceberg tables, got {}",
-                format.to_ascii_lowercase()
-            )));
+            return Err(no_time_travel(&quoted_name(relation)));
         }
         self.resolve_iceberg_time_travel_options(temporal, state)
             .await
