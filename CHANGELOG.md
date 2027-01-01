@@ -429,6 +429,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - BINARY values in an array, map or struct are cast to a STRING as their text, not as hex bytes.
 
+- `WHERE` sees the columns of a `LATERAL VIEW`, as in `SELECT x FROM t LATERAL VIEW explode(a) v AS x
+  WHERE x > 1`. It failed because the filter ran before the view.
+
+- `JOIN LATERAL explode(a) ON condition` and `LEFT JOIN LATERAL explode(a) ON true`. A condition was
+  not implemented.
+
 - `from_json`, `from_csv`, `from_xml`, `to_json`, `to_csv` and `to_xml` with a column in their
   options used the options of the first row for every row of a batch. They are refused when the
   query is planned, as in Spark.
@@ -738,6 +744,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
   and take less memory.
 
+- Correlated subqueries of more forms: `(SELECT a WHERE a > 1)` that reads only the outer row,
+  `EXISTS` and `IN` with an aggregate, `HAVING`, `LIMIT` or a set operation, subqueries with a CTE, a
+  window or nested aggregates, and those in `HAVING`. They failed with "Physical plan does not
+  support logical expression".
+
 - `POST /v1/traces` takes traces from OpenTelemetry's SDKs and Collector (OTLP over HTTP) and
   writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The
   first request creates `otel_traces`. Table formats can supply rows of their own. See
@@ -773,11 +784,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
 
-- A value in place of a lambda, as in `transform(array(1, 2), 0)` or `filter(a, b > 1)`, which is the
-  result for every element. It was refused.
-
 - `CREATE TABLE t LIKE source`, which copies the columns, partitioning and format of a table, or the
   columns of a view. It was rejected as not implemented.
+
+- A value in place of a lambda, as in `transform(array(1, 2), 0)` or `filter(a, b > 1)`, which is the
+  result for every element. It was refused.
 
 - New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
   columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of
