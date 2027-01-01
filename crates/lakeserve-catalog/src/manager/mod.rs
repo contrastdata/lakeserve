@@ -185,6 +185,40 @@ impl CatalogManager {
         Ok(parts)
     }
 
+    /// The name in full of an object that a stored query, whose names are those of `namespace`
+    /// with its catalog in front, calls `object`.
+    pub fn resolve_object_name_in<T: AsRef<str>>(
+        &self,
+        namespace: &[String],
+        object: &[T],
+    ) -> CatalogResult<Vec<String>> {
+        let state = self.state()?;
+        let object = object.iter().map(|part| part.as_ref().to_string());
+        let object = object.collect::<Vec<_>>();
+        let is_known = match object.as_slice() {
+            [] | [_] => false,
+            [database @ .., _] => {
+                state.catalogs.contains_key(&object[0][..])
+                    || state.is_global_temporary_view_database(database)
+            }
+        };
+        let missing = match (namespace, object.len()) {
+            _ if is_known => &[],
+            (namespace, 1) => namespace,
+            ([catalog, ..], _) => std::slice::from_ref(catalog),
+            ([], _) => &[],
+        };
+        Ok(missing.iter().cloned().chain(object).collect())
+    }
+
+    /// The catalog and the namespace of the session.
+    pub fn current_namespace(&self) -> CatalogResult<Vec<String>> {
+        let state = self.state()?;
+        let mut namespace = vec![state.default_catalog.to_string()];
+        namespace.extend(Vec::<String>::from(state.default_database.clone()));
+        Ok(namespace)
+    }
+
     pub fn track_function(&self, udf: ScalarUDF) -> CatalogResult<CatalogFunctionId> {
         self.tracker.track_function(udf)
     }

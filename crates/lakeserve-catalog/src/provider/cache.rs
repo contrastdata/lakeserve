@@ -812,6 +812,7 @@ mod tests {
                     columns: vec![],
                     comment: None,
                     properties: vec![],
+                    origin: Default::default(),
                 },
             })
         }
@@ -826,6 +827,7 @@ mod tests {
                     columns: vec![],
                     comment: None,
                     properties: vec![],
+                    origin: Default::default(),
                 },
             })
         }
@@ -841,6 +843,7 @@ mod tests {
                     columns: vec![],
                     comment: None,
                     properties: vec![],
+                    origin: Default::default(),
                 },
             }])
         }
@@ -957,6 +960,7 @@ mod tests {
             replace: false,
             comment: None,
             properties: vec![],
+            origin: Default::default(),
         };
         provider.create_view(&ns, "v2", view_options).await.unwrap();
 

@@ -3883,6 +3883,7 @@ async fn test_get_view_impl(name: Option<&str>) {
             columns,
             comment,
             properties,
+            ..
         } => {
             assert_eq!(definition, "SELECT id, data FROM table1 WHERE id > 100");
 
@@ -4015,6 +4016,7 @@ async fn a_server_that_lists_no_endpoints_has_no_views() {
                 replace: false,
                 comment: None,
                 properties: vec![],
+                origin: Default::default(),
             },
         )
         .await

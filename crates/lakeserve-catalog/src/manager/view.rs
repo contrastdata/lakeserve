@@ -1,3 +1,4 @@
+use lakeserve_common::spec::ViewSchemaMode;
 use lakeserve_common_datafusion::catalog::{TableKind, TableStatus};
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,7 @@ pub enum ViewChange {
     Rename(Vec<String>),
     SetProperties(Vec<(String, String)>),
     UnsetProperties(Vec<String>),
+    SetSchemaMode(ViewSchemaMode),
 }
 
 impl CatalogManager {
@@ -213,7 +215,7 @@ impl CatalogManager {
         change: ViewChange,
     ) -> CatalogResult<()> {
         let status = self.get_table_or_view(view).await?;
-        let (columns, definition, comment, mut properties) = match status.kind {
+        let (columns, definition, comment, mut properties, mut origin) = match status.kind {
             TableKind::Table { .. } => {
                 return Err(CatalogError::InvalidArgument(format!(
                     "[EXPECT_VIEW_NOT_TABLE.NO_ALTERNATIVE] The table `{}` does not support ALTER VIEW.",
@@ -243,7 +245,8 @@ impl CatalogManager {
                 definition,
                 comment,
                 properties,
-            } => (columns, definition, comment, properties),
+                origin,
+            } => (columns, definition, comment, properties, origin),
         };
         let mut renamed = None;
         match change {
@@ -253,6 +256,7 @@ impl CatalogManager {
                 properties.extend(set);
             }
             ViewChange::UnsetProperties(keys) => properties.retain(|(key, _)| !keys.contains(key)),
+            ViewChange::SetSchemaMode(mode) => origin.schema_mode = mode,
         }
         let columns = columns.into_iter().map(|column| CreateViewColumnOptions {
             name: column.name,
@@ -267,6 +271,7 @@ impl CatalogManager {
             replace: renamed.is_none(),
             comment,
             properties,
+            origin,
         };
         match renamed {
             None => {

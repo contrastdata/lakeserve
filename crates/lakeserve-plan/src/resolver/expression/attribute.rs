@@ -299,17 +299,12 @@ impl PlanResolver<'_> {
             let Some(variable) = variables.find(variable)? else {
                 continue;
             };
+            state.check_persistent("VARIABLE", variable.name())?;
             let value = match state.session_variables {
                 SessionVariableUse::Values => session_variable_value(&variable),
                 SessionVariableUse::References => {
                     ScalarUDF::from(ReadSessionVariable::new(variables.clone(), &variable))
                         .call(vec![])
-                }
-                SessionVariableUse::Refused => {
-                    return Err(PlanError::analysis(format!(
-                        "a persistent view cannot read the session variable {}",
-                        variable.name()
-                    )));
                 }
             };
             if let Some(inputs) = &mut state.inputs {

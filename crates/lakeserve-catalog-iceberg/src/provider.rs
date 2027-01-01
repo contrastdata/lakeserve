@@ -38,6 +38,7 @@ use lakeserve_common_datafusion::catalog::{
     CapabilityFingerprint, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
     DatabaseStatus, IcebergRestTableSessionRef, PublishDeadline, ScanAuthority,
     TableAccessSessionRef, TableColumnStatus, TableKind, TableStatus, VendedStorageCredentials,
+    ViewOrigin,
 };
 use lakeserve_iceberg::operations::commit_retry::CommitRetryPolicy;
 use lakeserve_iceberg::utils::partition_transform::{
@@ -1133,7 +1134,18 @@ impl IcebergRestCatalogProvider {
             current_version_id.to_string(),
         );
 
-        let properties: Vec<_> = properties.into_iter().collect();
+        let mut properties: Vec<_> = properties.into_iter().collect();
+        let mut origin = ViewOrigin::take_from(&mut properties);
+        // Another engine may have created the view, and may call this catalog otherwise.
+        if let Some(version) = current_version
+            && !version.default_namespace.0.is_empty()
+        {
+            let names_of = version.default_catalog.as_deref().unwrap_or(catalog);
+            origin.namespace = vec![names_of.to_string()];
+            origin
+                .namespace
+                .extend(version.default_namespace.0.iter().cloned());
+        }
 
         Ok(TableStatus {
             catalog: Some(catalog.to_string()),
@@ -1144,6 +1156,7 @@ impl IcebergRestCatalogProvider {
                 columns,
                 comment,
                 properties,
+                origin,
             },
         })
     }
@@ -2221,6 +2234,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             replace,
             comment,
             properties,
+            origin,
         } = options;
 
         if (if_not_exists || replace)
@@ -2274,6 +2288,15 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
 
+        // The catalog of the names is left out if it is this one, which others may call
+        // otherwise.
+        let (default_catalog, default_namespace) = match origin.namespace.split_first() {
+            Some((catalog, namespace)) if !namespace.is_empty() => {
+                let catalog = Some(catalog).filter(|catalog| **catalog != self.name);
+                (catalog.cloned(), namespace.to_vec())
+            }
+            _ => (None, database.clone().into()),
+        };
         let view_version = crate::r#gen::ViewVersion {
             version_id: 1, // FIXME: When `replace` is supported and used, this should be a new version id.
             timestamp_ms,
@@ -2282,14 +2305,14 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             representations: vec![crate::r#gen::ViewRepresentation::SqlViewRepresentation(
                 Box::new(sql_representation),
             )],
-            default_catalog: None,
-            default_namespace: Box::new(database.clone().into()),
+            default_catalog,
+            default_namespace: Box::new(crate::r#gen::Namespace(default_namespace)),
         };
 
         let mut props = HashMap::new();
         let mut path = None;
         let mut location = None;
-        for (k, v) in properties {
+        for (k, v) in properties.into_iter().chain(origin.into_properties()) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 if k.eq_ignore_ascii_case("path") {
@@ -2421,6 +2444,7 @@ impl CatalogProvider for IcebergRestCatalogProvider {
                     columns: Vec::new(),
                     comment: None,
                     properties: Vec::new(),
+                    origin: ViewOrigin::default(),
                 },
             })
             .collect())

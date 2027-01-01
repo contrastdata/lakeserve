@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::execution::TaskContext;
 use datafusion_common::{DataFusionError, Result, not_impl_err, plan_err};
 use lakeserve_catalog::manager::CatalogManager;
@@ -11,10 +11,11 @@ use lakeserve_common_datafusion::catalog::{
     CommitAuthority, LakehouseExecutionContext, PublishDeadline, TableKind,
 };
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::type_coercion::up_cast::can_up_cast;
 use lakeserve_source::lakesource::LakeSourceAlterTableOperation;
 
 use crate::catalog_support::commit::{IcebergCatalogCommitCoordinator, is_catalog_conflict};
-use crate::datasource::type_converter::arrow_type_to_iceberg;
+use crate::datasource::type_converter::{arrow_type_to_iceberg, iceberg_type_to_arrow};
 use crate::lake_source::{IcebergLakeSource, metadata_location_from_properties};
 use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy};
 use crate::operations::metadata_commit::{
@@ -23,7 +24,7 @@ use crate::operations::metadata_commit::{
 };
 use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::schema_evolution::{promote_field_defaults, validate_type_promotion};
-use crate::spec::{MetadataLog, NestedField, PrimitiveType, Schema, TableMetadata, Type};
+use crate::spec::{MetadataLog, NestedField, Schema, TableMetadata, Type};
 use crate::table::metadata_loader::{
     encode_metadata_file, load_metadata_file_bytes, metadata_file_extension_from_properties,
     metadata_file_version_from_path, metadata_location_to_object_path_string,
@@ -531,45 +532,9 @@ pub fn catalog_alter_updates(
 
 /// Whether Spark lets a change of a column from `from` to `to` reach the table format
 /// (`Cast.canUpCast`); Spark rejects the other changes as NOT_SUPPORTED_CHANGE_COLUMN.
-fn spark_can_up_cast(from: &Type, to: &Type) -> bool {
-    use PrimitiveType::{Date, Decimal, Double, Float, Int, Long, String, Timestamp, Timestamptz};
-    let (Type::Primitive(from), Type::Primitive(to)) = (from, to) else {
-        return from == to;
-    };
-    let rank = |t: &PrimitiveType| match t {
-        Int => Some(0),
-        Long => Some(1),
-        Float => Some(2),
-        Double => Some(3),
-        _ => None,
-    };
-    let digits = |t: &PrimitiveType| match t {
-        Int => Some(10),
-        Long => Some(20),
-        _ => None,
-    };
-    match (from, to) {
-        _ if from == to => true,
-        (_, String) => true,
-        (Date, Timestamp | Timestamptz) | (Timestamp, Timestamptz) | (Timestamptz, Timestamp) => {
-            true
-        }
-        (
-            Decimal {
-                precision: p1,
-                scale: s1,
-            },
-            Decimal {
-                precision: p2,
-                scale: s2,
-            },
-        ) => p2 - s2 >= p1 - s1 && s2 >= s1,
-        (_, Decimal { precision, scale }) => digits(from).is_some_and(|d| precision - scale >= d),
-        (Decimal { precision, scale }, _) => {
-            *scale == 0 && digits(to).is_some_and(|d| *precision < d)
-        }
-        _ => rank(from).zip(rank(to)).is_some_and(|(a, b)| a < b),
-    }
+fn spark_can_up_cast(from: &Type, to: &Type) -> Result<bool> {
+    let field = |t| Ok::<_, DataFusionError>(Field::new("", iceberg_type_to_arrow(t)?, true));
+    Ok(can_up_cast(&field(from)?, &field(to)?))
 }
 
 fn update_column(
@@ -876,7 +841,7 @@ fn alter_column_type(
         }
         let to = validate_type_promotion(format_version, field, &column_path.join("."), &target)
             .map_err(|error| {
-                if spark_can_up_cast(&field.field_type, &target) {
+                if spark_can_up_cast(&field.field_type, &target).unwrap_or_default() {
                     error
                 } else {
                     DataFusionError::Plan(format!("[NOT_SUPPORTED_CHANGE_COLUMN] {error}"))
@@ -1184,6 +1149,7 @@ mod tests {
     use lakeserve_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 
     use super::*;
+    use crate::spec::PrimitiveType;
 
     /// A table with `id BIGINT, d DATE, s STRING, i INT`, partitioned by `partition` on `d`.
     fn metadata(format_version: u8, partition: Option<&str>) -> TableMetadata {
@@ -1514,7 +1480,11 @@ mod tests {
             (decimal(10, 2), decimal(14, 2), true),
             (decimal(10, 2), decimal(10, 3), false),
         ] {
-            assert_eq!(spark_can_up_cast(&from, &to), expected, "{from} to {to}");
+            assert_eq!(
+                spark_can_up_cast(&from, &to).expect("iceberg types"),
+                expected,
+                "{from} to {to}"
+            );
         }
     }
 

@@ -658,6 +658,19 @@
                   {
                     "sequence": [
                       {
+                        "nonTerminal": "Keyword(With)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Schema)"
+                      },
+                      {
+                        "nonTerminal": "ViewSchemaMode"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
                         "nonTerminal": "Option(Keyword(As))"
                       },
                       {
@@ -2228,6 +2241,19 @@
                       },
                       {
                         "nonTerminal": "PropertyList"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(With)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Schema)"
+                      },
+                      {
+                        "nonTerminal": "ViewSchemaMode"
                       }
                     ]
                   }
@@ -5223,6 +5249,14 @@
               }
             },
             {
+              "name": "Keyword(Binding)",
+              "node": {
+                "terminal": {
+                  "keyword": "BINDING"
+                }
+              }
+            },
+            {
               "name": "Keyword(Bool)",
               "node": {
                 "terminal": {
@@ -5459,6 +5493,14 @@
               "node": {
                 "terminal": {
                   "keyword": "COMMENT"
+                }
+              }
+            },
+            {
+              "name": "Keyword(Compensation)",
+              "node": {
+                "terminal": {
+                  "keyword": "COMPENSATION"
                 }
               }
             },
@@ -15633,6 +15675,44 @@
                   },
                   {
                     "nonTerminal": "Operator(RightParenthesis)"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "ViewSchemaMode",
+              "node": {
+                "choice": [
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Binding)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Compensation)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Type)"
+                      },
+                      {
+                        "nonTerminal": "Keyword(Evolution)"
+                      }
+                    ]
+                  },
+                  {
+                    "sequence": [
+                      {
+                        "nonTerminal": "Keyword(Evolution)"
+                      }
+                    ]
                   }
                 ]
               }

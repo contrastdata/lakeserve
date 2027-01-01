@@ -38,6 +38,9 @@ impl PlanResolver<'_> {
         let Ok(registry) = self.ctx.extension::<DataSourceRegistry>() else {
             return;
         };
+        let Ok(manager) = self.ctx.extension::<CatalogManager>() else {
+            return;
+        };
         let names = (reads.names.iter())
             .filter(|name| !reads.may_be_cte(name))
             .filter(|name| {
@@ -50,7 +53,11 @@ impl PlanResolver<'_> {
                     .is_err(),
                 _ => true,
             })
-            .map(|name| Vec::<String>::from(name.clone()))
+            .filter_map(|name| {
+                let namespace = state.view_namespace();
+                let name = manager.resolve_object_name_in(namespace, name.parts());
+                name.ok()
+            })
             .collect::<Vec<_>>();
         self.look_up_names_ahead(names.into_iter(), state).await;
     }

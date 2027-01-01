@@ -178,6 +178,7 @@ mod tests {
     mod statistics_on_write;
     mod storage_credentials;
     mod stored_binary;
+    mod stored_views;
     mod string_arguments;
     mod string_function_arguments;
     mod struct_comparisons;

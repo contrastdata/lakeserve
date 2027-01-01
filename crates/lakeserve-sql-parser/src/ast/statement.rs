@@ -15,15 +15,15 @@ use crate::ast::expression::{
 use crate::ast::identifier::{Ident, ObjectName, table_ident};
 use crate::ast::keywords;
 use crate::ast::keywords::{
-    Add, After, All, Alter, Always, Analyze, And, As, Buckets, By, Cache, Call, Cascade, Catalog,
-    Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collation, Collection, Column,
-    Columns, Comment, Compute, Constraint, Contains, Cost, Create, Current, Data, Database,
-    Databases, Dbproperties, Declare, Default, Defined, Definer, Delete, Delimited, Desc, Describe,
-    Deterministic, Directory, Distributed, Drop, Escaped, Evolution, Execute, Exists, Explain,
-    Extended, External, Fields, Fileformat, First, For, Format, Formatted, From, Function,
-    Functions, Generated, Global, Identity, If, Immediate, In, Increment, Index, Indexes, Inpath,
-    Inputformat, Insert, Interval, Into, Invoker, Is, Items, Keys, Language, Lazy, Like, Limit,
-    Lines, Load, Local, Location, Map, Matched, Materialize, Merge, Msck, Name, Namespace,
+    Add, After, All, Alter, Always, Analyze, And, As, Binding, Buckets, By, Cache, Call, Cascade,
+    Catalog, Catalogs, Change, Check, Clear, Cluster, Clustered, Codegen, Collation, Collection,
+    Column, Columns, Comment, Compensation, Compute, Constraint, Contains, Cost, Create, Current,
+    Data, Database, Databases, Dbproperties, Declare, Default, Defined, Definer, Delete, Delimited,
+    Desc, Describe, Deterministic, Directory, Distributed, Drop, Escaped, Evolution, Execute,
+    Exists, Explain, Extended, External, Fields, Fileformat, First, For, Format, Formatted, From,
+    Function, Functions, Generated, Global, Identity, If, Immediate, In, Increment, Index, Indexes,
+    Inpath, Inputformat, Insert, Interval, Into, Invoker, Is, Items, Keys, Language, Lazy, Like,
+    Limit, Lines, Load, Local, Location, Map, Matched, Materialize, Merge, Msck, Name, Namespace,
     Namespaces, Noscan, Not, Null, On, Options, Or, Outputformat, Overwrite, Partition,
     Partitioned, Partitions, Properties, Purge, Reads, Recover, Refresh, Rename, Repair, Replace,
     Reset, Restrict, Return, Returns, Row, Schema, Schemas, Security, Serde, Serdeproperties, Set,
@@ -957,6 +957,16 @@ pub enum FileFormat {
 pub enum CreateViewClause {
     Comment(Comment, StringLiteral),
     Properties(Tblproperties, PropertyList),
+    Schema(With, Schema, ViewSchemaMode),
+}
+
+/// What a view does when the columns of its query change.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub enum ViewSchemaMode {
+    Binding(Binding),
+    Compensation(Compensation),
+    TypeEvolution(Type, Evolution),
+    Evolution(Evolution),
 }
 
 /// What follows the name in `CREATE FUNCTION`.
@@ -1325,6 +1335,7 @@ pub enum AlterViewOperation {
         if_exists: Option<(If, Exists)>,
         properties: PropertyKeyList,
     },
+    SetSchemaMode(With, Schema, ViewSchemaMode),
     Query(
         Option<As>,
         #[parser(function = |(q, _), o| compose(q, o))] SourceQuery,

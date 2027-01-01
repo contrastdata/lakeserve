@@ -5,17 +5,14 @@ use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::catalog::TableFunctionArgs;
 use datafusion::datasource::{TableProvider, provider_as_source, source_as_provider};
 use datafusion_common::{DFSchema, ScalarValue, TableReference};
-use datafusion_expr::{
-    Expr, LogicalPlan, SubqueryAlias, TableScanBuilder, TableSource, UNNAMED_TABLE,
-};
+use datafusion_expr::{Expr, LogicalPlan, TableScanBuilder, TableSource, UNNAMED_TABLE};
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::lakehouse::TableAccessPurpose;
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
-use lakeserve_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
-use lakeserve_common_datafusion::column_metadata::with_column_comments;
+use lakeserve_common_datafusion::catalog::{LakehouseOperation, TableKind};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::literal::LiteralEvaluator;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
@@ -260,6 +257,7 @@ impl PlanResolver<'_> {
         // A format-owned relation and its base table must use the same catalog entry,
         // whichever is read first. Explicit time travel selects its own version.
         let lookup = async |state: &mut PlanResolverState, name: &[String]| {
+            let name = &manager.resolve_object_name_in(state.view_namespace(), name)?;
             if temporal.is_some() {
                 return manager
                     .get_table_or_view_for_snapshot(name, snapshot_id, max_staleness)
@@ -282,7 +280,7 @@ impl PlanResolver<'_> {
         let status = lookup(state, &reference).await;
         let mut selected = vec![];
         let (status, catalog_reference, lake_relation) = match status {
-            Ok(status) => (status, reference.clone(), None),
+            Ok(status) => (status, reference.as_slice(), None),
             // A catalog without nested namespaces may fail the request for
             // `database.table.relation` instead of finding no such table.
             Err(error @ CatalogError::NotFound(_, _))
@@ -323,17 +321,20 @@ impl PlanResolver<'_> {
                     }
                     LakeRelationResolution::Selected(selection) => {
                         selected = selection.read_options;
-                        (base_status, base_reference.to_vec(), None)
+                        (base_status, base_reference, None)
                     }
                     LakeRelationResolution::Supported(relation) => (
                         base_status,
-                        base_reference.to_vec(),
+                        base_reference,
                         Some((relation_provider, relation)),
                     ),
                 }
             }
             Err(error) => return Err(error.into()),
         };
+        let relation = reference.iter().skip(catalog_reference.len());
+        let catalog_reference =
+            manager.resolve_object_name_in(state.view_namespace(), catalog_reference)?;
         let table_reference = match table_reference {
             Ok(table_reference) => table_reference,
             Err(_) if lake_relation.is_some() || !selected.is_empty() => {
@@ -384,7 +385,7 @@ impl PlanResolver<'_> {
                     }
                 };
                 let asked = state.inputs.is_some().then(|| spec::ReadNamedTable {
-                    name,
+                    name: catalog_reference.clone().into(),
                     temporal: None,
                     sample: None,
                     options: options.clone(),
@@ -484,7 +485,6 @@ impl PlanResolver<'_> {
                     self.with_metadata_columns(data_source.as_ref(), table_source, state)?;
                 if let Some((temporal, sample, options)) = view_read {
                     let base = manager.resolve_fully_qualified_object_name(&catalog_reference)?;
-                    let relation = reference.iter().skip(catalog_reference.len());
                     let name = base
                         .into_iter()
                         .chain(relation.cloned())
@@ -509,24 +509,14 @@ impl PlanResolver<'_> {
                     state,
                 )?
             }
-            TableKind::View {
-                definition,
-                columns,
-                comment: _,
-                properties: _,
-            } => {
+            TableKind::View { .. } => {
                 if temporal.is_some() {
                     return Err(PlanError::unsupported(
                         "SQL time travel is not supported for views",
                     ));
                 }
-                self.resolve_table_view(
-                    definition.clone(),
-                    columns.clone(),
-                    table_reference.clone(),
-                    state,
-                )
-                .await?
+                self.resolve_catalog_view(&status, table_reference, state)
+                    .await?
             }
             TableKind::TemporaryView { plan: view, .. }
             | TableKind::GlobalTemporaryView { plan: view, .. } => {
@@ -535,6 +525,7 @@ impl PlanResolver<'_> {
                         "SQL time travel is not supported for temporary views",
                     ));
                 }
+                state.check_persistent("VIEW", &status.name)?;
                 make_room_to_resolve(view.plan()).await?;
                 let plan = self.resolve_stored_view(&status, view, state).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
@@ -582,41 +573,6 @@ impl PlanResolver<'_> {
             state,
         )
         .await
-    }
-
-    /// Resolves a persistent view by re-parsing its SQL definition into a logical plan.
-    async fn resolve_table_view(
-        &self,
-        definition: String,
-        columns: Vec<TableColumnStatus>,
-        table_reference: TableReference,
-        state: &mut PlanResolverState,
-    ) -> PlanResult<LogicalPlan> {
-        let ast = lakeserve_sql_analyzer::parser::parse_one_statement(&definition)?;
-        let spec_plan = lakeserve_sql_analyzer::statement::from_ast_statement(ast)?;
-        let plan = match spec_plan {
-            spec::Plan::Query(query_plan) => {
-                let mut scope = state.enter_own_scope();
-                self.resolve_stored_query(query_plan, scope.state()).await?
-            }
-            _ => {
-                return Err(PlanError::invalid("view definition must be a query"));
-            }
-        };
-        let plan =
-            LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(Arc::new(plan), table_reference)?);
-        if columns.is_empty() {
-            Ok(plan)
-        } else {
-            let names = state.register_field_names(columns.iter().map(|c| &c.name));
-            let plan = rename_logical_plan(plan, &names)?;
-            let comments = columns.into_iter().map(|column| column.comment);
-            let plan = with_column_comments(plan, &comments.collect::<Vec<_>>())?;
-            // Spark renames view columns below the view's alias, so missing-reference
-            // recovery must not see the definition's column names under this output.
-            state.register_missing_input_boundary(&plan);
-            Ok(plan)
-        }
     }
 
     /// Resolves the query of a view or a function, which the statement does not show.

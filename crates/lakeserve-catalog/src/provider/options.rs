@@ -3,7 +3,7 @@ pub use lakeserve_common::spec::{ColumnChange, CreateTableMode};
 pub use lakeserve_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use lakeserve_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
-    PublishDeadline, TemporaryViewSource, ViewPlan,
+    PublishDeadline, TemporaryViewSource, ViewOrigin, ViewPlan,
 };
 use serde::{Deserialize, Serialize};
 
@@ -149,6 +149,7 @@ pub struct CreateViewOptions {
     pub replace: bool,
     pub comment: Option<String>,
     pub properties: Vec<(String, String)>,
+    pub origin: ViewOrigin,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]

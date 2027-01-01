@@ -13,8 +13,9 @@ use lakeserve_catalog::provider::{
 };
 use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
+use lakeserve_common::spec::ViewSchemaMode;
 use lakeserve_common::storage_credentials::is_storage_option_key;
-use lakeserve_common_datafusion::catalog::{TableKind, TemporaryViewSource, ViewPlan};
+use lakeserve_common_datafusion::catalog::{TableKind, TemporaryViewSource, ViewOrigin, ViewPlan};
 use lakeserve_common_datafusion::column_metadata::{
     column_comment, output_fields, with_column_comments,
 };
@@ -42,13 +43,20 @@ impl PlanResolver<'_> {
             replace,
             comment,
             properties,
+            schema_mode,
         } = definition;
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let name = manager.resolve_fully_qualified_object_name(view.parts())?;
+        state.created_view = Some(quoted_name(&name));
         // Resolve the query plan to register fields in state and extract column types.
-        state.session_variables = SessionVariableUse::Refused;
         let resolved_input = self.resolve_query_plan(*input, state).await?;
-        let schema = resolved_input.schema();
-        let names = Self::get_field_names(schema, state)?;
-        let names = self.view_column_names(&view, columns.as_deref(), names)?;
+        let query_columns = Self::get_field_names(resolved_input.schema(), state)?;
+        let names = self.view_column_names(&view, columns.as_deref(), query_columns.clone())?;
+        // The query cannot give the view other columns than those that the statement lists.
+        let schema_mode = match schema_mode.unwrap_or_default() {
+            ViewSchemaMode::Evolution if columns.is_some() => ViewSchemaMode::TypeEvolution,
+            mode => mode,
+        };
         // A column without a comment of its own has that of the column that the query reads.
         let mut comments = columns.into_iter().flatten().map(|column| column.comment);
         let columns = names
@@ -70,6 +78,12 @@ impl PlanResolver<'_> {
                 if_not_exists,
                 replace,
                 properties,
+                origin: ViewOrigin {
+                    schema_mode,
+                    namespace: manager.current_namespace()?,
+                    query_columns,
+                    settings: self.config.view_settings(),
+                },
             },
         };
         self.resolve_catalog_command(command)
@@ -269,7 +283,9 @@ impl PlanResolver<'_> {
         operation: spec::AlterViewOperation,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
-        use spec::AlterViewOperation::{Query, Rename, SetProperties, UnsetProperties};
+        use spec::AlterViewOperation::{
+            Query, Rename, SetProperties, SetSchemaMode, UnsetProperties,
+        };
         let status = self
             .ctx
             .extension::<CatalogManager>()?
@@ -282,6 +298,7 @@ impl PlanResolver<'_> {
                     TableKind::View {
                         comment,
                         properties,
+                        origin,
                         ..
                     } => {
                         let definition = spec::ViewDefinition {
@@ -292,6 +309,7 @@ impl PlanResolver<'_> {
                             replace: true,
                             comment,
                             properties,
+                            schema_mode: Some(origin.schema_mode),
                         };
                         return self
                             .resolve_catalog_create_view(view, definition, state)
@@ -324,6 +342,7 @@ impl PlanResolver<'_> {
             Rename { name } => ViewChange::Rename(name.into()),
             SetProperties { properties } => ViewChange::SetProperties(properties),
             UnsetProperties { keys } => ViewChange::UnsetProperties(keys),
+            SetSchemaMode { mode } => ViewChange::SetSchemaMode(mode),
         };
         self.resolve_catalog_command(CatalogCommand::AlterView {
             view: view.into(),
