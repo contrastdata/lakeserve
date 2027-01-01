@@ -1,6 +1,6 @@
 SortPreservingMergeExec: [#0@0 ASC]
   SortExec: expr=[#0@0 ASC], preserve_partitioning=[true]
-    ProjectionExec: expr=[#1@0 as #0, spark_decimal_divide(sum(CASE WHEN all_nations.#2 = Utf8("BRAZIL") THEN all_nations.#3 WHEN Boolean(true) THEN Int32(0) END)@1, CASE WHEN sum(all_nations.#3)@2 = 0.0000 THEN CAST(raise_error(Division by zero) AS Decimal128(38, 4)) ELSE sum(all_nations.#3)@2 END) as #4]
+    ProjectionExec: expr=[#1@0 as #0, spark_decimal_divide(sum(CASE WHEN all_nations.#2 = Utf8("BRAZIL") THEN all_nations.#3 WHEN Boolean(true) THEN Int32(0) END)@1, CASE WHEN sum(all_nations.#3)@2 = 0.0000 THEN CAST(raise_error(DIVIDE_BY_ZERO, config, "spark.sql.ansi.enabled") AS Decimal128(38, 4)) ELSE sum(all_nations.#3)@2 END) as #4]
       AggregateExec: mode=FinalPartitioned, gby=[#1@0 as #1], aggr=[sum(CASE WHEN all_nations.#2 = BRAZIL THEN all_nations.#3 ELSE 0.0000 END) as sum(CASE WHEN all_nations.#2 = Utf8("BRAZIL") THEN all_nations.#3 WHEN Boolean(true) THEN Int32(0) END), sum(all_nations.#3)]
         RepartitionExec: partitioning=Hash([#1@0], 64), input_partitions=64
           AggregateExec: mode=Partial, gby=[#1@0 as #1], aggr=[sum(CASE WHEN all_nations.#2 = BRAZIL THEN all_nations.#3 ELSE 0.0000 END) as sum(CASE WHEN all_nations.#2 = Utf8("BRAZIL") THEN all_nations.#3 WHEN Boolean(true) THEN Int32(0) END), sum(all_nations.#3)]

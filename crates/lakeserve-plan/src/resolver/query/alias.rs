@@ -4,6 +4,7 @@ use datafusion_common::arrow::datatypes::Schema;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DFSchema, TableReference};
 use datafusion_expr::{Expr, LogicalPlan, Projection, SubqueryAlias};
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec;
 use lakeserve_sql_analyzer::query::AUTO_GENERATED_SUBQUERY_NAME;
 
@@ -171,10 +172,12 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LogicalPlan> {
         let schema = input.schema();
         if columns.len() != schema.fields().len() {
-            return Err(PlanError::invalid(format!(
-                "number of column names ({}) does not match number of columns ({})",
-                columns.len(),
-                schema.fields().len()
+            return Err(PlanError::analysis(condition_message(
+                "ASSIGNMENT_ARITY_MISMATCH",
+                &[
+                    ("numTarget", &schema.fields().len().to_string()),
+                    ("numExpr", &columns.len().to_string()),
+                ],
             )));
         }
         let expr = schema

@@ -1,7 +1,7 @@
 MaterializedCteExec: name=inv
-  ProjectionExec: expr=[#0@1 as #1, #2@2 as #3, #4@3 as #5, #6@4 as #7, #8@5 as #9, #10@6 as #11, CASE WHEN __common_expr_1@0 THEN NULL ELSE #8@5 / CASE WHEN __common_expr_1@0 THEN CAST(raise_error(Division by zero) AS Float64) ELSE #10@6 END END as #12]
+  ProjectionExec: expr=[#0@1 as #1, #2@2 as #3, #4@3 as #5, #6@4 as #7, #8@5 as #9, #10@6 as #11, CASE WHEN __common_expr_1@0 THEN NULL ELSE #8@5 / CASE WHEN __common_expr_1@0 THEN CAST(raise_error(DIVIDE_BY_ZERO, config, "spark.sql.ansi.enabled") AS Float64) ELSE #10@6 END END as #12]
     ProjectionExec: expr=[avg(inventory.#13)@0 = 0 as __common_expr_1, #14@1 as #0, #15@2 as #2, #16@3 as #4, #17@4 as #6, stddev(inventory.#13)@5 as #8, avg(inventory.#13)@0 as #10]
-      FilterExec: CASE WHEN __common_expr_5@0 THEN 0 ELSE stddev(inventory.#13)@5 / CASE WHEN __common_expr_5@0 THEN CAST(raise_error(Division by zero) AS Float64) ELSE avg(inventory.#13)@6 END END > 1, projection=[avg(inventory.#13)@6, #14@1, #15@2, #16@3, #17@4, stddev(inventory.#13)@5]
+      FilterExec: CASE WHEN __common_expr_5@0 THEN 0 ELSE stddev(inventory.#13)@5 / CASE WHEN __common_expr_5@0 THEN CAST(raise_error(DIVIDE_BY_ZERO, config, "spark.sql.ansi.enabled") AS Float64) ELSE avg(inventory.#13)@6 END END > 1, projection=[avg(inventory.#13)@6, #14@1, #15@2, #16@3, #17@4, stddev(inventory.#13)@5]
         ProjectionExec: expr=[avg(inventory.#13)@5 = 0 as __common_expr_5, #14@0 as #14, #15@1 as #15, #16@2 as #16, #17@3 as #17, stddev(inventory.#13)@4 as stddev(inventory.#13), avg(inventory.#13)@5 as avg(inventory.#13)]
           AggregateExec: mode=SinglePartitioned, gby=[#14@3 as #14, #15@2 as #15, #16@1 as #16, #17@4 as #17], aggr=[stddev(inventory.#13), avg(inventory.#13)]
             ProjectionExec: expr=[CAST(inv_quantity_on_hand@0 AS Float64) as __common_expr_3, i_item_sk@1 as #16, w_warehouse_sk@2 as #15, w_warehouse_name@3 as #14, d_moy@4 as #17]

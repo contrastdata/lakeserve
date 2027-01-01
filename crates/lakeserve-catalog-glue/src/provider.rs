@@ -608,9 +608,7 @@ impl CatalogProvider for GlueCatalogProvider {
             Err(e) => return Err(database_error(&name, e)),
         };
         if !tables.is_empty() && !cascade {
-            return Err(CatalogError::InvalidArgument(format!(
-                "database {name} is not empty"
-            )));
+            return Err(CatalogError::SchemaNotEmpty(name));
         }
         // Each table is dropped as `DROP TABLE` drops it, with its held state forgotten. A table
         // that a concurrent drop already removed is an acceptable outcome for a cascade.

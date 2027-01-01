@@ -1127,7 +1127,7 @@ async fn drops_delete_directories_and_renames_are_not_supported() {
     };
     assert!(matches!(
         catalog.drop_database(&a, keep.clone()).await,
-        Err(CatalogError::InvalidArgument(_))
+        Err(CatalogError::SchemaNotEmpty(_))
     ));
     let drop = DropTableOptions {
         if_exists: false,

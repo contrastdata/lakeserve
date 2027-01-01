@@ -23,10 +23,7 @@ async fn assert_unresolved(tables: &Tables, query: &str) -> Result<()> {
         Ok(_) => Err(format!("{query} succeeded").into()),
         Err(error) => {
             let error = error.to_string();
-            assert!(
-                error.contains("cannot resolve attribute"),
-                "{query}: {error}"
-            );
+            assert!(error.contains("[UNRESOLVED_COLUMN."), "{query}: {error}");
             Ok(())
         }
     }

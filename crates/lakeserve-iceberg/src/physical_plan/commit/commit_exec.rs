@@ -2190,11 +2190,8 @@ fn commit_state_unknown_error(failure: &str, cause: Option<&DataFusionError>) ->
 /// write was planned.
 pub(crate) fn replaced_table_error(table_url: &Url) -> DataFusionError {
     DataFusionError::External(Box::new(CatalogError::NotFound(
-        lakeserve_catalog::error::CatalogObject::Table,
-        format!(
-            "[TABLE_OR_VIEW_NOT_FOUND] Table or view not found: the table at {table_url} was \
-             dropped or replaced before the write committed"
-        ),
+        lakeserve_catalog::error::CatalogObject::TableMetadata,
+        format!("the table at {table_url} was dropped or replaced before the write committed"),
     )))
 }
 

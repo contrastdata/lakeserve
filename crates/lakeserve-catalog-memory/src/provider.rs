@@ -230,10 +230,9 @@ impl MemoryCatalogProvider {
                             let found = properties.iter().any(|(k, _)| k == key)
                                 || (key == "comment" && comment.is_some());
                             if !found && !if_exists {
-                                return Err(CatalogError::NotFound(
-                                    CatalogObject::Table,
-                                    format!("property '{key}' not found on table '{table}'"),
-                                ));
+                                return Err(CatalogError::InvalidArgument(format!(
+                                    "property '{key}' not found on table '{table}'"
+                                )));
                             }
                             if key == "comment" {
                                 *comment = None;
@@ -407,9 +406,8 @@ impl CatalogProvider for MemoryCatalogProvider {
         match self.databases.entry(database.clone()) {
             Entry::Occupied(entry) => {
                 if !cascade && (!entry.get().tables.is_empty() || !entry.get().views.is_empty()) {
-                    return Err(CatalogError::InvalidArgument(format!(
-                        "Cannot drop non-empty database '{}', use CASCADE",
-                        quote_namespace_if_needed(database),
+                    return Err(CatalogError::SchemaNotEmpty(quote_namespace_if_needed(
+                        database,
                     )));
                 }
                 let _ = entry.remove_entry();

@@ -164,7 +164,7 @@ fn brackets_need_an_index_or_a_name() -> Result<()> {
                     ),
                     (
                         "SELECT a[zz] FROM VALUES (array(1)) t(a)",
-                        "cannot resolve attribute",
+                        "[UNRESOLVED_COLUMN.WITH_SUGGESTION]",
                     ),
                 ],
             )

@@ -265,7 +265,7 @@ fn a_name_selects_a_tag_a_snapshot_or_a_time_to_read_only() -> Result<()> {
                 "INSERT INTO t.snapshots VALUES (1)",
                 "TABLE_OR_VIEW_NOT_FOUND",
             ),
-            ("DROP TABLE t.branch_audit", "not found"),
+            ("DROP TABLE t.branch_audit", "TABLE_OR_VIEW_NOT_FOUND"),
         ] {
             let error = error(&tables, statement).await?;
             assert!(error.contains(expected), "{statement}: {error}");

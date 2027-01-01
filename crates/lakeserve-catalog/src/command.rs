@@ -2,6 +2,7 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::execution::TaskContext;
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec::StorageLevel;
 use lakeserve_common_datafusion::array::serde::ArrowSerializer;
 use lakeserve_common_datafusion::catalog::{FunctionStatus, LakehouseOperation, TableKind};
@@ -599,7 +600,8 @@ impl CatalogCommand {
                 if options.purge && !manager.purges_dropped_tables(&table)? {
                     drop_and_purge_table(ctx, manager, &table, options).await?;
                 } else {
-                    manager.drop_table(&table, options).await?;
+                    let dropped = manager.drop_table(&table, options).await;
+                    told_apart(dropped, manager, &table, "DROP TABLE").await?;
                 }
                 display.bools().to_record_batch(vec![true])?
             }
@@ -974,7 +976,8 @@ impl CatalogCommand {
             }
             CatalogCommand::DropView { view, options } => {
                 manager.forget_cached_table(&view).await?;
-                manager.drop_maybe_temporary_view(&view, options).await?;
+                let dropped = manager.drop_maybe_temporary_view(&view, options).await;
+                told_apart(dropped, manager, &view, "DROP VIEW").await?;
                 display.bools().to_record_batch(vec![true])?
             }
             CatalogCommand::CreateTemporaryView {
@@ -1140,6 +1143,40 @@ impl CatalogCommand {
         };
         Ok(batch)
     }
+}
+
+/// The result `dropped` of the `operation` that drops the table or view `name`: if there is none of
+/// its kind but one of the other, the error says which command to use.
+async fn told_apart(
+    dropped: CatalogResult<()>,
+    manager: &CatalogManager,
+    name: &[String],
+    operation: &str,
+) -> CatalogResult<()> {
+    let Err(CatalogError::NotFound(CatalogObject::Table | CatalogObject::View, _)) = &dropped
+    else {
+        return dropped;
+    };
+    let Ok(found) = manager.get_table_or_view(name).await else {
+        return dropped;
+    };
+    let (required, kind, alternative) = match found.kind {
+        TableKind::Table { is_external, .. } => {
+            let kind = if is_external { "EXTERNAL" } else { "MANAGED" };
+            ("VIEW", kind, "DROP TABLE")
+        }
+        _ => ("EXTERNAL or MANAGED", "VIEW", "DROP VIEW"),
+    };
+    Err(CatalogError::WrongKind(condition_message(
+        "WRONG_COMMAND_FOR_OBJECT_TYPE",
+        &[
+            ("operation", operation),
+            ("requiredType", required),
+            ("objectName", &name.join(".")),
+            ("foundType", kind),
+            ("alternative", alternative),
+        ],
+    )))
 }
 
 /// Drops a table and deletes the files its metadata reaches, as Spark's Iceberg catalog does
@@ -2102,12 +2139,7 @@ mod tests {
         };
 
         assert!(
-            matches!(
-                error,
-                CatalogError::NotFound(CatalogObject::Table, ref message)
-                    if message.contains("[TABLE_OR_VIEW_NOT_FOUND]")
-                        && message.contains("missing")
-            ),
+            matches!(error, CatalogError::NotFound(CatalogObject::Table, ref name) if name == "`missing`"),
             "unexpected table-or-view error: {error:?}"
         );
 

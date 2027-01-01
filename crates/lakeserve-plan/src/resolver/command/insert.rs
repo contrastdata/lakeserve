@@ -9,6 +9,7 @@ use datafusion_expr::{
 };
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::catalog::{
     PartitionTransform, TableColumnStatus, TableKind, TemporaryViewSource,
@@ -25,7 +26,7 @@ use uuid::Uuid;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::command::write::{
-    TableInfo, WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget, quote_table_name,
+    TableInfo, WriteColumnMatch, WriteMode, WritePlanBuilder, WriteTarget, table_not_found,
 };
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::{AppendSchema, PlanResolver};
@@ -194,10 +195,7 @@ impl PlanResolver<'_> {
     pub async fn append_schema(&self, table: &[String]) -> PlanResult<Option<AppendSchema>> {
         let table = spec::ObjectName::from(table.iter().map(String::as_str));
         let Some(info) = self.resolve_table_info(&table).await? else {
-            return Err(PlanError::analysis(format!(
-                "[TABLE_OR_VIEW_NOT_FOUND] The table {} cannot be found",
-                quote_table_name(&table)
-            )));
+            return Err(table_not_found(&table));
         };
         let Some((lakehouse_table, version)) = info
             .lakehouse_table
@@ -503,7 +501,7 @@ impl PlanResolver<'_> {
     ) -> PlanResult<LogicalPlan> {
         let TemporaryViewSource { format, options } = source;
         let info = TableInfo {
-            name: quote_table_name(table),
+            name: quoted_name(table.parts()),
             lakehouse_table: None,
             columns,
             default_values: Default::default(),

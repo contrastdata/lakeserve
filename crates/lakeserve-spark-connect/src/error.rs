@@ -294,7 +294,9 @@ impl SparkClass {
             | "NOT_NULL_ASSERT_VIOLATION"
             | "NULL_MAP_KEY"
             | "USER_RAISED_EXCEPTION" => Self::SparkRuntime,
-            "TABLE_OR_VIEW_ALREADY_EXISTS" | "SCHEMA_ALREADY_EXISTS" => Self::Analysis,
+            "TABLE_OR_VIEW_ALREADY_EXISTS"
+            | "TEMP_TABLE_OR_VIEW_ALREADY_EXISTS"
+            | "SCHEMA_ALREADY_EXISTS" => Self::Analysis,
             _ => return None,
         })
     }

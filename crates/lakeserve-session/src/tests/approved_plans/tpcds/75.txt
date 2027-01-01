@@ -47,7 +47,7 @@ MaterializedCteExec: name=all_sales
   SortPreservingMergeExec: [#53@8 ASC, #54@9 ASC], fetch=100
     SortExec: TopK(fetch=100), expr=[#53@8 ASC, #54@9 ASC], preserve_partitioning=[true]
       ProjectionExec: expr=[#55@0 as #56, #1@1 as #57, #3@2 as #58, #5@3 as #59, #7@4 as #60, #9@5 as #61, #62@6 as #63, #11@7 as #64, checked_subtract(#11@7, #62@6) as #53, #13@8 - #65@9 as #54]
-        HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#3@1, #66@1), (#5@2, #67@2), (#7@3, #68@3), (#9@4, #69@4)], filter=spark_decimal_divide(spark_ansi_cast(#11@0, NULL, decimal(17,2)), CASE WHEN spark_ansi_cast(#62@1, NULL, decimal(17,2)) = 0.00 THEN CAST(raise_error(Division by zero) AS Decimal128(17, 2)) ELSE spark_ansi_cast(#62@1, NULL, decimal(17,2)) END) < 0.90000000000000000000, projection=[#55@7, #1@0, #3@1, #5@2, #7@3, #9@4, #62@12, #11@5, #13@6, #65@13]
+        HashJoinExec: mode=Partitioned, join_type=Inner, on=[(#3@1, #66@1), (#5@2, #67@2), (#7@3, #68@3), (#9@4, #69@4)], filter=spark_decimal_divide(spark_ansi_cast(#11@0, NULL, decimal(17,2)), CASE WHEN spark_ansi_cast(#62@1, NULL, decimal(17,2)) = 0.00 THEN CAST(raise_error(DIVIDE_BY_ZERO, config, "spark.sql.ansi.enabled") AS Decimal128(17, 2)) ELSE spark_ansi_cast(#62@1, NULL, decimal(17,2)) END) < 0.90000000000000000000, projection=[#55@7, #1@0, #3@1, #5@2, #7@3, #9@4, #62@12, #11@5, #13@6, #65@13]
           RepartitionExec: partitioning=Hash([#3@1, #5@2, #7@3, #9@4], 64), input_partitions=64
             FilterExec: #1@0 = 2002
               MaterializedCteScanExec: name=all_sales

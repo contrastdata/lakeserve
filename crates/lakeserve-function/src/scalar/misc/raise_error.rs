@@ -5,9 +5,9 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{ColumnarValue, ScalarUDFImpl, Signature, Volatility};
 use datafusion_common::cast::{as_large_string_array, as_string_array, as_string_view_array};
-use datafusion_common::{ScalarValue, internal_err};
-use datafusion_expr::{ReturnFieldArgs, ScalarFunctionArgs};
-use lakeserve_common_datafusion::utils::items::ItemTaker;
+use datafusion_common::{ScalarValue, internal_datafusion_err, internal_err};
+use datafusion_expr::{Expr, ReturnFieldArgs, ScalarFunctionArgs, lit};
+use lakeserve_common::error_condition::condition_message;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RaiseError {
@@ -28,13 +28,18 @@ impl RaiseError {
     }
 
     pub fn new() -> Self {
+        let texts = vec![DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View];
         Self {
-            signature: Signature::uniform(
-                1,
-                vec![DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View],
-                Volatility::Immutable,
-            ),
+            signature: Signature::variadic(texts, Volatility::Immutable),
         }
+    }
+
+    /// Raises an error of one of Spark's conditions, with the values of the parameters in its
+    /// text. The plan has their names rather than the text.
+    pub fn condition(name: &str, parameters: &[(&str, &str)]) -> Expr {
+        let parameters = parameters.iter().flat_map(|(name, value)| [*name, *value]);
+        let arguments = std::iter::once(name).chain(parameters).map(lit);
+        Self::udf().call(arguments.collect())
     }
 }
 
@@ -46,6 +51,23 @@ fn raise_from_strings<'a>(
     } else {
         internal_err!("raise_error expects a single UTF-8 string argument")
     }
+}
+
+/// The error of the arguments of [`RaiseError::condition`].
+fn condition_error(arguments: &[ColumnarValue]) -> DataFusionError {
+    let text = |argument: &ColumnarValue| match argument {
+        ColumnarValue::Scalar(value) => value.try_as_str().flatten().map(str::to_string),
+        ColumnarValue::Array(_) => None,
+    };
+    let texts = arguments.iter().map(text).collect::<Option<Vec<_>>>();
+    let Some([name, parameters @ ..]) = texts.as_deref() else {
+        return internal_datafusion_err!("raise_error needs constants for a condition");
+    };
+    let (parameters, _) = parameters.as_chunks::<2>();
+    let parameters = parameters
+        .iter()
+        .map(|[name, value]| (name.as_str(), value.as_str()));
+    DataFusionError::Execution(condition_message(name, &parameters.collect::<Vec<_>>()))
 }
 
 impl ScalarUDFImpl for RaiseError {
@@ -75,9 +97,12 @@ impl ScalarUDFImpl for RaiseError {
         if args.number_rows == 0 {
             return Ok(ColumnarValue::Array(new_empty_array(args.return_type())));
         }
-        let ScalarFunctionArgs { args, .. } = args;
-        let Ok(arg) = args.one() else {
-            return internal_err!("raise_error should only be called with one argument");
+        let ScalarFunctionArgs { mut args, .. } = args;
+        if args.len() > 1 {
+            return Err(condition_error(&args));
+        }
+        let Some(arg) = args.pop() else {
+            return internal_err!("raise_error needs a message");
         };
         match arg {
             ColumnarValue::Scalar(ScalarValue::Utf8(Some(message)))

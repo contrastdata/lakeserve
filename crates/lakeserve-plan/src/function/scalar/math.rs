@@ -467,19 +467,19 @@ fn is_zero_literal(expr: &Expr) -> bool {
     }
 }
 
+/// The error of a zero divisor, by its condition.
+fn by_zero(condition: &str) -> Expr {
+    RaiseError::condition(condition, &[("config", "\"spark.sql.ansi.enabled\"")])
+}
+
 /// Returns a guarded divisor expression that handles division by zero at runtime.
 ///
 /// In non-ANSI mode: returns `nullif(divisor, 0)`, which is NULL when the divisor is zero.
-/// In ANSI mode: returns `CASE WHEN divisor = 0 THEN raise_error(msg) ELSE divisor END`.
+/// In ANSI mode: returns `CASE WHEN divisor = 0 THEN error ELSE divisor END`.
 ///
 /// This wraps the divisor itself (not the entire division expression) to avoid
 /// duplicating complex divisor expressions (e.g., window functions) in the plan.
-fn make_safe_divisor(
-    divisor: Expr,
-    divisor_type: &DataType,
-    ansi_mode: bool,
-    error_message: &str,
-) -> Expr {
+fn make_safe_divisor(divisor: Expr, divisor_type: &DataType, ansi_mode: bool, error: Expr) -> Expr {
     // Skip wrapping for Interval/Duration types (cannot be compared to lit(0)).
     if matches!(divisor_type, DataType::Interval(_) | DataType::Duration(_)) {
         return divisor;
@@ -487,13 +487,9 @@ fn make_safe_divisor(
 
     if ansi_mode {
         let zero_check = divisor.clone().eq(lit(0));
-        let raise = Expr::ScalarFunction(expr::ScalarFunction {
-            func: Arc::new(RaiseError::udf()),
-            args: vec![lit(error_message)],
-        });
         Expr::Case(expr::Case {
             expr: None,
-            when_then_expr: vec![(Box::new(zero_check), Box::new(raise))],
+            when_then_expr: vec![(Box::new(zero_check), Box::new(error))],
             else_expr: Some(Box::new(divisor)),
         })
     } else {
@@ -546,7 +542,7 @@ fn spark_divide(input: ScalarFunctionInput) -> PlanResult<Expr> {
         divisor,
         &effective_divisor_type,
         ansi_mode,
-        "Division by zero",
+        by_zero("DIVIDE_BY_ZERO"),
     );
 
     // Spark's decimal division: its result type and rounding, with integral operands treated as
@@ -621,7 +617,7 @@ fn spark_div(input: ScalarFunctionInput) -> PlanResult<Expr> {
         divisor,
         &effective_divisor_type,
         ansi_mode,
-        "Division by zero",
+        by_zero("DIVIDE_BY_ZERO"),
     );
 
     let div_expr = match (&dividend_type, &divisor_type) {
@@ -841,7 +837,7 @@ fn spark_modulo(input: ScalarFunctionInput) -> PlanResult<Expr> {
         divisor,
         &effective_divisor_type,
         ansi_mode,
-        "Remainder by zero",
+        by_zero("REMAINDER_BY_ZERO"),
     );
 
     Ok(Expr::BinaryExpr(BinaryExpr {

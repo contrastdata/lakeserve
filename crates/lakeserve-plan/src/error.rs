@@ -90,8 +90,12 @@ impl From<CatalogError> for PlanError {
             CatalogError::DataFusionError(e) => PlanError::DataFusionError(e),
             CatalogError::InvalidArgument(message) => PlanError::InvalidArgument(message),
             e @ CatalogError::NotFound(_, _) => PlanError::AnalysisError(e.to_string()),
-            e @ CatalogError::AlreadyExists(_, _) => PlanError::AnalysisError(e.to_string()),
-            CatalogError::Conflict(message) => PlanError::AnalysisError(message),
+            e @ (CatalogError::AlreadyExists(_, _) | CatalogError::SchemaNotEmpty(_)) => {
+                PlanError::AnalysisError(e.to_string())
+            }
+            CatalogError::WrongKind(message) | CatalogError::Conflict(message) => {
+                PlanError::AnalysisError(message)
+            }
             CatalogError::NotSupported(message) => PlanError::NotSupported(message),
             CatalogError::UnsupportedCapability(message) => PlanError::NotSupported(message),
             e @ CatalogError::CommitStateUnknown(_) => {

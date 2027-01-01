@@ -18,6 +18,7 @@ use crate::function::common::{FunctionContextInput, ScalarFunctionInput};
 use crate::function::get_built_in_function;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::unresolved::{ambiguous_reference, unresolved_column};
 use crate::resolver::state::{FieldInfo, PlanResolverState, SessionVariableUse};
 use crate::session_variable::{ReadSessionVariable, session_variable_value};
 
@@ -50,9 +51,7 @@ impl PlanResolver<'_> {
         if is_metadata_column {
             let field = self.resolve_root_field(&name, plan_id, schema, Roots::Metadata, state)?;
             let FieldResolution::Resolved(name, expr) = field else {
-                return Err(PlanError::analysis(format!(
-                    "metadata column {name:?} is missing from the schema: cannot resolve attribute"
-                )));
+                return Err(unresolved_column(&name, schema, state));
             };
             return Ok(NamedExpr::new(vec![name], expr));
         }
@@ -159,9 +158,7 @@ impl PlanResolver<'_> {
             let function_name = name.parts()[0].as_ref().to_ascii_lowercase();
             if function_name == "grouping__id" {
                 // TODO: Resolve the Hive grouping ID name to Spark's grouping aggregate.
-                return Err(PlanError::analysis(format!(
-                    "attribute {name:?} is missing from the schema: cannot resolve attribute"
-                )));
+                return Err(unresolved_column(&name, schema, state));
             }
             let function_name = match function_name.as_str() {
                 "user" | "session_user" => "current_user",
@@ -189,9 +186,7 @@ impl PlanResolver<'_> {
         // A projected struct with an invalid nested path shadows any older struct
         // of the same name. Only an absent root can be recovered from a descendant.
         if !missing_input_schemas.is_empty() && matches!(local, FieldResolution::Unsupported) {
-            return Err(PlanError::analysis(format!(
-                "attribute {name:?} is missing from the schema: cannot resolve attribute"
-            )));
+            return Err(unresolved_column(&name, schema, state));
         }
         // Spark discards all tentative bindings to a descendant output where resolution
         // fails and continues with deeper outputs, then outer references.
@@ -207,9 +202,7 @@ impl PlanResolver<'_> {
                 Ok(FieldResolution::Unsupported) => {
                     // An array item that Spark can extract keeps this
                     // output's bindings. Do not fall back to an older attribute.
-                    return Err(PlanError::analysis(format!(
-                        "attribute {name:?} is missing from the schema: cannot resolve attribute"
-                    )));
+                    return Err(unresolved_column(&name, schema, state));
                 }
                 Err(error) => {
                     return Err(Self::discard_failed_output(
@@ -233,10 +226,7 @@ impl PlanResolver<'_> {
             {
                 return Ok(variable);
             }
-            return Err(PlanError::AnalysisError(format!(
-                // Spark tests expect the error message to start with: "attribute {name:?} is missing"
-                "attribute {name:?} is missing from the schema: cannot resolve attribute"
-            )));
+            return Err(unresolved_column(&name, schema, state));
         };
         // An outer attribute may also belong to a query that encloses the outer query.
         let enclosing = state
@@ -253,10 +243,7 @@ impl PlanResolver<'_> {
         {
             return Ok(variable);
         }
-        Err(PlanError::AnalysisError(format!(
-            // Spark tests expect the error message to start with: "attribute {name:?} is missing"
-            "attribute {name:?} is missing from the schema: cannot resolve attribute or outer attribute"
-        )))
+        Err(unresolved_column(&name, schema, state))
     }
 
     /// Resolves a name that no column has to a variable of the session or a field of its value.
@@ -315,9 +302,7 @@ impl PlanResolver<'_> {
             .missing_input_mut(schema)
             .is_some_and(|input| input.discard(index))
         {
-            PlanError::analysis(format!(
-                "attribute {name:?} is missing from the schema: cannot resolve attribute"
-            ))
+            unresolved_column(name, schema, state)
         } else {
             error
         }
@@ -420,9 +405,16 @@ impl PlanResolver<'_> {
                 continue;
             };
             if origins.any(|origin| origin != first) {
-                return Err(PlanError::analysis(format!(
-                    "ambiguous attribute: {name:?}"
-                )));
+                let fields = self.matching_root_fields(
+                    schema,
+                    qualifier.as_ref(),
+                    root.as_ref(),
+                    None,
+                    Roots::Output,
+                    state,
+                );
+                let candidates = fields.map(|(qualifier, _, info)| (qualifier, info.name()));
+                return Err(ambiguous_reference(name, candidates));
             }
             break;
         }
@@ -511,9 +503,16 @@ impl PlanResolver<'_> {
             if fields.any(|(other_qualifier, _, other)| {
                 other_qualifier != qualifier || other.origin() != info.origin()
             }) {
-                return Err(PlanError::AnalysisError(format!(
-                    "ambiguous attribute: {name:?}"
-                )));
+                let fields = self.matching_root_fields(
+                    schema,
+                    q.as_ref(),
+                    root.as_ref(),
+                    plan_id,
+                    roots,
+                    state,
+                );
+                let candidates = fields.map(|(qualifier, _, info)| (qualifier, info.name()));
+                return Err(ambiguous_reference(name, candidates));
             }
             return match self.resolve_potentially_nested_field(
                 col((qualifier, field)),
@@ -525,9 +524,7 @@ impl PlanResolver<'_> {
                     Ok(FieldResolution::Resolved(name, expr))
                 }
                 None if self.nested_field_extraction_fails(field.data_type(), inner) => {
-                    Err(PlanError::analysis(format!(
-                        "attribute {name:?} is missing from the schema: cannot resolve attribute"
-                    )))
+                    Err(unresolved_column(name, schema, state))
                 }
                 None => Ok(FieldResolution::Unsupported),
             };
@@ -540,7 +537,7 @@ impl PlanResolver<'_> {
         name: &spec::ObjectName,
         expressions: &[NamedExpr],
     ) -> PlanResult<Option<(String, expr::Expr)>> {
-        let [name] = name.parts() else {
+        let [part] = name.parts() else {
             return Ok(None);
         };
         let mut candidates = expressions
@@ -550,17 +547,16 @@ impl PlanResolver<'_> {
                     name: agg, expr, ..
                 } = expr;
                 match agg.as_slice() {
-                    [agg] if self.merge_name_key(agg) == self.merge_name_key(name.as_ref()) => {
-                        Some((name.as_ref().to_string(), expr.clone()))
+                    [agg] if self.merge_name_key(agg) == self.merge_name_key(part.as_ref()) => {
+                        Some((part.as_ref().to_string(), expr.clone()))
                     }
                     _ => None,
                 }
             })
             .collect::<Vec<_>>();
         if candidates.len() > 1 {
-            return Err(PlanError::AnalysisError(format!(
-                "ambiguous aggregate expression: {name:?}"
-            )));
+            let candidates = candidates.iter().map(|(name, _)| (None, name.as_str()));
+            return Err(ambiguous_reference(name, candidates));
         }
         Ok(candidates.pop())
     }
@@ -600,7 +596,7 @@ impl PlanResolver<'_> {
         {
             return Ok(Some((name, expr)));
         }
-        let [name] = name.parts() else {
+        let [part] = name.parts() else {
             return Ok(None);
         };
         let mut candidates = schema
@@ -615,11 +611,11 @@ impl PlanResolver<'_> {
                 if !info.is_hidden() {
                     return None;
                 }
-                if info.matches(name.as_ref(), plan_id)
-                    && (!self.config.case_sensitive || info.name() == name.as_ref())
+                if info.matches(part.as_ref(), plan_id)
+                    && (!self.config.case_sensitive || info.name() == part.as_ref())
                 {
                     Some((
-                        name.as_ref().to_string(),
+                        part.as_ref().to_string(),
                         expr::Expr::Column(Column::new(qualifier.cloned(), field.name())),
                     ))
                 } else {
@@ -628,9 +624,8 @@ impl PlanResolver<'_> {
             })
             .collect::<Vec<_>>();
         if candidates.len() > 1 {
-            return Err(PlanError::AnalysisError(format!(
-                "ambiguous attribute: {name:?}"
-            )));
+            let candidates = candidates.iter().map(|(name, _)| (None, name.as_str()));
+            return Err(ambiguous_reference(name, candidates));
         }
         Ok(candidates.pop())
     }

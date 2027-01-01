@@ -540,9 +540,8 @@ impl IcebergLocalCatalogProvider {
                     .iter()
                     .any(|object| object.location.filename() != Some(NAMESPACE_MARKER))
             {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "Cannot drop non-empty namespace '{}', use CASCADE",
-                    quote_namespace_if_needed(database)
+                return Err(CatalogError::SchemaNotEmpty(quote_namespace_if_needed(
+                    database,
                 )));
             }
         }

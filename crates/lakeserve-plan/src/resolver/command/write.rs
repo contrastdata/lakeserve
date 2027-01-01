@@ -12,13 +12,14 @@ use datafusion_expr::{
     Projection, ScalarUDF, WindowFrame, WindowFunctionDefinition, col, lit, when,
 };
 use lakeserve_catalog::command::CatalogCommand;
-use lakeserve_catalog::error::CatalogError;
+use lakeserve_catalog::error::{CatalogError, CatalogObject};
 use lakeserve_catalog::lakehouse::{LakehouseCreateRequest, TableAccessPurpose};
 use lakeserve_catalog::manager::CatalogManager;
 use lakeserve_catalog::provider::{
     CatalogPartitionField, CreateTableColumnOptions, CreateTableMode, CreateTableOptions,
     PartitionTransform,
 };
+use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common::spec::{self, DEFAULT_COLUMN_VALUE_PLACEHOLDER_ID};
 use lakeserve_common_datafusion::catalog::{
     BucketBy, CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableSort,
@@ -42,7 +43,7 @@ use lakeserve_source::datasource::{
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::command::store_assignment::{
-    FieldMatch, arity_mismatch, cannot_find_data, extra_columns, quote_identifier,
+    FieldMatch, arity_mismatch, cannot_find_data, extra_columns,
 };
 use crate::resolver::state::PlanResolverState;
 
@@ -343,7 +344,7 @@ impl PlanResolver<'_> {
                     let Some(current) = current.filter(|v| v.0 == version.0) else {
                         return Err(PlanError::analysis(format!(
                             "[TABLE_OR_VIEW_NOT_FOUND] The table {} was dropped or replaced",
-                            quote_table_name(&table)
+                            quoted_name(table.parts())
                         )));
                     };
                     *current = version;
@@ -359,10 +360,11 @@ impl PlanResolver<'_> {
                     return Ok(LogicalPlanBuilder::empty(false).build()?);
                 }
                 if matches!(mode, WriteMode::ErrorIfExists) && info.is_some() {
-                    return Err(PlanError::analysis(format!(
-                        "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view {} because it already exists.",
-                        quote_table_name(&table)
-                    )));
+                    return Err(CatalogError::AlreadyExists(
+                        CatalogObject::Table,
+                        quoted_name(table.parts()),
+                    )
+                    .into());
                 }
 
                 // Error if the mode requires an existing target but it does not exist
@@ -377,10 +379,7 @@ impl PlanResolver<'_> {
                         | WriteMode::TruncatePartitions
                 );
                 if requires_existing && info.is_none() {
-                    return Err(PlanError::analysis(format!(
-                        "[TABLE_OR_VIEW_NOT_FOUND] The table or view {} cannot be found",
-                        quote_table_name(&table)
-                    )));
+                    return Err(table_not_found(&table));
                 }
 
                 // Compute the schema for conditional truncation before potentially consuming info
@@ -856,7 +855,7 @@ impl PlanResolver<'_> {
                     }
                 }
                 Ok(Some(TableInfo {
-                    name: quote_table_name(table),
+                    name: quoted_name(table.parts()),
                     lakehouse_table: Some(lakehouse_table),
                     columns,
                     default_values,
@@ -2155,14 +2154,12 @@ pub(super) fn parse_generation_expr(gen_expr_str: &str) -> PlanResult<spec::Expr
     })
 }
 
-/// A table's name, quoted as in Spark's error messages.
-pub(super) fn quote_table_name(table: &spec::ObjectName) -> String {
-    table
-        .parts()
-        .iter()
-        .map(|part| quote_identifier(part.as_ref()))
-        .collect::<Vec<_>>()
-        .join(".")
+/// The error of a command on a table that is not there.
+pub(super) fn table_not_found(table: &spec::ObjectName) -> PlanError {
+    PlanError::analysis(condition_message(
+        "TABLE_OR_VIEW_NOT_FOUND",
+        &[("relationName", &quoted_name(table.parts()))],
+    ))
 }
 
 #[cfg(test)]

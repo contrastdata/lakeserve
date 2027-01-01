@@ -29,6 +29,7 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_expr::expr::Sort;
 use datafusion_expr::{Expr, Extension, UserDefinedLogicalNodeCore};
 use educe::Educe;
+use lakeserve_catalog::error::{CatalogError, CatalogObject};
 use lakeserve_common::storage_credentials::StorageCredentials;
 use lakeserve_common_datafusion::catalog::iceberg::is_iceberg_table_marker;
 use lakeserve_common_datafusion::catalog::managed::{
@@ -583,7 +584,14 @@ impl LakeSource for IcebergLakeSource {
         } else {
             match find_latest_metadata_file(&object_store, &table_url).await {
                 Ok(file) => Some(file),
-                Err(err) if err.to_string().contains("No metadata files found") => None,
+                Err(DataFusionError::External(error))
+                    if matches!(
+                        error.downcast_ref(),
+                        Some(CatalogError::NotFound(CatalogObject::TableMetadata, _))
+                    ) =>
+                {
+                    None
+                }
                 Err(err) => return Err(err),
             }
         };
@@ -996,7 +1004,7 @@ async fn catalog_pointer_location(
         .ok_or_else(|| DataFusionError::Internal("catalog manager not found".to_string()))?;
     let status = match manager.get_table_for_commit(catalog_table).await {
         Ok(status) => status,
-        Err(lakeserve_catalog::error::CatalogError::NotFound(..)) => return Ok(None),
+        Err(CatalogError::NotFound(..)) => return Ok(None),
         Err(error) => return Err(external_error(error)),
     };
     let lakeserve_common_datafusion::catalog::TableKind::Table { properties, .. } = &status.kind

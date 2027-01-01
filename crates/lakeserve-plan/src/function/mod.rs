@@ -6,6 +6,7 @@ use datafusion::arrow::array::timezone::Tz;
 use datafusion::catalog::TableFunction;
 use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
 use datafusion_expr::expr::Expr;
+use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common_datafusion::catalog::FunctionStatus;
 use lazy_static::lazy_static;
 
@@ -70,7 +71,14 @@ pub(crate) fn unknown_function_error(name: &str) -> PlanError {
     if UNSUPPORTED_SPARK_FUNCTION_NAMES.contains(&canonical_name.as_str()) {
         PlanError::unsupported(format!("function `{canonical_name}`"))
     } else {
-        PlanError::unsupported(format!("unknown function: {name}"))
+        let name = quoted_name(&[name]);
+        PlanError::analysis(condition_message(
+            "UNRESOLVED_ROUTINE",
+            &[
+                ("routineName", &name),
+                ("searchPath", "[`system`.`builtin`, `system`.`session`]"),
+            ],
+        ))
     }
 }
 
@@ -194,7 +202,8 @@ mod tests {
         );
         assert_eq!(
             unknown_function_error("no_such_function").to_string(),
-            "not supported: unknown function: no_such_function"
+            "analysis error: [UNRESOLVED_ROUTINE] Cannot resolve routine `no_such_function` on \
+             search path [`system`.`builtin`, `system`.`session`]."
         );
     }
 

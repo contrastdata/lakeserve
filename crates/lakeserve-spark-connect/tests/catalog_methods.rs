@@ -131,7 +131,7 @@ async fn databases() {
             .run(&["CREATE TABLE `my db`.t (a INT) USING parquet"])
             .await;
         let error = call(client, drop(false, false)).await.unwrap_err();
-        assert!(error.contains("use CASCADE"), "{error}");
+        assert!(error.contains("[SCHEMA_NOT_EMPTY]"), "{error}");
         call(client, drop(false, true)).await.unwrap();
         call(client, drop(true, false)).await.unwrap();
         assert!(call(client, drop(false, false)).await.is_err());

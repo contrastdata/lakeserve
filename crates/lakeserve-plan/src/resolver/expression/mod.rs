@@ -29,6 +29,7 @@ mod sort;
 mod string_arguments;
 mod subquery;
 mod udf;
+mod unresolved;
 mod wildcard;
 mod window;
 

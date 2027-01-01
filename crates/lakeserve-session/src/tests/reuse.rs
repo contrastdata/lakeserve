@@ -456,7 +456,7 @@ async fn star_in(reusing: &Reusing) -> Result<()> {
 }
 
 /// What the error of a query that names a column its table has not says.
-const NO_COLUMN: &str = "cannot resolve attribute";
+const NO_COLUMN: &str = "[UNRESOLVED_COLUMN.";
 
 /// The facts above `bound` with the names of their dimensions.
 fn facts(bound: i64) -> String {

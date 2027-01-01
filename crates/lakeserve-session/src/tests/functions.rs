@@ -772,7 +772,7 @@ async fn unsupported_spark_functions_are_not_listed_and_their_calls_fail() -> Re
     assert!(
         error
             .to_string()
-            .contains("unknown function: no_such_function"),
+            .contains("[UNRESOLVED_ROUTINE] Cannot resolve routine `no_such_function`"),
         "{sql}: {error}"
     );
     Ok(())

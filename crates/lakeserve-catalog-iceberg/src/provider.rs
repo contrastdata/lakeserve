@@ -1448,9 +1448,16 @@ impl CatalogProvider for IcebergRestCatalogProvider {
             {
                 Ok(_) => Ok(()),
                 Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) && if_exists => Ok(()),
-                Err(e) => Err(CatalogError::External(format!(
-                    "Failed to drop namespace: {e}"
-                ))),
+                Err(e) => Err(match e.status() {
+                    Some(reqwest::StatusCode::NOT_FOUND) => CatalogError::NotFound(
+                        CatalogObject::Namespace,
+                        quote_namespace_if_needed(database),
+                    ),
+                    Some(reqwest::StatusCode::CONFLICT) => {
+                        CatalogError::SchemaNotEmpty(quote_namespace_if_needed(database))
+                    }
+                    _ => CatalogError::External(format!("Failed to drop namespace: {e}")),
+                }),
             }
         };
 

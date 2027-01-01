@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use lakeserve_common::error_condition::ErrorCondition;
+use lakeserve_common::error_condition::{ErrorCondition, ErrorDescription};
 use lakeserve_common::storage_credentials::redact_storage_options as redact;
 use tonic::{Code, Status};
 use tonic_types::StatusExt;
@@ -237,48 +237,13 @@ pub(crate) fn from_status(status: &Status) -> PgError {
     PgError::new(code, message)
 }
 
-/// PostgreSQL's message for a column that Lakeserve's planner did not find, which it names as
-/// `attribute ObjectName([Identifier("a"), ...]) is missing from the schema`: `column "a" does
-/// not exist`, or `column t.a does not exist` for a qualified name, as PostgreSQL writes them.
+/// PostgreSQL's message for a column that Lakeserve's planner did not find: `column "a" does not
+/// exist`, or `column t.a does not exist` for a qualified name, as PostgreSQL writes them.
 fn undefined_column_message(message: &str) -> Option<String> {
-    let start = message.find("attribute ObjectName([")? + "attribute ObjectName([".len();
-    let rest = &message[start..];
-    let end = rest.find("]) is missing from the schema")?;
-    let mut parts = Vec::new();
-    let mut chars = rest[..end].chars();
-    loop {
-        let prefix: String = chars.by_ref().take_while(|c| *c != '"').collect();
-        if prefix.trim_start_matches(", ") != "Identifier(" {
-            return None;
-        }
-        let mut part = String::new();
-        loop {
-            match chars.next()? {
-                '"' => break,
-                '\\' => match chars.next()? {
-                    'n' => part.push('\n'),
-                    't' => part.push('\t'),
-                    'r' => part.push('\r'),
-                    '0' => part.push('\0'),
-                    'u' => {
-                        let code: String = chars.by_ref().take_while(|c| *c != '}').collect();
-                        part.push(char::from_u32(
-                            u32::from_str_radix(code.trim_start_matches('{'), 16).ok()?,
-                        )?);
-                    }
-                    other => part.push(other),
-                },
-                c => part.push(c),
-            }
-        }
-        if chars.next()? != ')' {
-            return None;
-        }
-        parts.push(part);
-        if chars.as_str().is_empty() {
-            break;
-        }
-    }
+    let error = ErrorDescription::of(message)?;
+    let name = error.parameters.get("objectName")?;
+    let parts = name.strip_prefix('`')?.strip_suffix('`')?.split("`.`");
+    let parts = Vec::from_iter(parts.map(|part| part.replace("``", "`")));
     Some(match parts.as_slice() {
         [name] => format!("column \"{name}\" does not exist"),
         _ => format!("column {} does not exist", parts.join(".")),
@@ -336,15 +301,9 @@ pub(crate) fn sqlstate_of_message(message: &str, class: Option<&str>) -> &'stati
         code::STATEMENT_TOO_COMPLEX
     } else if lower.contains("is missing value for non-generated column") {
         code::NOT_NULL_VIOLATION
-    } else if lower.contains("table or view not found")
-        || lower.contains("table not found")
-        || lower.contains("no table named")
-    {
+    } else if lower.contains("table not found") || lower.contains("no table named") {
         code::UNDEFINED_TABLE
-    } else if lower.contains("cannot resolve attribute")
-        || lower.contains("no field named")
-        || lower.contains("column not found")
-    {
+    } else if lower.contains("no field named") || lower.contains("column not found") {
         code::UNDEFINED_COLUMN
     } else if lower.contains("resources exhausted")
         || lower.contains("out of memory")
@@ -390,11 +349,11 @@ mod tests {
     fn messages_name_their_sqlstate() {
         for (message, expected) in [
             (
-                "Table not found: [TABLE_OR_VIEW_NOT_FOUND] Table or view not found: default.x",
+                "table 'x' not found: no table named x",
                 code::UNDEFINED_TABLE,
             ),
             (
-                "attribute ObjectName([Identifier(\"nocol\")]) is missing from the schema: cannot resolve attribute",
+                "Schema error: No field named nocol.",
                 code::UNDEFINED_COLUMN,
             ),
             (
@@ -431,11 +390,14 @@ mod tests {
         }
         for (message, expected) in [
             (
-                r#"Error during planning: attribute ObjectName([Identifier("nope")]) is missing from the schema: cannot resolve attribute"#,
+                "Error during planning: [UNRESOLVED_COLUMN.WITH_SUGGESTION] A column, variable, or \
+                 function parameter with name `nope` cannot be resolved. Did you mean one of the \
+                 following? [`note`].",
                 r#"column "nope" does not exist"#,
             ),
             (
-                r#"attribute ObjectName([Identifier("t"), Identifier("No\"pe")]) is missing from the schema: cannot resolve attribute or outer attribute"#,
+                "[UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter \
+                 with name `t`.`No\"pe` cannot be resolved.",
                 r#"column t.No"pe does not exist"#,
             ),
         ] {

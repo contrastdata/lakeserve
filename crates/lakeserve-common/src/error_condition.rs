@@ -201,6 +201,13 @@ pub fn condition_message(name: &str, parameters: &[(&str, &str)]) -> String {
     message
 }
 
+/// A name as the messages write it: with every part quoted.
+pub fn quoted_name<T: AsRef<str>>(parts: &[T]) -> String {
+    let parts = parts.iter().map(|part| part.as_ref().replace('`', "``"));
+    let parts = parts.map(|part| format!("`{part}`"));
+    parts.collect::<Vec<_>>().join(".")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

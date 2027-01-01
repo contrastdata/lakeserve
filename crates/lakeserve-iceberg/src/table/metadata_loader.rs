@@ -254,12 +254,12 @@ pub async fn find_latest_metadata_file(
         .map(|(version, object)| (version, object.last_modified, object.location))
         .max()
         .map(|(_, _, path)| path.to_string())
-        .ok_or_else(|| external_error(
-            lakeserve_catalog::error::CatalogError::NotFound(
-                lakeserve_catalog::error::CatalogObject::Table,
-                format!("[TABLE_OR_VIEW_NOT_FOUND] No metadata files found in table location: {table_url}"),
-            ),
-        ))
+        .ok_or_else(|| {
+            external_error(lakeserve_catalog::error::CatalogError::NotFound(
+                lakeserve_catalog::error::CatalogObject::TableMetadata,
+                format!("no metadata files in table location {table_url}"),
+            ))
+        })
 }
 
 pub(crate) async fn list_metadata_versions(

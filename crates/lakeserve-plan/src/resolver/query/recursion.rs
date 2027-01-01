@@ -17,7 +17,7 @@ use lakeserve_logical_optimizer::type_coercion::{TypeCoercion, union_by_position
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::query::cte::{CteInfo, CteKind};
-use crate::resolver::query::set_op::SetOperator;
+use crate::resolver::query::set_op::{SetOperator, column_count_mismatch};
 use crate::resolver::state::PlanResolverState;
 
 /// The CTE of a `WITH RECURSIVE` clause that is being defined.
@@ -220,13 +220,7 @@ impl PlanResolver<'_> {
     fn check_recursive_term_types(&self, anchor: &DFSchema, term: &DFSchema) -> PlanResult<()> {
         let (anchor, term) = (anchor.fields(), term.fields());
         if anchor.len() != term.len() {
-            return Err(PlanError::analysis(format!(
-                "[NUM_COLUMNS_MISMATCH] UNION can only be performed on inputs with the same \
-                 number of columns, but the first input has {} columns and the second input has \
-                 {} columns.",
-                anchor.len(),
-                term.len()
-            )));
+            return Err(column_count_mismatch("UNION", anchor.len(), term.len()));
         }
         for (anchor, term) in anchor.iter().zip(term) {
             let common = self.set_operation_type(anchor, term);
