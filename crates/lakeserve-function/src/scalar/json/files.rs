@@ -25,7 +25,7 @@ impl JsonFileReader {
     /// Checks the options, whose names are those of Spark.
     pub fn try_new(options: Vec<(String, String)>, session_timezone: Arc<str>) -> Result<Self> {
         let options = TextOptions::new(options);
-        options.check_text_of_files("JSON")?;
+        options.check_encoding_of_files()?;
         let reader = Self {
             options,
             session_timezone,
@@ -58,7 +58,7 @@ impl JsonFileReader {
     }
 
     /// What ends a line, or `None` for any of Java's line ends.
-    pub fn line_separator(&self) -> Option<u8> {
+    pub fn line_separator(&self) -> Option<&str> {
         self.options.line_separator()
     }
 
@@ -350,7 +350,7 @@ mod tests {
         );
         assert!(reader(&[("allowComments", "maybe")]).is_err());
         assert!(reader(&[("encoding", "UTF-16")]).is_err());
-        assert!(reader(&[("lineSep", "||")]).is_err());
+        assert!(reader(&[("lineSep", "||")])?.line_separator() == Some("||"));
         Ok(())
     }
 }

@@ -349,6 +349,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `regexp_replace` with a start position. It was refused.
 
+- Text files with `\r\n` line ends could get an empty line more where a line end fell between two
+  pieces of the file that were read. CSV and JSON files that are read by lines had it too.
+
+- `lineSep` of text, CSV and JSON files can have several characters, such as `'||'`, which were
+  refused. A text file with bytes that are not UTF-8 is read, with `U+FFFD` in their place, and the
+  byte order mark at the start of a text or JSON file is skipped.
+
 - `left` and `right` of a negative length give an empty string: `left('abcd', -2)` was `ab`.
 
 - `concat_ws` takes arrays of other types than strings, and `nanvl(1D, 1 / 0D)` does not compute the

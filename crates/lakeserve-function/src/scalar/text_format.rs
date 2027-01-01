@@ -333,24 +333,9 @@ impl TextOptions {
     }
 
     /// What ends a line of a file, or `None` for any of Java's line ends.
-    pub(crate) fn line_separator(&self) -> Option<u8> {
-        match self.get("lineSep")?.as_bytes() {
-            [separator] => Some(*separator),
-            _ => None,
-        }
-    }
-
-    /// Checks the options that say how files of a format are divided into lines.
-    pub(crate) fn check_text_of_files(&self, format: &str) -> Result<()> {
-        self.check_encoding_of_files()?;
-        if let Some(separator) = self.get("lineSep")
-            && !(separator.len() == 1 || separator == "\r\n")
-        {
-            return not_impl_err!(
-                "the line separator {separator:?} of {format} files. It is one ASCII character"
-            );
-        }
-        Ok(())
+    pub(crate) fn line_separator(&self) -> Option<&str> {
+        self.get("lineSep")
+            .filter(|separator| !separator.is_empty())
     }
 
     /// Checks the character set of files.

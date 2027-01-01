@@ -236,12 +236,13 @@ pub(super) fn validate_options(options: &TextOptions, function: CsvFunction) -> 
             "No enum constant com.univocity.parsers.csv.UnescapedQuoteHandling.{value}"
         );
     }
-    // The writer requires at most one Unicode character, which Spark measures as at most two UTF-16
-    // code units, so `ab` (two units) is accepted but `abc` (three) is not. The reader ignores it.
-    if function == CsvFunction::To
+    // Files have at most one Unicode character, which Spark measures as at most two UTF-16 code
+    // units, so `ab` (two units) is accepted but `abc` (three) is not. The functions that read a text
+    // ignore it, and a reader of files takes an empty one for its default.
+    if matches!(function, CsvFunction::To | CsvFunction::Read)
         && let Some(value) = options.get(LINE_SEP_OPTION)
     {
-        if value.is_empty() {
+        if value.is_empty() && function == CsvFunction::To {
             return exec_err!("requirement failed: '{LINE_SEP_OPTION}' cannot be an empty string.");
         }
         if value.encode_utf16().count() > 2 {

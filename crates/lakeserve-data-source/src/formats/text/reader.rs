@@ -8,15 +8,21 @@ use datafusion::arrow::array::{
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{Fields, Schema, SchemaRef};
 use datafusion::arrow::error::ArrowError;
+use memchr::memmem::Finder;
 
 use crate::formats::csv::repaired_utf8;
+
+const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 
 #[derive(Debug, Clone, Default)]
 pub struct Format {
     whole_text: bool,
-    // defaults to CRLF
-    line_sep: Option<u8>,
-    lossy: bool,
+    /// What ends a line, or `None` for any of Java's line ends
+    line_sep: Option<Arc<[u8]>>,
+    /// Whether invalid UTF-8 is an error, rather than replaced with U+FFFD
+    strict: bool,
+    /// Whether the text may start with a byte order mark that is not part of it
+    marked: bool,
 }
 
 impl Format {
@@ -25,14 +31,19 @@ impl Format {
         self
     }
 
-    pub fn with_line_sep(mut self, line_sep: u8) -> Self {
-        self.line_sep = Some(line_sep);
+    pub fn with_line_sep(mut self, line_sep: Option<Arc<[u8]>>) -> Self {
+        self.line_sep = line_sep;
+        self
+    }
+
+    pub fn with_marked(mut self, marked: bool) -> Self {
+        self.marked = marked;
         self
     }
 
     /// Sets whether invalid UTF-8 is replaced with U+FFFD, rather than an error.
-    pub fn with_lossy(mut self, lossy: bool) -> Self {
-        self.lossy = lossy;
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
         self
     }
 }
@@ -271,8 +282,7 @@ impl ReaderBuilder {
     }
 
     pub fn build_decoder(self) -> Decoder {
-        let mut record_decoder = RecordDecoder::new(self.format.line_sep, self.format.whole_text);
-        record_decoder.lossy = self.format.lossy;
+        let record_decoder = RecordDecoder::new(&self.format);
         let (start, end) = match self.bounds {
             Some((start, end)) => (start, end),
             None => (0, usize::MAX),
@@ -289,16 +299,75 @@ impl ReaderBuilder {
     }
 }
 
+/// What ends a line.
+#[derive(Debug)]
+enum LineEnd {
+    /// Any of `\n`, `\r` and `\r\n`.
+    Any {
+        /// Whether the input so far ended with the `\r` of a line, whose `\n` may come next.
+        after_return: bool,
+    },
+    Byte(u8),
+    Bytes(Box<Finder<'static>>),
+}
+
+impl LineEnd {
+    fn new(separator: Option<&[u8]>) -> Self {
+        match separator {
+            None | Some([]) => Self::Any {
+                after_return: false,
+            },
+            Some([byte]) => Self::Byte(*byte),
+            Some(bytes) => Self::Bytes(Box::new(Finder::new(bytes).into_owned())),
+        }
+    }
+
+    /// The first end of a line in `input`, as where the line ends and the next one starts.
+    fn find(&mut self, input: &[u8]) -> Option<(usize, usize)> {
+        match self {
+            Self::Any { after_return } => {
+                let end = memchr::memchr2(b'\n', b'\r', input)?;
+                *after_return = &input[end..] == b"\r";
+                let length = if input[end..].starts_with(b"\r\n") {
+                    2
+                } else {
+                    1
+                };
+                Some((end, end + length))
+            }
+            Self::Byte(byte) => memchr::memchr(*byte, input).map(|end| (end, end + 1)),
+            Self::Bytes(finder) => {
+                let end = finder.find(input)?;
+                Some((end, end + finder.needle().len()))
+            }
+        }
+    }
+
+    /// How much of a line end is at the end of `line`, if the rest of it starts `input`.
+    fn divided(&self, line: &[u8], input: &[u8]) -> Option<(usize, usize)> {
+        let Self::Bytes(finder) = self else {
+            return None;
+        };
+        let end = finder.needle();
+        (1..end.len())
+            .rev()
+            .find(|middle| line.ends_with(&end[..*middle]) && input.starts_with(&end[*middle..]))
+            .map(|middle| (middle, end.len() - middle))
+    }
+}
+
 #[derive(Debug)]
 pub struct RecordDecoder {
-    /// Line separator (None means use CRLF)
-    line_sep: Option<u8>,
+    line_end: LineEnd,
 
     /// Whether we're in whole text mode (read entire file as one record)
     whole_text: bool,
 
-    /// Whether invalid UTF-8 is replaced with U+FFFD
-    lossy: bool,
+    /// Whether invalid UTF-8 is an error, rather than replaced with U+FFFD
+    strict: bool,
+
+    /// Whether the first record is still to come, and may start with a byte order mark
+    marked: bool,
 
     /// The current line number
     line_number: usize,
@@ -311,11 +380,12 @@ pub struct RecordDecoder {
 }
 
 impl RecordDecoder {
-    pub fn new(line_sep: Option<u8>, whole_text: bool) -> Self {
+    pub fn new(format: &Format) -> Self {
         Self {
-            line_sep,
-            whole_text,
-            lossy: false,
+            line_end: LineEnd::new(format.line_sep.as_deref()),
+            whole_text: format.whole_text,
+            strict: format.strict,
+            marked: format.marked,
             line_number: 1,
             offsets: vec![0],
             data: vec![],
@@ -341,13 +411,23 @@ impl RecordDecoder {
         }
 
         let (mut read, mut position) = (0, 0);
+        if let LineEnd::Any { after_return } = &mut self.line_end
+            && !input.is_empty()
+            && std::mem::take(after_return)
+            && input.starts_with(b"\n")
+        {
+            position = 1;
+        }
+        if let Some((before, after)) = self.line_end.divided(&self.data[self.end()..], input) {
+            self.data.truncate(self.data.len() - before);
+            self.end_record()?;
+            self.line_number += 1;
+            read = 1;
+            position = after;
+        }
         while read < to_read && position < input.len() {
             let rest = &input[position..];
-            let end = match self.line_sep {
-                Some(line_sep) => memchr::memchr(line_sep, rest),
-                None => memchr::memchr2(b'\n', b'\r', rest),
-            };
-            let Some(end) = end else {
+            let Some((end, next)) = self.line_end.find(rest) else {
                 self.data.extend_from_slice(rest);
                 position = input.len();
                 break;
@@ -356,16 +436,19 @@ impl RecordDecoder {
             self.end_record()?;
             self.line_number += 1;
             read += 1;
-            position += match self.line_sep {
-                None if rest[end..].starts_with(b"\r\n") => end + 2,
-                _ => end + 1,
-            };
+            position += next;
         }
         Ok((read, position))
     }
 
     /// Ends a record with the last byte of `data`.
     fn end_record(&mut self) -> Result<(), ArrowError> {
+        if self.marked && (!self.whole_text || self.data.len() >= BYTE_ORDER_MARK.len()) {
+            self.marked = false;
+            if self.data.starts_with(BYTE_ORDER_MARK) {
+                self.data.drain(..BYTE_ORDER_MARK.len());
+            }
+        }
         let end = i32::try_from(self.data.len())
             .map_err(|_| ArrowError::OffsetOverflowError(self.data.len()))?;
         self.offsets.push(end);
@@ -402,7 +485,7 @@ impl RecordDecoder {
             self.line_number += 1;
         }
         if let Some(invalid) = self.invalid_offset() {
-            if !self.lossy {
+            if self.strict {
                 let index = (self.offsets.iter()).rposition(|offset| *offset as usize <= invalid);
                 let line = self.line_number - self.len() + index.unwrap_or(0);
                 return Err(ArrowError::ParseError(format!(
@@ -559,7 +642,7 @@ mod tests {
             true,
         )]));
         let mut text = ReaderBuilder::new(schema)
-            .with_format(Format::default().with_line_sep(b';'))
+            .with_format(Format::default().with_line_sep(Some(b";"[..].into())))
             .build(Cursor::new(b"line1;line2;line3;line4;line5"))
             .unwrap();
         let batch = text.next().unwrap().unwrap();
@@ -577,7 +660,7 @@ mod tests {
         assert_eq!(1, batch.num_columns());
     }
 
-    /// Divides every input of up to seven of these characters, whole and in two pieces.
+    /// Divides every input of up to seven of these characters, whole and in any two pieces.
     #[test]
     fn test_record_decoder_divides_lines() -> Result<(), ArrowError> {
         const CHARACTERS: [u8; 4] = *b"ab\n\r";
@@ -597,20 +680,18 @@ mod tests {
                 let input = (0..length).map(|place| CHARACTERS[digit(place)]);
                 let input = input.collect::<Vec<_>>();
                 let text = String::from_utf8_lossy(&input);
-                for line_sep in [None, Some(b'b')] {
+                for line_sep in [None, Some("b"), Some("\r\n"), Some("aa"), Some("aba")] {
                     let ends = text.replace("\r\n", "\n").replace('\r', "\n");
                     let mut expected = match line_sep {
                         None => ends.split('\n').collect::<Vec<_>>(),
-                        Some(_) => text.split('b').collect(),
+                        Some(line_sep) => text.split(line_sep).collect(),
                     };
                     expected.pop_if(|line| line.is_empty());
-                    for middle in [0, input.len() / 2] {
+                    let line_sep = line_sep.map(|line_sep| line_sep.as_bytes().into());
+                    let format = Format::default().with_line_sep(line_sep);
+                    for middle in 0..=input.len() {
                         let (start, rest) = input.split_at(middle);
-                        // A line that ends in two characters is divided between buffers.
-                        if start.ends_with(b"\r") && rest.starts_with(b"\n") {
-                            continue;
-                        }
-                        let mut decoder = RecordDecoder::new(line_sep, false);
+                        let mut decoder = RecordDecoder::new(&format);
                         let mut lines = decode(&mut decoder, start)?;
                         lines.extend(decode(&mut decoder, rest)?);
                         lines.extend(decoder.flush()?.iter().flatten().map(str::to_string));
@@ -626,18 +707,37 @@ mod tests {
     fn test_record_decoder_checks_each_line() -> Result<(), ArrowError> {
         // The two lines are one valid character when they are joined.
         let input = b"a\n\xc3\n\xa9\n";
-        let mut strict = RecordDecoder::new(None, false);
+        let mut strict = RecordDecoder::new(&Format::default().with_strict(true));
         strict.decode(input, 8)?;
         let error = strict.flush().err().map(|error| error.to_string());
         let expected = "Parser error: Encountered invalid UTF-8 data at line 2";
         assert_eq!(error.as_deref(), Some(expected));
 
-        let mut lossy = RecordDecoder::new(None, false);
-        lossy.lossy = true;
+        let mut lossy = RecordDecoder::new(&Format::default());
         lossy.decode(input, 8)?;
         let lines = lossy.flush()?;
         let lines = lines.iter().flatten().collect::<Vec<_>>();
         assert_eq!(lines, ["a", "\u{fffd}", "\u{fffd}"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_record_decoder_skips_a_byte_order_mark() -> Result<(), ArrowError> {
+        let input = b"\xef\xbb\xbfa\n\xef\xbb\xbfb";
+        for (whole_text, marked, expected) in [
+            (false, true, &["a", "\u{feff}b"][..]),
+            (false, false, &["\u{feff}a", "\u{feff}b"]),
+            (true, true, &["a\n\u{feff}b"]),
+        ] {
+            let format = Format::default();
+            let format = format.with_whole_text(whole_text).with_marked(marked);
+            let mut decoder = RecordDecoder::new(&format);
+            for byte in input {
+                decoder.decode(&[*byte], 8)?;
+            }
+            let lines = decoder.flush()?;
+            assert_eq!(lines.iter().flatten().collect::<Vec<_>>(), expected);
+        }
         Ok(())
     }
 }

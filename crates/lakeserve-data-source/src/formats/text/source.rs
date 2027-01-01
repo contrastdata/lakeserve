@@ -28,8 +28,9 @@ use crate::formats::text::reader::{Format, ReaderBuilder};
 pub struct TextSource {
     table_schema: TableSchema,
     whole_text: bool,
-    line_sep: Option<u8>,
-    lossy: bool,
+    line_sep: Option<Arc<[u8]>>,
+    strict: bool,
+    keeps_mark: bool,
     batch_size: Option<usize>,
     metrics: ExecutionPlanMetricsSet,
     projection: SplitProjection,
@@ -39,7 +40,7 @@ impl TextSource {
     pub fn new(
         table_schema: impl Into<TableSchema>,
         whole_text: bool,
-        line_sep: Option<u8>,
+        line_sep: Option<Arc<[u8]>>,
     ) -> Self {
         let table_schema = table_schema.into();
         Self {
@@ -47,7 +48,8 @@ impl TextSource {
             table_schema,
             whole_text,
             line_sep,
-            lossy: false,
+            strict: false,
+            keeps_mark: whole_text,
             batch_size: None,
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -61,23 +63,19 @@ impl TextSource {
         self.whole_text
     }
 
-    pub fn line_sep(&self) -> Option<u8> {
-        self.line_sep
+    pub fn line_sep(&self) -> Option<&[u8]> {
+        self.line_sep.as_deref()
     }
 
-    pub fn with_whole_text(mut self, whole_text: bool) -> Self {
-        self.whole_text = whole_text;
+    /// Sets whether invalid UTF-8 is an error, rather than replaced with U+FFFD.
+    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
         self
     }
 
-    pub fn with_line_sep(mut self, line_sep: Option<u8>) -> Self {
-        self.line_sep = line_sep;
-        self
-    }
-
-    /// Sets whether invalid UTF-8 is replaced with U+FFFD, rather than an error.
-    pub(crate) fn with_lossy(mut self, lossy: bool) -> Self {
-        self.lossy = lossy;
+    /// Skips the byte order mark of a whole file too. That of a file read by lines always is.
+    pub(crate) fn without_marks(mut self) -> Self {
+        self.keeps_mark = false;
         self
     }
 
@@ -93,20 +91,19 @@ impl TextSource {
     }
 
     fn open<R: Read>(&self, reader: R) -> Result<text::reader::Reader<R>> {
-        Ok(self.builder()?.build(reader)?)
+        Ok(self.builder(true)?.build(reader)?)
     }
 
-    fn builder(&self) -> Result<ReaderBuilder> {
+    fn builder(&self, from_start: bool) -> Result<ReaderBuilder> {
         let batch_size = self.batch_size.ok_or_else(|| {
             DataFusionError::Internal("batch_size must be set before calling builder()".to_string())
         })?;
         let schema = Arc::clone(self.table_schema.file_schema());
-        let mut format = Format::default()
+        let format = Format::default()
             .with_whole_text(self.whole_text)
-            .with_lossy(self.lossy);
-        if let Some(line_sep) = self.line_sep {
-            format = format.with_line_sep(line_sep);
-        }
+            .with_line_sep(self.line_sep.clone())
+            .with_strict(self.strict)
+            .with_marked(from_start && !self.keeps_mark);
         let builder = ReaderBuilder::new(schema)
             .with_batch_size(batch_size)
             .with_format(format)
@@ -183,16 +180,17 @@ impl FileSource for TextSource {
     }
 
     fn supports_repartitioning(&self) -> bool {
-        // A whole-text row must cover the entire file, so the file cannot be split.
-        !self.whole_text
+        // A whole-text row must cover the entire file, so the file cannot be split. Neither can
+        // the parts of a longer line end be told from text at the start of a part of the file.
+        !self.whole_text && self.line_sep.as_ref().is_none_or(|sep| sep.len() == 1)
     }
 
     fn fmt_extra(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
                 write!(f, ", whole_text={}", self.whole_text)?;
-                if let Some(sep) = self.line_sep {
-                    write!(f, ", line_sep={:?}", sep as char)?;
+                if let Some(sep) = &self.line_sep {
+                    write!(f, ", line_sep={:?}", String::from_utf8_lossy(sep))?;
                 }
                 Ok(())
             }
@@ -231,7 +229,6 @@ impl FileOpener for TextOpener {
         }
 
         let store = Arc::clone(&self.object_store);
-        let line_sep = self.config.line_sep;
         let config = self.config.clone();
 
         Ok(Box::pin(async move {
@@ -257,11 +254,14 @@ impl FileOpener for TextOpener {
                     raw_start,
                     raw_end,
                     file_size,
-                    line_sep.unwrap_or(b'\n'),
+                    match config.line_sep() {
+                        Some([line_sep]) => *line_sep,
+                        _ => b'\n',
+                    },
                 )
                 .await?
                 .map_err(DataFusionError::from);
-                let decoder = config.builder()?.build_decoder();
+                let decoder = config.builder(raw_start == 0)?.build_decoder();
                 let input = file_compression_type.convert_stream(stream.boxed())?.fuse();
                 return Ok(deserialize_stream(
                     input,
@@ -283,7 +283,7 @@ impl FileOpener for TextOpener {
                         .boxed())
                 }
                 GetResultPayload::Stream(s) => {
-                    let decoder = config.builder()?.build_decoder();
+                    let decoder = config.builder(true)?.build_decoder();
                     let s = s.map_err(DataFusionError::from);
                     let input = file_compression_type.convert_stream(s.boxed())?.fuse();
 

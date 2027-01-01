@@ -18,12 +18,6 @@ pub use read::TextReadFormat;
 pub use write::TextFileWriteFormat;
 pub(crate) use write::write_compression;
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct TableTextOptions {
-    pub whole_text: bool,
-    pub line_sep: Option<char>,
-}
-
 pub type TextDataSource = ListingDataSource<TextFormatFactory>;
 
 #[derive(Debug, Default)]
@@ -45,7 +39,7 @@ impl FormatFactory for TextFormatFactory {
     fn write(ctx: &dyn Session, options: Vec<OptionLayer>) -> Result<Self::Write> {
         let options = TextWriteOptions::resolve(ctx, options).map_err(DataFusionError::from)?;
         let compression = write_compression(&options.compression).map_err(DataFusionError::from)?;
-        let line_separator = ("lineSep".to_string(), options.line_sep.to_string());
+        let line_separator = ("lineSep".to_string(), options.line_sep);
         let extension = "txt".to_string();
         TextFileWriteFormat::try_new(
             ctx,

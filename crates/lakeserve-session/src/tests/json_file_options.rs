@@ -205,11 +205,7 @@ async fn options_say_how_values_are_written() -> Result<()> {
             .await?,
         ["1.0|x", "7.0|qw", "NaN|"]
     );
-    for options in [
-        "allowComments => 'maybe'",
-        "encoding => 'UTF-16'",
-        "lineSep => '||'",
-    ] {
+    for options in ["allowComments => 'maybe'", "encoding => 'UTF-16'"] {
         assert!(
             files.rows("*", "dates.json", options).await.is_err(),
             "{options}"

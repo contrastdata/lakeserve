@@ -28,7 +28,7 @@ impl CsvFileReader {
     pub fn try_new(options: Vec<(String, String)>, session_timezone: Arc<str>) -> Result<Self> {
         let options = TextOptions::new(options);
         validate_options(&options, CsvFunction::Read)?;
-        options.check_text_of_files("CSV")?;
+        options.check_encoding_of_files()?;
         let reader = Self {
             options,
             session_timezone,
@@ -62,7 +62,7 @@ impl CsvFileReader {
     }
 
     /// What ends a line, or `None` for any of Java's line ends.
-    pub fn line_separator(&self) -> Option<u8> {
+    pub fn line_separator(&self) -> Option<&str> {
         self.options.line_separator()
     }
 
@@ -139,7 +139,7 @@ impl CsvFileReader {
             mode,
             schema,
             header,
-            records: Records::new(self.multi_line()?, from_start),
+            records: Records::new(self.multi_line()?),
         })
     }
 
@@ -161,17 +161,14 @@ impl CsvFileReader {
 /// The lines of a file as they come, batch by batch.
 struct Records {
     multi_line: bool,
-    /// Whether a byte order mark can come.
-    at_start: bool,
     /// The lines of a record that has not ended.
     pending: Option<ArrayRef>,
 }
 
 impl Records {
-    fn new(multi_line: bool, at_start: bool) -> Self {
+    fn new(multi_line: bool) -> Self {
         Self {
             multi_line,
-            at_start,
             pending: None,
         }
     }
@@ -183,14 +180,6 @@ impl Records {
         lines: &StringArray,
         mut read: impl FnMut(&mut Lines) -> Result<bool>,
     ) -> Result<()> {
-        let unmarked = match std::mem::replace(&mut self.at_start, false) && !lines.is_empty() {
-            true => lines.value(0).strip_prefix('\u{feff}').map(|first| {
-                let rest = lines.iter().skip(1);
-                StringArray::from_iter([Some(first)].into_iter().chain(rest))
-            }),
-            false => None,
-        };
-        let lines = unmarked.as_ref().unwrap_or(lines);
         let joined = self.pending.take();
         let joined = joined.map(|pending| concat(&[pending.as_ref(), lines]));
         let joined = joined.transpose()?;
@@ -350,7 +339,7 @@ impl CsvFileSchema {
     /// Reads the names from the first lines of a file, and returns whether there are any.
     pub fn read_names(&mut self, lines: &StringArray) -> Result<bool> {
         let mut first = NextRecord::None;
-        let mut records = Records::new(self.multi_line, true);
+        let mut records = Records::new(self.multi_line);
         records.read(lines, |lines| {
             first = next_record(&self.format, lines, self.multi_line, true);
             Ok(true)
@@ -368,7 +357,7 @@ impl CsvFileSchema {
     pub fn types_of(self: &Arc<Self>, from_start: bool, limit: usize) -> CsvFileTypes {
         CsvFileTypes {
             schema: Arc::clone(self),
-            records: Records::new(self.multi_line, from_start),
+            records: Records::new(self.multi_line),
             skips_header: self.has_header && self.multi_line && from_start,
             types: self.types.clone(),
             limit,

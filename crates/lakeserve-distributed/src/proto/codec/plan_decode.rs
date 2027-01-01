@@ -445,23 +445,18 @@ impl RemoteExecutionCodec {
             }) => {
                 let file_compression_type: FileCompressionType =
                     self.try_decode_file_compression_type(file_compression_type)?;
-                let line_sep: Option<u8> = match line_sep {
-                    None => None,
-                    Some(bytes) if bytes.is_empty() => None,
-                    Some(bytes) if bytes.len() == 1 => Some(bytes[0]),
-                    Some(bytes) => {
-                        return plan_err!(
-                            "try_decode: line separator must be a single byte or empty, got: {bytes:?}"
-                        );
-                    }
-                };
+                let line_sep = line_sep.filter(|bytes| !bytes.is_empty());
                 let base_config = try_decode_message(&base_config)?;
                 let table_schema = FileScanConfig::parse_table_schema_from_proto(&base_config)?;
                 let source = parse_protobuf_file_scan_config(
                     &base_config,
                     &PhysicalPlanDecodeContext::new(ctx, self),
                     proto_converter,
-                    Arc::new(TextSource::new(table_schema, whole_text, line_sep)),
+                    Arc::new(TextSource::new(
+                        table_schema,
+                        whole_text,
+                        line_sep.map(Arc::from),
+                    )),
                 )?;
                 let source = FileScanConfigBuilder::from(source)
                     .with_file_compression_type(file_compression_type)

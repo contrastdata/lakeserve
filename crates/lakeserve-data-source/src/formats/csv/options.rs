@@ -21,7 +21,7 @@ impl BuildPartialOptions<CsvReadPartialOptions> for CsvOptions {
             header: self.has_header,
             null_value: self.null_value,
             null_regex: self.null_regex,
-            line_sep: Some(self.terminator.map(|b| b as char)),
+            line_sep: Some(self.terminator.map(|b| (b as char).to_string())),
             infer_schema: None,
             schema_infer_max_records: self.schema_infer_max_rec.map(Some),
             multi_line: self.newlines_in_values,
@@ -107,7 +107,7 @@ impl CsvReadOptions {
             ("header", flag(*header, false)),
             ("nullValue", text(null_value, "")),
             ("nullRegex", text(null_regex, "")),
-            ("lineSep", character(line_sep, None)),
+            ("lineSep", line_sep.clone()),
             ("multiLine", flag(*multi_line, false)),
             ("allowTruncatedRows", flag(*allow_truncated_rows, true)),
             ("mode", mode),
@@ -192,6 +192,11 @@ impl CsvReadOptions {
             column_pruning,
         ]
         .into_iter();
+        let terminator = match line_sep.as_deref().map(str::as_bytes) {
+            None => None,
+            Some([byte]) => Some(*byte),
+            Some(_) => return Ok(None),
+        };
         let mut separator = delimiter.chars();
         let (Some(delimiter), None) = (separator.next(), separator.next()) else {
             return Ok(None);
@@ -250,15 +255,6 @@ impl CsvReadOptions {
             .map(|c| {
                 char_to_u8(c, "comment").map_err(|e| DataSourceError::InvalidOption {
                     key: "comment".to_string(),
-                    value: c.to_string(),
-                    cause: Some(e.to_string()),
-                })
-            })
-            .transpose()?;
-        let terminator = line_sep
-            .map(|c| {
-                char_to_u8(c, "line_sep").map_err(|e| DataSourceError::InvalidOption {
-                    key: "line_sep".to_string(),
                     value: c.to_string(),
                     cause: Some(e.to_string()),
                 })

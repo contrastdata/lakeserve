@@ -247,7 +247,7 @@ These options are accepted and ignored.
 | `comment` | none | Lines that start with this character are skipped. | Stable |
 | `nullValue` (`null_value`) | empty | Values equal to this string read as null, for every type and during inference. Empty values are null too. Cannot be combined with `nullRegex`. | Experimental |
 | `nullRegex` (`null_regex`) | none | Lakeserve extension. Values this regular expression matches anywhere read as null (anchor with `^` and `$`). Empty values are null too. Cannot be combined with `nullValue`. An invalid expression is an error. | Experimental |
-| `lineSep` (`line_sep`, `terminator`) | none | Line separator, a single character. By default `\r`, `\r\n` and `\n` all end a line. | Stable |
+| `lineSep` (`line_sep`, `terminator`) | none | What ends a line, one or two characters. By default `\r`, `\r\n` and `\n` all end a line. A file with a longer one than an ASCII character is read by one thread. | Stable |
 | `multiLine` (`multi_line`) | `false` | `true` lets quoted values contain line breaks, which read as `\n`, and reads each file in one piece. Otherwise each line is a row, as in Spark: an open quoted value ends at the line end, and an escape right before it is dropped (`"a\",x` reads as `a",x`, `"abc` as `abc`). | Stable |
 | `allowTruncatedRows` (`allow_truncated_rows`) | `true` | Lakeserve extension. `false` fails the read on a row with too few fields, whatever the `mode`. | Stable |
 | `mode` | `PERMISSIVE` | For rows with too few or too many fields, and values that are not of the type of their column. `PERMISSIVE` (or any unknown value) reads what is missing or wrong as null and leaves out extra fields, `DROPMALFORMED` leaves the row out, `FAILFAST` fails. Only the columns that a query reads count, unless `columnPruning` is `false`. | Experimental |
@@ -327,7 +327,7 @@ line. Set `mode` to `PERMISSIVE` to read on past such lines.
 | `mode` | none | For malformed rows, and values that are not of the type of their column. `PERMISSIVE` reads them as NULL, `DROPMALFORMED` leaves the row out, `FAILFAST` fails. | Experimental |
 | `columnNameOfCorruptRecord` (`column_name_of_corrupt_record`) | `_corrupt_record` | The column for the text of such rows, if the schema has it. An inferred schema has it when the sampled lines need it. | Experimental |
 | `multiLine` (`multi_line`) | `false` | Reads each file as one document: an object, or an array with an object for each row. | Experimental |
-| `lineSep` (`line_sep`, `terminator`) | `\n`, `\r` or `\r\n` | The ASCII character that ends a line. | Experimental |
+| `lineSep` (`line_sep`, `terminator`) | `\n`, `\r` or `\r\n` | What ends a line. A file with a longer one than an ASCII character is read by one thread. | Experimental |
 | `primitivesAsString` (`primitives_as_string`) | `false` | Infers numbers and booleans as strings. | Experimental |
 | `prefersDecimal` (`prefers_decimal`) | `false` | Infers numbers with a decimal point, and strings that are numbers, as decimals. | Experimental |
 | `inferTimestamp` (`infer_timestamp`) | `false` | Infers strings that are timestamps as such. | Experimental |
@@ -373,15 +373,16 @@ These options are accepted and ignored.
 
 ## Text
 
-Reads each line as a row with one string column, `value`. Writes a single string column as
+Reads each line as a row with one string column, `value`. Bytes that are not UTF-8 are read as
+`U+FFFD`, and a byte order mark at the start of a file is skipped. Writes a single string column as
 lines. More columns fail. Compressed files are recognized as for CSV.
 
 | Property | Scope | Default | Meaning | Status |
 |---|---|---|---|---|
 | `wholeText` (`whole_text`) | Read | `false` | Reads each file as one row. | Stable |
-| `lineSep` (`line_sep`, `terminator`) | Read | none | Line separator, a single character. By default `\r`, `\r\n` and `\n` all end a line. | Stable |
+| `lineSep` (`line_sep`, `terminator`) | Read | none | What ends a line. By default `\r`, `\r\n` and `\n` all end a line. A file with a longer one than an ASCII character is read by one thread. | Stable |
 | `pathGlobFilter` (`path_glob_filter`) | Read | none | Reads only files whose names match this glob pattern. | Stable |
-| `lineSep` (`line_sep`, `terminator`) | Write | `\n` | Line separator written after each row, a single character. | Stable |
+| `lineSep` (`line_sep`, `terminator`) | Write | `\n` | What is written after each row. | Stable |
 | `compression` (`codec`) | Write | `uncompressed` | Compression of the written files: `gzip` (`gz`), `bzip2` (`bz2`), `xz`, `zstd` (`zst`), `uncompressed` or `none`. | Stable |
 
 ## Binary file

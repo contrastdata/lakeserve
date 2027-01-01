@@ -70,14 +70,16 @@ impl TextFileReader {
 
     /// Whether a part of a file can be read without what is before it.
     pub fn can_split(&self) -> Result<bool> {
-        Ok(!match self {
+        let multi_line = match self {
             Self::Csv(reader) => reader.multi_line()?,
             Self::Json(reader) => reader.multi_line()?,
-        })
+        };
+        let is_byte = |separator: &str| separator.len() == 1;
+        Ok(!multi_line && self.line_separator().is_none_or(is_byte))
     }
 
     /// What ends a line, or `None` for any of Java's line ends.
-    pub fn line_separator(&self) -> Option<u8> {
+    pub fn line_separator(&self) -> Option<&str> {
         match self {
             Self::Csv(reader) => reader.line_separator(),
             Self::Json(reader) => reader.line_separator(),

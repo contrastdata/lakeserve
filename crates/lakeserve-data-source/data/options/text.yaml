@@ -47,14 +47,12 @@
 
 - key: line_sep
   description: |
-    Sets the single character line separator that should be used for parsing.
-    Supports \\r, \\r\\n and \\n.
-    For reading, defaults to None (CRLF: \\r, \\r\\n and \\n).
+    What ends a line. By default any of \\r, \\r\\n and \\n.
   default:
     value: ""
-    parser: crate::options::parsers::parse_optional_char
+    parser: crate::options::parsers::parse_optional_string
   supported: true
-  rust_type: "Option<char>"
+  rust_type: "Option<String>"
   scopes:
     - read
   origins:
@@ -63,24 +61,22 @@
         - line_sep
         - lineSep
         - terminator
-      parser: crate::options::parsers::parse_optional_char
+      parser: crate::options::parsers::parse_optional_string
     - type: table_property
       keys:
         - option.line_sep
         - option.lineSep
         - option.terminator
-      parser: crate::options::parsers::parse_optional_char
+      parser: crate::options::parsers::parse_optional_string
 
 - key: line_sep
   description: |
-    Sets the single character line separator that should be used for writing.
-    Supports \\r, \\r\\n and \\n.
-    For writing, defaults to \\n.
+    What ends a line.
   default:
     value: "\n"
-    parser: crate::options::parsers::parse_char
+    parser: crate::options::parsers::parse_string
   supported: true
-  rust_type: char
+  rust_type: String
   scopes:
     - write
   origins:
@@ -89,13 +85,13 @@
         - line_sep
         - lineSep
         - terminator
-      parser: crate::options::parsers::parse_char
+      parser: crate::options::parsers::parse_string
     - type: table_property
       keys:
         - option.line_sep
         - option.lineSep
         - option.terminator
-      parser: crate::options::parsers::parse_char
+      parser: crate::options::parsers::parse_string
 
 - key: compression
   description: |

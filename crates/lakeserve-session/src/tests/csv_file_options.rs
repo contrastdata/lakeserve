@@ -123,8 +123,8 @@ async fn types_are_those_that_all_rows_have() -> Result<()> {
     let files = TextFiles::new(
         "csv",
         &[
-            ("types.csv", &text),
-            ("long.csv", &long),
+            ("types.csv", text.as_str()),
+            ("long.csv", long.as_str()),
             ("merged.csv", merged),
         ],
     )?;
@@ -283,7 +283,7 @@ async fn quoted_values_can_have_line_ends() -> Result<()> {
         "csv",
         &[
             ("lines.csv", text),
-            ("long.csv", &long),
+            ("long.csv", long.as_str()),
             ("open.csv", "a,b\n1,\"x\n2,y\n"),
             ("header.csv", "\"a\nb\",c\n1,2\n"),
         ],

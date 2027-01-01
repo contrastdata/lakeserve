@@ -292,7 +292,7 @@ impl RemoteExecutionCodec {
                         base_config,
                         file_compression_type,
                         whole_text: text_source.whole_text(),
-                        line_sep: text_source.line_sep().map(|x| vec![x]),
+                        line_sep: text_source.line_sep().map(<[u8]>::to_vec),
                     })
                 } else if file_source.is::<BinarySource>() {
                     let base_config = try_encode_message(serialize_file_scan_config(
