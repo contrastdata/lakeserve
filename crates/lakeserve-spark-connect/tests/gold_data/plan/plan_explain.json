@@ -41,7 +41,7 @@
       "input": "EXPLAIN logical SELECT 1",
       "exception": "\n[INVALID_SQL_SYNTAX.UNSUPPORTED_SQL_STATEMENT] Invalid SQL syntax: Unsupported SQL statement: EXPLAIN logical SELECT 1. SQLSTATE: 42000\n== SQL (line 1, position 1) ==\nEXPLAIN logical SELECT 1\n^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: found logical at 8:15 expected 'EXTENDED', 'CODEGEN', 'COST', 'FORMATTED', 'ANALYZE', 'VERBOSE', or statement"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'logical': expected 'EXTENDED', 'CODEGEN', 'COST', 'FORMATTED', 'ANALYZE', 'VERBOSE', or statement. SQLSTATE: 42601 (line 1, pos 8)"
       }
     }
   ]

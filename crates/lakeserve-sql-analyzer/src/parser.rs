@@ -96,7 +96,8 @@ fn tokenize(input: &str) -> SqlResult<Vec<(Token<'_>, SimpleSpan)>> {
         return Ok(tokens);
     }
     let lexer = create_lexer::<_, chumsky::extra::Err<chumsky::error::Rich<_, _>>>(&OPTIONS);
-    lexer.parse(input).into_result().map_err(SqlError::parser)
+    let tokens = lexer.parse(input).into_result();
+    tokens.map_err(|errors| SqlError::syntax(input, errors))
 }
 
 macro_rules! parse {
@@ -119,7 +120,7 @@ macro_rules! parse {
                 Err(_) => $parser::<_, chumsky::extra::Err<chumsky::error::Rich<_, _>>>(&OPTIONS)
                     .parse(input())
                     .into_result()
-                    .map_err(SqlError::parser),
+                    .map_err(|errors| SqlError::syntax($input, errors)),
             },
         )
     }};
@@ -420,7 +421,7 @@ mod tests {
                         assert!(
                             error
                                 .as_ref()
-                                .is_err_and(|e| e.to_string().contains("found")),
+                                .is_err_and(|e| e.to_string().contains("Syntax error")),
                             "{error:?}"
                         );
                     }

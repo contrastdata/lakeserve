@@ -227,7 +227,8 @@ pub(crate) fn from_status(status: &Status) -> PgError {
     };
     // PostgreSQL's messages do not repeat the code.
     let message = match message.rsplit_once(" SQLSTATE: ") {
-        Some((text, state)) if state.len() == 5 => text.to_string(),
+        // What may follow is the position of a syntax error.
+        Some((text, rest)) if rest.is_char_boundary(5) => format!("{text}{}", &rest[5..]),
         _ => message,
     };
     let message = match code {
@@ -356,10 +357,7 @@ mod tests {
                 "Schema error: No field named nocol.",
                 code::UNDEFINED_COLUMN,
             ),
-            (
-                "invalid argument: found SELEC at 0:5 expected something else, ';', statement, or end of input",
-                code::SYNTAX_ERROR,
-            ),
+            ("found 'x' at 0:1 expected a digit", code::SYNTAX_ERROR),
             ("divide by zero", code::DIVISION_BY_ZERO),
             (
                 "invalid argument: the statement nests more than 1024 levels deep; simplify it",

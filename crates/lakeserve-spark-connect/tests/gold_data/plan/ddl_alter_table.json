@@ -1186,14 +1186,14 @@
       "input": "ALTER TABLE t1 ALTER COLUMN a.b.c DROP DEFAULT SET DEFAULT 42",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'SET'. SQLSTATE: 42601 (line 1, pos 47)\n\n== SQL ==\nALTER TABLE t1 ALTER COLUMN a.b.c DROP DEFAULT SET DEFAULT 42\n-----------------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: found SET at 47:50 expected ';', or end of input"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'SET': expected ';', or end of input. SQLSTATE: 42601 (line 1, pos 47)"
       }
     },
     {
       "input": "ALTER TABLE t1 ALTER COLUMN a.b.c SET DEFAULT ",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near end of input. SQLSTATE: 42601 (line 1, pos 46)\n\n== SQL ==\nALTER TABLE t1 ALTER COLUMN a.b.c SET DEFAULT \n----------------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: found end of input expected expression"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near end of input: expected expression. SQLSTATE: 42601 (line 1, pos 46)"
       }
     },
     {
@@ -1664,7 +1664,7 @@
     {
       "input": "ALTER TABLE table_name ALTER COLUMN\n a.b.c SET NOT NULL,\n d.e.f COMMENT 'new comment',\n x TYPE INT,\n y FIRST",
       "output": {
-        "failure": "parse error: found , at 55:56 expected ';', or end of input"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ',': expected ';', or end of input. SQLSTATE: 42601 (line 2, pos 19)"
       }
     },
     {
@@ -1735,7 +1735,7 @@
       "input": "ALTER TABLE table_name ALTER COLUMN a.b.c TYPE bad_type",
       "exception": "\n[UNSUPPORTED_DATATYPE] Unsupported data type \"BAD_TYPE\". SQLSTATE: 0A000\n== SQL (line 1, position 48) ==\n...le_name ALTER COLUMN a.b.c TYPE bad_type\n                                   ^^^^^^^^\n",
       "output": {
-        "failure": "parse error: found bad_type at 47:55 expected data type"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'bad_type': expected data type. SQLSTATE: 42601 (line 1, pos 47)"
       }
     },
     {
@@ -1768,21 +1768,21 @@
       "input": "ALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT 'new comment'",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT'. SQLSTATE: 42601 (line 1, pos 54)\n\n== SQL ==\nALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT 'new comment'\n------------------------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: found COMMENT at 54:61 expected ';', or end of input"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT': expected ';', or end of input. SQLSTATE: 42601 (line 1, pos 54)"
       }
     },
     {
       "input": "ALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT 'new comment' AFTER d",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT'. SQLSTATE: 42601 (line 1, pos 54)\n\n== SQL ==\nALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT 'new comment' AFTER d\n------------------------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: found COMMENT at 54:61 expected ';', or end of input"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT': expected ';', or end of input. SQLSTATE: 42601 (line 1, pos 54)"
       }
     },
     {
       "input": "ALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT AFTER d",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT'. SQLSTATE: 42601 (line 1, pos 54)\n\n== SQL ==\nALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT AFTER d\n------------------------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: found COMMENT at 54:61 expected ';', or end of input"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT': expected ';', or end of input. SQLSTATE: 42601 (line 1, pos 54)"
       }
     },
     {
@@ -1878,40 +1878,40 @@
     {
       "input": "ALTER TABLE table_name CHANGE COLUMN a.b.c c INT",
       "output": {
-        "failure": "parse error: found c at 43:44 expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'c': expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'. SQLSTATE: 42601 (line 1, pos 43)"
       }
     },
     {
       "input": "ALTER TABLE table_name CHANGE COLUMN a.b.c c INT AFTER other_col",
       "output": {
-        "failure": "parse error: found c at 43:44 expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'c': expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'. SQLSTATE: 42601 (line 1, pos 43)"
       }
     },
     {
       "input": "ALTER TABLE table_name CHANGE COLUMN a.b.c c INT COMMENT 'new_comment'",
       "output": {
-        "failure": "parse error: found c at 43:44 expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'c': expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'. SQLSTATE: 42601 (line 1, pos 43)"
       }
     },
     {
       "input": "ALTER TABLE table_name CHANGE COLUMN a.b.c new_name INT",
       "exception": "\nRenaming column is not supported in Hive-style ALTER COLUMN, please run RENAME COLUMN instead.\n== SQL (line 1, position 1) ==\nALTER TABLE table_name CHANGE COLUMN a.b.c new_name INT\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: found new_name at 43:51 expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'new_name': expected '.', 'TYPE', 'COMMENT', 'SET', 'DROP', 'FIRST', or 'AFTER'. SQLSTATE: 42601 (line 1, pos 43)"
       }
     },
     {
       "input": "ALTER TABLE table_name PARTITION (a='1') CHANGE COLUMN a.b.c c INT",
       "exception": "\n[INVALID_STATEMENT_OR_CLAUSE] The statement or clause: ALTER TABLE ... PARTITION ... CHANGE COLUMN is not valid. SQLSTATE: 42601\n== SQL (line 1, position 1) ==\nALTER TABLE table_name PARTITION (a='1') CHANGE COLUMN a.b.c c INT\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: found CHANGE at 41:47 expected 'RENAME', or 'SET'"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'CHANGE': expected 'RENAME', or 'SET'. SQLSTATE: 42601 (line 1, pos 41)"
       }
     },
     {
       "input": "ALTER TABLE table_name PARTITION (a='1') REPLACE COLUMNS (x string)",
       "exception": "\n[INVALID_STATEMENT_OR_CLAUSE] The statement or clause: ALTER TABLE ... PARTITION ... REPLACE COLUMNS is not valid. SQLSTATE: 42601\n== SQL (line 1, position 1) ==\nALTER TABLE table_name PARTITION (a='1') REPLACE COLUMNS (x string)\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: found REPLACE at 41:48 expected 'RENAME', or 'SET'"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE': expected 'RENAME', or 'SET'. SQLSTATE: 42601 (line 1, pos 41)"
       }
     },
     {

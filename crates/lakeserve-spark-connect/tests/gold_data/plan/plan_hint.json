@@ -433,7 +433,7 @@
       "input": "SELECT /*+ HINT() */ * FROM t",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near ')'. SQLSTATE: 42601 (line 1, pos 16)\n\n== SQL ==\nSELECT /*+ HINT() */ * FROM t\n----------------^^^\n",
       "output": {
-        "failure": "parse error: found ) at 16:17 expected expression"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')': expected expression. SQLSTATE: 42601 (line 1, pos 16)"
       }
     },
     {
@@ -1123,7 +1123,7 @@
       "input": "SELECT /*+ INDEX(a b c) */ * from default.t",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'b'. SQLSTATE: 42601 (line 1, pos 19)\n\n== SQL ==\nSELECT /*+ INDEX(a b c) */ * from default.t\n-------------------^^^\n",
       "output": {
-        "failure": "parse error: found b at 19:20 expected '->', '.', '(', string, '[', '::', ':', 'COLLATE', 'ESCAPE', 'IS', 'NOT', 'IN', '*', '/', '%', 'DIV', '+', '-', '||', '>>>', '>>', '<<', '&', '^', '|', '!=', '!>', '!<', '==', '=', '>=', '>', '<=>', '<=', '<>', '<', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'AND', 'OR', ',', or ')'"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'b': expected '->', '.', '(', string, '[', '::', ':', 'COLLATE', 'ESCAPE', 'IS', 'NOT', 'IN', '*', '/', '%', 'DIV', '+', '-', '||', '>>>', '>>', '<<', '&', '^', '|', '!=', '!>', '!<', '==', '=', '>=', '>', '<=>', '<=', '<>', '<', 'BETWEEN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'SIMILAR', 'AND', 'OR', ',', or ')'. SQLSTATE: 42601 (line 1, pos 19)"
       }
     },
     {

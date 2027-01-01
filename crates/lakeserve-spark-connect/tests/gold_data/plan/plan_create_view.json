@@ -4,14 +4,14 @@
       "input": "CREATE VIEW testView AS FROM jt\nINSERT INTO tbl1 SELECT * WHERE jt.id < 5\nINSERT INTO tbl2 SELECT * WHERE jt.id > 4",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'INSERT'. SQLSTATE: 42601 (line 2, pos 0)\n\n== SQL ==\nCREATE VIEW testView AS FROM jt\nINSERT INTO tbl1 SELECT * WHERE jt.id < 5\n^^^\nINSERT INTO tbl2 SELECT * WHERE jt.id > 4\n",
       "output": {
-        "failure": "parse error: found INSERT at 32:38 expected '.', '(', 'FOR', 'SYSTEM_VERSION', 'VERSION', 'SYSTEM_TIME', 'TIMESTAMP', 'WITH', 'TABLESAMPLE', 'PIVOT', 'UNPIVOT', 'WATERMARK', 'AS', identifier, 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'SELECT', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'INSERT': expected '.', '(', 'FOR', 'SYSTEM_VERSION', 'VERSION', 'SYSTEM_TIME', 'TIMESTAMP', 'WITH', 'TABLESAMPLE', 'PIVOT', 'UNPIVOT', 'WATERMARK', 'AS', identifier, 'NATURAL', 'INNER', 'CROSS', 'OUTER', 'SEMI', 'ANTI', 'LEFT', 'RIGHT', 'FULL', 'JOIN', ',', 'SELECT', 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input. SQLSTATE: 42601 (line 2, pos 0)"
       }
     },
     {
       "input": "CREATE VIEW testView AS INSERT INTO jt VALUES(1, 1)",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'INSERT'. SQLSTATE: 42601 (line 1, pos 24)\n\n== SQL ==\nCREATE VIEW testView AS INSERT INTO jt VALUES(1, 1)\n------------------------^^^\n",
       "output": {
-        "failure": "parse error: found INSERT at 24:30 expected query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'INSERT': expected query. SQLSTATE: 42601 (line 1, pos 24)"
       }
     }
   ]

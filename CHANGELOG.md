@@ -38,6 +38,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   for inputs of `UNION` with different numbers of columns have Spark's messages and conditions. That
   of a missing column proposes similar ones.
 
+- Syntax errors have Spark's condition `PARSE_SYNTAX_ERROR` and say at which line and position they
+  are. They gave offsets in the text.
+
 - Values of different types that a function, `CASE`, an array, a map or a set operation puts together
   get the type that Spark gives them. With ANSI mode a string beside a number is read as that number:
   `array(1, '2')` is an `array<bigint>` and was an `array<string>`, and `SELECT 1 UNION ALL SELECT '2'`

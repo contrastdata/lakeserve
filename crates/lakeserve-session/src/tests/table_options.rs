@@ -142,13 +142,25 @@ fn options_have_one_place_and_one_value() -> Result<()> {
                 "CREATE TABLE u (i INT) USING iceberg TBLPROPERTIES ('a' = '1', 'a' = '2')",
                 "[DUPLICATE_KEY] Found duplicate keys `a`.",
             ),
-            ("SELECT * FROM t WITH ()", "found"),
-            ("SELECT * FROM t q WITH ('a' = '1')", "found"),
-            ("SELECT * FROM (SELECT 1) WITH ('a' = '1')", "found"),
-            ("SELECT * FROM range(3) WITH ('a' = '1')", "found"),
-            ("INSERT INTO t (i) WITH ('a' = '1') VALUES (1)", "found"),
-            ("TABLE t WITH ('a' = '1')", "found"),
-            ("DELETE FROM t WITH ('a' = '1') WHERE i = 1", "found"),
+            ("SELECT * FROM t WITH ()", "[PARSE_SYNTAX_ERROR]"),
+            ("SELECT * FROM t q WITH ('a' = '1')", "[PARSE_SYNTAX_ERROR]"),
+            (
+                "SELECT * FROM (SELECT 1) WITH ('a' = '1')",
+                "[PARSE_SYNTAX_ERROR]",
+            ),
+            (
+                "SELECT * FROM range(3) WITH ('a' = '1')",
+                "[PARSE_SYNTAX_ERROR]",
+            ),
+            (
+                "INSERT INTO t (i) WITH ('a' = '1') VALUES (1)",
+                "[PARSE_SYNTAX_ERROR]",
+            ),
+            ("TABLE t WITH ('a' = '1')", "[PARSE_SYNTAX_ERROR]"),
+            (
+                "DELETE FROM t WITH ('a' = '1') WHERE i = 1",
+                "[PARSE_SYNTAX_ERROR]",
+            ),
         ] {
             assert_error(&tables, statement, expected).await?;
         }

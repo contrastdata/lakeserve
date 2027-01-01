@@ -158,7 +158,7 @@
       "input": "INSERT INTO TABLE t1 BY NAME (c1,c2) SELECT * FROM tmp_view",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'c1'. SQLSTATE: 42601 (line 1, pos 30)\n\n== SQL ==\nINSERT INTO TABLE t1 BY NAME (c1,c2) SELECT * FROM tmp_view\n------------------------------^^^\n",
       "output": {
-        "failure": "parse error: found c1 at 30:32 expected query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'c1': expected query. SQLSTATE: 42601 (line 1, pos 30)"
       }
     },
     {
@@ -715,7 +715,7 @@
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl\nREPLACE WHERE a > 5\n(SELECT * FROM source) AS s",
       "output": {
-        "failure": "parse error: found AS at 75:77 expected 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected 'INTERSECT', 'UNION', 'EXCEPT', 'MINUS', '|>', 'WINDOW', 'ORDER', 'SORT', 'CLUSTER', 'DISTRIBUTE', 'LIMIT', 'OFFSET', ';', or end of input. SQLSTATE: 42601 (line 3, pos 23)"
       }
     },
     {
@@ -785,63 +785,63 @@
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl AS t\nREPLACE ON (t.a = s.b)\n(SELECT * FROM source) AS s",
       "output": {
-        "failure": "parse error: found AS at 32:34 expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query. SQLSTATE: 42601 (line 1, pos 32)"
       }
     },
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl AS t\nREPLACE USING (col1, col2)\n(SELECT * FROM source) AS s",
       "output": {
-        "failure": "parse error: found AS at 32:34 expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query. SQLSTATE: 42601 (line 1, pos 32)"
       }
     },
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl AS t BY NAME REPLACE ON t.col1 = col2 SELECT * FROM source",
       "output": {
-        "failure": "parse error: found AS at 32:34 expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query. SQLSTATE: 42601 (line 1, pos 32)"
       }
     },
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl AS t BY NAME REPLACE USING (col1, col2) SELECT * FROM source",
       "output": {
-        "failure": "parse error: found AS at 32:34 expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query. SQLSTATE: 42601 (line 1, pos 32)"
       }
     },
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl AS t BY NAME REPLACE WHERE a > 5 SELECT * FROM source",
       "exception": "\n[INSERT_REPLACE_WHERE_TABLE_ALIAS_NOT_ALLOWED] Table alias is not allowed with INSERT INTO ... REPLACE WHERE because the WHERE condition is evaluated against the target table directly.\nUse INSERT INTO ... REPLACE ON if you need to reference the target table via an alias. SQLSTATE: 42000\n== SQL (line 1, position 1) ==\nINSERT INTO testcat.ns1.ns2.tbl AS t BY NAME REPLACE WHERE a > 5 SELECT * FROM source\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: found AS at 32:34 expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query. SQLSTATE: 42601 (line 1, pos 32)"
       }
     },
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl AS t REPLACE ON t.a = s.a AND t.b = s.b (SELECT * FROM source) AS s",
       "output": {
-        "failure": "parse error: found AS at 32:34 expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query. SQLSTATE: 42601 (line 1, pos 32)"
       }
     },
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl AS t REPLACE ON t.col1 = col2 SELECT * FROM source",
       "output": {
-        "failure": "parse error: found AS at 32:34 expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query. SQLSTATE: 42601 (line 1, pos 32)"
       }
     },
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl AS t REPLACE USING (col1, col2) SELECT * FROM source",
       "output": {
-        "failure": "parse error: found AS at 32:34 expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query. SQLSTATE: 42601 (line 1, pos 32)"
       }
     },
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl AS t REPLACE USING (id) SELECT * FROM source",
       "output": {
-        "failure": "parse error: found AS at 32:34 expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query. SQLSTATE: 42601 (line 1, pos 32)"
       }
     },
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl AS t REPLACE WHERE a > 5 SELECT * FROM source",
       "exception": "\n[INSERT_REPLACE_WHERE_TABLE_ALIAS_NOT_ALLOWED] Table alias is not allowed with INSERT INTO ... REPLACE WHERE because the WHERE condition is evaluated against the target table directly.\nUse INSERT INTO ... REPLACE ON if you need to reference the target table via an alias. SQLSTATE: 42000\n== SQL (line 1, position 1) ==\nINSERT INTO testcat.ns1.ns2.tbl AS t REPLACE WHERE a > 5 SELECT * FROM source\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: found AS at 32:34 expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'AS': expected '.', 'WITH', 'BY', 'REPLACE', 'PARTITION', 'IF', '(', or query. SQLSTATE: 42601 (line 1, pos 32)"
       }
     },
     {
@@ -1002,7 +1002,7 @@
     {
       "input": "INSERT INTO testcat.ns1.ns2.tbl REPLACE ON col1 = col2 SELECT * FROM source",
       "output": {
-        "failure": "parse error: found ON at 40:42 expected 'WHERE'"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'ON': expected 'WHERE'. SQLSTATE: 42601 (line 1, pos 40)"
       }
     },
     {
