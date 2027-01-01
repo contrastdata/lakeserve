@@ -874,6 +874,7 @@ Option names are case-insensitive.
 | `shred-variants` (`shredVariants`, `shred_variants`) | `write.parquet.shred-variants` | Overrides whether `variant` columns are written shredded. | Experimental |
 | `variant-inference-buffer-size` (`variantInferenceBufferSize`, `variant_inference_buffer_size`) | `write.parquet.variant-inference-buffer-size` | Overrides the rows buffered to infer the shredding schema. | Experimental |
 | `branch` | `main` | Branch the write commits to, which must exist. See [Branches](#branches). | Experimental |
+| `snapshot-property.<key>` | unset | Adds `<key>`, in lower case, to the summary of the write's snapshot, which `table.snapshots` shows. A key that Iceberg sets itself, such as `added-records`, is an error. | Experimental |
 | `wap-id`, `wap-branch` | `spark.wap.id`, `spark.wap.branch` | See [Write-audit-publish](#write-audit-publish). | Experimental |
 
 ### Rejected options
@@ -886,7 +887,6 @@ Ignoring these would change a result, so a read or write that sets one fails at 
 | `start-snapshot-id`, `end-snapshot-id` | read | Incremental reads of the rows appended after one snapshot, up to another. | Not implemented |
 | `start-timestamp`, `end-timestamp` | read | Changelog reads between two times. | Not implemented |
 | `scan-task-set-id` | read | Reads a scan task set that a Spark procedure planned. | Not implemented |
-| `snapshot-property.<key>` | write | Custom snapshot summary properties. | Not implemented |
 | `rewritten-file-scan-task-set-id` | write | Files that a rewrite replaces. | Not implemented |
 | `output-spec-id` | write | Partition spec of the written files. | Not implemented |
 

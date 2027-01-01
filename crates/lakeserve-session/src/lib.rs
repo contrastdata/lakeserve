@@ -126,6 +126,7 @@ mod tests {
     mod session_windows;
     mod sf100;
     mod sliding_aggregates;
+    mod snapshot_properties;
     mod star_arguments;
 
     mod sql_keywords;

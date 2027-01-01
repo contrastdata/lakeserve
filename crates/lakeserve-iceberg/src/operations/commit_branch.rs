@@ -1,15 +1,17 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use datafusion::common::{DataFusionError, Result, not_impl_err, plan_err};
 use serde::{Deserialize, Serialize};
 
+use crate::operations::summary::WAP_ID;
 use crate::options::r#gen::IcebergWriteOptions;
 use crate::properties::write_audit_publish;
 use crate::spec::snapshots::{MAIN_BRANCH, SnapshotReference};
 use crate::spec::{TableMetadata, TableRequirement};
 
-/// The branch a write commits its snapshot to: `main`, unless the write names another.
+/// The branch a write commits its snapshot to, `main` unless the write names another, and what the
+/// write says about that snapshot.
 ///
 /// A write is planned, validated and prepared on the table as its branch has it ([`Self::view`]),
 /// where the branch's head is the current snapshot. Only the references that the commit checks and
@@ -25,6 +27,9 @@ pub struct CommitBranch {
     /// and no reference to it, for `publish_changes` to make it current.
     #[serde(default)]
     staged_as: Option<String>,
+    /// The properties that the write adds to the snapshot's summary.
+    #[serde(default)]
+    summary: BTreeMap<String, String>,
 }
 
 impl Default for CommitBranch {
@@ -39,6 +44,7 @@ impl From<String> for CommitBranch {
             name,
             create: false,
             staged_as: None,
+            summary: BTreeMap::new(),
         }
     }
 }
@@ -64,6 +70,7 @@ impl CommitBranch {
             (None, None, _) => Self::default(),
         };
         branch.staged_as = wap_id.map(str::to_string);
+        branch.summary.clone_from(&options.snapshot_property);
         branch.reference(table)?;
         Ok(branch)
     }
@@ -88,20 +95,35 @@ impl CommitBranch {
                 "Creating a table that sets `write.wap.enabled=true` with its rows while `spark.wap.id` or `spark.wap.branch` is set; create the table first"
             );
         }
-        Ok(Self::default())
+        Ok(Self {
+            summary: options.snapshot_property.clone(),
+            ..Self::default()
+        })
     }
 
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Whether it is `main` and the commit makes its snapshot current.
+    /// Whether it is `main`, the commit makes its snapshot current and the write says nothing more.
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
 
     pub(crate) fn staged_as(&self) -> Option<&str> {
         self.staged_as.as_deref()
+    }
+
+    pub(crate) fn with_summary_property(mut self, key: &str, value: String) -> Self {
+        self.summary.insert(key.to_string(), value);
+        self
+    }
+
+    /// The properties that the write adds to the snapshot's summary.
+    pub(crate) fn summary(&self) -> impl Iterator<Item = (&str, &str)> {
+        let staged_as = self.staged_as().map(|id| (WAP_ID, id));
+        let named = self.summary.iter().map(|(key, value)| (&**key, &**value));
+        staged_as.into_iter().chain(named)
     }
 
     fn is_main(&self) -> bool {

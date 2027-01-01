@@ -788,6 +788,17 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Added
 
+
+
+- Iceberg writes take `snapshot-property.<key>` as an option or, for a whole session, as
+  `spark.sql.iceberg.snapshot-property.<key>`, and add it to the snapshot's summary. The session
+  settings `spark.sql.iceberg.distribution-mode`, `compression-codec`, `compression-level`,
+  `merge-schema`, `shred-variants` and `variant-inference-buffer-size` work too; they were ignored.
+
+- [Write-audit-publish](docs/iceberg.md#write-audit-publish) for Iceberg tables with
+  `write.wap.enabled=true`, which refused every write: `spark.wap.branch` sends reads and writes to a
+  branch, `spark.wap.id` stages a write's snapshot, and `publish_changes` and `cherrypick_snapshot`
+  publish one.
 - `table.branch_<name>` reads and writes an [Iceberg branch](docs/iceberg.md#branches): `INSERT`,
   `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` commit to it and leave `main` alone,
   as does a DataFrame write with the option `branch`. `table.tag_<name>`, `table.snapshot_id_<id>` and

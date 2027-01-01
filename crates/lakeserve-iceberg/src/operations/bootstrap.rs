@@ -225,6 +225,7 @@ pub(crate) async fn prepare_bootstrap_snapshot(
             .map(|summary| summary.properties())
             .unwrap_or_default(),
     )
+    .with_branch(commit_info.branch.clone(), None)
     .with_added_delete_files(commit_info.delete_files.clone())
     .with_statistics(written_sketches(commit_info))
     .with_partition_specs(table_metadata.partition_specs.clone())
@@ -284,6 +285,7 @@ pub async fn bootstrap_new_table_with_style(
             .map(|summary| summary.properties())
             .unwrap_or_default(),
     )
+    .with_branch(commit_info.branch.clone(), None)
     .with_added_delete_files(commit_info.delete_files.clone())
     .with_statistics(written_sketches(commit_info))
     .with_partition_specs(vec![partition_spec.clone()])
@@ -1094,6 +1096,7 @@ mod tests {
                 table_properties: vec![("format-version".to_string(), "2".to_string())],
                 lakehouse_table: None,
                 snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
+                branch: Default::default(),
                 schema: Some(schema),
                 partition_spec: Some(PartitionSpec::builder().with_spec_id(1).build()),
                 statistics: None,
@@ -1173,6 +1176,7 @@ mod tests {
             table_properties: vec![],
             lakehouse_table: None,
             snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
+            branch: Default::default(),
             schema: Some(IcebergSchema::builder().build().expect("schema")),
             partition_spec: None,
             statistics: None,
@@ -1250,6 +1254,7 @@ mod tests {
                 ],
                 lakehouse_table: None,
                 snapshot_update_kind: crate::operations::SnapshotUpdateKind::FastAppend,
+                branch: Default::default(),
                 schema: Some(schema),
                 partition_spec: Some(PartitionSpec::builder().with_spec_id(1).build()),
                 statistics: None,

@@ -536,10 +536,9 @@
       parser: crate::options::parsers::parse_bool
 
 - key: snapshot_property
-  description: Prefix for custom snapshot summary properties.
-  supported: false
-  reject: Lakeserve does not implement custom Iceberg snapshot summary properties
-  rust_type: String
+  description: Prefix of properties that the summary of the write's snapshot gets.
+  supported: true
+  rust_type: "std::collections::BTreeMap<String, String>"
   scopes: [write]
   origins:
     - type: option

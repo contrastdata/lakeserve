@@ -168,17 +168,36 @@ mod tests {
 
     #[test]
     fn write_options_that_change_the_write_are_rejected() {
-        for key in [
-            "snapshot-property.job-id",
-            "Snapshot-Property.job-id",
-            "rewritten-file-scan-task-set-id",
-            "output-spec-id",
-        ] {
+        for key in ["rewritten-file-scan-task-set-id", "output-spec-id"] {
             assert_eq!(
                 rejected_key(write(option_list(&[(key, "1")]))).as_deref(),
                 Some(key)
             );
         }
+    }
+
+    #[test]
+    fn snapshot_properties_of_all_layers_are_collected() -> DataSourceResult<()> {
+        let options = write(vec![
+            OptionLayer::OptionList {
+                items: [("snapshot-property.a", "1"), ("snapshot-property.b", "1")]
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .to_vec(),
+            },
+            OptionLayer::OptionList {
+                items: [("Snapshot-Property.B", "2"), ("snapshot-property.c.d", "")]
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .to_vec(),
+            },
+        ])?;
+        let expected = [("a", "1"), ("b", "2"), ("c.d", "")];
+        assert_eq!(
+            options.snapshot_property,
+            expected
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .into()
+        );
+        Ok(())
     }
 
     #[test]

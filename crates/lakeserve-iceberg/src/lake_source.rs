@@ -1279,6 +1279,7 @@ pub(crate) async fn plan_iceberg_write(
             iceberg_options,
             variant_shredding_option_presence,
         );
+        options.branch = branch;
         options.table_properties = table_properties;
         options.lakehouse_table = lakehouse_table;
         if let Some(target_file_size) = target_file_size {

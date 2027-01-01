@@ -194,16 +194,19 @@ impl CherryPick {
         );
         let manifest_metadata =
             transaction.default_manifest_metadata(table_schema, &spec, metadata.format_version);
-        let branch = CommitBranch::default();
-        let reference = branch.reference(metadata)?;
-        let mut producer = SnapshotProducer::new(
+        let mut branch =
+            CommitBranch::default().with_summary_property(SOURCE_SNAPSHOT_ID, source_name);
+        if let Some(wap_id) = wap_id {
+            branch = branch.with_summary_property(PUBLISHED_WAP_ID, wap_id.to_string());
+        }
+        let reference = branch.reference(metadata)?.cloned();
+        let producer = SnapshotProducer::new(
             &transaction,
             added,
             Some(store.clone()),
             Some(manifest_metadata),
         )
-        .with_branch(branch, reference)
-        .with_summary_property(SOURCE_SNAPSHOT_ID, source_name)
+        .with_branch(branch, reference.as_ref())
         .with_removed_data_file_paths(removed)
         .with_partition_specs(metadata.partition_specs.clone())
         .with_row_lineage_start_row_id(
@@ -213,9 +216,6 @@ impl CherryPick {
         .mark_dynamic_partition_overwrite(replaces_partitions)
         .with_table_properties(&metadata.properties)
         .map_err(DataFusionError::Plan)?;
-        if let Some(wap_id) = wap_id {
-            producer = producer.with_summary_property(PUBLISHED_WAP_ID, wap_id.to_string());
-        }
         let snapshot_id = crate::utils::snapshot_id::generate_snapshot_id();
         let output = output(snapshot_id)?;
         let mut statement = CommitStatement::new(snapshot_id);

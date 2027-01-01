@@ -16,7 +16,7 @@ pub mod validation;
 use lakeserve_common_datafusion::catalog::LakehouseExecutionContext;
 use serde::{Deserialize, Serialize};
 
-use crate::operations::SnapshotUpdateKind;
+use crate::operations::{CommitBranch, SnapshotUpdateKind};
 use crate::spec::{DataFile, PartitionSpec, Schema, TableRequirement, TableUpdate};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -33,6 +33,8 @@ pub struct IcebergCommitInfo {
     pub table_properties: Vec<(String, String)>,
     pub lakehouse_table: Option<LakehouseExecutionContext>,
     pub snapshot_update_kind: SnapshotUpdateKind,
+    #[serde(default)]
+    pub branch: CommitBranch,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<Schema>,
     #[serde(skip_serializing_if = "Option::is_none")]

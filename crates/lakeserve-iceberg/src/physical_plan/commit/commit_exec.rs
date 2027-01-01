@@ -1208,10 +1208,12 @@ impl ExecutionPlan for IcebergCommitExec {
                 table_properties: commit_meta.table_properties,
                 lakehouse_table: commit_meta.lakehouse_table.or(lakehouse_table),
                 snapshot_update_kind,
+                branch,
                 schema: commit_meta.schema,
                 partition_spec: commit_meta.partition_spec,
                 statistics: commit_meta.statistics,
             };
+            let branch = &commit_info.branch;
             if let Some(staged) = staged_table {
                 Self::commit_staged_table(&context, &table_url, &store_ctx, &commit_info, *staged, &mut statement)
                     .await?;

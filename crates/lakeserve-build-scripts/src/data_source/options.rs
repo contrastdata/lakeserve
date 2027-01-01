@@ -53,6 +53,15 @@ enum OptionScope {
     Write,
 }
 
+impl OptionEntry {
+    /// Whether the option is a map of all keys with a prefix.
+    fn is_prefix(&self) -> bool {
+        self.origins
+            .iter()
+            .any(|origin| matches!(origin, OptionOrigin::Option { prefix: true, .. }))
+    }
+}
+
 impl OptionScope {
     fn name(&self) -> &'static str {
         match self {
@@ -69,7 +78,9 @@ enum OptionOrigin {
         keys: Vec<String>,
         #[serde(default)]
         case_sensitive: bool,
-        /// Whether each key matches every option key that starts with it.
+        /// Whether each key matches every option key that starts with it. The field is then a map
+        /// of the rest of those keys, in lower case unless `case_sensitive`, to their values,
+        /// and is empty by default.
         #[serde(default)]
         prefix: bool,
         parser: String,
@@ -258,6 +269,13 @@ fn generate_partial_options_impl(
 
     let merge_fields = entries.iter().map(|entry| {
         let field = format_ident!("{}", entry.key);
+        if entry.is_prefix() {
+            return quote! {
+                if let Some(v) = other.#field {
+                    self.#field.get_or_insert_with(Default::default).extend(v);
+                }
+            };
+        }
         quote! {
             if let Some(v) = other.#field { self.#field = Some(v); }
         }
@@ -272,6 +290,9 @@ fn generate_partial_options_impl(
     let finalize_fields = entries.iter().map(|entry| {
         let field = format_ident!("{}", entry.key);
         let key = &entry.key;
+        if entry.is_prefix() {
+            return quote! { #field: self.#field.unwrap_or_default(), };
+        }
         quote! {
             #field: self.#field.ok_or(crate::error::DataSourceError::MissingOption { key: #key })?,
         }
@@ -462,6 +483,15 @@ fn build_key_statements(
             };
             let field = format_ident!("{}", entry.key);
             let parser_path: syn::Path = syn::parse_str(parser)?;
+            if prefix {
+                statements.extend(build_prefix_statements(
+                    &field,
+                    keys,
+                    case_sensitive,
+                    &parser_path,
+                ));
+                continue;
+            }
             let condition = build_key_condition(keys, case_sensitive, prefix);
             statements.push(quote! {
                 if #condition {
@@ -471,6 +501,35 @@ fn build_key_statements(
         }
     }
     Ok(statements)
+}
+
+/// Returns the statements that add the keys that start with one of `prefixes` to the map `field`.
+fn build_prefix_statements(
+    field: &proc_macro2::Ident,
+    prefixes: &[String],
+    case_sensitive: bool,
+    parser: &syn::Path,
+) -> Vec<TokenStream> {
+    prefixes
+        .iter()
+        .map(|prefix| {
+            let condition = build_key_condition(std::slice::from_ref(prefix), case_sensitive, true);
+            let len = proc_macro2::Literal::usize_unsuffixed(prefix.len());
+            let rest = if case_sensitive {
+                quote! { key[#len..].to_string() }
+            } else {
+                quote! { key[#len..].to_ascii_lowercase() }
+            };
+            quote! {
+                if #condition {
+                    result
+                        .#field
+                        .get_or_insert_with(Default::default)
+                        .insert(#rest, #parser(&key, &value)?);
+                }
+            }
+        })
+        .collect()
 }
 
 /// Returns the statements that fail an `OptionLayer::OptionList` setting one of the `option`
@@ -713,6 +772,23 @@ mod tests {
         assert!(write.contains(".get(..18)"));
         assert!(write.contains(r#"eq_ignore_ascii_case("snapshot-property.")"#));
         assert!(!write.contains("start-snapshot-id"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_prefix_collects_its_keys() -> Result<(), Box<dyn std::error::Error>> {
+        let entries = ENTRIES.replace(
+            "  supported: false\n  reject: snapshot properties are not supported\n",
+            "  supported: true\n",
+        );
+        let entries: Vec<OptionEntry> = serde_yaml::from_str(&entries)?;
+        let write = generate(&entries, OptionScope::Write)?;
+        assert!(write.contains("key[18..].to_ascii_lowercase()"), "{write}");
+        assert!(write.contains(".extend(v)"), "{write}");
+        assert!(
+            write.contains("snapshot_property: self.snapshot_property.unwrap_or_default()"),
+            "{write}"
+        );
         Ok(())
     }
 
