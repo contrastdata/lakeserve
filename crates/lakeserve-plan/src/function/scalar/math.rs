@@ -842,7 +842,21 @@ fn ln(expr: Expr) -> Expr {
 }
 
 fn log(base: Expr, num: Expr) -> Expr {
-    expr_fn::log(base, positive_or_null(num))
+    expr_fn::log(positive_or_null(base), positive_or_null(num))
+}
+
+/// Spark's `log([base,] number)`, the natural logarithm without a base.
+fn log_with_base(input: ScalarFunctionInput) -> PlanResult<Expr> {
+    if input.arguments.len() == 1 {
+        return Ok(double(ln)(input.arguments.one()?));
+    }
+    let (base, number) = input.arguments.two()?;
+    Ok(double2(log)(base, number))
+}
+
+/// Spark's `factorial`, which is NULL out of 0 to 20.
+fn factorial(expr: Expr) -> Expr {
+    math_fn::factorial(cast(expr, DataType::Int32))
 }
 
 fn log10(expr: Expr) -> Expr {
@@ -1072,14 +1086,14 @@ pub(super) fn list_built_in_math_functions() -> Vec<(&'static str, ScalarFunctio
         ("e", F::nullary(eulers_constant)),
         ("exp", F::unary(double(expr_fn::exp))),
         ("expm1", F::unary(math_fn::expm1)),
-        ("factorial", F::unary(expr_fn::factorial)),
+        ("factorial", F::unary(factorial)),
         ("floor", F::custom(|arg| ceil_floor(arg, "floor"))),
         ("greatest", F::custom(greatest_least(expr_fn::greatest))),
         ("hex", F::custom(hex)),
         ("hypot", F::binary(hypot)),
         ("least", F::custom(greatest_least(expr_fn::least))),
         ("ln", F::unary(double(ln))),
-        ("log", F::binary(double2(log))),
+        ("log", F::custom(log_with_base)),
         ("log10", F::unary(double(log10))),
         ("log1p", F::unary(double(log1p))),
         ("log2", F::unary(double(log2))),

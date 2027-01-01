@@ -5,8 +5,10 @@ use datafusion_common::{Column, DFSchema, DFSchemaRef, TableReference};
 use datafusion_expr::expr::{LambdaVariable, ScalarFunction};
 use datafusion_expr::{ExprSchemable, ScalarUDF, col, expr, lit};
 use datafusion_functions::core::get_field;
+use datafusion_functions_nested::expr_fn::{array_element, map_extract};
 use lakeserve_common::spec;
 use lakeserve_function::scalar::array_struct_field::ArrayStructField;
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunctionInput};
@@ -50,7 +52,14 @@ impl PlanResolver<'_> {
                 .map(|x| x.as_ref())
                 .unwrap_or(declared.as_str())
                 .to_string();
+            let data_type = field.as_ref().map(|field| field.data_type().clone());
             let mut expr = expr::Expr::LambdaVariable(LambdaVariable::new(declared, field));
+            if let Some(data_type) = data_type
+                && let Some(expr) =
+                    self.resolve_potentially_nested_field(expr.clone(), &data_type, rest)?
+            {
+                return Ok(NamedExpr::new(vec![display], expr));
+            }
             for part in rest {
                 expr = expr::Expr::ScalarFunction(ScalarFunction::new_udf(
                     get_field(),
@@ -74,6 +83,11 @@ impl PlanResolver<'_> {
             self.resolve_aggregate_field(&name, state.get_projections_for_having())?
         {
             return Ok(NamedExpr::new(vec![name], expr));
+        }
+        if let Some(Some(field)) =
+            self.resolve_field_of_alias(&name, state.get_projections_for_having(), schema)?
+        {
+            return Ok(field);
         }
         if let Some(plan_id) = plan_id
             && state.missing_input(schema).is_some()
@@ -101,20 +115,12 @@ impl PlanResolver<'_> {
         }
         if plan_id.is_none()
             && matches!(local, FieldResolution::Missing)
-            && let [root, inner @ ..] = name.parts()
-            && let Some((_, expr)) = self.resolve_aggregate_field(
-                &spec::ObjectName::from(vec![root.clone()]),
-                state.get_lateral_projections(),
-            )?
+            && let Some(field) =
+                self.resolve_field_of_alias(&name, state.get_lateral_projections(), schema)?
         {
-            let data_type = expr.get_type(schema)?;
-            let expr = self
-                .resolve_potentially_nested_field(expr, &data_type, inner)?
-                .ok_or_else(|| {
-                    PlanError::analysis(format!("cannot resolve lateral alias: {name:?}"))
-                })?;
-            let display = inner.last().unwrap_or(root).as_ref().to_string();
-            return Ok(NamedExpr::new(vec![display], expr));
+            return field.ok_or_else(|| {
+                PlanError::analysis(format!("cannot resolve lateral alias: {name:?}"))
+            });
         }
         if self.config.group_by_aliases
             && let Some((name, expr)) =
@@ -180,9 +186,8 @@ impl PlanResolver<'_> {
                 }
                 Ok(FieldResolution::Missing) => {}
                 Ok(FieldResolution::Unsupported) => {
-                    // A map value or array item that Spark can extract keeps this
+                    // An array item that Spark can extract keeps this
                     // output's bindings. Do not fall back to an older attribute.
-                    // TODO: Extract map values and array items by dotted names.
                     return Err(PlanError::analysis(format!(
                         "attribute {name:?} is missing from the schema: cannot resolve attribute"
                     )));
@@ -463,6 +468,28 @@ impl PlanResolver<'_> {
         Ok(candidates.pop())
     }
 
+    /// Resolves a name whose first part is one of the aliases of `expressions`, and the others are
+    /// fields of its value. `schema` is that of the input of the expressions. Returns `None` if no
+    /// alias matches, and `Some(None)` if the value does not have the field.
+    fn resolve_field_of_alias(
+        &self,
+        name: &spec::ObjectName,
+        expressions: &[NamedExpr],
+        schema: &DFSchemaRef,
+    ) -> PlanResult<Option<Option<NamedExpr>>> {
+        let [root, inner @ ..] = name.parts() else {
+            return Ok(None);
+        };
+        let root = spec::ObjectName::from(vec![root.clone()]);
+        let Some((alias, expr)) = self.resolve_aggregate_field(&root, expressions)? else {
+            return Ok(None);
+        };
+        let data_type = expr.get_type(schema)?;
+        let field = self.resolve_potentially_nested_field(expr, &data_type, inner)?;
+        let display = inner.last().map_or(alias, |name| name.as_ref().to_string());
+        Ok(Some(field.map(|expr| NamedExpr::new(vec![display], expr))))
+    }
+
     fn resolve_hidden_field(
         &self,
         name: &spec::ObjectName,
@@ -582,6 +609,23 @@ impl PlanResolver<'_> {
                         _ => unreachable!("list data type matched above"),
                     };
                     self.resolve_potentially_nested_field(expr, &data_type, remaining)
+                }
+                // The name is the key, which Spark casts from a string.
+                DataType::Map(entries, _) => {
+                    let DataType::Struct(entry) = entries.data_type() else {
+                        return Ok(None);
+                    };
+                    let [key, value] = entry.as_ref() else {
+                        return Ok(None);
+                    };
+                    let key = SparkCast::cast(
+                        lit(name.as_ref().to_string()),
+                        &DataType::Utf8,
+                        key.data_type(),
+                        SparkCastMode::new(self.config.ansi_mode),
+                    )?;
+                    let expr = array_element(map_extract(expr, key), lit(1));
+                    self.resolve_potentially_nested_field(expr, value.data_type(), remaining)
                 }
                 _ => Ok(None),
             },

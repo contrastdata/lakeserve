@@ -586,6 +586,7 @@ impl RemoteExecutionCodec {
                 )))))
             }
             "spark_expm1" | "expm1" => Ok(Arc::new(ScalarUDF::from(SparkExpm1::new()))),
+            "factorial" => Ok(Arc::new(ScalarUDF::from(SparkFactorial::new()))),
             "spark_isnan" => Ok(Arc::new(ScalarUDF::from(SparkIsNan::default()))),
             "spark_sqrt" | "sqrt" => Ok(Arc::new(ScalarUDF::from(SparkSqrt::new()))),
             "with_metadata" => Ok(Arc::new(ScalarUDF::from(WithMetadataFunc::new()))),
@@ -700,6 +701,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkElt>()
             || node_inner.is::<SparkEncode>()
             || node_inner.is::<SparkExpm1>()
+            || node_inner.is::<SparkFactorial>()
             || node_inner.is::<SparkHex>()
             || node_inner.is::<SparkDiv>()
             || node_inner.is::<SparkCastToVariant>()
