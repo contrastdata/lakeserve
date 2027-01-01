@@ -23,6 +23,7 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::physical_expr::expressions::{CastExpr, TryCastExpr};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion_common::config::ConfigTimeZone;
 use datafusion_common::{DataFusionError, Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::preimage::PreimageResult;
@@ -33,6 +34,8 @@ use datafusion_expr::{
 };
 use lakeserve_common::spec::SPARK_INTERVAL_METADATA_KEY;
 use lakeserve_common_datafusion::type_name::{spark_field_type_to_string, spark_interval_type};
+use lakeserve_common_datafusion::variant::is_marked_variant_storage_type;
+use parquet_variant_compute::VariantArray;
 
 use crate::scalar::datetime::convert_tz::ConvertTz;
 use crate::scalar::datetime::spark_date::SparkDate;
@@ -45,6 +48,8 @@ use crate::scalar::spark_string_to_interval::cast_strings_to_intervals;
 use crate::scalar::spark_temporal_cast::{from_number, to_number, truncate, unit};
 use crate::scalar::spark_to_string::to_utf8;
 use crate::scalar::string::make_valid_utf8::make_valid_utf8_inner;
+use crate::scalar::variant::to_variant::variants;
+use crate::scalar::variant::variant_cast::VariantCast;
 
 /// What a cast does with a value that does not convert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,6 +60,13 @@ pub enum SparkCastMode {
     Null,
     /// Without ANSI mode: NULL for a string, and Java's cast for a number.
     Legacy,
+}
+
+/// How to cast: the mode, and the time zone of the session, which the values of a VARIANT need.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CastContext<'a> {
+    pub(super) mode: SparkCastMode,
+    pub(super) timezone: &'a str,
 }
 
 impl SparkCastMode {
@@ -72,7 +84,8 @@ impl SparkCastMode {
 pub struct SparkCast {
     signature: Signature,
     mode: SparkCastMode,
-    /// Whether it reads timestamps. One that is only a time depends on the current date.
+    /// Whether it reads timestamps. One that is only a time depends on the current date, and those of
+    /// a VARIANT on the time zone.
     reads_timestamps: bool,
 }
 
@@ -87,12 +100,15 @@ impl SparkCast {
     pub fn cast_field(value: Expr, from: &Field, to: &Field, mode: SparkCastMode) -> Result<Expr> {
         let data_type = to.data_type();
         Ok(if Self::applies_to_fields(from, to) {
-            let is_timestamp = |(from, to): &(&Field, &Field)| {
-                from.data_type().is_string() && matches!(to.data_type(), DataType::Timestamp(..))
+            // A VARIANT has strings and timestamps in it.
+            let reads_timestamps = |(from, to): &(&Field, &Field)| {
+                is_variant(from)
+                    || from.data_type().is_string()
+                        && matches!(to.data_type(), DataType::Timestamp(..))
             };
             let mut leaves = Leaves::default();
             leaves.add(from, to);
-            let cast = Self::new(mode, leaves.types.iter().any(is_timestamp));
+            let cast = Self::new(mode, leaves.types.iter().any(reads_timestamps));
             let mut arguments = vec![
                 value,
                 lit(ScalarValue::try_from(data_type)?),
@@ -189,6 +205,9 @@ pub fn physical_cast_input(expr: &Arc<dyn PhysicalExpr>) -> Option<&Arc<dyn Phys
 /// from Arrow's.
 fn differs(from: &Field, to: &Field) -> bool {
     use DataType::*;
+    if is_variant(from) || is_variant(to) {
+        return !(is_variant(from) && is_variant(to) || from.data_type().is_null());
+    }
     match (from.data_type(), to.data_type()) {
         (Utf8 | LargeUtf8 | Utf8View, to) => matches!(
             to,
@@ -228,6 +247,10 @@ fn differs(from: &Field, to: &Field) -> bool {
     }
 }
 
+fn is_variant(field: &Field) -> bool {
+    is_marked_variant_storage_type(field.data_type())
+}
+
 /// Whether the values of a type count a unit that Spark casts to and from numbers.
 fn counts(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Timestamp(_, Some(_))) || is_interval(data_type)
@@ -259,7 +282,8 @@ fn is_calendar_interval(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Interval(IntervalUnit::MonthDayNano))
 }
 
-/// The types that are not nested in two types of the same shape, by position.
+/// The types that are not nested in two types of the same shape, by position. A VARIANT is one of them,
+/// whatever its values are and the other type is.
 #[derive(Default)]
 struct Leaves<'a> {
     types: Vec<(&'a Field, &'a Field)>,
@@ -271,6 +295,10 @@ impl<'a> Leaves<'a> {
     /// Adds those of `from` and `to`. Returns whether the types have the same shape.
     fn add(&mut self, from: &'a Field, to: &'a Field) -> bool {
         use DataType::*;
+        if is_variant(from) || is_variant(to) {
+            self.types.push((from, to));
+            return true;
+        }
         match (from.data_type(), to.data_type()) {
             (Struct(from), Struct(to)) => {
                 self.renamed |= from
@@ -420,17 +448,20 @@ impl ScalarUDFImpl for SparkCast {
         };
         let to = &named(2, args.return_field.data_type())?;
         let from = &named(3, input.data_type())?;
+        let timezone = args.config_options.execution.time_zone.as_ref();
+        let timezone = timezone.map_or("UTC", ConfigTimeZone::as_str);
+        let context = |mode| CastContext { mode, timezone };
         let output = match self.mode {
             // Nested values may hold some that no row shows, which must not fail.
             SparkCastMode::Fail if to.data_type().is_nested() => {
-                let output = cast_array(&input, from, to, SparkCastMode::Null);
+                let output = cast_array(&input, from, to, context(SparkCastMode::Null));
                 // It fails for a map key, which cannot be NULL.
                 if output.as_ref().map_or(true, |output| output.refused) {
-                    require(&input, from, to)?;
+                    require(&input, from, to, timezone)?;
                 }
                 output?.array
             }
-            mode => cast_array(&input, from, to, mode)?.array,
+            mode => cast_array(&input, from, to, context(mode))?.array,
         };
         Ok(if is_scalar {
             ColumnarValue::Scalar(ScalarValue::try_from_array(&output, 0)?)
@@ -445,9 +476,9 @@ pub(super) fn cast_values(
     array: &ArrayRef,
     from: &Field,
     to: &Field,
-    mode: SparkCastMode,
+    context: CastContext,
 ) -> Result<ArrayRef> {
-    Ok(cast_array(array, from, to, mode)?.array)
+    Ok(cast_array(array, from, to, context)?.array)
 }
 
 /// The result of a cast, and whether a value of it is NULL that was not.
@@ -458,7 +489,7 @@ struct Cast {
 
 /// Casts `array`, the values of the field `from`, to the type of `to`. The metadata of
 /// both tells the units of an interval.
-fn cast_array(array: &ArrayRef, from: &Field, to: &Field, mode: SparkCastMode) -> Result<Cast> {
+fn cast_array(array: &ArrayRef, from: &Field, to: &Field, context: CastContext) -> Result<Cast> {
     use DataType::*;
     if array.data_type() == to.data_type() && !differs(from, to) && !to.data_type().is_nested() {
         return Ok(Cast {
@@ -468,11 +499,16 @@ fn cast_array(array: &ArrayRef, from: &Field, to: &Field, mode: SparkCastMode) -
     }
     let mut refused = false;
     let mut cast = |array: &ArrayRef, from: &Field, to: &Field| {
-        let output = cast_array(array, from, to, mode)?;
+        let output = cast_array(array, from, to, context)?;
         refused |= output.refused;
         Ok::<_, DataFusionError>(output.array)
     };
     let array: ArrayRef = match (array.data_type(), to.data_type()) {
+        _ if is_variant(from) != is_variant(to) => {
+            let output = cast_leaf(array, from, to, context)?;
+            refused = output.null_count() > array.null_count();
+            output
+        }
         (Struct(from), Struct(fields)) => {
             let array = array.as_struct();
             let columns = array.columns().iter().zip(from.iter().zip(fields));
@@ -516,7 +552,7 @@ fn cast_array(array: &ArrayRef, from: &Field, to: &Field, mode: SparkCastMode) -
             )?)
         }
         _ => {
-            let output = cast_leaf(array, from, to, mode)?;
+            let output = cast_leaf(array, from, to, context)?;
             refused = output.null_count() > array.null_count();
             output
         }
@@ -537,11 +573,28 @@ fn list<O: OffsetSizeTrait>(
     )?))
 }
 
-/// Casts values that are not nested.
-fn cast_leaf(array: &ArrayRef, from: &Field, to: &Field, mode: SparkCastMode) -> Result<ArrayRef> {
+/// Casts values that are not nested, or to or from a VARIANT.
+fn cast_leaf(array: &ArrayRef, from: &Field, to: &Field, context: CastContext) -> Result<ArrayRef> {
     use DataType::*;
     let to_type = to.data_type();
+    let mode = context.mode;
     let fail = mode == SparkCastMode::Fail;
+    if differs(from, to) && is_variant(to) {
+        return Ok(cast_with_options(
+            &variants(from, array)?,
+            to_type,
+            &CastOptions::default(),
+        )?);
+    }
+    if differs(from, to) && is_variant(from) {
+        let variants = VariantArray::try_new(array.as_ref())?;
+        let cast = VariantCast {
+            // Without ANSI mode too.
+            strict: mode != SparkCastMode::Null,
+            timezone: Arc::from(context.timezone),
+        };
+        return cast.cast(&variants.iter().collect::<Vec<_>>(), to);
+    }
     match (array.data_type(), to_type) {
         (Utf8 | LargeUtf8 | Utf8View, Decimal128(precision, scale)) => {
             convert_strings::<Decimal128Type>(array, *precision, *scale, fail)
@@ -691,37 +744,46 @@ pub(super) fn field_of_name(data_type: &DataType, name: &str) -> Result<Field> {
 
 /// Fails with Spark's error for the first value of `array` that does not convert to `to`. Only the
 /// values of rows count: an array may hold others, as under a NULL list.
-fn require(array: &ArrayRef, from: &Field, to: &Field) -> Result<()> {
+fn require(array: &ArrayRef, from: &Field, to: &Field, timezone: &str) -> Result<()> {
     use DataType::*;
     if array.data_type() == to.data_type() && !differs(from, to) && !to.data_type().is_nested() {
         return Ok(());
+    }
+    let strict = CastContext {
+        mode: SparkCastMode::Fail,
+        timezone,
+    };
+    if is_variant(from) != is_variant(to) {
+        return cast_leaf(array, from, to, strict).map(|_| ());
     }
     let mut rows = (0..array.len()).filter(|&row| array.is_valid(row));
     match (array.data_type(), to.data_type()) {
         (Struct(from), Struct(to)) => rows.try_for_each(|row| {
             let mut columns = array.as_struct().columns().iter().zip(from.iter().zip(to));
-            columns.try_for_each(|(column, (from, to))| require(&column.slice(row, 1), from, to))
+            columns.try_for_each(|(column, (from, to))| {
+                require(&column.slice(row, 1), from, to, timezone)
+            })
         }),
         (List(from), List(field)) => {
             let array = array.as_list::<i32>();
-            rows.try_for_each(|row| require(&array.value(row), from, field))
+            rows.try_for_each(|row| require(&array.value(row), from, field, timezone))
         }
         (LargeList(from), LargeList(field)) => {
             let array = array.as_list::<i64>();
-            rows.try_for_each(|row| require(&array.value(row), from, field))
+            rows.try_for_each(|row| require(&array.value(row), from, field, timezone))
         }
         (FixedSizeList(from, _), FixedSizeList(field, _)) => {
             let array = array.as_fixed_size_list();
-            rows.try_for_each(|row| require(&array.value(row), from, field))
+            rows.try_for_each(|row| require(&array.value(row), from, field, timezone))
         }
         (Map(from, _), Map(field, _)) => {
             let array = array.as_map();
             rows.try_for_each(|row| {
                 let entries: ArrayRef = Arc::new(array.value(row));
-                require(&entries, from, field)
+                require(&entries, from, field, timezone)
             })
         }
-        _ => cast_leaf(array, from, to, SparkCastMode::Fail).map(|_| ()),
+        _ => cast_leaf(array, from, to, strict).map(|_| ()),
     }
 }
 
@@ -741,6 +803,13 @@ mod tests {
         of(array.data_type().clone())
     }
 
+    fn utc(mode: SparkCastMode) -> CastContext<'static> {
+        CastContext {
+            mode,
+            timezone: "UTC",
+        }
+    }
+
     fn of(data_type: DataType) -> Field {
         Field::new("value", data_type, true)
     }
@@ -758,7 +827,7 @@ mod tests {
             &array.slice(1, 3),
             &field(&array),
             &of(list(DataType::Int64)),
-            SparkCastMode::Legacy,
+            utc(SparkCastMode::Legacy),
         )?
         .array;
         let output = output.as_list::<i32>();
@@ -789,7 +858,7 @@ mod tests {
             &array,
             &field(&array),
             &of(DataType::Struct(to.into())),
-            SparkCastMode::Legacy,
+            utc(SparkCastMode::Legacy),
         )?
         .array;
         let output = output.as_struct();
@@ -801,7 +870,7 @@ mod tests {
                 &array,
                 &field(&array),
                 &of(list(DataType::Int64)),
-                SparkCastMode::Legacy
+                utc(SparkCastMode::Legacy)
             )
             .is_err()
         );
@@ -944,7 +1013,7 @@ mod tests {
     fn nested_dates_and_numbers_become_text_and_timestamps() -> Result<()> {
         let dates: ArrayRef = Arc::new(Date32Array::from(vec![Some(19905), None]));
         let zone = |name: &str| DataType::Timestamp(TimeUnit::Microsecond, Some(name.into()));
-        let mode = SparkCastMode::Fail;
+        let mode = utc(SparkCastMode::Fail);
         // Midnight in New York, in summer.
         let output = cast_leaf(&dates, &field(&dates), &of(zone("America/New_York")), mode)?;
         let output = output.as_primitive::<TimestampMicrosecondType>();

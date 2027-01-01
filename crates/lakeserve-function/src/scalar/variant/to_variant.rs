@@ -44,7 +44,8 @@ pub(super) fn to_variant(values: &ColumnarValue, field: &Field) -> Result<Column
     })
 }
 
-fn variants(field: &Field, array: &ArrayRef) -> Result<ArrayRef> {
+/// [`to_variant`] for an array.
+pub(in crate::scalar) fn variants(field: &Field, array: &ArrayRef) -> Result<ArrayRef> {
     let variants = match Source::of(field, array)? {
         Source::Variants(variants) => variants,
         source => {

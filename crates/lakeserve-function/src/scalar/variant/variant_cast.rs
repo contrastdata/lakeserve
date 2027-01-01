@@ -15,12 +15,13 @@ use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, interleave};
 use datafusion::arrow::datatypes::{DataType, Field, TimeUnit};
 use datafusion_common::{HashMap, Result, exec_err};
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common_datafusion::type_name::spark_sql_type;
 use lakeserve_common_datafusion::variant::is_marked_variant_storage_type;
 use parquet_variant::Variant;
 use parquet_variant_compute::VariantArrayBuilder;
 
-use crate::scalar::spark_cast::{SparkCastMode, cast_values};
+use crate::scalar::spark_cast::{CastContext, SparkCastMode, cast_values};
 use crate::scalar::variant::spark_variant_to_json::spark_variant_json;
 use crate::scalar::variant::utils::helper::strip_trailing_zeros;
 
@@ -222,7 +223,11 @@ impl VariantCast {
             }
             _ => {
                 let to = to.clone().with_data_type(local);
-                cast_values(&array, &from, &to, SparkCastMode::Null)?
+                let context = CastContext {
+                    mode: SparkCastMode::Null,
+                    timezone: &self.timezone,
+                };
+                cast_values(&array, &from, &to, context)?
             }
         };
         Ok(Some(cast(&array, to_type)?))
@@ -235,11 +240,9 @@ impl VariantCast {
             Some(_) if !self.strict => Ok(()),
             Some(value) => {
                 let json = spark_variant_json(value, &self.timezone.parse::<Tz>()?)?;
-                exec_err!(
-                    "[INVALID_VARIANT_CAST] The variant value `{json}` cannot be cast into \"{}\". \
-                     Please use `try_variant_get` instead.",
-                    spark_sql_type(to)
-                )
+                let data_type = format!("\"{}\"", spark_sql_type(to));
+                let parameters = [("value", json.as_str()), ("dataType", &data_type)];
+                exec_err!("{}", condition_message("INVALID_VARIANT_CAST", &parameters))
             }
         }
     }

@@ -410,6 +410,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `commit.retry.*` properties when another writer commits first, and wait between their attempts.
   They tried five times without waiting, which a busy table could refuse every time.
 
+- `CAST` converts a VARIANT inside arrays, maps and structs, as `CAST(array(1, 2) AS
+  ARRAY<VARIANT>)`. A VARIANT that does not convert is an error without ANSI mode too, as in Spark.
+
 - The types of CSV files read with `inferSchema`, and of JSON files, come from all files. Only 10 of
   them were read, and a type that did not fit the others failed the read.
 - `df.repartitionByRange` and the hint `REPARTITION_BY_RANGE` put rows in partitions by consecutive

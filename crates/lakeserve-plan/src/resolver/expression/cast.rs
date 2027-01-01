@@ -193,13 +193,13 @@ impl PlanResolver<'_> {
         // Spark renders TIMESTAMP in the session time zone, whatever zone labels the values.
         let session_timezone = self.config.session_timezone_label();
         if expr_is_variant {
-            let safe = mode != SparkCastMode::Fail;
             return Ok(SparkVariantGet::get(
                 expr,
                 lit("$"),
                 Some(&cast_to_type),
                 &session_timezone,
-                safe,
+                // It fails without ANSI mode too.
+                is_try,
             )?);
         }
         if SparkCast::applies_to_fields(&expr_field, to) {
