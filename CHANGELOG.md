@@ -459,6 +459,8 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - A computed column is named after the built-in function in lower case, as in Spark, however the
   query writes it: `SELECT SUM(a)` has the column `sum(a)` and not `SUM(a)`.
+- **`INSERT` with a column list or `BY NAME` fills the nullable columns it leaves out** with NULL in tables of Parquet, CSV, JSON and other files, as it did in Iceberg tables. Errors about the columns of an `INSERT` have Spark's conditions.
+
 - After a grouping ran below an `ORDER BY` with a `LIMIT`, such as `SELECT k, count(*) AS n FROM t
   GROUP BY k ORDER BY n DESC LIMIT 10`, later queries that join or group the result of the same
   grouping are planned with all its groups. They were planned as if it had only the few that could

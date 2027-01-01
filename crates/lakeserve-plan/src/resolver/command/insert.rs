@@ -128,25 +128,17 @@ impl PlanResolver<'_> {
             check_insert_if_not_exists(&mode, &partition)?;
         }
 
-        // Only BY NAME matches the query's column names. The other modes match columns by
-        // position, which allows a query with duplicate column names.
-        let input = if matches!(
-            mode,
-            InsertMode::InsertByName { .. } | InsertMode::Replace { by_name: true, .. }
-        ) {
-            self.resolve_write_input(input, state).await?
-        } else {
-            self.resolve_query_plan(input, state).await?
-        };
+        let input = self.resolve_query_plan(input, state).await?;
 
         let (mode, column_match) = match mode {
             InsertMode::InsertByPosition { overwrite } => (
                 Self::insert_write_mode(overwrite),
                 WriteColumnMatch::ByPosition,
             ),
-            InsertMode::InsertByName { overwrite } => {
-                (Self::insert_write_mode(overwrite), WriteColumnMatch::ByName)
-            }
+            InsertMode::InsertByName { overwrite } => (
+                Self::insert_write_mode(overwrite),
+                WriteColumnMatch::ByNameOrNull,
+            ),
             InsertMode::InsertByColumns { columns, overwrite } => (
                 Self::insert_write_mode(overwrite),
                 WriteColumnMatch::ByColumns { columns },
@@ -154,7 +146,7 @@ impl PlanResolver<'_> {
             InsertMode::Replace { condition, by_name } => (
                 WriteMode::TruncateIf { condition },
                 match by_name {
-                    true => WriteColumnMatch::ByName,
+                    true => WriteColumnMatch::ByNameOrNull,
                     false => WriteColumnMatch::ByPosition,
                 },
             ),
@@ -354,9 +346,11 @@ impl PlanResolver<'_> {
                 .await?;
             static_values.push((column.name.clone(), value));
         }
-        let input_names = match &mut column_match {
+        let input_names = match &column_match {
             WriteColumnMatch::ByPosition => None,
-            WriteColumnMatch::ByName => Some(Self::input_column_names(&input, state)),
+            WriteColumnMatch::ByName | WriteColumnMatch::ByNameOrNull => {
+                Some(Self::input_column_names(&input, state))
+            }
             WriteColumnMatch::ByColumns { columns } => {
                 if columns.len() != input.schema().fields().len() {
                     return Err(Self::arity_mismatch(
@@ -535,6 +529,7 @@ impl PlanResolver<'_> {
             lakehouse_table: None,
             columns,
             default_values: Default::default(),
+            missing_columns_are_null: self.config.missing_columns_are_null,
             location: None,
             format: format.clone(),
             partition_by: vec![],
