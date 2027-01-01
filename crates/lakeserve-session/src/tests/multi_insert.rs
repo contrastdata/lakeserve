@@ -4,6 +4,7 @@ use super::tables::{Result, Tables, on_server_stack, rows_of};
 
 async fn tables() -> Result<Tables> {
     let tables = Tables::new()?;
+    tables.set_text_indexes(false);
     for name in ["t", "u"] {
         tables.create(name, "a INT, s STRING", "iceberg").await?;
     }
