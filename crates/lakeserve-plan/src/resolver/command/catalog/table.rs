@@ -141,6 +141,7 @@ impl PlanResolver<'_> {
             ..
         } = definition;
         check_collation(&properties)?;
+        self.check_distinct_columns(layout.columns.iter().map(|column| column.name.as_str()))?;
         let is_external = external || location.is_some();
         if row_format.is_some() {
             return Err(PlanError::todo("ROW FORMAT in CREATE TABLE statement"));
@@ -272,6 +273,7 @@ impl PlanResolver<'_> {
         // Rename the input using names in the PlanResolverState, opaque field ID -> fieldInfo.name
         let input = self.resolve_query_plan(query, state).await?;
         let column_names = PlanResolver::get_field_names(input.schema(), state)?;
+        self.check_distinct_columns(column_names.iter().map(String::as_str))?;
         let input = rename_logical_plan(input, &column_names)?;
         let defaults = self
             .ctx

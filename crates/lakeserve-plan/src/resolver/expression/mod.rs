@@ -30,7 +30,7 @@ mod sort;
 mod string_arguments;
 mod subquery;
 mod udf;
-mod unresolved;
+pub(super) mod unresolved;
 mod wildcard;
 mod window;
 

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 use datafusion_common::TableReference;
@@ -10,6 +11,7 @@ use lakeserve_catalog::provider::{
     CreateTemporaryViewColumnOptions, CreateTemporaryViewOptions, CreateViewColumnOptions,
     CreateViewOptions, DropTemporaryViewOptions, DropViewOptions,
 };
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
 use lakeserve_common_datafusion::catalog::{TableKind, TemporaryViewSource, ViewPlan};
@@ -19,6 +21,7 @@ use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::schema::check_distinct;
 use crate::resolver::state::{PlanResolverState, SessionVariableUse};
 
 impl PlanResolver<'_> {
@@ -41,15 +44,9 @@ impl PlanResolver<'_> {
         state.session_variables = SessionVariableUse::Refused;
         let resolved_input = self.resolve_query_plan(*input, state).await?;
         let schema = resolved_input.schema();
+        let names = Self::get_field_names(schema, state)?;
+        let names = self.view_column_names(&view, columns.as_deref(), names)?;
         let columns = if let Some(columns) = columns {
-            let field_count = schema.fields().len();
-            if columns.len() != field_count {
-                return Err(PlanError::AnalysisError(format!(
-                    "CREATE VIEW column list has {} columns, but the query produces {} columns",
-                    columns.len(),
-                    field_count
-                )));
-            }
             columns
                 .into_iter()
                 .zip(schema.fields().iter())
@@ -64,7 +61,7 @@ impl PlanResolver<'_> {
                 })
                 .collect()
         } else {
-            Self::get_field_names(schema, state)?
+            names
                 .into_iter()
                 .zip(schema.fields().iter())
                 .map(|(name, field)| CreateViewColumnOptions {
@@ -143,6 +140,44 @@ impl PlanResolver<'_> {
         })
     }
 
+    /// The names of the columns of `view`, which are those of its query unless it lists others.
+    fn view_column_names(
+        &self,
+        view: &spec::ObjectName,
+        listed: Option<&[spec::ViewColumnDefinition]>,
+        queried: Vec<String>,
+    ) -> PlanResult<Vec<String>> {
+        let names = match listed {
+            None => queried,
+            Some(listed) => {
+                let listed = listed.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+                let reason = match listed.len().cmp(&queried.len()) {
+                    Ordering::Equal => None,
+                    Ordering::Less => Some("TOO_MANY_DATA_COLUMNS"),
+                    Ordering::Greater => Some("NOT_ENOUGH_DATA_COLUMNS"),
+                };
+                if let Some(reason) = reason {
+                    let quoted = |names: &[String]| {
+                        let names = names.iter().map(|name| quoted_name(&[name]));
+                        names.collect::<Vec<_>>().join(", ")
+                    };
+                    return Err(PlanError::condition(
+                        &format!("CREATE_VIEW_COLUMN_ARITY_MISMATCH.{reason}"),
+                        &[
+                            ("viewName", &quoted_name(view.parts())),
+                            ("viewColumns", &quoted(&listed)),
+                            ("dataColumns", &quoted(&queried)),
+                        ],
+                    ));
+                }
+                listed
+            }
+        };
+        // Spark allows names that differ in case alone in the views of DataFrames.
+        check_distinct(names.iter().cloned())?;
+        Ok(names)
+    }
+
     async fn resolve_temporary_view_options(
         &self,
         view: &spec::Identifier,
@@ -209,20 +244,17 @@ impl PlanResolver<'_> {
             },
         )?);
 
-        let (fields, columns) = match columns {
-            Some(columns) => {
-                let fields = columns.iter().map(|x| x.name.clone()).collect();
-                let columns = columns
-                    .into_iter()
-                    .map(|x| {
-                        let spec::ViewColumnDefinition { name: _, comment } = x;
-                        CreateTemporaryViewColumnOptions { comment }
-                    })
-                    .collect::<Vec<_>>();
-                (fields, columns)
-            }
-            None => (Self::get_field_names(input.schema(), state)?, vec![]),
-        };
+        let fields = Self::get_field_names(input.schema(), state)?;
+        let name = spec::ObjectName::bare(view.clone());
+        let fields = self.view_column_names(&name, columns.as_deref(), fields)?;
+        let columns = columns
+            .into_iter()
+            .flatten()
+            .map(|x| {
+                let spec::ViewColumnDefinition { name: _, comment } = x;
+                CreateTemporaryViewColumnOptions { comment }
+            })
+            .collect::<Vec<_>>();
         let input = rename_logical_plan(input, &fields)?;
         // A view may read the one before it, so that a session's views nest without end.
         make_room_to_resolve(&input).await?;

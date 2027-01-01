@@ -19,7 +19,9 @@ use crate::function::get_built_in_function;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::lambda::LAMBDA_VARIABLE;
-use crate::resolver::expression::unresolved::{ambiguous_reference, unresolved_column};
+use crate::resolver::expression::unresolved::{
+    ambiguous_reference, no_such_field, unresolved_column,
+};
 use crate::resolver::state::{FieldInfo, PlanResolverState, SessionVariableUse};
 use crate::session_variable::{ReadSessionVariable, session_variable_value};
 
@@ -188,7 +190,7 @@ impl PlanResolver<'_> {
         // A projected struct with an invalid nested path shadows any older struct
         // of the same name. Only an absent root can be recovered from a descendant.
         if !missing_input_schemas.is_empty() && matches!(local, FieldResolution::Unsupported) {
-            return Err(unresolved_column(&name, schema, state));
+            return Err(self.missing_column(&name, plan_id, schema, state));
         }
         // Spark discards all tentative bindings to a descendant output where resolution
         // fails and continues with deeper outputs, then outer references.
@@ -202,7 +204,7 @@ impl PlanResolver<'_> {
                 Ok(FieldResolution::Unsupported) => {
                     // An array item that Spark can extract keeps this
                     // output's bindings. Do not fall back to an older attribute.
-                    return Err(unresolved_column(&name, schema, state));
+                    return Err(self.missing_column(&name, plan_id, schema, state));
                 }
                 Err(error) => {
                     return Err(Self::discard_failed_output(
@@ -226,7 +228,7 @@ impl PlanResolver<'_> {
             {
                 return Ok(variable);
             }
-            return Err(unresolved_column(&name, schema, state));
+            return Err(self.missing_column(&name, plan_id, schema, state));
         };
         // An outer attribute may also belong to a query that encloses the outer query.
         let enclosing = state
@@ -243,7 +245,7 @@ impl PlanResolver<'_> {
         {
             return Ok(variable);
         }
-        Err(unresolved_column(&name, schema, state))
+        Err(self.missing_column(&name, plan_id, schema, state))
     }
 
     /// Resolves a name that no column has to a variable of the session or a field of its value.
@@ -525,12 +527,74 @@ impl PlanResolver<'_> {
                     expr,
                 ))),
                 None if self.nested_field_extraction_fails(field.data_type(), inner) => {
-                    Err(unresolved_column(name, schema, state))
+                    Err(self.missing_column(name, plan_id, schema, state))
                 }
                 None => Ok(FieldResolution::Unsupported),
             };
         }
         Ok(FieldResolution::Missing)
+    }
+
+    /// The error of a `name` that nothing in `schema` has: a field that the column of the name does
+    /// not have, or else a column.
+    fn missing_column(
+        &self,
+        name: &spec::ObjectName,
+        plan_id: Option<i64>,
+        schema: &DFSchemaRef,
+        state: &PlanResolverState,
+    ) -> PlanError {
+        let found = Self::generate_qualified_nested_field_candidates(name.parts())
+            .rev()
+            .find_map(|(qualifier, root, inner)| {
+                let (_, field, _) = self
+                    .matching_root_fields(
+                        schema,
+                        qualifier.as_ref(),
+                        root.as_ref(),
+                        plan_id,
+                        Roots::Output,
+                        state,
+                    )
+                    .next()?;
+                Some((Arc::clone(field), root.as_ref().to_string(), inner))
+            });
+        let Some((field, mut base, inner)) = found else {
+            return unresolved_column(name, schema, state);
+        };
+        let mut data_type = field.data_type();
+        for part in inner {
+            let part = part.as_ref();
+            if let DataType::List(element) | DataType::LargeList(element) = data_type
+                && element.data_type().is_nested()
+            {
+                data_type = element.data_type();
+            }
+            match data_type {
+                DataType::Struct(fields) => {
+                    let wanted = self.merge_name_key(part);
+                    let next = fields
+                        .iter()
+                        .find(|field| self.merge_name_key(field.name()) == wanted);
+                    let Some(next) = next else {
+                        return no_such_field(part, fields);
+                    };
+                    data_type = next.data_type();
+                    base = format!("{base}.{part}");
+                }
+                DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _) => break,
+                other => {
+                    let Ok(other) = self.sql_type(other) else {
+                        break;
+                    };
+                    return PlanError::condition(
+                        "INVALID_EXTRACT_BASE_FIELD_TYPE",
+                        &[("base", &format!("\"{base}\"")), ("other", &other)],
+                    );
+                }
+            }
+        }
+        unresolved_column(name, schema, state)
     }
 
     fn resolve_aggregate_field(

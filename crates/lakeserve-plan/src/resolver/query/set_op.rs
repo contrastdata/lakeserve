@@ -207,9 +207,13 @@ impl PlanResolver<'_> {
                                     Expr::Literal(ScalarValue::Null, None)
                                         .alias(state.register_field_name(left_name)),
                                 )),
-                                None => Err(PlanError::invalid(format!(
-                                    "right column not found: {left_name}"
-                                ))),
+                                None => Err(PlanError::condition(
+                                    "UNRESOLVED_COLUMN_AMONG_FIELD_NAMES",
+                                    &[
+                                        ("colName", left_name),
+                                        ("fieldNames", &right_names.join(", ")),
+                                    ],
+                                )),
                             }
                         })
                         .collect::<PlanResult<Vec<(Expr, Expr)>>>()?

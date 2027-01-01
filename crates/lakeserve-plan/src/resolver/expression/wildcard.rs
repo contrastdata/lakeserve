@@ -14,6 +14,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::attribute::qualifier_matches;
+use crate::resolver::expression::unresolved::unresolved_star;
 use crate::resolver::state::PlanResolverState;
 
 /// Whether an expression is a star of all the columns, or of the columns of a relation.
@@ -168,7 +169,7 @@ impl PlanResolver<'_> {
             .collect::<Vec<_>>();
         candidates
             .one()
-            .map_err(|_| PlanError::AnalysisError(format!("cannot resolve wildcard: {name:?}")))
+            .map_err(|_| unresolved_star(name.parts(), schema, state))
     }
 
     fn resolve_nested_field_wildcard<T: AsRef<str>>(

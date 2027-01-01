@@ -1186,14 +1186,14 @@
       "input": "ALTER TABLE t1 ALTER COLUMN a.b.c DROP DEFAULT SET DEFAULT 42",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'SET'. SQLSTATE: 42601 (line 1, pos 47)\n\n== SQL ==\nALTER TABLE t1 ALTER COLUMN a.b.c DROP DEFAULT SET DEFAULT 42\n-----------------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'SET': expected ';', or end of input. SQLSTATE: 42601 (line 1, pos 47)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'SET'. SQLSTATE: 42601 (line 1, pos 47): expected ';', or end of input"
       }
     },
     {
       "input": "ALTER TABLE t1 ALTER COLUMN a.b.c SET DEFAULT ",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near end of input. SQLSTATE: 42601 (line 1, pos 46)\n\n== SQL ==\nALTER TABLE t1 ALTER COLUMN a.b.c SET DEFAULT \n----------------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near end of input: expected expression. SQLSTATE: 42601 (line 1, pos 46)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near end of input. SQLSTATE: 42601 (line 1, pos 46): expected expression"
       }
     },
     {
@@ -1664,7 +1664,7 @@
     {
       "input": "ALTER TABLE table_name ALTER COLUMN\n a.b.c SET NOT NULL,\n d.e.f COMMENT 'new comment',\n x TYPE INT,\n y FIRST",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ',': expected ';', or end of input. SQLSTATE: 42601 (line 2, pos 19)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ','. SQLSTATE: 42601 (line 2, pos 19): expected ';', or end of input"
       }
     },
     {
@@ -1735,7 +1735,7 @@
       "input": "ALTER TABLE table_name ALTER COLUMN a.b.c TYPE bad_type",
       "exception": "\n[UNSUPPORTED_DATATYPE] Unsupported data type \"BAD_TYPE\". SQLSTATE: 0A000\n== SQL (line 1, position 48) ==\n...le_name ALTER COLUMN a.b.c TYPE bad_type\n                                   ^^^^^^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'bad_type': expected data type. SQLSTATE: 42601 (line 1, pos 47)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'bad_type'. SQLSTATE: 42601 (line 1, pos 47): expected data type"
       }
     },
     {
@@ -1768,21 +1768,21 @@
       "input": "ALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT 'new comment'",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT'. SQLSTATE: 42601 (line 1, pos 54)\n\n== SQL ==\nALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT 'new comment'\n------------------------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT': expected ';', or end of input. SQLSTATE: 42601 (line 1, pos 54)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT'. SQLSTATE: 42601 (line 1, pos 54): expected ';', or end of input"
       }
     },
     {
       "input": "ALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT 'new comment' AFTER d",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT'. SQLSTATE: 42601 (line 1, pos 54)\n\n== SQL ==\nALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT 'new comment' AFTER d\n------------------------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT': expected ';', or end of input. SQLSTATE: 42601 (line 1, pos 54)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT'. SQLSTATE: 42601 (line 1, pos 54): expected ';', or end of input"
       }
     },
     {
       "input": "ALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT AFTER d",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT'. SQLSTATE: 42601 (line 1, pos 54)\n\n== SQL ==\nALTER TABLE table_name ALTER COLUMN a.b.c TYPE bigint COMMENT AFTER d\n------------------------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT': expected ';', or end of input. SQLSTATE: 42601 (line 1, pos 54)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'COMMENT'. SQLSTATE: 42601 (line 1, pos 54): expected ';', or end of input"
       }
     },
     {
@@ -1998,14 +1998,14 @@
       "input": "ALTER TABLE table_name PARTITION (a='1') CHANGE COLUMN a.b.c c INT",
       "exception": "\n[INVALID_STATEMENT_OR_CLAUSE] The statement or clause: ALTER TABLE ... PARTITION ... CHANGE COLUMN is not valid. SQLSTATE: 42601\n== SQL (line 1, position 1) ==\nALTER TABLE table_name PARTITION (a='1') CHANGE COLUMN a.b.c c INT\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'CHANGE': expected 'RENAME', or 'SET'. SQLSTATE: 42601 (line 1, pos 41)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'CHANGE'. SQLSTATE: 42601 (line 1, pos 41): expected 'RENAME', or 'SET'"
       }
     },
     {
       "input": "ALTER TABLE table_name PARTITION (a='1') REPLACE COLUMNS (x string)",
       "exception": "\n[INVALID_STATEMENT_OR_CLAUSE] The statement or clause: ALTER TABLE ... PARTITION ... REPLACE COLUMNS is not valid. SQLSTATE: 42601\n== SQL (line 1, position 1) ==\nALTER TABLE table_name PARTITION (a='1') REPLACE COLUMNS (x string)\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE': expected 'RENAME', or 'SET'. SQLSTATE: 42601 (line 1, pos 41)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near 'REPLACE'. SQLSTATE: 42601 (line 1, pos 41): expected 'RENAME', or 'SET'"
       }
     },
     {

@@ -514,7 +514,12 @@ const CONSTANT_REQUIRED: [&str; 14] = [
 ];
 
 /// Other differences that Spark has too, by the function and the start of what is different.
-const ACCEPTED: [(&str, &str); 10] = [
+const ACCEPTED: [(&str, &str); 11] = [
+    // A condition without a value is not true.
+    (
+        "assert_true",
+        "null: Execution error: [USER_RAISED_EXCEPTION]",
+    ),
     // The fields have the names of the columns.
     ("arrays_zip", "literal: "),
     ("struct", "literal: "),

@@ -9,7 +9,9 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::common::{FunctionContextInput, ScalarFunctionInput};
 use crate::function::get_built_in_function;
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::unresolved::unresolved_using_column;
 use crate::resolver::expression::{Compared, ComparedBy, Comparison};
+use crate::resolver::query::filter::contains_window_function;
 use crate::resolver::state::PlanResolverState;
 
 const IMPLICIT_CARTESIAN_PRODUCT_MSG: &str = "Detected implicit cartesian product for INNER join between logical plans. \
@@ -92,6 +94,13 @@ impl PlanResolver<'_> {
                     .await?
                     .unalias_nested()
                     .data;
+                let invalid = Self::not_of_one_row(std::slice::from_ref(&condition))?;
+                if !invalid.is_empty() || contains_window_function(&condition) {
+                    return Err(PlanError::analysis(
+                        "[UNSUPPORTED_EXPR_FOR_OPERATOR] The condition of a join cannot have \
+                         aggregate, window or generator functions.",
+                    ));
+                }
 
                 let plan = LogicalPlanBuilder::from(left)
                     .join_on(right, join_type, Some(condition))?
@@ -137,16 +146,16 @@ impl PlanResolver<'_> {
             .into_iter()
             .map(|name| {
                 // USING chooses the first matching output, even for duplicate names.
-                let resolve = |plan: &LogicalPlan| {
+                let resolve = |side: &str, plan: &LogicalPlan| {
                     self.resolve_column_candidates(plan.schema(), name.as_ref(), None, state)
                         .into_iter()
                         .next()
                         .ok_or_else(|| {
-                            PlanError::analysis(format!("Cannot resolve USING column {name:?}"))
+                            unresolved_using_column(name.as_ref(), side, plan.schema(), state)
                         })
                 };
-                let left_column = resolve(left)?;
-                let right_column = resolve(right)?;
+                let left_column = resolve("left", left)?;
+                let right_column = resolve("right", right)?;
                 Ok((name.into(), (left_column, right_column)))
             })
             .collect()

@@ -7,7 +7,7 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
 use lakeserve_common::actor::ActorSendError;
 use lakeserve_common::error::CommonError;
-use lakeserve_common::error_condition::ErrorDescription;
+use lakeserve_common::error_condition::{ErrorDescription, condition_message};
 use lakeserve_common_datafusion::error::{CommonErrorCause, UnavailableError};
 use lakeserve_plan::error::PlanError;
 use lakeserve_session::error::SessionError;
@@ -73,6 +73,30 @@ impl SparkError {
 
     pub fn internal(message: impl Into<String>) -> Self {
         SparkError::InternalError(message.into())
+    }
+
+    /// The error of Spark's condition `INVALID_CONF_VALUE.reason` for a `value` of the setting
+    /// `key`.
+    pub(crate) fn setting(
+        key: &str,
+        value: &str,
+        reason: &str,
+        parameters: &[(&str, &str)],
+    ) -> Self {
+        let mut all = vec![("confName", key), ("confValue", value)];
+        all.extend_from_slice(parameters);
+        SparkError::InvalidArgument(condition_message(
+            &format!("INVALID_CONF_VALUE.{reason}"),
+            &all,
+        ))
+    }
+
+    /// The error of the name of a setting that there is not.
+    pub(crate) fn unknown_setting(key: &str) -> Self {
+        SparkError::InvalidArgument(condition_message(
+            "SQL_CONF_NOT_FOUND",
+            &[("sqlConf", &format!("\"{key}\""))],
+        ))
     }
 }
 
@@ -208,6 +232,8 @@ enum SparkClass {
     UnsupportedOperation,
     ArrayIndexOutOfBounds,
     DateTime,
+    NoSuchElement,
+    Spark,
     SparkRuntime,
     SparkSql,
     IcebergValidation,
@@ -232,6 +258,8 @@ impl SparkClass {
             Self::UnsupportedOperation => "java.lang.UnsupportedOperationException",
             Self::ArrayIndexOutOfBounds => "java.lang.ArrayIndexOutOfBoundsException",
             Self::DateTime => "java.time.DateTimeException",
+            Self::NoSuchElement => "org.apache.spark.SparkNoSuchElementException",
+            Self::Spark => "org.apache.spark.SparkException",
             Self::SparkRuntime => "org.apache.spark.SparkRuntimeException",
             Self::SparkSql => "org.apache.spark.SparkSQLException",
             Self::IcebergValidation => "org.apache.iceberg.exceptions.ValidationException",
@@ -260,12 +288,19 @@ impl SparkClass {
     fn of_condition(error: &ErrorDescription) -> Option<Self> {
         let main = error.condition.split('.').next()?;
         Some(match main {
-            "PARSE_SYNTAX_ERROR" | "PARSE_EMPTY_STATEMENT" => Self::Parse,
+            "DUPLICATED_CTE_NAMES"
+            | "INVALID_NUMERIC_LITERAL_RANGE"
+            | "INVALID_TYPED_LITERAL"
+            | "PARSE_EMPTY_STATEMENT"
+            | "PARSE_SYNTAX_ERROR" => Self::Parse,
+            "SCALAR_SUBQUERY_TOO_MANY_ROWS" => Self::Spark,
+            "SQL_CONF_NOT_FOUND" => Self::NoSuchElement,
             "ARITHMETIC_OVERFLOW"
             | "BINARY_ARITHMETIC_OVERFLOW"
             | "CAST_OVERFLOW"
             | "CAST_OVERFLOW_IN_TABLE_INSERT"
             | "DATETIME_OVERFLOW"
+            | "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION"
             | "DIVIDE_BY_ZERO"
             | "INTERVAL_ARITHMETIC_OVERFLOW"
             | "INTERVAL_DIVIDED_BY_ZERO"
@@ -505,6 +540,10 @@ fn spark_error_status(error: SparkError) -> Status {
                 } else {
                     Status::unavailable(message)
                 }
+            }
+            // The text of a condition is that of Spark.
+            SparkError::InvalidArgument(message) if message.starts_with('[') => {
+                SparkThrowable::new(SparkClass::IllegalArgument, message).into()
             }
             e @ SparkError::MissingArgument(_) | e @ SparkError::InvalidArgument(_) => {
                 SparkThrowable::new(SparkClass::IllegalArgument, e.to_string()).into()

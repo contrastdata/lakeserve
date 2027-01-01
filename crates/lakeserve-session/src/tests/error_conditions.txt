@@ -1,0 +1,368 @@
+SELECT id, count(*) FROM range(3)
+  MISSING_GROUP_BY
+SELECT id, count(*) FROM range(3) GROUP BY id+1
+  MISSING_AGGREGATION
+  expression="id"
+  expressionAnyValue="any_value(id)"
+SELECT id+2, id%2 m, count(*) FROM range(3) GROUP BY id%2
+  MISSING_AGGREGATION
+  expression="id"
+  expressionAnyValue="any_value(id)"
+SELECT a.id, sum(a.id) FROM range(3) a GROUP BY a.id%2
+  MISSING_AGGREGATION
+  expression="id"
+  expressionAnyValue="any_value(id)"
+SELECT a FROM VALUES (1,2) t(a,b) GROUP BY b
+  MISSING_AGGREGATION
+  expression="a"
+  expressionAnyValue="any_value(a)"
+SELECT a, count(1) FROM VALUES (1,2) t(a,b) HAVING a > 1
+  MISSING_GROUP_BY
+SELECT b FROM VALUES (1,2) t(a,b) GROUP BY b HAVING a > 1
+  UNRESOLVED_COLUMN.WITH_SUGGESTION
+  objectName=`a`
+  proposal=`b`
+SELECT b FROM VALUES (1,2) t(a,b) GROUP BY b ORDER BY a
+  UNRESOLVED_COLUMN.WITH_SUGGESTION
+  objectName=`a`
+  proposal=`b`
+SELECT b FROM VALUES (1,2) t(a,b) GROUP BY b ORDER BY a + 1
+  UNRESOLVED_COLUMN.WITH_SUGGESTION
+  objectName=`a`
+  proposal=`b`
+SELECT a.c FROM VALUES (named_struct('c',1),2) t(a,b) GROUP BY b
+  MISSING_AGGREGATION
+  expression="a"
+  expressionAnyValue="any_value(a)"
+SELECT * FROM VALUES (1,2) t(a,b) GROUP BY b
+  MISSING_AGGREGATION
+  expression="a"
+  expressionAnyValue="any_value(a)"
+SELECT sum(a) OVER (ORDER BY a), count(1) FROM VALUES (1,2) t(a,b) GROUP BY b
+  MISSING_AGGREGATION
+  expression="a"
+  expressionAnyValue="any_value(a)"
+SELECT b, a x, x+1 FROM VALUES (1,2) t(a,b) GROUP BY b
+  MISSING_AGGREGATION
+  expression="a"
+  expressionAnyValue="any_value(a)"
+SELECT a, b FROM VALUES (1,2) t(a,b) GROUP BY GROUPING SETS ((b))
+  MISSING_AGGREGATION
+  expression="a"
+  expressionAnyValue="any_value(a)"
+SELECT sum(sum(a)) FROM VALUES (1,2) t(a,b)
+  NESTED_AGGREGATE_FUNCTION
+SELECT max(1 + count(a)) FROM VALUES (1,2) t(a,b) GROUP BY b
+  NESTED_AGGREGATE_FUNCTION
+SELECT a FROM VALUES (1,2) t(a,b) WHERE sum(a) > 1
+  INVALID_WHERE_CONDITION
+SELECT a FROM VALUES (1,2) t(a,b) WHERE a > 1 AND max(a) > min(b)
+  INVALID_WHERE_CONDITION
+SELECT count(1) FROM VALUES (1,2) t(a,b) GROUP BY sum(a)
+  GROUP_BY_AGGREGATE
+SELECT 1 FROM VALUES (1,2) t(a,b) JOIN range(2) ON sum(a) = id
+  UNSUPPORTED_EXPR_FOR_OPERATOR
+SELECT row_number() FROM range(1)
+  WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE
+  funcName="row_number()"
+SELECT rank(), 1 FROM range(1)
+  WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE
+SELECT lag(id) FROM range(1)
+  WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE
+SELECT upper(1) OVER (ORDER BY id) FROM range(1)
+  UNSUPPORTED_EXPR_FOR_WINDOW
+SELECT count(1) FROM range(3) LIMIT -1
+  INVALID_LIMIT_LIKE_EXPRESSION.IS_NEGATIVE
+  expr="-1"
+  name=limit
+  v=-1
+SELECT 1 LIMIT 'a'
+  INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE
+SELECT id FROM range(2) LIMIT id
+  INVALID_LIMIT_LIKE_EXPRESSION.IS_UNFOLDABLE
+  expr="id"
+  name=limit
+SELECT 1 OFFSET -1
+  INVALID_LIMIT_LIKE_EXPRESSION.IS_NEGATIVE
+  expr="-1"
+  name=offset
+  v=-1
+SELECT (SELECT id, id FROM range(1))
+  INVALID_SUBQUERY_EXPRESSION.SCALAR_SUBQUERY_RETURN_MORE_THAN_ONE_OUTPUT_COLUMN
+  number=2
+SELECT 1 IN (SELECT id, id FROM range(1))
+  DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH
+SELECT (1,2) IN (SELECT id FROM range(1))
+  DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH
+SELECT 1 % 'a'
+  CAST_INVALID_INPUT
+SELECT coalesce(1, array(1))
+  DATATYPE_MISMATCH.DATA_DIFF_TYPES
+SELECT CASE WHEN true THEN 1 ELSE array(1) END
+  DATATYPE_MISMATCH.DATA_DIFF_TYPES
+SELECT array(1, array(1))
+  DATATYPE_MISMATCH.DATA_DIFF_TYPES
+SELECT map(1, 2, 3)
+  WRONG_NUM_ARGS.WITHOUT_SUGGESTION
+  actualNum=3
+  docroot=https://spark.apache.org/docs/latest
+  expectedNum=2n (n > 0)
+  functionName=`map`
+SELECT CAST(array(1) AS INT)
+  DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION
+SELECT CAST(1 AS DATE)
+  DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION
+SELECT abs('a')
+  CAST_INVALID_INPUT
+SELECT sum('a')
+  CAST_INVALID_INPUT
+SELECT element_at(1, 2)
+  DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE
+SELECT array_contains(array(1), 'a')
+  DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES
+SELECT concat(array(1), 1)
+  DATATYPE_MISMATCH.DATA_DIFF_TYPES
+SELECT date_add('x', 1)
+  CAST_INVALID_INPUT
+SELECT to_timestamp('x')
+  CAST_INVALID_INPUT
+SELECT to_date('x')
+  CAST_INVALID_INPUT
+SELECT assert_true(false)
+  USER_RAISED_EXCEPTION
+  errorMessage='false' is not true!
+SELECT assert_true(1 > 2)
+  USER_RAISED_EXCEPTION
+  errorMessage='(1 > 2)' is not true!
+SELECT assert_true(id > 5) FROM range(1)
+  USER_RAISED_EXCEPTION
+  errorMessage='(id > 5)' is not true!
+SELECT assert_true(false, 'msg')
+  USER_RAISED_EXCEPTION
+  errorMessage=msg
+SELECT raise_error('msg')
+  USER_RAISED_EXCEPTION
+  errorMessage=msg
+SELECT DATE 'x'
+  INVALID_TYPED_LITERAL
+  value='x'
+  valueType="DATE"
+SELECT TIMESTAMP 'x'
+  INVALID_TYPED_LITERAL
+  value='x'
+  valueType="TIMESTAMP"
+SELECT 1 a, 2 a FROM range(1) ORDER BY a
+  UNRESOLVED_COLUMN.WITH_SUGGESTION
+CREATE TEMPORARY VIEW q1 AS SELECT 1 a, 2 a
+  COLUMN_ALREADY_EXISTS
+  columnName=`a`
+CREATE TEMPORARY VIEW q2(a) AS SELECT 1 a, 2 b
+  CREATE_VIEW_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS
+  dataColumns=`a`, `b`
+  viewColumns=`a`
+  viewName=`q2`
+CREATE TEMPORARY VIEW q3(a, b, c) AS SELECT 1 a, 2 b
+  CREATE_VIEW_COLUMN_ARITY_MISMATCH.NOT_ENOUGH_DATA_COLUMNS
+  dataColumns=`a`, `b`
+  viewColumns=`a`, `b`, `c`
+  viewName=`q3`
+CREATE TEMPORARY VIEW q4(a, a) AS SELECT 1 a, 2 b
+  COLUMN_ALREADY_EXISTS
+  columnName=`a`
+CREATE TABLE q5 USING parquet AS SELECT 1 a, 2 a
+  COLUMN_ALREADY_EXISTS
+  columnName=`a`
+CREATE TABLE q6 (a INT, a INT) USING parquet
+  COLUMN_ALREADY_EXISTS
+  columnName=`a`
+SELECT * FROM (SELECT 1 a) t(x, y)
+  ASSIGNMENT_ARITY_MISMATCH
+  numExpr=2
+  numTarget=1
+WITH t AS (SELECT 1), t AS (SELECT 2) SELECT * FROM t
+  DUPLICATED_CTE_NAMES
+  duplicateNames=`t`
+WITH t(a,b) AS (SELECT 1) SELECT * FROM t
+  ASSIGNMENT_ARITY_MISMATCH
+  numExpr=2
+  numTarget=1
+SELECT t.a.b FROM VALUES (1) t(a)
+  INVALID_EXTRACT_BASE_FIELD_TYPE
+SELECT a.z FROM VALUES (named_struct('c',1)) t(a)
+  FIELD_NOT_FOUND
+  fieldName=`z`
+  fields=`c`
+SELECT nope.* FROM range(1)
+  CANNOT_RESOLVE_STAR_EXPAND
+SELECT * EXCEPT (zz) FROM range(1)
+  UNRESOLVED_COLUMN.WITH_SUGGESTION
+  objectName=`zz`
+  proposal=`id`
+SELECT 1 ORDER BY 3
+  ORDER_BY_POS_OUT_OF_RANGE
+  index=3
+  size=1
+SELECT 1 GROUP BY 3
+  GROUP_BY_POS_OUT_OF_RANGE
+  index=3
+  size=1
+SELECT 1 UNION SELECT array(1)
+  INCOMPATIBLE_COLUMN_TYPE
+SELECT 1 EXCEPT SELECT 1, 2
+  NUM_COLUMNS_MISMATCH
+  firstNumColumns=1
+  invalidNumColumns=2
+  invalidOrdinalNum=second
+  operator=EXCEPT
+SELECT * FROM range(1) JOIN range(1) USING (nope)
+  UNRESOLVED_USING_COLUMN_FOR_JOIN
+  colName=`nope`
+  side=left
+  suggestion=`id`
+SELECT * FROM range()
+  WRONG_NUM_ARGS.WITHOUT_SUGGESTION
+  actualNum=0
+  docroot=https://spark.apache.org/docs/latest
+  expectedNum=[1, 2, 3, 4]
+  functionName=`range`
+SELECT * FROM range('a')
+  CAST_INVALID_INPUT
+SELECT * FROM nofn(1)
+  UNRESOLVABLE_TABLE_VALUED_FUNCTION
+  name=`nofn`
+SELECT grouping(id) FROM range(1)
+  UNSUPPORTED_GROUPING_EXPRESSION
+SELECT grouping_id() FROM range(1)
+  UNSUPPORTED_GROUPING_EXPRESSION
+SELECT grouping(id) FROM range(1) GROUP BY id
+  UNSUPPORTED_GROUPING_EXPRESSION
+SELECT count(DISTINCT *) FROM nope
+  TABLE_OR_VIEW_NOT_FOUND
+  relationName=`nope`
+SELECT sum(DISTINCT id) OVER () FROM range(1)
+  DISTINCT_WINDOW_FUNCTION_UNSUPPORTED
+SELECT upper(DISTINCT 'a')
+  INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX
+  prettyName=`upper`
+  syntax=DISTINCT
+SELECT upper('a') FILTER (WHERE true)
+  INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX
+  prettyName=`upper`
+  syntax=FILTER CLAUSE
+SELECT sum(id) FILTER (WHERE sum(id) > 1) FROM range(1)
+  INVALID_AGGREGATE_FILTER.CONTAINS_AGGREGATE
+SELECT 1 x WHERE x = 1
+  UNRESOLVED_COLUMN.WITHOUT_SUGGESTION
+  objectName=`x`
+INSERT INTO range VALUES (1)
+  TABLE_OR_VIEW_NOT_FOUND
+  relationName=`range`
+SELECT CAST(1 AS DECIMAL(50,2))
+  DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION
+  maxPrecision=38
+  precision=50
+SELECT 1e400D
+  INVALID_NUMERIC_LITERAL_RANGE
+  maxValue=1.7976931348623157E+308
+  minValue=-1.7976931348623157E+308
+  rawStrippedQualifier=1e400
+  typeName=double
+SELECT 99999999999L * 9999999999L
+  ARITHMETIC_OVERFLOW
+  alternative= Use 'try_multiply' to tolerate overflow and return NULL instead.
+  config="spark.sql.ansi.enabled"
+  message=long overflow
+SELECT 128Y
+  INVALID_NUMERIC_LITERAL_RANGE
+  maxValue=127
+  minValue=-128
+  rawStrippedQualifier=128
+  typeName=tinyint
+SELECT * FROM range(3) TABLESAMPLE (200 PERCENT)
+  PARSE_SYNTAX_ERROR
+SELECT 128Y
+  INVALID_NUMERIC_LITERAL_RANGE
+  maxValue=127
+  minValue=-128
+  rawStrippedQualifier=128
+  typeName=tinyint
+SELECT 32768S
+  INVALID_NUMERIC_LITERAL_RANGE
+  maxValue=32767
+  minValue=-32768
+  rawStrippedQualifier=32768
+  typeName=smallint
+SELECT 99999999999999999999L
+  INVALID_NUMERIC_LITERAL_RANGE
+  maxValue=9223372036854775807
+  minValue=-9223372036854775808
+  rawStrippedQualifier=99999999999999999999
+  typeName=bigint
+SELECT 1e400D
+  INVALID_NUMERIC_LITERAL_RANGE
+  maxValue=1.7976931348623157E+308
+  minValue=-1.7976931348623157E+308
+  rawStrippedQualifier=1e400
+  typeName=double
+SELECT 1e50F
+  INVALID_NUMERIC_LITERAL_RANGE
+  maxValue=3.4028234663852886E+38
+  minValue=-3.4028234663852886E+38
+  rawStrippedQualifier=1e50
+  typeName=float
+SELECT CAST(1 AS DECIMAL(50,2))
+  DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION
+  maxPrecision=38
+  precision=50
+CREATE TABLE dd (a DECIMAL(39,2)) USING parquet
+  DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION
+  maxPrecision=38
+  precision=39
+SELECT named_struct('a',1).b
+  FIELD_NOT_FOUND
+  fieldName=`b`
+  fields=`a`
+SELECT s.b FROM (SELECT named_struct('a',1,'c',2) s) t
+  FIELD_NOT_FOUND
+  fieldName=`b`
+  fields=`a`, `c`
+SELECT s.a.x FROM (SELECT named_struct('a',1,'c',2) s) t
+  INVALID_EXTRACT_BASE_FIELD_TYPE
+SELECT t.s.q FROM (SELECT named_struct('a',1,'c',2) s) t
+  FIELD_NOT_FOUND
+  fieldName=`q`
+  fields=`a`, `c`
+SELECT i.x FROM (SELECT 1 i) t
+  INVALID_EXTRACT_BASE_FIELD_TYPE
+  base="i"
+  other="INT"
+SELECT t.i.x FROM (SELECT 1 i) t
+  INVALID_EXTRACT_BASE_FIELD_TYPE
+  base="i"
+  other="INT"
+SELECT zz.x FROM (SELECT 1 i) t
+  UNRESOLVED_COLUMN.WITH_SUGGESTION
+  objectName=`zz`.`x`
+  proposal=`t`.`i`
+SELECT b FROM (SELECT 1 a, 2 b) GROUP BY b HAVING a > 1
+  UNRESOLVED_COLUMN.WITH_SUGGESTION
+  objectName=`a`
+  proposal=`b`
+SELECT b FROM (SELECT 1 a, 2 b) GROUP BY b ORDER BY a
+  UNRESOLVED_COLUMN.WITH_SUGGESTION
+  objectName=`a`
+  proposal=`b`
+SELECT b, sum(a) FROM (SELECT 1 a, 2 b) GROUP BY b ORDER BY a
+  UNRESOLVED_COLUMN.WITH_SUGGESTION
+SELECT * FROM (SELECT 1 a) x JOIN (SELECT 1 b) y ON sum(a) = b
+  UNSUPPORTED_EXPR_FOR_OPERATOR
+SELECT * FROM (SELECT 1 a) x JOIN (SELECT 1 b) y ON row_number() OVER (ORDER BY a) = b
+  UNSUPPORTED_EXPR_FOR_OPERATOR
+SELECT * FROM (SELECT 1 a) x LEFT JOIN (SELECT 1 b) y ON x.a = y.b AND y.c > 1
+  UNRESOLVED_COLUMN.WITH_SUGGESTION
+  objectName=`y`.`c`
+  proposal=`y`.`b`, `x`.`a`
+SELECT a.b FROM (SELECT array(named_struct('a',1)) a) t
+  FIELD_NOT_FOUND
+  fieldName=`b`
+  fields=`a`

@@ -20,6 +20,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::{array_item, array_item_type};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::attribute::find_struct_field;
+use crate::resolver::expression::unresolved::no_such_field;
 use crate::resolver::expression::{NamedExpr, with_units_of_value};
 use crate::resolver::state::PlanResolverState;
 
@@ -254,12 +255,6 @@ impl PlanResolver<'_> {
             }
         }
 
-        fn missing_field(field: &str) -> PlanError {
-            PlanError::analysis(format!(
-                "[FIELD_NOT_FOUND] missing or ambiguous field: {field}"
-            ))
-        }
-
         let child_is_attribute_path = is_attribute_path(&child);
         let (name, expr) = self
             .resolve_written_expression(child, schema, state)
@@ -281,11 +276,11 @@ impl PlanResolver<'_> {
         if let Some(item_type) = array_item_type(&data_type) {
             // Arrays of structs have the fields of their items too.
             if let spec::Expr::Literal(spec::Literal::Utf8 { value: Some(field) }) = &extraction
-                && matches!(item_type, DataType::Struct(_))
+                && let DataType::Struct(fields) = item_type
             {
                 let values = self
                     .resolve_potentially_nested_field(expr.clone(), &data_type, &[field])?
-                    .ok_or_else(|| missing_field(field));
+                    .ok_or_else(|| no_such_field(field, fields));
                 if values.is_err() {
                     discard_failed_missing_input(&expr, child_is_attribute_path, schema, state);
                 }
@@ -313,7 +308,7 @@ impl PlanResolver<'_> {
                 spec::Expr::Literal(spec::Literal::Utf8 { value: Some(field) }),
             ) => match find_struct_field(fields, field, self.config.case_sensitive) {
                 Ok(Some(found)) => Ok((field, found.name().to_string())),
-                _ => Err(missing_field(field)),
+                _ => Err(no_such_field(field, fields)),
             },
             (DataType::Struct(_), _) if !is_variant => Err(PlanError::analysis(
                 "[INVALID_EXTRACT_FIELD_TYPE] Field name should be a non-null string literal.",

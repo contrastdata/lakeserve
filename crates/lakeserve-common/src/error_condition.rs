@@ -163,6 +163,15 @@ fn parameters(condition: &ErrorCondition, text: &str) -> Option<BTreeMap<&'stati
         }
         let end = match literal.as_str() {
             "" => rest.rfind(" SQLSTATE: ").unwrap_or(rest.len()),
+            // The last part of the text ends a sentence: a value may have its full stop too, as
+            // in `` `a`.`b` ``.
+            literal if next.is_none() => {
+                let ends = |end: &usize| {
+                    let after = rest[end + literal.len()..].chars().next();
+                    after.is_none_or(char::is_whitespace)
+                };
+                rest.match_indices(literal).map(|(end, _)| end).find(ends)?
+            }
             literal => rest.find(literal)?,
         };
         let value = std::iter::once(&rest[..end]).chain(std::iter::repeat(""));

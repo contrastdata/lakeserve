@@ -1,3 +1,4 @@
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec;
 use lakeserve_common::spec::ARROW_DECIMAL128_MAX_PRECISION;
 use lakeserve_common::stack::deeper;
@@ -137,10 +138,15 @@ fn from_ast_nested_data_type(sql_type: DataType) -> SqlResult<spec::DataType> {
                 }
             };
             if precision > ARROW_DECIMAL128_MAX_PRECISION {
-                Ok(spec::DataType::Decimal256 { precision, scale })
-            } else {
-                Ok(spec::DataType::Decimal128 { precision, scale })
+                return Err(SqlError::analysis(condition_message(
+                    "DECIMAL_PRECISION_EXCEEDS_MAX_PRECISION",
+                    &[
+                        ("precision", &precision.to_string()),
+                        ("maxPrecision", &ARROW_DECIMAL128_MAX_PRECISION.to_string()),
+                    ],
+                )));
             }
+            Ok(spec::DataType::Decimal128 { precision, scale })
         }
         DataType::Char(_, ref n) | DataType::Character(_, ref n) => {
             let n = n.as_ref().map(|(_, n, _)| n);

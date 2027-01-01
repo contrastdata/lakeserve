@@ -114,9 +114,7 @@ impl SparkRuntimeConfig {
         if let Some(entry) = entry {
             return Ok(entry.default_value);
         }
-        Err(SparkError::invalid(format!(
-            "configuration not found: {key}"
-        )))
+        Err(SparkError::unknown_setting(key))
     }
 
     pub(crate) fn get_option(&self, key: &str) -> Option<&str> {
@@ -296,19 +294,35 @@ fn parse_bool(key: &str, value: &str) -> SparkResult<bool> {
     match value.trim().to_lowercase().as_str() {
         "true" => Ok(true),
         "false" => Ok(false),
-        _ => Err(SparkError::invalid(format!(
-            "{key} should be boolean, but was {value}"
-        ))),
+        _ => Err(not_of_type(key, value, "boolean")),
     }
 }
 
-/// The error for a `value` of `key` that is none of `choices`, in the words of Spark's
-/// `checkValues`.
+/// The error for a `value` of `key` that is none of `choices`.
 fn not_one_of(key: &str, choices: &[&str], value: &str) -> SparkError {
-    SparkError::invalid(format!(
-        "The value of {key} should be one of {}, but was {value}",
-        choices.join(", ")
-    ))
+    let choices = choices.join(", ");
+    SparkError::setting(
+        key,
+        value,
+        "OUT_OF_RANGE_OF_OPTIONS",
+        &[("confOptions", &choices)],
+    )
+}
+
+/// The error for a `value` of `key` that is no `name`, as Spark calls the type.
+fn not_of_type(key: &str, value: &str, name: &str) -> SparkError {
+    SparkError::setting(key, value, "TYPE_MISMATCH", &[("confType", name)])
+}
+
+/// The error for a `value` of `key` that does not meet `requirement`.
+fn does_not_meet(key: &str, value: &str, requirement: &str) -> SparkError {
+    let requirement = format!("The value of {key} {requirement}");
+    SparkError::setting(
+        key,
+        value,
+        "REQUIREMENT",
+        &[("confRequirement", &requirement)],
+    )
 }
 
 /// Reads `spark.sql.timestampType`, in any case; an empty value is `TIMESTAMP_LTZ`.
@@ -350,11 +364,10 @@ fn parse_map_key_dedup_policy(key: &str, value: &str) -> SparkResult<MapKeyDedup
 
 /// Reads a setting that is a count, zero or more, around spaces.
 fn parse_count(key: &str, value: &str) -> SparkResult<usize> {
-    value.trim().parse::<usize>().map_err(|_| {
-        SparkError::invalid(format!(
-            "{key} should be a non-negative integer, but was {value}"
-        ))
-    })
+    value
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| does_not_meet(key, value, "must be an integer that is not negative"))
 }
 
 /// Reads a setting that is a limit, or -1 for none.
@@ -365,9 +378,8 @@ fn parse_limit(key: &str, value: &str) -> SparkResult<Option<usize>> {
             .parse::<u32>()
             .map(|limit| Some(limit as usize))
             .map_err(|_| {
-                SparkError::invalid(format!(
-                    "{key} should be a non-negative integer or -1, but was {value}"
-                ))
+                let requirement = "must be an integer that is not negative, or -1";
+                does_not_meet(key, value, requirement)
             }),
     }
 }
@@ -379,9 +391,9 @@ fn parse_shuffle_partitions(key: &str, value: &str) -> SparkResult<i64> {
     let partitions = value
         .trim()
         .parse::<i64>()
-        .map_err(|_| SparkError::invalid(format!("{key} must be a positive 64-bit integer")))?;
+        .map_err(|_| not_of_type(key, value, "int"))?;
     if partitions <= 0 {
-        return Err(SparkError::invalid(format!("{key} must be positive")));
+        return Err(does_not_meet(key, value, "must be positive"));
     }
     Ok(partitions)
 }
@@ -620,10 +632,7 @@ mod tests {
         for value in ["maybe", "", "1", "0", "yes", "t"] {
             assert!(parse_bool(key, value).is_err(), "{value}");
         }
-        assert!(
-            message(check_value(key, "maybe"))
-                .contains("spark.sql.ansi.enabled should be boolean, but was maybe")
-        );
+        assert!(message(check_value(key, "maybe")).contains("[INVALID_CONF_VALUE.TYPE_MISMATCH]"));
         Ok(())
     }
 
@@ -648,10 +657,10 @@ mod tests {
             parse_store_assignment_policy(key, "strict")?,
             StoreAssignmentPolicy::Strict
         );
-        assert!(message(check_value(key, "loose")).contains(
-            "The value of spark.sql.storeAssignmentPolicy should be one of ANSI, LEGACY, \
-                 STRICT, but was loose"
-        ));
+        assert!(
+            message(check_value(key, "loose"))
+                .contains("[INVALID_CONF_VALUE.OUT_OF_RANGE_OF_OPTIONS]")
+        );
         let key = SparkConfigKey::SPARK_SQL_SOURCES_PARTITION_OVERWRITE_MODE;
         assert!(parse_dynamic_partition_overwrite(key, "Dynamic")?);
         assert!(!parse_dynamic_partition_overwrite(key, "static")?);

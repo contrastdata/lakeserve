@@ -89,15 +89,15 @@ fn syntax_error(input: &str, span: &TokenSpan, reason: &str) -> String {
         Some(found) if !found.is_empty() => format!("'{found}'"),
         _ => "end of input".to_string(),
     };
-    let hint = match reason {
-        "" => String::new(),
-        reason => format!(": {reason}"),
-    };
-    let message = condition_message("PARSE_SYNTAX_ERROR", &[("error", &found), ("hint", &hint)]);
+    let message = condition_message("PARSE_SYNTAX_ERROR", &[("error", &found), ("hint", "")]);
     let before = input.get(..span.start).unwrap_or(input);
     let line = before.matches('\n').count() + 1;
     let position = before.chars().rev().take_while(|c| *c != '\n').count();
-    format!("{message} SQLSTATE: 42601 (line {line}, pos {position})")
+    let reason = match reason {
+        "" => String::new(),
+        reason => format!(": {reason}"),
+    };
+    format!("{message} SQLSTATE: 42601 (line {line}, pos {position}){reason}")
 }
 
 /// What a parser expected: `a, b, or c`.
@@ -185,23 +185,21 @@ mod tests {
 
     #[test]
     fn syntax_errors_name_the_text_and_its_place() {
-        for (sql, start, end) in [
+        for (sql, start) in [
             (
                 "selec 1",
-                "error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near 'selec': \
-                 expected ",
-                ". SQLSTATE: 42601 (line 1, pos 0)",
+                "error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near 'selec'. \
+                 SQLSTATE: 42601 (line 1, pos 0): expected ",
             ),
             (
                 "SELECT 'é',\n  a b c\nFROM t",
-                "error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near 'c': expected ",
-                "(line 2, pos 6)",
+                "error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near 'c'. \
+                 SQLSTATE: 42601 (line 2, pos 6): expected ",
             ),
             (
                 "SELECT (1 +",
-                "error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near end of input: \
-                 expected ",
-                "(line 1, pos 11)",
+                "error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near end of input. \
+                 SQLSTATE: 42601 (line 1, pos 11): expected ",
             ),
         ] {
             let message = parse_one_statement(sql)
@@ -209,7 +207,6 @@ mod tests {
                 .map(|error| error.to_string());
             let message = message.unwrap_or_default();
             assert!(message.starts_with(start), "{message}");
-            assert!(message.ends_with(end), "{message}");
         }
     }
 }

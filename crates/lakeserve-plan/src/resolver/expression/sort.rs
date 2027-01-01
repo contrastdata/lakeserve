@@ -2,8 +2,9 @@ use datafusion_common::{Column, DFSchemaRef};
 use datafusion_expr::{ExprSchemable, expr};
 use lakeserve_common::spec;
 
-use crate::error::{PlanError, PlanResult};
+use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::unresolved::position_out_of_range;
 use crate::resolver::expression::{NamedExpr, check_order};
 use crate::resolver::state::PlanResolverState;
 
@@ -56,19 +57,18 @@ impl PlanResolver<'_> {
                 let schema = Self::local_schema(schema, state);
                 let num_fields = schema.fields().len();
                 let position = match literal {
-                    spec::Literal::Int32 { value: Some(value) } => Some(*value as usize),
-                    spec::Literal::Int64 { value: Some(value) } => Some(*value as usize),
+                    spec::Literal::Int32 { value: Some(value) } => Some(i64::from(*value)),
+                    spec::Literal::Int64 { value: Some(value) } => Some(*value),
                     _ => None,
                 };
                 match position {
-                    Some(position) if position > 0 && position <= num_fields => {
-                        let column = Column::from(schema.qualified_field(position - 1));
-                        NamedExpr::new(vec![position.to_string()], expr::Expr::Column(column))
-                    }
                     Some(position) => {
-                        return Err(PlanError::invalid(format!(
-                            "Cannot resolve column position {position}. Valid positions are 1 to {num_fields}."
-                        )));
+                        let index = usize::try_from(position - 1).ok();
+                        let Some(index) = index.filter(|index| *index < num_fields) else {
+                            return Err(position_out_of_range("ORDER_BY", position, num_fields));
+                        };
+                        let column = Column::from(schema.qualified_field(index));
+                        NamedExpr::new(vec![position.to_string()], expr::Expr::Column(column))
                     }
                     None => {
                         self.resolve_named_expression(*child, &schema, state)

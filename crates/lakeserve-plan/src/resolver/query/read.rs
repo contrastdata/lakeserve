@@ -11,7 +11,7 @@ use datafusion_expr::{
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_catalog::lakehouse::TableAccessPurpose;
 use lakeserve_catalog::manager::CatalogManager;
-use lakeserve_common::error_condition::condition_message;
+use lakeserve_common::error_condition::{condition_message, quoted_name};
 use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
 use lakeserve_common_datafusion::catalog::{LakehouseOperation, TableColumnStatus, TableKind};
@@ -37,6 +37,7 @@ use super::lookahead::Mentions;
 use super::recursion::invalid_recursive_cte;
 use super::sample::SAMPLE_ROUNDING_EPSILON;
 use crate::error::{PlanError, PlanResult};
+use crate::function::argument_count::check_argument_count;
 use crate::function::{get_built_in_table_function, is_built_in_generator_function};
 use crate::resolver::PlanResolver;
 use crate::resolver::inputs::{FileRead, TableRead};
@@ -790,14 +791,16 @@ impl PlanResolver<'_> {
         } else {
             let schema = Arc::new(DFSchema::empty());
             let arguments = self.resolve_expressions(arguments, &schema, state).await?;
+            check_argument_count(&canonical_function_name, arguments.len())?;
             let table_function = match self.ctx.table_function(&canonical_function_name) {
                 Ok(f) => f,
                 _ => match get_built_in_table_function(&canonical_function_name) {
                     Ok(f) => f,
                     _ => {
-                        return Err(PlanError::unsupported(format!(
-                            "unknown table function: {function_name}"
-                        )));
+                        return Err(PlanError::condition(
+                            "UNRESOLVABLE_TABLE_VALUED_FUNCTION",
+                            &[("name", &quoted_name(&[&function_name]))],
+                        ));
                     }
                 },
             };

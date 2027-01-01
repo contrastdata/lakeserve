@@ -5,6 +5,7 @@ use lakeserve_execution::options::LakeserveOptions;
 
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::unresolved::with_column_names;
 use crate::resolver::inputs::{PlanInputs, TableRead};
 use crate::resolver::query::Mentions;
 use crate::resolver::state::PlanResolverState;
@@ -74,7 +75,9 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedPlan> {
         // A view that it reads may nest far deeper than it does.
-        Grown::new(self.resolve_plan_with_room(plan, state)).await
+        Grown::new(self.resolve_plan_with_room(plan, state))
+            .await
+            .map_err(|error| with_column_names(error, state))
     }
 
     async fn resolve_plan_with_room(

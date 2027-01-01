@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use arrow::datatypes::DataType;
 use datafusion::functions::expr_fn;
 use datafusion_common::ScalarValue;
@@ -34,41 +32,36 @@ use crate::function::common::{ScalarFunction, ScalarFunctionInput};
 
 /// Spark's `raise_error(message)`, a `USER_RAISED_EXCEPTION` error with the message.
 fn raise_error(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let message = input.arguments.one()?;
+    Ok(raise(input.arguments.one()?))
+}
+
+fn raise(message: expr::Expr) -> expr::Expr {
     let message = expr_fn::concat(vec![
         lit("[USER_RAISED_EXCEPTION] "),
         expr_fn::coalesce(vec![cast(message, DataType::Utf8), lit("null")]),
     ]);
-    Ok(ScalarUDF::from(RaiseError::new()).call(vec![message]))
+    ScalarUDF::from(RaiseError::new()).call(vec![message])
 }
 
+/// Spark's `assert_true(condition[, message])`: NULL, or an error if the condition is not true.
 fn assert_true(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
-    let ScalarFunctionInput { arguments, .. } = input;
-    let (err_msg, col) = if arguments.len() == 1 {
-        let col = arguments.one()?;
-        (
-            // Need to do this order to avoid the "value used after being moved" error.
-            lit(ScalarValue::Utf8(Some(format!("'{}' is not true!", col)))),
-            col,
-        )
-    } else if arguments.len() == 2 {
-        let (col, err_msg) = arguments.two()?;
-        (err_msg, col)
-    } else {
-        return Err(PlanError::invalid(format!(
-            "assert_true expects at most two arguments, got {}",
-            arguments.len()
-        )));
+    let ScalarFunctionInput {
+        mut arguments,
+        function_context,
+    } = input;
+    let message = match arguments.len() {
+        1 => {
+            let condition = &function_context.argument_display_names[0];
+            lit(format!("'{condition}' is not true!"))
+        }
+        _ => arguments.remove(1),
     };
-
+    let condition = arguments.one()?;
     Ok(expr::Expr::Case(expr::Case {
         expr: None,
         when_then_expr: vec![(
-            Box::new(expr::Expr::Not(Box::new(col.clone()))),
-            Box::new(expr::Expr::ScalarFunction(expr::ScalarFunction {
-                func: Arc::new(ScalarUDF::from(RaiseError::new())),
-                args: vec![err_msg],
-            })),
+            Box::new(expr::Expr::IsNotTrue(Box::new(condition))),
+            Box::new(raise(message)),
         )],
         else_expr: Some(Box::new(lit(ScalarValue::Null))),
     }))

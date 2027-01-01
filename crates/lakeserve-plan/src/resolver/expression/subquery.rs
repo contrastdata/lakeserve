@@ -16,6 +16,16 @@ use crate::resolver::expression::coercion::{Compared, ComparedBy, Comparison};
 use crate::resolver::expression::naming::negated_name;
 use crate::resolver::state::PlanResolverState;
 
+/// The error of `name`, an `IN` of so many values and the columns of a subquery.
+fn in_subquery_length(name: &str, values: usize, columns: usize) -> PlanError {
+    PlanError::analysis(format!(
+        "[DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH] Cannot resolve \"{name}\" due to data \
+         type mismatch: The number of columns in the left hand side of an IN subquery does not match \
+         the number of columns in the output of subquery. Left hand side columns(length: {values}), \
+         right hand side columns(length: {columns})."
+    ))
+}
+
 impl PlanResolver<'_> {
     /// Resolves a subquery of an expression over `schema`, once in an aggregate.
     async fn resolve_subquery_plan(
@@ -76,8 +86,10 @@ impl PlanResolver<'_> {
         // The RHS is not part of the parent expression tree, so timestamp coercion must update
         // both plans before DataFusion analyzes the IN-subquery comparison.
         if subquery.schema().fields().len() != 1 {
-            return Err(PlanError::analysis(
-                "IN subquery must return exactly one column",
+            return Err(in_subquery_length(
+                &name,
+                1,
+                subquery.schema().fields().len(),
             ));
         }
         let column = subquery.schema().columns().one()?;
@@ -114,6 +126,13 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let subquery = self.resolve_subquery_plan(subquery, schema, state).await?;
+        let columns = subquery.schema().fields().len();
+        if columns != 1 {
+            return Err(PlanError::condition(
+                "INVALID_SUBQUERY_EXPRESSION.SCALAR_SUBQUERY_RETURN_MORE_THAN_ONE_OUTPUT_COLUMN",
+                &[("number", &columns.to_string())],
+            ));
+        }
         let name = subquery_name("scalarsubquery", &subquery, state)?;
         let expr = self.scalar_subquery(subquery, state)?;
         Ok(NamedExpr::new(vec![name], expr))
@@ -383,11 +402,11 @@ impl PlanResolver<'_> {
         );
         let subquery_cols = subquery_plan.schema().columns();
         if subquery_cols.len() != outer_refs.len() {
-            return Err(PlanError::invalid(format!(
-                "IN subquery column count mismatch: {} values vs {} subquery columns",
+            return Err(in_subquery_length(
+                &name,
                 outer_refs.len(),
-                subquery_cols.len()
-            )));
+                subquery_cols.len(),
+            ));
         }
         let filter_expr = outer_refs
             .into_iter()

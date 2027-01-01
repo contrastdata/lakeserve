@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use arrow::array::AsArray;
-use arrow::datatypes::Int64Type;
+use arrow::datatypes::{DataType, Int64Type};
 use datafusion::functions_aggregate::count::count_udaf;
-use datafusion_common::ScalarValue;
 use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
+use datafusion_common::{DFSchemaRef, ScalarValue};
 use datafusion_expr::expr::AggregateFunctionParams;
-use datafusion_expr::{Aggregate, Expr, Limit, LogicalPlan, expr, lit};
+use datafusion_expr::{Aggregate, Expr, ExprSchemable, Limit, LogicalPlan, expr, lit};
 use lakeserve_common::spec;
 
 use crate::collect_logical_plan;
@@ -26,13 +26,16 @@ impl PlanResolver<'_> {
             .resolve_query_plan_with_hidden_fields(input, state)
             .await?;
         let skip = if let Some(skip) = skip {
-            Some(self.resolve_expression(skip, input.schema(), state).await?)
+            Some(
+                self.resolve_row_count("offset", skip, input.schema(), state)
+                    .await?,
+            )
         } else {
             None
         };
         let limit = if let Some(limit) = limit {
             Some(
-                self.resolve_expression(limit, input.schema(), state)
+                self.resolve_row_count("limit", limit, input.schema(), state)
                     .await?,
             )
         } else {
@@ -43,6 +46,39 @@ impl PlanResolver<'_> {
             fetch: limit.map(Box::new),
             input: Arc::new(input),
         }))
+    }
+
+    /// The value of the `LIMIT` or `OFFSET` clause `name`, which is the same for all rows.
+    async fn resolve_row_count(
+        &self,
+        name: &str,
+        value: spec::Expr,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<Expr> {
+        let named = self.resolve_named_expression(value, schema, state).await?;
+        let written = format!("\"{}\"", named.name.join(", "));
+        let invalid = |reason: &str, parameters: &[(&str, &str)]| {
+            let mut all = vec![("name", name), ("expr", written.as_str())];
+            all.extend_from_slice(parameters);
+            PlanError::condition(&format!("INVALID_LIMIT_LIKE_EXPRESSION.{reason}"), &all)
+        };
+        let value = named.expr;
+        if value.any_column_refs() {
+            return Err(invalid("IS_UNFOLDABLE", &[]));
+        }
+        let data_type = value.get_type(schema)?;
+        if !data_type.is_integer() && !data_type.is_null() {
+            let data_type = format!("\"{}\"", self.sql_type(&data_type)?);
+            return Err(invalid("DATA_TYPE", &[("dataType", &data_type)]));
+        }
+        if let Expr::Literal(count, _) = &value
+            && let Ok(ScalarValue::Int64(Some(count))) = count.cast_to(&DataType::Int64)
+            && count < 0
+        {
+            return Err(invalid("IS_NEGATIVE", &[("v", &count.to_string())]));
+        }
+        Ok(value)
     }
 
     pub(super) async fn resolve_query_tail(

@@ -16,6 +16,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::attribute::qualifier_matches;
+use crate::resolver::expression::unresolved::unresolved_star;
 use crate::resolver::state::PlanResolverState;
 use crate::resolver::tree::PlanRewriter;
 use crate::resolver::tree::exists::ExistsRewriter;
@@ -606,9 +607,7 @@ impl PlanResolver<'_> {
                         let before = projected.len();
                         expand_outer_wildcard(&qualifier, schema, state, &mut projected)?;
                         if projected.len() == before {
-                            return Err(PlanError::analysis(format!(
-                                "cannot resolve wildcard: {qualifier}.*"
-                            )));
+                            return Err(unresolved_star(&qualifier.to_vec(), schema, state));
                         }
                     }
                 }

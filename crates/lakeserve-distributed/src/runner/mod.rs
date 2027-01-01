@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err};
+use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
@@ -34,6 +34,7 @@ use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::future::{BoxFuture, Either};
 use futures::{StreamExt, TryStreamExt};
+use lakeserve_common_datafusion::error::condition_error;
 use lakeserve_common_datafusion::nesting::{room_to_run, stream_in_room};
 use lakeserve_common_datafusion::session::job::{
     Analyzed, JobAnalysis, JobRunner, Replan, WrittenFile,
@@ -1277,9 +1278,7 @@ async fn scalar_value(mut stream: SendableRecordBatchStream) -> Result<ScalarVal
             continue;
         }
         if value.is_some() || batch.num_rows() > 1 {
-            return exec_err!(
-                "SCALAR_SUBQUERY_TOO_MANY_ROWS: scalar subquery returned more than one row"
-            );
+            return Err(condition_error("SCALAR_SUBQUERY_TOO_MANY_ROWS", &[]));
         }
         value = Some(ScalarValue::try_from_array(batch.column(0), 0)?);
     }

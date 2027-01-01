@@ -10,8 +10,9 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, execute_stream,
 };
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err, internal_err};
+use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
 use futures::{StreamExt, TryStreamExt};
+use lakeserve_common_datafusion::error::condition_error;
 use tokio::sync::OnceCell;
 
 type Evaluated = OnceCell<std::result::Result<(), Arc<DataFusionError>>>;
@@ -169,7 +170,7 @@ async fn scalar_value(mut stream: SendableRecordBatchStream) -> Result<ScalarVal
             continue;
         }
         if value.is_some() || batch.num_rows() > 1 {
-            return exec_err!("Scalar subquery returned more than one row");
+            return Err(condition_error("SCALAR_SUBQUERY_TOO_MANY_ROWS", &[]));
         }
         value = Some(ScalarValue::try_from_array(batch.column(0), 0)?);
     }

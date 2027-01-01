@@ -145,6 +145,15 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   deletes, no longer claim the table's sort order. See
   [Sorted tables](docs/iceberg.md#sorted-tables).
 
+- Statements that Spark refuses are refused when they are planned: functions with a wrong number of
+  arguments, such as `substring('a')`, tables and views with two columns of one name, aggregates in
+  the condition of a join, and numbers that their type does not have, as in `CAST(1 AS
+  DECIMAL(50, 2))`. `assert_true(NULL)` raises the error of a condition that is not true.
+- The errors of about a hundred kinds of wrong statements have the condition, the message and the
+  parameters that Spark gives them: columns missing from `GROUP BY` (`MISSING_AGGREGATION`),
+  aggregates within aggregates, in `WHERE` or in `GROUP BY`, positions out of range, invalid limits,
+  missing fields of structs, subqueries with several columns or rows, unknown settings and wrong
+  values of settings. Many of them named the internal names of columns, such as `#2`.
 - On a cluster, [scan steering](docs/cluster.md#moving-work-as-a-stage-runs) uses a
   worker's measured scan rate to estimate a peer's progress before its first report.
   This helps repeated selective scans keep ranges on workers that cached their filters.

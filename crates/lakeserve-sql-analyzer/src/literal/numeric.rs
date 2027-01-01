@@ -1,3 +1,6 @@
+use std::fmt;
+
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_common::spec;
 use lakeserve_common::spec::{
     ARROW_DECIMAL128_MAX_PRECISION, ARROW_DECIMAL256_MAX_PRECISION, ARROW_DECIMAL256_MAX_SCALE,
@@ -23,31 +26,54 @@ lazy_static! {
     ));
 }
 
+/// A bound of a floating-point type as Spark writes it, such as `1.7976931348623157E+308`.
+fn float_bound(bound: impl Into<f64>) -> String {
+    format!("{:E}", bound.into()).replace('E', "E+")
+}
+
+/// The error of a literal that its type does not have the `value` of.
+fn out_of_range(
+    value: &str,
+    type_name: &str,
+    min: impl fmt::Display,
+    max: impl fmt::Display,
+) -> SqlError {
+    SqlError::SqlParserError(condition_message(
+        "INVALID_NUMERIC_LITERAL_RANGE",
+        &[
+            ("rawStrippedQualifier", value),
+            ("typeName", type_name),
+            ("minValue", &min.to_string()),
+            ("maxValue", &max.to_string()),
+        ],
+    ))
+}
+
 pub fn parse_i8_string(value: &str) -> SqlResult<spec::Literal> {
     let n = value
         .parse::<i8>()
-        .map_err(|_| SqlError::invalid(format!("tinyint: {value}")))?;
+        .map_err(|_| out_of_range(value, "tinyint", i8::MIN, i8::MAX))?;
     Ok(spec::Literal::Int8 { value: Some(n) })
 }
 
 pub fn parse_i16_string(value: &str) -> SqlResult<spec::Literal> {
     let n = value
         .parse::<i16>()
-        .map_err(|_| SqlError::invalid(format!("smallint: {value}")))?;
+        .map_err(|_| out_of_range(value, "smallint", i16::MIN, i16::MAX))?;
     Ok(spec::Literal::Int16 { value: Some(n) })
 }
 
 pub fn parse_i32_string(value: &str) -> SqlResult<spec::Literal> {
     let n = value
         .parse::<i32>()
-        .map_err(|_| SqlError::invalid(format!("int: {value}")))?;
+        .map_err(|_| out_of_range(value, "int", i32::MIN, i32::MAX))?;
     Ok(spec::Literal::Int32 { value: Some(n) })
 }
 
 pub fn parse_i64_string(value: &str) -> SqlResult<spec::Literal> {
     let n = value
         .parse::<i64>()
-        .map_err(|_| SqlError::invalid(format!("bigint: {value}")))?;
+        .map_err(|_| out_of_range(value, "bigint", i64::MIN, i64::MAX))?;
     Ok(spec::Literal::Int64 { value: Some(n) })
 }
 
@@ -56,7 +82,12 @@ pub fn parse_f32_string(value: &str) -> SqlResult<spec::Literal> {
         .parse::<f32>()
         .map_err(|_| SqlError::invalid(format!("float: {value}")))?;
     if n.is_infinite() || n.is_nan() {
-        return Err(SqlError::invalid(format!("out-of-range float: {value}")));
+        return Err(out_of_range(
+            value,
+            "float",
+            float_bound(f32::MIN),
+            float_bound(f32::MAX),
+        ));
     }
     Ok(spec::Literal::Float32 { value: Some(n) })
 }
@@ -66,7 +97,12 @@ pub fn parse_f64_string(value: &str) -> SqlResult<spec::Literal> {
         .parse::<f64>()
         .map_err(|_| SqlError::invalid(format!("double: {value}")))?;
     if n.is_infinite() || n.is_nan() {
-        return Err(SqlError::invalid(format!("out-of-range double: {value}")));
+        return Err(out_of_range(
+            value,
+            "double",
+            float_bound(f64::MIN),
+            float_bound(f64::MAX),
+        ));
     }
     Ok(spec::Literal::Float64 { value: Some(n) })
 }

@@ -4,7 +4,7 @@
       "input": "LOAD DATA INPATH \"path\" INTO TABLE my-tab",
       "exception": "\n[INVALID_IDENTIFIER] The unquoted identifier my-tab is invalid and must be back quoted as: `my-tab`.\nUnquoted identifiers can only contain ASCII letters ('a' - 'z', 'A' - 'Z'), digits ('0' - '9'), and underbar ('_').\nUnquoted identifiers must also not start with a digit.\nDifferent data sources and meta stores may impose additional restrictions on valid identifiers. SQLSTATE: 42602 (line 1, pos 37)\n\n== SQL ==\nLOAD DATA INPATH \"path\" INTO TABLE my-tab\n-------------------------------------^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near '-': expected '.', 'PARTITION', ';', or end of input. SQLSTATE: 42601 (line 1, pos 37)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near '-'. SQLSTATE: 42601 (line 1, pos 37): expected '.', 'PARTITION', ';', or end of input"
       }
     }
   ]

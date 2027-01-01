@@ -7,6 +7,7 @@ use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result as DataFusionResult, ScalarValue,
+    field_not_found,
 };
 use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::expr_rewriter::{normalize_col, strip_outer_reference};
@@ -38,6 +39,7 @@ use lakeserve_logical_plan::spark_partition_id::SparkPartitionIdNode;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::unresolved::position_out_of_range;
 use crate::resolver::expression::{NamedExpr, check_grouping_key};
 use crate::resolver::state::{AggregateState, PlanResolverState};
 use crate::resolver::tree::exists::ExistsRewriter;
@@ -475,12 +477,7 @@ impl PlanResolver<'_> {
                 .ok()
                 .and_then(|position| projections.get(position.checked_sub(1)?))
                 .map(Some)
-                .ok_or_else(|| {
-                    PlanError::invalid(format!(
-                        "Cannot resolve column position {position}. Valid positions are 1 to {}.",
-                        projections.len()
-                    ))
-                })
+                .ok_or_else(|| position_out_of_range("GROUP_BY", position, projections.len()))
         };
         exprs
             .into_iter()
@@ -602,9 +599,7 @@ impl PlanResolver<'_> {
                 continue;
             }
             if !find_aggregate_exprs(std::slice::from_ref(&named.expr)).is_empty() {
-                return Err(PlanError::analysis(
-                    "aggregate functions are not allowed in GROUP BY",
-                ));
+                return Err(aggregate_in_group_by(named));
             }
             let value = Expr::Column(column.clone());
             replacements.push((named.expr.clone(), value.clone()));
@@ -717,6 +712,11 @@ impl PlanResolver<'_> {
             listed,
             in_output,
         } = grouping;
+        for named in &grouping {
+            if !find_aggregate_exprs(std::slice::from_ref(&named.expr)).is_empty() {
+                return Err(aggregate_in_group_by(named));
+            }
+        }
         let group_exprs = grouping.iter().map(|x| x.expr.clone()).collect::<Vec<_>>();
         let has_grouping_set = Self::has_grouping_set(&group_exprs);
         let grouped = Self::distinct_grouping_expressions_from_exprs(&group_exprs);
@@ -784,6 +784,10 @@ impl PlanResolver<'_> {
             input.schema(),
         )?);
         let aggregate_exprs = find_aggregate_exprs(&aggregate_candidates);
+        for aggregate in &aggregate_exprs {
+            check_aggregate_arguments(aggregate)?;
+        }
+        let without_keys = group_exprs.is_empty();
         let (mut named_aggregate_exprs, renamed) =
             Self::name_aggregates_apart(&aggregate_exprs, state);
         if group_exprs.is_empty() && named_aggregate_exprs.is_empty() {
@@ -853,6 +857,7 @@ impl PlanResolver<'_> {
                 let expr = Self::rename_aggregates(expr, &renamed)?;
                 let expr = Self::rebase_expression(expr, &aggregate_or_grouping_exprs, &plan)?;
                 let expr = Self::rebase_outer_aggregates(expr, &renamed, &plan)?;
+                check_grouped(&expr, plan.schema(), &lateral_columns, without_keys, state)?;
                 Ok(NamedExpr {
                     name,
                     expr,
@@ -873,6 +878,11 @@ impl PlanResolver<'_> {
                 let having = Self::rename_aggregates(having.one()?, &renamed)?;
                 let having = Self::rebase_expression(having, &aggregate_or_grouping_exprs, &plan)?;
                 let having = Self::rebase_outer_aggregates(having, &renamed, &plan)?;
+                for column in having.column_refs() {
+                    if !plan.schema().has_column(column) {
+                        return Err(ungrouped_column(column, plan.schema()));
+                    }
+                }
                 LogicalPlanBuilder::from(plan).having(having)?.build()?
             }
             None => plan,
@@ -2093,8 +2103,76 @@ fn computes_aggregates(node: &LogicalPlan) -> bool {
     matches!(node, LogicalPlan::Aggregate(_) | LogicalPlan::Window(_))
 }
 
+/// The error of a `GROUP BY` expression with an aggregate function.
+fn aggregate_in_group_by(named: &NamedExpr) -> PlanError {
+    PlanError::condition("GROUP_BY_AGGREGATE", &[("sqlExpr", &named.name.join(", "))])
+}
+
+/// Checks that the arguments of `aggregate` have a value for each row of its group.
+fn check_aggregate_arguments(aggregate: &Expr) -> PlanResult<()> {
+    let mut checked = Ok(());
+    aggregate.apply_children(|argument| {
+        argument.apply(|expr| {
+            let error = match expr {
+                Expr::AggregateFunction(_) if !is_outer_aggregate(expr) => {
+                    PlanError::condition("NESTED_AGGREGATE_FUNCTION", &[])
+                }
+                Expr::WindowFunction(_) => PlanError::analysis(
+                    "It is not allowed to use a window function inside an aggregate function. \
+                     Please use the inner window function in a sub-query.",
+                ),
+                _ => return Ok(TreeNodeRecursion::Continue),
+            };
+            checked = Err(error);
+            Ok(TreeNodeRecursion::Stop)
+        })
+    })?;
+    checked
+}
+
+/// Checks that `expr` of a select list reads only what its groups have one value of: the columns of
+/// `grouped`, the output of the aggregation, and those of `aliases` in the same list.
+fn check_grouped(
+    expr: &Expr,
+    grouped: &DFSchema,
+    aliases: &[Column],
+    without_keys: bool,
+    state: &PlanResolverState,
+) -> PlanResult<()> {
+    let columns = expr.column_refs();
+    let mut other = columns
+        .into_iter()
+        .filter(|column| !grouped.has_column(column) && !aliases.contains(column))
+        .collect::<Vec<_>>();
+    other.sort_unstable();
+    let Some(column) = other.first() else {
+        return Ok(());
+    };
+    if without_keys {
+        return Err(PlanError::condition("MISSING_GROUP_BY", &[]));
+    }
+    let name = state.get_field_info(column.name())?.name();
+    Err(PlanError::condition(
+        "MISSING_AGGREGATION",
+        &[
+            ("expression", &format!("\"{name}\"")),
+            ("expressionAnyValue", &format!("\"any_value({name})\"")),
+        ],
+    ))
+}
+
+/// The error of a `column` in a clause after `GROUP BY` that `grouped`, the output of the
+/// aggregation, does not have.
+pub(super) fn ungrouped_column(column: &Column, grouped: &DFSchema) -> PlanError {
+    PlanError::from(field_not_found(
+        column.relation.clone(),
+        column.name(),
+        grouped,
+    ))
+}
+
 /// Whether `expr` aggregates rows of an outer query only.
-fn is_outer_aggregate(expr: &Expr) -> bool {
+pub(super) fn is_outer_aggregate(expr: &Expr) -> bool {
     matches!(expr, Expr::AggregateFunction(_)) && expr.contains_outer() && !expr.any_column_refs()
 }
 

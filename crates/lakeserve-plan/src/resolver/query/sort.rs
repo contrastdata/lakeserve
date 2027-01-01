@@ -17,7 +17,7 @@ use lakeserve_logical_plan::sort::SortWithinPartitionsNode;
 use crate::error::PlanResult;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::check_order;
-use crate::resolver::query::aggregate::GroupingColumns;
+use crate::resolver::query::aggregate::{GroupingColumns, ungrouped_column};
 use crate::resolver::state::PlanResolverState;
 
 /// Spark sorts its binary-to-string cast by the original UTF8String bytes,
@@ -381,6 +381,7 @@ impl PlanResolver<'_> {
                 input,
                 group_expr,
                 aggr_expr,
+                schema,
                 ..
             } = aggregate;
             let base = group_expr
@@ -390,7 +391,15 @@ impl PlanResolver<'_> {
                 .collect::<Vec<_>>();
             sorts
                 .into_iter()
-                .map(|x| Self::rebase_sort(x, &base, input.as_ref()))
+                .map(|x| {
+                    let sort = Self::rebase_sort(x, &base, input.as_ref())?;
+                    for column in sort.expr.column_refs() {
+                        if input.schema().has_column(column) && !schema.has_column(column) {
+                            return Err(ungrouped_column(column, schema));
+                        }
+                    }
+                    Ok(sort)
+                })
                 .collect::<PlanResult<Vec<_>>>()
         } else {
             Ok(sorts)

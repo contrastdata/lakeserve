@@ -7,6 +7,7 @@ use datafusion_expr::registry::FunctionRegistry;
 use datafusion_expr::{Expr, ExprSchemable, and, cast, expr, or};
 use datafusion_functions::core::getfield::GetFieldFunc;
 use lakeserve_catalog::manager::CatalogManager;
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::session::plan::PlanService;
@@ -17,13 +18,14 @@ use lakeserve_function::scalar::spark_cast::SparkCastMode;
 use lakeserve_function::scalar::vector::norm::VectorNorm;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::argument_count::check_argument_count;
 use crate::function::common::{
     AggFunction, AggFunctionBuilder, AggFunctionInput, FunctionContextInput, ScalarFunctionInput,
 };
 use crate::function::signature::arrange_named_arguments;
 use crate::function::{
     cast_function_type, get_built_in_aggregate_function, get_built_in_function,
-    is_higher_order_function, unknown_function_error,
+    is_higher_order_function, is_window_only_function, unknown_function_error,
 };
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
@@ -123,6 +125,18 @@ impl PlanResolver<'_> {
 
         let canonical_function_name = function_name.to_ascii_lowercase();
         let arguments = arrange_named_arguments(&canonical_function_name, positional, named)?;
+        // A function registered with the catalog manager takes precedence over a built-in
+        // function of the same name. Registering functions belongs to Python UDF support, which
+        // is a work in progress and not reachable from any public API (see
+        // `lakeserve_common::unsupported`), so only internal callers register them.
+        let registered = catalog_manager.get_function(&canonical_function_name)?;
+        // A star stands for any number of arguments.
+        let has_star = arguments
+            .iter()
+            .any(|argument| matches!(argument, spec::Expr::UnresolvedStar { .. }));
+        if registered.is_none() && !has_star {
+            check_argument_count(&canonical_function_name, arguments.len())?;
+        }
         // For functions that accept a date-part keyword as the first argument
         // (e.g., DATEDIFF(DAY, start, end)), convert the unresolved attribute
         // to a string literal before resolution.
@@ -159,13 +173,11 @@ impl PlanResolver<'_> {
             .await?
         };
 
+        if registered.is_none() && has_star && canonical_function_name != "count" {
+            check_argument_count(&canonical_function_name, arguments.len())?;
+        }
         let has_lambda_argument = arguments.iter().any(|x| matches!(x, expr::Expr::Lambda(_)));
 
-        // A function registered with the catalog manager takes precedence over a built-in
-        // function of the same name. Registering functions belongs to Python UDF support, which
-        // is a work in progress and not reachable from any public API (see
-        // `lakeserve_common::unsupported`), so only internal callers register them.
-        let registered = catalog_manager.get_function(&canonical_function_name)?;
         if registered.is_none()
             && let Some(cast_to_type) = cast_function_type(&canonical_function_name)
         {
@@ -196,8 +208,20 @@ impl PlanResolver<'_> {
             _ => {
                 match get_built_in_function(&canonical_function_name) {
                     Ok(func) => {
-                        if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
-                            return Err(PlanError::invalid("invalid scalar function clause"));
+                        let clauses = [
+                            ("DISTINCT", is_distinct),
+                            ("FILTER CLAUSE", filter.is_some()),
+                            ("IGNORE NULLS", ignore_nulls.is_some()),
+                            ("WITHIN GROUP (ORDER BY ...)", order_by.is_some()),
+                        ];
+                        if let Some((clause, _)) = clauses.iter().find(|(_, used)| *used) {
+                            return Err(PlanError::condition(
+                                "INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX",
+                                &[
+                                    ("prettyName", &quoted_name(&[&canonical_function_name])),
+                                    ("syntax", clause),
+                                ],
+                            ));
                         }
                         // A TIMESTAMP is an instant that Spark's functions read in the session
                         // time zone, wherever it comes from: a table column labelled UTC takes
@@ -287,7 +311,9 @@ impl PlanResolver<'_> {
                             func(input)?
                         }
                         _ => {
-                            return Err(unknown_function_error(&function_name));
+                            return Err(
+                                self.unknown_function(&function_name, &argument_display_names)?
+                            );
                         }
                     },
                 }
@@ -365,6 +391,22 @@ impl PlanResolver<'_> {
             None => NamedExpr::new(vec![name], func),
         };
         call.with_metadata(metadata).with_interval_units(schema)
+    }
+
+    /// The error of the call of a function `name` that neither takes its rows one by one nor
+    /// aggregates them.
+    fn unknown_function(&self, name: &str, arguments: &[String]) -> PlanResult<PlanError> {
+        if is_window_only_function(&name.to_ascii_lowercase()) {
+            let call = format!("\"{name}({})\"", arguments.join(", "));
+            return Ok(PlanError::condition(
+                "WINDOW_FUNCTION_WITHOUT_OVER_CLAUSE",
+                &[("funcName", &call)],
+            ));
+        }
+        let manager = self.ctx.extension::<CatalogManager>()?;
+        let mut schema = vec![manager.default_catalog()?.to_string()];
+        schema.extend(Vec::<String>::from(manager.default_database()?));
+        Ok(unknown_function_error(name, Some(&quoted_name(&schema))))
     }
 
     /// A built-in aggregate function, or else one that the server registered in the session.

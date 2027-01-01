@@ -144,7 +144,14 @@ impl TimestampParser {
         match self.parse_unformatted(value) {
             Ok(value) => Ok(Some(value)),
             Err(_error) if safe => Ok(None),
-            Err(error) => Err(error),
+            Err(_error) => {
+                let timezone = match self {
+                    TimestampParser::Ltz { .. } => Some("UTC".into()),
+                    TimestampParser::Ntz => None,
+                };
+                let target = DataType::Timestamp(TimeUnit::Microsecond, timezone);
+                Err(invalid_input(value, &target))
+            }
         }
     }
 

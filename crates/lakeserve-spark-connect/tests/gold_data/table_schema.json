@@ -45,7 +45,7 @@
       "input": "a",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near end of input. SQLSTATE: 42601 (line 1, pos 1)\n\n== SQL ==\na\n-^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near '>': expected ':', or data type. SQLSTATE: 42601 (line 1, pos 8)"
+        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near '>'. SQLSTATE: 42601 (line 1, pos 8): expected ':', or data type"
       }
     },
     {
@@ -67,28 +67,28 @@
       "input": "a INT b long",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near 'b'. SQLSTATE: 42601 (line 1, pos 6)\n\n== SQL ==\na INT b long\n------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near 'b': expected 'NOT', 'COMMENT', ',', or '>'. SQLSTATE: 42601 (line 1, pos 13)"
+        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near 'b'. SQLSTATE: 42601 (line 1, pos 13): expected 'NOT', 'COMMENT', ',', or '>'"
       }
     },
     {
       "input": "a INT, b long, c int,",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near end of input. SQLSTATE: 42601 (line 1, pos 21)\n\n== SQL ==\na INT, b long, c int,\n---------------------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near '>': expected identifier. SQLSTATE: 42601 (line 1, pos 28)"
+        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near '>'. SQLSTATE: 42601 (line 1, pos 28): expected identifier"
       }
     },
     {
       "input": "a INT, b long,,",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near ','. SQLSTATE: 42601 (line 1, pos 14)\n\n== SQL ==\na INT, b long,,\n--------------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near ',': expected identifier. SQLSTATE: 42601 (line 1, pos 21)"
+        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near ','. SQLSTATE: 42601 (line 1, pos 21): expected identifier"
       }
     },
     {
       "input": "a INT,, b long",
       "exception": "\n[PARSE_SYNTAX_ERROR] Syntax error at or near ','. SQLSTATE: 42601 (line 1, pos 6)\n\n== SQL ==\na INT,, b long\n------^^^\n",
       "output": {
-        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near ',': expected identifier. SQLSTATE: 42601 (line 1, pos 13)"
+        "failure": "parse error: error in SQL parser: [PARSE_SYNTAX_ERROR] Syntax error at or near ','. SQLSTATE: 42601 (line 1, pos 13): expected identifier"
       }
     },
     {

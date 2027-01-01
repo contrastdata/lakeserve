@@ -4,8 +4,15 @@ use std::fmt::Formatter;
 
 use datafusion::arrow::error::ArrowError;
 use datafusion_common::DataFusionError;
+use lakeserve_common::error_condition::condition_message;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// The error of Spark's condition `name`, whose text has `parameters`, found as a query runs: see
+/// [`condition_message`].
+pub fn condition_error(name: &str, parameters: &[(&str, &str)]) -> DataFusionError {
+    DataFusionError::Execution(condition_message(name, parameters))
+}
 
 /// An error with a cause received from a remote worker.
 #[derive(Debug, Clone, Error)]

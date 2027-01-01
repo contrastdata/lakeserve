@@ -3,10 +3,11 @@ use std::sync::Arc;
 use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::cast::{as_int64_array, as_struct_array};
-use datafusion_common::{Result, exec_err, internal_err};
+use datafusion_common::{Result, internal_err};
 use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
+use lakeserve_common_datafusion::error::condition_error;
 
 use crate::functions_nested_utils::make_scalar_function;
 
@@ -69,9 +70,7 @@ impl ScalarUDFImpl for ScalarSubqueryResult {
             let counts = as_int64_array(result.column(1))?;
             for index in 0..result.len() {
                 if result.is_valid(index) && counts.is_valid(index) && counts.value(index) > 1 {
-                    return exec_err!(
-                        "SCALAR_SUBQUERY_TOO_MANY_ROWS: scalar subquery returned more than one row"
-                    );
+                    return Err(condition_error("SCALAR_SUBQUERY_TOO_MANY_ROWS", &[]));
                 }
             }
             // A missing correlated row nulls the parent struct. Propagate that

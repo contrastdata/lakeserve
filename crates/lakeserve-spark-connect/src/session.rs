@@ -548,7 +548,7 @@ mod tests {
         assert!(!session.plan_config()?.ansi_mode);
         let refused = set(&session, key, "maybe");
         assert!(
-            matches!(&refused, Err(e) if e.to_string().contains("should be boolean, but was maybe")),
+            matches!(&refused, Err(e) if e.to_string().contains("[INVALID_CONF_VALUE.TYPE_MISMATCH]")),
             "{refused:?}"
         );
         assert_eq!(session.get_config(key)?.as_deref(), Some("false"));

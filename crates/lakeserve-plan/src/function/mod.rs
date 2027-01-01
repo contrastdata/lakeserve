@@ -6,7 +6,7 @@ use datafusion::arrow::array::timezone::Tz;
 use datafusion::catalog::TableFunction;
 use datafusion_common::utils::expr::COUNT_STAR_EXPANSION;
 use datafusion_expr::expr::Expr;
-use lakeserve_common::error_condition::{condition_message, quoted_name};
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common_datafusion::catalog::FunctionStatus;
 use lazy_static::lazy_static;
 
@@ -14,6 +14,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::function::common::ScalarFunction;
 
 mod aggregate;
+pub(crate) mod argument_count;
 pub(crate) mod common;
 pub(crate) mod datetime_utils;
 mod generator;
@@ -30,7 +31,9 @@ pub(crate) use scalar::{
     array_item, array_item_type, cast_function_type, get_lambda_parameters,
     is_higher_order_function,
 };
-pub(crate) use window::{filter_window_aggregate, get_built_in_window_function};
+pub(crate) use window::{
+    filter_window_aggregate, get_built_in_window_function, is_window_only_function,
+};
 
 lazy_static! {
     pub static ref BUILT_IN_SCALAR_FUNCTIONS: HashMap<&'static str, ScalarFunction> =
@@ -66,20 +69,24 @@ const UNSUPPORTED_SPARK_FUNCTION_NAMES: &[&str] = &[
     "try_reflect",
 ];
 
-/// The error for a call of `name`, a function that is not built in.
-pub(crate) fn unknown_function_error(name: &str) -> PlanError {
+/// Where Spark looks for functions before the current schema.
+const FUNCTION_SEARCH_PATH: [&str; 2] = ["`system`.`builtin`", "`system`.`session`"];
+
+/// The error for a call of `name`, a function that is not built in, nor in `schema` if given.
+pub(crate) fn unknown_function_error(name: &str, schema: Option<&str>) -> PlanError {
     let canonical_name = name.to_ascii_lowercase();
     if UNSUPPORTED_SPARK_FUNCTION_NAMES.contains(&canonical_name.as_str()) {
         PlanError::unsupported(format!("function `{canonical_name}`"))
     } else {
-        let name = quoted_name(&[name]);
-        PlanError::analysis(condition_message(
+        let path = FUNCTION_SEARCH_PATH.into_iter().chain(schema);
+        let path = path.collect::<Vec<_>>().join(", ");
+        PlanError::condition(
             "UNRESOLVED_ROUTINE",
             &[
-                ("routineName", &name),
-                ("searchPath", "[`system`.`builtin`, `system`.`session`]"),
+                ("routineName", &quoted_name(&[name])),
+                ("searchPath", &format!("[{path}]")),
             ],
-        ))
+        )
     }
 }
 
@@ -87,7 +94,7 @@ pub fn get_built_in_function(name: &str) -> PlanResult<ScalarFunction> {
     Ok(BUILT_IN_SCALAR_FUNCTIONS
         .get(name)
         .or_else(|| BUILT_IN_GENERATOR_FUNCTIONS.get(name))
-        .ok_or_else(|| unknown_function_error(name))?
+        .ok_or_else(|| unknown_function_error(name, None))?
         .clone())
 }
 
@@ -193,16 +200,16 @@ mod tests {
             assert!(get_built_in_aggregate_function(name).is_err(), "{name}");
             assert!(get_built_in_window_function(name).is_err(), "{name}");
             assert_eq!(
-                unknown_function_error(name).to_string(),
+                unknown_function_error(name, None).to_string(),
                 format!("not supported: function `{name}`")
             );
         }
         assert_eq!(
-            unknown_function_error("REFLECT").to_string(),
+            unknown_function_error("REFLECT", None).to_string(),
             "not supported: function `reflect`"
         );
         assert_eq!(
-            unknown_function_error("no_such_function").to_string(),
+            unknown_function_error("no_such_function", None).to_string(),
             "analysis error: [UNRESOLVED_ROUTINE] Cannot resolve routine `no_such_function` on \
              search path [`system`.`builtin`, `system`.`session`]."
         );

@@ -89,10 +89,7 @@ fn check_time_zone(variable: &str, value: &str) -> SparkResult<()> {
         its time zone, as Spark does",
         value.chars().take(64).collect::<String>()
     );
-    Err(SparkError::invalid(format!(
-        "[INVALID_CONF_VALUE.TIME_ZONE] The value '{value}' in the config \"{variable}\" \
-        is invalid. Cannot resolve the given timezone. SQLSTATE: 22022"
-    )))
+    Err(SparkError::setting(variable, value, "TIME_ZONE", &[]))
 }
 
 pub(crate) async fn handle_sql_config(
@@ -343,7 +340,7 @@ pub(crate) fn handle_config_get(
             let value = if is_native_option(ctx, &key) {
                 native
                     .get(&key)
-                    .ok_or_else(|| SparkError::invalid(format!("configuration not found: {key}")))?
+                    .ok_or_else(|| SparkError::unknown_setting(&key))?
             } else {
                 spark.get_config(&key)?
             };
@@ -960,7 +957,7 @@ mod tests {
         let refused = handle_sql_config(&ctx, &set).await;
         assert!(
             matches!(&refused, Err(e) if e.to_string().contains(
-                "spark.sql.ansi.enabled should be boolean, but was maybe"
+                "[INVALID_CONF_VALUE.TYPE_MISMATCH]"
             )),
             "{refused:?}"
         );

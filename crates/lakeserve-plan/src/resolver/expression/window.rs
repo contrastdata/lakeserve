@@ -12,6 +12,7 @@ use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_function::scalar::normalize_float_keys::NormalizeFloatKeys;
 
 use crate::error::{PlanError, PlanResult};
+use crate::function::argument_count::check_argument_count;
 use crate::function::common::{FunctionContextInput, WinFunctionInput, evaluate_constant};
 use crate::function::{
     filter_window_aggregate, get_built_in_aggregate_function, get_built_in_window_function,
@@ -129,6 +130,7 @@ impl PlanResolver<'_> {
                     return Err(PlanError::todo("named window function arguments"));
                 }
                 let canonical_function_name = function_name.to_ascii_lowercase();
+                check_argument_count(&canonical_function_name, arguments.len())?;
                 let (arguments, within_group) = Self::convert_mode_within_group(
                     &canonical_function_name,
                     arguments,

@@ -1,12 +1,30 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion_common::{Column, DFSchemaRef, TableReference};
+use lakeserve_common::error_condition::quoted_name;
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::utils::items::ItemTaker;
 
 use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
+use crate::resolver::expression::unresolved::unresolved_column;
 use crate::resolver::state::PlanResolverState;
+
+/// Checks that no two of the `names` of columns are the same.
+pub(super) fn check_distinct(names: impl IntoIterator<Item = String>) -> PlanResult<()> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if seen.contains(&name) {
+            return Err(PlanError::condition(
+                "COLUMN_ALREADY_EXISTS",
+                &[("columnName", &quoted_name(&[name]))],
+            ));
+        }
+        seen.insert(name);
+    }
+    Ok(())
+}
 
 impl PlanResolver<'_> {
     pub(super) fn resolve_table_reference(
@@ -73,6 +91,14 @@ impl PlanResolver<'_> {
         }
     }
 
+    /// Checks that no two columns of a new table have the same name.
+    pub(super) fn check_distinct_columns<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> PlanResult<()> {
+        check_distinct(names.into_iter().map(|name| self.merge_name_key(name)))
+    }
+
     pub(super) fn resolve_one_column(
         &self,
         schema: &DFSchemaRef,
@@ -82,9 +108,8 @@ impl PlanResolver<'_> {
         if let Some(column) = self.resolve_optional_column(schema, name, None, state)? {
             Ok(column)
         } else {
-            Err(PlanError::AnalysisError(format!(
-                "[UNRESOLVED_COLUMN] Cannot find column {name}"
-            )))
+            let name = spec::ObjectName::bare(name);
+            Err(unresolved_column(&name, schema, state))
         }
     }
 

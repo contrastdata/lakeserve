@@ -89,7 +89,7 @@
       "input": "a ilike all()",
       "exception": "\nExpected something between '(' and ')'..\n== SQL (line 1, position 3) ==\na ilike all()\n  ^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')': expected query, identifier, or expression. SQLSTATE: 42601 (line 1, pos 12)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')'. SQLSTATE: 42601 (line 1, pos 12): expected query, identifier, or expression"
       }
     },
     {
@@ -181,7 +181,7 @@
       "input": "a ilike any()",
       "exception": "\nExpected something between '(' and ')'..\n== SQL (line 1, position 3) ==\na ilike any()\n  ^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')': expected query, identifier, or expression. SQLSTATE: 42601 (line 1, pos 12)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')'. SQLSTATE: 42601 (line 1, pos 12): expected query, identifier, or expression"
       }
     },
     {
@@ -273,7 +273,7 @@
       "input": "a ilike some()",
       "exception": "\nExpected something between '(' and ')'..\n== SQL (line 1, position 3) ==\na ilike some()\n  ^^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')': expected query, identifier, or expression. SQLSTATE: 42601 (line 1, pos 13)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')'. SQLSTATE: 42601 (line 1, pos 13): expected query, identifier, or expression"
       }
     },
     {
@@ -504,7 +504,7 @@
       "input": "a like all()",
       "exception": "\nExpected something between '(' and ')'..\n== SQL (line 1, position 3) ==\na like all()\n  ^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')': expected query, identifier, or expression. SQLSTATE: 42601 (line 1, pos 11)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')'. SQLSTATE: 42601 (line 1, pos 11): expected query, identifier, or expression"
       }
     },
     {
@@ -596,7 +596,7 @@
       "input": "a like any()",
       "exception": "\nExpected something between '(' and ')'..\n== SQL (line 1, position 3) ==\na like any()\n  ^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')': expected query, identifier, or expression. SQLSTATE: 42601 (line 1, pos 11)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')'. SQLSTATE: 42601 (line 1, pos 11): expected query, identifier, or expression"
       }
     },
     {
@@ -688,7 +688,7 @@
       "input": "a like some()",
       "exception": "\nExpected something between '(' and ')'..\n== SQL (line 1, position 3) ==\na like some()\n  ^^^^^^^^^^^\n",
       "output": {
-        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')': expected query, identifier, or expression. SQLSTATE: 42601 (line 1, pos 12)"
+        "failure": "parse error: [PARSE_SYNTAX_ERROR] Syntax error at or near ')'. SQLSTATE: 42601 (line 1, pos 12): expected query, identifier, or expression"
       }
     },
     {

@@ -2,6 +2,7 @@ use datafusion::arrow::error::ArrowError;
 use datafusion::common::DataFusionError;
 use lakeserve_catalog::error::CatalogError;
 use lakeserve_common::error::CommonError;
+use lakeserve_common::error_condition::condition_message;
 use lakeserve_sql_analyzer::error::SqlError;
 use thiserror::Error;
 
@@ -70,6 +71,12 @@ impl PlanError {
 
     pub fn analysis(message: impl Into<String>) -> Self {
         PlanError::AnalysisError(message.into())
+    }
+
+    /// The error of Spark's condition `name`, whose text has `parameters`: see
+    /// [`condition_message`].
+    pub fn condition(name: &str, parameters: &[(&str, &str)]) -> Self {
+        PlanError::AnalysisError(condition_message(name, parameters))
     }
 }
 

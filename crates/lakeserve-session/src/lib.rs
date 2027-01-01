@@ -69,6 +69,7 @@ mod tests {
     mod dates_and_numbers;
     mod datetime_operands;
     mod empty_inputs;
+    mod error_conditions;
     mod execute_immediate;
     mod expire_snapshots;
     mod file_counts;
