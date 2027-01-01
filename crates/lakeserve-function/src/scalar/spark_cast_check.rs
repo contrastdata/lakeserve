@@ -3,6 +3,7 @@
 
 use datafusion::arrow::datatypes::{DataType, Field, IntervalUnit, TimeUnit};
 use lakeserve_common_datafusion::type_name::spark_sql_type;
+use lakeserve_common_datafusion::variant::is_variant_storage_field;
 
 use crate::scalar::spark_cast::SparkCastMode;
 use crate::scalar::spark_numeric_cast::decimal_cast_can_overflow;
@@ -92,6 +93,12 @@ fn can_cast(from: &Field, to: &Field, mode: SparkCastMode) -> bool {
         SparkCastMode::Fail => mode,
         SparkCastMode::Null | SparkCastMode::Legacy => SparkCastMode::Legacy,
     };
+    if is_variant_storage_field(to) {
+        return from.data_type().is_null() || can_be_variant(from, false);
+    }
+    if is_variant_storage_field(from) {
+        return can_be_variant(to, true);
+    }
     match (from.data_type(), to.data_type()) {
         (from, to) if from == to || from.is_null() => true,
         (_, to) if to.is_string() => true,
@@ -120,6 +127,39 @@ fn can_cast(from: &Field, to: &Field, mode: SparkCastMode) -> bool {
         }
         (from_type, to_type) if from_type.is_nested() || to_type.is_nested() => false,
         _ => can_cast_plain(Kind::of(from), Kind::of(to), mode),
+    }
+}
+
+/// Whether a VARIANT can have the values of a type. CAST does not turn a struct or a map into one,
+/// for which there is `to_variant_object`.
+pub(crate) fn can_be_variant(field: &Field, with_objects: bool) -> bool {
+    use DataType::{FixedSizeList, LargeList, List, Map, Struct};
+    if is_variant_storage_field(field) {
+        return true;
+    }
+    match field.data_type() {
+        List(item) | LargeList(item) | FixedSizeList(item, _) => can_be_variant(item, with_objects),
+        Struct(fields) => {
+            with_objects
+                && fields
+                    .iter()
+                    .all(|field| can_be_variant(field, with_objects))
+        }
+        Map(entries, _) => match entries.data_type() {
+            Struct(entry) => match &entry[..] {
+                [key, value] => {
+                    with_objects
+                        && Kind::of(key) == Kind::String
+                        && can_be_variant(value, with_objects)
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => !matches!(
+            Kind::of(field),
+            Kind::Null | Kind::DayTime | Kind::YearMonth | Kind::Calendar
+        ),
     }
 }
 

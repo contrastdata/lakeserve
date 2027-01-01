@@ -196,6 +196,7 @@ mod tests {
     mod variant_casts;
 
     mod unordered_types;
+    mod variant_values;
     mod variant_writes;
     mod view_subquery;
     mod window_filters;

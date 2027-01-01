@@ -8,5 +8,6 @@ pub mod spark_to_variant_object;
 pub mod spark_variant_explode;
 pub mod spark_variant_get;
 pub mod spark_variant_to_json;
+mod to_variant;
 pub mod utils;
 mod variant_cast;

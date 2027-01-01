@@ -1,47 +1,22 @@
-use std::sync::Arc;
-
-use arrow::array::{ArrayRef, StructArray};
-use arrow_schema::{DataType, Field, Fields};
-use datafusion::common::{exec_datafusion_err, exec_err};
+use arrow_schema::{DataType, FieldRef};
 use datafusion::error::Result;
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use datafusion::scalar::ScalarValue;
-use lakeserve_common_datafusion::variant::{VARIANT_VALUE_FIELD_NAME, variant_metadata_field};
-use parquet_variant_compute::{VariantType, cast_to_variant};
+use datafusion_common::plan_err;
+use datafusion_common::utils::take_function_args;
+use lakeserve_common::error_condition::condition_message;
+use lakeserve_common_datafusion::type_name::spark_sql_type;
+use lakeserve_common_datafusion::variant::is_variant_storage_field;
 
-use crate::error::{invalid_arg_count_exec_err, unsupported_data_type_exec_err};
-use crate::scalar::variant::spark_parse_json::convert_variant_binaryview_to_binary;
+use super::to_variant::{to_variant, variant_field};
+use crate::scalar::spark_cast_check::can_be_variant;
 
-/// Recursively checks if a DataType contains Null (VOID) anywhere.
-fn contains_void_type(dt: &DataType) -> bool {
-    match dt {
-        DataType::Null => true,
-        DataType::List(f) | DataType::LargeList(f) => contains_void_type(f.data_type()),
-        DataType::Map(f, _) => {
-            if let DataType::Struct(fields) = f.data_type() {
-                fields
-                    .iter()
-                    .any(|field| contains_void_type(field.data_type()))
-            } else {
-                false
-            }
-        }
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|field| contains_void_type(field.data_type())),
-        _ => false,
-    }
-}
-
-/// Converts a complex type (struct, array, or map) into a Variant.
+/// Converts a struct, an array or a map into a VARIANT.
 ///
 /// `to_variant_object(named_struct('a', 1, 'b', 'hello'))` → variant containing `{"a":1,"b":"hello"}`
 /// `to_variant_object(array(1, 2, 3))` → variant containing `[1,2,3]`
 /// `to_variant_object(map('x', 1))` → variant containing `{"x":1}`
-///
-/// Rejects primitive types (int, string, etc.): only complex/container types are accepted.
 ///
 /// <https://spark.apache.org/docs/latest/api/sql/index.html#to_variant_object>
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -73,105 +48,32 @@ impl ScalarUDFImpl for SparkToVariantObjectUdf {
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Struct(Fields::from(vec![
-            Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, false),
-            variant_metadata_field(DataType::Binary, false),
-        ])))
+        Ok(variant_field(self.name()).data_type().clone())
     }
 
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
-        let data_type = self.return_type(
-            args.arg_fields
-                .iter()
-                .map(|f| f.data_type().clone())
-                .collect::<Vec<_>>()
-                .as_slice(),
-        )?;
-        Ok(Arc::new(
-            Field::new(self.name(), data_type, true).with_extension_type(VariantType),
-        ))
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let [field] = take_function_args(self.name(), args.arg_fields)?;
+        if !field.data_type().is_nested()
+            || is_variant_storage_field(field)
+            || !can_be_variant(field, true)
+        {
+            let source = format!("\"{}\"", spark_sql_type(field));
+            let parameters = [
+                ("sqlExpr", "\"to_variant_object\""),
+                ("srcType", source.as_str()),
+                ("targetType", "\"VARIANT\""),
+            ];
+            return plan_err!(
+                "{}",
+                condition_message("DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION", &parameters)
+            );
+        }
+        Ok(variant_field(self.name()))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let input_type = args
-            .arg_fields
-            .first()
-            .map(|f| f.data_type().clone())
-            .unwrap_or(DataType::Null);
-
-        // Must be a complex/container type (struct, array, map); reject primitives
-        match &input_type {
-            DataType::Struct(_)
-            | DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::Map(_, _)
-            | DataType::Null => {}
-            _ => {
-                return exec_err!(
-                    "to_variant_object: cannot cast \"{}\" to \"VARIANT\"",
-                    input_type
-                );
-            }
-        }
-        // Reject types containing VOID (e.g. ARRAY<VOID>, MAP<VOID, VOID>)
-        if contains_void_type(&input_type) {
-            return exec_err!(
-                "to_variant_object: cannot cast \"{}\" to \"VARIANT\"",
-                input_type
-            );
-        }
-
-        let arg = &args.args[0];
-        match arg {
-            ColumnarValue::Scalar(scalar) => {
-                if scalar.is_null() {
-                    let fields = Fields::from(vec![
-                        Field::new(VARIANT_VALUE_FIELD_NAME, DataType::Binary, false),
-                        variant_metadata_field(DataType::Binary, false),
-                    ]);
-                    let null_struct = StructArray::new_null(fields, 1);
-                    return Ok(ColumnarValue::Scalar(ScalarValue::Struct(Arc::new(
-                        null_struct,
-                    ))));
-                }
-                let arr = scalar.to_array()?;
-                let variant_array = cast_to_variant(&arr).map_err(|e| {
-                    exec_datafusion_err!("to_variant_object: failed to convert to VARIANT: {e}")
-                })?;
-                let struct_array: StructArray = variant_array.into();
-                let struct_array = convert_variant_binaryview_to_binary(struct_array)?;
-                Ok(ColumnarValue::Scalar(ScalarValue::Struct(Arc::new(
-                    struct_array,
-                ))))
-            }
-            ColumnarValue::Array(arr) => {
-                let variant_array = cast_to_variant(arr.as_ref()).map_err(|e| {
-                    exec_datafusion_err!("to_variant_object: failed to convert to VARIANT: {e}")
-                })?;
-                let struct_array: StructArray = variant_array.into();
-                let struct_array = convert_variant_binaryview_to_binary(struct_array)?;
-                Ok(ColumnarValue::Array(Arc::new(struct_array) as ArrayRef))
-            }
-        }
-    }
-
-    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        if arg_types.len() != 1 {
-            return Err(invalid_arg_count_exec_err(
-                "to_variant_object",
-                (1, 1),
-                arg_types.len(),
-            ));
-        }
-        // Reject types containing Null/VOID (e.g. ARRAY<VOID>, MAP<VOID, VOID>)
-        // Spark cannot cast these to VARIANT
-        if contains_void_type(&arg_types[0]) {
-            return Err(unsupported_data_type_exec_err(
-                "to_variant_object",
-                "non-void complex type",
-                &arg_types[0],
-            ));
-        }
-        Ok(vec![arg_types[0].clone()])
+        let [field] = take_function_args(self.name(), &args.arg_fields)?;
+        let [values] = take_function_args(self.name(), &args.args)?;
+        to_variant(values, field)
     }
 }
