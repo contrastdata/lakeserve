@@ -11,7 +11,6 @@ use datafusion_expr::{
 };
 use datafusion_functions_nested::make_array::make_array;
 use datafusion_functions_nested::string::ArrayToString;
-use datafusion_spark::function::array::expr_fn as array_fn;
 use lakeserve_common::utils::string::SPARK_WHITESPACE_OR_ISO_CONTROL_CHARACTERS;
 use lakeserve_common_datafusion::type_coercion::common_type::CommonType;
 use lakeserve_common_datafusion::type_name::spark_sql_type;
@@ -25,6 +24,7 @@ use lakeserve_function::scalar::array::spark_array_compact::SparkArrayCompact;
 use lakeserve_function::scalar::array::spark_array_filter::SparkArrayFilter;
 use lakeserve_function::scalar::array::spark_array_min_max::{ArrayMax, ArrayMin};
 use lakeserve_function::scalar::array::spark_sequence::{SparkSequence, SparkSequenceLazy};
+use lakeserve_function::scalar::array::spark_shuffle::SparkShuffle;
 use lakeserve_function::scalar::datetime::convert_tz::ConvertTz;
 use lakeserve_function::scalar::datetime::spark_date::SparkDate;
 use lakeserve_function::scalar::datetime::spark_timestamp::SparkTimestamp;
@@ -722,7 +722,7 @@ pub(super) fn list_built_in_array_functions() -> Vec<(&'static str, ScalarFuncti
         ("flatten", F::custom(flatten)),
         ("get", F::custom(get)),
         ("sequence", F::custom(sequence)),
-        ("shuffle", F::unary(array_fn::shuffle)),
+        ("shuffle", F::udf(SparkShuffle::new())),
         ("slice", F::custom(slice)),
         ("sort_array", F::custom(sort_array)),
     ]

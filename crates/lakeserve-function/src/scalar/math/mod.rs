@@ -1,4 +1,5 @@
 pub mod java_random;
+pub(crate) mod mersenne_twister;
 pub mod rand_poisson;
 pub mod randn;
 pub mod random;

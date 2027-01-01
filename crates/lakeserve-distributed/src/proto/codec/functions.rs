@@ -354,6 +354,7 @@ impl RemoteExecutionCodec {
             "random_poisson" => Ok(Arc::new(ScalarUDF::from(RandPoisson::new()))),
             "randn" => Ok(Arc::new(ScalarUDF::from(Randn::new()))),
             "spark_cast_to_variant" => Ok(Arc::new(ScalarUDF::from(SparkCastToVariant::new()))),
+            "is_valid_variant" => Ok(Arc::new(ScalarUDF::from(SparkIsValidVariant::new()))),
             "is_variant_null" => Ok(Arc::new(ScalarUDF::from(SparkIsVariantNullUdf::new()))),
             "variant_to_json" => Ok(Arc::new(ScalarUDF::from(SparkVariantToJsonUdf::new()))),
             "spark_variant_explode" => Ok(Arc::new(ScalarUDF::from(SparkVariantExplodeUdf::new()))),
@@ -701,6 +702,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkHex>()
             || node_inner.is::<SparkDiv>()
             || node_inner.is::<SparkCastToVariant>()
+            || node_inner.is::<SparkIsValidVariant>()
             || node_inner.is::<SparkIsVariantNullUdf>()
             || node_inner.is::<SparkVariantExplodeUdf>()
             || node_inner.is::<SparkToVariantObjectUdf>()

@@ -86,11 +86,11 @@ fn stack(input: ScalarFunctionInput) -> PlanResult<Expr> {
     Ok(ScalarUDF::from(Explode::new(ExplodeKind::Inline)).call(vec![zipped]))
 }
 
-fn variant_explode(input: ScalarFunctionInput) -> PlanResult<Expr> {
+fn variant_explode(input: ScalarFunctionInput, kind: ExplodeKind) -> PlanResult<Expr> {
     let ScalarFunctionInput { arguments, .. } = input;
     let arg = arguments.one()?;
     let explode_arr = ScalarUDF::from(SparkVariantExplodeUdf::new()).call(vec![arg]);
-    Ok(ScalarUDF::from(Explode::new(ExplodeKind::Inline)).call(vec![explode_arr]))
+    Ok(ScalarUDF::from(Explode::new(kind)).call(vec![explode_arr]))
 }
 
 fn json_tuple(input: ScalarFunctionInput) -> PlanResult<Expr> {
@@ -133,8 +133,14 @@ pub(super) fn list_built_in_generator_functions() -> Vec<(&'static str, ScalarFu
         ),
         ("json_tuple", F::custom(json_tuple)),
         ("stack", F::custom(stack)),
-        ("variant_explode", F::custom(variant_explode)),
-        ("variant_explode_outer", F::custom(variant_explode)),
+        (
+            "variant_explode",
+            F::custom(|input| variant_explode(input, ExplodeKind::Inline)),
+        ),
+        (
+            "variant_explode_outer",
+            F::custom(|input| variant_explode(input, ExplodeKind::InlineOuter)),
+        ),
     ]
 }
 

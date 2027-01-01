@@ -1,5 +1,6 @@
 mod json_writer;
 pub mod spark_cast_to_variant;
+pub mod spark_is_valid_variant;
 pub mod spark_is_variant_null;
 pub mod spark_parse_json;
 pub mod spark_schema_of_variant;

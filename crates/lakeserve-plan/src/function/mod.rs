@@ -53,7 +53,6 @@ const UNSUPPORTED_SPARK_FUNCTION_NAMES: &[&str] = &[
     "current_path",
     "from_avro",
     "from_protobuf",
-    "is_valid_variant",
     "java_method",
     "measure",
     "reflect",

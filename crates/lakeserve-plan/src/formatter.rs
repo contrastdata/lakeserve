@@ -376,6 +376,11 @@ impl PlanFormatter for SparkPlanFormatter {
                 Ok(format!("timestampdiff({})", arguments.join(", ")))
             }
             "random" => Ok(format!("rand({})", arguments.join(", "))),
+            // Spark names these calls without the seed and without the time zone.
+            "shuffle" => Ok(format!("{name}({})", arguments.at_least_one()?.0)),
+            "try_make_timestamp" if arguments.len() == 7 => {
+                Ok(format!("{name}({})", arguments[..6].join(", ")))
+            }
             "array_agg" => self.function_to_string("collect_list", arguments, is_distinct),
             "approx_percentile" | "percentile_approx" => Ok(format_function_with_default_argument(
                 name, arguments, 2, "10000",

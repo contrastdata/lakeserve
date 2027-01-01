@@ -227,6 +227,7 @@ scalar hll_sketch_estimate
 scalar hll_union
 scalar initcap
 scalar inner_product
+scalar is_valid_variant
 scalar is_variant_null
 scalar isnan
 scalar iszero

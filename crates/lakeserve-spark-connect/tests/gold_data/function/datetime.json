@@ -3846,7 +3846,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `try_make_timestamp(2014, 12, 28, 6, 30, 45.887)` TIMESTAMP, got `try_make_timestamp(2014, 12, 28, 6, 30, 45.887, CET)` TIMESTAMP"
+        "success": "ok"
       }
     },
     {

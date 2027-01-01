@@ -1,4 +1,5 @@
 use datafusion_expr::{Expr, expr};
+use lakeserve_function::scalar::variant::spark_is_valid_variant::SparkIsValidVariant;
 use lakeserve_function::scalar::variant::spark_is_variant_null::SparkIsVariantNullUdf;
 use lakeserve_function::scalar::variant::spark_parse_json::SparkParseJson;
 use lakeserve_function::scalar::variant::spark_schema_of_variant::SparkSchemaOfVariantUdf;
@@ -15,6 +16,7 @@ pub(super) fn list_built_in_variant_functions() -> Vec<(&'static str, ScalarFunc
     use crate::function::common::ScalarFunctionBuilder as F;
 
     vec![
+        ("is_valid_variant", F::udf(SparkIsValidVariant::new())),
         ("is_variant_null", F::udf(SparkIsVariantNullUdf::new())),
         ("parse_json", F::udf(SparkParseJson::new(false))),
         ("schema_of_variant", F::udf(SparkSchemaOfVariantUdf::new())),

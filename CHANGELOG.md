@@ -527,6 +527,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `unix_seconds(TIMESTAMP '1969-12-31 23:59:59.5')` is -1, not 0. `date_trunc` with a unit that it
   does not know is NULL instead of an error, and so are `hour(NULL)` and its kin.
 
+- `shuffle` takes a seed and returns the order that Spark returns for it. `variant_explode_outer`
+  keeps a row for a variant without elements. `is_valid_variant` is available, and `show()` prints
+  intervals as Spark does, such as `INTERVAL '1-1' YEAR TO MONTH`.
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
 

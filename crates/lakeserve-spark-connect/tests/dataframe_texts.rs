@@ -1,5 +1,5 @@
-//! `spark.read.json` and `spark.read.csv` of a DataFrame of strings. The expected answers are
-//! those of Spark 4.2.
+//! `spark.read.json` and `spark.read.csv` of a DataFrame of strings, and the text of `df.show`. The
+//! expected answers are those of Spark 4.2.
 #![expect(clippy::unwrap_used)]
 
 mod dataframe;
@@ -195,6 +195,29 @@ async fn csv_texts_are_parsed() {
             r#"{"a":null,"_corrupt_record":"x"}"#,
         ];
         csv.reads(&lines, schema, &[], &rows).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn show_gives_intervals_in_their_units() {
+    with_client(|mut client| async move {
+        let input = "SELECT INTERVAL 1 YEAR AS a, INTERVAL 1 MONTH + INTERVAL 1 YEAR AS b, INTERVAL 90 SECOND AS c, array(INTERVAL 1 DAY) AS d";
+        let show = relation(RelType::ShowString(Box::new(sc::ShowString {
+            input: Some(Box::new(sql(input))),
+            num_rows: 20,
+            truncate: 0,
+            vertical: true,
+        })));
+        let rows = client.rows(show).await.unwrap();
+        let expected = "-RECORD 0---------------------------
+ a   | INTERVAL '1' YEAR
+ b   | INTERVAL '1-1' YEAR TO MONTH
+ c   | INTERVAL '90' SECOND
+ d   | [INTERVAL '1' DAY]
+";
+        let trimmed: Vec<_> = rows[0].lines().map(str::trim_end).collect();
+        assert_eq!(trimmed[1..], expected.lines().collect::<Vec<_>>()[1..]);
     })
     .await;
 }

@@ -65,6 +65,7 @@ mod tests {
     mod databases;
     mod date_arithmetic;
     mod described_queries;
+    mod documented_examples;
 
     mod dates_and_numbers;
     mod datetime_operands;

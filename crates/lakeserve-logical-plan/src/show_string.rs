@@ -77,11 +77,7 @@ impl ShowStringFormat {
 
     fn get_formatters<'a>(&'a self, batch: &'a RecordBatch) -> Result<Vec<ArrayFormatter<'a>>> {
         let options = FormatOptions::default().with_timezone(self.timezone.as_deref());
-        Ok(batch
-            .columns()
-            .iter()
-            .map(|c| ArrayFormatter::try_new(c.as_ref(), &options))
-            .collect::<std::result::Result<Vec<_>, _>>()?)
+        Ok(ArrayFormatter::of_columns(batch, &options)?)
     }
 
     fn show_footer(&self, num_rows: usize, has_more: bool) -> String {
@@ -164,7 +160,7 @@ impl ShowStringFormat {
         table.column_iter_mut().for_each(|c| {
             c.set_padding((PADDING, PADDING))
                 .set_constraint(ColumnConstraint::LowerBoundary(Width::Fixed(
-                    MIN_COLUMN_WIDTH,
+                    PADDING + MIN_COLUMN_WIDTH + PADDING,
                 )))
                 .set_cell_alignment(CellAlignment::Left);
         });

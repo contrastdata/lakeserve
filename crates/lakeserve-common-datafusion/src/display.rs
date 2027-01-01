@@ -267,6 +267,22 @@ impl<'a> ArrayFormatter<'a> {
         })
     }
 
+    /// The formatters of the columns of `batch`, whose fields tell the units of intervals.
+    pub fn of_columns(
+        batch: &'a RecordBatch,
+        options: &FormatOptions<'a>,
+    ) -> Result<Vec<Self>, ArrowError> {
+        let columns = batch.columns().iter().zip(batch.schema_ref().fields());
+        columns
+            .map(|(column, field)| {
+                Ok(Self {
+                    format: make_field_formatter(column.as_ref(), field, options)?,
+                    safe: options.safe,
+                })
+            })
+            .collect()
+    }
+
     /// Returns a [`ValueFormatter`] that implements [`Display`] for
     /// the value of the array at `idx`
     pub fn value(&self, idx: usize) -> ValueFormatter<'_> {
