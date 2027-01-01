@@ -9,10 +9,11 @@ use lakeserve_sql_parser::ast::literal::IntegerLiteral;
 use lakeserve_sql_parser::ast::operator::Comma;
 use lakeserve_sql_parser::ast::query::{
     AliasClause, ClusterByClause, DistributeByClause, FromClause, FromFirstBody, GroupByClause,
-    GroupByModifier, HavingClause, IdentList, JoinCriteria, JoinOperator, LateralViewClause,
-    LimitClause, LimitValue, NamedExpr, NamedExprList, NamedQuery, NamedWindow, OffsetClause,
-    OrderByClause, PivotClause, Query, QueryBody, QueryFromFirst, QueryModifier, QuerySelect,
-    QueryTerm, QueryTransform, SelectClause, SetOperator, SetQuantifier, SortByClause, TableFactor,
+    GroupByModifier, HavingClause, HintClause, IdentList, JoinCriteria, JoinOperator,
+    LateralViewClause, LimitClause, LimitValue, NamedExpr, NamedExprList, NamedQuery, NamedWindow,
+    OffsetClause, OrderByClause, PipeAssignment, PipeGroupByClause, PipeModifiers, PipeOperator,
+    PivotClause, Query, QueryBody, QueryFromFirst, QueryModifier, QuerySelect, QueryTerm,
+    QueryTransform, SelectClause, SetOperator, SetQuantifier, SortByClause, TableFactor,
     TableFunction, TableJoin, TableModifier, TableSampleClause, TableSampleKind, TableSampleMethod,
     TableSampleRepeatable, TableWithJoins, TemporalClause, UnpivotClause, UnpivotColumnSet,
     UnpivotColumns, UnpivotNulls, ValuesClause, WatermarkClause, WhereClause, WindowClause,
@@ -145,11 +146,27 @@ fn from_ast_nested_query(query: Query) -> SqlResult<spec::QueryPlan> {
     let Query {
         with,
         body,
+        pipes,
         modifiers,
     } = query;
 
-    let plan = from_ast_query_body(*body)?;
+    // Each operator is above those before it.
+    check_chain(pipes.len() + 1)?;
+    let plan = below(pipes.len(), || {
+        let plan = from_ast_query_body(*body)?;
+        pipes.into_iter().try_fold(plan, |plan, (_, operator)| {
+            query_plan_with_pipe(plan, operator)
+        })
+    })?;
 
+    let plan = query_plan_with_modifiers(plan, modifiers.try_into()?)?;
+    from_ast_with_clause(plan, with)
+}
+
+fn query_plan_with_modifiers(
+    plan: spec::QueryPlan,
+    modifiers: QueryModifiers,
+) -> SqlResult<spec::QueryPlan> {
     let QueryModifiers {
         sort_by,
         order_by,
@@ -158,7 +175,7 @@ fn from_ast_nested_query(query: Query) -> SqlResult<spec::QueryPlan> {
         offset,
         limit,
         window,
-    } = modifiers.try_into()?;
+    } = modifiers;
 
     // As Spark, ORDER BY stands alone, and CLUSTER BY too; SORT BY and DISTRIBUTE BY combine.
     if (order_by.is_some()
@@ -232,7 +249,7 @@ fn from_ast_nested_query(query: Query) -> SqlResult<spec::QueryPlan> {
         Some(LimitValue::Value(value)) => Some(*value),
     };
 
-    let plan = match (offset, limit) {
+    let mut plan = match (offset, limit) {
         (None, None) => plan,
         (offset, limit) => {
             let offset = offset.map(from_ast_expression).transpose()?;
@@ -245,16 +262,13 @@ fn from_ast_nested_query(query: Query) -> SqlResult<spec::QueryPlan> {
         }
     };
 
-    let plan = if let Some(w) = window {
-        spec::QueryPlan::new(spec::QueryNode::NamedWindows {
+    if let Some(w) = window {
+        plan = spec::QueryPlan::new(spec::QueryNode::NamedWindows {
             input: Box::new(plan),
             windows: from_ast_named_windows(w)?,
-        })
-    } else {
-        plan
-    };
-
-    from_ast_with_clause(plan, with)
+        });
+    }
+    Ok(plan)
 }
 
 pub(crate) fn from_ast_with_clause(
@@ -388,13 +402,13 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
              condition,
          }| condition,
     );
+    // WHERE reads the columns of the lateral views too.
+    let plan = query_plan_with_lateral_views(plan, lateral_views)?;
     let plan = if let Some(condition) = condition {
         query_plan_with_filter(plan, condition)?
     } else {
         plan
     };
-
-    let plan = query_plan_with_lateral_views(plan, lateral_views)?;
 
     let projection = projection
         .into_items()
@@ -456,6 +470,7 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
         spec::QueryPlan::new(spec::QueryNode::Project {
             input: Some(Box::new(plan)),
             expressions: projection,
+            pipe: None,
         })
     } else {
         spec::QueryPlan::new(spec::QueryNode::Aggregate(spec::Aggregate {
@@ -464,9 +479,19 @@ fn from_ast_query_select(select: QuerySelect) -> SqlResult<spec::QueryPlan> {
             aggregate: projection,
             having,
             with_grouping_expressions: false,
+            is_pipe: false,
         }))
     };
 
+    query_plan_with_select_modifiers(plan, quantifier, hints)
+}
+
+/// `plan`, the rows of a SELECT, with its DISTINCT and hints.
+fn query_plan_with_select_modifiers(
+    plan: spec::QueryPlan,
+    quantifier: Option<DuplicateTreatment>,
+    hints: Vec<HintClause>,
+) -> SqlResult<spec::QueryPlan> {
     let plan = match quantifier {
         None | Some(DuplicateTreatment::All(_)) => plan,
         Some(DuplicateTreatment::Distinct(_)) => {
@@ -577,29 +602,229 @@ fn from_ast_query_body(body: QueryBody) -> SqlResult<spec::QueryPlan> {
                 plan = spec::QueryPlan::union_all(inputs);
                 continue;
             }
-            let (is_all, by_name) = match quantifier {
-                Some(SetQuantifier::All(_)) => (true, false),
-                Some(SetQuantifier::Distinct(_)) | None => (false, false),
-                Some(SetQuantifier::AllByName(_, _, _)) => (true, true),
-                Some(SetQuantifier::ByName(_, _))
-                | Some(SetQuantifier::DistinctByName(_, _, _)) => (false, true),
-            };
-            let set_op_type = match operator {
-                SetOperator::Union(_) => spec::SetOpType::Union,
-                SetOperator::Except(_) | SetOperator::Minus(_) => spec::SetOpType::Except,
-                SetOperator::Intersect(_) => spec::SetOpType::Intersect,
-            };
-            plan = spec::QueryPlan::new(spec::QueryNode::SetOperation(spec::SetOperation {
-                left: Box::new(plan),
-                right: Box::new(right),
-                set_op_type,
-                is_all,
-                by_name,
-                allow_missing_columns: false,
-            }));
+            plan = query_plan_with_set_operation(plan, operator, quantifier, right);
         }
         Ok(plan)
     })
+}
+
+fn query_plan_with_set_operation(
+    left: spec::QueryPlan,
+    operator: SetOperator,
+    quantifier: Option<SetQuantifier>,
+    right: spec::QueryPlan,
+) -> spec::QueryPlan {
+    let (is_all, by_name) = match quantifier {
+        Some(SetQuantifier::All(_)) => (true, false),
+        Some(SetQuantifier::Distinct(_)) | None => (false, false),
+        Some(SetQuantifier::AllByName(_, _, _)) => (true, true),
+        Some(SetQuantifier::ByName(_, _)) | Some(SetQuantifier::DistinctByName(_, _, _)) => {
+            (false, true)
+        }
+    };
+    let set_op_type = match operator {
+        SetOperator::Union(_) => spec::SetOpType::Union,
+        SetOperator::Except(_) | SetOperator::Minus(_) => spec::SetOpType::Except,
+        SetOperator::Intersect(_) => spec::SetOpType::Intersect,
+    };
+    spec::QueryPlan::new(spec::QueryNode::SetOperation(spec::SetOperation {
+        left: Box::new(left),
+        right: Box::new(right),
+        set_op_type,
+        is_all,
+        by_name,
+        allow_missing_columns: false,
+    }))
+}
+
+/// `plan`, the input of a `|>`, with the operator after it.
+/// <https://spark.apache.org/docs/latest/sql-pipe-syntax.html>
+fn query_plan_with_pipe(
+    plan: spec::QueryPlan,
+    operator: PipeOperator,
+) -> SqlResult<spec::QueryPlan> {
+    let own_columns = |plan| {
+        Box::new(spec::QueryPlan::new(spec::QueryNode::PipeInput {
+            input: Box::new(plan),
+        }))
+    };
+    let project = |plan, expressions, clause| {
+        spec::QueryPlan::new(spec::QueryNode::Project {
+            input: Some(Box::new(plan)),
+            expressions,
+            pipe: Some(clause),
+        })
+    };
+    let named_expressions = |items: Sequence<NamedExpr, Comma>| {
+        let expressions = items.into_items().map(from_ast_named_expression);
+        expressions.collect::<SqlResult<Vec<_>>>()
+    };
+    let star = |wildcard_options| spec::Expr::UnresolvedStar {
+        target: None,
+        plan_id: None,
+        wildcard_options,
+    };
+    Ok(match operator {
+        PipeOperator::Select(select, window) => {
+            let SelectClause {
+                select: _,
+                hints,
+                quantifier,
+                projection,
+            } = *select;
+            let expressions = named_expressions(projection)?;
+            let plan = project(plan, expressions, spec::PipeClause::Select);
+            let plan = query_plan_with_select_modifiers(plan, quantifier, hints)?;
+            match window {
+                Some(window) => spec::QueryPlan::new(spec::QueryNode::NamedWindows {
+                    input: Box::new(plan),
+                    windows: from_ast_named_windows(window.items.into_items().collect())?,
+                }),
+                None => plan,
+            }
+        }
+        PipeOperator::Extend(_, items) => {
+            let mut expressions = vec![star(Default::default())];
+            for expression in named_expressions(items)? {
+                if matches!(expression, spec::Expr::UnresolvedStar { .. }) {
+                    return Err(SqlError::invalid(
+                        "[INVALID_USAGE_OF_STAR_OR_REGEX] Invalid usage of '*' in |> EXTEND.",
+                    ));
+                }
+                expressions.push(expression);
+            }
+            project(plan, expressions, spec::PipeClause::Extend)
+        }
+        // One after the other, as each can read the column that the last one set.
+        PipeOperator::Set(_, assignments) => {
+            let assignments = assignments.into_items().collect::<Vec<_>>();
+            check_chain(assignments.len() + 1)?;
+            assignments.into_iter().try_fold(plan, |plan, assignment| {
+                let PipeAssignment {
+                    column,
+                    equals: _,
+                    value,
+                } = assignment;
+                let mut names = column.0.into_items();
+                let (Some(column), None) = (names.next(), names.next()) else {
+                    return Err(SqlError::invalid(
+                        "Operation not allowed: SQL pipe syntax |> SET operator with multi-part assignment key (only single-part keys are allowed).",
+                    ));
+                };
+                let replaced = spec::WildcardReplaceColumn {
+                    expression: Box::new(from_ast_expression(value)?),
+                    column_name: column.value.into(),
+                    as_keyword: true,
+                };
+                let options = spec::WildcardOptions {
+                    replace_columns: Some(vec![replaced]),
+                    ..Default::default()
+                };
+                Ok(project(plan, vec![star(options)], spec::PipeClause::Set))
+            })?
+        }
+        PipeOperator::Drop(_, columns) => {
+            let columns = columns.into_items().map(|column| column.value.into());
+            let options = spec::WildcardOptions {
+                except_columns: Some(columns.collect()),
+                ..Default::default()
+            };
+            project(plan, vec![star(options)], spec::PipeClause::Select)
+        }
+        PipeOperator::As(_, name) => spec::QueryPlan::new(spec::QueryNode::TableAlias {
+            input: Box::new(plan),
+            name: name.value.into(),
+            columns: vec![],
+        }),
+        PipeOperator::Where(WhereClause {
+            r#where: _,
+            condition,
+        }) => query_plan_with_filter(*own_columns(plan), condition)?,
+        PipeOperator::Pivot(pivot) => {
+            query_plan_with_table_modifier(plan, TableModifier::Pivot(*pivot))?
+        }
+        PipeOperator::Unpivot(unpivot) => {
+            query_plan_with_table_modifier(plan, TableModifier::Unpivot(*unpivot))?
+        }
+        PipeOperator::Sample(sample) => spec::QueryPlan::new(spec::QueryNode::TableSample {
+            input: Box::new(plan),
+            sample: from_ast_table_sample(*sample)?,
+        }),
+        PipeOperator::Join(join) => query_plan_with_join(plan, *join)?,
+        PipeOperator::SetOperation(operator, quantifier, right) => {
+            let right = from_ast_query_term(*right)?;
+            query_plan_with_set_operation(plan, operator, quantifier, right)
+        }
+        PipeOperator::GroupBy(_, group_by) => {
+            query_plan_with_pipe_aggregate(plan, vec![], Some(group_by))?
+        }
+        PipeOperator::Aggregate(_, items, group_by) => {
+            query_plan_with_pipe_aggregate(plan, named_expressions(items)?, group_by)?
+        }
+        PipeOperator::Modifiers(modifiers) => {
+            let PipeModifiers {
+                order_by,
+                cluster_by,
+                distribute_by,
+                sort_by,
+                limit,
+                offset,
+            } = *modifiers;
+            let is_sorted = order_by.is_some()
+                || cluster_by.is_some()
+                || distribute_by.is_some()
+                || sort_by.is_some();
+            let is_limited = limit.is_some() || offset.is_some();
+            if is_sorted && is_limited {
+                return Err(SqlError::invalid(
+                    "[MULTIPLE_QUERY_RESULT_CLAUSES_WITH_PIPE_OPERATORS] ORDER BY and LIMIT cannot coexist in the same SQL pipe operator using '|>'. Please separate the multiple result clauses into separate pipe operators and then retry the query again.",
+                ));
+            }
+            if !is_sorted && !is_limited {
+                return Err(SqlError::invalid(
+                    "[PARSE_SYNTAX_ERROR] Syntax error: expected an operator after '|>'.",
+                ));
+            }
+            let modifiers = [
+                order_by.map(QueryModifier::OrderBy),
+                cluster_by.map(QueryModifier::ClusterBy),
+                distribute_by.map(QueryModifier::DistributeBy),
+                sort_by.map(QueryModifier::SortBy),
+                limit.map(QueryModifier::Limit),
+                offset.map(QueryModifier::Offset),
+            ];
+            let modifiers = modifiers.into_iter().flatten().collect::<Vec<_>>();
+            query_plan_with_modifiers(*own_columns(plan), modifiers.try_into()?)?
+        }
+    })
+}
+
+/// `plan |> AGGREGATE aggregates GROUP BY group_by`, whose columns are those that it groups by and
+/// then the aggregates.
+fn query_plan_with_pipe_aggregate(
+    plan: spec::QueryPlan,
+    aggregates: Vec<spec::Expr>,
+    group_by: Option<PipeGroupByClause>,
+) -> SqlResult<spec::QueryPlan> {
+    let keys = group_by.map(|group_by| {
+        let keys = group_by.expressions.into_items();
+        keys.map(from_ast_named_expression).collect()
+    });
+    let keys: Vec<spec::Expr> = keys.transpose()?.unwrap_or_default();
+    let grouping = keys.iter().map(|key| match key {
+        spec::Expr::Alias { expr, .. } => expr.as_ref().clone(),
+        key => key.clone(),
+    });
+    Ok(spec::QueryPlan::new(spec::QueryNode::Aggregate(
+        spec::Aggregate {
+            input: Box::new(plan),
+            grouping: grouping.collect(),
+            aggregate: keys.iter().cloned().chain(aggregates).collect(),
+            having: None,
+            with_grouping_expressions: false,
+            is_pipe: true,
+        },
+    )))
 }
 
 fn from_ast_query_table(name: ObjectName) -> SqlResult<spec::QueryPlan> {
@@ -652,7 +877,7 @@ fn from_ast_table(
         }
         match &table {
             TableFactor::TableFunction { .. } => {
-                query_plan_with_lateral_table_factor(input, table, true)
+                query_plan_with_lateral_table_factor(input, table, false)
             }
             TableFactor::Query { .. } => {
                 query_plan_with_lateral_subquery(input, table, None, spec::JoinType::Cross)
@@ -1167,6 +1392,7 @@ fn query_plan_with_table_modifier(
                                 metadata,
                             },
                         ],
+                        pipe: None,
                     });
                     (plan, column)
                 }
@@ -1333,22 +1559,41 @@ fn query_plan_with_join(left: spec::QueryPlan, join: TableJoin) -> SqlResult<spe
         other: right,
         criteria,
     } = join;
+    if lateral.is_some() && natural.is_some() {
+        return Err(SqlError::unsupported(
+            "[UNSUPPORTED_FEATURE.LATERAL_NATURAL_JOIN] The feature is not supported: NATURAL join \
+             with LATERAL correlation.",
+        ));
+    }
     if lateral.is_some() {
         return match &right {
             TableFactor::TableFunction { .. } => {
-                if criteria.is_some() {
-                    return Err(SqlError::unsupported(
-                        "LATERAL table function with criteria",
-                    ));
-                }
                 let outer = match operator {
-                    None | Some(JoinOperator::Inner(_)) => false,
-                    Some(JoinOperator::LeftOuter(_, _))
-                    | Some(JoinOperator::Left(_))
-                    | Some(JoinOperator::Cross(_)) => true,
+                    None | Some(JoinOperator::Inner(_)) | Some(JoinOperator::Cross(_)) => false,
+                    Some(JoinOperator::LeftOuter(_, _)) | Some(JoinOperator::Left(_)) => true,
                     _ => return Err(SqlError::invalid("LATERAL JOIN operator")),
                 };
-                query_plan_with_lateral_table_factor(Some(left), right, outer)
+                match criteria {
+                    None => query_plan_with_lateral_table_factor(Some(left), right, outer),
+                    Some(JoinCriteria::On(_, condition)) if outer => {
+                        // The rows of the function are those of a subquery, of which the
+                        // condition keeps some.
+                        let right = query_plan_with_lateral_table_factor(None, right, false)?;
+                        Ok(spec::QueryPlan::new(spec::QueryNode::LateralJoin {
+                            left: Box::new(left),
+                            right: Box::new(right),
+                            join_condition: Some(from_ast_expression(condition)?),
+                            join_type: spec::JoinType::LeftOuter,
+                        }))
+                    }
+                    Some(JoinCriteria::On(_, condition)) => {
+                        let plan = query_plan_with_lateral_table_factor(Some(left), right, false)?;
+                        query_plan_with_filter(plan, condition)
+                    }
+                    Some(JoinCriteria::Using(..)) => {
+                        Err(SqlError::unsupported("LATERAL JOIN with USING"))
+                    }
+                }
             }
             TableFactor::Query { .. } => {
                 let join_type = match operator {

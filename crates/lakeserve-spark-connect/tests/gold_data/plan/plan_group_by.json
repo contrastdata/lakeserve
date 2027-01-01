@@ -101,7 +101,8 @@
                 }
               ],
               "having": null,
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }
@@ -220,7 +221,8 @@
                 }
               ],
               "having": null,
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }
@@ -325,7 +327,8 @@
                 }
               ],
               "having": null,
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }
@@ -430,7 +433,8 @@
                 }
               ],
               "having": null,
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }
@@ -535,7 +539,8 @@
                 }
               ],
               "having": null,
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }
@@ -640,7 +645,8 @@
                 }
               ],
               "having": null,
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }
@@ -759,7 +765,8 @@
                 }
               ],
               "having": null,
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }
@@ -864,7 +871,8 @@
                 }
               ],
               "having": null,
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }
@@ -969,7 +977,8 @@
                 }
               ],
               "having": null,
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }
@@ -1061,7 +1070,8 @@
                                   "isMetadataColumn": false
                                 }
                               }
-                            ]
+                            ],
+                            "pipe": null
                           },
                           "planId": null
                         }
@@ -1077,7 +1087,8 @@
                   "orderBy": null
                 }
               },
-              "withGroupingExpressions": false
+              "withGroupingExpressions": false,
+              "isPipe": false
             },
             "planId": null
           }

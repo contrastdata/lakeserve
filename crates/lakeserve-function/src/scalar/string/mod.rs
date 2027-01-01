@@ -1,6 +1,7 @@
 pub mod decimal_format;
 pub mod format_number;
 pub mod has_token;
+mod java_break;
 pub mod java_regex;
 pub mod levenshtein;
 pub mod make_valid_utf8;
@@ -15,6 +16,7 @@ pub mod spark_encode_decode;
 pub mod spark_initcap;
 pub mod spark_length;
 pub mod spark_mask;
+pub mod spark_overlay;
 pub mod spark_quote;
 pub mod spark_regex;
 pub mod spark_regexp_extract_all;

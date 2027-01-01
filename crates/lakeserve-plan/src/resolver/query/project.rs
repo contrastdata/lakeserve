@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, TableReference};
-use datafusion_expr::expr::{Alias, FieldMetadata, ScalarFunction};
+use datafusion_expr::expr::{Alias, FieldMetadata, PlannedReplaceSelectItem, ScalarFunction};
 use datafusion_expr::expr_rewriter::normalize_col;
 use datafusion_expr::utils::{columnize_expr, expand_qualified_wildcard, expand_wildcard};
 use datafusion_expr::{Expr, ExprSchemable, LogicalPlan, Projection};
@@ -37,38 +37,79 @@ impl PlanResolver<'_> {
         &self,
         input: Option<spec::QueryPlan>,
         expr: Vec<spec::Expr>,
+        pipe: Option<spec::PipeClause>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         let input = match input {
             Some(x) => self.resolve_query_plan_with_hidden_fields(x, state).await?,
             None => self.resolve_query_empty(true)?,
         };
-        let (input, expr) = self.resolve_projection_list(input, expr, state).await?;
+        let (input, expr) = self
+            .resolve_projection_list(input, expr, pipe, state)
+            .await?;
         let (input, expr) = self.rewrite_wildcard(input, expr, state)?;
+        let aggregates = datafusion_expr::utils::find_aggregate_exprs(expr.iter().map(|e| &e.expr));
+        if !aggregates.is_empty() {
+            // The arguments of an aggregate function are computed from the input, and everything
+            // around it, such as a generator, from the one group.
+            let expr = self.rewrite_multi_expr(expr)?;
+            let (input, expr) = self.rewrite_aggregate_arguments(input, expr, aggregates, state)?;
+            return self.rewrite_aggregate(input, expr, vec![], None, false, state);
+        }
+        let (input, expr) = self.rewrite_row_functions(input, expr, state)?;
+        let expr = self.rewrite_multi_expr(expr)?;
+        let (input, expr) = self.rewrite_projection::<ExistsRewriter>(input, expr, state)?;
+        let expr = self.rewrite_named_expressions(expr, state)?;
+        Ok(LogicalPlan::Projection(Projection::try_new(
+            expr,
+            Arc::new(input),
+        )?))
+    }
+
+    /// Adds to `input` what the expressions need of operators: IDs of rows and partitions, the
+    /// rows of generators, and windows.
+    fn rewrite_row_functions(
+        &self,
+        input: LogicalPlan,
+        expr: Vec<NamedExpr>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
         let (input, expr) = self.rewrite_projection::<MonotonicIdRewriter>(input, expr, state)?;
         let (input, expr) =
             self.rewrite_projection::<SparkPartitionIdRewriter>(input, expr, state)?;
         let (input, expr) = self.rewrite_projection::<ExplodeRewriter>(input, expr, state)?;
-        let (input, expr) = self.rewrite_window_projection(input, expr, state)?;
-        let expr = self.rewrite_multi_expr(expr)?;
-        let has_aggregate = expr.iter().any(|e| {
-            e.expr
-                .exists(|e| match e {
-                    Expr::AggregateFunction(_) => Ok(true),
-                    _ => Ok(false),
+        self.rewrite_window_projection(input, expr, state)
+    }
+
+    /// [`Self::rewrite_row_functions`] for the `aggregates` in the expressions only.
+    fn rewrite_aggregate_arguments(
+        &self,
+        input: LogicalPlan,
+        expr: Vec<NamedExpr>,
+        aggregates: Vec<Expr>,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
+        let arguments = aggregates
+            .iter()
+            .map(|aggregate| NamedExpr::new(vec![String::new()], aggregate.clone()))
+            .collect();
+        let (input, rewritten) = self.rewrite_row_functions(input, arguments, state)?;
+        let replacements = aggregates
+            .into_iter()
+            .zip(rewritten)
+            .map(|(aggregate, rewritten)| (aggregate, rewritten.expr))
+            .filter(|(aggregate, rewritten)| aggregate != rewritten)
+            .collect::<Vec<_>>();
+        let expr = expr
+            .into_iter()
+            .map(|named| {
+                Ok(NamedExpr {
+                    expr: Self::replace_grouping_expressions(named.expr, &replacements)?,
+                    ..named
                 })
-                .unwrap_or(false)
-        });
-        if has_aggregate {
-            self.rewrite_aggregate(input, expr, vec![], None, false, state)
-        } else {
-            let (input, expr) = self.rewrite_projection::<ExistsRewriter>(input, expr, state)?;
-            let expr = self.rewrite_named_expressions(expr, state)?;
-            Ok(LogicalPlan::Projection(Projection::try_new(
-                expr,
-                Arc::new(input),
-            )?))
-        }
+            })
+            .collect::<PlanResult<_>>()?;
+        Ok((input, expr))
     }
 
     /// Resolve aliases left to right, with input attributes taking precedence.
@@ -77,6 +118,7 @@ impl PlanResolver<'_> {
         &self,
         mut input: LogicalPlan,
         expressions: Vec<spec::Expr>,
+        pipe: Option<spec::PipeClause>,
         state: &mut PlanResolverState,
     ) -> PlanResult<(LogicalPlan, Vec<NamedExpr>)> {
         let LateralExpressions {
@@ -90,15 +132,23 @@ impl PlanResolver<'_> {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| PlanError::internal("unexpected deferred projection"))?;
+        let aggregates = |expressions: &[NamedExpr]| {
+            let expressions = expressions.iter().map(|named| named.expr.clone());
+            datafusion_expr::utils::find_aggregate_exprs(&expressions.collect::<Vec<_>>())
+        };
+        if let Some(clause) = pipe
+            && let Some(Expr::AggregateFunction(aggregate)) = aggregates(&expressions).first()
+        {
+            return Err(PlanError::AnalysisError(format!(
+                "[PIPE_OPERATOR_CONTAINS_AGGREGATE_FUNCTION] The aggregate function {} is not allowed when using the pipe operator |> {} clause; please use the pipe operator |> AGGREGATE clause instead.",
+                aggregate.func.name(),
+                clause.name()
+            )));
+        }
         if columns.is_empty() {
             return Ok((input, expressions));
         }
-        let aggregates = datafusion_expr::utils::find_aggregate_exprs(
-            &expressions
-                .iter()
-                .map(|named| named.expr.clone())
-                .collect::<Vec<_>>(),
-        );
+        let aggregates = aggregates(&expressions);
         // Resolve once: resolving a scalar subquery again gives its fields new
         // identities, so its enclosing aggregate would no longer match here.
         if !aggregates.is_empty() {
@@ -444,29 +494,21 @@ impl PlanResolver<'_> {
         }
 
         fn expand_outer_wildcard(
-            qualifier_filter: Option<&TableReference>,
+            expected: &TableReference,
             input_schema: &DFSchemaRef,
             state: &PlanResolverState,
             projected: &mut Vec<NamedExpr>,
         ) -> PlanResult<()> {
-            if qualifier_filter.is_none() && !input_schema.fields().is_empty() {
+            let qualifier_in_input = input_schema
+                .iter()
+                .any(|(q, _)| q.is_some_and(|q| *q == *expected));
+            if qualifier_in_input {
                 return Ok(());
-            }
-
-            if let Some(expected) = qualifier_filter {
-                let qualifier_in_input = input_schema
-                    .iter()
-                    .any(|(q, _)| q.is_some_and(|q| *q == *expected));
-                if qualifier_in_input {
-                    return Ok(());
-                }
             }
 
             if let Some(outer_schema) = state.get_outer_query_schema() {
                 for (qualifier, field) in outer_schema.iter() {
-                    if let Some(expected) = qualifier_filter
-                        && qualifier.is_none_or(|q| expected != q)
-                    {
+                    if qualifier.is_none_or(|q| expected != q) {
                         continue;
                     }
                     let info = state.get_field_info(field.name())?;
@@ -497,10 +539,13 @@ impl PlanResolver<'_> {
                     qualifier: None,
                     options,
                 } => {
+                    let first = projected.len();
                     for e in expand_wildcard(schema, &input, Some(&options))? {
                         projected.extend(to_named_expr(e, false, state)?)
                     }
-                    expand_outer_wildcard(None, schema, state, &mut projected)?;
+                    if let Some(replace) = options.replace {
+                        self.replace_star_columns(&input, &mut projected[first..], replace)?;
+                    }
                 }
                 #[expect(deprecated)]
                 Expr::Wildcard {
@@ -547,7 +592,7 @@ impl PlanResolver<'_> {
                         }
                     } else {
                         let before = projected.len();
-                        expand_outer_wildcard(Some(&qualifier), schema, state, &mut projected)?;
+                        expand_outer_wildcard(&qualifier, schema, state, &mut projected)?;
                         if projected.len() == before {
                             return Err(PlanError::analysis(format!(
                                 "cannot resolve wildcard: {qualifier}.*"
@@ -563,6 +608,27 @@ impl PlanResolver<'_> {
             }
         }
         Ok((input, projected))
+    }
+
+    /// Puts the expressions of `SELECT * REPLACE` in the place of the columns of the star. They get the
+    /// names as they are written there.
+    fn replace_star_columns(
+        &self,
+        input: &LogicalPlan,
+        columns: &mut [NamedExpr],
+        replace: PlannedReplaceSelectItem,
+    ) -> PlanResult<()> {
+        for (item, expr) in replace.items.into_iter().zip(replace.planned_expressions) {
+            let name = item.column_name.value;
+            let key = self.merge_name_key(&name);
+            let expr = columnize_expr(normalize_col(expr, input)?, input)?;
+            for column in columns.iter_mut() {
+                if matches!(column.name.as_slice(), [name] if self.merge_name_key(name) == key) {
+                    *column = NamedExpr::new(vec![name.clone()], expr.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Materialize metadata from this SELECT layer before lowering its windows.

@@ -36,12 +36,15 @@ mod tests {
     use lakeserve_system_store::catalog::SystemCatalog;
 
     mod aggregate_arguments;
+    mod arguments_by_name;
     mod batch_shapes;
     mod case_nullability;
     mod cast_functions;
     mod column_groups;
     mod computed_nans;
+    mod constant_lambdas;
     mod copy_on_write;
+    mod correlated_subqueries;
     mod cte_names;
     mod date_arithmetic;
     mod empty_inputs;
@@ -53,26 +56,40 @@ mod tests {
     mod function_rows;
     mod functions;
     mod functions_below_joins;
+    mod generators_over_aggregates;
     mod grouping_sets;
+    mod hexadecimal_numbers;
     mod insert;
     mod insert_partition;
     mod joined_ranges;
     mod kept_plans;
     mod lateral_joins;
+    mod lateral_views;
     mod listing_reads;
     mod local_drop;
+    mod map_fields;
     mod materialize_index;
+    mod math_edges;
     mod merge_on_read;
     mod metadata_cleanup;
+
+    mod pipe_syntax;
+
+    mod percentile_frequency;
+
+    mod overlay;
+
     mod modes;
     mod pivoting;
     mod plan_approval;
     mod pruning;
     mod qualifying_groups;
+    mod range_arguments;
     mod recursive_ctes;
     mod reuse;
     mod rewrite_data_files;
     mod rewrite_memory;
+    mod sentences;
     mod server_plans;
     mod sf100;
     mod sliding_aggregates;
@@ -85,9 +102,12 @@ mod tests {
     mod struct_comparisons;
     mod tables;
     mod temporary_view_names;
+
+    mod text_of_structs;
     mod text_readers;
     mod time_travel;
     mod try_arithmetic;
+    mod unix_time;
     mod variant_writes;
     mod view_subquery;
     mod window_filters;
@@ -424,7 +444,8 @@ mod tests {
         );
         let resolver = PlanResolver::new(&session, Arc::new(PlanConfig::default()));
         // IN is NULL when no value equals the operand but a comparison is NULL. The expected
-        // rows are DuckDB's.
+        // rows are DuckDB's, but for the last column: as in Spark, IN of a correlated aggregate is
+        // false where a comparison is NULL.
         let query = "WITH o(id, x, d) AS (VALUES (1, 'a', 10), (2, 'b', 1), (3, 'c', 20), \
             (4, 'a', 0), (5, NULL, 2), (6, NULL, 30)), \
             t(y, d) AS (VALUES ('a', 1), ('b', 5), ('c', 1), (NULL, 1)) \
@@ -449,12 +470,12 @@ mod tests {
                 "+----+------+-------+-------+------+-------+",
                 "| id | a    | b     | c     | e    | g     |",
                 "+----+------+-------+-------+------+-------+",
-                "| 1  | true | true  | false | true |       |",
+                "| 1  | true | true  | false | true | false |",
                 "| 2  | true | false | true  |      | true  |",
-                "| 3  | true | false | false | true |       |",
+                "| 3  | true | false | false | true | false |",
                 "| 4  | true | true  | true  | true | false |",
-                "| 5  |      |       |       | true |       |",
-                "| 6  |      |       | false | true |       |",
+                "| 5  |      |       |       | true | false |",
+                "| 6  |      |       | false | true | false |",
                 "+----+------+-------+-------+------+-------+",
             ],
             &batches

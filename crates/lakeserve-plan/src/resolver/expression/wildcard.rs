@@ -283,6 +283,7 @@ impl PlanResolver<'_> {
                 let mut items = Vec::with_capacity(x.len());
                 let mut planned_expressions = Vec::with_capacity(x.len());
                 for elem in x.into_iter() {
+                    self.resolve_one_column(schema, elem.column_name.as_ref(), state)?;
                     let expression = self
                         .resolve_expression(*elem.expression, schema, state)
                         .await?;

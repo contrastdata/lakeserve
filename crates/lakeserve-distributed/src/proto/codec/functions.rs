@@ -418,7 +418,7 @@ impl RemoteExecutionCodec {
             "theta_union" => Ok(Arc::new(ScalarUDF::from(ThetaUnionFunction::new()))),
             "spark_sha1" | "sha" | "sha1" => Ok(Arc::new(ScalarUDF::from(SparkSha1::new()))),
             "crc32" => Ok(Arc::new(ScalarUDF::from(SparkCrc32::new()))),
-            "overlay" => Ok(Arc::new(ScalarUDF::from(OverlayFunc::new()))),
+            "overlay" => Ok(Arc::new(ScalarUDF::from(SparkOverlay::new()))),
             "repeat" => Ok(Arc::new(ScalarUDF::from(RepeatFunc::new()))),
             "rewrite_like_pattern" => Ok(Arc::new(ScalarUDF::from(RewriteLikePatternFunc::new()))),
             "json_tuple" => Ok(Arc::new(ScalarUDF::from(JsonTuple::new()))),
@@ -586,6 +586,7 @@ impl RemoteExecutionCodec {
                 )))))
             }
             "spark_expm1" | "expm1" => Ok(Arc::new(ScalarUDF::from(SparkExpm1::new()))),
+            "factorial" => Ok(Arc::new(ScalarUDF::from(SparkFactorial::new()))),
             "spark_isnan" => Ok(Arc::new(ScalarUDF::from(SparkIsNan::default()))),
             "spark_sqrt" | "sqrt" => Ok(Arc::new(ScalarUDF::from(SparkSqrt::new()))),
             "with_metadata" => Ok(Arc::new(ScalarUDF::from(WithMetadataFunc::new()))),
@@ -665,7 +666,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<MultiExpr>()
             || node_inner.is::<NegateDuration>()
             || node_inner.is::<SparkTimestampAddInterval>()
-            || node_inner.is::<OverlayFunc>()
+            || node_inner.is::<SparkOverlay>()
             || node_inner.is::<RepeatFunc>()
             || node_inner.is::<ParseUrl>()
             || node_inner.is::<RaiseError>()
@@ -700,6 +701,7 @@ impl RemoteExecutionCodec {
             || node_inner.is::<SparkElt>()
             || node_inner.is::<SparkEncode>()
             || node_inner.is::<SparkExpm1>()
+            || node_inner.is::<SparkFactorial>()
             || node_inner.is::<SparkHex>()
             || node_inner.is::<SparkDiv>()
             || node_inner.is::<SparkCastToVariant>()

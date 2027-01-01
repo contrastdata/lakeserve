@@ -671,8 +671,10 @@ fn percentile_exact_agg(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         order_by,
         window_frame,
         ignore_nulls,
-        function_context: _,
+        function_context,
     } = input;
+    let arguments =
+        crate::function::aggregate::percentile_arguments(arguments, function_context.schema)?;
     Ok(expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(Arc::new(AggregateUDF::from(
             PercentileFunction::new(),

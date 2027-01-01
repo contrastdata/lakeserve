@@ -304,6 +304,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   the rows it read back from disk many times over, so that it merged few files at a time, or took
   the rows as too wide to merge and wrote them again one at a time.
 
+- `unix_seconds` and `unix_millis` round down before 1970 as well, as `CAST(ts AS BIGINT)` does:
+  `unix_seconds(TIMESTAMP '1969-12-31 23:59:59.5')` is -1, not 0. `date_trunc` with a unit that it
+  does not know is NULL instead of an error, and so are `hour(NULL)` and its kin.
+
 - `try_sum` and `try_avg` over window frames whose start moves work. They failed with an error about
   the types of their results.
 
@@ -313,6 +317,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   timestamps and numbers that do not fit now convert as elsewhere too, and for an `INSERT` with
   `spark.sql.storeAssignmentPolicy = LEGACY`.
 
+- `log` takes one argument, for the natural logarithm, and is NULL if the base is not positive.
+  `factorial` is NULL out of 0 to 20 instead of an error, and takes other numbers and strings.
+  `sign` and `signum` keep the sign of a zero.
+
 - `ORDER BY ... LIMIT` over Parquet files returned the wrong rows, or failed with "Invalid
   comparison operation", when one sort key contained another, as in `ORDER BY CASE WHEN b % 2 = 0
   THEN p ELSE q END, b LIMIT 10`.
@@ -320,7 +328,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Aggregate functions accept `FILTER (WHERE ...)` with `OVER`. A `FILTER` whose condition is not
   BOOLEAN, or has an aggregate or window function in it, is refused as in Spark.
 
+- A name after a map is a key: `m.a` is `m['a']`, also within structs, as in `s.m.a.x`, and in lambda
+  functions. `HAVING` takes a field of an alias, as in
+  `SELECT named_struct('x', max(a)) AS s FROM t HAVING s.x > 1`.
+
 - `mode` accepts BINARY and year-month interval values.
+
+- `percentile(value, percentage, frequency)` counts each value as often as its frequency says. It
+  ignored the third argument, and so gave another answer. `percentile` of no percentages is NULL.
 
 - `coalesce`, `nvl`, `nvl2`, `VALUES`, the default of `lag` and `lead`, `concat`, `map_concat`,
   `array_append`, `array_prepend`, `array_insert`, `array_remove`, `array_union`,
@@ -335,6 +350,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   with prefixes, entities that a `DOCTYPE` declares are read, and expressions that only later
   versions of XPath have are refused.
 
+- A generator takes the result of an aggregate function without `GROUP BY` as well, as in
+  `SELECT explode(collect_list(x)) FROM t`. Generators with several columns, such as `posexplode`
+  and `inline`, also work over groups.
+
 - One statement that nests deeply or chains many terms can no longer end the server, and with it
   every query and session on it. A condition of about 490 terms joined by `OR` or `AND`, 380
   branches of `UNION ALL`, 140 nested subqueries or 640 chained DataFrame operations overflowed a
@@ -348,11 +367,25 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `EXPLAIN CODEGEN` shows: of 1,000 temporary views, each of which reads the one before, that took
   1 GB.
 
+- The table function `range` takes strings and any numbers, which it converts to BIGINT, and returns
+  all rows of a range that ends near the greatest BIGINT.
+
 - `count_if(x) FILTER (WHERE ...)` ignored its filter and counted all rows.
+
+- A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
+  `CAST('0x1.8p1' AS DOUBLE)` is 3. Such a cast failed, or gave NULL.
+
+- Arguments by name for the functions for which Spark has names, as in
+  `mask(lowerChar => 'q', str => 'AbC-1')`. The names were ignored, so that arguments in another order
+  than the function's took each other's place.
 
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
+
+- `overlay` takes a position of 0 or less, as in `overlay('Spark SQL' PLACING '_' FROM -3)`, which
+  counts from the end as `substring` does, and ignores any negative length. It returned other text or
+  failed.
 
 - `try_add`, `try_subtract`, `try_multiply`, `try_divide` and `try_mod` accept every pair of operands
   that Spark does and return its types. Except for DOUBLE in `try_divide` and DECIMAL in `try_mod`,
@@ -366,6 +399,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   and `'7' + 1.5` the DOUBLE 8.5. Without ANSI mode it is always a DOUBLE. `avg`, `ceil`, `pow`,
   `substr`, `repeat` and other functions of numbers take strings too. `+x`, `median` and `percentile`
   of a string are a DOUBLE and not the string.
+
+- `sentences` keeps together what Java keeps together: `3.14`, `1,000`, `e-mail`, `don't` and
+  `10%` are words, and a period ends a sentence only if what follows looks like the start of another,
+  so that `U.S.A. now` is in one sentence.
 
 - `mode` accepts BOOLEAN, DECIMAL and day-time interval values, and `lag` and `lead` accept a column
   or another expression as their default.
@@ -396,6 +433,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - BINARY values in an array, map or struct are cast to a STRING as their text, not as hex bytes.
 
+- `WHERE` sees the columns of a `LATERAL VIEW`, as in `SELECT x FROM t LATERAL VIEW explode(a) v AS x
+  WHERE x > 1`. It failed because the filter ran before the view.
+
+- `JOIN LATERAL explode(a) ON condition` and `LEFT JOIN LATERAL explode(a) ON true`. A condition was
+  not implemented.
+
 - `from_json`, `from_csv`, `from_xml`, `to_json`, `to_csv` and `to_xml` with a column in their
   options used the options of the first row for every row of a batch. They are refused when the
   query is planned, as in Spark.
@@ -406,6 +449,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The names of common table expressions are matched without regard to case, as in Spark, so that
   `WITH r AS (...) SELECT * FROM R` finds `r`. `spark.sql.caseSensitive = true` matches them
   exactly. As in Spark 4.2, one `WITH` clause cannot define two names that differ only in case.
+
+- `to_json` and `to_csv` write numbers, times, intervals and the keys of maps as Spark does:
+  `{"a":1.50}` was `{"a":1.5}`, `1.0E10` was `10000000000.0`, and an interval in `to_json` failed.
+  `to_json` takes the options `ignoreNullFields`, `pretty`, `timestampFormat`, `timestampNTZFormat` and
+  `writeNonAsciiCharacterAsCodePoint`, and refuses values other than structs, arrays, maps and
+  variants.
 
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
@@ -699,10 +748,24 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
   and take less memory.
 
+- [Pipe syntax](docs/sql-reference.md#queries): `FROM t |> WHERE v > 10 |> AGGREGATE sum(v) AS s
+  GROUP BY k |> ORDER BY s DESC`, with the operators of Spark 4.1: `SELECT`, `EXTEND`, `SET`,
+  `DROP`, `AS`, `WHERE`, `AGGREGATE`, joins, set operations, `PIVOT`, `UNPIVOT`, `TABLESAMPLE`,
+  `ORDER BY`, `LIMIT` and the like.
+
+- Correlated subqueries of more forms: `(SELECT a WHERE a > 1)` that reads only the outer row,
+  `EXISTS` and `IN` with an aggregate, `HAVING`, `LIMIT` or a set operation, subqueries with a CTE, a
+  window or nested aggregates, and those in `HAVING`. They failed with "Physical plan does not
+  support logical expression".
+
 - `POST /v1/traces` takes traces from OpenTelemetry's SDKs and Collector (OTLP over HTTP) and
   writes them to an Iceberg table with the columns of the Collector's ClickHouse exporter. The
   first request creates `otel_traces`. Table formats can supply rows of their own. See
   [OpenTelemetry traces](docs/opentelemetry.md).
+
+- `*` and `t.*` as arguments of any function and in `IN` lists, as in `coalesce(*)`,
+  `concat(t.*, 'x')`, `struct(* EXCEPT (b))` or `2 IN (*)`. They failed with "Physical plan does not
+  support logical expression Wildcard". `count(t.*)` is refused, as in Spark.
 
 - The join reorder can price the files and row groups that a join's dynamic filter lets
   the scans of its probe side skip, from the key bounds in the files' footers. Set
@@ -710,10 +773,6 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   keys lie in a narrow range, such as a few days of dates, and the fact table is clustered
   by that key. It is off by default.
 - The table function `sql_keywords()` lists the keywords of the SQL dialect.
-
-- `*` and `t.*` as arguments of any function and in `IN` lists, as in `coalesce(*)`,
-  `concat(t.*, 'x')`, `struct(* EXCEPT (b))` or `2 IN (*)`. They failed with "Physical plan does not
-  support logical expression Wildcard". `count(t.*)` is refused, as in Spark.
 
 - A server built with extra sources can buffer small inserts into their tables as it does for
   Iceberg's: `INSERT ... VALUES`, `/v1/ingest`, batching properties and producer retries. A source
@@ -737,6 +796,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
+
+- A value in place of a lambda, as in `transform(array(1, 2), 0)` or `filter(a, b > 1)`, which is the
+  result for every element. It was refused.
 
 - New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
   columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of

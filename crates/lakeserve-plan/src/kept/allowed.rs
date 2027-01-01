@@ -15,9 +15,11 @@ pub(super) fn query(plan: &QueryPlan) -> bool {
             read_type,
             is_streaming,
         } => !is_streaming && read(read_type),
-        QueryNode::Project { input, expressions } => {
-            input.as_deref().is_none_or(query) && all(expressions)
-        }
+        QueryNode::Project {
+            input,
+            expressions,
+            pipe: _,
+        } => input.as_deref().is_none_or(query) && all(expressions),
         QueryNode::Filter { input, condition } => query(input) && expr(condition),
         QueryNode::Join(spec::Join {
             left,
@@ -57,6 +59,7 @@ pub(super) fn query(plan: &QueryPlan) -> bool {
             aggregate,
             having,
             with_grouping_expressions: _,
+            is_pipe: _,
         }) => query(input) && all(grouping) && all(aggregate) && optional(having.as_ref()),
         QueryNode::Deduplicate(spec::Deduplicate {
             input,
@@ -65,7 +68,8 @@ pub(super) fn query(plan: &QueryPlan) -> bool {
         }) => !within_watermark && query(input),
         QueryNode::Drop { input, columns, .. } => query(input) && all(columns),
         QueryNode::WithColumns { input, aliases } => query(input) && all(aliases),
-        QueryNode::SubqueryAlias { input, .. }
+        QueryNode::PipeInput { input }
+        | QueryNode::SubqueryAlias { input, .. }
         | QueryNode::TableAlias { input, .. }
         | QueryNode::ToDf { input, .. }
         | QueryNode::WithColumnsRenamed { input, .. } => query(input),
