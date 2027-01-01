@@ -37,6 +37,7 @@ mod tests {
 
     mod add_files;
     mod aggregate_arguments;
+    mod approx_distinct;
     mod arguments_by_name;
     mod array_items;
     mod avro_files;

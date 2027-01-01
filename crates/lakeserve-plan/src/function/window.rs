@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field};
 use datafusion::functions_aggregate::{
-    approx_distinct, array_agg, bit_and_or_xor, bool_and_or, correlation, count, covariance,
-    min_max, stddev, variance,
+    array_agg, bit_and_or_xor, bool_and_or, correlation, count, covariance, min_max, stddev,
+    variance,
 };
 use datafusion::functions_nested::string::array_to_string;
 use datafusion::functions_window::cume_dist::cume_dist_udwf;
@@ -51,8 +51,9 @@ use lazy_static::lazy_static;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::aggregate::{
-    check_collect_set_type, coalesce_to_empty_array, coerce_string_sum_arguments,
-    get_built_in_aggregate_function, max_min_by_arguments, nulls_as_doubles, sum_for_input,
+    approx_count_distinct_function, check_collect_set_type, coalesce_to_empty_array,
+    coerce_string_sum_arguments, get_built_in_aggregate_function, max_min_by_arguments,
+    nulls_as_doubles, sum_for_input,
 };
 use crate::function::common::{
     WinFunction, WinFunctionBuilder, WinFunctionInput, count_min_sketch_args,
@@ -728,17 +729,18 @@ fn approx_count_distinct(input: WinFunctionInput) -> PlanResult<expr::Expr> {
         ignore_nulls,
         function_context: _,
     } = input;
+    let (function, args, distinct) = approx_count_distinct_function(arguments)?;
     Ok(cast(
         expr::Expr::WindowFunction(Box::new(expr::WindowFunction {
-            fun: WindowFunctionDefinition::AggregateUDF(approx_distinct::approx_distinct_udaf()),
+            fun: WindowFunctionDefinition::AggregateUDF(function),
             params: WindowFunctionParams {
-                args: arguments,
+                args,
                 partition_by,
                 order_by,
                 window_frame,
                 filter: None,
                 null_treatment: get_null_treatment(ignore_nulls),
-                distinct: false,
+                distinct,
             },
         })),
         DataType::Int64,

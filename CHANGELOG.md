@@ -967,6 +967,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
   and take less memory.
 
+- `approx_count_distinct(x, error)` takes the relative error that the estimate may have, also as a
+  window function and in the DataFrame API, and counts `FLOAT` and `DOUBLE` values. Both were refused.
+  The estimate has an error of 0.8%; a count that is to be closer is exact.
+
 - `approxQuantile` and `freqItems` of a DataFrame over
   [Spark Connect](docs/spark-connect.md). The quantiles are exact when the error asked for is 0.
 

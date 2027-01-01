@@ -1127,13 +1127,61 @@ fn percentile_exact(input: AggFunctionInput) -> PlanResult<expr::Expr> {
     }))
 }
 
+/// The function that estimates a distinct count within the relative error that the second argument
+/// allows, with its arguments and whether it takes distinct values.
+///
+/// The estimate always has the same error, as the sketch has 2^14 registers. A count that is to be
+/// closer is exact, where Spark uses a sketch that grows with the square of the accuracy.
+pub(crate) fn approx_count_distinct_function(
+    mut arguments: Vec<expr::Expr>,
+) -> PlanResult<(Arc<AggregateUDF>, Vec<expr::Expr>, bool)> {
+    const ERROR_OF_SKETCH: f64 = 1.04 / 128.0;
+    /// Spark's sketches have 16 registers or more.
+    const GREATEST_ERROR: f64 = 0.39;
+
+    let error = match arguments.len() {
+        1 => None,
+        2 => arguments.pop(),
+        actual => {
+            return Err(PlanError::analysis(format!(
+                "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `approx_count_distinct` requires [1, 2] parameters but the actual number is {actual}."
+            )));
+        }
+    };
+    let error = match error {
+        None => return Ok((approx_distinct::approx_distinct_udaf(), arguments, false)),
+        Some(expr::Expr::Literal(value, _))
+            if value.data_type().is_floating() || value.data_type().is_decimal() =>
+        {
+            value.cast_to(&DataType::Float64)?
+        }
+        Some(_) => ScalarValue::Null,
+    };
+    match error {
+        ScalarValue::Float64(Some(error)) if error > 0.0 && error <= GREATEST_ERROR => {
+            if error < ERROR_OF_SKETCH {
+                Ok((count::count_udaf(), arguments, true))
+            } else {
+                Ok((approx_distinct::approx_distinct_udaf(), arguments, false))
+            }
+        }
+        ScalarValue::Float64(Some(error)) => Err(PlanError::analysis(format!(
+            "[DATATYPE_MISMATCH.VALUE_OUT_OF_RANGE] The relative error of approx_count_distinct must be above 0 and at most {GREATEST_ERROR}, not {error}."
+        ))),
+        _ => Err(PlanError::analysis(
+            "The second argument of approx_count_distinct should be a double literal.",
+        )),
+    }
+}
+
 fn approx_count_distinct(input: AggFunctionInput) -> PlanResult<expr::Expr> {
+    let (func, args, distinct) = approx_count_distinct_function(input.arguments)?;
     Ok(cast(
         expr::Expr::AggregateFunction(AggregateFunction {
-            func: approx_distinct::approx_distinct_udaf(),
+            func,
             params: AggregateFunctionParams {
-                args: input.arguments.clone(),
-                distinct: input.distinct,
+                args,
+                distinct: distinct || input.distinct,
                 order_by: input.order_by,
                 filter: input.filter,
                 null_treatment: get_null_treatment(input.ignore_nulls),
