@@ -491,7 +491,7 @@ impl CatalogCommand {
                 let rows = rows
                     .into_iter()
                     .map(|row| ShowTablesRow {
-                        database: quote_names_if_needed(&row.database),
+                        namespace: quote_names_if_needed(&row.database),
                         table_name: row.name,
                         is_temporary: row.kind.is_temporary(),
                     })
@@ -507,7 +507,7 @@ impl CatalogCommand {
                     .into_iter()
                     .map(|row| {
                         Ok(ShowTableExtendedRow {
-                            database: quote_names_if_needed(&row.database),
+                            namespace: quote_names_if_needed(&row.database),
                             table_name: row.name.clone(),
                             is_temporary: row.kind.is_temporary(),
                             information: row.show_table_extended_information(formatter)?,
@@ -1688,7 +1688,7 @@ struct DescribeDatabaseRow {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShowTablesRow {
-    database: String,
+    namespace: String,
     #[serde(rename = "tableName")]
     table_name: String,
     is_temporary: bool,
@@ -1697,7 +1697,7 @@ struct ShowTablesRow {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShowTableExtendedRow {
-    database: String,
+    namespace: String,
     #[serde(rename = "tableName")]
     table_name: String,
     is_temporary: bool,

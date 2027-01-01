@@ -2,7 +2,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::compute::concat_batches;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::prelude::SessionContext;
 use fastrace::Span;
 use fastrace::future::FutureExt;
@@ -384,7 +386,11 @@ pub(crate) async fn handle_execute_sql_command(
     let plan: spec::Plan = relation.clone().try_into()?;
     match plan {
         spec::Plan::Command(command) => {
-            handle_execute_sql_command_plan(ctx, command, metadata).await
+            let has_result = !command.has_no_result();
+            run_sql_command(ctx, command, metadata, move |schema| {
+                has_result && !is_row_count(schema)
+            })
+            .await
         }
         spec::Plan::Query(query) => {
             if let Some(rel_type @ relation::RelType::Sql(_)) = &relation.rel_type {
@@ -441,14 +447,34 @@ pub(crate) async fn handle_execute_sql(
     }
 }
 
+/// Whether a result of `schema` is the number of rows that a statement wrote: no type of Spark's is
+/// unsigned.
+fn is_row_count(schema: &Schema) -> bool {
+    matches!(schema.fields().as_ref(), [field] if field.data_type() == &DataType::UInt64)
+}
+
 /// Runs the command of a SQL statement to its end, with its result as a local relation.
 async fn handle_execute_sql_command_plan(
     ctx: &SessionContext,
     command: spec::CommandPlan,
     metadata: ExecutorMetadata,
 ) -> SparkResult<ExecutePlanResponseStream> {
+    run_sql_command(ctx, command, metadata, |_| true).await
+}
+
+/// Runs the command of a SQL statement to its end, with its result as a local relation, which is
+/// empty unless `is_shown` says of the result's schema that it is shown.
+async fn run_sql_command(
+    ctx: &SessionContext,
+    command: spec::CommandPlan,
+    metadata: ExecutorMetadata,
+    is_shown: impl Fn(&Schema) -> bool + Send + 'static,
+) -> SparkResult<ExecutePlanResponseStream> {
     let mode = ExecutorMode::command_with_completion(move |schema, data| {
-        let data = concat_batches(&schema, data.iter())?;
+        let data = match is_shown(&schema) {
+            true => concat_batches(&schema, data.iter())?,
+            false => RecordBatch::new_empty(Arc::new(Schema::empty())),
+        };
         let relation = Relation {
             common: None,
             rel_type: Some(relation::RelType::LocalRelation(LocalRelation {

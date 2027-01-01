@@ -147,6 +147,58 @@ impl CommandPlan {
                 | CommandNode::ShowTables { .. }
         )
     }
+
+    /// Whether the command is run for its effect alone, so that its result in Spark has neither
+    /// columns nor rows. `EXECUTE IMMEDIATE` does not tell, as its statement is not known.
+    pub fn has_no_result(&self) -> bool {
+        match &self.node {
+            CommandNode::WithRelations { root, .. } => root.has_no_result(),
+            CommandNode::WithParameters { input, .. } => input.has_no_result(),
+            CommandNode::AlterDatabase { .. }
+            | CommandNode::AlterTable { .. }
+            | CommandNode::AlterView { .. }
+            | CommandNode::CacheTable { .. }
+            | CommandNode::ClearCache
+            | CommandNode::CommentOnCatalog { .. }
+            | CommandNode::CommentOnColumn { .. }
+            | CommandNode::CommentOnDatabase { .. }
+            | CommandNode::CommentOnTable { .. }
+            | CommandNode::CreateCatalog { .. }
+            | CommandNode::CreateDatabase { .. }
+            | CommandNode::CreateIndex { .. }
+            | CommandNode::CreateTable { .. }
+            | CommandNode::CreateTableAsSelect { .. }
+            | CommandNode::CreateTableLike { .. }
+            | CommandNode::CreateTemporaryView { .. }
+            | CommandNode::CreateView { .. }
+            | CommandNode::Delete { .. }
+            | CommandNode::DropDatabase { .. }
+            | CommandNode::DropFunction { .. }
+            | CommandNode::DropIndex { .. }
+            | CommandNode::DropTable { .. }
+            | CommandNode::DropTemporaryView { .. }
+            | CommandNode::DropView { .. }
+            | CommandNode::InsertInto { .. }
+            | CommandNode::InsertOverwriteDirectory { .. }
+            | CommandNode::LoadData { .. }
+            | CommandNode::MergeInto(_)
+            | CommandNode::MultiInsert { .. }
+            | CommandNode::RecoverPartitions { .. }
+            | CommandNode::RefreshByPath { .. }
+            | CommandNode::RefreshFunction { .. }
+            | CommandNode::RefreshTable { .. }
+            | CommandNode::RegisterFunction(_)
+            | CommandNode::RegisterTableFunction(_)
+            | CommandNode::SetCurrentCatalog { .. }
+            | CommandNode::SetCurrentDatabase { .. }
+            | CommandNode::TruncateTable { .. }
+            | CommandNode::UncacheTable { .. }
+            | CommandNode::Update { .. }
+            | CommandNode::Write(_)
+            | CommandNode::WriteTo(_) => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

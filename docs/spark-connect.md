@@ -101,7 +101,7 @@ supported.
 
 | Item | Status | Notes |
 |---|---|---|
-| SQL command (`spark.sql`) | Stable | Any supported statement, with named and positional parameters. A query returns a relation for the client to run. Other statements run at once. |
+| SQL command (`spark.sql`) | Stable | Any supported statement, with named and positional parameters. A query returns a relation for the client to run. Other statements run at once, and return an empty DataFrame if they only have an effect. |
 | Write operation (`df.write`) | Stable | `save`, `saveAsTable` and `insertInto`, with the save modes append, overwrite, error if exists and ignore. Schema evolution is rejected. |
 | Write operation v2 (`df.writeTo`) | Stable | Create, replace, create or replace, append, overwrite by condition and overwrite partitions. Schema evolution is rejected. |
 | Merge into table (`df.mergeInto`) | Stable | |
