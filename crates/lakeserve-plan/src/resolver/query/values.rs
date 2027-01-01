@@ -11,8 +11,9 @@ use lakeserve_logical_optimizer::type_coercion::cast_by_name;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::merge_nullability;
+use crate::function::datetime_utils::interval_units;
 use crate::resolver::PlanResolver;
-use crate::resolver::expression::{NamedExpr, spark_interval_metadata_for_expression};
+use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -78,7 +79,7 @@ impl PlanResolver<'_> {
                     .find(|(key, _)| key == spec::SPARK_INTERVAL_METADATA_KEY)
                     .map(|(_, value)| spec::SparkIntervalMetadata::from_json(value))
                     .transpose()?
-                    .or(spark_interval_metadata_for_expression(&value.expr, schema)?);
+                    .or(interval_units(&value.expr, schema.as_ref())?);
                 let Some(metadata) = metadata else {
                     continue;
                 };

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{DFSchema, ExprSchema, ScalarValue};
+use datafusion_common::{DFSchema, DataFusionError, ExprSchema, Result, ScalarValue};
 use datafusion_expr::{ExprSchemable, Operator, ScalarUDF, cast, expr, lit, when};
 use lakeserve_common::spec;
 use lakeserve_common::utils::datetime::is_fixed_zero_offset_timezone;
@@ -11,6 +11,7 @@ use lakeserve_function::scalar::datetime::spark_timestamp_add_interval::SparkTim
 use lakeserve_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ntz_to_ltz, session_wall_clock,
 };
+use lakeserve_function::scalar::spark_cast::{SparkCast, SparkCastMode};
 
 use crate::error::PlanResult;
 
@@ -177,46 +178,164 @@ pub(crate) fn has_constant_offset(timezone: &str) -> bool {
         || matches!(timezone, "EST" | "MST" | "HST")
 }
 
-/// Whether the type of a day-time interval is `INTERVAL DAY`. A sum, a `CASE` or a function such as
-/// `coalesce` has the widest type of the intervals that it is made of. One that a number scales has
-/// every field. A literal, a cast or a column carries its qualifier.
-pub(crate) fn is_day_interval(interval: &expr::Expr, schema: &dyn ExprSchema) -> PlanResult<bool> {
+/// The units of an interval, as in `INTERVAL DAY`, and `None` for a value of another type. A literal, a
+/// cast or a column carries them. A sum, a `CASE` or a function such as `coalesce` has those of all
+/// the intervals that it is made of. Another interval, such as one that a number scales or a
+/// difference of timestamps, has every unit.
+pub(crate) fn interval_units(
+    interval: &expr::Expr,
+    schema: &dyn ExprSchema,
+) -> Result<Option<spec::SparkIntervalMetadata>> {
+    let external = |error| DataFusionError::External(Box::new(error));
+    // Before the analyzer has seen a predicate, its operands may not have a type to compare them in.
+    if is_predicate(interval) {
+        return Ok(None);
+    }
+    let field = interval.to_field(schema)?.1;
+    let unit = match field.data_type() {
+        DataType::Duration(TimeUnit::Microsecond) => spec::IntervalUnit::DayTime,
+        DataType::Interval(IntervalUnit::YearMonth) => spec::IntervalUnit::YearMonth,
+        _ => return Ok(None),
+    };
+    if let Some(metadata) = field.metadata().get(spec::SPARK_INTERVAL_METADATA_KEY) {
+        return spec::SparkIntervalMetadata::from_json(metadata)
+            .map(Some)
+            .map_err(external);
+    }
+    let every = || spec::SparkIntervalMetadata::try_new(unit, None, None).map_err(external);
+    let has_every_unit = |name: &str| {
+        matches!(
+            name,
+            "avg" | "try_avg" | "mean" | "percentile" | "percentile_cont" | "percentile_disc"
+        )
+    };
     match interval {
         expr::Expr::BinaryExpr(binary)
             if !matches!(binary.op, Operator::Plus | Operator::Minus) =>
         {
-            return Ok(false);
+            return every();
         }
-        expr::Expr::Cast(_) | expr::Expr::TryCast(_) => {}
-        _ => {
-            let mut operands = vec![];
-            interval.apply_children(|child| {
-                operands.push(child.clone());
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-            let mut all_days = None;
-            for operand in &operands {
-                if matches!(operand.get_type(schema)?, DataType::Duration(_)) {
-                    let days = is_day_interval(operand, schema)?;
-                    all_days = Some(all_days.unwrap_or(true) && days);
-                }
-            }
-            if let Some(all_days) = all_days {
-                return Ok(all_days);
-            }
+        expr::Expr::AggregateFunction(function) if has_every_unit(function.func.name()) => {
+            return every();
         }
+        expr::Expr::WindowFunction(function) if has_every_unit(function.fun.name()) => {
+            return every();
+        }
+        _ => {}
     }
+    let mut units = None::<spec::SparkIntervalMetadata>;
+    interval.apply_children(|child| {
+        if child.get_type(schema)? == *field.data_type()
+            && let Some(child) = interval_units(child, schema)?
+        {
+            units = match units {
+                Some(units) => units.wider(child),
+                None => Some(child),
+            };
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    match units {
+        Some(units) => Ok(Some(units)),
+        None => every(),
+    }
+}
+
+fn is_predicate(value: &expr::Expr) -> bool {
+    match value {
+        expr::Expr::BinaryExpr(binary) => {
+            binary.op.supports_propagation() || binary.op.is_logic_operator()
+        }
+        expr::Expr::Not(_)
+        | expr::Expr::IsNull(_)
+        | expr::Expr::IsNotNull(_)
+        | expr::Expr::IsTrue(_)
+        | expr::Expr::IsFalse(_)
+        | expr::Expr::IsUnknown(_)
+        | expr::Expr::IsNotTrue(_)
+        | expr::Expr::IsNotFalse(_)
+        | expr::Expr::IsNotUnknown(_)
+        | expr::Expr::Like(_)
+        | expr::Expr::SimilarTo(_)
+        | expr::Expr::Between(_)
+        | expr::Expr::InList(_)
+        | expr::Expr::Exists(_)
+        | expr::Expr::InSubquery(_) => true,
+        _ => false,
+    }
+}
+
+/// The interval with its units in its field, where other expressions find them.
+pub(crate) fn with_interval_units(
+    interval: expr::Expr,
+    units: spec::SparkIntervalMetadata,
+    schema: &dyn ExprSchema,
+) -> Result<expr::Expr> {
+    let units = units
+        .to_json()
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
     let field = interval.to_field(schema)?.1;
-    let Some(metadata) = field.metadata().get(spec::SPARK_INTERVAL_METADATA_KEY) else {
-        return Ok(false);
-    };
+    if field.metadata().get(spec::SPARK_INTERVAL_METADATA_KEY) == Some(&units) {
+        return Ok(interval);
+    }
+    let mut metadata = field.metadata().clone();
+    metadata.insert(spec::SPARK_INTERVAL_METADATA_KEY.to_string(), units);
+    let field = Arc::new(field.as_ref().clone().with_metadata(metadata));
+    Ok(match interval {
+        expr::Expr::Cast(cast) => expr::Expr::Cast(expr::Cast::new_from_field(cast.expr, field)),
+        expr::Expr::TryCast(cast) => {
+            expr::Expr::TryCast(expr::TryCast::new_from_field(cast.expr, field))
+        }
+        interval => expr::Expr::Cast(expr::Cast::new_from_field(Box::new(interval), field)),
+    })
+}
+
+/// Whether the type of a day-time interval is `INTERVAL DAY`.
+pub(crate) fn is_day_interval(interval: &expr::Expr, schema: &dyn ExprSchema) -> PlanResult<bool> {
     Ok(matches!(
-        spec::SparkIntervalMetadata::from_json(metadata)?,
-        spec::SparkIntervalMetadata::DayTime {
+        interval_units(interval, schema)?,
+        Some(spec::SparkIntervalMetadata::DayTime {
             end_field: spec::DayTimeIntervalField::Day,
             ..
-        }
+        })
     ))
+}
+
+/// Casts a string or a NULL that is subtracted from a date or a timestamp, or the other way round, to
+/// the type of the other operand.
+pub(crate) fn datetime_subtraction_operand(
+    value: expr::Expr,
+    value_type: &DataType,
+    other: &DataType,
+    session_timezone: &Arc<str>,
+    mode: SparkCastMode,
+) -> Result<expr::Expr> {
+    if !value_type.is_string() && !value_type.is_null() {
+        return Ok(value);
+    }
+    let to = match other {
+        DataType::Date32 => DataType::Date32,
+        DataType::Timestamp(_, zone) => DataType::Timestamp(
+            TimeUnit::Microsecond,
+            zone.is_some().then(|| Arc::clone(session_timezone)),
+        ),
+        _ => return Ok(value),
+    };
+    SparkCast::cast(value, value_type, &to, mode)
+}
+
+/// Spark's DATE - DATE, which is an `INTERVAL DAY`.
+pub(crate) fn date_subtraction(
+    left: expr::Expr,
+    right: expr::Expr,
+    schema: &dyn ExprSchema,
+) -> Result<expr::Expr> {
+    let midnight = |date| cast(date, DataType::Timestamp(TimeUnit::Microsecond, None));
+    let days = spec::SparkIntervalMetadata::DayTime {
+        start_field: spec::DayTimeIntervalField::Day,
+        end_field: spec::DayTimeIntervalField::Day,
+    };
+    with_interval_units(midnight(left) - midnight(right), days, schema)
 }
 
 pub(crate) fn is_interval(data_type: &DataType) -> bool {

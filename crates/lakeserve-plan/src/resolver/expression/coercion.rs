@@ -380,6 +380,17 @@ pub(crate) fn with_units_of(value: Expr, field: Field) -> Expr {
     }
 }
 
+/// `value`, that of a key of a map with these `entries`, with the units of intervals of the map's
+/// values.
+pub(crate) fn with_units_of_value(value: Expr, entries: &Field) -> Expr {
+    match entries.data_type() {
+        DataType::Struct(fields) if fields.len() == 2 => {
+            with_units_of(value, fields[1].as_ref().clone().with_nullable(true))
+        }
+        _ => value,
+    }
+}
+
 fn has_interval_units(field: &Field) -> bool {
     field.metadata().contains_key(SPARK_INTERVAL_METADATA_KEY)
         || match field.data_type() {

@@ -11,7 +11,7 @@ use lakeserve_function::scalar::misc::raise_error::RaiseError;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
-use crate::resolver::{Unified, with_units_of};
+use crate::resolver::{Unified, with_units_of, with_units_of_value};
 
 fn concat(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let ScalarFunctionInput {
@@ -83,8 +83,9 @@ fn element_at(input: ScalarFunctionInput, is_try: bool) -> PlanResult<expr::Expr
                 )
                 .when(lit(true), expr_fn::array_element(collection, element)).end()?
         }
-        DataType::Map(..) => {
-            expr_fn::array_element(expr_fn::map_extract(collection, element), lit(1))
+        DataType::Map(entries, _) => {
+            let value = expr_fn::array_element(expr_fn::map_extract(collection, element), lit(1));
+            with_units_of_value(value, &entries)
         }
         wrong_type => ScalarUDF::from(RaiseError::new()).call(vec![lit(format!(
             "{name} expects List or Map type as first argument, got {wrong_type:?}",

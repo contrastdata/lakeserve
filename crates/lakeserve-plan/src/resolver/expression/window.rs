@@ -216,7 +216,7 @@ impl PlanResolver<'_> {
             argument_display_names.iter().map(|x| x.as_str()).collect(),
             false,
         )?;
-        Ok(NamedExpr::new(vec![name], window))
+        NamedExpr::new(vec![name], window).with_interval_units(schema)
     }
 
     async fn resolve_window_frame(

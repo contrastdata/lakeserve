@@ -8,12 +8,12 @@ use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::{
     ArrowDictionaryKeyType, ArrowNativeType, DataType, Date32Type, Date64Type, Decimal32Type,
     Decimal64Type, Decimal128Type, Decimal256Type, DecimalType, DurationMicrosecondType,
-    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Float16Type, Float32Type,
-    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
-    IntervalMonthDayNanoType, IntervalYearMonthType, RunEndIndexType, Time32MillisecondType,
-    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
-    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
-    UInt32Type, UInt64Type, UnionMode,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Field, Float16Type,
+    Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, IntervalDayTimeType,
+    IntervalMonthDayNanoType, IntervalUnit, IntervalYearMonthType, RunEndIndexType,
+    Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type, UnionMode,
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::temporal_conversions::{
@@ -21,6 +21,7 @@ use datafusion::arrow::temporal_conversions::{
     duration_us_to_duration, time32ms_to_time, time32s_to_time, time64ns_to_time, time64us_to_time,
     try_duration_ms_to_duration, try_duration_s_to_duration,
 };
+use lakeserve_common::spec::{SPARK_INTERVAL_METADATA_KEY, SparkIntervalMetadata};
 use parquet_variant_compute::VariantArray;
 use parquet_variant_json::VariantToJson;
 
@@ -28,9 +29,10 @@ use crate::formatter::{
     BinaryFormatter, Date32Formatter, Date64Formatter, DurationMicrosecondFormatter,
     DurationMillisecondFormatter, DurationNanosecondFormatter, DurationSecondFormatter,
     IntervalDayTimeFormatter, IntervalMonthDayNanoFormatter, IntervalYearMonthFormatter,
-    Time32MillisecondFormatter, Time32SecondFormatter, Time64MicrosecondFormatter,
-    Time64NanosecondFormatter, TimestampMicrosecondFormatter, TimestampMillisecondFormatter,
-    TimestampNanosecondFormatter, TimestampSecondFormatter,
+    SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter, Time32MillisecondFormatter,
+    Time32SecondFormatter, Time64MicrosecondFormatter, Time64NanosecondFormatter,
+    TimestampMicrosecondFormatter, TimestampMillisecondFormatter, TimestampNanosecondFormatter,
+    TimestampSecondFormatter,
 };
 use crate::variant::is_marked_variant_storage_type;
 
@@ -272,6 +274,82 @@ impl<'a> ArrayFormatter<'a> {
             formatter: self,
             idx,
         }
+    }
+}
+
+/// The formatter of the values of a column in a nested one, whose field tells the units of intervals.
+fn make_field_formatter<'a>(
+    array: &'a dyn Array,
+    field: &Field,
+    options: &FormatOptions<'a>,
+) -> Result<Box<dyn DisplayIndex + 'a>, ArrowError> {
+    let units = field.metadata().get(SPARK_INTERVAL_METADATA_KEY);
+    let units = units.and_then(|json| SparkIntervalMetadata::from_json(json).ok());
+    let is_spark = matches!(options.duration_format, DurationFormat::Spark);
+    match (array.data_type(), units) {
+        (
+            DataType::Duration(TimeUnit::Microsecond),
+            Some(SparkIntervalMetadata::DayTime {
+                start_field,
+                end_field,
+            }),
+        ) if is_spark => {
+            let array = array.as_primitive::<DurationMicrosecondType>();
+            let write = move |idx, f: &mut dyn Write| {
+                let value = array.value(idx);
+                write!(
+                    f,
+                    "{}",
+                    SparkDayTimeIntervalFormatter(value, start_field, end_field)
+                )
+            };
+            Ok(Box::new(IntervalFormat {
+                array,
+                null: options.null,
+                write,
+            }))
+        }
+        (
+            DataType::Interval(IntervalUnit::YearMonth),
+            Some(SparkIntervalMetadata::YearMonth {
+                start_field,
+                end_field,
+            }),
+        ) => {
+            let array = array.as_primitive::<IntervalYearMonthType>();
+            let write = move |idx, f: &mut dyn Write| {
+                let value = array.value(idx);
+                write!(
+                    f,
+                    "{}",
+                    SparkYearMonthIntervalFormatter(value, start_field, end_field)
+                )
+            };
+            Ok(Box::new(IntervalFormat {
+                array,
+                null: options.null,
+                write,
+            }))
+        }
+        _ => make_formatter(array, options),
+    }
+}
+
+/// Writes intervals with the units of their type.
+struct IntervalFormat<'a, F> {
+    array: &'a dyn Array,
+    null: &'a str,
+    write: F,
+}
+
+impl<F: Fn(usize, &mut dyn Write) -> std::fmt::Result> DisplayIndex for IntervalFormat<'_, F> {
+    fn write(&self, idx: usize, f: &mut dyn Write) -> FormatResult {
+        if self.array.is_null(idx) {
+            f.write_str(self.null)?;
+        } else {
+            (self.write)(idx, f)?;
+        }
+        Ok(())
     }
 }
 
@@ -863,7 +941,12 @@ impl<'a, O: OffsetSizeTrait> DisplayIndexState<'a> for &'a GenericListArray<O> {
     type State = Box<dyn DisplayIndex + 'a>;
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        make_formatter(self.values().as_ref(), options)
+        match (*self).data_type() {
+            DataType::List(field) | DataType::LargeList(field) => {
+                make_field_formatter(self.values().as_ref(), field, options)
+            }
+            _ => make_formatter(self.values().as_ref(), options),
+        }
     }
 
     fn write(&self, s: &Self::State, idx: usize, f: &mut dyn Write) -> FormatResult {
@@ -878,7 +961,12 @@ impl<'a> DisplayIndexState<'a> for &'a FixedSizeListArray {
     type State = (usize, Box<dyn DisplayIndex + 'a>);
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let values = make_formatter(self.values().as_ref(), options)?;
+        let values = match (*self).data_type() {
+            DataType::FixedSizeList(field, _) => {
+                make_field_formatter(self.values().as_ref(), field, options)?
+            }
+            _ => make_formatter(self.values().as_ref(), options)?,
+        };
         let length = self.value_length();
         Ok((length as usize, values))
     }
@@ -906,7 +994,7 @@ impl<'a> DisplayIndexState<'a> for &'a StructArray {
             .iter()
             .zip(fields)
             .map(|(a, f)| {
-                let format = make_formatter(a.as_ref(), options)?;
+                let format = make_field_formatter(a.as_ref(), f, options)?;
                 Ok((f.name().as_str(), format))
             })
             .collect()
@@ -931,8 +1019,9 @@ impl<'a> DisplayIndexState<'a> for &'a MapArray {
     type State = (Box<dyn DisplayIndex + 'a>, Box<dyn DisplayIndex + 'a>);
 
     fn prepare(&self, options: &FormatOptions<'a>) -> Result<Self::State, ArrowError> {
-        let keys = make_formatter(self.keys().as_ref(), options)?;
-        let values = make_formatter(self.values().as_ref(), options)?;
+        let fields = self.entries().fields();
+        let keys = make_field_formatter(self.keys().as_ref(), &fields[0], options)?;
+        let values = make_field_formatter(self.values().as_ref(), &fields[1], options)?;
         Ok((keys, values))
     }
 

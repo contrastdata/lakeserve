@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::arrow::datatypes::DataType;
 use datafusion_common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue};
 use datafusion_expr::expr::{BinaryExpr, InList};
 use datafusion_expr::{ExprSchemable, cast, expr, lit};
@@ -12,6 +11,7 @@ use lakeserve_function::scalar::spark_to_string::SparkToUtf8;
 
 use crate::config::PlanConfig;
 use crate::error::{PlanError, PlanResult};
+use crate::function::datetime_utils::interval_units;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::coercion::{Compared, ComparedBy, Comparison};
@@ -251,7 +251,7 @@ pub(super) fn stringify_non_ansi_expression(
     if data_type.is_string() || data_type == &DataType::Null {
         return Ok(expression);
     }
-    if let Some(interval) = spark_interval_metadata_for_expression(&expression, schema)? {
+    if let Some(interval) = interval_units(&expression, schema)? {
         let metadata = interval
             .to_json()
             .map_err(|error| datafusion_common::DataFusionError::Plan(error.to_string()))?;
@@ -259,43 +259,6 @@ pub(super) fn stringify_non_ansi_expression(
     }
     let expression = localize_timestamp_for_string(expression, data_type, session_timezone);
     Ok(SparkToUtf8::udf(None).call(vec![expression]))
-}
-
-pub(in crate::resolver) fn spark_interval_metadata_for_expression(
-    expression: &expr::Expr,
-    schema: &DFSchema,
-) -> DataFusionResult<Option<spec::SparkIntervalMetadata>> {
-    let field = expression.to_field(schema)?.1;
-    if !matches!(
-        field.data_type(),
-        DataType::Duration(TimeUnit::Microsecond) | DataType::Interval(IntervalUnit::YearMonth)
-    ) {
-        return Ok(None);
-    }
-
-    let interval_type = field.data_type().clone();
-    let mut combined = None::<spec::SparkIntervalMetadata>;
-    expression.apply(|candidate| {
-        let field = candidate.to_field(schema)?.1;
-        if field.data_type() != &interval_type {
-            return Ok(TreeNodeRecursion::Jump);
-        }
-        let Some(value) = field.metadata().get(spec::SPARK_INTERVAL_METADATA_KEY) else {
-            return Ok(TreeNodeRecursion::Continue);
-        };
-        let candidate = spec::SparkIntervalMetadata::from_json(value)
-            .map_err(|error| datafusion_common::DataFusionError::Plan(error.to_string()))?;
-        combined = Some(match combined {
-            None => candidate,
-            Some(current) => current.wider(candidate).ok_or_else(|| {
-                datafusion_common::DataFusionError::Plan(
-                    "incompatible Spark interval metadata in expression".to_string(),
-                )
-            })?,
-        });
-        Ok(TreeNodeRecursion::Jump)
-    })?;
-    Ok(combined)
 }
 
 fn localize_timestamp_for_string(

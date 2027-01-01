@@ -114,3 +114,18 @@ async fn pivot_takes_one_column_or_several() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn unpivoted_intervals_have_all_their_units() -> Result<()> {
+    let tables = Tables::new()?;
+    let sql = "SELECT n, string(v), typeof(v) FROM (SELECT INTERVAL '1' DAY AS a, \
+        INTERVAL '2' HOUR AS b) UNPIVOT (v FOR n IN (a, b))";
+    let mut rows = rows_of(&tables.sql(sql).await?)?;
+    rows.sort();
+    let expected = [
+        "a|INTERVAL '1 00' DAY TO HOUR|interval day to hour",
+        "b|INTERVAL '0 02' DAY TO HOUR|interval day to hour",
+    ];
+    assert_eq!(rows, expected);
+    Ok(())
+}
