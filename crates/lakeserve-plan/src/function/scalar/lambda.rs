@@ -160,6 +160,25 @@ fn lambda_body_uses_param(body: &expr::Expr, param: &str) -> PlanResult<bool> {
     Ok(found)
 }
 
+/// `function` as a lambda function. As in Spark, an expression in the place of one is the result for
+/// all elements: a lambda function with `count` parameters that it does not use, which have other
+/// names than the variables of an enclosing lambda function in it.
+fn lambda_or_constant(function: expr::Expr, count: usize) -> PlanResult<expr::Expr> {
+    if matches!(function, expr::Expr::Lambda(_)) {
+        return Ok(function);
+    }
+    let params = (0..count)
+        .map(|index| {
+            let mut name = format!("__unused_{index}");
+            while lambda_body_uses_param(&function, &name)? {
+                name.push('_');
+            }
+            Ok(name)
+        })
+        .collect::<PlanResult<_>>()?;
+    Ok(expr::Expr::Lambda(Lambda::new(params, function)))
+}
+
 pub(super) fn lambda_with_fresh_parameter(body: expr::Expr, base: &str) -> PlanResult<expr::Expr> {
     let mut parameter = base.to_owned();
     while lambda_body_uses_param(&body, &parameter)? {
@@ -183,7 +202,7 @@ fn array_lambda_with_index(
     udf_index_first: &LazyLock<Arc<HigherOrderUDF>>,
 ) -> PlanResult<expr::Expr> {
     let (array, lambda) = input.arguments.two()?;
-    let (func, lambda) = match lambda {
+    let (func, lambda) = match lambda_or_constant(lambda, 1)? {
         expr::Expr::Lambda(lambda) if lambda.params.len() > 2 => {
             return Err(PlanError::AnalysisError(format!(
                 "`{name}` expects a lambda function with 1 or 2 parameters, got {}",
@@ -226,8 +245,6 @@ fn map_filter(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     // TODO: Defer shared literal-zero division validation so NullType operands
     // containing 1 / 0 can reach the coercions below.
     let (mut map, predicate) = input.arguments.two()?;
-    // Spark binds an ordinary expression as a hidden lambda whose parameters
-    // are unused. Avoid capturing variables from any enclosing lambda.
     let mut predicate = if matches!(predicate, expr::Expr::Lambda(_)) {
         predicate
     } else {
@@ -240,15 +257,7 @@ fn map_filter(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
                 &DataType::Null,
             ))?);
         }
-        let mut params = Vec::with_capacity(2);
-        for base in ["__map_key", "__map_value"] {
-            let mut name = base.to_string();
-            while lambda_body_uses_param(&predicate, &name)? {
-                name.push('_');
-            }
-            params.push(name);
-        }
-        expr::Expr::Lambda(Lambda::new(params, predicate))
+        lambda_or_constant(predicate, 2)?
     };
     expect_lambda_arity("map_filter", &predicate, 2)?;
     if let expr::Expr::Lambda(lambda) = &mut predicate
@@ -287,8 +296,6 @@ fn bind_map_entry_function(
     function: expr::Expr,
     schema: &DFSchema,
 ) -> PlanResult<(expr::Expr, expr::Expr)> {
-    // Spark binds an ordinary expression as a hidden lambda whose parameters
-    // are unused. Avoid capturing variables from any enclosing lambda.
     let function = if matches!(function, expr::Expr::Lambda(_)) {
         function
     } else {
@@ -301,15 +308,7 @@ fn bind_map_entry_function(
                 &DataType::Null,
             ))?);
         }
-        let mut params = Vec::with_capacity(2);
-        for base in ["__map_key", "__map_value"] {
-            let mut name = base.to_string();
-            while lambda_body_uses_param(&function, &name)? {
-                name.push('_');
-            }
-            params.push(name);
-        }
-        expr::Expr::Lambda(Lambda::new(params, function))
+        lambda_or_constant(function, 2)?
     };
     expect_lambda_arity(name, &function, 2)?;
     Ok((map, function))
@@ -391,6 +390,7 @@ fn transform(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
 fn zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (left, right, function) = input.arguments.three()?;
+    let function = lambda_or_constant(function, 2)?;
     expect_lambda_arity("zip_with", &function, 2)?;
     Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         Arc::clone(&SPARK_ZIP_WITH_UDF),
@@ -400,6 +400,7 @@ fn zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
 
 fn map_zip_with(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (left, right, function) = input.arguments.three()?;
+    let function = lambda_or_constant(function, 3)?;
     expect_lambda_arity("map_zip_with", &function, 3)?;
     Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         Arc::clone(&SPARK_MAP_ZIP_WITH_UDF),
@@ -411,7 +412,7 @@ fn exists(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (array, lambda) = input.arguments.two()?;
     Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         Arc::clone(&SPARK_ARRAY_EXISTS_UDF),
-        vec![array, lambda],
+        vec![array, lambda_or_constant(lambda, 1)?],
     )))
 }
 
@@ -419,7 +420,7 @@ fn forall(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
     let (array, lambda) = input.arguments.two()?;
     Ok(expr::Expr::HigherOrderFunction(HigherOrderFunction::new(
         Arc::clone(&SPARK_ARRAY_FORALL_UDF),
-        vec![array, lambda],
+        vec![array, lambda_or_constant(lambda, 1)?],
     )))
 }
 
@@ -479,6 +480,8 @@ fn aggregate(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
             )));
         }
     };
+    let merge = lambda_or_constant(merge, 2)?;
+    let finish = lambda_or_constant(finish, 1)?;
     expect_lambda_arity("merge", &merge, 2)?;
     expect_lambda_arity("finish", &finish, 1)?;
     let (func, merge) = match merge {
@@ -549,7 +552,7 @@ fn array_sort(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         return array_sort_spark(array, lit(true));
     }
 
-    let comparator = rest.one()?;
+    let comparator = lambda_or_constant(rest.one()?, 2)?;
     let (func, comparator) = match comparator {
         expr::Expr::Lambda(lambda) if lambda.params.len() != 2 => {
             return Err(PlanError::AnalysisError(format!(

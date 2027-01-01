@@ -30,6 +30,7 @@ pub(crate) mod text_columns;
 pub(crate) mod text_format;
 pub mod update_struct_field;
 pub mod url;
+pub(crate) mod value_text;
 pub mod variant;
 pub mod vector;
 pub mod xml;

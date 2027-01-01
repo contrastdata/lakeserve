@@ -271,14 +271,14 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   grouping are planned with all its groups. They were planned as if it had only the few that could
   be among the first ten.
 
+- `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
+  `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
+  these casts returned an unrelated value.
+
 - A number in an array, map or struct that is cast to a TIMESTAMP is a count of seconds, as it is
   outside of them, and a TIMESTAMP cast to a number gives seconds. `CAST(array(1700000000) AS
   ARRAY<TIMESTAMP>)` was off by a factor of a million. Strings, DECIMALs, DOUBLEs and BOOLEANs in
   them convert as other values do too, and fail with the same errors or give NULL under `try_cast`.
-
-- `CAST` refuses the types between which Spark does not convert, such as `ARRAY<INT>` to `INT` or
-  `ARRAY<DATE>` to `ARRAY<INT>`, with its error `DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION`. Some of
-  these casts returned an unrelated value.
 
 - Large sorts under a small memory limit fail less often for memory that nothing counted. When the
   server took back what a sort had buffered, the sort went on to write thousands of small files and
@@ -342,6 +342,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `SELECT named_struct('x', max(a)) AS s FROM t HAVING s.x > 1`.
 
 - `mode` accepts BINARY and year-month interval values.
+
+- `percentile(value, percentage, frequency)` counts each value as often as its frequency says. It
+  ignored the third argument, and so gave another answer. `percentile` of no percentages is NULL.
 
 - `coalesce`, `nvl`, `nvl2`, `VALUES`, the default of `lag` and `lead`, `concat`, `map_concat`,
   `array_append`, `array_prepend`, `array_insert`, `array_remove`, `array_union`,
@@ -445,6 +448,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - The names of common table expressions are matched without regard to case, as in Spark, so that
   `WITH r AS (...) SELECT * FROM R` finds `r`. `spark.sql.caseSensitive = true` matches them
   exactly. As in Spark 4.2, one `WITH` clause cannot define two names that differ only in case.
+
+- `to_json` and `to_csv` write numbers, times, intervals and the keys of maps as Spark does:
+  `{"a":1.50}` was `{"a":1.5}`, `1.0E10` was `10000000000.0`, and an interval in `to_json` failed.
+  `to_json` takes the options `ignoreNullFields`, `pretty`, `timestampFormat`, `timestampNTZFormat` and
+  `writeNonAsciiCharacterAsCodePoint`, and refuses values other than structs, arrays, maps and
+  variants.
 
 - `variant_get` of a boolean as an integer was NULL if any other row of its batch had an integer.
   It is 1 or 0 for each row.
@@ -775,6 +784,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
+
+- A value in place of a lambda, as in `transform(array(1, 2), 0)` or `filter(a, b > 1)`, which is the
+  result for every element. It was refused.
 
 - New files of Iceberg tables with a [text index](docs/iceberg.md#text-indexes) hold narrow
   columns, such as a severity, a service name or a timestamp, in pages of about 8 KiB instead of

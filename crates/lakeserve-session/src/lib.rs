@@ -41,6 +41,7 @@ mod tests {
     mod cast_functions;
     mod column_groups;
     mod computed_nans;
+    mod constant_lambdas;
     mod copy_on_write;
     mod cte_names;
     mod date_arithmetic;
@@ -70,6 +71,8 @@ mod tests {
     mod metadata_cleanup;
     mod nested_casts;
 
+    mod percentile_frequency;
+
     mod overlay;
 
     mod modes;
@@ -93,6 +96,8 @@ mod tests {
     mod struct_comparisons;
     mod tables;
     mod temporary_view_names;
+
+    mod text_of_structs;
     mod text_readers;
     mod time_travel;
     mod try_arithmetic;
