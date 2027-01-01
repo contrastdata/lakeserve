@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType;
 use datafusion_common::Column;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion_expr::expr::{Alias, Sort};
 use datafusion_expr::expr_rewriter::rewrite_sort_cols_by_aggs;
 use datafusion_expr::{
@@ -393,12 +393,25 @@ impl PlanResolver<'_> {
                 .into_iter()
                 .map(|x| {
                     let sort = Self::rebase_sort(x, &base, input.as_ref())?;
-                    for column in sort.expr.column_refs() {
-                        if input.schema().has_column(column) && !schema.has_column(column) {
-                            return Err(ungrouped_column(column, schema));
+                    let mut ungrouped = None;
+                    sort.expr.apply(|expr| {
+                        // The arguments of an aggregate function are of the grouping's input.
+                        if matches!(expr, Expr::AggregateFunction(_)) {
+                            return Ok(TreeNodeRecursion::Jump);
                         }
+                        if let Expr::Column(column) = expr
+                            && input.schema().has_column(column)
+                            && !schema.has_column(column)
+                        {
+                            ungrouped = Some(column.clone());
+                            return Ok(TreeNodeRecursion::Stop);
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })?;
+                    match ungrouped {
+                        Some(column) => Err(ungrouped_column(&column, schema)),
+                        None => Ok(sort),
                     }
-                    Ok(sort)
                 })
                 .collect::<PlanResult<Vec<_>>>()
         } else {
