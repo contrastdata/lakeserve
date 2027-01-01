@@ -42,7 +42,8 @@
                                     }
                                   }
                                 }
-                              ]
+                              ],
+                              "pipe": null
                             },
                             "planId": null
                           },
@@ -159,7 +160,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -217,7 +219,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -277,7 +280,8 @@
                             }
                           }
                         }
-                      ]
+                      ],
+                      "pipe": null
                     },
                     "planId": null
                   },
@@ -348,7 +352,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -411,7 +416,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -466,7 +472,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -588,7 +595,8 @@
                             }
                           }
                         }
-                      ]
+                      ],
+                      "pipe": null
                     },
                     "planId": null
                   },
@@ -677,7 +685,8 @@
                             }
                           }
                         }
-                      ]
+                      ],
+                      "pipe": null
                     },
                     "planId": null
                   },
@@ -768,7 +777,8 @@
                                 }
                               }
                             }
-                          ]
+                          ],
+                          "pipe": null
                         },
                         "planId": null
                       },
@@ -879,7 +889,8 @@
                             }
                           }
                         }
-                      ]
+                      ],
+                      "pipe": null
                     },
                     "planId": null
                   },
@@ -966,7 +977,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1047,7 +1059,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1149,7 +1162,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1216,7 +1230,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1297,7 +1312,8 @@
                         }
                       ],
                       "having": null,
-                      "withGroupingExpressions": false
+                      "withGroupingExpressions": false,
+                      "isPipe": false
                     },
                     "planId": null
                   },
@@ -1374,7 +1390,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1432,7 +1449,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1488,7 +1506,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1557,7 +1576,8 @@
                                 }
                               }
                             }
-                          ]
+                          ],
+                          "pipe": null
                         },
                         "planId": null
                       },
@@ -1652,7 +1672,8 @@
                             }
                           }
                         }
-                      ]
+                      ],
+                      "pipe": null
                     },
                     "planId": null
                   },
@@ -1730,7 +1751,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1788,7 +1810,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1853,7 +1876,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },
@@ -1911,7 +1935,8 @@
                         }
                       }
                     }
-                  ]
+                  ],
+                  "pipe": null
                 },
                 "planId": null
               },

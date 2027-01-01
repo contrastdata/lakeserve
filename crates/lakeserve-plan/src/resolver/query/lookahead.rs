@@ -110,7 +110,9 @@ impl NamedReads {
                 read_type: spec::ReadType::NamedTable(table),
                 is_streaming: false,
             } if table.temporal.is_none() => self.names.push(table.name.clone()),
-            QueryNode::Project { input, expressions } => {
+            QueryNode::Project {
+                input, expressions, ..
+            } => {
                 if let Some(input) = input {
                     self.plan(input);
                 }
@@ -178,6 +180,7 @@ impl NamedReads {
             QueryNode::Deduplicate(spec::Deduplicate { input, .. })
             | QueryNode::Sample(spec::Sample { input, .. })
             | QueryNode::Limit { input, .. }
+            | QueryNode::PipeInput { input }
             | QueryNode::SubqueryAlias { input, .. }
             | QueryNode::TableAlias { input, .. }
             | QueryNode::TableSample { input, .. }

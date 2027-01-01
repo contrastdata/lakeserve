@@ -375,6 +375,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - A string that writes a number in hexadecimal digits, as Java does, converts to DOUBLE and FLOAT:
   `CAST('0x1.8p1' AS DOUBLE)` is 3. Such a cast failed, or gave NULL.
 
+- Arguments by name for the functions for which Spark has names, as in
+  `mask(lowerChar => 'q', str => 'AbC-1')`. The names were ignored, so that arguments in another order
+  than the function's took each other's place.
+
 - `avg(NULL)` without `GROUP BY` returned a row for each row of its input. It returns one.
 
 - `try_avg` of a DECIMAL has the type and the four more digits of `avg`. It cut them off.
@@ -744,6 +748,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   Kept [decoded columns](docs/monitoring.md) now share repeated strings of plain pages as well,
   and take less memory.
 
+- [Pipe syntax](docs/sql-reference.md#queries): `FROM t |> WHERE v > 10 |> AGGREGATE sum(v) AS s
+  GROUP BY k |> ORDER BY s DESC`, with the operators of Spark 4.1: `SELECT`, `EXTEND`, `SET`,
+  `DROP`, `AS`, `WHERE`, `AGGREGATE`, joins, set operations, `PIVOT`, `UNPIVOT`, `TABLESAMPLE`,
+  `ORDER BY`, `LIMIT` and the like.
+
 - Correlated subqueries of more forms: `(SELECT a WHERE a > 1)` that reads only the outer row,
   `EXISTS` and `IN` with an aggregate, `HAVING`, `LIMIT` or a set operation, subqueries with a CTE, a
   window or nested aggregates, and those in `HAVING`. They failed with "Physical plan does not
@@ -780,12 +789,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   from the files' footers. See `lakeserve.optimizer.late_materialization_min_bytes` in
   [SQL settings](docs/sql-settings.md).
 
+- `CREATE TABLE t LIKE source`, which copies the columns, partitioning and format of a table, or the
+  columns of a view. It was rejected as not implemented.
+
 - [HTTP producers](docs/ingest.md#producer-retries) can retry an insert after a lost
   reply or a restart. The table records each producer's last sequence with the Iceberg
   commit. Ordinary requests without a producer retain their existing append semantics.
-
-- `CREATE TABLE t LIKE source`, which copies the columns, partitioning and format of a table, or the
-  columns of a view. It was rejected as not implemented.
 
 - A value in place of a lambda, as in `transform(array(1, 2), 0)` or `filter(a, b > 1)`, which is the
   result for every element. It was refused.
