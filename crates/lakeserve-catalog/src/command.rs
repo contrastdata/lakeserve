@@ -19,7 +19,7 @@ use crate::lakehouse::{
     LakehouseCreateMaterialization, LakehouseCreatePlan, LakehouseCreateRequest,
 };
 use crate::manager::CatalogManager;
-use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId};
+use crate::manager::tracker::{CatalogFunctionId, CatalogViewPlanId};
 use crate::manager::view::ViewChange;
 use crate::provider::{
     AlterDatabaseOptions, AlterTableOptions, CreateDatabaseOptions, CreateTableOptions,
@@ -112,7 +112,7 @@ pub enum CatalogCommand {
     CacheTable {
         table: Vec<String>,
         /// The temporary view to create first, for a query.
-        view: Option<CreateTemporaryViewOptions<CatalogLogicalPlanId>>,
+        view: Option<CreateTemporaryViewOptions<CatalogViewPlanId>>,
     },
     UncacheTable {
         table: Vec<String>,
@@ -186,7 +186,7 @@ pub enum CatalogCommand {
     CreateTemporaryView {
         view: String,
         is_global: bool,
-        options: CreateTemporaryViewOptions<CatalogLogicalPlanId>,
+        options: CreateTemporaryViewOptions<CatalogViewPlanId>,
     },
     AlterView {
         view: Vec<String>,
@@ -218,10 +218,10 @@ pub enum CatalogTableFunction {}
 /// The options of a view with the plan that `manager` tracks for it.
 fn tracked_view_options(
     manager: &CatalogManager,
-    options: CreateTemporaryViewOptions<CatalogLogicalPlanId>,
+    options: CreateTemporaryViewOptions<CatalogViewPlanId>,
 ) -> CatalogResult<CreateTemporaryViewOptions> {
     Ok(CreateTemporaryViewOptions {
-        input: manager.get_tracked_logical_plan(options.input)?,
+        input: manager.get_tracked_view_plan(options.input)?,
         columns: options.columns,
         if_not_exists: options.if_not_exists,
         replace: options.replace,

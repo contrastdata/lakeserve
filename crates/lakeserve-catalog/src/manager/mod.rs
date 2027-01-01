@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use datafusion_expr::{LogicalPlan, ScalarUDF};
+use datafusion_expr::ScalarUDF;
+use lakeserve_common_datafusion::catalog::ViewPlan;
 use lakeserve_common_datafusion::extension::SessionExtension;
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::manager::pins::{TableChanges, TablePins};
-use crate::manager::tracker::{CatalogFunctionId, CatalogLogicalPlanId, CatalogObjectTracker};
+use crate::manager::tracker::{CatalogFunctionId, CatalogObjectTracker, CatalogViewPlanId};
 use crate::provider::{CatalogProvider, Namespace};
 use crate::session_variable::SessionVariables;
 use crate::temp_view::TemporaryViewManager;
@@ -188,23 +189,17 @@ impl CatalogManager {
         self.tracker.get_tracked_function(id)
     }
 
-    pub fn track_logical_plan(
-        &self,
-        plan: Arc<LogicalPlan>,
-    ) -> CatalogResult<CatalogLogicalPlanId> {
-        self.tracker.track_logical_plan(plan)
+    pub fn track_view_plan(&self, plan: ViewPlan) -> CatalogResult<CatalogViewPlanId> {
+        self.tracker.track_view_plan(plan)
     }
 
-    pub fn get_tracked_logical_plan(
-        &self,
-        id: CatalogLogicalPlanId,
-    ) -> CatalogResult<Arc<LogicalPlan>> {
-        self.tracker.get_tracked_logical_plan(id)
+    pub fn get_tracked_view_plan(&self, id: CatalogViewPlanId) -> CatalogResult<ViewPlan> {
+        self.tracker.get_tracked_view_plan(id)
     }
 
-    /// See [`CatalogObjectTracker::tracked_logical_plans`].
-    pub fn tracked_logical_plans(&self) -> CatalogResult<usize> {
-        self.tracker.tracked_logical_plans()
+    /// See [`CatalogObjectTracker::tracked_view_plans`].
+    pub fn tracked_view_plans(&self) -> CatalogResult<usize> {
+        self.tracker.tracked_view_plans()
     }
 }
 

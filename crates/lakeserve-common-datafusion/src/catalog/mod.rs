@@ -3,12 +3,14 @@ pub mod iceberg;
 pub mod lakehouse;
 pub mod managed;
 mod status;
+mod view_plan;
 
 use datafusion_common::Column;
 use datafusion_expr::expr;
 pub use lakehouse::*;
 use serde::{Deserialize, Serialize};
 pub use status::*;
+pub use view_plan::{ViewPlan, ViewRead};
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
 pub enum CatalogTableConstraint {

@@ -35,13 +35,9 @@ impl PlanResolver<'_> {
         if !state.read_only_query || staleness.is_some_and(|age| age.is_zero()) {
             return;
         }
-        let (Ok(manager), Ok(registry)) = (
-            self.ctx.extension::<CatalogManager>(),
-            self.ctx.extension::<DataSourceRegistry>(),
-        ) else {
+        let Ok(registry) = self.ctx.extension::<DataSourceRegistry>() else {
             return;
         };
-        let mut seen = HashSet::new();
         let names = (reads.names.iter())
             .filter(|name| !reads.may_be_cte(name))
             .filter(|name| {
@@ -55,6 +51,26 @@ impl PlanResolver<'_> {
                 _ => true,
             })
             .map(|name| Vec::<String>::from(name.clone()))
+            .collect::<Vec<_>>();
+        self.look_up_names_ahead(names.into_iter(), state).await;
+    }
+
+    /// Looks up together the catalog entries of the tables `names`, as
+    /// [`Self::look_up_tables_ahead`] does.
+    pub(super) async fn look_up_names_ahead(
+        &self,
+        names: impl Iterator<Item = Vec<String>>,
+        state: &mut PlanResolverState,
+    ) {
+        let staleness = state.max_staleness();
+        if !state.read_only_query || staleness.is_some_and(|age| age.is_zero()) {
+            return;
+        }
+        let Ok(manager) = self.ctx.extension::<CatalogManager>() else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let names = names
             .filter(|reference| {
                 !state.catalog_entries.contains_key(reference)
                     && !state.has_table_source(reference)

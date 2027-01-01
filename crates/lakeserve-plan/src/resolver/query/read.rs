@@ -64,6 +64,16 @@ impl From<Arc<dyn TableSource>> for TableColumns {
     }
 }
 
+impl TableColumns {
+    pub(super) fn source(&self) -> &Arc<dyn TableSource> {
+        &self.source
+    }
+
+    pub(super) fn own(&self) -> usize {
+        self.own
+    }
+}
+
 /// Whether `name` is that of a table function that reads files.
 pub(crate) fn is_file_read_function(name: &spec::ObjectName) -> bool {
     matches!(name.parts(), [name] if FILE_READ_FUNCTIONS
@@ -216,6 +226,11 @@ impl PlanResolver<'_> {
         }
 
         let reference: Vec<String> = name.clone().into();
+        // A sample of rows is taken of what the read gives, one of files is a part of it.
+        let view_read = state.view_reads.is_some().then(|| {
+            let sample = sample.clone().filter(|sample| sample.system);
+            (temporal.clone(), sample, options.clone())
+        });
         let manager = self.ctx.extension::<CatalogManager>()?;
         let data_source_registry = self.ctx.extension::<DataSourceRegistry>()?;
         // A read that names the snapshot it reads says what data it reads: the session reads
@@ -461,6 +476,24 @@ impl PlanResolver<'_> {
                 let data_source = data_source_registry.get_data_source(format)?;
                 let table_source =
                     self.with_metadata_columns(data_source.as_ref(), table_source, state)?;
+                if let Some((temporal, sample, options)) = view_read {
+                    let base = manager.resolve_fully_qualified_object_name(&catalog_reference)?;
+                    let relation = reference.iter().skip(catalog_reference.len());
+                    let name = base
+                        .into_iter()
+                        .chain(relation.cloned())
+                        .collect::<Vec<_>>();
+                    let read = || {
+                        spec::ReadType::NamedTable(Box::new(spec::ReadNamedTable {
+                            name: name.into(),
+                            temporal,
+                            sample,
+                            options,
+                        }))
+                    };
+                    let table = Some(catalog_reference.as_slice());
+                    self.record_view_read(read, table, &table_source, state)?;
+                }
                 self.resolve_table_source_with_rename(
                     table_source,
                     table_reference,
@@ -495,9 +528,10 @@ impl PlanResolver<'_> {
                         "SQL time travel is not supported for temporary views",
                     ));
                 }
-                make_room_to_resolve(plan).await?;
+                make_room_to_resolve(plan.plan()).await?;
+                let plan = self.resolve_stored_view(&status, plan, state).await?;
                 let names = state.register_fields(plan.schema().inner().fields());
-                let plan = rename_logical_plan(plan.as_ref().clone(), &names)?;
+                let plan = rename_logical_plan(plan, &names)?;
                 // The stored plan's internal field IDs belong to another resolver
                 // state. Missing-reference recovery must see only the fresh output.
                 state.register_missing_input_boundary(&plan);
@@ -900,6 +934,21 @@ impl PlanResolver<'_> {
             return Err(PlanError::todo("data source predicates"));
         }
         let format = format.unwrap_or_else(|| self.config.default_table_file_format.clone());
+        let registry = self.ctx.extension::<DataSourceRegistry>()?;
+        // A read of files lists them when it runs, while one of a table format reads the state of
+        // the table that its source found. A source with storage credentials of its own stays, as
+        // it has the only connection that uses them.
+        let view_read = (state.view_reads.is_some()
+            && file_sample.is_none()
+            && !options.iter().any(|(key, _)| is_storage_option_key(key))
+            && registry.get_lake_source_if_supported(&format)?.is_some())
+        .then(|| spec::ReadDataSource {
+            format: Some(format.clone()),
+            schema: schema.clone(),
+            options: options.clone(),
+            paths: paths.clone(),
+            predicates: vec![],
+        });
         // Only Iceberg reads use storage credentials; any other source would ignore them and
         // read with the server's own.
         if !format.eq_ignore_ascii_case("iceberg")
@@ -929,7 +978,6 @@ impl PlanResolver<'_> {
                 .collect(),
             read_case_sensitive: self.config.case_sensitive,
         };
-        let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let data_source = registry.get_data_source(&format)?;
         let recorded = state.inputs.is_some().then(|| info.clone());
         let table_source = data_source.create_source(&self.ctx.state(), info).await?;
@@ -945,6 +993,10 @@ impl PlanResolver<'_> {
             None => table_source,
         };
         let table_source = self.with_metadata_columns(data_source.as_ref(), table_source, state)?;
+        if let Some(read) = view_read {
+            let read = || spec::ReadType::DataSource(Box::new(read));
+            self.record_view_read(read, None, &table_source, state)?;
+        }
         self.resolve_table_source_with_rename(
             table_source,
             UNNAMED_TABLE,

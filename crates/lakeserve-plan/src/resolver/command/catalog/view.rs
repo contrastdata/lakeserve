@@ -4,7 +4,7 @@ use datafusion_common::TableReference;
 use datafusion_expr::{LogicalPlan, SubqueryAlias};
 use lakeserve_catalog::command::CatalogCommand;
 use lakeserve_catalog::manager::CatalogManager;
-use lakeserve_catalog::manager::tracker::CatalogLogicalPlanId;
+use lakeserve_catalog::manager::tracker::CatalogViewPlanId;
 use lakeserve_catalog::manager::view::ViewChange;
 use lakeserve_catalog::provider::{
     CreateTemporaryViewColumnOptions, CreateTemporaryViewOptions, CreateViewColumnOptions,
@@ -12,7 +12,7 @@ use lakeserve_catalog::provider::{
 };
 use lakeserve_common::spec;
 use lakeserve_common::storage_credentials::is_storage_option_key;
-use lakeserve_common_datafusion::catalog::{TableKind, TemporaryViewSource};
+use lakeserve_common_datafusion::catalog::{TableKind, TemporaryViewSource, ViewPlan};
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
 use lakeserve_common_datafusion::nesting::make_room_to_resolve;
 use lakeserve_common_datafusion::rename::logical_plan::rename_logical_plan;
@@ -147,7 +147,7 @@ impl PlanResolver<'_> {
         is_global: bool,
         definition: spec::TemporaryViewDefinition,
         state: &mut PlanResolverState,
-    ) -> PlanResult<CreateTemporaryViewOptions<CatalogLogicalPlanId>> {
+    ) -> PlanResult<CreateTemporaryViewOptions<CatalogViewPlanId>> {
         let spec::TemporaryViewDefinition {
             input,
             columns,
@@ -197,7 +197,9 @@ impl PlanResolver<'_> {
             _ => None,
         };
         state.session_variables = SessionVariableUse::References;
+        state.view_reads = Some(vec![]);
         let input = self.resolve_query_plan(*input, state).await?;
+        let reads = state.view_reads.take().unwrap_or_default();
         let input = LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
             Arc::new(input),
             TableReference::Bare {
@@ -223,7 +225,8 @@ impl PlanResolver<'_> {
         // A view may read the one before it, so that a session's views nest without end.
         make_room_to_resolve(&input).await?;
         let manager = self.ctx.extension::<CatalogManager>()?;
-        let input: CatalogLogicalPlanId = manager.track_logical_plan(Arc::new(input))?;
+        let input: CatalogViewPlanId =
+            manager.track_view_plan(ViewPlan::new(Arc::new(input), reads))?;
         Ok(CreateTemporaryViewOptions {
             input,
             columns,

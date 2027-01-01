@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use datafusion_expr::LogicalPlan;
-use lakeserve_common_datafusion::catalog::{TableColumnStatus, TemporaryViewSource};
+use lakeserve_common_datafusion::catalog::{TableColumnStatus, TemporaryViewSource, ViewPlan};
 
 use crate::error::{CatalogError, CatalogObject, CatalogResult};
 use crate::provider::{CreateTemporaryViewColumnOptions, CreateTemporaryViewOptions};
@@ -10,7 +9,7 @@ use crate::utils::match_pattern;
 
 #[derive(Debug, Clone)]
 pub struct TemporaryView {
-    plan: Arc<LogicalPlan>,
+    plan: ViewPlan,
     columns: Vec<TableColumnStatus>,
     comment: Option<String>,
     properties: Vec<(String, String)>,
@@ -18,7 +17,7 @@ pub struct TemporaryView {
 }
 
 impl TemporaryView {
-    pub fn plan(&self) -> &Arc<LogicalPlan> {
+    pub fn plan(&self) -> &ViewPlan {
         &self.plan
     }
 

@@ -293,6 +293,12 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 ### Fixed
 
+- A temporary view shows what its tables have now, as in Spark. A view of an Iceberg table, or of its
+  metadata such as `t.snapshots`, kept showing the snapshot of when the view was created, and a view
+  of any dropped table could still be read. A view keeps its columns when a table gets more; if one
+  that it reads is gone or has another type, its queries fail with Spark's
+  `INCOMPATIBLE_COLUMN_CHANGES_AFTER_VIEW_WITH_PLAN_CREATION`.
+
 - `INSERT INTO t VALUES ...` into an Iceberg table works on a server without a configured catalog. It
   failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
   each session has a catalog in memory of its own.

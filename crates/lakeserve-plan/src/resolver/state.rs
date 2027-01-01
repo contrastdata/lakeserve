@@ -4,7 +4,7 @@ use datafusion_common::arrow::datatypes::{Field, FieldRef};
 use datafusion_common::{DFSchema, DFSchemaRef, HashMap, HashSet, TableReference};
 use datafusion_expr::{Expr, LogicalPlan, TableSource};
 use lakeserve_common::spec;
-use lakeserve_common_datafusion::catalog::TableStatus;
+use lakeserve_common_datafusion::catalog::{TableStatus, ViewRead};
 use lakeserve_source::datasource::OptionLayer;
 
 use crate::error::{PlanError, PlanResult};
@@ -129,6 +129,9 @@ pub(super) struct PlanResolverState {
     metadata_columns: std::collections::HashSet<String>,
     /// What the query reads, if its plan may be kept.
     pub(super) inputs: Option<PlanInputs>,
+    /// What the query reads that its tables may have changed the next time, if it is that of a
+    /// temporary view.
+    pub(super) view_reads: Option<Vec<ViewRead>>,
     next_id: usize,
     next_lateral_id: usize,
     next_origin: usize,
@@ -230,6 +233,7 @@ impl PlanResolverState {
             read_only_query: false,
             metadata_columns: Default::default(),
             inputs: None,
+            view_reads: None,
             next_id: 0,
             next_lateral_id: 0,
             next_origin: 0,
@@ -374,6 +378,15 @@ impl PlanResolverState {
     /// Notes the names that `names` may stand for metadata columns of the tables read from now on.
     pub fn mention_metadata_columns(&mut self, names: impl IntoIterator<Item = String>) {
         self.metadata_columns.extend(names);
+    }
+
+    /// Has only the metadata columns `names` of the tables read from now on, and returns those
+    /// that were mentioned before.
+    pub fn replace_metadata_columns(
+        &mut self,
+        names: std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<String> {
+        std::mem::replace(&mut self.metadata_columns, names)
     }
 
     /// The names in the statement that may be those of metadata columns, in lower case.

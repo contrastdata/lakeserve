@@ -1,12 +1,9 @@
-use std::sync::Arc;
-
 use datafusion::arrow::datatypes::DataType;
-use datafusion_expr::LogicalPlan;
 pub use lakeserve_common::spec::{ColumnChange, CreateTableMode};
 pub use lakeserve_common_datafusion::catalog::{CatalogPartitionField, PartitionTransform};
 use lakeserve_common_datafusion::catalog::{
     CatalogTableBucketBy, CatalogTableColumnIdentity, CatalogTableConstraint, CatalogTableSort,
-    PublishDeadline, TemporaryViewSource,
+    PublishDeadline, TemporaryViewSource, ViewPlan,
 };
 use serde::{Deserialize, Serialize};
 
@@ -163,7 +160,7 @@ pub struct CreateViewColumnOptions {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Serialize, Deserialize)]
-pub struct CreateTemporaryViewOptions<I = Arc<LogicalPlan>> {
+pub struct CreateTemporaryViewOptions<I = ViewPlan> {
     pub input: I,
     pub columns: Vec<CreateTemporaryViewColumnOptions>,
     pub if_not_exists: bool,

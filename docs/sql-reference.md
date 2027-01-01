@@ -33,7 +33,7 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | `ALTER TABLE ... ADD CONSTRAINT`, `DROP CONSTRAINT` | Not implemented | CHECK constraints. |
 | `DROP TABLE` | Stable | `IF EXISTS` works. `PURGE` (Experimental) also deletes the files the metadata reaches, and fails with `gc.enabled=false`. In `iceberg_local` (the default of `lakeserve start`), `DROP TABLE` deletes the table's directory and data even without `PURGE`. See [file deletion](iceberg.md#maintenance-and-file-deletion). |
 | `TRUNCATE TABLE` | Stable | Iceberg tables: removes every row in one commit. Other tables must be managed (not external) and on a local file system. Not on views. |
-| `CREATE TEMPORARY VIEW`, `CREATE GLOBAL TEMPORARY VIEW` | Stable | `AS` a query, or `USING` a format with a `path` option. `OR REPLACE` works. |
+| `CREATE TEMPORARY VIEW`, `CREATE GLOBAL TEMPORARY VIEW` | Stable | `AS` a query, or `USING` a format with a `path` option. `OR REPLACE` works. A view shows what its tables have now and keeps its columns: if one that it reads is gone or has another type, create the view again. |
 | `CREATE VIEW` | Experimental | In `memory` catalogs and `iceberg_rest` catalogs whose server lists the view endpoints. Not in `iceberg_local` or `glue`. In `iceberg_rest`, `CREATE OR REPLACE VIEW` over an existing view is rejected. |
 | `ALTER VIEW` | Stable | `AS` a query, `RENAME TO`, and for persistent views `SET` and `UNSET TBLPROPERTIES`. A rename creates the view under its new name and then drops the old one. |
 | `DROP VIEW` | Stable | Temporary or persistent views, with `IF EXISTS`. |

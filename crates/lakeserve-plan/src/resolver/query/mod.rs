@@ -37,6 +37,7 @@ mod sample;
 mod set_op;
 mod sort;
 mod stat;
+mod stored_view;
 mod time_travel;
 mod udf;
 mod udtf;

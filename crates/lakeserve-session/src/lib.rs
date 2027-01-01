@@ -94,6 +94,7 @@ mod tests {
 
     mod listed_grouping_sets;
     mod listing_reads;
+    mod live_views;
     mod local_drop;
     mod map_fields;
     mod materialize_index;

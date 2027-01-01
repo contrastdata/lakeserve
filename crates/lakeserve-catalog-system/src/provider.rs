@@ -73,7 +73,8 @@ impl SystemCatalogProvider {
                     fetch: None,
                     skip: None,
                     statistics_requests: Box::default(),
-                })),
+                }))
+                .into(),
                 columns,
                 comment: Some(t.description().to_string()),
                 properties: vec![],

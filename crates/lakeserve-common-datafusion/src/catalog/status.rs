@@ -2,11 +2,10 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Fields};
 use datafusion_common::{Result, plan_err};
-use datafusion_expr::LogicalPlan;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
-    CatalogPartitionField, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort,
+    CatalogPartitionField, CatalogTableBucketBy, CatalogTableConstraint, CatalogTableSort, ViewPlan,
 };
 use crate::column_features::ColumnFeaturesBuilder;
 use crate::session::plan::PlanFormatter;
@@ -142,7 +141,7 @@ pub enum TableKind {
         properties: Vec<(String, String)>,
     },
     TemporaryView {
-        plan: Arc<LogicalPlan>,
+        plan: ViewPlan,
         columns: Vec<TableColumnStatus>,
         comment: Option<String>,
         properties: Vec<(String, String)>,
@@ -150,7 +149,7 @@ pub enum TableKind {
         source: Option<TemporaryViewSource>,
     },
     GlobalTemporaryView {
-        plan: Arc<LogicalPlan>,
+        plan: ViewPlan,
         columns: Vec<TableColumnStatus>,
         comment: Option<String>,
         properties: Vec<(String, String)>,

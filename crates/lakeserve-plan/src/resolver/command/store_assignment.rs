@@ -513,7 +513,7 @@ fn quote_names(names: &[String]) -> String {
 }
 
 /// Quotes an identifier as Spark's error messages do.
-pub(super) fn quote_identifier(name: &str) -> String {
+pub(in crate::resolver) fn quote_identifier(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 

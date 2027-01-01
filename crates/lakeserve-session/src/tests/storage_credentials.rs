@@ -374,7 +374,7 @@ async fn views_that_never_run_hold_no_store() -> Result<()> {
     let (server, _served) = serve(objects).await;
     let tables = tables_with(Arc::new(InMemory::new()), shared_cache())?;
     let manager = tables.session.extension::<CatalogManager>()?;
-    let before = manager.tracked_logical_plans()?;
+    let before = manager.tracked_view_plans()?;
     let create = view_sql(
         &server.uri(),
         &metadata,
@@ -387,13 +387,13 @@ async fn views_that_never_run_hold_no_store() -> Result<()> {
     drop(explain);
     let registry = format!("{:?}", tables.session.runtime_env().object_store_registry);
     assert!(!registry.contains("+scoped-"), "{registry}");
-    assert_eq!(manager.tracked_logical_plans()?, before);
+    assert_eq!(manager.tracked_view_plans()?, before);
 
     // A view that runs keeps its plan only while it exists.
     tables.sql(&create).await?;
     tables.sql(&create).await?;
     tables.sql("DROP VIEW v").await?;
-    assert_eq!(manager.tracked_logical_plans()?, before);
+    assert_eq!(manager.tracked_view_plans()?, before);
     let registry = format!("{:?}", tables.session.runtime_env().object_store_registry);
     assert!(!registry.contains("+scoped-"), "{registry}");
     Ok(())

@@ -196,7 +196,7 @@ async fn create_view(ctx: &SessionContext, name: &str, sql: &str) -> PlanResult<
     let _ = resolve_sql(ctx, &format!("CREATE TEMPORARY VIEW {name} AS {sql}"), true).await?;
     let input = resolve_sql(ctx, sql, true).await?;
     let options = CreateTemporaryViewOptions {
-        input: Arc::new(rename_logical_plan(input, &["a".to_string()])?),
+        input: Arc::new(rename_logical_plan(input, &["a".to_string()])?).into(),
         columns: vec![],
         if_not_exists: false,
         replace: false,
