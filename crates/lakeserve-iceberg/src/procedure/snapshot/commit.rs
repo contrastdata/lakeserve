@@ -19,7 +19,7 @@ use crate::lake_source::{
     catalog_managed_iceberg_from_properties, metadata_location_from_properties,
     resolve_iceberg_metadata_location,
 };
-use crate::operations::commit_retry::commit_turn;
+use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy, commit_turn};
 use crate::operations::metadata_commit::{
     MetadataFileCommit, MetadataFileStyle, MetadataWriteOutcome, PreviousMetadataFile,
     apply_snapshot_updates, delete_removed_metadata_files,
@@ -34,8 +34,6 @@ use crate::table::metadata_loader::{
 };
 use crate::utils::external_error;
 use crate::utils::metadata::metadata_files_for_version;
-
-const MAX_PROCEDURE_COMMIT_RETRIES: usize = 5;
 
 /// A procedure operation that the table's catalog or file system has published.
 pub(crate) struct CommittedOperation<T> {
@@ -96,8 +94,9 @@ where
         .with_metadata_cache(crate::cache::IcebergMetadataCache::of(ctx.session_config()).ok());
     let catalog_table = lakehouse_table.map(|context| context.catalog_table().to_vec());
 
-    for attempt in 1..=MAX_PROCEDURE_COMMIT_RETRIES {
-        let _turn = commit_turn(ctx.session_config(), table_url.as_str()).await;
+    let mut attempts = CommitRetryPolicy::default().start();
+    loop {
+        let turn = commit_turn(ctx.session_config(), table_url.as_str()).await;
         let catalog_info = match catalog_table.as_ref() {
             Some(table) => IcebergCatalogCommitCoordinator::load_table_info(ctx, table).await?,
             None => CatalogTableInfo::default(),
@@ -121,10 +120,11 @@ where
         let bytes = match load_metadata_file_bytes(&object_store, &metadata_file).await {
             Ok(bytes) => bytes,
             // Later commits replaced the version found and their clean-up deleted its file.
-            Err(error) if is_not_found(&error) && attempt < MAX_PROCEDURE_COMMIT_RETRIES => {
-                continue;
-            }
             Err(error) if is_not_found(&error) => {
+                drop(turn);
+                if attempts.retry().await {
+                    continue;
+                }
                 return Err(metadata_file_gone(
                     metadata_location.as_deref().unwrap_or(&metadata_file),
                 ));
@@ -132,6 +132,9 @@ where
             Err(error) => return Err(error),
         };
         let base = TableMetadata::from_json(&bytes).map_err(external_error)?;
+        attempts.follow(
+            CommitRetryPolicy::from_properties(&base.properties).map_err(DataFusionError::Plan)?,
+        );
         crate::catalog_tables::check_base(ctx, &base, expected_uuid)?;
         let mut prepared = prepare(base.clone()).await?;
         if !prepared.changed {
@@ -238,10 +241,11 @@ where
                     }
                     uploads.submitted = false;
                     uploads.discard_after(checkpoint).await;
-                    if attempt < MAX_PROCEDURE_COMMIT_RETRIES {
+                    drop(turn);
+                    if attempts.retry().await {
                         continue;
                     }
-                    return Err(procedure_commit_conflict());
+                    return Err(procedure_commit_conflict(&attempts));
                 }
                 CatalogCommitOutcome::NotSupported => {
                     uploads.submitted = false;
@@ -260,10 +264,11 @@ where
             let existing = metadata_files_for_version(&store_context, next_version).await?;
             if !existing.is_empty() {
                 uploads.discard_after(checkpoint).await;
-                if attempt < MAX_PROCEDURE_COMMIT_RETRIES {
+                drop(turn);
+                if attempts.retry().await {
                     continue;
                 }
-                return Err(procedure_commit_conflict());
+                return Err(procedure_commit_conflict(&attempts));
             }
         }
         let mut metadata = base.clone();
@@ -298,10 +303,11 @@ where
             MetadataWriteOutcome::Conflict => {
                 uploads.submitted = false;
                 uploads.discard_after(checkpoint).await;
-                if attempt < MAX_PROCEDURE_COMMIT_RETRIES {
+                drop(turn);
+                if attempts.retry().await {
                     continue;
                 }
-                return Err(procedure_commit_conflict());
+                return Err(procedure_commit_conflict(&attempts));
             }
         }
         if let Some(table) = catalog_table.as_ref()
@@ -332,10 +338,11 @@ where
                 // it did not publish. A lost reply must keep every upload.
                 Err(error) if !uploads.submitted && is_catalog_conflict(&error) => {
                     uploads.discard_after(checkpoint).await;
-                    if attempt < MAX_PROCEDURE_COMMIT_RETRIES {
+                    drop(turn);
+                    if attempts.retry().await {
                         continue;
                     }
-                    return Err(procedure_commit_conflict());
+                    return Err(procedure_commit_conflict(&attempts));
                 }
                 Err(error) => {
                     if crate::catalog_support::commit::definitely_rejected(&error) {
@@ -352,12 +359,12 @@ where
             output: prepared.output,
         });
     }
-    Err(procedure_commit_conflict())
 }
 
-fn procedure_commit_conflict() -> DataFusionError {
+fn procedure_commit_conflict(attempts: &CommitAttempts) -> DataFusionError {
     DataFusionError::Execution(format!(
-        "Iceberg procedure commit failed after {MAX_PROCEDURE_COMMIT_RETRIES} retries due to concurrent metadata updates"
+        "Iceberg procedure commit failed after {} attempts due to concurrent metadata updates",
+        attempts.failed()
     ))
 }
 

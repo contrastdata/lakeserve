@@ -226,18 +226,32 @@ pub(crate) async fn manifest_entries(
         .collect()
 }
 
+/// What `select` makes of each live data and delete file of the current snapshot.
 pub(crate) async fn collect_live_files<T: Send>(
     store: &StoreContext,
     metadata: &TableMetadata,
     concurrency: usize,
     select: impl Fn(DataFile) -> Result<Option<T>> + Sync,
 ) -> Result<Vec<T>> {
+    let select = |entry: ManifestEntry| select(entry.data_file);
+    collect_live_entries(store, metadata, None, concurrency, select).await
+}
+
+/// What `select` makes of each live file of the current snapshot, of the manifests of `content`
+/// alone if it is given.
+pub(crate) async fn collect_live_entries<T: Send>(
+    store: &StoreContext,
+    metadata: &TableMetadata,
+    content: Option<ManifestContentType>,
+    concurrency: usize,
+    select: impl Fn(ManifestEntry) -> Result<Option<T>> + Sync,
+) -> Result<Vec<T>> {
     let manifests = scan_manifests(
         store,
         metadata,
         &ManifestScope {
             snapshots: SnapshotScope::Current,
-            content: None,
+            content,
         },
         None,
     )
@@ -252,7 +266,7 @@ pub(crate) async fn collect_live_files<T: Send>(
                     .await?
                     .into_iter()
                     .filter(|entry| selection.matches(entry))
-                    .filter_map(|entry| select(entry.data_file).transpose())
+                    .filter_map(|entry| select(entry).transpose())
                     .collect::<Result<Vec<_>>>()
             }
         })

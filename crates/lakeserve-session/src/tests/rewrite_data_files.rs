@@ -1697,7 +1697,10 @@ async fn unknown_options_and_strategies_are_errors() -> Result<()> {
     let tables = shape.filled().await?;
     let snapshots = snapshots(&tables).await?;
     for (arguments, message) in [
-        (", options => map('no-such-option', '1')", "not implemented"),
+        (
+            ", options => map('no-such-option', '1')",
+            "Cannot use options",
+        ),
         (
             ", options => map('partial-progress.enabled', 'true')",
             "not implemented",
@@ -1706,7 +1709,10 @@ async fn unknown_options_and_strategies_are_errors() -> Result<()> {
             ", options => map('target-file-size-bytes', 'large')",
             "Invalid",
         ),
-        (", options => map('max-file-size-bytes', '5')", "Invalid"),
+        (
+            ", options => map('max-file-size-bytes', '5')",
+            "must be < 'max-file-size-bytes' (5)",
+        ),
         (", strategy => 'zorder'", "not implemented"),
         (
             ", strategy => 'sort', sort_order => 'zorder(id, p)'",

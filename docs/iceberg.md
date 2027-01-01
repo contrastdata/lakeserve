@@ -265,9 +265,7 @@ commits a write, and an invalid value is an error.
 | `gc.enabled` | `true` | `false` makes `expire_snapshots` and `DROP TABLE ... PURGE` fail. Set it on a table that shares files with another table. In an `iceberg_local` catalog, `DROP TABLE` without `PURGE` deletes the directory anyway. | Experimental |
 | `write.wap.enabled` | `false` | Whether the table follows `spark.wap.branch` and `spark.wap.id`. See [Write-audit-publish](#write-audit-publish). | Experimental |
 
-`commit.retry.*` applies to writes and to `ALTER TABLE` on tables in a catalog. The snapshot
-procedures (`rollback_to_snapshot` and the others) and `ALTER TABLE` on a path table retry a
-conflict five times without waiting, whatever these properties say.
+`commit.retry.*` applies to writes, to `ALTER TABLE` and to the procedures that commit to a table.
 
 These keys are reserved and not stored as properties: `uuid`, `snapshot-count`,
 `current-snapshot-id`, `current-snapshot-summary`, `current-snapshot-timestamp-ms`,
@@ -976,6 +974,7 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
 | `materialize_index` | `table`, `index_name`, `where`, `max_files`, `max_bytes`, `dry_run`, `verify` (first two required) | [Builds missing text indexes](#materializing-an-index) for a bounded batch of Parquet files. | Experimental |
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
+| `rewrite_position_delete_files` | `table`, `options`, `where` (all but `table` optional) | Replaces the position delete files of the current snapshot with few files of the same deletes, in one `replace` snapshot. See [`rewrite_position_delete_files`](#rewrite_position_delete_files). Returns `rewritten_delete_files_count`, `added_delete_files_count`, `rewritten_bytes_count`, `added_bytes_count`. | Experimental |
 | `add_files` | `table`, `source_table`, `partition_filter`, `check_duplicate_files`, `parallelism` (first two required) | Lists existing Parquet files in the table, without moving or rewriting them. See [`add_files`](#add_files). Returns `added_files_count`, `changed_partition_count`. | Experimental |
 | `rewrite_manifests` | `table`, `use_caching`, `spec_id`, `sort_by` (all but `table` optional) | Lists the files of the current snapshot in new manifests of about `commit.manifest.target-size-bytes`, ordered by their partitions, in one `replace` snapshot. It rewrites the manifests of the partition spec `spec_id` (default the table's current one) and orders by the partition fields `sort_by` first. Files keep their sequence numbers and row IDs. With nothing to improve, it adds no snapshot. `use_caching` has no effect. Returns `rewritten_manifests_count`, `added_manifests_count`. | Experimental |
 | `register_table` | `table`, `metadata_file` | Creates `table` in the catalog from the metadata file of an Iceberg table in storage, such as one whose catalog entry was dropped. See [`register_table`](#register_table). Returns `current_snapshot_id`, `total_records_count`, `total_data_files_count`. | Experimental |
@@ -984,8 +983,6 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 
 These procedures are Not implemented:
 
-- `rewrite_position_delete_files` fails with an error pointing to Spark or the catalog's table
-  optimizers.
 - `migrate`, `snapshot`, `compute_partition_stats` and `rewrite_table_path` are rejected.
 
 Any other name in the `system` namespace is an unknown procedure.
@@ -1157,6 +1154,31 @@ Lakeserve deletes files only in these cases, and when it drops a table in an
 During `PURGE`, a file that cannot be deleted stays, with a warning in the server log, and the
 statement succeeds. Everything the current snapshots reach must be readable. Missing manifests and
 manifest lists that only earlier metadata names (as after `expire_snapshots`) are skipped.
+
+### `rewrite_position_delete_files`
+
+```sql
+CALL spark_catalog.system.rewrite_position_delete_files(
+  table => 'events',
+  options => map('min-input-files', '2'),
+  where => 'day = 20261201');
+```
+
+Merge-on-read `DELETE`, `UPDATE` and `MERGE` leave small delete files, which every read of their
+partition opens. The call replaces them, as Iceberg's Spark procedure does, and leaves data files
+alone. To apply the deletes to the data as well, call [`rewrite_data_files`](#rewrite_data_files).
+
+- Files are selected and grouped by partition with the sizing options of `rewrite_data_files`, from
+  `target-file-size-bytes` to `max-concurrent-file-group-rewrites`. The target defaults to
+  `write.delete.target-file-size-bytes`.
+- `where` selects partitions. A condition on other columns selects them all.
+- `write.delete.granularity` decides whether a new file holds the deletes of one data file (`file`,
+  the default) or of a partition (`partition`).
+- Deletes from data files that are no longer in the table are dropped.
+- In format version 3, deletion vectors need no rewrite. The Parquet delete files of a table that
+  was upgraded become deletion vectors, those of a partition all at once.
+- Equality delete files stay as they are.
+- If another commit replaces some of the files meanwhile, the call starts over, at most three times.
 
 ### Snapshot expiry
 

@@ -1,30 +1,36 @@
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, Int32Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch as ArrowRecordBatch;
-use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_common::{DataFusionError, Result};
+use lakeserve_memory::QueryMemory;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::file::properties::WriterProperties;
 use roaring::RoaringTreemap;
+use url::Url;
 
 use crate::io::StoreContext;
+use crate::io::deletion_vector::{DeletionVector, TARGET_PUFFIN_SIZE, write_deletion_vectors};
 use crate::operations::write::arrow_parquet::{ArrowParquetWriter, ParquetObjectSink};
 use crate::operations::write::base_writer::DataFileWriter;
 use crate::operations::write::memory::{SpillablePages, WriterMemory};
 use crate::operations::write::uncommitted::UncommittedFiles;
 use crate::physical_plan::write_context::IcebergBaseWriteContext;
 use crate::physical_plan::write_location::DataLocation;
+use crate::physical_plan::writer_options::IcebergWriterExecOptions;
 use crate::row_level_metadata::{
     MERGE_FILE_METADATA_COLUMN, MERGE_PARTITION_SPEC_ID_COLUMN, ReplacedDeletes,
     RowLevelFileMetadata,
 };
 use crate::spec::delete_index::PositionDeleteFile;
 use crate::spec::types::values::Literal;
-use crate::spec::{DataContentType, DataFile, FormatVersion};
+use crate::spec::{DataContentType, DataFile, FormatVersion, TableMetadata};
+use crate::utils::external_error;
 
 #[derive(Debug, Clone, PartialEq)]
 struct PositionDeleteTarget {
@@ -56,13 +62,16 @@ enum PositionDeleteGranularity {
 }
 
 impl PositionDeleteGranularity {
-    fn from_base_context(base_table_context: &IcebergBaseWriteContext) -> Result<Self> {
+    /// That of the delete files of a table of `format_version` with `properties`.
+    fn of_table(
+        format_version: FormatVersion,
+        properties: &HashMap<String, String>,
+    ) -> Result<Self> {
         const PROPERTY: &str = "write.delete.granularity";
-        match base_table_context
-            .properties
-            .get(PROPERTY)
-            .map(String::as_str)
-        {
+        if format_version >= FormatVersion::V3 {
+            return Ok(Self::File);
+        }
+        match properties.get(PROPERTY).map(String::as_str) {
             // Spark's writes default to one delete file per data file.
             None => Ok(Self::File),
             Some(value) if value.eq_ignore_ascii_case("file") => Ok(Self::File),
@@ -86,16 +95,22 @@ pub(crate) struct PositionDeleteAccumulator {
 
 impl PositionDeleteAccumulator {
     pub(crate) fn try_new(base_table_context: &IcebergBaseWriteContext) -> Result<Self> {
-        Ok(Self {
-            granularity: if base_table_context.format_version == FormatVersion::V3 {
-                PositionDeleteGranularity::File
-            } else {
-                PositionDeleteGranularity::from_base_context(base_table_context)?
-            },
+        let (version, properties) = (
+            base_table_context.format_version,
+            &base_table_context.properties,
+        );
+        Ok(Self::of(PositionDeleteGranularity::of_table(
+            version, properties,
+        )?))
+    }
+
+    fn of(granularity: PositionDeleteGranularity) -> Self {
+        Self {
+            granularity,
             rows_by_group: BTreeMap::new(),
             carried: HashSet::new(),
             replaced: BTreeSet::new(),
-        })
+        }
     }
 
     pub(crate) fn add_batch(
@@ -211,6 +226,30 @@ impl PositionDeleteAccumulator {
         Ok(())
     }
 
+    /// Adds all the rows to delete from a data file.
+    fn add_rows(&mut self, rows: DeletedRows) -> Result<()> {
+        let metadata_json = serde_json::to_string(&rows.partition).map_err(external_error)?;
+        let partition_spec_id = rows.partition_spec_id;
+        let key = match self.granularity {
+            PositionDeleteGranularity::File => PositionDeleteGroupKey::File(rows.data_file.clone()),
+            PositionDeleteGranularity::Partition => PositionDeleteGroupKey::Partition {
+                partition_spec_id,
+                metadata_json: metadata_json.clone(),
+            },
+        };
+        let group = (self.rows_by_group.entry(key)).or_insert_with(|| PositionDeleteRows {
+            target: PositionDeleteTarget {
+                partition_spec_id,
+                metadata_json,
+                partition: rows.partition,
+                replaced_deletes: None,
+            },
+            positions_by_file: BTreeMap::new(),
+        });
+        *(group.positions_by_file.entry(rows.data_file)).or_default() |= rows.positions;
+        Ok(())
+    }
+
     pub(crate) async fn finish_deletion_vectors(
         self,
         table_store: &StoreContext,
@@ -252,7 +291,7 @@ impl PositionDeleteAccumulator {
                         "Iceberg deletion vector position exceeds the data file row count: {path}"
                     );
                 }
-                vectors.push(crate::io::deletion_vector::DeletionVector {
+                vectors.push(DeletionVector {
                     referenced_data_file: path,
                     partition_spec_id: rows.target.partition_spec_id,
                     partition: rows.target.partition.clone(),
@@ -260,13 +299,7 @@ impl PositionDeleteAccumulator {
                 });
             }
         }
-        crate::io::deletion_vector::write_deletion_vectors(
-            data_store,
-            location,
-            vectors,
-            crate::io::deletion_vector::TARGET_PUFFIN_SIZE,
-        )
-        .await
+        write_deletion_vectors(data_store, location, vectors, TARGET_PUFFIN_SIZE).await
     }
 
     /// The memory the positions take.
@@ -377,6 +410,78 @@ impl PositionDeleteAccumulator {
     pub(crate) fn take_replaced(&mut self) -> Vec<String> {
         std::mem::take(&mut self.replaced).into_iter().collect()
     }
+}
+
+/// The rows that position deletes remove from one data file.
+#[derive(Debug)]
+pub(crate) struct DeletedRows {
+    pub(crate) data_file: String,
+    pub(crate) partition_spec_id: i32,
+    pub(crate) partition: Vec<Option<Literal>>,
+    pub(crate) positions: RoaringTreemap,
+}
+
+/// Writes `deletes` into delete files of `target_file_size` bytes as the table of `metadata` keeps
+/// them: deletion vectors since format version 3, and before that Parquet files of its
+/// `write.delete.granularity`. The files are deleted again with what is returned beside them,
+/// unless they are handed on.
+pub(crate) async fn write_deleted_rows(
+    context: &TaskContext,
+    metadata: &TableMetadata,
+    table_url: &Url,
+    deletes: Vec<DeletedRows>,
+    target_file_size: u64,
+) -> Result<(Vec<DataFile>, UncommittedFiles)> {
+    let properties = &metadata.properties;
+    let location = DataLocation::of_table(properties, table_url)?;
+    let store = (context.runtime_env().object_store_registry)
+        .get_store(&location.url)
+        .map_err(external_error)?;
+    let store = StoreContext::new(store, &location.url)?;
+    let files = if metadata.format_version >= FormatVersion::V3 {
+        let vectors = deletes
+            .into_iter()
+            .map(|rows| DeletionVector {
+                referenced_data_file: rows.data_file,
+                partition_spec_id: rows.partition_spec_id,
+                partition: rows.partition,
+                positions: rows.positions,
+            })
+            .collect();
+        let target = usize::try_from(target_file_size).unwrap_or(usize::MAX);
+        write_deletion_vectors(&store, &location, vectors, target.min(TARGET_PUFFIN_SIZE)).await?
+    } else {
+        let mut accumulator = PositionDeleteAccumulator::of(PositionDeleteGranularity::of_table(
+            metadata.format_version,
+            properties,
+        )?);
+        for rows in deletes {
+            accumulator.add_rows(rows)?;
+        }
+        const NAME: &str = "IcebergPositionDeleteRewrite";
+        let mut memory = WriterMemory::new(
+            NAME,
+            context.memory_pool(),
+            Arc::clone(&context.runtime_env().disk_manager),
+            context.session_config().get_extension::<QueryMemory>(),
+        );
+        let reservation = MemoryConsumer::new(NAME).register(context.memory_pool());
+        let parquet = IcebergWriterExecOptions::default().parquet_properties(properties, &[])?;
+        accumulator
+            .flush(
+                &store,
+                &store,
+                &location,
+                &parquet,
+                target_file_size,
+                &mut memory,
+                &reservation,
+            )
+            .await?
+    };
+    let mut uncommitted = UncommittedFiles::default();
+    uncommitted.add(&store, &files);
+    Ok((files, uncommitted))
 }
 
 fn position_delete_target(
@@ -582,8 +687,6 @@ fn position_delete_arrow_schema() -> Schema {
 #[cfg(test)]
 #[expect(clippy::expect_used)]
 mod tests {
-    use url::Url;
-
     use super::*;
     use crate::spec::{PartitionSpec, PrimitiveLiteral, Transform};
 

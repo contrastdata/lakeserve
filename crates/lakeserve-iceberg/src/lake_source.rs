@@ -75,6 +75,7 @@ use crate::operations::CommitBranch;
 use crate::operations::bootstrap::{
     NewTableMetadataStyle, prepare_empty_table_metadata, prepare_empty_table_replacement,
 };
+use crate::operations::commit_retry::{CommitAttempts, CommitRetryPolicy};
 use crate::operations::metadata_commit::{
     PreviousMetadataFile, delete_removed_metadata_files, previous_metadata_log_entry,
     push_metadata_log,
@@ -111,8 +112,6 @@ use crate::utils::partition_transform::{
     catalog_partition_field_from_iceberg, format_partition_expr, format_partition_exprs,
     iceberg_transform_from_partition_field, partition_field_name,
 };
-
-const MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES: usize = 5;
 
 /// Iceberg implementation of [`LakeSource`].
 #[derive(Debug, Default)]
@@ -1694,10 +1693,9 @@ impl IcebergLakeSource {
         let store_ctx = StoreContext::new(object_store.clone(), &table_url)?;
 
         let initial_latest_meta = find_latest_metadata_file(&object_store, &table_url).await?;
-        let mut attempt = 0;
+        let mut attempts = CommitRetryPolicy::default().start();
         loop {
-            attempt += 1;
-            let latest_metadata_file = if attempt == 1 {
+            let latest_metadata_file = if attempts.failed() == 0 {
                 initial_latest_meta.clone()
             } else {
                 find_latest_metadata_file(&object_store, &table_url).await?
@@ -1707,6 +1705,10 @@ impl IcebergLakeSource {
                 load_metadata_file_bytes(&object_store, &latest_metadata_file).await?;
             let mut table_meta =
                 TableMetadata::from_json(&metadata_bytes).map_err(external_error)?;
+            // A statement may be what corrects an invalid policy.
+            attempts.follow(
+                CommitRetryPolicy::from_properties(&table_meta.properties).unwrap_or_default(),
+            );
 
             let previous_entry = previous_metadata_log_entry(
                 &table_url,
@@ -1759,13 +1761,12 @@ impl IcebergLakeSource {
             let next_version_files = metadata_files_for_version(&store_ctx, next_version).await?;
             if !next_version_files.is_empty() {
                 log::warn!(
-                    "Detected existing Iceberg metadata files for version {}: {:?}. Retrying attempt {}",
+                    "Detected existing Iceberg metadata files for version {}: {:?}.",
                     next_version,
-                    next_version_files,
-                    attempt
+                    next_version_files
                 );
-                if attempt >= MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES {
-                    return Err(alter_table_properties_conflict_error());
+                if !attempts.retry().await {
+                    return Err(alter_table_properties_conflict_error(&attempts));
                 }
                 continue;
             }
@@ -1793,13 +1794,12 @@ impl IcebergLakeSource {
                 Ok(_) => {}
                 Err(object_store::Error::AlreadyExists { .. }) => {
                     log::warn!(
-                        "Iceberg metadata file {} already exists for version {}. Retrying attempt {}",
+                        "Iceberg metadata file {} already exists for version {}.",
                         metadata_file,
-                        next_version,
-                        attempt
+                        next_version
                     );
-                    if attempt >= MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES {
-                        return Err(alter_table_properties_conflict_error());
+                    if !attempts.retry().await {
+                        return Err(alter_table_properties_conflict_error(&attempts));
                     }
                     continue;
                 }
@@ -1810,10 +1810,9 @@ impl IcebergLakeSource {
             let conflict_after_write = version_files.iter().any(|path| path != &metadata_file);
             if conflict_after_write {
                 log::warn!(
-                    "Concurrent Iceberg metadata writes detected for version {}: {:?}. Retrying attempt {}",
+                    "Concurrent Iceberg metadata writes detected for version {}: {:?}.",
                     next_version,
-                    version_files,
-                    attempt
+                    version_files
                 );
                 if let Err(error) = store_ctx.prefixed.delete(&metadata_path).await {
                     log::warn!(
@@ -1822,8 +1821,8 @@ impl IcebergLakeSource {
                         error
                     );
                 }
-                if attempt >= MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES {
-                    return Err(alter_table_properties_conflict_error());
+                if !attempts.retry().await {
+                    return Err(alter_table_properties_conflict_error(&attempts));
                 }
                 continue;
             }
@@ -2339,9 +2338,10 @@ pub fn split_iceberg_write_options_and_table_properties(
     Ok((clean_options, table_properties))
 }
 
-fn alter_table_properties_conflict_error() -> DataFusionError {
+fn alter_table_properties_conflict_error(attempts: &CommitAttempts) -> DataFusionError {
     DataFusionError::Execution(format!(
-        "Iceberg ALTER TABLE SET/UNSET TBLPROPERTIES failed after {MAX_ALTER_TABLE_PROPERTIES_COMMIT_RETRIES} retries due to concurrent metadata updates"
+        "Iceberg ALTER TABLE SET/UNSET TBLPROPERTIES failed after {} attempts due to concurrent metadata updates",
+        attempts.failed()
     ))
 }
 

@@ -38,6 +38,7 @@ use lakeserve_source::lakeprocedure::{LakeProcedureCall, LakeProcedurePredicate}
 use serde::{Deserialize, Serialize};
 
 use super::arguments::{optional_string, optional_string_list, optional_string_map};
+use super::file_groups::{FileSizes, RewriteInput, RewriteOptionMap, rewrite_groups};
 use crate::datasource::scan::{IcebergFileScanTask, IcebergScan};
 use crate::lake_source::{IcebergReadPurpose, load_iceberg_read_table};
 use crate::physical_plan::commit::commit_exec::rewrite_commit_schema;
@@ -48,9 +49,6 @@ use crate::spec::{
 use crate::table::files::balance_by_size;
 
 const DEFAULT_TARGET_FILE_SIZE: u64 = 512 * 1024 * 1024;
-const DEFAULT_MIN_INPUT_FILES: usize = 5;
-const DEFAULT_MAX_FILE_GROUP_SIZE: u64 = 100 * 1024 * 1024 * 1024;
-const DEFAULT_MAX_CONCURRENT_FILE_GROUPS: usize = 5;
 const DEFAULT_DELETE_RATIO_THRESHOLD: f64 = 0.3;
 
 /// What the procedure reports of a rewrite once its commit has run.
@@ -265,7 +263,7 @@ pub(super) async fn plan_rewrite_data_files(
     let snapshot_id = crate::utils::snapshot_id::generate_session_snapshot_id(session.config());
 
     // Each writer rewrites whole groups, those of one partition one after another.
-    let mut writers = balance_by_size(groups, options.max_concurrent_file_groups, |group| {
+    let mut writers = balance_by_size(groups, options.sizes.max_concurrent_file_groups, |group| {
         group.iter().map(|file| file.size).sum()
     });
     for groups in &mut writers {
@@ -298,9 +296,9 @@ pub(super) async fn plan_rewrite_data_files(
             options: write_options,
             lakehouse_table,
             metadata_location: table.metadata_location().to_string(),
-            target_file_size: options.target_file_size,
-            min_file_size: options.min_file_size,
-            max_writers: options.max_concurrent_file_groups,
+            target_file_size: options.sizes.target_file_size,
+            min_file_size: options.sizes.min_file_size,
+            max_writers: options.sizes.max_concurrent_file_groups,
             sort_order,
             snapshot_id,
             starting_snapshot_id: snapshot.snapshot_id(),
@@ -454,13 +452,7 @@ fn parse_sort_order(order: &str, metadata: &TableMetadata) -> Result<SortOrder> 
 
 #[derive(Debug, PartialEq)]
 struct RewriteOptions {
-    rewrite_all: bool,
-    target_file_size: u64,
-    min_file_size: u64,
-    max_file_size: u64,
-    min_input_files: usize,
-    max_file_group_size: u64,
-    max_concurrent_file_groups: usize,
+    sizes: FileSizes,
     /// The delete files applying to a data file from which it is rewritten.
     delete_file_threshold: usize,
     /// The share of a data file's rows that deletes of the file remove from which it is
@@ -474,55 +466,28 @@ impl RewriteOptions {
         provided: BTreeMap<String, String>,
         table_properties: &HashMap<String, String>,
     ) -> Result<Self> {
-        let mut options = BTreeMap::new();
-        for (key, value) in provided {
-            let normalized = key.to_ascii_lowercase();
-            if options.insert(normalized.clone(), value).is_some() {
-                return plan_err!("Duplicate rewrite_data_files option '{normalized}'");
-            }
-        }
-        const SUPPORTED: &[&str] = &[
-            "rewrite-all",
-            "target-file-size-bytes",
-            "min-file-size-bytes",
-            "max-file-size-bytes",
-            "min-input-files",
-            "max-file-group-size-bytes",
-            "max-concurrent-file-group-rewrites",
-            "delete-file-threshold",
-            "delete-ratio-threshold",
-            "remove-dangling-deletes",
-        ];
-        if let Some(unsupported) = options
-            .keys()
-            .find(|key| !SUPPORTED.contains(&key.as_str()))
-        {
-            return not_impl_err!("rewrite_data_files option '{unsupported}' is not implemented");
-        }
-
-        let target_file_size = option_u64(&options, "target-file-size-bytes")?
-            .or_else(|| {
-                table_properties
-                    .get(lakeserve_maintenance::TARGET_FILE_SIZE)
-                    .and_then(|value| value.parse().ok())
-            })
+        const DELETE_FILE_THRESHOLD: &str = "delete-file-threshold";
+        const DELETE_RATIO_THRESHOLD: &str = "delete-ratio-threshold";
+        const REMOVE_DANGLING_DELETES: &str = "remove-dangling-deletes";
+        let options = RewriteOptionMap::new(
+            "rewrite_data_files",
+            provided,
+            &[
+                DELETE_FILE_THRESHOLD,
+                DELETE_RATIO_THRESHOLD,
+                REMOVE_DANGLING_DELETES,
+            ],
+        )?;
+        let target_file_size = table_properties
+            .get(lakeserve_maintenance::TARGET_FILE_SIZE)
+            .and_then(|value| value.parse().ok())
             .unwrap_or(DEFAULT_TARGET_FILE_SIZE);
-        let min_file_size = option_u64(&options, "min-file-size-bytes")?
-            .unwrap_or_else(|| target_file_size.saturating_mul(75) / 100);
-        let max_file_size = option_u64(&options, "max-file-size-bytes")?
-            .unwrap_or_else(|| target_file_size.saturating_mul(180) / 100);
-        let min_input_files =
-            option_usize(&options, "min-input-files")?.unwrap_or(DEFAULT_MIN_INPUT_FILES);
-        let rewrite_all = option_bool(&options, "rewrite-all")?.unwrap_or(false);
-        let max_file_group_size = option_u64(&options, "max-file-group-size-bytes")?
-            .unwrap_or(DEFAULT_MAX_FILE_GROUP_SIZE);
-        let max_concurrent_file_groups =
-            option_usize(&options, "max-concurrent-file-group-rewrites")?
-                .unwrap_or(DEFAULT_MAX_CONCURRENT_FILE_GROUPS);
-        let delete_file_threshold =
-            option_usize(&options, "delete-file-threshold")?.unwrap_or(usize::MAX);
+        let delete_file_threshold = options.number(DELETE_FILE_THRESHOLD)?.unwrap_or(usize::MAX);
+        if delete_file_threshold == 0 {
+            return plan_err!("'{DELETE_FILE_THRESHOLD}' is set to 0 but must be > 0");
+        }
         let delete_ratio_threshold = options
-            .get("delete-ratio-threshold")
+            .text(DELETE_RATIO_THRESHOLD)
             .map(|value| {
                 value
                     .parse::<f64>()
@@ -530,45 +495,18 @@ impl RewriteOptions {
                     .filter(|ratio| *ratio > 0.0 && *ratio <= 1.0)
                     .ok_or_else(|| {
                         plan_datafusion_err!(
-                            "Invalid rewrite_data_files option 'delete-ratio-threshold={value}': \
+                            "Invalid rewrite_data_files option '{DELETE_RATIO_THRESHOLD}={value}': \
                              expected a number above 0 and at most 1"
                         )
                     })
             })
             .transpose()?
             .unwrap_or(DEFAULT_DELETE_RATIO_THRESHOLD);
-        let remove_dangling_deletes =
-            option_bool(&options, "remove-dangling-deletes")?.unwrap_or(false);
-        if max_file_group_size == 0 || max_concurrent_file_groups == 0 {
-            return plan_err!(
-                "rewrite_data_files max-file-group-size-bytes and \
-                 max-concurrent-file-group-rewrites must be positive"
-            );
-        }
-        if target_file_size == 0
-            || min_input_files == 0
-            || delete_file_threshold == 0
-            || min_file_size >= target_file_size
-            || target_file_size >= max_file_size
-        {
-            return plan_err!(
-                "Invalid rewrite_data_files sizing options: min-file-size-bytes must be less than \
-                 the positive target-file-size-bytes, target-file-size-bytes must be less than \
-                 max-file-size-bytes, and min-input-files and delete-file-threshold must be \
-                 positive"
-            );
-        }
         Ok(Self {
-            rewrite_all,
-            target_file_size,
-            min_file_size,
-            max_file_size,
-            min_input_files,
-            max_file_group_size,
-            max_concurrent_file_groups,
+            sizes: FileSizes::new(&options, target_file_size)?,
             delete_file_threshold,
             delete_ratio_threshold,
-            remove_dangling_deletes,
+            remove_dangling_deletes: options.flag(REMOVE_DANGLING_DELETES)?.unwrap_or(false),
         })
     }
 
@@ -623,47 +561,45 @@ impl RewriteFile {
     }
 }
 
+impl RewriteInput for &RewriteFile {
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn partition(&self) -> PartitionKey {
+        PartitionKey::new(self.spec_id, &self.partition)
+    }
+}
+
 /// The groups of `files` to rewrite, as Iceberg's `BinPackRewriteFilePlanner` selects them.
 fn select_file_groups<'a>(
     files: &'a [RewriteFile],
     options: &RewriteOptions,
 ) -> Result<Vec<Vec<&'a RewriteFile>>> {
+    let deletes =
+        |file: &RewriteFile| options.too_many_deletes(file) || options.too_high_delete_ratio(file);
     let candidates = files
         .iter()
-        .filter(|file| {
-            options.rewrite_all
-                || file.size < options.min_file_size
-                || file.size > options.max_file_size
-                || options.too_many_deletes(file)
-                || options.too_high_delete_ratio(file)
-        })
+        .filter(|file| options.sizes.selects(file.size) || deletes(file))
         .collect::<Vec<_>>();
-    let mut selected = Vec::new();
-    for group in rewrite_groups(&candidates, options.max_file_group_size)? {
-        let input_size = group
-            .iter()
-            .try_fold(0u64, |total, file| total.checked_add(file.size))
-            .ok_or_else(|| plan_datafusion_err!("rewrite_data_files group byte count overflow"))?;
-        let enough_input_files = group.len() > 1 && group.len() >= options.min_input_files;
-        let enough_content = group.len() > 1 && input_size > options.target_file_size;
-        let too_much_content = input_size > options.max_file_size;
-        let deletes = group
-            .iter()
-            .any(|file| options.too_many_deletes(file) || options.too_high_delete_ratio(file));
-        if options.rewrite_all
-            || enough_input_files
-            || enough_content
-            || too_much_content
-            || deletes
-        {
-            // A file of another format in a group that is left alone is no error.
-            if group.iter().any(|file| !file.parquet) {
-                return not_impl_err!("rewrite_data_files supports only Parquet data files");
-            }
-            selected.push(group);
-        }
+    let mut groups = rewrite_groups(candidates, options.sizes.max_file_group_size);
+    groups.retain(|group| {
+        (options.sizes).selects_group(group.iter().map(|file| file.size))
+            || group.iter().any(|file| deletes(file))
+    });
+    // A file of another format in a group that is left alone is no error.
+    only_parquet(groups)
+}
+
+fn only_parquet(groups: Vec<Vec<&RewriteFile>>) -> Result<Vec<Vec<&RewriteFile>>> {
+    if groups.iter().flatten().any(|file| !file.parquet) {
+        return not_impl_err!("rewrite_data_files supports only Parquet data files");
     }
-    Ok(selected)
+    Ok(groups)
 }
 
 /// The groups of the files of `files` that `paths` names, whatever their sizes: the files that a
@@ -680,94 +616,14 @@ fn listed_file_groups<'a>(
         .iter()
         .filter(|file| paths.contains(file.path.as_str()))
         .collect::<Vec<_>>();
-    let mut groups = rewrite_groups(&candidates, options.max_file_group_size)?;
+    let mut groups = rewrite_groups(candidates, options.sizes.max_file_group_size);
     groups.retain(|group| {
         group.len() > 1
             || group
                 .iter()
                 .any(|file| options.too_many_deletes(file) || options.too_high_delete_ratio(file))
     });
-    if groups.iter().flatten().any(|file| !file.parquet) {
-        return not_impl_err!("rewrite_data_files supports only Parquet data files");
-    }
-    Ok(groups)
-}
-
-/// The files of each partition packed into groups of at most `max_group_size` bytes, a larger
-/// file in a group of its own.
-fn rewrite_groups<'a>(
-    files: &[&'a RewriteFile],
-    max_group_size: u64,
-) -> Result<Vec<Vec<&'a RewriteFile>>> {
-    if max_group_size == 0 {
-        return plan_err!("Iceberg rewrite group size must be positive");
-    }
-    let mut partitions = HashMap::new();
-    for file in files {
-        partitions
-            .entry(PartitionKey::new(file.spec_id, &file.partition))
-            .or_insert_with(Vec::new)
-            .push(*file);
-    }
-    let mut groups: Vec<Vec<&RewriteFile>> = Vec::new();
-    for mut files in partitions.into_values() {
-        files.sort_by(|left, right| right.size.cmp(&left.size).then(left.path.cmp(&right.path)));
-        let mut capacity = BTreeSet::new();
-        for file in files {
-            if let Some((remaining, index)) = capacity.range((file.size, 0)..).next().copied() {
-                capacity.remove(&(remaining, index));
-                capacity.insert((remaining - file.size, index));
-                groups[index].push(file);
-            } else {
-                // A file is rewritten whole.
-                if file.size < max_group_size {
-                    capacity.insert((max_group_size - file.size, groups.len()));
-                }
-                groups.push(vec![file]);
-            }
-        }
-    }
-    for group in &mut groups {
-        group.sort_by(|left, right| left.path.cmp(&right.path));
-    }
-    groups.sort_by(|left, right| {
-        left.first()
-            .map(|file| &file.path)
-            .cmp(&right.first().map(|file| &file.path))
-    });
-    Ok(groups)
-}
-
-fn option_u64(options: &BTreeMap<String, String>, name: &str) -> Result<Option<u64>> {
-    options
-        .get(name)
-        .map(|value| {
-            value.parse::<u64>().map_err(|error| {
-                plan_datafusion_err!("Invalid rewrite_data_files option '{name}={value}': {error}")
-            })
-        })
-        .transpose()
-}
-
-fn option_usize(options: &BTreeMap<String, String>, name: &str) -> Result<Option<usize>> {
-    option_u64(options, name)?
-        .map(|value| {
-            usize::try_from(value).map_err(|error| {
-                plan_datafusion_err!("Invalid rewrite_data_files option '{name}={value}': {error}")
-            })
-        })
-        .transpose()
-}
-
-fn option_bool(options: &BTreeMap<String, String>, name: &str) -> Result<Option<bool>> {
-    options
-        .get(name)
-        .map(|value| match value.to_ascii_lowercase().as_str() {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            _ => plan_err!("Invalid rewrite_data_files option '{name}={value}': expected boolean"),
-        })
-        .transpose()
+    only_parquet(groups)
 }
 
 #[cfg(test)]

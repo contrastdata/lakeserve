@@ -2481,13 +2481,13 @@ async fn unsupported_snapshot_maintenance_preserves_the_session_read_state() -> 
     assert_eq!(first.value(COUNT).await?.0, "1000");
     writer.sql("DELETE FROM fact WHERE k < 5").await?;
     assert_eq!(first.value(COUNT).await?.0, "1000");
-    // The catalog owns compaction. A rejected procedure cannot invalidate a reader.
+    // A rejected procedure cannot invalidate a reader.
     let error = writer
-        .sql("CALL system.rewrite_position_delete_files(table => 'fact')")
+        .sql("CALL system.compute_partition_stats(table => 'fact')")
         .await
         .err()
-        .ok_or("compaction belongs to the catalog")?;
-    assert!(error.to_string().contains("table maintenance"));
+        .ok_or("the procedure is not implemented")?;
+    assert!(error.to_string().contains("not implemented"), "{error}");
     assert_eq!(first.value(COUNT).await?.0, "1000");
     pass(3600).await;
     assert_eq!(first.value(COUNT).await?.0, "500");

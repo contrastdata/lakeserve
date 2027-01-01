@@ -131,6 +131,7 @@ mod tests {
     mod rewrite_data_files;
     mod rewrite_manifests;
     mod rewrite_memory;
+    mod rewrite_position_deletes;
     mod sentences;
 
     mod row_samples;

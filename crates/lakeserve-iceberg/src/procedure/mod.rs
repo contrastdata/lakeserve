@@ -18,12 +18,14 @@ mod changelog_view;
 pub(crate) mod compute_table_stats;
 mod descriptor;
 pub(crate) mod expire_snapshots;
+mod file_groups;
 mod logical;
 pub(crate) mod materialize_index;
 mod reachable;
 mod register_table;
 mod remove_orphan_files;
 pub(crate) mod rewrite_data_files;
+pub(crate) mod rewrite_position_deletes;
 pub(crate) mod snapshot;
 pub(crate) mod table;
 
@@ -110,6 +112,23 @@ impl LakeProcedureProvider for IcebergLakeSource {
                     call.clone(),
                     None,
                     ProcedurePlan::MaterializeIndex(Box::new(plan)),
+                )?),
+            });
+            return Ok(LakeProcedurePlan::coordinator(implementation));
+        }
+        if matches!(
+            procedure_type,
+            IcebergProcedureType::RewritePositionDeleteFiles
+        ) {
+            let LakeProcedurePlanningTarget::Table { info, predicates } = target else {
+                return plan_err!("Iceberg system procedures require a table target");
+            };
+            let plan = rewrite_position_deletes::plan(session, *info, &predicates).await?;
+            let implementation = LogicalPlan::Extension(Extension {
+                node: Arc::new(IcebergProcedureNode::try_new_with_plan(
+                    call.clone(),
+                    None,
+                    ProcedurePlan::RewritePositionDeletes(plan),
                 )?),
             });
             return Ok(LakeProcedurePlan::coordinator(implementation));
@@ -309,18 +328,19 @@ mod tests {
             "add_files",
             "create_changelog_view",
             "register_table",
+            "rewrite_position_delete_files",
         ] {
             assert!(matches!(
                 source.resolve_procedure(&namespace, supported),
                 LakeProcedureResolution::Supported(_)
             ));
         }
-        let resolution = source.resolve_procedure(&namespace, "rewrite_position_delete_files");
+        let resolution = source.resolve_procedure(&namespace, "migrate");
         assert!(
             matches!(
                 &resolution,
                 LakeProcedureResolution::Unsupported { reason }
-                    if reason.contains("table maintenance")
+                    if reason.contains("not implemented")
             ),
             "{resolution:?}"
         );
@@ -402,6 +422,7 @@ mod tests {
                 "register_table",
                 "publish_changes",
                 "create_changelog_view",
+                "rewrite_position_delete_files",
                 "fast_forward",
                 "compute_table_stats",
             ]

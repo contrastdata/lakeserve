@@ -256,6 +256,20 @@ impl IcebergProcedureType {
                 ],
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::RewritePositionDeleteFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::optional("options", LakeProcedureDataType::StringMap),
+                    LakeProcedureParameter::optional("where", LakeProcedureDataType::SqlPredicate),
+                ],
+                vec![
+                    LakeProcedureField::new("rewritten_delete_files_count", int, false),
+                    LakeProcedureField::new("added_delete_files_count", int, false),
+                    LakeProcedureField::new("rewritten_bytes_count", long, false),
+                    LakeProcedureField::new("added_bytes_count", long, false),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::RewriteManifests => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -377,20 +391,7 @@ impl IcebergProcedureType {
         })
     }
 
-    /// Whether the procedure is table maintenance that Lakeserve leaves to Spark or the catalog's
-    /// table optimizers.
-    const fn maintains_tables(self) -> bool {
-        matches!(self, Self::RewritePositionDeleteFiles)
-    }
-
     pub(super) fn unsupported_reason(self) -> String {
-        if self.maintains_tables() {
-            return format!(
-                "Iceberg system procedure '{}' is table maintenance, which Lakeserve leaves to \
-                 Spark or the catalog's table optimizers",
-                self.name()
-            );
-        }
         format!(
             "Iceberg system procedure '{}' is recognized but not implemented",
             self.name()

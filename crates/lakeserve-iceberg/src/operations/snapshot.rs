@@ -189,6 +189,8 @@ pub enum SnapshotUpdateKind {
     RewriteDataFiles,
     /// `rewrite_manifests`: the same files, listed in other manifests.
     RewriteManifests,
+    /// `rewrite_position_delete_files`: replaces delete files with others of the same deletes.
+    RewriteDeleteFiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,7 +233,9 @@ impl SnapshotUpdateKind {
     ) -> Operation {
         match self {
             Self::Truncate => Operation::Delete,
-            Self::RewriteDataFiles | Self::RewriteManifests => Operation::Replace,
+            Self::RewriteDataFiles | Self::RewriteManifests | Self::RewriteDeleteFiles => {
+                Operation::Replace
+            }
             Self::FastAppend => Operation::Append,
             Self::FullOverwrite => Operation::Overwrite,
             Self::RowDelta if changes.adds_data_files() && !changes.adds_delete_files() => {
@@ -293,6 +297,9 @@ pub struct SnapshotProducer<'a> {
     /// The data sequence number of the added data files, if not the new snapshot's: that of
     /// the snapshot a rewrite read, so that deletes committed since still apply to its rows.
     added_data_sequence_number: Option<i64>,
+    /// The data sequence number of the added delete files, if not the new snapshot's: that of
+    /// the newest delete file that they replace.
+    added_delete_sequence_number: Option<i64>,
     manifest_merge: super::manifest_merge::ManifestMergeConfig,
     /// The manifests to rewrite, rather than to merge.
     manifest_rewrite: Option<super::manifest_rewrite::ManifestRewrite>,
@@ -442,6 +449,7 @@ impl<'a> SnapshotProducer<'a> {
             row_lineage_start_row_id: None,
             dynamic_partition_overwrite: false,
             added_data_sequence_number: None,
+            added_delete_sequence_number: None,
             manifest_merge: Default::default(),
             manifest_rewrite: None,
             action_summary_properties: Default::default(),
@@ -517,8 +525,19 @@ impl<'a> SnapshotProducer<'a> {
         self
     }
 
-    pub(super) fn added_data_sequence_number(&self) -> Option<i64> {
-        self.added_data_sequence_number
+    /// Gives the added delete files the data sequence number `sequence_number` rather than the
+    /// new snapshot's, so that they delete no row that was written since.
+    pub(crate) fn with_added_delete_sequence_number(mut self, sequence_number: i64) -> Self {
+        self.added_delete_sequence_number = Some(sequence_number);
+        self
+    }
+
+    /// The data sequence number of the added files of `content`, if not the new snapshot's.
+    pub(super) fn added_sequence_number(&self, content: &ManifestContentType) -> Option<i64> {
+        match content {
+            ManifestContentType::Data => self.added_data_sequence_number,
+            ManifestContentType::Deletes => self.added_delete_sequence_number,
+        }
     }
 
     pub fn with_added_delete_files(mut self, delete_files: Vec<DataFile>) -> Self {

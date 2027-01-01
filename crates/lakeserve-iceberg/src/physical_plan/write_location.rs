@@ -198,6 +198,13 @@ pub(crate) struct DataLocation {
 }
 
 impl DataLocation {
+    /// That of the table at `table_url` with `properties`.
+    pub(crate) fn of_table(properties: &HashMap<String, String>, table_url: &Url) -> Result<Self> {
+        let url = resolve_data_location_from_properties(properties, table_url)?;
+        let layout = FileLayout::from_properties(properties, table_url, &url)?;
+        Ok(Self { url, layout })
+    }
+
     /// A path for a new Parquet file: that below the location, and that which manifests name.
     pub(crate) fn new_parquet_file(&self, prefix: &str) -> Result<(ObjectPath, String)> {
         self.new_file(&format!("{prefix}-{}.parquet", uuid::Uuid::new_v4()))

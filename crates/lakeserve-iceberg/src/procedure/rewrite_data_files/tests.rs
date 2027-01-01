@@ -36,13 +36,12 @@ fn options(pairs: &[(&str, &str)]) -> Result<RewriteOptions> {
 
 fn sized(min: u64, target: u64, max: u64, min_input_files: usize) -> RewriteOptions {
     RewriteOptions {
-        rewrite_all: false,
-        target_file_size: target,
-        min_file_size: min,
-        max_file_size: max,
-        min_input_files,
-        max_file_group_size: DEFAULT_MAX_FILE_GROUP_SIZE,
-        max_concurrent_file_groups: DEFAULT_MAX_CONCURRENT_FILE_GROUPS,
+        sizes: FileSizes {
+            min_file_size: min,
+            max_file_size: max,
+            min_input_files,
+            ..FileSizes::of_target(target)
+        },
         delete_file_threshold: usize::MAX,
         delete_ratio_threshold: DEFAULT_DELETE_RATIO_THRESHOLD,
         remove_dangling_deletes: false,
@@ -124,8 +123,7 @@ fn rewrite_groups_scale_and_keep_partitions_separate() -> Result<()> {
     let files = (0..20)
         .map(|index| data_file(&format!("file-{index:02}"), 60, index % 2))
         .collect::<Vec<_>>();
-    let selected = files.iter().collect::<Vec<_>>();
-    let groups = rewrite_groups(&selected, 100)?;
+    let groups = rewrite_groups(files.iter().collect(), 100);
     assert_eq!(groups.len(), 20);
     assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), files.len());
     for group in groups {
@@ -146,8 +144,7 @@ fn rewrite_group_limit_packs_small_files_and_isolates_oversized_files() -> Resul
         .enumerate()
         .map(|(index, size)| data_file(&format!("file-{index}"), size, 0))
         .collect::<Vec<_>>();
-    let selected = files.iter().collect::<Vec<_>>();
-    let groups = rewrite_groups(&selected, 100)?;
+    let groups = rewrite_groups(files.iter().collect(), 100);
     assert_eq!(
         groups
             .iter()
@@ -160,8 +157,7 @@ fn rewrite_group_limit_packs_small_files_and_isolates_oversized_files() -> Resul
         groups[*index].iter().map(|file| file.size).sum()
     });
     assert_eq!(assignments, vec![vec![2], vec![0, 1]]);
-    assert!(rewrite_groups(&[], 100)?.is_empty());
-    assert!(rewrite_groups(&selected, 0).is_err());
+    assert!(rewrite_groups(Vec::<&RewriteFile>::new(), 100).is_empty());
     Ok(())
 }
 
@@ -180,7 +176,7 @@ fn rewrite_all_selects_every_file_in_groups_of_its_partition() -> Result<()> {
     );
     options = sized(300, 400, 720, 5);
     assert!(select_file_groups(&files, &options)?.is_empty());
-    options.rewrite_all = true;
+    options.sizes.rewrite_all = true;
     assert_eq!(
         paths(select_file_groups(&files, &options)?),
         vec![vec!["p1-a", "p1-b"], vec!["p2-a"]]
@@ -273,13 +269,15 @@ fn options_default_as_iceberg_defaults_them() -> Result<()> {
     assert_eq!(
         options(&[])?,
         RewriteOptions {
-            rewrite_all: false,
-            target_file_size: 512 * 1024 * 1024,
-            min_file_size: 384 * 1024 * 1024,
-            max_file_size: 966_367_641,
-            min_input_files: 5,
-            max_file_group_size: 100 * 1024 * 1024 * 1024,
-            max_concurrent_file_groups: 5,
+            sizes: FileSizes {
+                rewrite_all: false,
+                target_file_size: 512 * 1024 * 1024,
+                min_file_size: 384 * 1024 * 1024,
+                max_file_size: 966_367_641,
+                min_input_files: 5,
+                max_file_group_size: 100 * 1024 * 1024 * 1024,
+                max_concurrent_file_groups: 5,
+            },
             delete_file_threshold: usize::MAX,
             delete_ratio_threshold: 0.3,
             remove_dangling_deletes: false,
@@ -289,7 +287,7 @@ fn options_default_as_iceberg_defaults_them() -> Result<()> {
         "write.target-file-size-bytes".to_string(),
         "1000".to_string(),
     )]);
-    let from_table = RewriteOptions::new(BTreeMap::new(), &table)?;
+    let from_table = RewriteOptions::new(BTreeMap::new(), &table)?.sizes;
     assert_eq!(
         (
             from_table.min_file_size,
@@ -311,13 +309,15 @@ fn options_default_as_iceberg_defaults_them() -> Result<()> {
     assert_eq!(
         given,
         RewriteOptions {
-            rewrite_all: true,
-            target_file_size: 268_435_456,
-            min_file_size: 201_326_592,
-            max_file_size: 483_183_820,
-            min_input_files: 2,
-            max_file_group_size: 10_995_116_277_760,
-            max_concurrent_file_groups: 3,
+            sizes: FileSizes {
+                rewrite_all: true,
+                target_file_size: 268_435_456,
+                min_file_size: 201_326_592,
+                max_file_size: 483_183_820,
+                min_input_files: 2,
+                max_file_group_size: 10_995_116_277_760,
+                max_concurrent_file_groups: 3,
+            },
             delete_file_threshold: 4,
             delete_ratio_threshold: 0.5,
             remove_dangling_deletes: true,
@@ -336,13 +336,13 @@ fn a_finished_indexed_file_stays_out_of_the_next_compaction() -> Result<()> {
         .map(|i| data_file(&format!("part{i}"), 100 << 20, 0))
         .collect::<Vec<_>>();
     let defaults = RewriteOptions::new(BTreeMap::new(), &properties)?;
-    assert_eq!(defaults.min_file_size, 96 << 20);
+    assert_eq!(defaults.sizes.min_file_size, 96 << 20);
     assert!(select_file_groups(&files, &defaults)?.is_empty());
     let larger = RewriteOptions::new(
         BTreeMap::from([("target-file-size-bytes".into(), (256 << 20).to_string())]),
         &properties,
     )?;
-    assert_eq!(larger.min_file_size, 192 << 20);
+    assert_eq!(larger.sizes.min_file_size, 192 << 20);
     assert_eq!(select_file_groups(&files, &larger)?[0].len(), 5);
     Ok(())
 }
@@ -354,9 +354,12 @@ fn the_compaction_of_the_benchmarks_parses() -> Result<()> {
         ("target-file-size-bytes", "268435456"),
         ("max-file-group-size-bytes", "10995116277760"),
     ])?;
-    assert!(options.rewrite_all);
+    assert!(options.sizes.rewrite_all);
     assert_eq!(
-        (options.target_file_size, options.max_file_group_size),
+        (
+            options.sizes.target_file_size,
+            options.sizes.max_file_group_size
+        ),
         (268_435_456, 10_995_116_277_760)
     );
     Ok(())

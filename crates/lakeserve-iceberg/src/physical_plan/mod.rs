@@ -20,7 +20,7 @@ pub mod metadata_relation_exec;
 pub mod metadata_scan_exec;
 pub mod partition_transform_expr;
 pub mod plan_builder;
-mod position_delete_writer;
+pub(crate) mod position_delete_writer;
 pub mod procedure_exec;
 pub(crate) mod write_context;
 pub mod write_distribution;
@@ -32,7 +32,7 @@ pub mod write_requirements;
 mod write_statistics;
 pub mod writer_completion;
 mod writer_exec;
-mod writer_options;
+pub(crate) mod writer_options;
 mod writer_store;
 
 pub use commit::commit_exec::IcebergCommitExec;

@@ -94,6 +94,11 @@ pub struct CommitAttempts {
 }
 
 impl CommitAttempts {
+    /// Goes by another policy from now on, such as that of the table once it is read.
+    pub fn follow(&mut self, policy: CommitRetryPolicy) {
+        self.policy = policy;
+    }
+
     /// Records a failed attempt and waits before the next one, or returns false when the policy
     /// allows no further attempt.
     pub async fn retry(&mut self) -> bool {

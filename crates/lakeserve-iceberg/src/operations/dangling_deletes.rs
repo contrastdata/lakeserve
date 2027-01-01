@@ -5,17 +5,14 @@
 use std::collections::{HashMap, HashSet};
 
 use datafusion_common::Result;
-use futures::{StreamExt, TryStreamExt, stream};
 
 use crate::io::StoreContext;
 use crate::spec::delete_index::referenced_path;
 use crate::spec::{
-    DataContentType, DataFile, ManifestContentType, PartitionKey, PartitionKeys, PartitionSpec,
-    TableMetadata,
+    DataContentType, DataFile, ManifestContentType, ManifestEntry, PartitionKey, PartitionKeys,
+    PartitionSpec, TableMetadata,
 };
-use crate::table::files::{
-    EntrySelection, ManifestScope, SnapshotScope, manifest_entries, scan_manifests,
-};
+use crate::table::files::collect_live_entries;
 
 /// How many manifests are read at once.
 const MANIFEST_CONCURRENCY: usize = 8;
@@ -36,44 +33,33 @@ pub(crate) async fn dangling_delete_files(
     added: &[DataFile],
     added_sequence_number: i64,
 ) -> Result<Vec<DataFile>> {
-    let manifests = scan_manifests(
+    let live = |entry: ManifestEntry| LiveFile {
+        sequence_number: entry.sequence_number.unwrap_or(0),
+        file: entry.data_file,
+    };
+    let deletes = collect_live_entries(
         store,
         metadata,
-        &ManifestScope {
-            snapshots: SnapshotScope::Current,
-            content: None,
-        },
-        None,
+        Some(ManifestContentType::Deletes),
+        MANIFEST_CONCURRENCY,
+        |entry| Ok(Some(live(entry))),
     )
     .await?;
-    if !manifests
-        .iter()
-        .any(|manifest| manifest.content == ManifestContentType::Deletes)
-    {
+    if deletes.is_empty() {
         return Ok(vec![]);
     }
-    let selection = EntrySelection::live();
-    let entries = stream::iter(manifests)
-        .map(|manifest| async move { manifest_entries(store, &manifest).await })
-        .buffered(MANIFEST_CONCURRENCY)
-        .try_collect::<Vec<_>>()
-        .await?;
     let removed = removed.iter().map(String::as_str).collect::<HashSet<_>>();
-    let (mut data, mut deletes) = (vec![], vec![]);
-    for entry in entries.into_iter().flatten() {
-        if !selection.matches(&entry) {
-            continue;
-        }
-        let live = LiveFile {
-            sequence_number: entry.sequence_number.unwrap_or(0),
-            file: entry.data_file,
-        };
-        match live.file.content {
-            DataContentType::Data if removed.contains(live.file.file_path.as_str()) => {}
-            DataContentType::Data => data.push(live),
-            _ => deletes.push(live),
-        }
-    }
+    let mut data = collect_live_entries(
+        store,
+        metadata,
+        Some(ManifestContentType::Data),
+        MANIFEST_CONCURRENCY,
+        |entry| {
+            let removed = removed.contains(entry.data_file.file_path.as_str());
+            Ok((!removed).then(|| live(entry)))
+        },
+    )
+    .await?;
     data.extend(added.iter().map(|file| LiveFile {
         file: file.clone(),
         sequence_number: added_sequence_number,

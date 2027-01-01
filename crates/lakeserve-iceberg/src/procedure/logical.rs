@@ -20,6 +20,8 @@ pub(crate) enum ProcedurePlan {
     RewriteDataFiles(RewriteDataFilesOutput),
     /// The table version, predicate and budgets to apply to its live manifests.
     MaterializeIndex(Box<super::materialize_index::MaterializePlan>),
+    /// The partitions whose position delete files to rewrite.
+    RewritePositionDeletes(super::rewrite_position_deletes::RewritePositionDeletesPlan),
 }
 
 impl ProcedurePlan {
@@ -29,6 +31,15 @@ impl ProcedurePlan {
             Self::ComputeTableStats(_) => "compute_table_stats",
             Self::RewriteDataFiles(_) => "rewrite_data_files",
             Self::MaterializeIndex(_) => "materialize_index",
+            Self::RewritePositionDeletes(_) => "rewrite_position_delete_files",
+        }
+    }
+
+    /// Whether the procedure consumes a physical input.
+    pub(crate) fn has_input(&self) -> bool {
+        match self {
+            Self::ComputeTableStats(_) | Self::RewriteDataFiles(_) => true,
+            Self::MaterializeIndex(_) | Self::RewritePositionDeletes(_) => false,
         }
     }
 }

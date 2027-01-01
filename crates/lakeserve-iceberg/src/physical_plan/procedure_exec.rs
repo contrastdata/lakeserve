@@ -171,7 +171,7 @@ impl IcebergProcedureExec {
             }
             (LakeProcedureAccess::MetadataCommit, None, None, None) => {}
             (LakeProcedureAccess::MetadataCommit, None, input, Some(plan))
-                if input.is_none() == matches!(plan, ProcedurePlan::MaterializeIndex(_))
+                if input.is_some() == plan.has_input()
                     && self
                         .call
                         .invocation
@@ -325,6 +325,15 @@ impl ExecutionPlan for IcebergProcedureExec {
             }
             if let Some(ProcedurePlan::MaterializeIndex(plan)) = &input_plan {
                 return crate::procedure::materialize_index::execute(
+                    &context,
+                    &table,
+                    plan,
+                    &call.invocation,
+                )
+                .await;
+            }
+            if let Some(ProcedurePlan::RewritePositionDeletes(plan)) = &input_plan {
+                return crate::procedure::rewrite_position_deletes::execute(
                     &context,
                     &table,
                     plan,

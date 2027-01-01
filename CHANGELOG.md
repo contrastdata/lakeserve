@@ -323,6 +323,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - Parquet, CSV and JSON tables partitioned by a DOUBLE, DECIMAL or TIMESTAMP column have Spark's
   names for the directories, such as `x=1.0`.
 
+- Procedures on Iceberg tables and `ALTER TABLE` of a table read by its path follow the table's
+  `commit.retry.*` properties when another writer commits first, and wait between their attempts.
+  They tried five times without waiting, which a busy table could refuse every time.
+
 - `INSERT INTO t VALUES ...` into an Iceberg table works on a server without a configured catalog. It
   failed with `TABLE_OR_VIEW_NOT_FOUND`, because the buffer of inserts commits in another session, and
   each session has a catalog in memory of its own.
@@ -1052,6 +1056,10 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 
 - `CALL system.add_files` lists existing Parquet files in an [Iceberg table](docs/iceberg.md#add_files)
   without copying them, with partitions from their directories. It was refused.
+
+- Iceberg's `rewrite_position_delete_files` procedure, with its `options` and `where`. It replaces the
+  many small delete files that merge-on-read writes leave with few, drops the deletes from data files
+  that are gone, and turns those of a table upgraded to format version 3 into deletion vectors.
 
 - `CALL system.rewrite_manifests` for Iceberg tables lists the files of the current snapshot in fewer,
   larger manifests, ordered by partition, so that queries read less metadata. It was refused.

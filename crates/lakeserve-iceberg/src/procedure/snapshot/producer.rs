@@ -1,6 +1,5 @@
 //! The new snapshots that procedures add to a table's `main` branch.
 
-use datafusion::arrow::array::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
 
 use super::operation::{PreparedSnapshotOperation, main_snapshot_id, snapshot};
@@ -69,13 +68,35 @@ impl<'a> NextSnapshot<'a> {
     }
 }
 
+/// Prepares the commit of a snapshot that replaces the delete files `replaced` of `metadata` with
+/// those of `added`, which delete the same rows and take the data sequence number
+/// `sequence_number`.
+pub(crate) async fn replace_delete_files<T>(
+    store: &StoreContext,
+    table_url: &url::Url,
+    metadata: &TableMetadata,
+    (added, replaced): (Vec<DataFile>, Vec<DataFile>),
+    sequence_number: i64,
+    output: T,
+) -> Result<PreparedSnapshotOperation<T>> {
+    let next = NextSnapshot::new(store, table_url, metadata, CommitBranch::default())?;
+    let producer = (next.producer(vec![])?)
+        .with_added_delete_files(added)
+        .with_removed_delete_files(replaced)
+        .with_added_delete_sequence_number(sequence_number);
+    prepare_snapshot(producer, SnapshotUpdateKind::RewriteDeleteFiles, |_, _| {
+        Ok(output)
+    })
+    .await
+}
+
 /// Prepares the commit of the snapshot of `producer`. `output` makes the procedure's result from
 /// the snapshot's ID and what was prepared.
-pub(super) async fn prepare_snapshot(
+pub(super) async fn prepare_snapshot<T>(
     producer: SnapshotProducer<'_>,
     kind: SnapshotUpdateKind,
-    output: impl FnOnce(i64, &PreparedSnapshotCommit) -> Result<RecordBatch>,
-) -> Result<PreparedSnapshotOperation> {
+    output: impl FnOnce(i64, &PreparedSnapshotCommit) -> Result<T>,
+) -> Result<PreparedSnapshotOperation<T>> {
     let snapshot_id = crate::utils::snapshot_id::generate_snapshot_id();
     let mut statement = CommitStatement::new(snapshot_id);
     let prepared = producer
