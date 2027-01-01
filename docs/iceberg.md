@@ -41,7 +41,7 @@ Set table properties with `TBLPROPERTIES` or the writer's `tableProperty(...)`. 
 | Branches and tags | Stable | `ALTER TABLE ... CREATE`, `REPLACE` and `DROP BRANCH` or `TAG`, with Iceberg's retention clauses. Reads of a branch or tag. The `fast_forward` procedure. |
 | Snapshot expiry | Experimental | The `expire_snapshots` procedure, run when called. See [Maintenance and file deletion](#maintenance-and-file-deletion). |
 | Writes to a branch | Experimental | `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE` and `TRUNCATE` of `table.branch_<name>`, and the `branch` write option. See [Branches](#branches). |
-| Write-audit-publish | Not implemented | The `wap-id` write option is rejected. A table with `write.wap.enabled=true` rejects every write. `publish_changes` and `cherrypick_snapshot` are not implemented. |
+| Write-audit-publish | Experimental | `spark.wap.branch` and `spark.wap.id` for tables with `write.wap.enabled=true`, `publish_changes` and `cherrypick_snapshot`. See [Write-audit-publish](#write-audit-publish). |
 | Name mapping | Stable | `schema.name-mapping.default` resolves columns of data files without field IDs. Schema changes update the mapping. |
 | Sort order and distribution | Stable | `ALTER TABLE ... WRITE ORDERED BY`, `LOCALLY ORDERED BY`, `DISTRIBUTED BY PARTITION` and `UNORDERED`. Writes follow `write.distribution-mode` as Iceberg's Spark integration does. |
 | Copy-on-write and merge-on-read | Stable | Per command, with `write.delete.mode`, `write.update.mode` and `write.merge.mode`. Copy-on-write unless set. |
@@ -98,6 +98,42 @@ CALL system.fast_forward('events', 'main', 'audit');
 - A write reads, checks for conflicts and commits against the branch alone: commits to `main`
   neither conflict with it nor appear in it.
 - The schema, partitioning and properties belong to the table, so all branches share them.
+
+### Write-audit-publish
+
+Statements that name only the table can write to a branch, or stage their snapshots, for checks before
+others see the rows. The table takes part with the property `write.wap.enabled=true`; others ignore
+the two settings.
+
+```sql
+ALTER TABLE events SET TBLPROPERTIES ('write.wap.enabled' = 'true');
+
+-- On a branch
+SET spark.wap.branch = audit;
+INSERT INTO events SELECT * FROM staged_events;
+SELECT count(*) FROM events;
+RESET spark.wap.branch;
+CALL system.fast_forward('events', 'main', 'audit');
+
+-- Or as a staged snapshot
+SET spark.wap.id = load_17;
+INSERT INTO events SELECT * FROM staged_events;
+RESET spark.wap.id;
+CALL system.publish_changes('events', 'load_17');
+```
+
+- With `spark.wap.branch`, every write goes to that branch, and the first creates it from `main`.
+  Reads use the branch once it exists. A branch, tag or snapshot that the statement names goes first.
+- With `spark.wap.id`, a write adds its snapshot to the table without making it current: reads do not
+  see it. `spark.wap.id` together with `spark.wap.branch` is an error.
+- `publish_changes` applies the snapshot staged under an ID, and `cherrypick_snapshot` one by its
+  snapshot ID. A snapshot made from the current one becomes current itself. Otherwise a new snapshot
+  applies its changes, which must be an append, or replaced partitions that nothing was added to since.
+  Each ID can be published once.
+- `DELETE` of whole files and `TRUNCATE` are staged like other writes. Iceberg's Spark integration
+  applies these to the table at once.
+- `CREATE TABLE ... AS SELECT` of a table that sets `write.wap.enabled=true` fails while one of the
+  settings is set. Create the table first.
 
 ### Storage credentials
 
@@ -184,7 +220,7 @@ commits a write, and an invalid value is an error.
 | `history.expire.min-snapshots-to-keep` | `1` | Newest snapshots of each branch that `expire_snapshots` keeps whatever their age, when `retain_last` is not given. A branch's own count replaces it. | Experimental |
 | `history.expire.max-ref-age-ms` | unlimited | Age of a branch's or tag's snapshot past which `expire_snapshots` drops the branch or tag. A limit the branch or tag sets itself (`RETAIN`) replaces it. `main` is never dropped. | Experimental |
 | `gc.enabled` | `true` | `false` makes `expire_snapshots` and `DROP TABLE ... PURGE` fail. Set it on a table that shares files with another table. In an `iceberg_local` catalog, `DROP TABLE` without `PURGE` deletes the directory anyway. | Experimental |
-| `write.wap.enabled` | `false` | `true` makes every write fail with an error naming the property. | Not implemented |
+| `write.wap.enabled` | `false` | Whether the table follows `spark.wap.branch` and `spark.wap.id`. See [Write-audit-publish](#write-audit-publish). | Experimental |
 
 `commit.retry.*` applies to writes and to `ALTER TABLE` on tables in a catalog. The snapshot
 procedures (`rollback_to_snapshot` and the others) and `ALTER TABLE` on a path table retry a
@@ -837,7 +873,7 @@ Option names are case-insensitive.
 | `shred-variants` (`shredVariants`, `shred_variants`) | `write.parquet.shred-variants` | Overrides whether `variant` columns are written shredded. | Experimental |
 | `variant-inference-buffer-size` (`variantInferenceBufferSize`, `variant_inference_buffer_size`) | `write.parquet.variant-inference-buffer-size` | Overrides the rows buffered to infer the shredding schema. | Experimental |
 | `branch` | `main` | Branch the write commits to, which must exist. See [Branches](#branches). | Experimental |
-| `wap-id` | unset | Rejected. See [Rejected options](#rejected-options). | Not implemented |
+| `wap-id`, `wap-branch` | `spark.wap.id`, `spark.wap.branch` | See [Write-audit-publish](#write-audit-publish). | Experimental |
 
 ### Rejected options
 
@@ -849,7 +885,6 @@ Ignoring these would change a result, so a read or write that sets one fails at 
 | `start-snapshot-id`, `end-snapshot-id` | read | Incremental reads of the rows appended after one snapshot, up to another. | Not implemented |
 | `start-timestamp`, `end-timestamp` | read | Changelog reads between two times. | Not implemented |
 | `scan-task-set-id` | read | Reads a scan task set that a Spark procedure planned. | Not implemented |
-| `wap-id` | write | Stages the write for write-audit-publish. | Not implemented |
 | `snapshot-property.<key>` | write | Custom snapshot summary properties. | Not implemented |
 | `rewritten-file-scan-task-set-id` | write | Files that a rewrite replaces. | Not implemented |
 | `output-spec-id` | write | Partition spec of the written files. | Not implemented |
@@ -889,6 +924,8 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `rollback_to_snapshot` | `table`, `snapshot_id` | Makes an ancestor of the current snapshot current. Returns `previous_snapshot_id`, `current_snapshot_id`. | Stable |
 | `rollback_to_timestamp` | `table`, `timestamp` | Makes current the snapshot that was current at the timestamp. Returns the same columns. | Stable |
 | `set_current_snapshot` | `table`, `snapshot_id` or `ref` (exactly one) | Makes any snapshot, or the one a branch or tag names, current. Returns the same columns. | Stable |
+| `cherrypick_snapshot` | `table`, `snapshot_id` | Applies the changes of a snapshot that is not in the current history. See [Write-audit-publish](#write-audit-publish). Returns `source_snapshot_id`, `current_snapshot_id`. | Experimental |
+| `publish_changes` | `table`, `wap_id` | `cherrypick_snapshot` of the snapshot staged under `wap_id`. | Experimental |
 | `fast_forward` | `table`, `branch`, `to` | Moves `branch` to the head of `to`, which must descend from it. Returns `branch_updated`, `previous_ref`, `updated_ref`. | Stable |
 | `ancestors_of` | `table`, `snapshot_id` (optional) | Lists the snapshot (default current) and its ancestors. Returns `snapshot_id`, `timestamp` (milliseconds). | Stable |
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
@@ -901,7 +938,7 @@ These procedures are Not implemented:
 
 - `rewrite_manifests` and `rewrite_position_delete_files` fail with an
   error pointing to Spark or the catalog's table optimizers.
-- `cherrypick_snapshot`, `publish_changes`, `add_files`, `migrate`, `snapshot`, `register_table`,
+- `add_files`, `migrate`, `snapshot`, `register_table`,
   `create_changelog_view`, `compute_partition_stats` and `rewrite_table_path` are rejected.
 
 Any other name in the `system` namespace is an unknown procedure.

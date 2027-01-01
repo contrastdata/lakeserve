@@ -132,10 +132,8 @@ be merged. On later appends the table's existing statistics supply that rate.
 
 Prepared files must still match the table UUID, schema, default partition spec
 and sort order when published. A compatible concurrent append can commit in
-the meantime. The coordinator rechecks write restrictions on each current
-metadata version it uses to commit. Iceberg REST has no atomic requirement on
-arbitrary table properties. When enabling write-audit-publish, drain writers
-first to avoid racing a submission already in progress.
+the meantime. Buffered rows are committed to `main`: an insert with a `branch`, or
+in a session that sets `spark.wap.branch` or `spark.wap.id`, commits on its own.
 
 Each table without explicit flush triggers has its own clock. Adaptive batching
 keeps the first commit after idle immediate. With an interval over 100 ms, a

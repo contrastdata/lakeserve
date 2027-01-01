@@ -353,16 +353,18 @@ impl PlanResolver<'_> {
                     options: options.clone(),
                 });
                 // TODO: detect duplicated keys in each set of options
-                let options = vec![
-                    OptionLayer::TablePropertyList {
-                        items: properties.clone(),
-                    },
-                    OptionLayer::OptionList { items: options },
-                    OptionLayer::OptionList {
-                        items: temporal_options,
-                    },
-                    OptionLayer::OptionList { items: selected },
-                ];
+                let options = (self.session_options(format).into_iter())
+                    .chain([
+                        OptionLayer::TablePropertyList {
+                            items: properties.clone(),
+                        },
+                        OptionLayer::OptionList { items: options },
+                        OptionLayer::OptionList {
+                            items: temporal_options,
+                        },
+                        OptionLayer::OptionList { items: selected },
+                    ])
+                    .collect::<Vec<_>>();
                 let source_key = (catalog_reference.clone(), options.clone());
                 let reads_lake_relation = lake_relation.is_some();
                 let cached = match lake_relation {
@@ -899,9 +901,11 @@ impl PlanResolver<'_> {
             bucket_by: None,
             sort_order: vec![],
             // TODO: detect duplicated keys in the set of options
-            options: vec![OptionLayer::OptionList {
-                items: options.into_iter().collect(),
-            }],
+            options: (self.session_options(&format).into_iter())
+                .chain([OptionLayer::OptionList {
+                    items: options.into_iter().collect(),
+                }])
+                .collect(),
             read_case_sensitive: self.config.case_sensitive,
         };
         let registry = self.ctx.extension::<DataSourceRegistry>()?;

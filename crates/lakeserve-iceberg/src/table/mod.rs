@@ -32,6 +32,7 @@ use crate::io::StoreContext;
 use crate::operations::CommitBranch;
 use crate::operations::purge::is_not_found;
 use crate::options::r#gen::IcebergReadOptions;
+use crate::properties::write_audit_publish;
 use crate::spec::snapshots::MAIN_BRANCH;
 use crate::spec::{PartitionSpec, Schema, Snapshot, TableMetadata};
 use crate::utils::external_error;
@@ -261,6 +262,19 @@ impl Table {
         )
     }
 
+    /// `options` with the session's write-audit-publish branch as the one to read, if the table
+    /// takes part, has the branch, and `options` do not say what to read.
+    pub(crate) fn audited(&self, mut options: IcebergReadOptions) -> IcebergReadOptions {
+        if let Some(branch) = options.wap_branch.take()
+            && write_audit_publish(&self.metadata.properties)
+            && self.metadata.refs.contains_key(&branch)
+            && !names_snapshot(&options)
+        {
+            options.use_ref = Some(branch);
+        }
+        options
+    }
+
     /// Makes the head of `branch` the current snapshot of the table as the caller sees it.
     pub(crate) fn read_through(&mut self, branch: &CommitBranch) -> Result<()> {
         if let Cow::Owned(metadata) = branch.view(&self.metadata)? {
@@ -446,6 +460,7 @@ fn names_snapshot(options: &IcebergReadOptions) -> bool {
         timestamp_as_of,
         as_of_timestamp,
         metadata_as_data_read: _,
+        wap_branch: _,
     } = options;
     snapshot_id.is_some()
         || use_ref.is_some()
@@ -565,6 +580,7 @@ mod tests {
             timestamp_as_of: None,
             metadata_as_data_read: false,
             as_of_timestamp: None,
+            wap_branch: None,
         };
         let current = read(None);
         let first = load(&cache, "file:///t/")

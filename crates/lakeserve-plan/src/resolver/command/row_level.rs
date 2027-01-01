@@ -124,14 +124,17 @@ impl PlanResolver<'_> {
                         },
                     )
                     .await?;
+                let options = (self.session_options(&format).into_iter())
+                    .chain([OptionLayer::TablePropertyList {
+                        items: metadata.properties,
+                    }])
+                    .collect();
                 return Ok(RowLevelTarget {
                     table_name: table.clone().into(),
                     format,
                     location,
                     partition_by: vec![],
-                    options: vec![OptionLayer::TablePropertyList {
-                        items: metadata.properties,
-                    }],
+                    options,
                     lakehouse_table: None,
                 });
             }
@@ -177,15 +180,18 @@ impl PlanResolver<'_> {
                         vec![],
                     )
                     .await?;
+                let options = (self.session_options(&normalized_format).into_iter())
+                    .chain([
+                        OptionLayer::TablePropertyList { items: properties },
+                        OptionLayer::OptionList { items: selected },
+                    ])
+                    .collect();
                 Ok(RowLevelTarget {
                     table_name,
                     format: normalized_format,
                     location,
                     partition_by: partition_by.into_iter().map(|field| field.column).collect(),
-                    options: vec![
-                        OptionLayer::TablePropertyList { items: properties },
-                        OptionLayer::OptionList { items: selected },
-                    ],
+                    options,
                     lakehouse_table: Some(lakehouse_table),
                 })
             }

@@ -141,6 +141,7 @@ mod tests {
     mod view_subquery;
     mod window_filters;
     mod window_keys;
+    mod write_audit_publish;
 
     fn create_session() -> Result<SessionContext, Box<dyn std::error::Error>> {
         create_session_of(memory_catalog()?, Arc::default())

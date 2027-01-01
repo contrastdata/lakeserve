@@ -121,7 +121,7 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `USE database`, `USE DATABASE` | Stable | |
 | `USE CATALOG`, `SET CATALOG` | Experimental | |
 | `CACHE TABLE`, `UNCACHE TABLE`, `CLEAR CACHE` | Stable | Accepted for tables and views that exist, without an effect on reads: the server decides what it holds in memory. `CACHE TABLE name AS query` creates a temporary view. `spark.catalog.isCached` tells what the session asked for. |
-| `CALL [catalog.]system.procedure(...)` | Stable | Iceberg procedures `ancestors_of`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `fast_forward`, `compute_table_stats`, `rewrite_data_files`, `expire_snapshots`, `remove_orphan_files` and the experimental `materialize_index`, with positional or named arguments. Other Iceberg procedures are rejected. See [Procedures](iceberg.md#procedures). |
+| `CALL [catalog.]system.procedure(...)` | Stable | Iceberg procedures `ancestors_of`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `cherrypick_snapshot`, `publish_changes`, `fast_forward`, `compute_table_stats`, `rewrite_data_files`, `expire_snapshots`, `remove_orphan_files` and the experimental `materialize_index`, with positional or named arguments. Other Iceberg procedures are rejected. See [Procedures](iceberg.md#procedures). |
 
 ### EXPLAIN modes
 

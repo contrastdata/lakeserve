@@ -316,6 +316,16 @@ impl CommitStatement {
         objects
     }
 
+    /// Hands what the statement wrote to the commit that publishes its snapshot.
+    pub(crate) fn hand_over(mut self) -> UncommittedFiles {
+        self.finished = true;
+        let objects = self.take_unpublished();
+        match &self.store {
+            Some(store) => owned_files(store, &objects),
+            None => UncommittedFiles::default(),
+        }
+    }
+
     /// Keeps the files the statement's writers wrote, as when it succeeded.
     pub(crate) fn keep_written(&mut self) {
         self.written.clear();

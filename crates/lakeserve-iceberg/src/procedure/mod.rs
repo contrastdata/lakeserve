@@ -33,7 +33,9 @@ use descriptor::IcebergProcedureType;
 pub(crate) use logical::{IcebergProcedureNode, ProcedurePlan};
 pub use remove_orphan_files::{OrphanSweepStats, process_orphan_sweep_stats};
 pub(crate) use rewrite_data_files::{RewriteDataFilesNode, rewrite_data_files_output};
-use snapshot::{SnapshotOperation, ancestors_output, commit_snapshot_operation};
+use snapshot::{
+    CherryPick, SnapshotOperation, ancestors_output, cherry_pick, commit_snapshot_operation,
+};
 use table::{ProcedureTable, load_current_metadata};
 
 use crate::lake_source::IcebergLakeSource;
@@ -221,6 +223,22 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::CherrypickSnapshot | IcebergProcedureType::PublishChanges => {
+            let pick = if procedure_type == IcebergProcedureType::PublishChanges {
+                CherryPick::Staged(required_string(&invocation, "wap_id")?)
+            } else {
+                CherryPick::Snapshot(required_i64(&invocation, "snapshot_id")?)
+            };
+            cherry_pick(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                pick,
+                invocation.procedure.schema(),
+            )
+            .await
+        }
         IcebergProcedureType::ExpireSnapshots => {
             expire_snapshots::expire_snapshots(
                 ctx,
@@ -342,11 +360,13 @@ mod tests {
                 "rollback_to_snapshot",
                 "rollback_to_timestamp",
                 "set_current_snapshot",
+                "cherrypick_snapshot",
                 "rewrite_data_files",
                 "materialize_index",
                 "remove_orphan_files",
                 "expire_snapshots",
                 "ancestors_of",
+                "publish_changes",
                 "fast_forward",
                 "compute_table_stats",
             ]

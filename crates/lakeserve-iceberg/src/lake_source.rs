@@ -1185,13 +1185,10 @@ pub(crate) async fn plan_iceberg_write(
     } else {
         None
     };
-    let branch = CommitBranch::of_write(
-        iceberg_options.write_branch.as_deref(),
-        table
-            .as_ref()
-            .filter(|_| !replace)
-            .map(|table| table.metadata()),
-    )?;
+    let branch = match table.as_ref().filter(|_| !replace) {
+        Some(table) => CommitBranch::of_write(&iceberg_options, table.metadata())?,
+        None => CommitBranch::of_new_table(&iceberg_options, &table_properties)?,
+    };
     if let Some(table) = &mut table {
         table.read_through(&branch)?;
     }
@@ -1895,7 +1892,7 @@ async fn resolve_iceberg_scan(ctx: &dyn Session, mut info: SourceInfo) -> Result
         .parquet
         .schema_force_view_types;
     Ok(table
-        .cached_scan(&cache, &read.options, string_views)?
+        .cached_scan(&cache, &table.audited(read.options), string_views)?
         .with_scoped_read(scoped))
 }
 

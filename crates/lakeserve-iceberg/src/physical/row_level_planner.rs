@@ -401,10 +401,7 @@ impl RowLevelTable {
         let variant_presence =
             IcebergWriterExecOptions::variant_shredding_option_presence(&clean_options);
         let write_options = IcebergWriteOptions::resolve(session, clean_options)?;
-        let branch = CommitBranch::of_write(
-            write_options.write_branch.as_deref(),
-            Some(table.metadata()),
-        )?;
+        let branch = CommitBranch::of_write(&write_options, table.metadata())?;
         table.read_through(&branch)?;
         let mut options =
             IcebergWriterExecOptions::for_session(session, write_options, variant_presence);

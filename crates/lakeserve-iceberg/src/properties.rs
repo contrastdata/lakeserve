@@ -12,20 +12,12 @@ use crate::equality_index::{
 use crate::spec::catalog::TableUpdate;
 use crate::spec::{FormatVersion, Schema, TableMetadata};
 
-/// Rejects writes to a table that sets `write.wap.enabled=true`. Iceberg stages such a write
-/// when the session sets `spark.wap.id` and publishes it otherwise; Lakeserve neither stages
-/// writes nor reads that setting, so it rejects both rather than publish a write Iceberg would
-/// stage.
-pub(crate) fn validate_write_properties(properties: &HashMap<String, String>) -> Result<()> {
-    if properties
+/// Whether a table with `properties` takes part in write-audit-publish: its writes then follow the
+/// session's `spark.wap.id` or `spark.wap.branch`, which other tables ignore.
+pub(crate) fn write_audit_publish(properties: &HashMap<String, String>) -> bool {
+    properties
         .get("write.wap.enabled")
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-    {
-        return datafusion_common::not_impl_err!(
-            "Iceberg write-audit-publish: the table sets `write.wap.enabled=true`; unset the property with ALTER TABLE ... UNSET TBLPROPERTIES ('write.wap.enabled') to write to the table"
-        );
-    }
-    Ok(())
 }
 
 pub(crate) fn metadata_properties_from_table_properties(
@@ -239,22 +231,5 @@ fn parse_format_version(requested: &str) -> Result<FormatVersion> {
         2 => Ok(FormatVersion::V2),
         3 => Ok(FormatVersion::V3),
         _ => plan_err!("cannot use unsupported Iceberg table format version v{version}"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn write_audit_publish_error_names_the_property() {
-        let properties = HashMap::from([("write.wap.enabled".to_string(), "true".to_string())]);
-        let error = validate_write_properties(&properties)
-            .err()
-            .map(|error| error.to_string())
-            .unwrap_or_default();
-        assert!(error.contains("`write.wap.enabled=true`"), "{error}");
-        let properties = HashMap::from([("write.wap.enabled".to_string(), "false".to_string())]);
-        assert!(validate_write_properties(&properties).is_ok());
     }
 }

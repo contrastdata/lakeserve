@@ -3,6 +3,7 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::prelude::SessionContext;
 use lakeserve_common_datafusion::catalog::{LakehouseExecutionContext, TableSchemaVersion};
+use lakeserve_source::datasource::OptionLayer;
 
 use crate::config::PlanConfig;
 
@@ -48,6 +49,17 @@ impl<'a> PlanResolver<'a> {
             config,
             buffered_target: None,
         }
+    }
+
+    /// The options that the session gives every read and write of a table of `format`. They go before
+    /// those of the statement, which replace them.
+    fn session_options(&self, format: &str) -> Option<OptionLayer> {
+        let items = &self.config.iceberg_options;
+        (format.eq_ignore_ascii_case("iceberg") && !items.is_empty()).then(|| {
+            OptionLayer::OptionList {
+                items: items.clone(),
+            }
+        })
     }
 
     pub fn with_buffered_target(mut self, version: TableSchemaVersion) -> Self {

@@ -474,7 +474,7 @@ async fn write_equality_delete_file(
 }
 
 fn commit_requirements(base_table_context: &IcebergBaseWriteContext) -> Vec<TableRequirement> {
-    vec![
+    let mut requirements = vec![
         TableRequirement::LastAssignedFieldIdMatch {
             last_assigned_field_id: base_table_context.last_column_id,
         },
@@ -487,8 +487,8 @@ fn commit_requirements(base_table_context: &IcebergBaseWriteContext) -> Vec<Tabl
         TableRequirement::DefaultSpecIdMatch {
             default_spec_id: base_table_context.default_spec_id,
         },
-        base_table_context
-            .branch
-            .requirement(base_table_context.current_snapshot_id.filter(|id| *id >= 0)),
-    ]
+    ];
+    let current = base_table_context.current_snapshot_id.filter(|id| *id >= 0);
+    requirements.extend(base_table_context.branch.planned_requirements(current));
+    requirements
 }

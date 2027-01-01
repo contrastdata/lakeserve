@@ -7,6 +7,13 @@ use std::collections::HashSet;
 use crate::spec::snapshots::Summary;
 use crate::spec::{DataContentType, DataFile, Operation, PartitionKey};
 
+/// The summary property of the id a write-audit-publish snapshot is staged under.
+pub(crate) const WAP_ID: &str = "wap.id";
+/// That of the id whose snapshot a cherry-pick published.
+pub(crate) const PUBLISHED_WAP_ID: &str = "published-wap-id";
+/// That of the snapshot a cherry-pick took its changes from.
+pub(crate) const SOURCE_SNAPSHOT_ID: &str = "source-snapshot-id";
+
 /// What a snapshot adds and removes.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SnapshotMetrics {

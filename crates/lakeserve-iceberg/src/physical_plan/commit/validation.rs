@@ -229,7 +229,8 @@ impl History {
         Ok(snapshots)
     }
 
-    async fn load(
+    /// The files that `snapshots` themselves changed.
+    pub(crate) async fn load(
         store: &StoreContext,
         metadata: &TableMetadata,
         snapshots: &[&Snapshot],

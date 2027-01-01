@@ -155,6 +155,22 @@ impl IcebergProcedureType {
                 snapshot_change_output(true),
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::CherrypickSnapshot => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("snapshot_id", long),
+                ],
+                picked_snapshot_output(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
+            Self::PublishChanges => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("wap_id", string),
+                ],
+                picked_snapshot_output(),
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::FastForward => (
                 vec![
                     LakeProcedureParameter::required("table", string),
@@ -324,4 +340,11 @@ fn snapshot_change_output(previous_nullable: bool) -> Vec<LakeProcedureField> {
         ),
         LakeProcedureField::new("current_snapshot_id", LakeProcedureDataType::Int64, false),
     ]
+}
+
+fn picked_snapshot_output() -> Vec<LakeProcedureField> {
+    ["source_snapshot_id", "current_snapshot_id"]
+        .into_iter()
+        .map(|name| LakeProcedureField::new(name, LakeProcedureDataType::Int64, false))
+        .collect()
 }

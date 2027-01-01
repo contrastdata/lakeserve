@@ -441,22 +441,41 @@
       keys: [branch]
       parser: crate::options::parsers::parse_optional_string
 
-### Iceberg Write Options Not Implemented ###
-# Write-audit-publish, snapshot summary properties, file rewrites and a chosen
-# output partition spec are rejected. The format, file size, compression, distribution and
-# ordering options only shape the files written, and the check options only relax checks that
-# Lakeserve keeps; those are ignored.
-
 - key: wap_id
-  description: Stage the write for write-audit-publish under this id.
-  supported: false
-  reject: Lakeserve does not implement Iceberg write-audit-publish
+  description: |
+    Stage the write under this write-audit-publish id, from `spark.wap.id`. Only a table with
+    `write.wap.enabled=true` follows it.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
   rust_type: "Option<String>"
   scopes: [write]
   origins:
     - type: option
       keys: [wap-id]
       parser: crate::options::parsers::parse_optional_string
+
+- key: wap_branch
+  description: |
+    The write-audit-publish branch to read and write instead of `main`, from `spark.wap.branch`. A
+    write creates it. Only a table with `write.wap.enabled=true` follows it.
+  default:
+    value: ""
+    parser: crate::options::parsers::parse_optional_string
+  supported: true
+  rust_type: "Option<String>"
+  scopes: [read, write]
+  origins:
+    - type: option
+      keys: [wap-branch]
+      parser: crate::options::parsers::parse_optional_string
+
+### Iceberg Write Options Not Implemented ###
+# Snapshot summary properties, file rewrites and a chosen
+# output partition spec are rejected. The format, file size, compression, distribution and
+# ordering options only shape the files written, and the check options only relax checks that
+# Lakeserve keeps; those are ignored.
 
 - key: write_format
   description: Override the write file format.
@@ -1247,7 +1266,7 @@
       parser: crate::options::parsers::parse_string
 
 - key: write_wap_enabled
-  description: Iceberg table property enabling write-audit-publish behavior. Read by properties.rs, which rejects writes to a table that sets it.
+  description: Iceberg table property enabling write-audit-publish behavior. Read by properties.rs.
   supported: false
   rust_type: bool
   scopes: [write]

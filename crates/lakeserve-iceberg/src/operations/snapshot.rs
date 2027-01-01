@@ -24,6 +24,7 @@ use crate::datasource::scan::snapshot_files::{
 };
 use crate::io::StoreContext;
 use crate::operation_metrics::IcebergOperation;
+use crate::operations::summary::WAP_ID;
 use crate::spec::manifest::ManifestEntry;
 use crate::spec::manifest_list::{ManifestListWriteContext, ManifestListWriter};
 use crate::spec::{
@@ -293,10 +294,11 @@ pub struct SnapshotProducer<'a> {
     added_data_sequence_number: Option<i64>,
     manifest_merge: super::manifest_merge::ManifestMergeConfig,
     action_summary_properties: crate::operation_metrics::ActionSummaryProperties,
+    summary_properties: Vec<(&'static str, String)>,
     /// The sketches of the snapshot's columns, for its statistics file.
     statistics: Option<super::statistics_file::SnapshotSketches>,
-    /// The table's `main` reference before the commit, whose retention the commit keeps.
     branch: CommitBranch,
+    /// The branch's reference before the commit, whose retention the commit keeps.
     base_reference: Option<SnapshotReference>,
 }
 
@@ -432,6 +434,7 @@ impl<'a> SnapshotProducer<'a> {
             added_data_sequence_number: None,
             manifest_merge: Default::default(),
             action_summary_properties: Default::default(),
+            summary_properties: Vec::new(),
             statistics: None,
             branch: CommitBranch::default(),
             base_reference: None,
@@ -446,8 +449,16 @@ impl<'a> SnapshotProducer<'a> {
         branch: CommitBranch,
         reference: Option<&SnapshotReference>,
     ) -> Self {
+        if let Some(wap_id) = branch.staged_as() {
+            self = self.with_summary_property(WAP_ID, wap_id.to_string());
+        }
         self.branch = branch;
         self.base_reference = reference.cloned();
+        self
+    }
+
+    pub(crate) fn with_summary_property(mut self, key: &'static str, value: String) -> Self {
+        self.summary_properties.push((key, value));
         self
     }
 
@@ -900,6 +911,9 @@ impl<'a> SnapshotProducer<'a> {
         for (key, value) in self.action_summary_properties.iter() {
             summary = summary.with_property(key, value);
         }
+        for (key, value) in &self.summary_properties {
+            summary = summary.with_property(*key, value);
+        }
         let mut snapshot_builder = SnapshotBuilder::new()
             .with_snapshot_id(snapshot_id)
             .with_sequence_number(sequence_number)
@@ -924,20 +938,22 @@ impl<'a> SnapshotProducer<'a> {
                 max_ref_age_ms: None,
             },
         };
-        let mut updates = vec![
-            TableUpdate::AddSnapshot {
-                snapshot: new_snapshot.clone(),
-            },
-            TableUpdate::SetSnapshotRef {
+        let mut updates = vec![TableUpdate::AddSnapshot {
+            snapshot: new_snapshot.clone(),
+        }];
+        if self.branch.staged_as().is_none() {
+            updates.push(TableUpdate::SetSnapshotRef {
                 ref_name: self.branch.name().to_string(),
                 reference: SnapshotReference {
                     snapshot_id,
                     retention,
                 },
-            },
-        ];
+            });
+        }
         updates.extend(statistics_update);
-        let requirements = vec![self.branch.requirement(parent_snapshot_id)];
+        let requirements = self
+            .branch
+            .requirements(self.base_reference.as_ref(), parent_snapshot_id);
         Ok(PreparedSnapshotCommit {
             action_commit: ActionCommit::new(updates, requirements),
             manifest_list,

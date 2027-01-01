@@ -148,8 +148,6 @@ impl SparkRuntimeConfig {
     /// Sets every pair of `kv`, or none of them when one cannot be set: a read-only or removed
     /// key, or a value that Lakeserve cannot read for its key, fails the whole set.
     pub(crate) fn set_all(&mut self, kv: Vec<(String, String)>) -> SparkResult<()> {
-        // TODO: Investigate how spark.wap.branch and spark.wap.id should reach
-        // Iceberg write planning for validation at the format boundary.
         for (key, value) in &kv {
             check_not_capability(key)?;
             self.validate_removed_key(key, value)?;
@@ -217,6 +215,12 @@ pub(crate) const SPARK_VERSION: &str = "4.2.0";
 
 // We use `get_option` when extracting values from `SparkRuntimeConfig`
 // since not all configuration keys are in the Spark configuration table.
+
+/// Iceberg's settings of a session, each with the option of a read or write that it sets.
+const ICEBERG_SETTINGS: [(&str, &str); 2] = [
+    ("spark.wap.branch", "wap-branch"),
+    ("spark.wap.id", "wap-id"),
+];
 
 /// Lakeserve's session option to answer as Spark does where a faster algorithm would differ.
 pub const EXACT_SPARK_COMPATIBILITY: &str = "spark.lakeserve.sql.exactSparkCompatibility";
@@ -455,6 +459,14 @@ impl TryFrom<&SparkRuntimeConfig> for PlanConfig {
         ) {
             output.dynamic_partition_overwrite = value;
         }
+
+        output.iceberg_options = ICEBERG_SETTINGS
+            .iter()
+            .filter_map(|(key, option)| {
+                let value = config.get_option(key).filter(|value| !value.is_empty())?;
+                Some((option.to_string(), value.to_string()))
+            })
+            .collect();
 
         if let Some(value) = read(config, EXACT_SPARK_COMPATIBILITY, parse_bool) {
             output.exact_spark_compatibility = value;
@@ -700,6 +712,21 @@ mod tests {
         let default = PlanConfig::new()?;
         assert_eq!(plan.ansi_mode, default.ansi_mode);
         assert_eq!(plan.map_key_dedup_policy, default.map_key_dedup_policy);
+        Ok(())
+    }
+
+    #[test]
+    fn iceberg_settings_are_options_of_its_reads_and_writes() -> SparkResult<()> {
+        let mut config = SparkRuntimeConfig::try_new()?;
+        assert!(PlanConfig::try_from(&config)?.iceberg_options.is_empty());
+        set(&mut config, "spark.wap.branch", "audit")?;
+        set(&mut config, "spark.wap.id", "")?;
+        assert_eq!(
+            PlanConfig::try_from(&config)?.iceberg_options,
+            [("wap-branch".to_string(), "audit".to_string())]
+        );
+        config.unset("spark.wap.branch")?;
+        assert!(PlanConfig::try_from(&config)?.iceberg_options.is_empty());
         Ok(())
     }
 }

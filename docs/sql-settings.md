@@ -279,6 +279,7 @@ its value: `SET spark.sql.ansi.enabled = maybe` fails with
 | `spark.sql.ansi.enabled` | `true` | ANSI mode: errors on overflow, invalid casts and the like, as in Spark. | Stable |
 | `spark.sql.storeAssignmentPolicy` | `ANSI` | How values are coerced when written into table columns: `ANSI`, `STRICT` or `LEGACY`. | Stable |
 | `spark.sql.sources.partitionOverwriteMode` | `STATIC` | Whether `INSERT OVERWRITE` of a partitioned table replaces all partitions (`STATIC`) or only those it writes (`DYNAMIC`); a write's own option takes precedence. | Stable |
+| `spark.wap.branch`, `spark.wap.id` | unset | The branch that reads and writes of Iceberg tables with `write.wap.enabled=true` use, or the ID that writes to them are staged under. See [Write-audit-publish](iceberg.md#write-audit-publish). | Experimental |
 | `spark.sql.sources.default` | `parquet` | The data source format used when a read or write names none. | Stable |
 | `spark.sql.mapKeyDedupPolicy` | `EXCEPTION` | What map functions do with duplicate keys: `EXCEPTION` or `LAST_WIN`. | Stable |
 | `spark.sql.groupByAliases` | `true` | Whether `GROUP BY` may name select-list aliases. | Stable |

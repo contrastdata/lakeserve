@@ -47,7 +47,6 @@ impl IcebergRowLevelOptions {
     }
 
     pub(crate) fn mode(&self, command: RowLevelCommand) -> Result<RowLevelWriteMode> {
-        crate::properties::validate_write_properties(&self.properties)?;
         self.isolation_level(command)?;
         let property = match command {
             RowLevelCommand::Truncate | RowLevelCommand::Delete => "write.delete.mode",

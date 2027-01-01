@@ -96,7 +96,7 @@ pub struct IcebergWriterExecOptions {
     #[serde(default)]
     pub evolve_schema: bool,
     /// The branch the write's snapshot is committed to.
-    #[serde(default, skip_serializing_if = "CommitBranch::is_main")]
+    #[serde(default, skip_serializing_if = "CommitBranch::is_default")]
     pub branch: CommitBranch,
     pub write_data_path: Option<String>,
     pub write_folder_storage_path: Option<String>,

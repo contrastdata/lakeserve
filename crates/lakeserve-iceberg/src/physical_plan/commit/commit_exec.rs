@@ -1532,11 +1532,6 @@ impl ExecutionPlan for IcebergCommitExec {
                     ),
                 };
                 check_requirements(Some(&table_meta), &commit_info.requirements)?;
-                if buffered_append {
-                    // Recheck restrictions such as write-audit-publish on
-                    // each new base, after resolving a possibly lost reply.
-                    crate::properties::validate_write_properties(&table_meta.properties)?;
-                }
                 crate::catalog_tables::check_base(&context, &table_meta, None)?;
                 let base = branch.view(&table_meta)?;
                 if dynamic_partition_overwrite {

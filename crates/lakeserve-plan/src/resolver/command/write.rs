@@ -611,6 +611,9 @@ impl PlanResolver<'_> {
                 },
             );
         }
+        if let Some(options) = self.session_options(&write_format) {
+            sink_info.options.insert(0, options);
+        }
         sink_info.input = input;
         let registry = self.ctx.extension::<DataSourceRegistry>()?;
         let plan = registry

@@ -34,7 +34,7 @@ pub struct IcebergBaseWriteContext {
     pub last_partition_id: i32,
     /// The head of `branch`.
     pub current_snapshot_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "CommitBranch::is_main")]
+    #[serde(default, skip_serializing_if = "CommitBranch::is_default")]
     pub branch: CommitBranch,
 }
 
@@ -180,7 +180,6 @@ pub fn prepare_iceberg_write_context(
         requirements,
         variant_shredding,
     ) = if let Some(table_metadata) = base_metadata {
-        crate::properties::validate_write_properties(&table_metadata.properties)?;
         let data_location = write_location::resolve_data_location_from_options_and_properties(
             options.write_data_path.as_deref(),
             options.write_folder_storage_path.as_deref(),
@@ -268,7 +267,6 @@ pub fn prepare_iceberg_write_context(
                 &options.table_properties,
                 &writer_schema,
             )?;
-        crate::properties::validate_write_properties(&metadata_properties)?;
         let variant_shredding = options.variant_shredding_config(&metadata_properties)?;
         if writer_schema.fields().iter().any(|field| field.id == 0) {
             return Err(DataFusionError::Plan(
