@@ -15,6 +15,7 @@ use crate::function::datetime_utils::interval_units;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::coercion::{Compared, ComparedBy, Comparison};
+use crate::resolver::expression::naming::negated_name;
 use crate::resolver::state::PlanResolverState;
 
 /// Casts the operands of a comparison or an `IN` list to the types in which Spark compares them.
@@ -290,8 +291,6 @@ fn is_comparison(operator: Operator) -> bool {
 }
 
 impl PlanResolver<'_> {
-    // TODO: Construct better names for the expression (e.g. a IN (b, c)) for all functions below.
-
     pub(super) async fn resolve_expression_in_list(
         &self,
         expr: spec::Expr,
@@ -300,14 +299,18 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = Box::new(self.resolve_expression(expr, schema, state).await?);
-        let (_, list) = self.resolve_expression_list(list, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
+        let (names, list) = self.resolve_expression_list(list, schema, state).await?;
+        let name = format!("({written} IN ({}))", names.join(", "));
         let expression = coerce_comparison_predicate(
-            expr::Expr::InList(expr::InList::new(expr, list, negated)),
+            expr::Expr::InList(expr::InList::new(Box::new(expr), list, negated)),
             schema,
             &self.config,
         )?;
-        Ok(NamedExpr::new(vec!["in_list".to_string()], expression))
+        Ok(NamedExpr::new(
+            vec![negated_name(name, negated)],
+            expression,
+        ))
     }
 
     pub(super) async fn resolve_expression_is_false(
@@ -316,9 +319,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = self.resolve_expression(expr, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
         Ok(NamedExpr::new(
-            vec!["is_false".to_string()],
+            vec![format!("({written} <=> false)")],
             expr::Expr::IsFalse(Box::new(expr)),
         ))
     }
@@ -329,9 +332,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = self.resolve_expression(expr, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
         Ok(NamedExpr::new(
-            vec!["is_not_false".to_string()],
+            vec![format!("(NOT ({written} <=> false))")],
             expr::Expr::IsNotFalse(Box::new(expr)),
         ))
     }
@@ -342,9 +345,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = self.resolve_expression(expr, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
         Ok(NamedExpr::new(
-            vec!["is_true".to_string()],
+            vec![format!("({written} <=> true)")],
             expr::Expr::IsTrue(Box::new(expr)),
         ))
     }
@@ -355,9 +358,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = self.resolve_expression(expr, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
         Ok(NamedExpr::new(
-            vec!["is_not_true".to_string()],
+            vec![format!("(NOT ({written} <=> true))")],
             expr::Expr::IsNotTrue(Box::new(expr)),
         ))
     }
@@ -368,9 +371,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = self.resolve_expression(expr, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
         Ok(NamedExpr::new(
-            vec!["is_null".to_string()],
+            vec![format!("({written} IS NULL)")],
             expr::Expr::IsNull(Box::new(expr)),
         ))
     }
@@ -381,9 +384,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = self.resolve_expression(expr, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
         Ok(NamedExpr::new(
-            vec!["is_not_null".to_string()],
+            vec![format!("({written} IS NOT NULL)")],
             expr::Expr::IsNotNull(Box::new(expr)),
         ))
     }
@@ -394,9 +397,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = self.resolve_expression(expr, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
         Ok(NamedExpr::new(
-            vec!["is_unknown".to_string()],
+            vec![format!("({written} IS NULL)")],
             expr::Expr::IsUnknown(Box::new(expr)),
         ))
     }
@@ -407,9 +410,9 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = self.resolve_expression(expr, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
         Ok(NamedExpr::new(
-            vec!["is_not_unknown".to_string()],
+            vec![format!("({written} IS NOT NULL)")],
             expr::Expr::IsNotUnknown(Box::new(expr)),
         ))
     }
@@ -423,9 +426,10 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = self.resolve_expression(expr, schema, state).await?;
-        let low = self.resolve_expression(low, schema, state).await?;
-        let high = self.resolve_expression(high, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
+        let (low_written, low) = self.resolve_written_expression(low, schema, state).await?;
+        let (high_written, high) = self.resolve_written_expression(high, schema, state).await?;
+        let name = format!("between({written}, {low_written}, {high_written})");
 
         // DataFusion's BETWEEN operator has a bug, so we construct the expression manually.
         let greater_eq = coerce_comparison_predicate(
@@ -456,7 +460,10 @@ impl PlanResolver<'_> {
         } else {
             between_expr
         };
-        Ok(NamedExpr::new(vec!["between".to_string()], between_expr))
+        Ok(NamedExpr::new(
+            vec![negated_name(name, negated)],
+            between_expr,
+        ))
     }
 
     pub(super) async fn resolve_expression_is_distinct_from(
@@ -466,8 +473,11 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let left = self.resolve_expression(left, schema, state).await?;
-        let right = self.resolve_expression(right, schema, state).await?;
+        let (left_written, left) = self.resolve_written_expression(left, schema, state).await?;
+        let (right_written, right) = self
+            .resolve_written_expression(right, schema, state)
+            .await?;
+        let name = format!("({left_written} <=> {right_written})");
         let expression = coerce_comparison_predicate(
             expr::Expr::BinaryExpr(BinaryExpr {
                 left: Box::new(left),
@@ -478,10 +488,7 @@ impl PlanResolver<'_> {
             &self.config,
         )?;
         let expression = expr::Expr::IsTrue(Box::new(expression));
-        Ok(NamedExpr::new(
-            vec!["is_distinct_from".to_string()],
-            expression,
-        ))
+        Ok(NamedExpr::new(vec![negated_name(name, true)], expression))
     }
 
     pub(super) async fn resolve_expression_is_not_distinct_from(
@@ -491,8 +498,11 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let left = self.resolve_expression(left, schema, state).await?;
-        let right = self.resolve_expression(right, schema, state).await?;
+        let (left_written, left) = self.resolve_written_expression(left, schema, state).await?;
+        let (right_written, right) = self
+            .resolve_written_expression(right, schema, state)
+            .await?;
+        let name = format!("({left_written} <=> {right_written})");
         let expression = coerce_comparison_predicate(
             expr::Expr::BinaryExpr(BinaryExpr {
                 left: Box::new(left),
@@ -503,10 +513,7 @@ impl PlanResolver<'_> {
             &self.config,
         )?;
         let expression = expr::Expr::IsTrue(Box::new(expression));
-        Ok(NamedExpr::new(
-            vec!["is_not_distinct_from".to_string()],
-            expression,
-        ))
+        Ok(NamedExpr::new(vec![name], expression))
     }
 
     pub(super) async fn resolve_expression_similar_to(

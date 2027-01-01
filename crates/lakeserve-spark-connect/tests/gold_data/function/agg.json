@@ -657,7 +657,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `collect_list(col)` ARRAY<INT>, got `array_agg(col)` ARRAY<INT>"
+        "success": "ok"
       }
     },
     {
@@ -1083,7 +1083,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `count_if((col IS NULL))` BIGINT, got `count_if(is_null)` BIGINT"
+        "success": "ok"
       }
     },
     {
@@ -1825,7 +1825,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `listagg(col, NULL) WITHIN GROUP (ORDER BY col DESC NULLS LAST)` STRING, got `listagg(col, NULL)` STRING"
+        "success": "ok"
       }
     },
     {
@@ -2355,7 +2355,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `percentile(col, 0.3, 1)` DOUBLE, got `percentile(col, 0.3)` DOUBLE"
+        "success": "ok"
       }
     },
     {
@@ -2377,7 +2377,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `percentile(col, 0.5, 1)` INTERVAL YEAR TO MONTH, got `percentile(col, 0.5)` INTERVAL YEAR TO MONTH"
+        "success": "ok"
       }
     },
     {
@@ -2403,7 +2403,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `percentile(col, array(0.2, 0.5), 1)` ARRAY<INTERVAL DAY TO SECOND>, got `percentile(col, array(0.2, 0.5))` ARRAY<INTERVAL DAY TO SECOND>"
+        "success": "ok"
       }
     },
     {
@@ -2429,7 +2429,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `percentile(col, array(0.25, 0.75), 1)` ARRAY<DOUBLE>, got `percentile(col, array(0.25, 0.75))` ARRAY<DOUBLE>"
+        "success": "ok"
       }
     },
     {
@@ -2547,7 +2547,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `percentile_cont(0.25) WITHIN GROUP (ORDER BY col)` DOUBLE, got `percentile_cont(0.25)` DOUBLE"
+        "success": "ok"
       }
     },
     {
@@ -2591,7 +2591,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `percentile_disc(0.25) WITHIN GROUP (ORDER BY col)` DOUBLE, got `percentile_disc(0.25)` DOUBLE"
+        "success": "ok"
       }
     },
     {
@@ -2613,7 +2613,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `percentile_disc(0.25) WITHIN GROUP (ORDER BY col)` INTERVAL YEAR TO MONTH, got `percentile_disc(0.25)` INTERVAL YEAR TO MONTH"
+        "success": "ok"
       }
     },
     {
@@ -3933,7 +3933,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `listagg(col, NULL) WITHIN GROUP (ORDER BY col DESC NULLS LAST)` STRING, got `string_agg(col, NULL)` STRING"
+        "success": "ok"
       }
     },
     {

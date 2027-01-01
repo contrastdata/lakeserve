@@ -38,12 +38,20 @@ impl PlanResolver<'_> {
             name: inner_name,
             expr,
             metadata: inner_metadata,
+            written,
         } = named_expr;
         if name.is_empty() {
-            return Ok(
-                NamedExpr::new(inner_name, expr).with_metadata(metadata.unwrap_or(inner_metadata))
-            );
+            return Ok(NamedExpr {
+                name: inner_name,
+                expr,
+                metadata: metadata.unwrap_or(inner_metadata),
+                written,
+            });
         }
+        let written = match (name.as_slice(), written.or(inner_name.one().ok())) {
+            ([name], Some(value)) => Some(format!("{value} AS {name}")),
+            _ => None,
+        };
         let metadata = metadata.unwrap_or(inner_metadata);
         let expr = if let [n] = name.as_slice() {
             if !metadata.is_empty() {
@@ -56,7 +64,10 @@ impl PlanResolver<'_> {
         } else {
             expr
         };
-        Ok(NamedExpr::new(name, expr))
+        Ok(NamedExpr {
+            written,
+            ..NamedExpr::new(name, expr)
+        })
     }
 
     /// The value of the parameter of a marker.
@@ -250,21 +261,17 @@ impl PlanResolver<'_> {
         }
 
         let child_is_attribute_path = is_attribute_path(&child);
-        let NamedExpr { name, expr, .. } =
-            self.resolve_named_expression(child, schema, state).await?;
+        let (name, expr) = self
+            .resolve_written_expression(child, schema, state)
+            .await?;
         let data_type = expr.get_type(schema)?;
 
         // For Maps, we support non-literal expressions as keys
         if let DataType::Map(entries, _) = &data_type {
-            let NamedExpr {
-                name: extraction_name,
-                expr: extraction_expr,
-                ..
-            } = self
-                .resolve_named_expression(extraction, schema, state)
+            let (key, extraction_expr) = self
+                .resolve_written_expression(extraction, schema, state)
                 .await?;
-
-            let result_name = format!("{}[{}]", name.one()?, extraction_name.one()?);
+            let result_name = format!("{name}[{key}]");
             // Use map_extract which supports dynamic keys, then extract first element
             let result_expr = array_element(map_extract(expr, extraction_expr), lit(1));
             let result_expr = with_units_of_value(result_expr, entries);
@@ -282,17 +289,13 @@ impl PlanResolver<'_> {
                 if values.is_err() {
                     discard_failed_missing_input(&expr, child_is_attribute_path, schema, state);
                 }
-                let name = format!("{}.{field}", name.one()?);
+                let name = format!("{name}.{field}");
                 return Ok(NamedExpr::new(vec![name], values?));
             }
-            let NamedExpr {
-                name: index_name,
-                expr: index,
-                ..
-            } = self
-                .resolve_named_expression(extraction, schema, state)
+            let (index_name, index) = self
+                .resolve_written_expression(extraction, schema, state)
                 .await?;
-            let name = format!("{}[{}]", name.one()?, index_name.one()?);
+            let name = format!("{name}[{index_name}]");
             let indexing = match self.config.ansi_mode {
                 true => ArrayIndexing::Item,
                 false => ArrayIndexing::Get,
@@ -319,14 +322,14 @@ impl PlanResolver<'_> {
                 let base = expr.to_field(schema.as_ref())?.1;
                 Err(PlanError::analysis(format!(
                     "[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"{}\". Need a complex type [STRUCT, ARRAY, MAP] but got \"{}\".",
-                    name.join("."),
+                    name,
                     spark_sql_type(&base)
                 )))
             }
         };
         match field {
             Ok((field, found)) => {
-                let name = format!("{}.{field}", name.one()?);
+                let name = format!("{name}.{field}");
                 Ok(NamedExpr::new(vec![name], expr.field(found)))
             }
             Err(error) => {
@@ -345,31 +348,19 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let field_name: Vec<String> = field_name.into();
-        let NamedExpr { name, expr, .. } = self
-            .resolve_named_expression(struct_expression, schema, state)
+        let (name, expr) = self
+            .resolve_written_expression(struct_expression, schema, state)
             .await?;
-        let name = if name.len() == 1 {
-            name.one()?
-        } else {
-            let names = format!("({})", name.join(", "));
-            return Err(PlanError::invalid(format!(
-                "one name expected for expression, got: {names}"
-            )));
-        };
 
         // Spark names the column after the `UpdateFields` expression tree, where
         // each operation is rendered as `WithField(<value name>)` (the value
         // expression's display name, not the target field name) or `dropfield()`.
         let (op, new_expr) = if let Some(value_expression) = value_expression {
-            let NamedExpr {
-                name: value_name,
-                expr: value_expr,
-                ..
-            } = self
-                .resolve_named_expression(value_expression, schema, state)
+            let (value_name, value_expr) = self
+                .resolve_written_expression(value_expression, schema, state)
                 .await?;
             (
-                format!("WithField({})", value_name.one()?),
+                format!("WithField({value_name})"),
                 ScalarUDF::from(UpdateStructField::new(field_name)).call(vec![expr, value_expr]),
             )
         } else {

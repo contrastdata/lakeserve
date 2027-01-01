@@ -33,6 +33,9 @@ fn take_spec_lambda_argument(
     }
 }
 
+/// Any parameter of a lambda function, in the names of Spark's columns.
+pub(super) const LAMBDA_VARIABLE: &str = "namedlambdavariable()";
+
 impl PlanResolver<'_> {
     /// Resolves the arguments of a built-in higher-order function.
     ///
@@ -84,7 +87,7 @@ impl PlanResolver<'_> {
         let mut names: Vec<String> = Vec::with_capacity(slots.len());
         let mut exprs: Vec<expr::Expr> = Vec::with_capacity(slots.len());
         for slot in slots {
-            let NamedExpr { name, expr, .. } = match slot {
+            let named = match slot {
                 Slot::Resolved(named) => named,
                 Slot::Lambda(function, arguments) => {
                     let param_fields = lambda_params.next().ok_or_else(|| {
@@ -102,7 +105,8 @@ impl PlanResolver<'_> {
                     .await?
                 }
             };
-            names.push(name.one()?);
+            let (name, expr) = named.into_written()?;
+            names.push(name);
             exprs.push(expr);
         }
         Ok((names, exprs))
@@ -158,19 +162,16 @@ impl PlanResolver<'_> {
             }
             None => params.iter().map(|param| (param.clone(), None)).collect(),
         };
-        let body = {
+        let (written, body) = {
             let mut scope = state.enter_lambda_scope(frame);
-            self.resolve_named_expression(function, schema, scope.state())
+            self.resolve_written_expression(function, schema, scope.state())
                 .await?
         };
-        let name = format!(
-            "lambdafunction({}, {})",
-            body.name.clone().one()?,
-            params.join(", ")
-        );
+        let variables = vec![LAMBDA_VARIABLE; params.len()].join(", ");
+        let name = format!("lambdafunction({written}, {variables})");
         Ok(NamedExpr::new(
             vec![name],
-            expr::Expr::Lambda(Lambda::new(params, body.expr)),
+            expr::Expr::Lambda(Lambda::new(params, body)),
         ))
     }
 
@@ -198,6 +199,7 @@ impl PlanResolver<'_> {
         Ok(NamedExpr::new(
             vec![declared.clone()],
             expr::Expr::LambdaVariable(LambdaVariable::new(declared, field)),
-        ))
+        )
+        .with_written(LAMBDA_VARIABLE.to_string()))
     }
 }

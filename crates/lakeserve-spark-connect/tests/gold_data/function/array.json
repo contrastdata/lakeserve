@@ -971,7 +971,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `sequence(to_date(2018-01-01), to_date(2018-03-01), INTERVAL '1' MONTH)` ARRAY<DATE>, got `sequence(to_date(2018-01-01), to_date(2018-03-01), INTERVAL '0-1' YEAR TO MONTH)` ARRAY<DATE>"
+        "success": "ok"
       }
     },
     {

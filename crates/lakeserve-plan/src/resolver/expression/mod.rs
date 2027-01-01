@@ -23,6 +23,7 @@ mod grouping;
 mod lambda;
 mod literal;
 mod misc;
+mod naming;
 mod ordering;
 mod predicate;
 mod sort;
@@ -52,6 +53,9 @@ pub(super) struct NamedExpr {
     pub name: Vec<String>,
     pub expr: expr::Expr,
     pub metadata: Vec<(String, String)>,
+    /// How the name of an expression around this one writes it, if not by its name: the column of
+    /// `st.f` is named `f`, and that of `st.f + 1` is named `(st.f + 1)`.
+    pub written: Option<String>,
 }
 
 impl NamedExpr {
@@ -82,6 +86,7 @@ impl NamedExpr {
             name,
             expr,
             metadata,
+            written: None,
         }
     }
 
@@ -94,6 +99,7 @@ impl NamedExpr {
                     .metadata
                     .map(|x| x.to_hashmap().into_iter().collect())
                     .unwrap_or(vec![]),
+                written: None,
             }),
             _ => Err(PlanError::invalid(
                 "alias expected to create named expression",
@@ -104,6 +110,20 @@ impl NamedExpr {
     pub fn with_metadata(mut self, metadata: Vec<(String, String)>) -> Self {
         self.metadata = metadata;
         self
+    }
+
+    pub fn with_written(mut self, written: String) -> Self {
+        self.written = Some(written);
+        self
+    }
+
+    /// The expression with the text that stands for it in the name of one around it.
+    pub fn into_written(self) -> PlanResult<(String, expr::Expr)> {
+        let written = match self.written {
+            Some(written) => written,
+            None => self.name.one()?,
+        };
+        Ok((written, self.expr))
     }
 
     /// Gives an interval its units, such as `INTERVAL DAY`, where the expressions around it and the
@@ -178,7 +198,7 @@ impl PlanResolver<'_> {
                 is_try,
                 ..
             } => {
-                self.resolve_expression_cast(*expr, cast_to_type, is_try, false, schema, state)
+                self.resolve_expression_cast(*expr, cast_to_type, is_try, schema, state)
                     .await
             }
             Expr::UnresolvedRegex { col_name, plan_id } => {
@@ -411,20 +431,21 @@ impl PlanResolver<'_> {
         Ok(expr)
     }
 
-    /// The condition of an aggregate function's `FILTER` clause, with the checks of Spark.
+    /// The condition of an aggregate function's `FILTER` clause and its text, with the checks of
+    /// Spark.
     pub(super) async fn resolve_aggregate_filter(
         &self,
         filter: spec::Expr,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
-    ) -> PlanResult<expr::Expr> {
-        let NamedExpr { name, expr, .. } =
-            self.resolve_named_expression(filter, schema, state).await?;
+    ) -> PlanResult<(String, expr::Expr)> {
+        let (written, expr) = self
+            .resolve_written_expression(filter, schema, state)
+            .await?;
         let invalid = |class: &str, expected: &str| {
             PlanError::analysis(format!(
-                "[INVALID_AGGREGATE_FILTER.{class}] The FILTER expression \"{}\" in an aggregate \
-                 function is invalid. Expected a FILTER expression {expected}.",
-                name.join(", ")
+                "[INVALID_AGGREGATE_FILTER.{class}] The FILTER expression \"{written}\" in an aggregate \
+                 function is invalid. Expected a FILTER expression {expected}."
             ))
         };
         let is_aggregate = |x: &expr::Expr| match x {
@@ -446,7 +467,7 @@ impl PlanResolver<'_> {
         if expr.get_type(schema)? != DataType::Boolean {
             return Err(invalid("NOT_BOOLEAN", "of the BOOLEAN type"));
         }
-        Ok(expr)
+        Ok((written, expr))
     }
 
     pub(super) async fn resolve_expressions(
@@ -463,8 +484,20 @@ impl PlanResolver<'_> {
         Ok(results)
     }
 
-    /// The values of a list, such as the arguments of a function, with their display names. A
-    /// star in the list stands for its columns, as if each of them had been written there.
+    /// An expression with the text that stands for it in the name of one around it.
+    pub(super) async fn resolve_written_expression(
+        &self,
+        expression: spec::Expr,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<(String, expr::Expr)> {
+        self.resolve_named_expression(expression, schema, state)
+            .await?
+            .into_written()
+    }
+
+    /// The values of a list, such as the arguments of a function, each with the text that stands
+    /// for it in the name of the expression around them. A star in the list stands for its columns, as if each of them had been written there.
     pub(super) async fn resolve_expression_list(
         &self,
         expressions: Vec<spec::Expr>,
@@ -477,8 +510,9 @@ impl PlanResolver<'_> {
             let named = self
                 .resolve_named_expression(expression, schema, state)
                 .await?;
-            for NamedExpr { name, expr, .. } in self.expand_star(named, schema, state)? {
-                names.push(name.one()?);
+            for named in self.expand_star(named, schema, state)? {
+                let (name, expr) = named.into_written()?;
+                names.push(name);
                 exprs.push(expr);
             }
         }
@@ -566,6 +600,7 @@ mod tests {
                     None
                 ))),
                 metadata: Default::default(),
+                written: None,
             }
         );
 
@@ -630,6 +665,7 @@ mod tests {
                     metadata: None,
                 }),
                 metadata: Default::default(),
+                written: Some("(1 AS a + 2) AS b AS c".to_string()),
             },
         );
 

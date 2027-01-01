@@ -18,6 +18,7 @@ use crate::function::common::{FunctionContextInput, ScalarFunctionInput};
 use crate::function::get_built_in_function;
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::lambda::LAMBDA_VARIABLE;
 use crate::resolver::expression::unresolved::{ambiguous_reference, unresolved_column};
 use crate::resolver::state::{FieldInfo, PlanResolverState, SessionVariableUse};
 use crate::session_variable::{ReadSessionVariable, session_variable_value};
@@ -25,7 +26,7 @@ use crate::session_variable::{ReadSessionVariable, session_variable_value};
 /// Distinguish an absent root from a matching root whose extraction is not yet
 /// supported. The latter must still shadow deeper attributes.
 enum FieldResolution {
-    Resolved(String, expr::Expr),
+    Resolved(NamedExpr),
     Missing,
     Unsupported,
 }
@@ -50,10 +51,10 @@ impl PlanResolver<'_> {
     ) -> PlanResult<NamedExpr> {
         if is_metadata_column {
             let field = self.resolve_root_field(&name, plan_id, schema, Roots::Metadata, state)?;
-            let FieldResolution::Resolved(name, expr) = field else {
+            let FieldResolution::Resolved(field) = field else {
                 return Err(unresolved_column(&name, schema, state));
             };
-            return Ok(NamedExpr::new(vec![name], expr));
+            return Ok(field);
         }
         // Lambda parameters shadow columns inside a lambda function body. SQL lambda
         // bodies reference parameters as plain attributes, so the lambda scope stack
@@ -72,11 +73,12 @@ impl PlanResolver<'_> {
                 .to_string();
             let data_type = field.as_ref().map(|field| field.data_type().clone());
             let mut expr = expr::Expr::LambdaVariable(LambdaVariable::new(declared, field));
+            let written = field_path(LAMBDA_VARIABLE, data_type.as_ref(), rest);
             if let Some(data_type) = data_type
                 && let Some(expr) =
                     self.resolve_potentially_nested_field(expr.clone(), &data_type, rest)?
             {
-                return Ok(NamedExpr::new(vec![display], expr));
+                return Ok(NamedExpr::new(vec![display], expr).with_written(written));
             }
             for part in rest {
                 expr = expr::Expr::ScalarFunction(ScalarFunction::new_udf(
@@ -84,7 +86,7 @@ impl PlanResolver<'_> {
                     vec![expr, lit(part.as_ref().to_string())],
                 ));
             }
-            return Ok(NamedExpr::new(vec![display], expr));
+            return Ok(NamedExpr::new(vec![display], expr).with_written(written));
         }
         if let Some((name, expr)) = self.resolve_aggregate_field(
             &name,
@@ -128,8 +130,8 @@ impl PlanResolver<'_> {
         let local = self
             .resolve_field_or_nested_field(&name, plan_id, local_schema, state)
             .map_err(|error| Self::discard_failed_output(&name, schema, 0, error, state))?;
-        if let FieldResolution::Resolved(name, expr) = local {
-            return Ok(NamedExpr::new(vec![name], expr));
+        if let FieldResolution::Resolved(field) = local {
+            return Ok(field);
         }
         if plan_id.is_none()
             && matches!(local, FieldResolution::Missing)
@@ -146,11 +148,11 @@ impl PlanResolver<'_> {
         {
             return Ok(NamedExpr::new(vec![name], expr));
         }
-        if let Some((name, expr)) = self
+        if let Some(field) = self
             .resolve_hidden_field(&name, plan_id, local_schema, state)
             .map_err(|error| Self::discard_failed_output(&name, schema, 0, error, state))?
         {
-            return Ok(NamedExpr::new(vec![name], expr));
+            return Ok(field);
         }
         // Spark resolves literal function names (e.g. `current_date`) that the output does
         // not have to the functions, before missing attributes and outer references.
@@ -195,9 +197,7 @@ impl PlanResolver<'_> {
         // DataFrame column references (plan IDs) are never discarded in Spark either.
         for (index, input_schema) in missing_input_schemas.iter().enumerate().skip(1) {
             match self.resolve_field_or_nested_field(&name, plan_id, input_schema, state) {
-                Ok(FieldResolution::Resolved(name, expr)) => {
-                    return Ok(NamedExpr::new(vec![name], expr));
-                }
+                Ok(FieldResolution::Resolved(field)) => return Ok(field),
                 Ok(FieldResolution::Missing) => {}
                 Ok(FieldResolution::Unsupported) => {
                     // An array item that Spark can extract keeps this
@@ -211,7 +211,7 @@ impl PlanResolver<'_> {
                 }
             }
             match self.resolve_hidden_field(&name, plan_id, input_schema, state) {
-                Ok(Some((name, expr))) => return Ok(NamedExpr::new(vec![name], expr)),
+                Ok(Some(field)) => return Ok(field),
                 Ok(None) => {}
                 Err(error) => {
                     return Err(Self::discard_failed_output(
@@ -234,8 +234,8 @@ impl PlanResolver<'_> {
             .cloned()
             .collect::<Vec<_>>();
         for schema in std::iter::once(&outer_schema).chain(&enclosing) {
-            if let Some((name, expr)) = self.resolve_outer_field(&name, schema, state)? {
-                return Ok(NamedExpr::new(vec![name], expr));
+            if let Some(field) = self.resolve_outer_field(&name, schema, state)? {
+                return Ok(field);
             }
         }
         if plan_id.is_none()
@@ -281,10 +281,9 @@ impl PlanResolver<'_> {
             }
             let data_type = variable.field().data_type();
             let value = self.resolve_potentially_nested_field(value, data_type, &parts[end..])?;
-            let display = parts.last().map(|x| x.as_ref().to_string());
-            return Ok(value
-                .zip(display)
-                .map(|(value, display)| NamedExpr::new(vec![display], value)));
+            return Ok(
+                value.map(|value| named_field(&parts[end - 1], data_type, &parts[end..], value))
+            );
         }
         Ok(None)
     }
@@ -519,10 +518,12 @@ impl PlanResolver<'_> {
                 field.data_type(),
                 inner,
             )? {
-                Some(expr) => {
-                    let name = inner.last().unwrap_or(root).as_ref().to_string();
-                    Ok(FieldResolution::Resolved(name, expr))
-                }
+                Some(expr) => Ok(FieldResolution::Resolved(named_field(
+                    root,
+                    field.data_type(),
+                    inner,
+                    expr,
+                ))),
                 None if self.nested_field_extraction_fails(field.data_type(), inner) => {
                     Err(unresolved_column(name, schema, state))
                 }
@@ -573,14 +574,15 @@ impl PlanResolver<'_> {
         let [root, inner @ ..] = name.parts() else {
             return Ok(None);
         };
-        let root = spec::ObjectName::from(vec![root.clone()]);
-        let Some((alias, expr)) = self.resolve_aggregate_field(&root, expressions)? else {
+        let name = spec::ObjectName::from(vec![root.clone()]);
+        let Some((_, expr)) = self.resolve_aggregate_field(&name, expressions)? else {
             return Ok(None);
         };
         let data_type = expr.get_type(schema)?;
         let field = self.resolve_potentially_nested_field(expr, &data_type, inner)?;
-        let display = inner.last().map_or(alias, |name| name.as_ref().to_string());
-        Ok(Some(field.map(|expr| NamedExpr::new(vec![display], expr))))
+        Ok(Some(
+            field.map(|expr| named_field(root, &data_type, inner, expr)),
+        ))
     }
 
     fn resolve_hidden_field(
@@ -589,12 +591,12 @@ impl PlanResolver<'_> {
         plan_id: Option<i64>,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
-    ) -> PlanResult<Option<(String, expr::Expr)>> {
+    ) -> PlanResult<Option<NamedExpr>> {
         if !state.metadata_columns().is_empty()
-            && let FieldResolution::Resolved(name, expr) =
+            && let FieldResolution::Resolved(field) =
                 self.resolve_root_field(name, plan_id, schema, Roots::Metadata, state)?
         {
-            return Ok(Some((name, expr)));
+            return Ok(Some(field));
         }
         let [part] = name.parts() else {
             return Ok(None);
@@ -614,8 +616,8 @@ impl PlanResolver<'_> {
                 if info.matches(part.as_ref(), plan_id)
                     && (!self.config.case_sensitive || info.name() == part.as_ref())
                 {
-                    Some((
-                        part.as_ref().to_string(),
+                    Some(NamedExpr::new(
+                        vec![part.as_ref().to_string()],
                         expr::Expr::Column(Column::new(qualifier.cloned(), field.name())),
                     ))
                 } else {
@@ -624,7 +626,8 @@ impl PlanResolver<'_> {
             })
             .collect::<Vec<_>>();
         if candidates.len() > 1 {
-            let candidates = candidates.iter().map(|(name, _)| (None, name.as_str()));
+            let candidates = candidates.iter().flat_map(|field| &field.name);
+            let candidates = candidates.map(|name| (None, name.as_str()));
             return Err(ambiguous_reference(name, candidates));
         }
         Ok(candidates.pop())
@@ -635,7 +638,7 @@ impl PlanResolver<'_> {
         name: &spec::ObjectName,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
-    ) -> PlanResult<Option<(String, expr::Expr)>> {
+    ) -> PlanResult<Option<NamedExpr>> {
         let candidates = |roots| {
             (Self::generate_qualified_nested_field_candidates(name.parts()).rev())
                 .map(move |candidate| (roots, candidate))
@@ -661,9 +664,7 @@ impl PlanResolver<'_> {
             );
             return self
                 .resolve_potentially_nested_field(outer, field.data_type(), inner)
-                .map(|expr| {
-                    expr.map(|expr| (inner.last().unwrap_or(root).as_ref().to_string(), expr))
-                });
+                .map(|expr| expr.map(|expr| named_field(root, field.data_type(), inner, expr)));
         }
         Ok(None)
     }
@@ -748,6 +749,51 @@ impl PlanResolver<'_> {
             (qualifier, &name[index], &name[index + 1..])
         })
     }
+}
+
+/// `expr` as the column `root` of a type or, with names in `inner`, as the field of it that these
+/// lead to. The column of a field is named by the field alone.
+fn named_field<T: AsRef<str>>(
+    root: &T,
+    data_type: &DataType,
+    inner: &[T],
+    expr: expr::Expr,
+) -> NamedExpr {
+    let name = inner.last().unwrap_or(root).as_ref().to_string();
+    let named = NamedExpr::new(vec![name], expr);
+    match inner {
+        [] => named,
+        inner => named.with_written(field_path(root.as_ref(), Some(data_type), inner)),
+    }
+}
+
+/// How the names of expressions write the field of `root` that the names in `inner` lead to. A
+/// name can also be a key of a map.
+fn field_path<T: AsRef<str>>(root: &str, mut data_type: Option<&DataType>, inner: &[T]) -> String {
+    let mut path = root.to_string();
+    for name in inner {
+        let name = name.as_ref();
+        let (fields, is_map) = match data_type {
+            Some(DataType::Map(entries, _)) => (Some(entries.data_type()), true),
+            Some(
+                DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _),
+            ) => (Some(item.data_type()), false),
+            data_type => (data_type, false),
+        };
+        path.push_str(&match is_map {
+            true => format!("[{name}]"),
+            false => format!(".{name}"),
+        });
+        data_type = match fields {
+            Some(DataType::Struct(entry)) if is_map => entry.get(1),
+            Some(DataType::Struct(fields)) => {
+                fields.iter().find(|x| x.name().eq_ignore_ascii_case(name))
+            }
+            _ => None,
+        }
+        .map(|field| field.data_type());
+    }
+    path
 }
 
 /// A qualifier matches a suffix of the relation name, including multipart namespaces.

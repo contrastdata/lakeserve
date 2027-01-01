@@ -155,6 +155,13 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   does not convert fails with `CAST_INVALID_INPUT`. Without ANSI mode, `try_add('4d', 1)` is 5.0,
   and was NULL.
 
+- A computed column without an alias is named as in Spark: `a IS NULL` is `(a IS NULL)` and was
+  `is_null`, `s LIKE 'x%'` is `s LIKE x%`, and a window function names its window with the frame that
+  holds when none is written, as in `sum(a) OVER (PARTITION BY b ROWS BETWEEN UNBOUNDED PRECEDING AND
+  UNBOUNDED FOLLOWING)`. The same goes for `BETWEEN`, subqueries, `FILTER`, lambdas, fields of
+  structs, intervals and arguments that a function adds. A query that refers to such a column of a
+  subquery by its old name needs the new one; an alias avoids that.
+
 - The column of a cast of a cast is named as in Spark: `CAST(CAST(s AS INT) AS BIGINT)`, and `s`
   before. The cast of a column still has the column's name.
 

@@ -2,13 +2,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, TimeUnit};
-use async_recursion::async_recursion;
 use datafusion_common::DFSchemaRef;
 use datafusion_expr::{ExprSchemable, ScalarUDF, cast, expr, lit, try_cast};
 use lakeserve_common::spec;
-use lakeserve_common::stack::Deeper;
 use lakeserve_common_datafusion::type_name::spark_sql_type;
-use lakeserve_common_datafusion::utils::items::ItemTaker;
 use lakeserve_common_datafusion::variant::is_variant_storage_field;
 use lakeserve_function::scalar::datetime::timestamp_cast::{
     cast_timestamp_ltz_to_ntz, cast_timestamp_ntz_to_ltz,
@@ -28,15 +25,13 @@ use crate::resolver::expression::coercion::in_zone;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
-    /// Resolves a cast. Its column keeps the name of a value that has one, as in Spark, unless the
-    /// cast is `in_cast`, the value of another: that one's name has both written out.
-    #[async_recursion]
+    /// Resolves a cast. Its column keeps the name of a value that has one, as in Spark. The names of
+    /// expressions around it have it written out.
     pub(super) async fn resolve_expression_cast(
         &self,
         expr: spec::Expr,
         cast_to_type: spec::DataType,
         is_try: bool,
-        in_cast: bool,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
@@ -73,19 +68,14 @@ impl PlanResolver<'_> {
             }
         }
 
-        let written_out = in_cast || matches!(expr, spec::Expr::Cast { .. });
         // CAST(expr AS VARIANT) is rewritten to the SparkCastToVariant UDF, before
         // resolve_data_type converts Variant to Struct.
         if matches!(cast_to_type, spec::DataType::Variant) {
-            let NamedExpr { expr, name, .. } = self.resolve_cast_input(expr, schema, state).await?;
-            let name = if written_out || need_rename_cast(&expr) {
-                let prefix = if is_try { "TRY_" } else { "" };
-                vec![format!("{}CAST({} AS VARIANT)", prefix, name.one()?)]
-            } else {
-                name
-            };
+            let (name, written, expr) = self
+                .resolve_cast_input(expr, "VARIANT", is_try, schema, state)
+                .await?;
             let expr = ScalarUDF::new_from_impl(SparkCastToVariant::new()).call(vec![expr]);
-            return Ok(NamedExpr::new(name, expr));
+            return Ok(NamedExpr::new(name, expr).with_written(written));
         }
 
         let to = self.cast_target(&cast_to_type, state)?;
@@ -94,31 +84,24 @@ impl PlanResolver<'_> {
             .get(spec::SPARK_INTERVAL_METADATA_KEY)
             .map(|units| spec::SparkIntervalMetadata::from_json(units))
             .transpose()?;
-        let NamedExpr { expr, name, .. } = self.resolve_cast_input(expr, schema, state).await?;
-        let name = if written_out || need_rename_cast(&expr) {
-            vec![format!(
-                "{}CAST({} AS {})",
-                if is_try { "TRY_" } else { "" },
-                name.one()?,
-                spark_sql_type(&to)
-            )]
-        } else {
-            name
-        };
+        let (name, written, expr) = self
+            .resolve_cast_input(expr, &spark_sql_type(&to), is_try, schema, state)
+            .await?;
         let mode = if is_try {
             SparkCastMode::Null
         } else {
             SparkCastMode::new(self.config.ansi_mode)
         };
         let expr = self.cast_explicitly(expr, &to, mode, schema)?;
-        match units {
+        let cast = match units {
             // Expressions around the cast see its field, but not the metadata of the projection.
             Some(units) => {
                 let expr = with_interval_units(expr, units, schema.as_ref())?;
-                NamedExpr::new(name, expr).with_interval_units(schema)
+                NamedExpr::new(name, expr).with_interval_units(schema)?
             }
-            None => Ok(NamedExpr::new(name, expr)),
-        }
+            None => NamedExpr::new(name, expr),
+        };
+        Ok(cast.with_written(written))
     }
 
     /// The type that a cast names, with the units of an interval in its metadata.
@@ -143,25 +126,28 @@ impl PlanResolver<'_> {
         Ok(to.with_metadata(units.into_iter().collect::<HashMap<_, _>>()))
     }
 
+    /// The value of a cast to the type of the name `to`, with the name of the cast's column and the
+    /// text that stands for the cast in the names of expressions around it.
     async fn resolve_cast_input(
         &self,
-        expr: spec::Expr,
+        value: spec::Expr,
+        to: &str,
+        is_try: bool,
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
-    ) -> PlanResult<NamedExpr> {
-        match expr {
-            spec::Expr::Cast {
-                expr,
-                cast_to_type,
-                is_try,
-                ..
-            } => {
-                let cast =
-                    self.resolve_expression_cast(*expr, cast_to_type, is_try, true, schema, state);
-                Deeper::new(cast).await
-            }
-            expr => self.resolve_named_expression(expr, schema, state).await,
-        }
+    ) -> PlanResult<(Vec<String>, String, expr::Expr)> {
+        let is_cast = matches!(value, spec::Expr::Cast { .. });
+        let value = self.resolve_named_expression(value, schema, state).await?;
+        let name = value.name.clone();
+        let (written, expr) = value.into_written()?;
+        let prefix = if is_try { "TRY_" } else { "" };
+        let written = format!("{prefix}CAST({written} AS {to})");
+        let name = if is_cast || !keeps_name_in_cast(&expr) {
+            vec![written.clone()]
+        } else {
+            name
+        };
+        Ok((name, written, expr))
     }
 
     /// Casts a value where a query says so. Spark refuses this between some types.
@@ -301,10 +287,10 @@ fn spark_string_cast_arguments(
     Ok(arguments)
 }
 
-/// Whether Spark writes out the cast of `expr` in the name of its column. It keeps the name of one
-/// that has a name.
-fn need_rename_cast(expr: &expr::Expr) -> bool {
-    !matches!(
+/// Whether the column of a cast of `expr` has the name of `expr`, as in Spark, rather than that of
+/// the cast.
+pub(super) fn keeps_name_in_cast(expr: &expr::Expr) -> bool {
+    matches!(
         expr,
         expr::Expr::Alias(_) | expr::Expr::Column(_) | expr::Expr::OuterReferenceColumn(..)
     )

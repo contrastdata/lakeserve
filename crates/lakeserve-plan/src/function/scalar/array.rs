@@ -72,7 +72,8 @@ fn arrays_zip(input: ScalarFunctionInput) -> PlanResult<expr::Expr> {
         .zip(input.function_context.argument_display_names)
         .enumerate()
         .map(|(i, (expr, name))| match expr {
-            expr::Expr::Column(_) | expr::Expr::Alias(_) => name.clone(),
+            expr::Expr::Column(_) => name.clone(),
+            expr::Expr::Alias(alias) => alias.name.clone(),
             _ => format!("{i}"),
         })
         .collect();

@@ -9,6 +9,9 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::expr::{self, FieldMetadata};
 use lakeserve_common::spec;
 use lakeserve_common_datafusion::extension::SessionExtensionAccessor;
+use lakeserve_common_datafusion::formatter::{
+    SparkDayTimeIntervalFormatter, SparkYearMonthIntervalFormatter,
+};
 use lakeserve_common_datafusion::session::plan::PlanService;
 use lakeserve_common_datafusion::utils::datetime::{localize_with_fallback, special_datetime};
 use lakeserve_sql_analyzer::parser::{parse_date, parse_time, parse_timestamp};
@@ -19,27 +22,55 @@ use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::state::PlanResolverState;
 
+/// An interval in its units, as in `INTERVAL '1' DAY`.
+fn interval_text(
+    value: &ScalarValue,
+    units: Option<spec::SparkIntervalMetadata>,
+) -> Option<String> {
+    use spec::SparkIntervalMetadata::{DayTime, YearMonth};
+
+    match (value, units?) {
+        (
+            ScalarValue::DurationMicrosecond(Some(value)),
+            DayTime {
+                start_field,
+                end_field,
+            },
+        ) => Some(SparkDayTimeIntervalFormatter(*value, start_field, end_field).to_string()),
+        (
+            ScalarValue::IntervalYearMonth(Some(value)),
+            YearMonth {
+                start_field,
+                end_field,
+            },
+        ) => Some(SparkYearMonthIntervalFormatter(*value, start_field, end_field).to_string()),
+        _ => None,
+    }
+}
+
 impl PlanResolver<'_> {
     pub(super) fn resolve_expression_literal(
         &self,
         literal: spec::Literal,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let field_metadata = literal
-            .spark_interval_metadata()?
-            .map(|metadata| {
-                let metadata = metadata.to_json()?;
-                Ok::<_, crate::error::PlanError>(FieldMetadata::from(HashMap::from([(
-                    spec::SPARK_INTERVAL_METADATA_KEY.to_string(),
-                    metadata,
-                )])))
-            })
-            .transpose()?;
+        let units = literal.spark_interval_metadata()?;
+        let field_metadata = match units {
+            Some(units) => Some(FieldMetadata::from(HashMap::from([(
+                spec::SPARK_INTERVAL_METADATA_KEY.to_string(),
+                units.to_json()?,
+            )]))),
+            None => None,
+        };
         let literal = self.resolve_literal(literal, state)?;
-        let service = self.ctx.extension::<PlanService>()?;
-        let name = service
-            .plan_formatter()
-            .literal_to_string(&literal, &self.config.session_timezone)?;
+        let name = match interval_text(&literal, units) {
+            Some(text) => text,
+            None => self
+                .ctx
+                .extension::<PlanService>()?
+                .plan_formatter()
+                .literal_to_string(&literal, &self.config.session_timezone)?,
+        };
         Ok(NamedExpr::new(
             vec![name],
             expr::Expr::Literal(literal, field_metadata),

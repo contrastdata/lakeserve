@@ -543,6 +543,7 @@ impl PlanResolver<'_> {
                 name,
                 expr,
                 metadata,
+                written,
             } = e;
             match expr {
                 #[expect(deprecated)]
@@ -615,6 +616,7 @@ impl PlanResolver<'_> {
                     name,
                     expr: columnize_expr(normalize_col(expr, &input)?, &input)?,
                     metadata,
+                    written,
                 }),
             }
         }
@@ -757,11 +759,13 @@ impl PlanResolver<'_> {
                     name,
                     expr,
                     metadata,
+                    written,
                 } = e;
                 Ok(NamedExpr {
                     name,
                     expr: expr.rewrite(&mut rewriter)?.data,
                     metadata,
+                    written,
                 })
             })
             .collect::<PlanResult<Vec<_>>>()?;
@@ -799,6 +803,7 @@ impl PlanResolver<'_> {
                 name,
                 expr,
                 metadata,
+                written,
             } = e;
             match expr {
                 Expr::ScalarFunction(ScalarFunction { func, args }) => {
@@ -818,6 +823,7 @@ impl PlanResolver<'_> {
                             name,
                             expr: func.call(args),
                             metadata,
+                            written,
                         });
                     }
                 }
@@ -826,6 +832,7 @@ impl PlanResolver<'_> {
                         name,
                         expr,
                         metadata,
+                        written,
                     });
                 }
             };
@@ -848,6 +855,7 @@ impl PlanResolver<'_> {
                     name,
                     expr,
                     metadata,
+                    ..
                 } = e;
                 let name = if name.len() == 1 {
                     name.one()?

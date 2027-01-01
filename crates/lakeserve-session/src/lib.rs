@@ -50,6 +50,7 @@ mod tests {
     mod casts_of_nested_values;
     mod changelog_view;
     mod column_groups;
+    mod column_names;
     mod common_types;
     mod computed_nans;
     mod constant_lambdas;

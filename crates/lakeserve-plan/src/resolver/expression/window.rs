@@ -18,6 +18,7 @@ use crate::function::{
 };
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::naming::{AggregateClauses, WindowText, window_frame_text};
 use crate::resolver::expression::ordering::check_window_partition;
 use crate::resolver::function::unsupported_udf;
 use crate::resolver::state::PlanResolverState;
@@ -61,9 +62,16 @@ impl PlanResolver<'_> {
                 "CLUSTER BY clause in window expression",
             ));
         }
-        let partition_by = self
-            .resolve_expressions(partition_by, schema, state)
-            .await?
+        let mut partition_text = Vec::with_capacity(partition_by.len());
+        let mut partitions = Vec::with_capacity(partition_by.len());
+        for expression in partition_by {
+            let (written, expr) = self
+                .resolve_written_expression(expression, schema, state)
+                .await?;
+            partition_text.push(written);
+            partitions.push(expr);
+        }
+        let partition_by = partitions
             .into_iter()
             .map(|expr| {
                 check_window_partition(&expr, schema)?;
@@ -72,10 +80,16 @@ impl PlanResolver<'_> {
             .collect::<PlanResult<Vec<_>>>()?;
         // Spark treats literals as constants in ORDER BY window definition
         let sorts = self
-            .resolve_sort_orders(order_by, false, schema, state)
-            .await?
+            .resolve_written_sort_orders(order_by, false, schema, state)
+            .await?;
+        let frame_text = match &frame {
+            Some(frame) => Some(self.window_frame_text(frame, schema, state).await?),
+            None => None,
+        };
+        let window_text = WindowText::new(partition_text, &sorts, frame_text);
+        let sorts = sorts
             .into_iter()
-            .map(|sort| {
+            .map(|(_, sort)| {
                 Ok(expr::Sort {
                     expr: normalize_float_key(sort.expr, schema)?,
                     ..sort
@@ -96,7 +110,7 @@ impl PlanResolver<'_> {
             })
         };
         let is_whole_partition = !has_frame && sorts.is_empty();
-        let (window, function_name, argument_display_names) = match window_function {
+        let (window, name) = match window_function {
             spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
                 function_name,
                 arguments,
@@ -160,8 +174,8 @@ impl PlanResolver<'_> {
                     self.cast_string_arguments(&canonical_function_name, arguments, None, schema)?;
                 // The values that such a function orders are those of a whole partition, so that the
                 // order of the window is free for them.
-                let (sorts, window_frame) = match within_group {
-                    None => (sorts, window_frame),
+                let (within_group, sorts, window_frame) = match within_group {
+                    None => (None, sorts, window_frame),
                     Some(_) if !takes_within_group(&canonical_function_name) => {
                         return Err(PlanError::analysis(format!(
                             "[INVALID_SQL_SYNTAX.FUNCTION_WITH_UNSUPPORTED_SYNTAX] Invalid SQL syntax: The function `{canonical_function_name}` does not support WITHIN GROUP (ORDER BY ...)."
@@ -172,14 +186,18 @@ impl PlanResolver<'_> {
                             "[INVALID_WINDOW_SPEC_FOR_AGGREGATION_FUNC] Cannot specify ORDER BY or a window frame for \"{canonical_function_name}\"."
                         )));
                     }
-                    Some(order) => (
-                        self.resolve_sort_orders(order, true, schema, state).await?,
-                        WindowFrame::new_bounds(
+                    Some(order) => {
+                        let order = self
+                            .resolve_written_sort_orders(order, true, schema, state)
+                            .await?;
+                        let sorts = order.iter().map(|(_, sort)| sort.clone()).collect();
+                        let frame = WindowFrame::new_bounds(
                             WindowFrameUnits::Rows,
                             WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
                             WindowFrameBound::Following(ScalarValue::UInt64(None)),
-                        ),
-                    ),
+                        );
+                        (Some(order), sorts, frame)
+                    }
                 };
                 let input = WinFunctionInput {
                     arguments,
@@ -194,16 +212,47 @@ impl PlanResolver<'_> {
                         schema,
                     },
                 };
-                let window = match filter {
+                let (condition, window) = match filter {
                     Some(filter) => {
-                        let filter = self
+                        let (condition, filter) = self
                             .resolve_aggregate_filter(*filter, schema, state)
                             .await?;
-                        filter_window_aggregate(function(input)?, &filter)?
+                        let window = filter_window_aggregate(function(input)?, &filter)?;
+                        (Some(condition), window)
                     }
-                    None => function(input)?,
+                    None => (None, function(input)?),
                 };
-                (window, function_name, argument_display_names)
+                let clauses = AggregateClauses::new(
+                    &canonical_function_name,
+                    ignore_nulls,
+                    within_group.as_deref(),
+                    condition,
+                );
+                let mut arguments = argument_display_names;
+                if matches!(canonical_function_name.as_str(), "lag" | "lead") {
+                    let defaults = ["1", "NULL"]
+                        .into_iter()
+                        .skip(arguments.len().saturating_sub(1));
+                    arguments.extend(defaults.map(str::to_string));
+                }
+                let name = match canonical_function_name.as_str() {
+                    "rank" => "RANK",
+                    "dense_rank" => "DENSE_RANK",
+                    "percent_rank" => "PERCENT_RANK",
+                    _ => clauses.function(&function_name),
+                };
+                let service = self.ctx.extension::<PlanService>()?;
+                let call = service.plan_formatter().function_to_string(
+                    name,
+                    arguments.iter().map(|x| x.as_str()).collect(),
+                    false,
+                )?;
+                let mut call = clauses.add_to(call);
+                if canonical_function_name == "nth_value" && ignore_nulls == Some(true) {
+                    call.push_str(" ignore nulls");
+                }
+                let name = window_text.over(&canonical_function_name, &arguments, &call);
+                (window, name)
             }
             spec::Expr::CommonInlineUserDefinedFunction(function) => {
                 return Err(unsupported_udf(&function.function));
@@ -214,13 +263,28 @@ impl PlanResolver<'_> {
                 ));
             }
         };
-        let service = self.ctx.extension::<PlanService>()?;
-        let name = service.plan_formatter().function_to_string(
-            function_name.as_str(),
-            argument_display_names.iter().map(|x| x.as_str()).collect(),
-            false,
-        )?;
         NamedExpr::new(vec![name], window).with_interval_units(schema)
+    }
+
+    async fn window_frame_text(
+        &self,
+        frame: &spec::WindowFrame,
+        schema: &DFSchemaRef,
+        state: &mut PlanResolverState,
+    ) -> PlanResult<String> {
+        use spec::WindowFrameBoundary as Bound;
+
+        let mut values = [None, None];
+        for (bound, text) in [&frame.lower, &frame.upper].into_iter().zip(&mut values) {
+            if let Bound::Preceding(value) | Bound::Following(value) | Bound::Value(value) = bound {
+                let value = value.as_ref().clone();
+                let (value, _) = self
+                    .resolve_written_expression(value, schema, state)
+                    .await?;
+                *text = Some(value);
+            }
+        }
+        Ok(window_frame_text(frame, values))
     }
 
     async fn resolve_window_frame(

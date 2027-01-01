@@ -85,7 +85,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `locate(bar, foobarbar, 1)` INT, got `strpos(foobarbar, bar)` INT"
+        "success": "ok"
       }
     },
     {
@@ -2129,7 +2129,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `overlay(Spark SQL, CORE, 7, -1)` STRING, got `overlay(Spark SQL, CORE, 7)` STRING"
+        "success": "ok"
       }
     },
     {
@@ -2151,7 +2151,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `overlay(Spark SQL, _, 6, -1)` STRING, got `overlay(Spark SQL, _, 6)` STRING"
+        "success": "ok"
       }
     },
     {
@@ -2217,7 +2217,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `overlay(encode(Spark SQL, utf-8), encode(CORE, utf-8), 7, -1)` BINARY, got `overlay(encode(Spark SQL, utf-8), encode(CORE, utf-8), 7)` BINARY"
+        "success": "ok"
       }
     },
     {
@@ -2239,7 +2239,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `overlay(encode(Spark SQL, utf-8), encode(_, utf-8), 6, -1)` BINARY, got `overlay(encode(Spark SQL, utf-8), encode(_, utf-8), 6)` BINARY"
+        "success": "ok"
       }
     },
     {
@@ -2935,7 +2935,7 @@
         }
       },
       "output": {
-        "failure": "different schema: expected `split(oneAtwoBthreeC, [ABC], -1)` ARRAY<STRING>, got `split(oneAtwoBthreeC, [ABC])` ARRAY<STRING>"
+        "success": "ok"
       }
     },
     {

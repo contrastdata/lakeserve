@@ -2847,7 +2847,7 @@
               {
                 "unresolvedFunction": {
                   "functionName": [
-                    "regexp"
+                    "rlike"
                   ],
                   "arguments": [
                     {
@@ -3161,7 +3161,7 @@
         "success": {
           "unresolvedFunction": {
             "functionName": [
-              "regexp"
+              "rlike"
             ],
             "arguments": [
               {

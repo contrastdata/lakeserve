@@ -27,7 +27,9 @@ use crate::function::{
 };
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
+use crate::resolver::expression::cast::keeps_name_in_cast;
 use crate::resolver::expression::lambda::is_spec_lambda_argument;
+use crate::resolver::expression::naming::AggregateClauses;
 use crate::resolver::expression::predicate::{
     coerce_ansi_float_widening, coerce_comparison_predicate,
 };
@@ -162,6 +164,7 @@ impl PlanResolver<'_> {
             // Spark names the column after the argument.
             return Ok(NamedExpr::new(argument_display_names, expr));
         }
+        let mut clauses = AggregateClauses::default();
         let func = match registered {
             Some(udf) => {
                 if ignore_nulls.is_some() || filter.is_some() || order_by.is_some() {
@@ -218,16 +221,29 @@ impl PlanResolver<'_> {
                     }
                     _ => match self.aggregate_function(&canonical_function_name) {
                         Ok(func) => {
-                            let filter = match filter {
-                                Some(x) => Some(Box::new(
-                                    self.resolve_aggregate_filter(*x, schema, state).await?,
-                                )),
-                                None => None,
+                            let (condition, filter) = match filter {
+                                Some(x) => {
+                                    let (condition, filter) =
+                                        self.resolve_aggregate_filter(*x, schema, state).await?;
+                                    (Some(condition), Some(Box::new(filter)))
+                                }
+                                None => (None, None),
                             };
                             let order_by = match order_by {
-                                Some(x) => self.resolve_sort_orders(x, true, schema, state).await?,
-                                None => vec![],
+                                Some(x) => Some(
+                                    self.resolve_written_sort_orders(x, true, schema, state)
+                                        .await?,
+                                ),
+                                None => None,
                             };
+                            clauses = AggregateClauses::new(
+                                &canonical_function_name,
+                                ignore_nulls,
+                                order_by.as_deref(),
+                                condition,
+                            );
+                            let order_by = order_by.into_iter().flatten();
+                            let order_by = order_by.map(|(_, sort)| sort).collect();
                             let arguments = self.cast_string_arguments(
                                 &canonical_function_name,
                                 arguments,
@@ -299,11 +315,12 @@ impl PlanResolver<'_> {
         {
             field.name().to_string()
         } else {
-            service.plan_formatter().function_to_string(
-                &function_name,
+            let call = service.plan_formatter().function_to_string(
+                clauses.function(&function_name),
                 argument_display_names.iter().map(|x| x.as_str()).collect(),
                 is_distinct,
-            )?
+            )?;
+            clauses.add_to(call)
         };
 
         // Extract metadata from UDF if it implements return_field_from_args
@@ -315,9 +332,21 @@ impl PlanResolver<'_> {
         } else {
             vec![]
         };
-        NamedExpr::new(vec![name], func)
-            .with_metadata(metadata)
-            .with_interval_units(schema)
+        // PostgreSQL's text of a column stands for a cast, whose column keeps that name too.
+        let column = match (&func, argument_display_names.as_slice()) {
+            (Expr::ScalarFunction(function), [column, _])
+                if canonical_function_name == "pg_text"
+                    && function.args.first().is_some_and(keeps_name_in_cast) =>
+            {
+                Some(column.clone())
+            }
+            _ => None,
+        };
+        let call = match column {
+            Some(column) => NamedExpr::new(vec![column], func).with_written(name),
+            None => NamedExpr::new(vec![name], func),
+        };
+        call.with_metadata(metadata).with_interval_units(schema)
     }
 
     /// A built-in aggregate function, or else one that the server registered in the session.
@@ -337,9 +366,7 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let (names, terms) = self
-            .resolve_expressions_and_names(terms, schema, state)
-            .await?;
+        let (names, terms) = self.resolve_expression_list(terms, schema, state).await?;
         let service = self.ctx.extension::<PlanService>()?;
         let name = service.plan_formatter().function_to_string(
             operator.function_name(),
@@ -444,7 +471,7 @@ impl PlanResolver<'_> {
             let columns = self.expand_star(star, schema, state)?;
             return Ok(columns
                 .into_iter()
-                .map(|column| Ok((column.name.one()?, column.expr)))
+                .map(NamedExpr::into_written)
                 .collect::<PlanResult<Vec<_>>>()?
                 .into_iter()
                 .unzip());
@@ -485,7 +512,12 @@ impl PlanResolver<'_> {
                 }
                 _ => None,
             };
-            let NamedExpr { name, expr, .. } = self
+            let NamedExpr {
+                name,
+                expr,
+                written,
+                ..
+            } = self
                 .resolve_named_expression(expression, schema, state)
                 .await?;
             // A string map key is not a struct field name in the Column API.
@@ -513,7 +545,10 @@ impl PlanResolver<'_> {
                     }
                 }
                 other => {
-                    names.push(name.one()?);
+                    names.push(match written {
+                        Some(written) => written,
+                        None => name.one()?,
+                    });
                     // A reference may resolve to an alias with different casing.
                     let other = match field_name {
                         Some(field_name) if !matches!(other, Expr::Column(_)) => {

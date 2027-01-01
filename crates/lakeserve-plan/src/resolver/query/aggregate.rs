@@ -528,6 +528,7 @@ impl PlanResolver<'_> {
                     name,
                     expr,
                     metadata: named.metadata,
+                    written: None,
                 })
             })
             .collect()
@@ -801,6 +802,7 @@ impl PlanResolver<'_> {
                     name,
                     expr,
                     metadata,
+                    ..
                 } = expr;
                 let exprs = match expr {
                     Expr::GroupingSet(g) => g.distinct_expr().into_iter().cloned().collect(),
@@ -815,6 +817,7 @@ impl PlanResolver<'_> {
                     name: vec![name],
                     expr: expr.clone(),
                     metadata: metadata.clone(),
+                    written: None,
                 }));
                 aggregate_or_grouping_exprs.extend(exprs);
             }
@@ -845,6 +848,7 @@ impl PlanResolver<'_> {
                     name,
                     expr,
                     metadata,
+                    ..
                 } = x;
                 let expr = Self::rename_aggregates(expr, &renamed)?;
                 let expr = Self::rebase_expression(expr, &aggregate_or_grouping_exprs, &plan)?;
@@ -853,6 +857,7 @@ impl PlanResolver<'_> {
                     name,
                     expr,
                     metadata,
+                    written: None,
                 })
             })
             .collect::<PlanResult<Vec<_>>>()?;
@@ -885,11 +890,7 @@ impl PlanResolver<'_> {
         let projections = projections
             .into_iter()
             .map(|x| {
-                let NamedExpr {
-                    name,
-                    expr,
-                    metadata: _,
-                } = x;
+                let NamedExpr { name, expr, .. } = x;
                 Ok(expr.alias(state.register_field_name(name.one()?)))
             })
             .collect::<PlanResult<Vec<_>>>()?;
@@ -1416,6 +1417,7 @@ impl PlanResolver<'_> {
                     name,
                     expr,
                     metadata,
+                    ..
                 } = named.ok_or_else(|| {
                     PlanError::internal(format!("projection {index} was not resolved"))
                 })?;
@@ -1423,6 +1425,7 @@ impl PlanResolver<'_> {
                     name,
                     expr: Self::replace_grouping_expressions(expr, generator_replacements)?,
                     metadata,
+                    written: None,
                 })
             })
             .collect()
@@ -1461,11 +1464,13 @@ impl PlanResolver<'_> {
             name,
             expr,
             metadata,
+            ..
         } = named_expr;
         Ok(NamedExpr {
             name,
             expr: Self::rewrite_grouping_expr(expr, columns)?,
             metadata,
+            written: None,
         })
     }
 

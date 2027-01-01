@@ -13,6 +13,7 @@ use crate::error::{PlanError, PlanResult};
 use crate::resolver::PlanResolver;
 use crate::resolver::expression::NamedExpr;
 use crate::resolver::expression::coercion::{Compared, ComparedBy, Comparison};
+use crate::resolver::expression::naming::negated_name;
 use crate::resolver::state::PlanResolverState;
 
 impl PlanResolver<'_> {
@@ -48,7 +49,7 @@ impl PlanResolver<'_> {
         schema: &DFSchemaRef,
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
-        let expr = self.resolve_expression(expr, schema, state).await?;
+        let (written, expr) = self.resolve_written_expression(expr, schema, state).await?;
         let mut subquery = {
             let plan = self.resolve_subquery_plan(subquery, schema, state).await?;
             // Wrap in a Projection so that DataFusion's head_output_expr() works
@@ -68,6 +69,10 @@ impl PlanResolver<'_> {
                 LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(plan))?)
             }
         };
+        let name = format!(
+            "({written} IN ({}))",
+            subquery_name("listquery", &subquery, state)?
+        );
         // The RHS is not part of the parent expression tree, so timestamp coercion must update
         // both plans before DataFusion analyzes the IN-subquery comparison.
         if subquery.schema().fields().len() != 1 {
@@ -96,7 +101,10 @@ impl PlanResolver<'_> {
         } else {
             expr_fn::not_in_subquery(expr, Arc::new(subquery))
         };
-        Ok(NamedExpr::new(vec!["in_subquery".to_string()], in_subquery))
+        Ok(NamedExpr::new(
+            vec![negated_name(name, negated)],
+            in_subquery,
+        ))
     }
 
     pub(super) async fn resolve_expression_scalar_subquery(
@@ -127,8 +135,9 @@ impl PlanResolver<'_> {
                 "Correlated scalar subquery has duplicate grouping sets and can return more than one row",
             ));
         }
+        let name = subquery_name("scalarsubquery", &subquery, state)?;
         let expr = self.protect_scalar_cardinality(subquery, state)?;
-        Ok(NamedExpr::new(vec!["subquery".to_string()], expr))
+        Ok(NamedExpr::new(vec![name], expr))
     }
 
     /// Aggregate non-aggregate correlated scalar queries with a runtime cardinality
@@ -309,12 +318,13 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let subquery = self.resolve_subquery_plan(subquery, schema, state).await?;
+        let name = subquery_name("exists", &subquery, state)?;
         let exists = if !negated {
             expr_fn::exists(Arc::new(subquery))
         } else {
             expr_fn::not_exists(Arc::new(subquery))
         };
-        Ok(NamedExpr::new(vec!["exists".to_string()], exists))
+        Ok(NamedExpr::new(vec![negated_name(name, negated)], exists))
     }
 
     /// Resolves a multi-column IN subquery by converting it to a correlated EXISTS.
@@ -329,8 +339,15 @@ impl PlanResolver<'_> {
         state: &mut PlanResolverState,
     ) -> PlanResult<NamedExpr> {
         let mut outer_refs = Vec::with_capacity(in_subquery_values.len());
-        for value in in_subquery_values {
-            let expr = self.resolve_expression(value, schema, state).await?;
+        let mut fields = Vec::with_capacity(in_subquery_values.len());
+        for (position, value) in in_subquery_values.into_iter().enumerate() {
+            let value = self.resolve_named_expression(value, schema, state).await?;
+            let field = match &value.expr {
+                Expr::Column(_) | Expr::Alias(_) => value.name.clone().one()?,
+                _ => format!("_{position}"),
+            };
+            let (written, expr) = value.into_written()?;
+            fields.push(format!("'{field}', {written}"));
             // Recursively convert column references to OuterReferenceColumn so
             // DataFusion's decorrelation pass recognizes them as correlated
             // references. This handles both bare columns (e.g. `a`) and
@@ -350,6 +367,11 @@ impl PlanResolver<'_> {
             outer_refs.push(outer_ref);
         }
         let subquery_plan = self.resolve_subquery_plan(subquery, schema, state).await?;
+        let name = format!(
+            "(named_struct({}) IN ({}))",
+            fields.join(", "),
+            subquery_name("listquery", &subquery_plan, state)?
+        );
         let subquery_cols = subquery_plan.schema().columns();
         if subquery_cols.len() != outer_refs.len() {
             return Err(PlanError::invalid(format!(
@@ -387,7 +409,10 @@ impl PlanResolver<'_> {
         } else {
             expr_fn::not_exists(Arc::new(filtered))
         };
-        Ok(NamedExpr::new(vec!["in_subquery".to_string()], exists_expr))
+        Ok(NamedExpr::new(
+            vec![negated_name(name, negated)],
+            exists_expr,
+        ))
     }
 
     /// Resolves a Subquery by looking up the referenced plan from state and delegating to existing subquery resolvers.
@@ -438,6 +463,17 @@ impl PlanResolver<'_> {
             }
         }
     }
+}
+
+/// The name that Spark gives a subquery: its kind and the columns of the outer query that it reads.
+fn subquery_name(kind: &str, query: &LogicalPlan, state: &PlanResolverState) -> PlanResult<String> {
+    let mut columns = vec![];
+    for column in query.all_out_ref_exprs() {
+        if let Expr::OuterReferenceColumn(_, column) = column {
+            columns.push(state.get_field_info(&column.name)?.name().to_string());
+        }
+    }
+    Ok(format!("{kind}({})", columns.join(", ")))
 }
 
 /// Whether the outer row determines all that the aggregate at the root of `query` groups by, if

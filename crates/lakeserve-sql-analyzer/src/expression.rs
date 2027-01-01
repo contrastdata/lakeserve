@@ -603,7 +603,7 @@ fn from_ast_nested_expression(expr: Expr) -> SqlResult<spec::Expr> {
             let expr = from_ast_expression(*expr)?;
             let pattern = from_ast_expression(*pattern)?;
             let expr = spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                function_name: spec::ObjectName::bare("regexp"),
+                function_name: spec::ObjectName::bare("rlike"),
                 arguments: vec![expr, pattern],
                 named_arguments: vec![],
                 is_distinct: false,
@@ -1058,8 +1058,8 @@ fn from_ast_atom_expression(atom: AtomExpr) -> SqlResult<spec::Expr> {
         }
         AtomExpr::Position(_, _, what, _, e, _) => {
             Ok(spec::Expr::UnresolvedFunction(spec::UnresolvedFunction {
-                function_name: spec::ObjectName::bare("strpos"),
-                arguments: vec![from_ast_expression(*e)?, from_ast_expression(*what)?],
+                function_name: spec::ObjectName::bare("locate"),
+                arguments: vec![from_ast_expression(*what)?, from_ast_expression(*e)?],
                 named_arguments: vec![],
                 is_distinct: false,
                 is_user_defined_function: false,

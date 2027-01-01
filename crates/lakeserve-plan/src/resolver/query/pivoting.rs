@@ -196,6 +196,7 @@ impl PlanResolver<'_> {
                     name: vec![name],
                     expr,
                     metadata: vec![],
+                    written: None,
                 });
             }
         }
@@ -285,6 +286,7 @@ impl PlanResolver<'_> {
                 name: vec![name],
                 expr: expr::Expr::Column(column),
                 metadata: vec![],
+                written: None,
             })
             .collect())
     }
@@ -440,6 +442,7 @@ impl PlanResolver<'_> {
                 name: vec![name.to_string()],
                 expr: expr.clone(),
                 metadata: vec![],
+                written: None,
             })
             .collect::<Vec<_>>();
 

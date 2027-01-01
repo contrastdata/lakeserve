@@ -348,10 +348,59 @@ impl PlanFormatter for SparkPlanFormatter {
                 let (left, right) = arguments.two()?;
                 Ok(format!("({left} = {right})"))
             }
-            "&" | "^" | "|" | "*" | "/" | "%" | "!=" | "<" | "<=" | "<=>" | "=" | ">" | ">=" => {
+            "&" | "^" | "|" | "*" | "/" | "%" | "<" | "<=" | "<=>" | "=" | ">" | ">=" | "<<"
+            | ">>" | ">>>" | "div" => {
                 let (left, right) = arguments.two()?;
-                Ok(format!("({left} {name} {right})"))
+                Ok(format!("({left} {} {right})", name.to_lowercase()))
             }
+            "!=" | "<>" => {
+                let (left, right) = arguments.two()?;
+                Ok(format!("(NOT ({left} = {right}))"))
+            }
+            "like" if arguments.len() > 1 => {
+                let escape = match arguments.get(2) {
+                    Some(escape) => format!(" ESCAPE '{escape}'"),
+                    None => String::new(),
+                };
+                Ok(format!("{} LIKE {}{escape}", arguments[0], arguments[1]))
+            }
+            "ilike" if arguments.len() > 2 => {
+                Ok(format!("{name}({}, {})", arguments[0], arguments[1]))
+            }
+            "if" => Ok(format!("(IF({}))", arguments.join(", "))),
+            "extract" | "datepart" => {
+                let (part, value) = arguments.two()?;
+                Ok(format!("{name}({part} FROM {value})"))
+            }
+            "datediff" | "date_diff" if arguments.len() == 3 => {
+                Ok(format!("timestampdiff({})", arguments.join(", ")))
+            }
+            "random" => Ok(format!("rand({})", arguments.join(", "))),
+            "array_agg" => self.function_to_string("collect_list", arguments, is_distinct),
+            "approx_percentile" | "percentile_approx" => Ok(format_function_with_default_argument(
+                name, arguments, 2, "10000",
+            )),
+            "percentile" => Ok(format_function_with_default_argument(
+                name, arguments, 2, "1",
+            )),
+            "overlay" => Ok(format_function_with_default_argument(
+                name, arguments, 3, "-1",
+            )),
+            "split" => Ok(format_function_with_default_argument(
+                name, arguments, 2, "-1",
+            )),
+            "ntile" => Ok(format_function_with_default_argument(
+                name, arguments, 0, "1",
+            )),
+            "unix_timestamp" if arguments.is_empty() => Ok(format!(
+                "{name}(current_timestamp(), {DEFAULT_TIMESTAMP_FORMAT})"
+            )),
+            "unix_timestamp" | "from_unixtime" => Ok(format_function_with_default_argument(
+                name,
+                arguments,
+                1,
+                DEFAULT_TIMESTAMP_FORMAT,
+            )),
             "and" | "or" if arguments.len() > 2 => {
                 // A chain, named as the nested calls that it stands for: `((a OR b) OR c)`.
                 let operator = name.to_uppercase();
@@ -629,6 +678,9 @@ impl PlanFormatter for SparkPlanFormatter {
         }
     }
 }
+
+/// The format of the texts that stand for timestamps unless a query says otherwise.
+const DEFAULT_TIMESTAMP_FORMAT: &str = "yyyy-MM-dd HH:mm:ss";
 
 struct BinaryDisplay<'a>(pub &'a Vec<u8>);
 
