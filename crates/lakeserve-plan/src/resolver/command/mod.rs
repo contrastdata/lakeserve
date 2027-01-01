@@ -404,6 +404,7 @@ impl PlanResolver<'_> {
                 mode,
                 partition,
                 if_not_exists,
+                options,
             } => {
                 self.resolve_command_insert_into(
                     *input,
@@ -411,6 +412,7 @@ impl PlanResolver<'_> {
                     mode,
                     partition,
                     if_not_exists,
+                    options,
                     state,
                 )
                 .await

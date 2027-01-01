@@ -622,6 +622,8 @@ pub enum CommandNode {
         mode: InsertMode,
         partition: Vec<(Identifier, Option<Expr>)>,
         if_not_exists: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<(String, String)>,
     },
     /// The inserts of `FROM t INSERT INTO a SELECT ... INSERT INTO b SELECT ...`, in order.
     MultiInsert {

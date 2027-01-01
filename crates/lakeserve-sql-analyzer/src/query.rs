@@ -30,6 +30,7 @@ use crate::expression::{
     from_ast_object_name, from_ast_order_by, from_ast_window,
 };
 use crate::parse_checks::references_columns;
+use crate::statement::from_ast_table_options;
 use crate::value::from_ast_string;
 
 /// The table alias that Spark generates for an unaliased derived table.
@@ -935,6 +936,7 @@ fn from_ast_nested_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan
         TableFactor::Name {
             name,
             temporal,
+            options,
             sample,
             modifiers,
             alias,
@@ -952,7 +954,7 @@ fn from_ast_nested_table_factor(table: TableFactor) -> SqlResult<spec::QueryPlan
                     name: from_ast_object_name(name)?,
                     temporal,
                     sample,
-                    options: Default::default(),
+                    options: from_ast_table_options(options)?,
                 })),
             });
             let plan = match rows {

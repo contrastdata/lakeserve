@@ -55,6 +55,7 @@ statements depend on the catalog type (`memory`, `iceberg_rest`, `iceberg_local`
 | Statement | Status | Notes |
 |---|---|---|
 | `INSERT INTO` | Stable | `TABLE` keyword, `PARTITION (...)` (Iceberg tables only), a column list or `BY NAME`, and a `WITH` clause before `INSERT` work. An insert of `VALUES` into an Iceberg table is buffered and committed with other inserts into the table (see [inserting rows](ingest.md)). |
+| `INSERT ... t WITH ('key' = 'value', ...)` | Stable | The [options of this write](sql-data-sources.md), which go before the table's own, in every kind of `INSERT`. |
 | `INSERT OVERWRITE` | Stable | As `INSERT INTO`. Static or dynamic partition overwrite (`spark.sql.sources.partitionOverwriteMode`). `IF NOT EXISTS` is rejected. |
 | `INSERT INTO ... [BY NAME] REPLACE WHERE` | Stable | Replaces the rows that match the condition. |
 | `FROM ... INSERT ... INSERT ...` | Stable | Several inserts into tables, each with its own `SELECT` of the shared `FROM`. They run one after another; if one fails, those before it stay. |
@@ -81,6 +82,7 @@ BY`, `LIMIT` and `OFFSET`. Notable features:
 | `PIVOT`, `UNPIVOT` | Experimental | `UNPIVOT` with `INCLUDE NULLS` or `EXCLUDE NULLS` and single or multiple value columns. |
 | `LATERAL VIEW [OUTER]` | Experimental | With the built-in generator functions. |
 | Lateral joins (`LATERAL` subquery or table function) | Experimental | A subquery may refer to the outer row in any condition and in its select list, also beneath an aggregate, `DISTINCT`, a window function, a `LIMIT` or a set operation, but not beneath `GROUPING SETS`, `ROLLUP` or `CUBE`. The outer relation is read twice for such a subquery, and may not call a function such as `rand()`. `USING` in a lateral join, and an `ON` condition on a lateral table function, are rejected. |
+| `FROM t WITH ('key' = 'value', ...)` | Stable | The options of this read of the table or of the files of ``csv.`path` ``, such as `header` or an Iceberg `branch`. The clause goes before `TABLESAMPLE` and the alias. Views and common table expressions ignore it. |
 | `TABLESAMPLE (n PERCENT)`, `TABLESAMPLE (BUCKET x OUT OF y)`, `TABLESAMPLE BERNOULLI` | Stable | A row sample. `REPEATABLE (seed)` gives the same rows for the same seed. |
 | `TABLESAMPLE SYSTEM (n PERCENT)` | Experimental | Keeps whole data files, each with the sample's probability. Only on a direct table reference. Not with `REPEATABLE`, `ROWS` or `BUCKET`. |
 | `TABLESAMPLE (n ROWS)` | Stable | As in Spark, a limit: any `n` rows of the table. `REPEATABLE` has no effect on it. |

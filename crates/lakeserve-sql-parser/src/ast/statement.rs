@@ -37,7 +37,8 @@ use crate::ast::operator::{
     RightParenthesis, Semicolon, Slash, Spaceship, Tilde, TripleGreaterThan, VerticalBar,
 };
 use crate::ast::query::{
-    AliasClause, FromFirstBody, IdentList, NamedExpr, Query, QueryModifier, WhereClause, WithClause,
+    AliasClause, FromFirstBody, IdentList, NamedExpr, Query, QueryModifier, TableOptionsClause,
+    WhereClause, WithClause,
 };
 use crate::ast::source::SourceQuery;
 use crate::combinator::{boxed, compose, sequence, unit};
@@ -55,6 +56,8 @@ pub struct InsertBranch {
     pub into_or_overwrite: Either<Into, Overwrite>,
     pub table: Option<Table>,
     pub name: ObjectName,
+    #[parser(function = |_, o| boxed(unit(o)).or_not())]
+    pub options: Option<Box<TableOptionsClause>>,
     #[parser(function = |e, o| compose(e, o))]
     pub partition: Option<PartitionClause>,
     pub if_not_exists: Option<(If, Not, Exists)>,
@@ -344,6 +347,8 @@ pub enum Statement {
         into: Into,
         table: Option<Table>,
         name: ObjectName,
+        #[parser(function = |_, o| boxed(unit(o)).or_not())]
+        options: Option<Box<TableOptionsClause>>,
         by_name: Option<(By, Name)>,
         replace: Replace,
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
@@ -358,6 +363,8 @@ pub enum Statement {
         into_or_overwrite: Either<Into, Overwrite>,
         table: Option<Table>,
         name: ObjectName,
+        #[parser(function = |_, o| boxed(unit(o)).or_not())]
+        options: Option<Box<TableOptionsClause>>,
         #[parser(function = |(_, _, e, _), o| compose(e, o))]
         partition: Option<PartitionClause>,
         if_not_exists: Option<(If, Not, Exists)>,

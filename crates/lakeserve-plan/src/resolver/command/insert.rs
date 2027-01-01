@@ -108,6 +108,7 @@ impl PlanResolver<'_> {
         mode: spec::InsertMode,
         partition: Vec<(spec::Identifier, Option<spec::Expr>)>,
         if_not_exists: bool,
+        options: Vec<(String, String)>,
         state: &mut PlanResolverState,
     ) -> PlanResult<LogicalPlan> {
         use spec::InsertMode;
@@ -152,10 +153,11 @@ impl PlanResolver<'_> {
 
         // A temporary view created with `USING` is backed by a data source.
         // `INSERT INTO/OVERWRITE` writes to the same location, as Spark treats it as a table.
-        if let Some((source, columns)) = self
+        if let Some((mut source, columns)) = self
             .resolve_temporary_view_insert_target(&table, !partition.is_empty())
             .await?
         {
+            source.options.extend(options);
             return self
                 .resolve_insert_into_temporary_view(
                     input,
@@ -173,6 +175,7 @@ impl PlanResolver<'_> {
             .with_sql_insert()
             .with_mode(mode)
             .with_insert_partition(partition)
+            .with_options(options)
             .with_target(WriteTarget::Table {
                 table,
                 column_match,

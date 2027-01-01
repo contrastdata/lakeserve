@@ -825,6 +825,11 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
 - `PIVOT` and `UNPIVOT` after an alias, as in `FROM (SELECT ...) t PIVOT (...)`, and after a join,
   which they then take as a whole. They were syntax errors.
 
+- `WITH ('key' = 'value', ...)` after the name of a table gives options to one read or insert, as in
+  Spark: ``SELECT * FROM csv.`data.csv` WITH ('header' = 'true')`` or
+  `INSERT OVERWRITE t WITH ('overwrite-mode' = 'dynamic') VALUES (1)`. A property or option given twice
+  in one list is an error.
+
 - [Pipe syntax](docs/sql-reference.md#queries): `FROM t |> WHERE v > 10 |> AGGREGATE sum(v) AS s
   GROUP BY k |> ORDER BY s DESC`, with the operators of Spark 4.1: `SELECT`, `EXTEND`, `SET`,
   `DROP`, `AS`, `WHERE`, `AGGREGATE`, joins, set operations, `PIVOT`, `UNPIVOT`, `TABLESAMPLE`,

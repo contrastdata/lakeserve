@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::iter::once;
 
 use either::Either;
@@ -16,7 +17,7 @@ use lakeserve_sql_parser::ast::keywords::{By, Cascade, Exists, If, Into, Name, N
 use lakeserve_sql_parser::ast::literal::{IntegerLiteral, NumberLiteral, StringLiteral};
 use lakeserve_sql_parser::ast::operator::{Minus, Plus};
 use lakeserve_sql_parser::ast::query::{
-    IdentList, NamedExpr, Query, QueryBody, QueryTerm, WhereClause,
+    IdentList, NamedExpr, Query, QueryBody, QueryTerm, TableOptionsClause, WhereClause,
 };
 use lakeserve_sql_parser::ast::source::SourceQuery;
 use lakeserve_sql_parser::ast::statement::{
@@ -121,6 +122,7 @@ fn from_ast_describe_function_name(name: DescribeFunctionName) -> SqlResult<spec
 struct InsertTarget {
     into_or_overwrite: Either<Into, Overwrite>,
     name: ObjectName,
+    options: Option<Box<TableOptionsClause>>,
     partition: Option<PartitionClause>,
     if_not_exists: Option<(If, Not, Exists)>,
     columns: Option<Either<(By, Name), IdentList>>,
@@ -130,6 +132,7 @@ fn from_ast_insert(target: InsertTarget, query: spec::QueryPlan) -> SqlResult<sp
     let InsertTarget {
         into_or_overwrite,
         name,
+        options,
         partition,
         if_not_exists,
         columns,
@@ -172,6 +175,7 @@ fn from_ast_insert(target: InsertTarget, query: spec::QueryPlan) -> SqlResult<sp
         mode,
         partition,
         if_not_exists: if_not_exists.is_some(),
+        options: from_ast_table_options(options)?,
     })
 }
 
@@ -182,6 +186,7 @@ fn from_ast_insert_branch(query: &Query, insert: InsertBranch) -> SqlResult<spec
         into_or_overwrite,
         table: _,
         name,
+        options,
         partition,
         if_not_exists,
         columns,
@@ -191,6 +196,7 @@ fn from_ast_insert_branch(query: &Query, insert: InsertBranch) -> SqlResult<spec
     let target = InsertTarget {
         into_or_overwrite,
         name,
+        options,
         partition,
         if_not_exists,
         columns,
@@ -1050,6 +1056,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             into: _,
             table: _,
             name,
+            options,
             by_name,
             replace: _,
             r#where,
@@ -1073,6 +1080,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
                 },
                 partition: vec![],
                 if_not_exists: false,
+                options: from_ast_table_options(options)?,
             };
             Ok(spec::Plan::Command(spec::CommandPlan::new(node)))
         }
@@ -1082,6 +1090,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             into_or_overwrite,
             table: _,
             name,
+            options,
             partition,
             if_not_exists,
             columns,
@@ -1090,6 +1099,7 @@ fn from_ast_nested_statement(statement: Statement) -> SqlResult<spec::Plan> {
             let target = InsertTarget {
                 into_or_overwrite,
                 name,
+                options,
                 partition,
                 if_not_exists,
                 columns,
@@ -2705,16 +2715,38 @@ fn from_ast_property_list(properties: PropertyList) -> SqlResult<Vec<(String, St
         properties,
         right: _,
     } = properties;
-    properties
-        .into_items()
-        .map(|x| {
-            let (key, value) = from_ast_property(x)?;
-            let Some(value) = value else {
-                return Err(SqlError::invalid(format!("missing property value: {key}")));
-            };
-            Ok((key, value))
-        })
-        .collect::<SqlResult<Vec<_>>>()
+    let mut seen = HashSet::new();
+    let mut without_value = vec![];
+    let mut list = vec![];
+    for property in properties.into_items() {
+        let (key, value) = from_ast_property(property)?;
+        if !seen.insert(key.clone()) {
+            return Err(SqlError::invalid(format!(
+                "[DUPLICATE_KEY] Found duplicate keys `{key}`."
+            )));
+        }
+        match value {
+            Some(value) => list.push((key, value)),
+            None => without_value.push(key),
+        }
+    }
+    if !without_value.is_empty() {
+        return Err(SqlError::invalid(format!(
+            "Operation not allowed: Values must be specified for key(s): [{}].",
+            without_value.join(",")
+        )));
+    }
+    Ok(list)
+}
+
+/// The options that `WITH (...)` after the name of a table gives one read of it or insert into it.
+pub(crate) fn from_ast_table_options(
+    options: Option<Box<TableOptionsClause>>,
+) -> SqlResult<Vec<(String, String)>> {
+    match options {
+        Some(clause) => from_ast_property_list(clause.options),
+        None => Ok(vec![]),
+    }
 }
 
 fn from_ast_property_key_list(properties: PropertyKeyList) -> SqlResult<Vec<String>> {

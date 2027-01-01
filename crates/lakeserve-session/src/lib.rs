@@ -132,6 +132,7 @@ mod tests {
     mod string_arguments;
     mod string_function_arguments;
     mod struct_comparisons;
+    mod table_options;
     mod tables;
     mod temporary_view_names;
 

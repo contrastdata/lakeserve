@@ -4403,7 +4403,7 @@
       "input": "create table test_table using my_data_source options (password)",
       "exception": "\nOperation not allowed: A value must be specified for the key: password..\n== SQL (line 1, position 1) ==\ncreate table test_table using my_data_source options (password)\n^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n",
       "output": {
-        "failure": "invalid argument: missing property value: password"
+        "failure": "invalid argument: Operation not allowed: Values must be specified for key(s): [password]."
       }
     }
   ]

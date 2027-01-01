@@ -1513,6 +1513,12 @@
               }
             },
             {
+              "name": "Box(TableOptionsClause)",
+              "node": {
+                "nonTerminal": "TableOptionsClause"
+              }
+            },
+            {
               "name": "Box(TableSampleClause)",
               "node": {
                 "nonTerminal": "TableSampleClause"
@@ -4289,6 +4295,9 @@
                   },
                   {
                     "nonTerminal": "ObjectName"
+                  },
+                  {
+                    "nonTerminal": "Option(Box(TableOptionsClause))"
                   },
                   {
                     "nonTerminal": "Option(PartitionClause)"
@@ -8231,6 +8240,14 @@
               }
             },
             {
+              "name": "Option(Box(TableOptionsClause))",
+              "node": {
+                "optional": {
+                  "nonTerminal": "Box(TableOptionsClause)"
+                }
+              }
+            },
+            {
               "name": "Option(Box(TableSampleClause))",
               "node": {
                 "optional": {
@@ -12029,6 +12046,9 @@
                         "nonTerminal": "ObjectName"
                       },
                       {
+                        "nonTerminal": "Option(Box(TableOptionsClause))"
+                      },
+                      {
                         "nonTerminal": "Option(Tuple(Keyword(By), Keyword(Name)))"
                       },
                       {
@@ -12058,6 +12078,9 @@
                       },
                       {
                         "nonTerminal": "ObjectName"
+                      },
+                      {
+                        "nonTerminal": "Option(Box(TableOptionsClause))"
                       },
                       {
                         "nonTerminal": "Option(PartitionClause)"
@@ -12792,6 +12815,9 @@
                         "nonTerminal": "Option(Box(TemporalClause))"
                       },
                       {
+                        "nonTerminal": "Option(Box(TableOptionsClause))"
+                      },
+                      {
                         "nonTerminal": "Option(Box(TableSampleClause))"
                       },
                       {
@@ -12883,6 +12909,19 @@
                         "nonTerminal": "Box(WatermarkClause)"
                       }
                     ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "TableOptionsClause",
+              "node": {
+                "sequence": [
+                  {
+                    "nonTerminal": "Keyword(With)"
+                  },
+                  {
+                    "nonTerminal": "PropertyList"
                   }
                 ]
               }

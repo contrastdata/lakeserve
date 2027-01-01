@@ -26,7 +26,7 @@ use crate::ast::literal::{IntegerLiteral, StringLiteral};
 use crate::ast::operator::{
     Comma, Equals, HintEnd, HintStart, LeftParenthesis, Pipe, RightParenthesis,
 };
-use crate::ast::statement::RowFormat;
+use crate::ast::statement::{PropertyList, RowFormat};
 use crate::combinator::{boxed, compose, either_or, sequence, unit};
 use crate::common::Sequence;
 use crate::options::ParserOptions;
@@ -503,6 +503,8 @@ pub enum TableFactor {
         name: ObjectName,
         #[parser(function = |(_, e, _), o| boxed(compose(e, o)).or_not())]
         temporal: Option<Box<TemporalClause>>,
+        #[parser(function = |(_, _, _), o| boxed(unit(o)).or_not())]
+        options: Option<Box<TableOptionsClause>>,
         #[parser(function = |(_, e, _), o| boxed(compose(e, o)).or_not())]
         sample: Option<Box<TableSampleClause>>,
         #[parser(function = |(_, e, _), o| compose(e, o))]
@@ -515,6 +517,14 @@ pub enum TableFactor {
         path: StringLiteral,
         alias: Option<AliasClause>,
     },
+}
+
+/// `WITH (key = value, ...)` after the name of a table: the options of one read of it or insert
+/// into it.
+#[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
+pub struct TableOptionsClause {
+    pub with: With,
+    pub options: PropertyList,
 }
 
 #[derive(Debug, Clone, TreeParser, TreeSyntax, TreeText)]
