@@ -955,6 +955,7 @@ CALL spark_catalog.system.rollback_to_snapshot(table => 'events', snapshot_id =>
 | `compute_table_stats` | `table`, `snapshot_id`, `columns`, `column_groups` (all but `table` optional) | Writes and registers a statistics file for the snapshot (default current). It sketches `columns` (default every primitive top-level column) and `column_groups` (`array('a,b', 'c,d')`). Returns `statistics_file`. | Experimental |
 | `materialize_index` | `table`, `index_name`, `where`, `max_files`, `max_bytes`, `dry_run`, `verify` (first two required) | [Builds missing text indexes](#materializing-an-index) for a bounded batch of Parquet files. | Experimental |
 | `rewrite_data_files` | `table`, `strategy`, `sort_order`, `options`, `where`, `files` (all but `table` optional) | Replaces data files of the current snapshot with files of the same rows, in one `replace` snapshot. See [`rewrite_data_files`](#rewrite_data_files). Returns `rewritten_data_files_count`, `added_data_files_count`, `rewritten_bytes_count`, `failed_data_files_count` (always 0) and `removed_delete_files_count`. | Experimental |
+| `add_files` | `table`, `source_table`, `partition_filter`, `check_duplicate_files`, `parallelism` (first two required) | Lists existing Parquet files in the table, without moving or rewriting them. See [`add_files`](#add_files). Returns `added_files_count`, `changed_partition_count`. | Experimental |
 | `rewrite_manifests` | `table`, `use_caching`, `spec_id`, `sort_by` (all but `table` optional) | Lists the files of the current snapshot in new manifests of about `commit.manifest.target-size-bytes`, ordered by their partitions, in one `replace` snapshot. It rewrites the manifests of the partition spec `spec_id` (default the table's current one) and orders by the partition fields `sort_by` first. Files keep their sequence numbers and row IDs. With nothing to improve, it adds no snapshot. `use_caching` has no effect. Returns `rewritten_manifests_count`, `added_manifests_count`. | Experimental |
 | `expire_snapshots` | `table`, `older_than`, `retain_last`, `max_concurrent_deletes`, `stream_results`, `snapshot_ids`, `clean_expired_metadata` (all but `table` optional) | Removes snapshots by Iceberg's retention rules, then deletes the files that only they reached. See [Snapshot expiry](#snapshot-expiry). Returns `deleted_data_files_count`, `deleted_position_delete_files_count`, `deleted_equality_delete_files_count`, `deleted_manifest_files_count`, `deleted_manifest_lists_count`, `deleted_statistics_files_count`. | Experimental |
 | `remove_orphan_files` | `table`, `older_than`, `location`, `dry_run`, `equal_schemes`, `equal_authorities`, `prefix_mismatch_mode` (all but `table` optional) | Lists or deletes old files that no snapshot names. See [orphan file safety](#remove_orphan_files). | Experimental |
@@ -963,8 +964,8 @@ These procedures are Not implemented:
 
 - `rewrite_position_delete_files` fails with an error pointing to Spark or the catalog's table
   optimizers.
-- `add_files`, `migrate`, `snapshot`, `register_table`,
-  `create_changelog_view`, `compute_partition_stats` and `rewrite_table_path` are rejected.
+- `migrate`, `snapshot`, `register_table`, `create_changelog_view`, `compute_partition_stats`
+  and `rewrite_table_path` are rejected.
 
 Any other name in the `system` namespace is an unknown procedure.
 
@@ -1005,6 +1006,33 @@ snapshots added since), and deletes with the lock released.
 procedure. Deletions are restricted to the table directory, not a separate data directory. Do
 not share that directory or files with another table unless garbage collection is disabled
 (`gc.enabled=false`).
+
+### `add_files`
+
+```sql
+CALL system.add_files(
+  table => 'db.events',
+  source_table => '`parquet`.`s3://bucket/exports/events`',
+  partition_filter => map('day', '2026-01-05'));
+```
+
+Lists the Parquet files of a directory in the table, in one `append` snapshot. Only their footers
+are read: the files stay where they are and are not rewritten. `source_table` is `` `parquet` `` and
+the directory, which must be in the table's store (the same bucket), or a Parquet table of a catalog.
+Files whose names start with `_` or `.` are left out.
+
+- A file without Iceberg field IDs is read by its column names. For that the table gets the property
+  `schema.name-mapping.default`, unless it has one. A column that a file does not have is NULL.
+- The table's partitions come from directories such as `day=2026-01-05`, so the table needs a
+  partition spec of the same columns with the `identity` transform. `partition_filter` adds the files
+  of some partitions only.
+- The bounds in the files' footers are kept, so queries skip added files as they do others.
+- A call that names a file which is already in the table fails, unless `check_duplicate_files` is
+  `false`. `parallelism` (default 32) is how many footers are read at once.
+
+The files belong to the table from then on: once no snapshot has them,
+[snapshot expiry](#snapshot-expiry) **deletes** them. Do not add the files of another table that is
+still in use.
 
 ### `rewrite_data_files`
 

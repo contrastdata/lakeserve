@@ -1012,6 +1012,12 @@ fn commit_schema(
     Ok(())
 }
 
+/// The name mapping of `schema`, by which files without field IDs are read: every column by its
+/// name.
+pub(crate) fn default_name_mapping(schema: &Schema) -> crate::spec::NameMapping {
+    crate::spec::NameMapping::new(update_name_mapping(std::iter::empty(), schema.fields()))
+}
+
 fn update_name_mapping<'a>(
     mapping: impl Iterator<Item = &'a crate::spec::MappedField>,
     fields: &[Arc<NestedField>],

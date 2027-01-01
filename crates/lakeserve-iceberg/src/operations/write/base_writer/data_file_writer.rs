@@ -15,18 +15,21 @@ use std::collections::{HashMap, HashSet};
 use ordered_float::OrderedFloat;
 use parquet::file::statistics::{Statistics, ValueStatistics};
 
+use super::imported::{has_field_ids, mapped_field_id, statistics_bounds};
 use crate::operations::write::WriteOutcome;
 use crate::operations::write::arrow_parquet::ParquetFileMeta;
 use crate::operations::write::metrics::{MetricsConfig, MetricsMode};
 use crate::row_lineage::LINEAGE_FIELD_IDS;
 use crate::spec::types::values::{Literal, PrimitiveLiteral};
 use crate::spec::types::{PrimitiveType, Type};
-use crate::spec::{DataContentType, DataFile, DataFileFormat, Datum, Schema};
+use crate::spec::{DataContentType, DataFile, DataFileFormat, Datum, NameMapping, Schema};
 
 pub struct DataFileWriter {
     pub partition_spec_id: i32,
     pub file_path: String,
     pub partition_values: Vec<Option<Literal>>,
+    /// For a file of another program, the columns that its names stand for.
+    imported: Option<NameMapping>,
 }
 
 impl DataFileWriter {
@@ -39,7 +42,15 @@ impl DataFileWriter {
             partition_spec_id,
             file_path,
             partition_values,
+            imported: None,
         }
+    }
+
+    /// The file was written by another program. Its columns may be without field IDs, and are
+    /// then those of `mapping`; its statistics count only where they are of the column's type.
+    pub(crate) fn imported(mut self, mapping: NameMapping) -> Self {
+        self.imported = Some(mapping);
+        self
     }
 
     /// Finish a delete-file write without collecting column bounds.
@@ -61,7 +72,12 @@ impl DataFileWriter {
             lower_bounds,
             upper_bounds,
             split_offsets,
-        ) = aggregate_from_parquet_metadata(&meta.parquet_metadata, iceberg_schema, metrics)?;
+        ) = aggregate_from_parquet_metadata(
+            &meta.parquet_metadata,
+            iceberg_schema,
+            metrics,
+            self.imported.as_ref(),
+        )?;
 
         let data_file = DataFile {
             content: DataContentType::Data,
@@ -159,7 +175,7 @@ fn bytes_to_literal(bytes: &[u8], iceberg_type: &PrimitiveType) -> Option<Primit
     }
 }
 
-fn parquet_statistics_bounds(
+pub(super) fn parquet_statistics_bounds(
     statistics: &Statistics,
     iceberg_type: &PrimitiveType,
 ) -> (Option<Datum>, Option<Datum>) {
@@ -250,13 +266,21 @@ fn aggregate_from_parquet_metadata(
     parquet_meta: &parquet::file::metadata::ParquetMetaData,
     iceberg_schema: &Schema,
     metrics: &MetricsConfig,
+    imported: Option<&NameMapping>,
 ) -> Result<AggregatedMetadata, String> {
     let row_groups = parquet_meta.row_groups();
     let schema_descr = parquet_meta.file_metadata().schema_descr();
+    let by_name = imported.filter(|_| !has_field_ids(schema_descr));
     let metric_fields = schema_descr
         .columns()
         .iter()
         .map(|column| {
+            // Iceberg Java keeps only the sizes of the columns inside lists and maps.
+            let repeated = column.max_rep_level() > 0;
+            if let Some(mapping) = by_name {
+                return mapped_field_id(schema_descr, column.path().parts(), mapping)
+                    .map(|id| (id, !repeated));
+            }
             let mut node = schema_descr.root_schema();
             let mut field_id = None;
             let mut variant_depth = None;
@@ -283,8 +307,6 @@ fn aggregate_from_parquet_metadata(
                 column.path().parts().len() == depth + 2
                     && column.path().parts()[depth + 1] == "metadata"
             });
-            // Iceberg Java keeps only the sizes of the columns inside lists and maps.
-            let repeated = column.max_rep_level() > 0;
             field_id.map(|id| (id, count_values && !repeated))
         })
         .collect::<Vec<_>>();
@@ -345,7 +367,10 @@ fn aggregate_from_parquet_metadata(
                 continue;
             }
             let (lower, upper) = statistics
-                .map(|statistics| parquet_statistics_bounds(statistics, primitive_type))
+                .map(|statistics| match imported {
+                    Some(_) => statistics_bounds(column.column_descr(), statistics, primitive_type),
+                    None => parquet_statistics_bounds(statistics, primitive_type),
+                })
                 .unwrap_or((None, None));
             update_bound(
                 &mut lower_bounds,

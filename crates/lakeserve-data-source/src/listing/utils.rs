@@ -17,6 +17,7 @@ use futures::{StreamExt, TryStreamExt};
 use log::debug;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use percent_encoding::percent_decode;
 
 use crate::listing::source::ListingFileSample;
 use crate::url::PathGlobFilter;
@@ -283,6 +284,33 @@ pub fn infer_partitions(files: &[ListingFileSample<'_>]) -> Result<Vec<String>> 
 
     Ok(inferred.unwrap_or_default())
 }
+
+/// The values of the Hive partition directories between `prefix` and the file at `location`, in
+/// their order, with the escapes of their names resolved. The value of
+/// [`HIVE_DEFAULT_PARTITION`] is none. `None` if the file is not below `prefix`, or is in a
+/// directory that is not one of a partition.
+pub fn hive_partition_values(
+    prefix: &Path,
+    location: &Path,
+) -> Option<Vec<(String, Option<String>)>> {
+    let segments = location.prefix_match(prefix)?.collect::<Vec<_>>();
+    let (_file, directories) = segments.split_last()?;
+    let unescaped = |text: &str| {
+        percent_decode(text.as_bytes())
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    (directories.iter())
+        .map(|directory| {
+            let (name, value) = directory.as_ref().split_once('=')?;
+            let value = (value != HIVE_DEFAULT_PARTITION).then(|| unescaped(value));
+            (!name.is_empty()).then(|| (unescaped(name), value))
+        })
+        .collect()
+}
+
+/// The name of the directory of the rows whose partition column is NULL.
+pub const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 
 /// The Hive partition fields of an inferred schema.
 ///

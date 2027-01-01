@@ -251,6 +251,26 @@ impl IcebergProcedureType {
                     .collect(),
                 LakeProcedureAccess::MetadataCommit,
             ),
+            Self::AddFiles => (
+                vec![
+                    LakeProcedureParameter::required("table", string),
+                    LakeProcedureParameter::required("source_table", string),
+                    LakeProcedureParameter::optional(
+                        "partition_filter",
+                        LakeProcedureDataType::StringMap,
+                    ),
+                    LakeProcedureParameter::optional(
+                        "check_duplicate_files",
+                        LakeProcedureDataType::Boolean,
+                    ),
+                    LakeProcedureParameter::optional("parallelism", int),
+                ],
+                vec![
+                    LakeProcedureField::new("added_files_count", long, false),
+                    LakeProcedureField::new("changed_partition_count", long, true),
+                ],
+                LakeProcedureAccess::MetadataCommit,
+            ),
             Self::RemoveOrphanFiles => (
                 vec![
                     LakeProcedureParameter::required("table", string),

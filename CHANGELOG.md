@@ -965,6 +965,9 @@ listed. [docs/README.md](docs/README.md#versions) says what a version number pro
   `all_entries`, `all_files`, `all_data_files`, `all_delete_files` and `all_manifests` of Iceberg
   tables, with the columns they have in Spark. They were rejected.
 
+- `CALL system.add_files` lists existing Parquet files in an [Iceberg table](docs/iceberg.md#add_files)
+  without copying them, with partitions from their directories. It was refused.
+
 - `CALL system.rewrite_manifests` for Iceberg tables lists the files of the current snapshot in fewer,
   larger manifests, ordered by partition, so that queries read less metadata. It was refused.
 

@@ -35,6 +35,7 @@ mod tests {
     use lakeserve_sql_analyzer::statement::from_ast_statement;
     use lakeserve_system_store::catalog::SystemCatalog;
 
+    mod add_files;
     mod aggregate_arguments;
     mod arguments_by_name;
 

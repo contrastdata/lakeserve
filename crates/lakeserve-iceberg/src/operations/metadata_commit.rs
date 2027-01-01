@@ -366,6 +366,7 @@ pub(crate) fn apply_snapshot_updates(
                 | TableUpdate::SetPartitionStatistics { .. }
                 | TableUpdate::RemovePartitionStatistics { .. }
                 | TableUpdate::RemovePartitionSpecs { .. }
+                | TableUpdate::SetProperties { .. }
                 | TableUpdate::RemoveSchemas { .. }
         ) {
             return internal_err!("Unsupported Iceberg snapshot metadata update");

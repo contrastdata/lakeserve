@@ -34,8 +34,8 @@ pub(crate) use logical::{IcebergProcedureNode, ProcedurePlan};
 pub use remove_orphan_files::{OrphanSweepStats, process_orphan_sweep_stats};
 pub(crate) use rewrite_data_files::{RewriteDataFilesNode, rewrite_data_files_output};
 use snapshot::{
-    CherryPick, SnapshotOperation, ancestors_output, cherry_pick, commit_snapshot_operation,
-    rewrite_manifests,
+    CherryPick, SnapshotOperation, add_files, ancestors_output, cherry_pick,
+    commit_snapshot_operation, rewrite_manifests,
 };
 use table::{ProcedureTable, load_current_metadata};
 
@@ -250,6 +250,16 @@ pub(crate) async fn execute_iceberg_procedure(
             )
             .await
         }
+        IcebergProcedureType::AddFiles => {
+            add_files(
+                ctx,
+                &table_url,
+                table_properties,
+                lakehouse_table.as_ref(),
+                &invocation,
+            )
+            .await
+        }
         IcebergProcedureType::ExpireSnapshots => {
             expire_snapshots::expire_snapshots(
                 ctx,
@@ -288,6 +298,7 @@ mod tests {
             "materialize_index",
             "expire_snapshots",
             "remove_orphan_files",
+            "add_files",
         ] {
             assert!(matches!(
                 source.resolve_procedure(&namespace, supported),
@@ -376,6 +387,7 @@ mod tests {
                 "rewrite_manifests",
                 "remove_orphan_files",
                 "expire_snapshots",
+                "add_files",
                 "ancestors_of",
                 "publish_changes",
                 "fast_forward",
