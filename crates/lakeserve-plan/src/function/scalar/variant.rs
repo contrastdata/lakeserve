@@ -7,10 +7,10 @@ use lakeserve_function::scalar::variant::spark_to_variant_object::SparkToVariant
 use lakeserve_function::scalar::variant::spark_variant_get::{
     SparkVariantGet, parse_variant_get_type,
 };
-use lakeserve_function::scalar::variant::spark_variant_to_json::SparkVariantToJsonUdf;
 
 use crate::error::{PlanError, PlanResult};
 use crate::function::common::{ScalarFunction, ScalarFunctionInput};
+use crate::function::scalar::json::to_json;
 
 pub(super) fn list_built_in_variant_functions() -> Vec<(&'static str, ScalarFunction)> {
     use crate::function::common::ScalarFunctionBuilder as F;
@@ -28,7 +28,7 @@ pub(super) fn list_built_in_variant_functions() -> Vec<(&'static str, ScalarFunc
             F::custom(|input| variant_get(input, true)),
         ),
         ("variant_get", F::custom(|input| variant_get(input, false))),
-        ("variant_to_json", F::udf(SparkVariantToJsonUdf::new())),
+        ("variant_to_json", F::custom(to_json)),
     ]
 }
 

@@ -273,6 +273,7 @@ message ExtendedScalarUdf {
     SparkToStringUdf spark_to_string = 38;
     SparkDecimalDivideUdf spark_decimal_divide = 39;
     SparkDecimalArithmeticUdf spark_decimal_arithmetic = 40;
+    SparkToJsonUdf spark_to_json = 41;
   }
 }
 
@@ -475,6 +476,10 @@ message SparkToCsvUdf {
 
 message SparkTimeUdf {
   bool is_try = 1;
+}
+
+message SparkToJsonUdf {
+  string session_timezone = 1;
 }
 
 message SparkFromJsonUdf {

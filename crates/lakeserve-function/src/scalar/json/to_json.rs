@@ -1,8 +1,9 @@
 use std::cmp::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, MapArray, PrimitiveArray, StringArray, StringBuilder,
 };
@@ -13,10 +14,10 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion_common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
-    Volatility,
+    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use lakeserve_common_datafusion::display::{write_spark_f32, write_spark_f64};
+use parquet_variant_compute::VariantArray;
 
 use crate::functions_nested_utils::opt_downcast_arg;
 use crate::scalar::text_format::TextOptions;
@@ -24,7 +25,7 @@ use crate::scalar::value_text::{
     ColumnWriter, DateTimeFormats, WriteValue, decoded, list_elements, map_elements,
     required_plain_writer,
 };
-use crate::scalar::variant::spark_variant_to_json::variant_to_json_columnar;
+use crate::scalar::variant::spark_variant_to_json::write_spark_variant_json;
 use crate::scalar::variant::utils::helper::try_field_as_variant_array;
 
 /// The options of `to_json` and of writes of JSON files.
@@ -92,25 +93,26 @@ impl Default for ToJsonOptions {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct SparkToJson {
+    session_timezone: Arc<str>,
     signature: Signature,
     aliases: [String; 1],
 }
 
-impl Default for SparkToJson {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SparkToJson {
-    pub fn new() -> Self {
+    /// The function of a session, in whose time zone a timestamp is unless an option says another.
+    pub fn new(session_timezone: Arc<str>) -> Self {
         Self {
+            session_timezone,
             signature: Signature::new(
                 TypeSignature::OneOf(vec![TypeSignature::Any(1), TypeSignature::Any(2)]),
                 Volatility::Immutable,
             ),
             aliases: ["to_json".to_string()],
         }
+    }
+
+    pub fn session_timezone(&self) -> &str {
+        &self.session_timezone
     }
 }
 
@@ -182,6 +184,7 @@ impl ScalarUDFImpl for SparkToJson {
             }
             None => ToJsonOptions::default(),
         };
+        let options = options.or_timezone(&self.session_timezone);
         let field = &args.arg_fields[0];
         match value {
             ColumnarValue::Array(array) => Ok(ColumnarValue::Array(Arc::new(column_to_json(
@@ -195,13 +198,6 @@ impl ScalarUDFImpl for SparkToJson {
             }
         }
     }
-}
-
-pub fn to_json_udf() -> Arc<ScalarUDF> {
-    static STATIC_TO_JSON: OnceLock<Arc<ScalarUDF>> = OnceLock::new();
-    STATIC_TO_JSON
-        .get_or_init(|| Arc::new(ScalarUDF::new_from_impl(SparkToJson::new())))
-        .clone()
 }
 
 /// The JSON of each value, which is NULL for a NULL.
@@ -237,13 +233,11 @@ pub(crate) fn json_writer<'a>(
             Ok(())
         }),
         DataType::Struct(_) if try_field_as_variant_array(field).is_ok() => {
-            let variants = variant_to_json_columnar(&ColumnarValue::Array(Arc::clone(array)))?;
-            let texts = cast(&variants.to_array(array.len())?, &DataType::Utf8View)?
-                .as_string_view()
-                .clone();
+            let variants = VariantArray::try_new(array.as_ref())?;
+            let timezone = options.timezone.as_deref().unwrap_or("UTC");
+            let timezone = timezone.parse::<Tz>()?;
             Box::new(move |index, json| {
-                json.push_str(texts.value(index));
-                Ok(())
+                write_spark_variant_json(&variants.value(index), &timezone, json)
             })
         }
         DataType::Struct(_) => struct_writer(array, options, depth)?,
